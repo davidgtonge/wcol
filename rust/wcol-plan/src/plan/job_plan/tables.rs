@@ -2,8 +2,9 @@
 
 #[cfg(feature = "csv")]
 use crate::plan::csv::CsvFile;
-use crate::plan::iceberg_table::IcebergTable;
-use crate::plan::job::{JobRequest, NamedObject, TableLocation};
+use crate::plan::job::{NamedObject, TableLocation};
+use crate::plan::job_plan::PlanRequest;
+use crate::plan::physical_plan::ParquetMetadataCatalog;
 use crate::plan::refusal::bad_input;
 #[cfg(feature = "csv")]
 use crate::plan::refusal::refused;
@@ -26,16 +27,22 @@ fn object_ids(table: &str, objects: usize) -> Vec<String> {
     }
 }
 
-/// The tables of `request`, their objects `files` in the tables' order, each table's columns
+/// What the footers of `files`, all of table `table`'s, say of its columns, for a host to keep as
+/// long as the files ([`PlanRequest::statistics`]). `None` if they are not Parquet.
+pub fn table_statistics(table: &str, files: &[TableFile]) -> Option<Arc<ParquetMetadataCatalog>> {
+    let footers: Vec<&Plan> = files.iter().map(TableFile::footer).collect::<Option<_>>()?;
+    let ids = object_ids(table, footers.len());
+    let objects: Vec<_> = ids.iter().map(String::as_str).zip(footers).collect();
+    Some(Arc::new(ParquetMetadataCatalog::from_footers(&objects)))
+}
+
+/// The tables of `host`'s job, their objects its files in the tables' order, each table's columns
 /// read as it types them, before any table step's. An Iceberg table's objects are the data files
 /// of its own of `iceberg`, which are in the tables' order too.
-pub(super) fn job_tables(
-    request: &JobRequest,
-    files: &[TableFile],
-    iceberg: &[IcebergTable],
-) -> WcolResult<Sources> {
+pub(super) fn job_tables(host: &PlanRequest) -> WcolResult<Sources> {
+    let request = &host.job.request;
     let mut sources = Sources::default();
-    let (mut rest, mut iceberg) = (files, iceberg.iter());
+    let (mut rest, mut iceberg) = (host.files.as_slice(), host.iceberg.iter());
     let mut take = |files: usize| {
         let (own, after) = rest
             .split_at_checked(files)
@@ -43,7 +50,7 @@ pub(super) fn job_tables(
         rest = after;
         WcolResult::Ok(own)
     };
-    for source in request.sources() {
+    for (at, source) in request.sources().iter().enumerate() {
         let table = &source.table;
         let read = match &source.location {
             TableLocation::Objects(objects) => typed_files(source, take(objects.len())?)?,
@@ -60,12 +67,26 @@ pub(super) fn job_tables(
             }
         };
         let ids = object_ids(table, read.len());
-        sources.add_own(table, ids.into_iter().zip(read).collect());
+        // They are of physical types alone, which typing a column leaves as it is.
+        let statistics = host.statistics.get(at).cloned().flatten();
+        if statistics
+            .as_ref()
+            .is_some_and(|known| !are_of(known, &read))
+        {
+            return Err(format!("statistics of other files than table {table} has").into());
+        }
+        sources.add_own(table, ids.into_iter().zip(read).collect(), statistics);
     }
     if !rest.is_empty() || iceberg.next().is_some() {
         return Err("more files or Iceberg tables than the job has".into());
     }
     Ok(sources)
+}
+
+/// Whether `known` may be the statistics of `files`: it is of as many, each of as many rows.
+fn are_of(known: &ParquetMetadataCatalog, files: &[TableFile]) -> bool {
+    let rows = known.objects.iter().map(|object| object.rows);
+    rows.eq(files.iter().map(TableFile::rows))
 }
 
 /// `files`, all of `source`'s, with each column it types read as its type.

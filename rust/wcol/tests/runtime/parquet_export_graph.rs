@@ -60,6 +60,7 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         files: vec![TableFile::Parquet(duckdb_footer())],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: Some(2),
     };

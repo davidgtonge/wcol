@@ -110,6 +110,7 @@ fn export_request(
         files: vec![table_file(source, file)?],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     })

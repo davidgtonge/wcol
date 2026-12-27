@@ -31,7 +31,7 @@ fn plan(sql: &str, footer: Plan, cross_slot: CrossSlot) -> WcolResult<ExecutionP
 fn hits(footer: Plan) -> Sources {
     let file = TableFile::Parquet(Arc::new(footer));
     let mut sources = Sources::default();
-    sources.add_own("hits", vec![("hits".into(), file)]);
+    sources.add_own("hits", vec![("hits".into(), file)], None);
     sources
 }
 
@@ -118,8 +118,8 @@ fn each_sides_scans_read_their_tables_objects_and_claim_apart() {
     let (query, written) = inline(&written, &[]).unwrap();
     let file = |footer| TableFile::Parquet(Arc::new(footer));
     let mut sources = Sources::default();
-    sources.add_own("first", vec![("first".into(), file(tiny()))]);
-    sources.add_own("hits", vec![("hits".into(), file(large()))]);
+    sources.add_own("first", vec![("first".into(), file(tiny()))], None);
+    sources.add_own("hits", vec![("hits".into(), file(large()))], None);
     let config = PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
         max_nodes: 4,

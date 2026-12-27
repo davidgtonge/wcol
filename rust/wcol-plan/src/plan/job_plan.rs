@@ -189,6 +189,28 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     Ok(plan)
 }
 
+/// The columns that [`plan_rows`] of `host`'s JSON job ends with, by planning alone: as one graph,
+/// though it may run as two. `None` where a subquery runs before the rest can be planned.
+#[cfg(feature = "native")]
+pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>>> {
+    let job = &host.job;
+    let JobRequest::Json { sql, .. } = &job.request else {
+        return Err("only a JSON job's answer has columns".into());
+    };
+    let batch_rows = host.batch_rows;
+    let config = job_config(host)?;
+    let mut sources = job_tables(&job.request, &host.files, &host.iceberg)?;
+    let sql = job.written(sql);
+    match next_graph(sql, &mut sources, &[], batch_rows, &config, None)? {
+        Next::Subquery(..) => Ok(None),
+        Next::OneRow(_, columns) => Ok(Some(columns)),
+        Next::Query(planned) => Ok(Some(planned.place(batch_rows, &config)?.2)),
+        Next::Pick(..) | Next::Groups(..) | Next::ReadBack(..) => {
+            Err("a query planned as one graph runs as two".into())
+        }
+    }
+}
+
 /// The next graph of [`plan_next`], a JSON job's last with a root that sends row frames.
 fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     let &PlanRequest {

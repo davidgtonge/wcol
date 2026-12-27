@@ -512,3 +512,43 @@ fn text_counted_past_4_gib_does_not_wrap() {
     let selected = OwnedWcolBatch::text_bytes(&view, Some(&but_one));
     assert_eq!(selected, counted((2 * 4096) << 20));
 }
+
+/// Every kind of column must hold a value and a presence for each row, no rows included: a
+/// batch of none used to take columns that had some, and a number's nulls were not counted.
+#[test]
+fn a_row_count_its_columns_do_not_hold_is_refused() {
+    let dictionary = || DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::int64(&[5]),
+    };
+    // A column of `values` rows and `nulls` presences.
+    type Push = fn(&mut OwnedWcolBatch, usize, usize, DictionaryValues);
+    let kinds: [Push; 4] = [
+        |batch, values, nulls, _| batch.push_i64_column(0, vec![0; values], vec![1; nulls]),
+        |batch, values, nulls, _| batch.push_f64_column(0, vec![0.0; values], vec![1; nulls]),
+        |batch, values, nulls, _| {
+            batch.push_utf8_column(0, vec![0; values + 1], Vec::new(), vec![1; nulls])
+        },
+        |batch, values, nulls, dictionary| {
+            batch.push_dict_id_column(0, vec![0; values], vec![1; nulls], dictionary)
+        },
+    ];
+    for push in kinds {
+        for (values, nulls, rows, aligned) in [
+            (2, 2, 2, true),
+            (0, 0, 0, true),
+            (2, 2, 0, false),
+            (2, 0, 2, false),
+            (2, 1, 2, false),
+            (1, 2, 2, false),
+            (2, 2, 1, false),
+        ] {
+            let mut batch = OwnedWcolBatch::empty();
+            push(&mut batch, values, nulls, dictionary());
+            let set = batch.set_row_count(rows);
+            assert_eq!(set.is_ok(), aligned, "{values} {nulls} {rows}");
+            assert_eq!(batch.row_count(), if aligned { rows } else { 0 });
+        }
+    }
+}

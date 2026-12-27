@@ -32,8 +32,11 @@ datafusion-catalog = { version = "56", default-features = false }
 datafusion-common = { version = "56", default-features = false }
 datafusion-execution = { version = "56", default-features = false }
 datafusion-expr = { version = "56", default-features = false }
+datafusion-functions = { version = "56", default-features = false, features = ["datetime_expressions", "regex_expressions", "unicode_expressions"] }
+datafusion-functions-aggregate = { version = "56", default-features = false }
+datafusion-optimizer = { version = "56", default-features = false }
 datafusion-physical-plan = { version = "56", default-features = false }
 
 [dev-dependencies]
-datafusion = { version = "56", default-features = false, features = ["sql"] }
+datafusion = { version = "56", default-features = false, features = ["sql", "datetime_expressions", "regex_expressions", "unicode_expressions", "string_expressions"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

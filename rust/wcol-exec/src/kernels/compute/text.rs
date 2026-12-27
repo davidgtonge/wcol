@@ -385,7 +385,7 @@ impl Text {
                 let from = dictionary.id();
                 let entries = dictionary.as_entries();
                 let derived = |dictionary| DictionaryValues {
-                    scope: from.0,
+                    scope: from.scope,
                     column,
                     entries: dictionary,
                 };

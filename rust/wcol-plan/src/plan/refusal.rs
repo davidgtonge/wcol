@@ -22,6 +22,8 @@ pub enum Refusal {
     ScanTask(ScanTaskError),
     /// The reducer cannot run the job's aggregate.
     Reducer(Unsupported),
+    /// The job turned spill off, and a reducer runs only where it may spill.
+    GroupsMayNotSpill,
     /// The finaliser cannot read the job's partials.
     Finaliser(Unsupported),
 }
@@ -67,6 +69,9 @@ impl core::fmt::Display for Refusal {
                 }
             },
             Self::ScanTask(why) => write!(f, "{why}"),
+            Self::GroupsMayNotSpill => f.write_str(
+                "groupSpill is false, and WCOL groups on reducers only where they may spill",
+            ),
             Self::Reducer(why) | Self::Finaliser(why) => write!(f, "{why}"),
         }
     }

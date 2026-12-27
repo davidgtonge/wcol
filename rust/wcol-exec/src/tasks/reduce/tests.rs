@@ -16,8 +16,11 @@ use wcol_data::error::{ErrorClass, WcolError};
 use crate::program::error::tests::{assert_refuses_damage, changed};
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
+use crate::program::Cursor;
 use crate::stream_pool::{PoolPorts, StreamPoolSession, STEP_FAILED};
-use crate::tasks::reduce::program::{decode_hash_reducer_program, HashReducerProgram, SpillTarget};
+use crate::tasks::reduce::program::{
+    decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
+};
 use crate::testutil::{
     self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
     SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
@@ -44,7 +47,7 @@ fn program(run: Run) -> Vec<u8> {
         fetch: run.fetch,
         cut: run.rank.map_or(Cut::None, |rank| Cut::Rank(rank as usize)),
         ties: Vec::new(),
-        spill: Some((SpillTarget::Bytes(run.spill), 2)),
+        spill: (SpillTarget::Bytes(run.spill), 2),
         emit_aggregates: None,
         having: None,
     };
@@ -99,6 +102,19 @@ fn a_damaged_reducer_program_is_refused() {
     }
 }
 
+/// A body another version laid out is refused, not read as this one's.
+#[test]
+fn a_program_of_another_version_is_refused() {
+    let bytes = program(RESIDENT);
+    let (_, mut planned) = plan_operator(&bytes).unwrap();
+    let planned = decode_hash_reducer_program(&mut planned).unwrap();
+    let mut body = Vec::new();
+    encode_hash_reducer_body(&planned, &mut body);
+    body[0] += 1;
+    let refused = decode_hash_reducer_program(&mut Cursor::new(&body)).unwrap_err();
+    assert!(refused.to_string().contains("version 2"), "{refused}");
+}
+
 /// A spill target encodes at one length, sized or not, so a program its host sizes is as long
 /// as its planned one; a reducer whose host did not size its table does not open.
 #[test]
@@ -107,7 +123,7 @@ fn a_spill_target_keeps_its_length_and_an_host_sharereducer_does_not_open() {
     let with = |target| {
         let (_, mut body) = plan_operator(&planned).unwrap();
         let mut reducer = decode_hash_reducer_program(&mut body).unwrap();
-        reducer.spill = Some((target, 2));
+        reducer.spill = (target, 2);
         super::encode_program(&reducer)
     };
     let (sized, host_share) = (
@@ -117,7 +133,7 @@ fn a_spill_target_keeps_its_length_and_an_host_sharereducer_does_not_open() {
     assert_eq!(sized.len(), host_share.len());
     let (_, mut body) = plan_operator(&host_share).unwrap();
     let decoded = decode_hash_reducer_program(&mut body).unwrap();
-    assert_eq!(decoded.spill, Some((SpillTarget::HostShare, 2)));
+    assert_eq!(decoded.spill, (SpillTarget::HostShare, 2));
     let parts = RunParts::Equal(RUN_PART_BYTES);
     let open = StreamPoolSession::open_graph(
         &host_share,

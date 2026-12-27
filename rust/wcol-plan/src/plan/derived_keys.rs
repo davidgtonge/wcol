@@ -1,7 +1,8 @@
 //! Group keys that the other keys decide: left out of the group key, and computed for each
 //! group once its values are final ([`GroupValue`]).
 
-use wcol_exec::program::compute::{ArithOp, ColumnExpr, Computed, Type, Value};
+use wcol_data::catalog::PhysicalType;
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type, Value};
 use wcol_exec::program::types::{GroupValue, Operand, SortKey, SortTarget};
 use wcol_predicate::Predicate;
 
@@ -107,6 +108,17 @@ fn decided(
         ColumnExpr::Constant(Value::Int(value)) => Some(value),
         _ => None,
     };
+    // An integer cast to a BIGINT is the same integer.
+    let uncast = |id: u32| match expr(id) {
+        Some(&ColumnExpr::Cast {
+            column,
+            to: CastTo::Int64,
+        }) => match ranged.physical(column) {
+            Some(PhysicalType::Int32 | PhysicalType::Int64) => column,
+            _ => id,
+        },
+        _ => id,
+    };
     match *expr(id)? {
         ColumnExpr::Constant(Value::Int(value)) => Some(GroupValue::Constant(value)),
         ColumnExpr::Arith {
@@ -121,6 +133,7 @@ fn decided(
                 (_, None, Some(k)) => (left, k.checked_neg()?),
                 _ => return None,
             };
+            let column = uncast(column);
             let proven = ranged.leaf(id).and_then(|leaf| leaf.min_i64);
             let derived = matches!(
                 expr(column),
@@ -169,7 +182,6 @@ mod tests {
     use crate::plan::physical_plan::LeafStats;
     use crate::plan::sql_parser::{break_ties_at_limit, parse_query, plan_query, Column, Numbers};
     use wcol_data::catalog::ColumnKind;
-    use wcol_data::catalog::PhysicalType;
     use wcol_exec::program::types::KeyOrder;
 
     /// `ClientIP` (an INT32 of `ip`'s range) and `URL`, planned as a query is.
@@ -228,6 +240,13 @@ mod tests {
         assert_eq!(sources(&output), vec![key(0), at(1), at(2), at(0)]);
         let (column, by) = (SortTarget::Column, SortTarget::Aggregate);
         assert_eq!(targets(&plan), vec![by(0), column(0)]);
+        // Added to in 64 bits, as DataFusion does.
+        let wide = "SELECT ClientIP, CAST(ClientIP AS BIGINT) - 1, COUNT(*) FROM hits \
+                    GROUP BY ClientIP, CAST(ClientIP AS BIGINT) - 1";
+        let (plan, _) = derived(wide, Some((i64::from(i32::MIN), 5)));
+        assert_eq!(plan.aggregate().unwrap().group_by, vec![0]);
+        assert_eq!(plan.aggregate().unwrap().computed, vec![plus(-1)]);
+        assert!(plan.computed.is_empty(), "{:?}", plan.computed);
         // Ordered by a derived key, the groups order by the key it adds to, which a reducer
         // ranks by, and once by it.
         let sql = "SELECT ClientIP - 1, ClientIP, COUNT(*) AS c FROM hits \

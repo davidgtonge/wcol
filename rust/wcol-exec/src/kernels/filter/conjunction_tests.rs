@@ -1,5 +1,5 @@
 use super::*;
-use crate::testutil::heap::heap_of;
+use crate::testutil::heap_of;
 use wcol_data::catalog::{ColumnKind, PhysicalType};
 use wcol_data::{DictEntries, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};

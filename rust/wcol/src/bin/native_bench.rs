@@ -5,7 +5,7 @@
 //! ```text
 //! cargo run --release -p wcol --features native,alloc-track-native --bin native_bench -- \
 //!     data/hits_subset_500k.parquet --runs 3 --nodes 1 [--threads 4] [--io 2] \
-//!     [--hints '{"hashReducers": 4}'] [--memory BYTES] [--reread-footer]
+//!     [--hints '{"hashReducers": 4}'] [--memory BYTES] [--reread-footer] [--instructions]
 //! ```
 //! `--threads N` runs the threaded executor on N workers, its reads and spill ops on `--io`
 //! I/O threads (the executor's default without it); without `--threads`, or with 0, the
@@ -15,6 +15,8 @@
 //! The process reads and parses the file's footer once and keeps it for every run, as a
 //! long-lived host does; with `--reread-footer` every run reads and parses it again, as a
 //! process started for each run would.
+//! With `--instructions` each query has its counted run and no timed one, and every zeroed
+//! allocation is cleared ([`alloc_track::clear_zeroed`]): the speed gate's run under cachegrind.
 //! Queries come on stdin, one `{"name": …, "sql": …}` a line, and each prints one JSON line:
 //! its answer, the refusal, or the error that stopped it.
 //!
@@ -102,6 +104,8 @@ struct Args {
     hints: PlannerHints,
     budget: Option<u64>,
     reread_footer: bool,
+    /// The process's instructions are counted: no timed runs.
+    instructions: bool,
 }
 
 impl Args {
@@ -124,6 +128,7 @@ fn parse_args() -> Result<Args, String> {
     let mut hints = PlannerHints::default();
     let mut budget = None;
     let mut reread_footer = false;
+    let mut instructions = false;
     let number = |value: Option<String>, flag: &str| {
         value
             .and_then(|v| v.parse().ok())
@@ -140,6 +145,7 @@ fn parse_args() -> Result<Args, String> {
             "--io" => io = Some(number(args.next(), "--io")?),
             "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
             "--reread-footer" => reread_footer = true,
+            "--instructions" => instructions = true,
             "--hints" => {
                 let given: Map<String, Value> = args
                     .next()
@@ -156,7 +162,7 @@ fn parse_args() -> Result<Args, String> {
     }
     let path = path.ok_or(
         "usage: native_bench <file.parquet> [--runs N] [--nodes N] [--threads N] [--io N] \
-         [--hints JSON] [--memory BYTES] [--reread-footer]",
+         [--hints JSON] [--memory BYTES] [--reread-footer] [--instructions]",
     )?;
     let executor = match workers {
         0 => Executor::Single(Order::Tiers),
@@ -170,7 +176,7 @@ fn parse_args() -> Result<Args, String> {
     };
     Ok(Args {
         path,
-        runs,
+        runs: if instructions { 0 } else { runs },
         nodes,
         executor,
         hints: PlannerHints {
@@ -180,6 +186,7 @@ fn parse_args() -> Result<Args, String> {
         },
         budget,
         reread_footer,
+        instructions,
     })
 }
 
@@ -189,6 +196,9 @@ fn main() {
         std::process::exit(2);
     });
     alloc_track::fit_pages(args.budget);
+    if args.instructions {
+        alloc_track::clear_zeroed();
+    }
     let file = File::open(&args.path).unwrap_or_else(|err| {
         eprintln!("{}: {err}", args.path);
         std::process::exit(2);

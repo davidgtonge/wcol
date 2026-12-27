@@ -291,6 +291,20 @@ pub struct Exported {
     pub tasks: usize,
 }
 
+/// An export all of whose files are whole, and that has yet to get its target's name.
+pub(crate) struct Whole {
+    to: Unfinished,
+    exported: Exported,
+}
+
+impl Whole {
+    /// Give it the name ([`Unfinished::finish`]).
+    pub fn name(self) -> WcolResult<Exported> {
+        self.to.finish()?;
+        Ok(self.exported)
+    }
+}
+
 /// Run `job`, which `request` planned of a [`parquet_job`], over `sources` on `executor`, each
 /// graph within `budget` (none: no limit), and write its rows to `to`, which then has its
 /// target's name. If it fails, nothing is left of it.
@@ -302,6 +316,18 @@ pub fn run_export(
     budget: Option<u64>,
     to: Unfinished,
 ) -> WcolResult<Exported> {
+    write_export(sources, request, job, executor, budget, to)?.name()
+}
+
+/// [`run_export`], but for its target's name.
+pub(crate) fn write_export(
+    sources: &[Source],
+    request: &PlanRequest,
+    job: &JobPlan,
+    executor: Executor,
+    budget: Option<u64>,
+    to: Unfinished,
+) -> WcolResult<Whole> {
     let steps = run_steps(
         job,
         |steps| plan_next(request, steps),
@@ -357,10 +383,10 @@ pub fn run_export(
             })
             .try_fold(Written::default(), |all, one| WcolResult::Ok(all.and(one?)))?,
     };
-    to.finish()?;
     let ran: usize = steps.graphs.iter().map(|graph| graph.kinds.len()).sum();
-    Ok(Exported {
-        written,
-        tasks: ran + tasks.len(),
+    let tasks = ran + tasks.len();
+    Ok(Whole {
+        to,
+        exported: Exported { written, tasks },
     })
 }

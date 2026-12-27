@@ -16,6 +16,7 @@ pub mod text;
 
 pub use batch::{
     evaluate_conjunction, retain_text_by, scratch_for, CompiledPredicate, DictScratch, Filter,
+    Tested,
 };
 pub use compile::{compile, in_bytes, in_value_bytes};
 pub use float::FloatPred;

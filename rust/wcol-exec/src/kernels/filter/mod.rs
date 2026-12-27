@@ -5,7 +5,7 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::WcolResult;
 use wcol_data::mask::{clear_tail, is_zero, words_for};
 use wcol_data::WcolBatch;
-use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate};
+use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate, Tested};
 
 use crate::kernels::compute::{Regex, REGEX_BYTES};
 
@@ -52,7 +52,7 @@ impl BatchFilter {
                     column: *column,
                     regex: Regex::new(pattern)?,
                     negated: *negated,
-                    scratch: DictScratch::default(),
+                    tested: Tested::default(),
                 }),
                 _ => {}
             }
@@ -147,13 +147,13 @@ struct Matching {
     regex: Regex,
     negated: bool,
     /// Whether each entry of the dictionary last tested matches.
-    scratch: DictScratch,
+    tested: Tested<Option<bool>>,
 }
 
 impl Matching {
     fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> WcolResult<()> {
         let (regex, negated) = (&mut self.regex, self.negated);
-        wcol_predicate::retain_text_by(&mut self.scratch, batch, self.column, mask, |text| {
+        wcol_predicate::retain_text_by(&mut self.tested, batch, self.column, mask, |text| {
             regex.is_match(text) != negated
         })
     }

@@ -7,6 +7,8 @@ use rustc_hash::FxHashSet;
 
 use crate::spec::CmpOp;
 
+/// `negated` is applied in [`test_bytes`] and the kernels here, and nowhere else. A case each for
+/// `NOT IN` and `NOT LIKE` cost ClickBench's Q27 1.2% more instructions (arm64, 2026-12-27).
 #[derive(Clone, Debug)]
 pub enum TextPred {
     Never,
@@ -299,6 +301,8 @@ fn match_segments(segments: &[Segment], text: &[u8]) -> bool {
 
 /// End of `segment` matched at byte `at`, if it matches there.
 fn segment_at(segment: &Segment, text: &[u8], mut at: usize) -> Option<usize> {
+    #[cfg(test)]
+    tests::TRIED.set(tests::TRIED.get() + 1);
     for token in &segment.tokens {
         match token {
             Token::Literal(bytes) => {
@@ -502,34 +506,49 @@ mod tests {
             }
         }
         // Every case is among them: a new one fails to compile here until it is added.
+        let of_list = |list: &TextList| match list {
+            TextList::Small(_) => 0,
+            TextList::Set(_) => 1,
+        };
+        let of_matcher = |matcher: &LikeMatcher| match matcher {
+            LikeMatcher::Any => 0,
+            LikeMatcher::Exact(_) => 1,
+            LikeMatcher::Prefix(_) => 2,
+            LikeMatcher::Suffix(_) => 3,
+            LikeMatcher::Contains(_) => 4,
+            LikeMatcher::Segments(_) => 5,
+        };
         let case = |pred: &TextPred| match pred {
             TextPred::Never => 0,
             TextPred::Eq(_) => 1,
             TextPred::Ne(_) => 2,
-            TextPred::In { list, .. } => match list {
-                TextList::Small(_) => 3,
-                TextList::Set(_) => 4,
-            },
-            TextPred::Like { matcher, .. } => match matcher {
-                LikeMatcher::Any => 5,
-                LikeMatcher::Exact(_) => 6,
-                LikeMatcher::Prefix(_) => 7,
-                LikeMatcher::Suffix(_) => 8,
-                LikeMatcher::Contains(_) => 9,
-                LikeMatcher::Segments(_) => 10,
-            },
+            TextPred::In { list, negated } => 3 + of_list(list) + 2 * usize::from(*negated),
+            TextPred::Like { matcher, negated } => {
+                7 + of_matcher(matcher) + 6 * usize::from(*negated)
+            }
         };
         let mut cases: Vec<usize> = preds.iter().map(case).collect();
         cases.sort_unstable();
         cases.dedup();
-        assert_eq!(cases, (0..11).collect::<Vec<_>>());
+        assert_eq!(cases, (0..19).collect::<Vec<_>>());
     }
 
+    std::thread_local! {
+        /// The places of a text at which [`segment_at`] tried a segment, on this thread.
+        pub(super) static TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A pattern tries each place of the text once, and once more for each segment it finds: no
+    /// segment is tried again behind the one after it, which would cost the text's length to the
+    /// power of the segments.
     #[test]
     fn many_wildcards_stay_linear() {
-        let text = "a".repeat(20_000);
-        let start = std::time::Instant::now();
-        assert!(!like("%a%a%a%a%a%a%a%a%q%", &text));
-        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+        let text = "a".repeat(200);
+        for pattern in ["%a%a%a%q%", "%a%a%a_q%", "%_a%_a%_a%_q%", "a%_a%_a%q"] {
+            TRIED.set(0);
+            assert!(!like(pattern, &text));
+            let most = text.len() + pattern.split('%').count();
+            assert!(TRIED.get() <= most, "{pattern}: {} tries", TRIED.get());
+        }
     }
 }

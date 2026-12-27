@@ -62,9 +62,10 @@ fn predicate_rank(filter: &Filter) -> u8 {
     match &filter.pred {
         CompiledPredicate::Text(TextPred::Like { .. }) => 2,
         CompiledPredicate::Text(_) => 1,
-        CompiledPredicate::Int { .. }
-        | CompiledPredicate::Float { .. }
-        | CompiledPredicate::Null { .. } => 0,
+        CompiledPredicate::Int(_)
+        | CompiledPredicate::Float(_)
+        | CompiledPredicate::Null
+        | CompiledPredicate::NotNull => 0,
     }
 }
 
@@ -82,13 +83,11 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
                 Some(float_filter(
                     *column,
                     float_pred::compile_compare(*op, value)?,
-                    false,
                 ))
             } else {
                 Some(int_filter(
                     *column,
                     int_pred::compile_compare(*op, value)?,
-                    false,
                     meta.physical,
                 ))
             }
@@ -111,14 +110,12 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
             } else if meta.is_float() {
                 Some(float_filter(
                     *column,
-                    float_pred::compile_in(values),
-                    *negated,
+                    float_pred::compile_in(values, *negated),
                 ))
             } else {
                 Some(int_filter(
                     *column,
-                    int_pred::compile_in(values),
-                    *negated,
+                    int_pred::compile_in(values, *negated),
                     meta.physical,
                 ))
             }
@@ -137,7 +134,10 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
             columns.get(*column as usize)?;
             Some(Filter {
                 column: *column,
-                pred: CompiledPredicate::Null { negated: *negated },
+                pred: match negated {
+                    true => CompiledPredicate::NotNull,
+                    false => CompiledPredicate::Null,
+                },
             })
         }
         // A kernel tests one column: an OR's caller filters by each branch and joins their rows.
@@ -146,7 +146,7 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
     }
 }
 
-fn int_filter(column: u32, pred: IntPred, negated: bool, physical: PhysicalType) -> Filter {
+fn int_filter(column: u32, pred: IntPred, physical: PhysicalType) -> Filter {
     let pred = if physical == PhysicalType::Int32 {
         pred.narrow_i32()
     } else {
@@ -154,14 +154,14 @@ fn int_filter(column: u32, pred: IntPred, negated: bool, physical: PhysicalType)
     };
     Filter {
         column,
-        pred: CompiledPredicate::Int { pred, negated },
+        pred: CompiledPredicate::Int(pred),
     }
 }
 
-fn float_filter(column: u32, pred: float_pred::FloatPred, negated: bool) -> Filter {
+fn float_filter(column: u32, pred: float_pred::FloatPred) -> Filter {
     Filter {
         column,
-        pred: CompiledPredicate::Float { pred, negated },
+        pred: CompiledPredicate::Float(pred),
     }
 }
 
@@ -194,25 +194,10 @@ fn intersect_filters(a: &Filter, b: &Filter) -> Option<Filter> {
         return None;
     }
     match (&a.pred, &b.pred) {
-        (
-            CompiledPredicate::Int {
-                pred: left,
-                negated: false,
-            },
-            CompiledPredicate::Int {
-                pred: right,
-                negated: false,
-            },
-        ) => {
-            let pred = int_pred::intersect(left, right)?;
-            Some(Filter {
-                column: a.column,
-                pred: CompiledPredicate::Int {
-                    pred,
-                    negated: false,
-                },
-            })
-        }
+        (CompiledPredicate::Int(left), CompiledPredicate::Int(right)) => Some(Filter {
+            column: a.column,
+            pred: CompiledPredicate::Int(int_pred::intersect(left, right)?),
+        }),
         _ => None,
     }
 }

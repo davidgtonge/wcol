@@ -11,7 +11,7 @@ use std::mem::size_of;
 use wcol_parquet::schedule::Op;
 use wcol_parquet::{footer_budgets, reservation, Action, Budgets, Event, Scanner};
 
-use super::claims::{more, Claims, More};
+use super::claims::{Claims, More};
 use super::scan_memory::ScanMemory;
 
 use crate::program::row_id::row_position;
@@ -62,10 +62,8 @@ pub struct ParquetScan {
     scanner: Scanner,
     /// Each footer column's catalog name, for errors.
     names: Vec<String>,
-    /// Row groups at hand and not yet given to the scanner, by footer index: the source's
-    /// own, or those of units claimed.
-    ready: VecDeque<usize>,
-    claims: Option<Claims>,
+    /// The row groups it gives the scanner, by footer index.
+    claims: Claims,
     /// The room the scanner asked to fill, while unanswered.
     asked: Option<usize>,
     /// The row groups of the last answer, which its event borrows.
@@ -137,12 +135,11 @@ impl ParquetScan {
         let batch_rows = program.batch_rows as usize;
         let footer = program.footer()?;
         let config = scan_config(scan, footer.columns.len(), batch_rows);
-        let (ready, claims) = if source.claim_units.is_empty() {
-            ((0..footer.row_groups.len()).collect(), None)
-        } else {
-            let claims = Claims::new(&source.claim_units, &of_one_object(&footer.row_groups)?)?;
-            (VecDeque::new(), Some(claims))
-        };
+        if !source.claim_units.is_empty() && !of_one_object(&footer.row_groups) {
+            return Err("a scan of several objects claims units".into());
+        }
+        let row_groups = footer.row_groups.iter().map(|at| at.row_group);
+        let claims = Claims::open(&source.claim_units, row_groups)?;
         let row_ids = footer.row_id.map(|column| RowIds {
             column,
             ids: vec![0; batch_rows],
@@ -175,7 +172,6 @@ impl ParquetScan {
         Ok(Self {
             scanner,
             names,
-            ready,
             claims,
             asked: None,
             given: Vec::new(),
@@ -220,8 +216,7 @@ impl ParquetScan {
     /// group on ([`Scanner::bound`]), and pass over unread each row group not yet given to the
     /// scanner whose column's footer bounds it leaves no row of.
     pub fn bound(&mut self, bound: Predicate) {
-        self.skipping.bound = Some(bound.clone());
-        self.skipping.awaiting = false;
+        self.skipping.give(bound.clone());
         self.scanner.bound(bound);
     }
 
@@ -270,14 +265,14 @@ impl ParquetScan {
                 Some(Answer::Give(count)) => {
                     self.asked = None;
                     self.given.clear();
-                    self.given.extend(self.ready.drain(..count));
+                    self.given.extend(self.claims.ready.drain(..count));
                     Event::RowGroups(&self.given)
                 }
                 Some(Answer::NoMore) => {
                     self.asked = None;
                     Event::NoMoreRowGroups
                 }
-                Some(Answer::Claim) => return self.claim(),
+                Some(Answer::Claim) => return Ok(self.claims.ask()),
                 Some(Answer::Hold) | None => Event::Poll,
             },
         };
@@ -312,18 +307,18 @@ impl ParquetScan {
                 Ok(Next::Stepped)
             }
             Action::Wait => {
-                let more = more(self.claims.as_ref());
-                let claiming = matches!(more, More::Claiming(_));
+                let claiming = matches!(self.claims.more, More::Claiming(_));
                 let room = self.asked.map(|room| self.skipping.room(room));
                 let idle = self.finished.is_empty() && self.reads.is_empty();
                 if room == Some(0) && idle && !claiming {
                     // The scanner ended the row group it had queued with no bound from it, so
                     // the scan reads on as one without bounds.
-                    self.skipping.awaiting = false;
+                    self.skipping.stop_waiting();
                     return Ok(Next::Stepped);
                 }
                 let answerable = room.is_some_and(|room| {
-                    room > 0 && answer(room, self.ready.len(), more) != Answer::Hold
+                    room > 0
+                        && answer(room, self.claims.ready.len(), self.claims.more) != Answer::Hold
                 });
                 if !self.finished.is_empty() || answerable {
                     Ok(Next::Stepped)
@@ -373,7 +368,7 @@ impl ParquetScan {
     fn answer(&self) -> Option<Answer> {
         match self.skipping.room(self.asked?) {
             0 => Some(Answer::Hold),
-            room => Some(answer(room, self.ready.len(), more(self.claims.as_ref()))),
+            room => Some(answer(room, self.claims.ready.len(), self.claims.more)),
         }
     }
 
@@ -382,14 +377,9 @@ impl ParquetScan {
     fn answer_bounded(&mut self) -> Option<Answer> {
         if self.asked.is_some() {
             let skipping = &self.skipping;
-            self.ready.retain(|&g| !skipping.excludes(g));
+            self.claims.ready.retain(|&g| !skipping.excludes(g));
         }
         self.answer()
-    }
-
-    fn claim(&mut self) -> WcolResult<Next<'static>> {
-        let claims = self.claims.as_mut().ok_or("a claim without claims")?;
-        Ok(claims.ask())
     }
 
     /// Where the host writes read `ticket`'s next bytes: the rest of the read's own buffer, so
@@ -462,21 +452,13 @@ impl ParquetScan {
 
     /// The host's answer to claim `ticket`: a unit's id, or [`NO_UNIT`], in 4 bytes.
     pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<()> {
-        let claims = self
-            .claims
-            .as_mut()
-            .ok_or("a claim answer without claims")?;
-        self.ready.extend(claims.answer(ticket, bytes)?);
-        Ok(())
+        self.claims.answer(ticket, bytes)
     }
 }
 
-/// The numbers of `row_groups` in the one object they are in, as claim units name them.
-fn of_one_object(row_groups: &[RowGroupAt]) -> WcolResult<Vec<u32>> {
-    if (row_groups.windows(2)).any(|two| two[0].source != two[1].source) {
-        return Err("a scan of several objects claims units".into());
-    }
-    Ok(row_groups.iter().map(|at| at.row_group).collect())
+/// Whether `row_groups` are in one object, so that the numbers claim units name them by differ.
+fn of_one_object(row_groups: &[RowGroupAt]) -> bool {
+    (row_groups.windows(2)).all(|two| two[0].source == two[1].source)
 }
 
 /// The rows `ids` names in each of the scan's `row_groups`, ascending: what a filter on the row-id

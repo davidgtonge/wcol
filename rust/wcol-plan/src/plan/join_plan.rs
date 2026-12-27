@@ -26,7 +26,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::NodeId;
-use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair};
+use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair, Sides};
 use wcol_exec::tasks::scan::program::{
     Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram, ScanSource,
 };
@@ -111,11 +111,6 @@ impl Roles {
             build,
             probe: 1 - build,
         }
-    }
-
-    /// The build side then the probe side, as a join's program orders them.
-    fn each(self) -> [usize; 2] {
-        [self.build, self.probe]
     }
 }
 
@@ -255,11 +250,15 @@ impl PlannedJoin<'_> {
     /// the probe side's, and runs `stage`, a scan's program, over the joined rows.
     fn program(&self, roles: Roles, ports: [u32; 2], stage: ScanProgram) -> JoinProgram {
         let split = &self.split;
+        let sent = |at: usize| split.sides[at].renamed.clone();
         JoinProgram {
             kind: join_kind(self.kind),
             build_ports: ports[0],
             probe_ports: ports[1],
-            sides: roles.each().map(|at| split.sides[at].renamed.clone()),
+            sides: Sides {
+                build: sent(roles.build),
+                probe: sent(roles.probe),
+            },
             keys: (split.keys.iter())
                 .map(|key| KeyPair {
                     build: key.sent[roles.build],

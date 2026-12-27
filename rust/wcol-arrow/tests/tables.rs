@@ -526,6 +526,7 @@ fn a_column_of_a_type_wcol_lacks_is_refused_only_if_read() {
         (DataType::Time32(TimeUnit::Second), "Time32 in seconds"),
         (DataType::Duration(TimeUnit::Millisecond), "Duration"),
         (DataType::Decimal128(38, 0), "a decimal of more than 18"),
+        (DataType::Decimal256(10, 2), "a decimal of 256 bits"),
         (numbers, "dictionary of other than text"),
     ] {
         let t = one(vec![batch(vec![
@@ -542,6 +543,15 @@ fn a_column_of_a_type_wcol_lacks_is_refused_only_if_read() {
             assert!(why.as_str().contains(named), "{why}");
         }
     }
+}
+
+#[test]
+fn a_decimal_of_128_bits_keeps_its_values() {
+    let units = PrimitiveArray::<Decimal128Type>::from(vec![150, 250, 350, 450]);
+    let units = units.with_precision_and_scale(10, 2).unwrap();
+    let t = one(vec![batch(vec![("d", Arc::new(units) as ArrayRef)])]).unwrap();
+    let sum = rows(&t, "SELECT SUM(d), MIN(d), MAX(d) FROM t").unwrap();
+    assert_eq!(sum["rows"].to_string(), "[[12.0,1.5,4.5]]");
 }
 
 /// A stream that fails says why, and a table of no rows, or of a name taken, is no surprise.

@@ -253,11 +253,14 @@ fn type_name(field: &ArrowSchema) -> String {
     if field.dictionary().is_some() {
         return "an Arrow dictionary of other than text or bytes".into();
     }
-    let (of, _) = format.split_once(':').unwrap_or((format, ""));
+    let (of, parameters) = format.split_once(':').unwrap_or((format, ""));
     let name = match of {
         "n" => "Null",
         "e" => "Float16",
-        "d" => "a decimal of more than 18 digits, of a scale outside them or not of 128 bits",
+        "d" => match other_width(parameters) {
+            Some(width) => return format!("a decimal of {width} bits in Arrow"),
+            None => "a decimal of more than 18 digits or of a scale outside them",
+        },
         "tdm" => "Date64",
         "tts" => "Time32 in seconds",
         "tDs" | "tDm" | "tDu" | "tDn" => "Duration",
@@ -332,6 +335,13 @@ fn plain(field: &ArrowSchema) -> Option<Typed<Layout>> {
     })
 }
 
+/// The width that a decimal's `parameters` give, as they say it, if it is another than 128 bits,
+/// which is also what Arrow means by none.
+fn other_width(parameters: &str) -> Option<&str> {
+    let width = parameters.splitn(3, ',').nth(2);
+    width.filter(|width| *width != "128")
+}
+
 fn parameterised(format: &str) -> Option<Typed<Layout>> {
     use Physical::{Int32, Int64};
     let (of, parameters) = format.split_once(':').unwrap_or((format, ""));
@@ -360,14 +370,14 @@ fn parameterised(format: &str) -> Option<Typed<Layout>> {
             (wide, Int64, Logical::Timestamp { unit, utc })
         }
         "d" => {
-            let mut parameters = parameters.split(',');
-            let mut next = || parameters.next()?.parse::<u8>().ok();
+            if other_width(parameters).is_some() {
+                return None;
+            }
+            let mut digits = parameters.split(',');
+            let mut next = || digits.next()?.parse::<u8>().ok();
             // The most digits that 64 bits always hold.
             let precision = next().filter(|precision| *precision <= 18)?;
             let scale = next().filter(|scale| *scale <= precision)?;
-            if next().unwrap_or(128) != 128 {
-                return None;
-            }
             (Layout::I128, Int64, Logical::Decimal { precision, scale })
         }
         _ => return None,
@@ -733,3 +743,6 @@ impl Plain for u64 {}
 impl Plain for f32 {}
 impl Plain for f64 {}
 impl Plain for [u8; 16] {}
+
+#[cfg(test)]
+mod tests;

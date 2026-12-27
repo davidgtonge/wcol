@@ -3,7 +3,8 @@
 
 use super::rebuild::read_done;
 use super::Rebuild;
-use crate::{oom, vec_with, Config, Error, Run, Setup};
+use crate::state::{Run, Setup};
+use crate::{oom, vec_with, Config, Error};
 
 /// Spilled blocks kept in memory, in the order written, so by run and offset, each its own
 /// length; the bytes they hold, and those the host granted to keep them and their list, which

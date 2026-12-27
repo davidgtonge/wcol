@@ -2,12 +2,10 @@
 //! taken in turn, checked, decoded a slice at a time and applied to the table.
 
 use crate::spill::Decoded;
+use crate::state::{At, Input, PendingFrame, Receiving, Scratch, Setup};
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus};
 use crate::table::{upsert, Batch, Consumed, GroupTable, Short};
-use crate::{
-    bypass, frame, pack, schema, At, Error, Input, PendingFrame, Receiving, ReduceStats, Reducer,
-    Scratch, Setup,
-};
+use crate::{bypass, frame, pack, schema, Error, ReduceStats, Reducer};
 
 /// A frame came after an output frame carried the passed rows of them all.
 const SENT_EARLY: Error = Error::Internal("a frame was sent before the streams ended");

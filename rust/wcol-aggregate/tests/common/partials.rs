@@ -1,6 +1,6 @@
 //! The reducer's differential oracle: a node's groups as plain values, merged and finalised as the
 //! old engine merged and finalised its partials before the reducer replaced it, and the partial
-//! frames that carry them. Shared by `tests/sim.rs` and `examples/bench.rs`.
+//! frames that carry them. Shared by `tests/sim` and `examples/bench.rs`.
 
 #[path = "hll.rs"]
 pub mod hll;

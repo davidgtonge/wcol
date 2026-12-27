@@ -34,12 +34,13 @@ use crate::check;
 use crate::grow::{answered, ask, give_back, refit};
 use crate::receive::{all_ended, input_stream, receive, Received};
 use crate::spill::{Fold, Parts, Rebuild, Rebuilt, SpillStats, Spills, Split, Target};
+use crate::state::{
+    At, Common, Folded, Input, Last, Phase, RebuildWait, Receiving, Room, Source, Spill, SpillWait,
+    Then,
+};
 use crate::stream::{self, HEADER_BYTES};
 use crate::table::{GroupTable, TableRows};
-use crate::{
-    bypass, frame, spill, Action, At, Common, Error, Event, Folded, Input, Last, Op, OutputFrame,
-    Partial, Phase, RebuildWait, Receiving, Reducer, Room, Source, Spill, SpillWait, Then,
-};
+use crate::{bypass, frame, spill, Action, Error, Event, Op, OutputFrame, Partial, Reducer};
 
 /// The host's answer to the operation a phase waits for. A failure ends the reducer in any.
 #[derive(Clone, Copy)]
@@ -259,7 +260,7 @@ fn action(r: &mut Reducer) -> Action<'_> {
     Action::Output { op, frame }
 }
 
-fn grow(op: Op, growth: &crate::Growth) -> Action<'static> {
+fn grow(op: Op, growth: &crate::state::Growth) -> Action<'static> {
     Action::Grow {
         op,
         extra_bytes: growth.extra,

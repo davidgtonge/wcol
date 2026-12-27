@@ -9,12 +9,13 @@ use crate::machine::table_rows;
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
 use crate::rank;
 use crate::schema::{group_hash, Schema};
+use crate::state::{Folded, Group, Resident, Scratch, Sent, Setup};
 use crate::stream::HEADER_BYTES;
 use crate::table::{
     self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, FoldError, GroupTable,
     Part, Short,
 };
-use crate::{Error, Folded, Group, ReduceStats, Resident, Scratch, Sent, Setup};
+use crate::{Error, ReduceStats};
 
 /// Cut the table's groups, which are whole, to those the output keeps: those a HAVING drops gone,
 /// then a cut to any's first still owed, or a rank's, which sorts no more than it must. They go

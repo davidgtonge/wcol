@@ -215,6 +215,23 @@ fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f
         }
     }
 
+    let (sequence, rows) = sequence(&leaves, &links, on_each)?;
+    if let Some(joined) = joined_in(&sequence, leaves, links) {
+        query.from.source = joined.source;
+    }
+    query.where_ = conjunction(rest);
+    Some(rows)
+}
+
+/// The places of `leaves` in the order that should make the fewest rows, by `links`: from a side
+/// that is a JOIN already, else the pair that makes the fewest, each next leaf the one that makes
+/// the fewest with those before it. With it, the rows it makes; `None` where a leaf is linked to
+/// none of those before it and `on_each` asks that each is.
+fn sequence(
+    leaves: &[Leaf<'_, '_>],
+    links: &[Link<'_>],
+    on_each: bool,
+) -> Option<(Vec<usize>, f64)> {
     // The rows of a join of `rows` rows of the leaves `before` with leaf `at`: `None` where
     // nothing equates the two.
     let joined_rows = |rows: f64, before: &[usize], at: usize| -> Option<f64> {
@@ -253,7 +270,16 @@ fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f
         sequence.push(at);
         rows = joined;
     }
+    Some((sequence, rows))
+}
 
+/// `leaves` joined in the order of `sequence`, each link the ON of the first JOIN that has both
+/// its leaves; `None` of no leaf.
+fn joined_in<'a>(
+    sequence: &[usize],
+    leaves: Vec<Leaf<'a, '_>>,
+    mut links: Vec<Link<'a>>,
+) -> Option<Joined<'a>> {
     let mut leaves: Vec<_> = leaves.into_iter().map(|leaf| Some(leaf.joined)).collect();
     let mut source: Option<Joined<'a>> = None;
     for (count, &at) in sequence.iter().enumerate() {
@@ -281,11 +307,7 @@ fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f
             },
         });
     }
-    if let Some(joined) = source {
-        query.from.source = joined.source;
-    }
-    query.where_ = conjunction(rest);
-    Some(rows)
+    source
 }
 
 /// Whether each of the INNER JOINs at the top of `source` has an ON.

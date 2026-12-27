@@ -3,9 +3,9 @@
 //! a comparison of two holds.
 
 use super::plan::{
-    casts_to_text, exact_number, expr_to_literal, moved, timestamp, Exact, Interval, MICROS_PER_DAY,
+    exact_number, expr_to_literal, moved, timestamp, Exact, Interval, MICROS_PER_DAY,
 };
-use super::{Expr, Ident, PlanError};
+use super::{CastKind, CastType, Expr, PlanError};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use wcol_data::catalog::TimeUnit;
@@ -24,10 +24,10 @@ pub(super) fn joined<'a>(left: &Expr<'a>, right: &Expr<'a>) -> Option<Expr<'a>> 
 }
 
 /// `expr AS to`: itself where it is NULL, or a text cast to text.
-pub(super) fn cast<'a>(expr: Expr<'a>, to: Ident<'a>) -> Expr<'a> {
+pub(super) fn cast<'a>(expr: Expr<'a>, to: CastType<'a>) -> Expr<'a> {
     match expr {
         Expr::Null => expr,
-        Expr::Str(_) if casts_to_text(to) => expr,
+        Expr::Str(_) if to.kind == CastKind::Text => expr,
         _ => Expr::Cast {
             expr: Box::new(expr),
             to,
@@ -38,7 +38,7 @@ pub(super) fn cast<'a>(expr: Expr<'a>, to: Ident<'a>) -> Expr<'a> {
 /// The day `expr` is, counted from 1970-01-01: `DATE '2020-01-02'`, or a text cast to a DATE.
 pub(super) fn date(expr: &Expr<'_>) -> Option<i64> {
     match expr {
-        Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case("date") => match expr.as_ref() {
+        Expr::Cast { expr, to } if to.kind == CastKind::Date => match expr.as_ref() {
             Expr::Str(text) => day(text),
             _ => None,
         },
@@ -52,12 +52,13 @@ pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
     if let Some((from, by)) = moved(expr) {
         return later(from, by, utc);
     }
-    let ty = if utc { "timestamptz" } else { "timestamp" };
     match expr {
-        Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case(ty) => match expr.as_ref() {
-            Expr::Str(text) => Some(timestamp(text, utc)?.read_in(TimeUnit::Micros)),
-            _ => None,
-        },
+        Expr::Cast { expr, to } if to.kind == (CastKind::Timestamp { utc }) => {
+            match expr.as_ref() {
+                Expr::Str(text) => Some(timestamp(text, utc)?.read_in(TimeUnit::Micros)),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -85,7 +86,7 @@ pub(super) fn is_constant(expr: &Expr<'_>) -> bool {
 /// `expr` as a comparison reads it: `TRUE` is 1 and `FALSE` 0, as a BOOLEAN column holds them.
 pub(super) fn operand(expr: Expr<'_>) -> Expr<'_> {
     match &expr {
-        Expr::Cast { expr: value, to } if to.0.eq_ignore_ascii_case("boolean") => match **value {
+        Expr::Cast { expr: value, to } if to.kind == CastKind::Boolean => match **value {
             Expr::Int(value @ (0 | 1)) => Expr::Int(value),
             _ => expr,
         },
@@ -183,7 +184,7 @@ mod tests {
     }
 
     fn date_of(day: &str) -> Expr<'_> {
-        cast(text(day), Ident("DATE"))
+        Expr::cast(text(day), "DATE")
     }
 
     #[test]
@@ -239,7 +240,7 @@ mod tests {
         assert_eq!(joined(&text("a"), &text("%")), Some(text("a%")));
         assert_eq!(joined(&text("a"), &Expr::Null), Some(Expr::Null));
         assert_eq!(joined(&text("a"), &Expr::Int(1)), None);
-        assert_eq!(cast(Expr::Null, Ident("DATE")), Expr::Null);
-        assert_eq!(cast(text("a"), Ident("VARCHAR")), text("a"));
+        assert_eq!(cast(Expr::Null, CastType::named("DATE")), Expr::Null);
+        assert_eq!(cast(text("a"), CastType::named("VARCHAR")), text("a"));
     }
 }

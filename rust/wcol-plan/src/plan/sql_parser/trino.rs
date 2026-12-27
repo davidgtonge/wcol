@@ -8,8 +8,8 @@
 use super::lexer::{Lexer, TokKind};
 use super::walk::{children, children_mut, exprs_mut, size, visit_queries};
 use super::{
-    AggFn, BinOp, Expr, Function, Ident, Join, JoinKind, Names as MadeUp, PlanError, Query,
-    SelectItem, Source, TableShape, Written,
+    AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, Names as MadeUp, PlanError,
+    Query, SelectItem, Source, TableShape, Written,
 };
 use regex::Pattern;
 use std::mem::take;
@@ -153,11 +153,13 @@ impl<'c, 'a> Names<'c, 'a> {
                 func: AggFn::Count, ..
             } => false,
             Expr::Subquery(nested) => self.any_item_may_be(&nested.query, kind),
-            Expr::Cast { to: name, .. } | Expr::Call { name, .. }
-                if kind == Alike::Date && name.0.eq_ignore_ascii_case("date") =>
-            {
-                true
+            Expr::Cast {
+                to: CastType { name, .. },
+                ..
             }
+            | Expr::Call {
+                name: Ident(name), ..
+            } if kind == Alike::Date && name.eq_ignore_ascii_case("date") => true,
             _ => children(expr)
                 .into_iter()
                 .any(|child| self.may_be(child, kind)),
@@ -183,7 +185,7 @@ impl<'c, 'a> Names<'c, 'a> {
                 self.is_only(name.0, Alike::Double)
             }
             Expr::Number(number) => number.is_double(),
-            Expr::Cast { to, .. } => to.0.eq_ignore_ascii_case("double"),
+            Expr::Cast { to, .. } => to.name.eq_ignore_ascii_case("double"),
             Expr::Agg {
                 func: AggFn::Avg, ..
             } => true,
@@ -209,7 +211,7 @@ impl<'c, 'a> Names<'c, 'a> {
             Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
                 self.is_only(name.0, Alike::Date)
             }
-            Expr::Cast { to, .. } => to.0.eq_ignore_ascii_case("date"),
+            Expr::Cast { to, .. } => to.name.eq_ignore_ascii_case("date"),
             Expr::Agg {
                 func: AggFn::Min | AggFn::Max,
                 arg,
@@ -314,7 +316,7 @@ impl<'c, 'a> Names<'c, 'a> {
                 }
                 return self.read_compared(vec![left]);
             }
-            Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case("double") => {
+            Expr::Cast { expr, to } if to.name.eq_ignore_ascii_case("double") => {
                 return match **expr {
                     Expr::Number(_) => Ok(()),
                     _ => self.read(expr),
@@ -354,7 +356,7 @@ impl<'c, 'a> Names<'c, 'a> {
         }
         match expr {
             Expr::Binary { op, left, right } => self.check_binary(*op, left, right)?,
-            Expr::Cast { expr, to } => read_cast(expr, to.0)?,
+            Expr::Cast { expr, to } => read_cast(expr, to.name)?,
             Expr::Call { name, args, .. } => {
                 let name = name.0.to_ascii_lowercase();
                 if let Some(read) = self.read_call(&name, args)? {

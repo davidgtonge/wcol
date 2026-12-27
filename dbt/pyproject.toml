@@ -4,11 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dbt-wcol"
-description = "dbt adapter for WCOL, an analytical SQL engine on Cloudflare"
+description = "dbt adapter for WCOL, an analytical SQL engine over Parquet and CSV files"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dynamic = ["version"]
+# A target on this machine also needs the `wcol` package, which is not on PyPI to be named here.
 dependencies = [
   "boto3>=1.36",
   "dbt-adapters>=1.16,<2",

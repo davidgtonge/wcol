@@ -1,7 +1,7 @@
 """
-What a compiled query reads. WCOL has no catalogue: each job names its tables and their
+What a compiled query reads. WCOL has no catalogue: each query names its tables and their
 files. So a relation renders as its table's name after a comment that says where the table
-is, and the query carries everything needed to build the job's `sources`. Pure: no I/O.
+is, and the query carries everything needed to find its tables. Pure: no I/O.
 """
 
 import json
@@ -20,9 +20,14 @@ class Model:
     identifier: str
 
 
+# What a source's files are in unless it says: the one bucket every deployment has, or a local
+# target's folder.
+DEFAULT_BUCKET = "output"
+
+
 @dataclass(frozen=True)
 class Files:
-    """A declared source of Parquet files."""
+    """Files of one table."""
 
     bucket: str
     keys: Tuple[str, ...]
@@ -72,7 +77,7 @@ def source_location(meta: Any, schema: str, identifier: str) -> Location:
     if not isinstance(keys, list) or not keys or not all(isinstance(key, str) for key in keys):
         raise WcolError(f"{where}: keys must be a list of object keys")
     types = tuple(sorted((meta.get("types") or {}).items()))
-    return Files(meta.get("bucket", "output"), tuple(keys), types)
+    return Files(meta.get("bucket", DEFAULT_BUCKET), tuple(keys), types)
 
 
 def _only(mapping: Mapping[str, Any], fields: set, where: str) -> None:
@@ -104,7 +109,7 @@ def decode(text: str) -> Union[Files, Iceberg, Undeclared]:
 
 
 def table_name(schema: str, identifier: str) -> str:
-    """The name a job gives the table. Schema and all, so that no two relations share one."""
+    """The name a query calls the table by. Schema and all, so that no two relations share one."""
     return f"{schema}.{identifier}"
 
 

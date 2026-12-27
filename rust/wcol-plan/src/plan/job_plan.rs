@@ -31,8 +31,7 @@ use crate::plan::fingerprint_keys::{fingerprint_query, has_row_ids, top_counts};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::iceberg_table::IcebergTable;
 use crate::plan::job::{
-    parse_job, ExportTo, Host, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints,
-    TableLocation,
+    parse_job, ExportTo, Host, Job, JobRequest, ObjectLocation, PlannerHints, TableLocation,
 };
 use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
@@ -139,8 +138,8 @@ fn needs_iceberg(request: &JobRequest) -> bool {
             ..
         }
     );
-    let reads = |source: &NamedObject| matches!(source.location, TableLocation::Iceberg(_));
-    appends || request.sources().iter().any(reads)
+    let mut locations = request.sources().iter().map(|source| &source.location);
+    appends || locations.any(|location| matches!(location, TableLocation::Iceberg(_)))
 }
 
 /// The graph of the job `host` asks for that runs after `steps`, what its step graphs
@@ -167,7 +166,8 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
     };
     let sources = job_tables(&host.job.request, &host.files, &host.iceberg)?;
     let mut tables = Vec::new();
-    for NamedObject { table, .. } in host.job.request.sources() {
+    for source in host.job.request.sources() {
+        let table = &source.table;
         let leaves = sources.table(table)?.files().leaves()?;
         let columns = leaves
             .iter()

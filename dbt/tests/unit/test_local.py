@@ -145,7 +145,7 @@ def test_a_cancelled_engine_starts_no_more_queries(root):
     [
         (Files("lake", ("a.parquet",)), "in the bucket lake"),
         (Iceberg("main", "db", "t"), "does not read"),
-        (Files("output", ("raw/*.csv",)), "raw/\\*.csv"),
+        (Files("output", ("raw/*.csv",)), r"raw[/\\]\*\.csv"),
         (Files("output", ("raw/orders.csv",), (("id", "TIME"),)), "types.id must be"),
     ],
 )

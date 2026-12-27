@@ -239,12 +239,12 @@ impl Select {
             return (!ty.is_floating()).then(|| (format!("{name}({sql})"), ty));
         }
         // Of whole numbers, which DataFusion widens first.
+        let wide = match *func == avg_udaf() {
+            true => DataType::Float64,
+            false => DataType::Int64,
+        };
         let arg = match arg {
-            Expr::Cast(Cast { expr, field })
-                if matches!(field.data_type(), DataType::Int64 | DataType::Float64) =>
-            {
-                expr
-            }
+            Expr::Cast(Cast { expr, field }) if *field.data_type() == wide => expr,
             arg => arg,
         };
         let (sql, ty) = self.value(arg, schema)?;

@@ -197,6 +197,9 @@ async fn what_wcol_may_answer_otherwise_is_not_asked_whole() {
         r"SELECT regexp_replace(s, '\w', 'x') AS k, COUNT(*) FROM t GROUP BY k",
         "SELECT regexp_replace(s, 'a', 'x', 'g') AS k, COUNT(*) FROM t GROUP BY k",
         "SELECT upper(s) AS k, COUNT(*) FROM t GROUP BY k",
+        "SELECT SUM(CAST(n AS DOUBLE)) FROM t",
+        r#"SELECT SUM(CAST("Long" AS DOUBLE)) FROM t"#,
+        "SELECT MIN(CAST(n AS DOUBLE)), COUNT(DISTINCT CAST(n AS DOUBLE)) FROM t",
         "SELECT x, s FROM t ORDER BY x DESC, s, n, \"Long\" LIMIT 5",
         "SELECT s, RANK() OVER (ORDER BY s) FROM t",
     ] {

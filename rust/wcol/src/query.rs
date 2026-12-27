@@ -27,6 +27,8 @@ pub use crate::open_file::{is_elsewhere, Lent, RemoteVersion};
 use crate::open_file::{OpenFile, Place, ToOpen};
 use wcol_host::run_native::{Executor, Source, Threads, IO_PLACES};
 
+pub use rows::Planned;
+
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
 const BATCH_ROWS: u32 = 32_768;
 

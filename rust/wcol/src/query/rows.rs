@@ -1,6 +1,7 @@
 //! A query's answer as typed batches ([`Query::rows`]): the row frames that its last graph's sinks
 //! write, as the types that its columns have.
 
+use std::borrow::Cow;
 use std::io;
 use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
@@ -9,7 +10,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::json::check_time_of_day;
-use wcol_plan::plan::job_plan::{answer_columns, answer_types, plan_rows};
+use wcol_plan::plan::job_plan::{answer_columns, answer_types, plan_rows, JobPlan};
 use wcol_plan::plan::{ExecutionPlan, ResultType};
 
 use super::{Batch, Column, Query, BATCH_ROWS};
@@ -23,16 +24,38 @@ const ANSWER_BYTES: u64 = 4 << 20;
 /// The most of its memory that all of an answer's batches take, as one part of so many.
 const ANSWER_PART: u64 = 8;
 
+/// A query with its first graph planned, which each of its runs starts from.
+pub struct Planned {
+    pub(crate) query: Query,
+    pub(crate) first: JobPlan,
+    columns: Option<Vec<Column>>,
+}
+
+impl Planned {
+    /// The columns of its answer: `None` where a subquery runs before the rest can be planned.
+    pub fn columns(&self) -> Option<&[Column]> {
+        self.columns.as_deref()
+    }
+}
+
 impl Query {
-    /// The columns of its answer, planning it but running none of it: `None` where a subquery
-    /// runs before the rest can be planned. [`Self::rows`] gives those too.
-    pub fn columns(&self) -> WcolResult<Option<Vec<Column>>> {
+    /// Plan it, but run none of it.
+    pub fn planned(self) -> WcolResult<Planned> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
-        let Some(columns) = answer_columns(&request)? else {
-            return Ok(None);
+        let first = plan_rows(&request, &[])?;
+        let columns = match last_graph(&first) {
+            Ok(last) => Some(Cow::Borrowed(&last.columns)),
+            // Its first graph is not its last, and may be a late read's pick.
+            Err(_) => answer_columns(&request)?.map(Cow::Owned),
         };
-        let types = answer_types(&request, &columns)?;
-        Ok(Some(named(&columns, &types)))
+        let typed = |columns: Cow<Vec<ResultColumn>>| {
+            answer_types(&request, &columns).map(|types| named(&columns, &types))
+        };
+        Ok(Planned {
+            columns: columns.map(typed).transpose()?,
+            first,
+            query: self,
+        })
     }
 
     /// Run it on `threads`. `begin` is given the answer's columns, once they are known, and what
@@ -46,12 +69,30 @@ impl Query {
         stop: &AtomicBool,
         begin: impl FnOnce(Vec<Column>) -> WcolResult<To>,
     ) -> WcolResult<()> {
+        self.rows_from(None, threads, stop, begin)
+    }
+
+    /// [`Self::rows`], from its `first` graph if that is planned.
+    pub(crate) fn rows_from<To: Fn(Batch) -> WcolResult<()> + Sync>(
+        &self,
+        first: Option<&JobPlan>,
+        threads: Threads,
+        stop: &AtomicBool,
+        begin: impl FnOnce(Vec<Column>) -> WcolResult<To>,
+    ) -> WcolResult<()> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
         let next = |steps: &[&[u8]]| plan_rows(&request, steps);
         self.run(threads.into(), stop, |on| {
-            let job = next(&[])?;
-            let steps = run_steps(&job, next, |exec, tables| on.run_graph(exec, tables))?;
-            let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
+            let planned;
+            let job = match first {
+                Some(first) => first,
+                None => {
+                    planned = next(&[])?;
+                    &planned
+                }
+            };
+            let steps = run_steps(job, next, |exec, tables| on.run_graph(exec, tables))?;
+            let last = last_graph(steps.last.as_ref().unwrap_or(job))?;
             let types = answer_types(&request, &last.columns)?;
             let batch_bytes = answer_batch_bytes(on.memory, sinks(&last.exec));
             let answer = Reader {

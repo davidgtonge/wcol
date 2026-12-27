@@ -18,7 +18,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use wcol::answer::Answer;
 use wcol::arrow_c::{ArrowArray, ArrowSchema, ArrowTable};
-use wcol::query::{Column, Query};
+use wcol::query::{Column, Planned, Query};
 use wcol::Threads;
 
 /// `query`'s answer as record batches, otherwise as [`Query::answer`]'s.
@@ -27,7 +27,19 @@ pub fn record_batches(
     threads: Threads,
     stop: Arc<AtomicBool>,
 ) -> WcolResult<RecordBatches> {
-    let answer = query.answer(threads, stop, ArrowArray::of_batch)?;
+    of_answer(query.answer(threads, stop, ArrowArray::of_batch)?)
+}
+
+/// As [`record_batches`], from `planned`'s plan.
+pub fn planned_batches(
+    planned: Arc<Planned>,
+    threads: Threads,
+    stop: Arc<AtomicBool>,
+) -> WcolResult<RecordBatches> {
+    of_answer(planned.answer(threads, stop, ArrowArray::of_batch)?)
+}
+
+fn of_answer(answer: Answer<ArrowArray>) -> WcolResult<RecordBatches> {
     Ok(RecordBatches {
         schema: Arc::new(schema(answer.columns())?),
         answer,
@@ -37,10 +49,11 @@ pub fn record_batches(
 /// The schema of `query`'s answer. It runs none of the query, but for a subquery that has to run
 /// before the rest is planned: that on `threads`.
 pub fn answer_schema(query: Query, threads: Threads) -> WcolResult<SchemaRef> {
-    match query.columns()? {
-        Some(columns) => Ok(Arc::new(schema(&columns)?)),
+    let planned = query.planned()?;
+    match planned.columns() {
+        Some(columns) => Ok(Arc::new(schema(columns)?)),
         // Its columns are known before its rows are made, and dropped it makes no more.
-        None => Ok(record_batches(query, threads, Arc::default())?.schema()),
+        None => Ok(planned_batches(Arc::new(planned), threads, Arc::default())?.schema()),
     }
 }
 

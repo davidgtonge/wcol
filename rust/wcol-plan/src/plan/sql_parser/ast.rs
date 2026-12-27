@@ -454,6 +454,56 @@ pub enum Expr<'a> {
     Window(Box<Window<'a>>),
 }
 
+/// The expressions the parser, the rewrites and planning make.
+impl<'a> Expr<'a> {
+    pub(super) fn binary(op: BinOp, left: Self, right: Self) -> Self {
+        let (left, right) = (Box::new(left), Box::new(right));
+        Self::Binary { op, left, right }
+    }
+
+    pub(super) fn compare(op: CmpOp, left: Self, right: Self) -> Self {
+        let (left, right) = (Box::new(left), Box::new(right));
+        Self::Compare { op, left, right }
+    }
+
+    /// `func(arg)`, of all its values.
+    pub(super) fn aggregate(func: AggFn, arg: Self) -> Self {
+        Self::Agg {
+            func,
+            distinct: false,
+            arg: Box::new(arg),
+        }
+    }
+
+    pub(super) fn call(name: &'a str, args: impl Into<Vec<Self>>) -> Self {
+        Self::Call {
+            name: Ident(name),
+            args: args.into(),
+        }
+    }
+
+    pub(super) fn cast(expr: Self, to: &'a str) -> Self {
+        Self::Cast {
+            expr: Box::new(expr),
+            to: Ident(to),
+        }
+    }
+
+    pub(super) fn is_null(expr: Self) -> Self {
+        Self::IsNull {
+            left: Box::new(expr),
+            negated: false,
+        }
+    }
+
+    pub(super) fn not_null(expr: Self) -> Self {
+        Self::IsNull {
+            left: Box::new(expr),
+            negated: true,
+        }
+    }
+}
+
 /// `function OVER ([PARTITION BY ...] [ORDER BY ...] [frame])`: `function` a call, such as
 /// `row_number()`, or an aggregate.
 #[derive(Debug, Clone, PartialEq)]

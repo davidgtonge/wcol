@@ -167,19 +167,14 @@ pub(super) fn is_grouping(name: Ident<'_>) -> bool {
 
 /// The NULL of `key`'s type, which a group has whatever its rows: its least value among none.
 fn null_of<'a>(key: &Expr<'a>) -> Expr<'a> {
-    let never = Expr::Compare {
-        op: CmpOp::Eq,
-        left: Box::new(Expr::Int(0)),
-        right: Box::new(Expr::Int(1)),
-    };
-    Expr::Agg {
-        func: AggFn::Min,
-        distinct: false,
-        arg: Box::new(Expr::Case {
+    let never = Expr::compare(CmpOp::Eq, Expr::Int(0), Expr::Int(1));
+    Expr::aggregate(
+        AggFn::Min,
+        Expr::Case {
             branches: vec![(never, key.clone())],
             otherwise: None,
-        }),
-    }
+        },
+    )
 }
 
 #[cfg(test)]

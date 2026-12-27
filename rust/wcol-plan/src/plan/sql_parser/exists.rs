@@ -352,10 +352,7 @@ pub(super) fn exists_to_in<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Resu
             continue;
         };
         let (left, inner) = (left.clone(), split.query);
-        let not_null = Expr::IsNull {
-            left: Box::new(key.clone()),
-            negated: true,
-        };
+        let not_null = Expr::not_null(key.clone());
         let keys = reduced(query, &plain_filter, &left, &inner, key, ctes).unwrap_or_else(|| {
             let mut keys = grouped_by(inner, key.clone());
             keys.where_ =
@@ -370,10 +367,7 @@ pub(super) fn exists_to_in<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Resu
             },
             negated,
         };
-        let null = Expr::IsNull {
-            left: Box::new(left),
-            negated: false,
-        };
+        let null = Expr::is_null(left);
         rewritten.push(match negated {
             false => filter,
             true => Expr::Or(Box::new(null), Box::new(filter)),

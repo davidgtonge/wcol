@@ -206,10 +206,7 @@ pub fn set_joined<'a>(query: &Written<'a>, id: usize) -> Option<Written<'a>> {
 /// Whether nested query `id` is a set that `query`, or a query in it, tests by NOT IN and reads by
 /// a join ([`set_joined`]).
 pub fn excluded(query: &Written<'_>, id: usize) -> bool {
-    let missed = Expr::IsNull {
-        left: Box::new(value()),
-        negated: false,
-    };
+    let missed = Expr::is_null(value());
     let set = match &query.from.source {
         Source::Join(join) => match &join.right.source {
             Source::Nested {
@@ -255,11 +252,7 @@ fn join_set(query: &mut Written<'_>, id: usize) -> Option<()> {
     if kind == JoinKind::Left && !once {
         return None;
     }
-    let on = Expr::Compare {
-        op: CmpOp::Eq,
-        left: Box::new(left),
-        right: Box::new(value()),
-    };
+    let on = Expr::compare(CmpOp::Eq, left, value());
     let source = Source::Nested {
         id,
         query: Box::new(rows),
@@ -287,7 +280,7 @@ fn take_conjunct<'a>(
     let (left, set) = (left.clone(), set.clone());
     // NOT IN holds of no NULL; `x IS NULL OR x NOT IN (...)`, as an ANTI JOIN, of each.
     if matches!(all.remove(at), Expr::InQuery { negated: true, .. }) {
-        all.push(not_null(left.clone()));
+        all.push(Expr::not_null(left.clone()));
     }
     query.where_ = conjunction(all);
     Some((kind, left, set))
@@ -320,26 +313,15 @@ fn mark_in<'a>(condition: &mut Expr<'a>, id: usize) -> Option<(Expr<'a>, Written
         } if query.id == id => {
             let (left, set) = ((**left).clone(), (*query.query).clone());
             *condition = match negated {
-                false => not_null(value()),
+                false => Expr::not_null(value()),
                 true => Expr::And(
-                    Box::new(not_null(left.clone())),
-                    Box::new(Expr::IsNull {
-                        left: Box::new(value()),
-                        negated: false,
-                    }),
+                    Box::new(Expr::not_null(left.clone())),
+                    Box::new(Expr::is_null(value())),
                 ),
             };
             Some((left, set))
         }
         _ => None,
-    }
-}
-
-/// `expr IS NOT NULL`.
-fn not_null(expr: Expr<'_>) -> Expr<'_> {
-    Expr::IsNull {
-        left: Box::new(expr),
-        negated: true,
     }
 }
 
@@ -385,10 +367,12 @@ fn equated<'a>(
 ) -> (Vec<SelectItem<'a>>, Vec<Expr<'a>>) {
     let mut selected = Vec::with_capacity(keys.len());
     let on = (of_outer.iter().zip(&keys))
-        .map(|(own, key)| Expr::Compare {
-            op: CmpOp::Eq,
-            left: Box::new(own.clone()),
-            right: Box::new(beside_column(key, &mut selected, beside, names)),
+        .map(|(own, key)| {
+            Expr::compare(
+                CmpOp::Eq,
+                own.clone(),
+                beside_column(key, &mut selected, beside, names),
+            )
         })
         .collect();
     (selected, on)

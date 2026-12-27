@@ -119,10 +119,7 @@ fn or_zero<'a>(lookup: &Lookup<'a>) -> Expr<'a> {
     let mut value = lookup.value.clone();
     visit_mut(&mut value, &mut |expr| {
         if matches!(*expr, Expr::Ident(name) if count(name)) {
-            *expr = Expr::Call {
-                name: Ident("coalesce"),
-                args: vec![expr.clone(), Expr::Int(0)],
-            };
+            *expr = Expr::call("coalesce", [expr.clone(), Expr::Int(0)]);
             return false;
         }
         true
@@ -223,11 +220,7 @@ fn lookup<'a>(
     };
     let value = match has_aggregate(&item.expr) || !at_most_one(&groups, &keys, ctes) {
         true => item.expr.clone(),
-        false => Expr::Agg {
-            func: AggFn::Max,
-            distinct: false,
-            arg: Box::new(item.expr.clone()),
-        },
+        false => Expr::aggregate(AggFn::Max, item.expr.clone()),
     };
     let (value, aggregates) = over_aggregates(value, at, names);
     // Besides its aggregates the value reads its reader's columns alone.
@@ -369,7 +362,10 @@ fn first_groups<'a>(groups: &Branch<'a>, order: Vec<OrderItem<'a>>, rows: u64) -
         },
         negated: false,
     };
-    Some(Expr::Or(Box::new(listed), Box::new(is_null(key.clone()))))
+    Some(Expr::Or(
+        Box::new(listed),
+        Box::new(Expr::is_null(key.clone())),
+    ))
 }
 
 /// The order and number of the first of `groups` that `query`, which reads them all, keeps: none
@@ -452,12 +448,8 @@ fn set_as_exists<'a>(
         return None;
     }
     let (left, value) = (qualified(left.clone(), outer), item.expr.clone());
-    let equal = Expr::Compare {
-        op: CmpOp::Eq,
-        left: Box::new(value.clone()),
-        right: Box::new(left.clone()),
-    };
-    let unknown = [is_null(value), is_null(left)];
+    let equal = Expr::compare(CmpOp::Eq, value.clone(), left.clone());
+    let unknown = [Expr::is_null(value), Expr::is_null(left)];
     let either = |left, right| Expr::Or(Box::new(left), Box::new(right));
     let found = match negated {
         false => equal,
@@ -517,18 +509,11 @@ fn extreme<'a>(inner: &Written<'a>, outer: Ident<'a>, negated: bool) -> Option<E
     if cut || untested || rows.distinct || grouped(&rows) {
         return None;
     }
-    let equalities = (of_outer.into_iter().zip(keys)).map(|(own, key)| Expr::Compare {
-        op: CmpOp::Eq,
-        left: Box::new(key),
-        right: Box::new(own),
-    });
+    let equalities =
+        (of_outer.into_iter().zip(keys)).map(|(own, key)| Expr::compare(CmpOp::Eq, key, own));
     rows.where_ = conjunction(equalities.chain(rows.where_.take()).collect());
     rows.select = vec![SelectItem {
-        expr: Expr::Agg {
-            func,
-            distinct: false,
-            arg: Box::new(own.clone()),
-        },
+        expr: Expr::aggregate(func, own.clone()),
         alias: None,
     }];
     (rows.order_by, rows.limit) = (Vec::new(), None);
@@ -536,16 +521,12 @@ fn extreme<'a>(inner: &Written<'a>, outer: Ident<'a>, negated: bool) -> Option<E
         id: 0,
         query: Box::new(rows),
     });
-    let compare = |op| Expr::Compare {
-        op,
-        left: Box::new(most.clone()),
-        right: Box::new(other.clone()),
-    };
+    let compare = |op| Expr::compare(op, most.clone(), other.clone());
     Some(match negated {
         false => compare(op),
         true => {
             let either = |left, right| Expr::Or(Box::new(left), Box::new(right));
-            let none = either(is_null(most.clone()), is_null(other.clone()));
+            let none = either(Expr::is_null(most.clone()), Expr::is_null(other.clone()));
             either(none, compare(op.negated()))
         }
     })
@@ -673,14 +654,6 @@ fn lift_groups<'a>(
     let name = names.add(format!("#g{}", inner.len()));
     *expr = Expr::Ident(column(expr, name, inner)?);
     Some(())
-}
-
-/// `expr IS NULL`.
-pub(super) fn is_null(expr: Expr<'_>) -> Expr<'_> {
-    Expr::IsNull {
-        left: Box::new(expr),
-        negated: false,
-    }
 }
 
 #[cfg(test)]

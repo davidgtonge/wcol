@@ -38,11 +38,7 @@ impl<'a> Parser<'a> {
             self.bump()?;
             self.grow()?;
             let rhs = self.parse_expr_bp(r_bp)?;
-            lhs = Expr::Binary {
-                op,
-                left: Box::new(lhs),
-                right: Box::new(rhs),
-            };
+            lhs = Expr::binary(op, lhs, rhs);
         }
 
         Ok(lhs)
@@ -67,11 +63,7 @@ impl<'a> Parser<'a> {
                     return Ok(Expr::Int(i64::MIN));
                 }
                 let e = self.parse_expr_bp(2)?; // binding power so -1+2 is (-1)+2
-                Ok(Expr::Binary {
-                    op: BinOp::Sub,
-                    left: Box::new(Expr::Int(0)),
-                    right: Box::new(e),
-                })
+                Ok(Expr::binary(BinOp::Sub, Expr::Int(0), e))
             }
             TokKind::Star => {
                 self.bump()?;
@@ -168,10 +160,7 @@ impl<'a> Parser<'a> {
             TokKind::KwTrue | TokKind::KwFalse => {
                 let value = Expr::Int(i64::from(self.cur.kind == TokKind::KwTrue));
                 self.bump()?;
-                Ok(Expr::Cast {
-                    expr: Box::new(value),
-                    to: Ident("BOOLEAN"),
-                })
+                Ok(Expr::cast(value, "BOOLEAN"))
             }
 
             // Aggregates as keywords
@@ -230,10 +219,7 @@ impl<'a> Parser<'a> {
             text = format!("{text} {}", self.cur.lex).into();
             self.bump()?;
         }
-        Ok(Expr::Cast {
-            expr: Box::new(Expr::Str(text)),
-            to: Ident("INTERVAL"),
-        })
+        Ok(Expr::cast(Expr::Str(text), "INTERVAL"))
     }
 
     pub(super) fn parse_aggregate(&mut self) -> PResult<Expr<'a>> {
@@ -266,11 +252,7 @@ impl<'a> Parser<'a> {
         let arg = match func {
             AggFn::Spread(spread) if spread.of_pairs() => {
                 self.expect(TokKind::Comma)?;
-                Expr::Binary {
-                    op: BinOp::Pair,
-                    left: Box::new(arg),
-                    right: Box::new(self.parse_expr_bp(0)?),
-                }
+                Expr::binary(BinOp::Pair, arg, self.parse_expr_bp(0)?)
             }
             _ => arg,
         };
@@ -498,11 +480,7 @@ impl<'a> Parser<'a> {
                     for _ in 1..*size {
                         self.grow()?;
                     }
-                    Expr::Compare {
-                        op: CmpOp::Eq,
-                        left: Box::new(value.clone()),
-                        right: Box::new(self.parse_expr_bp(0)?),
-                    }
+                    Expr::compare(CmpOp::Eq, value.clone(), self.parse_expr_bp(0)?)
                 }
             };
             self.expect(TokKind::KwThen)?;

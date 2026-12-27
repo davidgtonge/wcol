@@ -34,7 +34,8 @@ Rust slow to build. `tests/architecture.test.ts` keeps it so.
 
 Your build settings apply, not the repository's. WCOL's own programs are built with
 `lto = "fat"` and `codegen-units = 1`, and on x86-64 with `-C target-cpu=x86-64-v3`, which are
-worth having where speed matters.
+worth having where speed matters. Cargo's own release settings are close to as fast, but do not set
+`lto = "off"`: WCOL is many small crates, and some queries then take three times as long.
 
 ## Ask a query
 

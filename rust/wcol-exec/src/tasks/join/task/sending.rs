@@ -5,12 +5,12 @@ use std::mem;
 
 use wcol_data::error::WcolResult;
 use wcol_data::mask::{is_set, words_for};
-use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch, WcolColumn};
+use wcol_data::{emptied_views, OwnedWcolBatch, WcolColumn};
 
 use crate::kernels::compute::Computing;
 use crate::kernels::filter::BatchFilter;
 use crate::tasks::join::program::JoinKind;
-use crate::tasks::output::{with_computed, Output, Written};
+use crate::tasks::output::{compute_and_filter, with_computed, Output, Written};
 
 pub(super) struct Sending {
     /// The batch lent to the output, from its offer until the output has taken it all and sent
@@ -71,24 +71,19 @@ impl Sending {
         let Joined { rows, kept } = lent.insert(Joined { rows, kept: None });
         let mut views = emptied_views(mem::take(room));
         let view = rows.view_with(&mut views);
-        let filled = match computing.as_mut() {
-            Some(computing) => computing.fill(&view, None),
-            None => Ok(()),
+        let offer = || {
+            // Rows of no match have no pair for the residual to test, though columns it does.
+            let residual = residual.as_mut().filter(|_| sift.is_some());
+            let passed = compute_and_filter(&view, computing, 0, residual, None)?;
+            if let Some(sift) = sift {
+                *kept = sift.kept(passed);
+            }
+            let selected =
+                compute_and_filter(&view, computing, 1, filter.as_mut(), kept.as_deref())?;
+            compute_and_filter(&view, computing, 2, None, selected)?;
+            with_computed(&view, computing, |view| output.take(view, selected))
         };
-        let offered = filled.and_then(|()| {
-            with_computed(&view, computing, |view| {
-                if let Some(sift) = sift {
-                    *kept = sift.kept(residual.as_mut(), view)?;
-                }
-                match filter {
-                    None => output.take(view, kept.as_deref()),
-                    Some(filter) => {
-                        let selected = filter.select(view, kept.as_deref())?;
-                        output.take(view, Some(selected))
-                    }
-                }
-            })
-        });
+        let offered = offer();
         *room = emptied_views(views);
         offered
     }
@@ -144,26 +139,18 @@ impl Sending {
 }
 
 impl Sift<'_> {
-    /// Which of `view`'s rows, the pairs, the join keeps (mask words; all without): of those the
-    /// residual passes, every one (INNER, LEFT, FULL), each probe row's first (SEMI) or none
-    /// (ANTI). Both rows of a pair it passes are matched.
-    fn kept(
-        self,
-        residual: Option<&mut BatchFilter>,
-        view: &WcolBatch<'_>,
-    ) -> WcolResult<Option<Vec<u32>>> {
+    /// Which of the pairs the join keeps (mask words; all without): of those `passed`, which the
+    /// residual did (all without one), every one (INNER, LEFT, FULL), each probe row's first
+    /// (SEMI) or none (ANTI). Both rows of a pair it passed are matched.
+    fn kept(self, passed: Option<&[u32]>) -> Option<Vec<u32>> {
         let Self {
             kind,
             pairs: [probe, build],
             matched: [matched, build_matched],
         } = self;
-        if kind == JoinKind::Inner && residual.is_none() {
-            return Ok(None);
+        if kind == JoinKind::Inner && passed.is_none() {
+            return None;
         }
-        let passed = match residual {
-            Some(residual) => Some(residual.select(view, None)?),
-            None => None,
-        };
         let mut kept = vec![0u32; words_for(probe.len())];
         for (pair, (&row, &build)) in probe.iter().zip(build).enumerate() {
             if passed.is_some_and(|passed| !is_set(passed, pair)) {
@@ -180,6 +167,6 @@ impl Sift<'_> {
                 kept[pair / 32] |= 1 << (pair % 32);
             }
         }
-        Ok(Some(kept))
+        Some(kept)
     }
 }

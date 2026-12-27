@@ -180,8 +180,9 @@ impl JoinTask {
             false => {
                 let read = |id: u32| !computes(&program.computed, id);
                 let limits = COMPUTED_LIMITS(batch_rows);
-                Some(Box::new(Computing::open(
+                Some(Box::new(Computing::staged(
                     &program.computed,
+                    &[&program.residual, &program.filter],
                     catalog,
                     read,
                     limits,

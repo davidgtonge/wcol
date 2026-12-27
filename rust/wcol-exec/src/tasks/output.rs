@@ -7,6 +7,7 @@
 use std::mem;
 
 use crate::kernels::compute::Computing;
+use crate::kernels::filter::BatchFilter;
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
 use crate::kernels::topk::{Offered, TopKOp};
@@ -87,6 +88,27 @@ pub(crate) struct RowOutput {
 /// whose rows need more asks its host as it keeps them ([`Offered::Needs`]).
 pub(crate) fn top_k_room(n: usize, columns: usize) -> Option<usize> {
     rows_bytes(n, n, columns)?.checked_mul(2)
+}
+
+/// Fill `stage` of `computing` for the rows of `batch` that `selected` keeps (mask words; all
+/// without), and give those of them that `filter`, which that stage is for, keeps.
+pub(crate) fn compute_and_filter<'s>(
+    batch: &WcolBatch<'_>,
+    computing: &mut Option<Box<Computing>>,
+    stage: usize,
+    filter: Option<&'s mut BatchFilter>,
+    selected: Option<&'s [u32]>,
+) -> WcolResult<Option<&'s [u32]>> {
+    if let Some(computing) = computing {
+        computing.fill_stage(stage, batch, selected)?;
+    }
+    match (filter, computing) {
+        (None, _) => Ok(selected),
+        (Some(filter), None) => filter.select(batch, selected).map(Some),
+        (Some(filter), Some(computing)) => computing.with_stage(stage, batch, |batch| {
+            filter.select(batch, selected).map(Some)
+        }),
+    }
 }
 
 /// `f` of `batch` with the columns `computing` last filled for it: of `batch` itself when the

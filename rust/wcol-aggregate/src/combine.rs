@@ -526,8 +526,6 @@ impl Combining<'_> {
     /// caller then flushes, and asks for the rest's ids again. An error is terminal: the
     /// batch's earlier rows were applied. When every aggregate is a COUNT(DISTINCT), rows
     /// update nothing ([`Schema::counts_only`]).
-    // Kept out of its caller, so the row-at-a-time loops inlined here have the registers.
-    #[inline(never)]
     pub fn update(&mut self, runs: Runs, inputs: &[(Input, i8)]) -> Result<usize, CombineError> {
         let (c, local) = (&mut *self.common, &mut *self.local);
         if local.drain.is_some() {

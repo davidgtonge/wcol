@@ -100,9 +100,9 @@ pub(crate) fn fold_one(
 
 /// Fold the table's pairs, every one of one group, into the group `folded` holds, as a partition
 /// before left it, or start it, keyed as [`crate::schema::Schema::output`] stores it
-/// ([`crate::schema::Schema::pair_group`]). A pair's contribution merges into
-/// it ([`fold::contribute`]); when every aggregate is a COUNT(DISTINCT), that is counting the
-/// present values, reading no state.
+/// ([`crate::schema::Schema::pair_group`]). A pair's contribution merges into it
+/// ([`fold::contribute`]); when every aggregate is a COUNT(DISTINCT), that is counting the present
+/// values, reading no state.
 fn fold_into(
     s: &Schema,
     t: &GroupTable,

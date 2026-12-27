@@ -15,6 +15,11 @@ fn estimated_requests_follow_coalescing() {
     );
     // 5 MiB chunk: split at the 2 MiB request cap.
     assert_eq!(estimated_requests(&[read_at(0, 5 << 20)]), 3);
+    // The last of its pieces, 1 MiB, and a chunk just after it: one request, as they are read.
+    assert_eq!(
+        estimated_requests(&[read_at(0, 5 << 20), read_at(5 << 20, 1000)]),
+        3
+    );
     assert_eq!(estimated_requests(&[]), 0);
 }
 

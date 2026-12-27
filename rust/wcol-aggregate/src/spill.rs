@@ -413,14 +413,14 @@ pub(crate) fn start(
     })
 }
 
-/// Allocate what the first spill does: the spill block, the LZ4 buffers and the list of
-/// partitions. A reducer that never spills never holds them.
+/// Allocate what the first spill does, if none has: the spill block, the LZ4 buffers and the list
+/// of partitions. A reducer that never spills never holds them.
 pub(crate) fn provision(
     config: &Config,
     spills: &mut Spills,
     scratch: &mut Scratch,
 ) -> Result<(), Error> {
-    if spills.writing.bytes.is_empty() {
+    if !spills.spilled() {
         let room = room(config);
         spills.writing.bytes = filled(config.io_bytes, 0).map_err(oom)?;
         scratch.zipped = filled(run::zip_bytes(room), 0).map_err(oom)?;

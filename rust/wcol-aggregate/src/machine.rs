@@ -544,7 +544,7 @@ fn send(c: &mut Common, next: usize) -> Result<Phase, Error> {
     }
     spill::output_done(&c.setup.config.schema, &mut c.resident.table);
     match c.owed {
-        0 => Ok(close(c)),
+        Some(0) => Ok(close(c)),
         _ => next_partition(c),
     }
 }

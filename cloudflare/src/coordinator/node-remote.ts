@@ -61,7 +61,7 @@ const ABORT_TIMEOUT_MS = 5_000;
  * frees resources rather than fencing results (the attempt fence does that): an abort that
  * fails or times out is logged and the next attempt goes ahead.
  */
-export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, graph: GraphPlan, attempt: number, reason: string): Promise<void> {
+export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, graph: Pick<GraphPlan, "tasks">, attempt: number, reason: string): Promise<void> {
   const limit = createLimiter(ABORT_CONCURRENCY);
   const tasks = graph.tasks.filter((task) => task.slot !== COORDINATOR_SLOT);
   const outcomes = await Promise.all(

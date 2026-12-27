@@ -50,11 +50,14 @@ impl Arena {
         })
     }
 
-    /// Room for `bytes` bytes of pages in all, at least what it has, keeping the live ones where
-    /// they are in it: a scan's host may grant more than its planner gave
+    /// Room for `bytes` bytes of pages in all, if that is more than it has, keeping the live ones
+    /// where they are in it: a scan's host may grant more than its planner gave
     /// ([`crate::Scanner::grow`]).
     pub fn grow(&mut self, bytes: usize) -> Result<(), Error> {
-        let mut grown = zeroed(bytes.max(self.bytes.len()))?;
+        if bytes <= self.bytes.len() {
+            return Ok(());
+        }
+        let mut grown = zeroed(bytes)?;
         grown[..self.end].copy_from_slice(&self.bytes[..self.end]);
         self.bytes = grown;
         Ok(())

@@ -138,12 +138,12 @@ function counters(given: Report): Record<string, number> {
  * it past the common ones. */
 type Case = { name: string; sql: string; args: string[] };
 
-/** What `native_bench` runs under: a command and its arguments, and variables of its own. */
-type Under = { wrap: string[]; env: Record<string, string> };
+/** What `native_bench` runs under: a command and its arguments, and all its environment. */
+type Under = { wrap: string[]; env: NodeJS.ProcessEnv };
 
 /** Run `cases`, which share their arguments, through `native_bench` on one scan and one thread,
  * with `benchArgs` for which runs it makes. */
-function runBench(bench: string, cases: Case[], benchArgs: string[], under: Under = { wrap: [], env: {} }) {
+function runBench(bench: string, cases: Case[], benchArgs: string[], under: Under = { wrap: [], env: process.env }) {
   const caseArgs = cases[0]?.args ?? [];
   assert(cases.every((c) => c.args === caseArgs), "cases of one run share their arguments");
   const [command, ...args] = [...under.wrap, bench, FILE, "--nodes", "1", ...benchArgs, ...caseArgs];
@@ -152,7 +152,7 @@ function runBench(bench: string, cases: Case[], benchArgs: string[], under: Unde
     input: cases.map(({ name, sql }) => JSON.stringify({ name, sql })).join("\n"),
     encoding: "utf8",
     maxBuffer: 64 << 20,
-    env: { ...process.env, ...under.env },
+    env: under.env,
   });
   assert(ran.status === 0, `${command} exited ${ran.status}: ${ran.stderr}`);
   return { reports: ran.stdout.trim().split("\n").map((line) => JSON.parse(line) as Report), stderr: ran.stderr };
@@ -162,12 +162,21 @@ function runBench(bench: string, cases: Case[], benchArgs: string[], under: Unde
  * that never run: it joins `a && b`'s two branches into one block when `b` cannot fault, and
  * counts `b` on every row that `a` turns away. Register allocation alone moved Q7 1.9% that way. */
 const CACHEGRIND = ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--vex-guest-chase=no"];
-/** What the query's process is set to while its instructions are counted:
+const { PATH } = process.env;
+assert(PATH !== undefined, "no PATH, on which to find valgrind");
+/** All the environment of the query's process while its instructions are counted. It is fixed
+ * because a pull request's job has more variables than main's, and mimalloc and glibc read every
+ * one as they start, at 3,300 instructions each. One that a query needs is named here:
+ * - `PATH`, to find valgrind;
  * - mimalloc gives no freed memory back to the OS, which it does by the clock: two runs of one
  *   build differed by up to 0.6% on Q37;
  * - glibc's `memset` never uses `rep stosb`, which cachegrind counts as an instruction a byte:
  *   clearing buffers would be most of Q37's count, and its work lost in the slack. */
-const COUNTED_ENV = { MIMALLOC_PURGE_DELAY: "-1", GLIBC_TUNABLES: `glibc.cpu.x86_rep_stosb_threshold=${2 ** 40}` };
+const COUNTED_ENV = {
+  PATH,
+  MIMALLOC_PURGE_DELAY: "-1",
+  GLIBC_TUNABLES: `glibc.cpu.x86_rep_stosb_threshold=${2 ** 40}`,
+};
 /** Where each query's cachegrind output is kept, `<query>.out`: `cg_annotate` reads one, and two
  * runs' differ by function where their counts differ. CI uploads them beside `MEASURED`. */
 const CACHEGRIND_OUT = path.join(ROOT, "data/speed-gate-cachegrind");

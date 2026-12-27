@@ -523,7 +523,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     Nothing is synced, so a power cut soon after may still lose a finished export.
   - **A folder's files** are `part-00000.parquet` on, in the order of a sorted export's rows, or
     in a folder for each `partitionBy` value (`export/split.rs`). It has no manifest: once it has
-    its name, every file in it is whole.
+    its name, every file in it is whole. A sorted export has a range worker, and so a file, for
+    each thread, as far as its rows and the workers' sinks fit the budget, the sinks in a quarter
+    of it (`range_sort::shared_partitions`).
   - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
     other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
     one footer places every row group, by the plan of a bucket export's concat

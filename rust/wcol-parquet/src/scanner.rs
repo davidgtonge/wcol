@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::alloc::{filled, read_buffers, room, zeroed};
+use crate::alloc::{filled, room, zeroed};
 use crate::arena::Arena;
 use crate::budget::{
     check, check_decodes, codecs, id_room, physical, split, string_share, Budgets,
@@ -14,8 +14,9 @@ use crate::column::{
 };
 use crate::encoding::Physical;
 use crate::footer::Footer;
-use crate::schedule::{self, Buffer, Chunk, Limits, Next, Op, Read};
+use crate::schedule::{Chunk, Op, Read};
 use crate::state::{ColumnPlan, ColumnPreds};
+use crate::window::Window;
 use crate::{
     clock, selection, state, Action, Batch, Config, Counters, Error, Event, Setting, SourceNs,
 };
@@ -82,12 +83,7 @@ pub struct Scanner {
     dictionaries: Dictionaries,
     decompressor: Decompressor,
     header: Vec<u8>,
-    buffers: Vec<Buffer>,
-    /// Each buffer's `read_bytes`, owned apart, so that a host can lend one to a read on
-    /// another thread ([`Scanner::lend`]). A lent buffer's place is empty until it comes back.
-    data: Vec<Box<[u8]>>,
-    next_op: u64,
-    drops: u64,
+    window: Window,
     failed: Option<Error>,
     /// Each planned column's plan, as its filters compiled.
     plans: Vec<state::ColumnPlan>,
@@ -131,10 +127,7 @@ impl Scanner {
             dictionaries: Dictionaries::new(config.dictionary_bytes)?,
             decompressor: Decompressor::new(codecs(&footer, &config.columns))?,
             header: zeroed(config.header_bytes)?,
-            buffers: filled(config.window, Buffer::Free)?,
-            data: read_buffers(config.window, config.read_bytes)?,
-            next_op: 0,
-            drops: 0,
+            window: Window::new(&config)?,
             failed: None,
             plans: filled(n, state::ColumnPlan::keep())?,
             specs: Vec::new(),
@@ -301,8 +294,7 @@ impl Scanner {
     /// it is done: the host fills it whenever the bytes arrive. A buffer is reused only once its
     /// read is done, so `None` means `op` is done or was never asked for.
     pub fn read_buffer(&mut self, op: Op) -> Option<&mut [u8]> {
-        let (b, len) = self.reading(op)?;
-        self.data[b].get_mut(..len)
+        self.window.buffer(op)
     }
 
     /// Lend read `op`'s whole buffer to the host, which reads into its start on any thread and
@@ -310,36 +302,18 @@ impl Scanner {
     /// scan holds no buffer for `op`; it never reads one that is `Reading`. `None` if `op` is
     /// not being read, or its buffer is lent already.
     pub fn lend(&mut self, op: Op) -> Option<Box<[u8]>> {
-        let (b, _) = self.reading(op)?;
-        Some(std::mem::take(&mut self.data[b])).filter(|buf| !buf.is_empty())
+        self.window.lend(op)
     }
 
     /// Take back the buffer [`Self::lend`] lent for `op`: `buf` again if `op` lent none, or it
     /// is not the buffer's size.
     pub fn give_back(&mut self, op: Op, buf: Box<[u8]>) -> Result<(), Box<[u8]>> {
-        match self.reading(op) {
-            Some((b, _)) if self.data[b].is_empty() && buf.len() == self.config.read_bytes => {
-                self.data[b] = buf;
-                Ok(())
-            }
-            _ => Err(buf),
-        }
-    }
-
-    /// The buffer reading `op`, and the read's length.
-    fn reading(&self, op: Op) -> Option<(usize, usize)> {
-        self.buffers
-            .iter()
-            .enumerate()
-            .find_map(|(b, buffer)| match buffer {
-                Buffer::Reading(read) if read.op == op => Some((b, read.len)),
-                _ => None,
-            })
+        self.window.give_back(op, buf)
     }
 
     /// Buffers dropped so far because the queue's head would otherwise have waited forever.
     pub fn drops(&self) -> u64 {
-        self.drops
+        self.window.drops
     }
 
     /// Take the host's `event`, and say what the scan needs next. Allocates nothing, but in a
@@ -418,8 +392,8 @@ impl Scanner {
                 Decode::Waiting => {}
             }
             // Reads of rows passed over may still be in flight: the scan ends with none.
-            let reading = self.buffers.iter().any(|b| matches!(b, Buffer::Reading(_)));
-            let ended = self.supply == Supply::Ended && self.row_groups.is_empty() && !reading;
+            let idle = self.row_groups.is_empty() && !self.window.reading();
+            let ended = self.supply == Supply::Ended && idle;
             return Ok(if ended { Step::Done } else { Step::Wait });
         }
     }
@@ -427,9 +401,7 @@ impl Scanner {
     fn take(&mut self, event: Event<'_>) -> Result<(), Error> {
         match event {
             Event::Poll => {}
-            Event::Done(op) => {
-                schedule::complete(&mut self.buffers, op);
-            }
+            Event::Done(op) => self.window.complete(op),
             Event::RowGroups(given) => self.admit(given)?,
             Event::NoMoreRowGroups => self.supply = Supply::Ended,
         }
@@ -549,41 +521,12 @@ impl Scanner {
         self.begin()
     }
 
-    /// Free what buffers it can, and issue the next read, dropping buffers as the schedule
-    /// says.
+    /// The next read to issue.
     fn read(&mut self) -> Option<Step> {
-        let limits = Limits {
-            read_bytes: self.config.read_bytes,
-            gap_bytes: self.config.gap_bytes,
-            ahead: self.config.ahead,
-        };
-        loop {
-            let taken = taken(&self.columns, &self.footer, &self.row_groups, &self.config);
-            schedule::release(&mut self.buffers, &self.chunks, &taken);
-            let next = schedule::next(&self.buffers, &self.chunks, &self.queue, &taken, limits);
-            match next? {
-                Next::Read { buffer, at, len } => {
-                    let read = Read {
-                        op: Op(self.next_op),
-                        at,
-                        len,
-                    };
-                    self.next_op += 1;
-                    schedule::issue(&mut self.buffers, &mut self.chunks, buffer, read);
-                    let held = self.buffers.iter().map(|b| match b {
-                        Buffer::Free => 0,
-                        Buffer::Reading(read) | Buffer::Filled(read) => read.len as u64,
-                    });
-                    let held: u64 = held.sum();
-                    self.counters.read_peak = self.counters.read_peak.max(held);
-                    return Some(Step::Read(read));
-                }
-                Next::Drop { buffer } => {
-                    schedule::drop_read(&mut self.buffers, &mut self.chunks, buffer, taken);
-                    self.drops += 1;
-                }
-            }
-        }
+        let taken = taken(&self.columns, &self.footer, &self.row_groups, &self.config);
+        let read = self.window.read(&mut self.chunks, &self.queue, taken)?;
+        self.counters.read_peak = self.counters.read_peak.max(self.window.held());
+        Some(Step::Read(read))
     }
 
     /// Load the queue's pages from the filled buffers, head first, for as long as the head's
@@ -592,16 +535,8 @@ impl Scanner {
         let mut took = false;
         while let Some(&k) = self.queue.first() {
             let at = self.columns[k].at();
-            let filled = self
-                .buffers
-                .iter()
-                .enumerate()
-                .find_map(|(b, buffer)| match buffer {
-                    Buffer::Filled(read) if read.holds(at) => Some((b, *read)),
-                    _ => None,
-                });
-            let (input, input_at) = match filled {
-                Some((b, read)) => (&self.data[b][..read.len], read.at),
+            let (input, input_at) = match self.window.filled(at) {
+                Some(filled) => filled,
                 // A column at its chunk's end that waits for a page has rows its pages do not
                 // hold: given nothing, it says so. No read would ever reach it.
                 None if at == self.chunks[k].end => (&[][..], at),

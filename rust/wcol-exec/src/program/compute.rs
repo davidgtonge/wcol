@@ -185,8 +185,8 @@ pub enum ColumnExpr {
     /// `left op right`, two numbers, of type `of`: a float where either is, or `op` divides,
     /// as DuckDB's `/` does. Integers are computed at the wider operand's width, a constant's
     /// the narrowest that holds it, as DuckDB fits a literal to the other operand: past it the
-    /// scan fails, as DuckDB does. A remainder by zero is NULL, and so is a float that is not
-    /// finite, as DuckDB gives them.
+    /// scan fails, as DuckDB does. An integer's remainder by zero is NULL. A float is as IEEE 754
+    /// has it, an infinity or NaN too.
     Arith {
         op: ArithOp,
         left: u32,

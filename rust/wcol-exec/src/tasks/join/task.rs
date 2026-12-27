@@ -271,6 +271,11 @@ impl JoinTask {
         Ok(JoinAction::Progress)
     }
 
+    /// Whether every byte the task sends has been taken.
+    pub(crate) fn finished(&self) -> bool {
+        matches!(self.stage, Stage::Ended) && self.sending.output.pending_port().is_none()
+    }
+
     /// The next bytes of input `port`'s stream: its rows, decoded, held for the build or
     /// queued to probe.
     pub fn feed(&mut self, port: usize, bytes: &[u8]) -> WcolResult<()> {

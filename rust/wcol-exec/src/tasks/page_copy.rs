@@ -98,10 +98,15 @@ impl PageCopy {
             });
             return Action::Progress;
         }
-        match self.queue.is_empty() {
+        match self.finished() {
             true => Action::Finished,
             false => Action::Wait,
         }
+    }
+
+    /// Whether the whole file has been taken: its footer, queued last, too.
+    pub(crate) fn finished(&self) -> bool {
+        self.footer.is_none() && self.queue.is_empty()
     }
 
     /// The host read all of `ticket`'s bytes. Reads may complete in any order.

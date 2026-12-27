@@ -400,6 +400,11 @@ impl ScanTask {
         }
     }
 
+    /// Whether every byte the task sends has been taken.
+    pub(crate) fn finished(&self) -> bool {
+        matches!(self.phase, Phase::Ended) && self.output.pending_port().is_none()
+    }
+
     /// The growth the task waits on its host for, encoded ([`crate::transport::spill`]): room
     /// for a page or a dictionary past the scanner's, for the rows its top-k keeps, or for a
     /// batch's text. Until it is answered the task does nothing.

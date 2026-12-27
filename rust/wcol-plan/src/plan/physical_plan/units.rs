@@ -200,19 +200,13 @@ pub(super) fn row_group_unit(
             offset: chunk.offset,
             codec: chunk.codec,
             length: u32::try_from(chunk.length).map_err(|_| PlaceError::Overflow)?,
-            dict_encoded: chunk.dictionary_in_span,
             uncompressed: chunk.uncompressed,
             encodings: chunk.encodings,
             dictionary_bytes: chunk.dictionary_bytes,
             int_range: None,
         });
     }
-    reads.sort_by(|left, right| {
-        left.column
-            .cmp(&right.column)
-            .then(left.offset.cmp(&right.offset))
-            .then(u8::from(left.dict_encoded).cmp(&u8::from(right.dict_encoded)))
-    });
+    reads.sort_by_key(|read| (read.column, read.offset));
     let held = reads.iter().filter(|read| !read.is_absent());
     if let Some(first) = held.map(|read| read.offset).min() {
         origin = first;

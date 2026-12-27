@@ -26,7 +26,7 @@ use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scanner_settings};
 use wcol_aggregate::combine::Route;
 
-pub(super) const SCAN_WIRE_VERSION: u8 = 12;
+pub(super) const SCAN_WIRE_VERSION: u8 = 13;
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
     let mut body = vec![SCAN_WIRE_VERSION];
@@ -133,7 +133,6 @@ fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) 
             push_var(out, chunk.offset);
             push_var_signed(out, i64::from(chunk.codec));
             push_var(out, u64::from(chunk.length));
-            out.push(u8::from(chunk.dict_encoded));
             push_var(out, chunk.uncompressed.map_or(0, NonZeroU64::get));
             push_option(out, chunk.encodings);
             push_option(out, chunk.dictionary_bytes);
@@ -169,7 +168,6 @@ fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
                     codec: i32::try_from(cur.var_signed()?)
                         .map_err(|_| Malformed::Invalid("a codec past 32 bits"))?,
                     length: cur.var_u32()?,
-                    dict_encoded: cur.flag("flag")?,
                     uncompressed: NonZeroU64::new(cur.var()?),
                     encodings: cur.option("option's flag", Cursor::var)?,
                     dictionary_bytes: cur.option("option's flag", Cursor::var)?,

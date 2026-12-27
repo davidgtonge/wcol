@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use wcol_data::error::{WcolError, WcolResult};
 
-use super::join::Joining;
 use super::reading::Reading;
 use super::{finalise, join, reading, reduce, PoolPorts};
 use crate::program::stream_program::{
@@ -33,7 +32,7 @@ pub(super) enum Driver {
     /// The Parquet concat: the file's bytes leave on output port 0.
     PageCopy(Box<Reading<PageCopy>>),
     /// A join task: its build ports to their ends, then its probe ports.
-    Join(Box<Joining>),
+    Join(Box<JoinTask>),
 }
 
 impl Driver {
@@ -91,10 +90,7 @@ impl Driver {
                         task.ports()
                     )));
                 }
-                Driver::Join(Box::new(Joining {
-                    task,
-                    finished: false,
-                }))
+                Driver::Join(Box::new(task))
             }
             OP_PAGE_COMPACT => {
                 if output_ports == 0 {
@@ -166,22 +162,21 @@ impl Driver {
                 let work = reading::step_ports(outputs, error, copy, max_work, touched);
                 (work, false)
             }
-            Driver::Join(join) => {
-                let work = join::step_ports(inputs, outputs, error, join, max_work, touched);
-                let task = &join.task;
+            Driver::Join(task) => {
+                let work = join::step_ports(inputs, outputs, error, task, max_work, touched);
                 (work, task.growth().is_some() || task.spilling().is_some())
             }
         }
     }
 
+    /// Whether the task is done and its last output is in the slots.
     pub(super) fn is_finished(&self) -> bool {
         match self {
-            // The reducer finishes only once its last output is in the slot.
             Driver::Reduce(task) => task.finished(),
             Driver::Finalise(f) => f.finished(),
-            Driver::Scan(scan) => scan.finished,
-            Driver::PageCopy(copy) => copy.finished,
-            Driver::Join(join) => join.finished,
+            Driver::Scan(scan) => scan.task.finished(),
+            Driver::PageCopy(copy) => copy.task.finished(),
+            Driver::Join(task) => task.finished(),
         }
     }
 }

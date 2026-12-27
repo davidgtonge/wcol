@@ -362,7 +362,6 @@ mod tests {
             offset: 0,
             codec: 0,
             length: 1,
-            dict_encoded: false,
             uncompressed: std::num::NonZeroU64::new(1),
             encodings: None,
             dictionary_bytes: None,

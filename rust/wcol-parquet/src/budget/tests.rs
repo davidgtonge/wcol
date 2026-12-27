@@ -80,6 +80,12 @@ fn footer_budgets_hold_the_row_group_that_needs_the_most() {
         string_bytes: STRING_BYTES,
     };
     assert_eq!(budgets(&[0, 1, 2, 3]), Ok(all));
+    // Column 1's chunk of 10 bytes may begin with a dictionary all the same.
+    let grown = Budgets {
+        dictionary_bytes: 220,
+        ..all
+    };
+    assert_eq!(growth_budgets(&footer, &[0, 1, 2, 3]), Ok(grown));
     let no_strings = Budgets {
         page_bytes: 103,
         dictionary_bytes: 196,
@@ -238,24 +244,24 @@ fn a_dictionary_is_bound_by_its_page_on_disk() {
         codec::Codec::Uncompressed.code(),
         codec::Codec::Snappy.code(),
     );
-    assert_eq!(bound(plain, Some(30)), 30);
+    assert_eq!(bound(plain, Some(30)), Some(30));
     // Snappy decompresses at most 64 bytes from 3: 30 bytes to 640.
-    assert_eq!(bound(snappy, Some(30)), 640);
-    assert_eq!(bound(snappy, Some(60)), 1000);
-    assert_eq!(bound(codec::Codec::Gzip.code(), Some(30)), 1000);
-    assert_eq!(bound(6, Some(30)), 1000);
+    assert_eq!(bound(snappy, Some(30)), Some(640));
+    assert_eq!(bound(snappy, Some(60)), Some(1000));
+    assert_eq!(bound(codec::Codec::Gzip.code(), Some(30)), Some(1000));
+    assert_eq!(bound(6, Some(30)), Some(1000));
     // No dictionary offset: none, unless the data pages may use one.
-    assert_eq!(bound(snappy, None), 0);
+    assert_eq!(bound(snappy, None), None);
     let ids = footer::Chunk {
         encodings: Some(Encoding::Dictionary.codes()),
         ..chunk(snappy, None)
     };
-    assert_eq!(dictionary_bound(&ids, 1000), 1000);
+    assert_eq!(dictionary_bound(&ids, 1000), Some(1000));
     let unknown = footer::Chunk {
         encodings: None,
         ..chunk(snappy, None)
     };
-    assert_eq!(dictionary_bound(&unknown, 1000), 1000);
+    assert_eq!(dictionary_bound(&unknown, 1000), Some(1000));
 }
 
 #[test]

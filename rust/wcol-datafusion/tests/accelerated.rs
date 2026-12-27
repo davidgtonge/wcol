@@ -213,9 +213,13 @@ async fn what_wcol_does_is_what_datafusion_would() {
         "SELECT 1, text, COUNT(*) AS c FROM t GROUP BY 1, text LIMIT 100000",
         "SELECT i32, i32 - 1, i32 + 2, COUNT(*) AS c FROM t GROUP BY i32, i32 - 1, i32 + 2 ORDER BY c DESC, i32 LIMIT 100000",
         "SELECT i32, i32 + 1, MIN(i16) - 1, COUNT(*) FROM t GROUP BY i32 LIMIT 100000",
-        "SELECT text AS \"T\", MIN(day), MIN(i64) AS m FROM t GROUP BY text LIMIT 100000",
+        "SELECT text AS \"T\", MIN(text), MIN(i64) AS m FROM t GROUP BY text LIMIT 100000",
         "SELECT date_part('minute', us), text, COUNT(*) FROM t GROUP BY 1, 2 LIMIT 100000",
         "SELECT x.text, COUNT(*) FROM (SELECT text, i32 AS m FROM t WHERE i32 > 3) x WHERE m < 9 GROUP BY text LIMIT 100000",
+        "SELECT i32, AVG(LENGTH(text)), SUM(LENGTH(text)), MAX(text) FROM t GROUP BY i32 HAVING COUNT(*) > 9 LIMIT 100000",
+        "SELECT COUNT(DISTINCT id) FROM t",
+        "SELECT COUNT(DISTINCT text) FROM t WHERE i32 > 3",
+        "SELECT COUNT(*), MIN(text), MAX(day) FROM t WHERE text LIKE '%a%'",
         // Under what is DataFusion's.
         "SELECT a.id, b.c FROM t a JOIN (SELECT i32, COUNT(*) AS c FROM t GROUP BY i32, text LIMIT 100000) b ON a.id = b.i32",
         "SELECT COUNT(*), SUM(c) FROM (SELECT text, i32, COUNT(*) AS c FROM t GROUP BY text, i32 LIMIT 100000)",
@@ -286,7 +290,7 @@ async fn what_is_left_says_why() {
         ),
         (
             "SELECT COUNT(*) FROM t",
-            "not known to be faster at Whole(Counts)",
+            "faster at Whole { works_out: Counts, filtered: false }",
         ),
         (
             "SELECT i16, COUNT(*) FROM t GROUP BY i16 LIMIT 100000",
@@ -301,18 +305,22 @@ async fn what_is_left_says_why() {
             "at FirstGroups(Distinct)",
         ),
         (
-            "SELECT i32, MIN(text) FROM t GROUP BY i32 LIMIT 5",
-            "the same min(t.text)",
-        ),
-        (
             "SELECT text, COUNT(*) FROM t GROUP BY text",
             "at Groups(Counts)",
         ),
         (
             "SELECT text, COUNT(DISTINCT i32) AS c FROM t GROUP BY text ORDER BY c LIMIT 3",
-            "a COUNT(DISTINCT)",
+            "(Distinct)",
         ),
-        ("SELECT COUNT(DISTINCT id) FROM t", "a COUNT(DISTINCT)"),
+        (
+            "SELECT SUM(LENGTH(text)) FROM t WHERE i32 > 3",
+            "works_out: Lengths",
+        ),
+        // Past BIGINT DataFusion's wraps around.
+        (
+            "SELECT text, SUM(i64) FROM t GROUP BY text LIMIT 100000",
+            "the same sum(t.i64)",
+        ),
         ("SELECT f64, COUNT(*) FROM t GROUP BY f64", "the same t.f64"),
         (
             "SELECT upper(text), COUNT(*) FROM t GROUP BY 1",
@@ -572,6 +580,10 @@ async fn what_wcol_refuses_as_it_runs_datafusion_does() {
         (
             "SELECT id, text FROM t WHERE id > 3 ORDER BY id LIMIT 20",
             "more than the",
+        ),
+        (
+            "SELECT id, MIN(text) FROM t GROUP BY id LIMIT 100000",
+            "a text MIN or MAX's value is longer",
         ),
         (
             "SELECT id, text, COUNT(*) AS c FROM t GROUP BY id, text ORDER BY id LIMIT 7 OFFSET 5",

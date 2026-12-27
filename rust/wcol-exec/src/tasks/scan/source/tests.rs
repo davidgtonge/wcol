@@ -235,6 +235,7 @@ fn a_scan_asks_for_room_up_to_its_footers_bound() {
         (page(361, 90), None),
         (dictionary(40), Some(budgets(100, 80))),
         (dictionary(41), None),
+        (Shortage::Ids { needs: 40 }, Some(now)),
     ] {
         assert_eq!(room_for(shortage, now, bound), wanted, "{shortage:?}");
     }

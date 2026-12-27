@@ -62,9 +62,6 @@ pub enum Problem {
     /// string buffer, which is none when the footer says its pages hold only dictionary ids
     /// or PLAIN byte arrays, which are lent from the page.
     ValueTooLong,
-    /// Dictionary ids in a column whose footer says its pages hold none, so that its output has
-    /// no room for them.
-    UndeclaredIds,
     /// Pages holding more rows than their row group, or a chunk ending before its rows do.
     Rows,
     /// Bytes in the chunk after its last row.
@@ -81,9 +78,6 @@ impl std::fmt::Display for Problem {
             Self::Room(shortage) => return shortage.fmt(f),
             Self::HeaderTooLarge => "its header is longer than the scan has room for",
             Self::ValueTooLong => "a single value is longer than the scan has room for",
-            Self::UndeclaredIds => {
-                "it uses a dictionary, and the file's footer says that none does"
-            }
             Self::Rows => "the column's pages hold more or fewer rows than the row group",
             Self::Bytes => "there is more data after the column's last row",
             Self::DictionaryOrder => "it is a dictionary page after other pages, not the first",
@@ -91,7 +85,8 @@ impl std::fmt::Display for Problem {
     }
 }
 
-/// What a scan has too little room for: what [`Scanner::grow`](crate::Scanner::grow) grows.
+/// What a scan has too little room for: what [`Scanner::grow`](crate::Scanner::grow) grows, or
+/// [`Scanner::hold_ids`](crate::Scanner::hold_ids) adds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortage {
     /// A page that does not fit the page arena beside the other columns' pages.
@@ -99,6 +94,9 @@ pub enum Shortage {
     /// A dictionary that `needs` more than the dictionary budget's `free` bytes left in this
     /// row group: the larger of its decompressed page and 4 bytes an entry.
     Dictionary { needs: usize, free: usize },
+    /// The ids of a dictionary in a column whose footer lists none, as Parquet.Net writes them:
+    /// the column's batches need `needs` bytes for them, and were given none.
+    Ids { needs: usize },
 }
 
 impl std::fmt::Display for Shortage {
@@ -111,6 +109,11 @@ impl std::fmt::Display for Shortage {
             Self::Dictionary { needs, free } => write!(
                 f,
                 "the dictionary needs {needs} bytes, and the scan has {free} left for dictionaries"
+            ),
+            Self::Ids { needs } => write!(
+                f,
+                "it uses a dictionary that the file's footer does not list, whose ids need {needs} \
+                 bytes, and the scan has none for them"
             ),
         }
     }
@@ -429,9 +432,10 @@ impl ChunkReader {
         out: &mut Output,
         cx: &mut Filling<'_>,
     ) -> Result<usize, Problem> {
-        if page.mode == Mode::Ids && out.ids.is_empty() {
-            return Err(Problem::UndeclaredIds);
-        }
+        debug_assert!(
+            page.mode == Mode::Values || out.holds_ids(),
+            "no room for ids"
+        );
         if !self.join(page.mode, out, cx) {
             return Ok(0);
         }
@@ -625,7 +629,7 @@ impl ChunkReader {
                 bytes,
                 present,
                 mask,
-                // Only a page of ids has room for them: `UndeclaredIds`, before any read.
+                // Only a page of ids has room for them: `Shortage::Ids`, before any read.
                 cx.plan.materialize.then(|| &mut ids[filled..]),
                 self.dictionary
                     .map(|d| cx.dictionaries.accept(d))

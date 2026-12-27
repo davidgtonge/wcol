@@ -11,7 +11,6 @@
 mod join;
 mod split;
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -339,11 +338,9 @@ pub(crate) fn write_export(
     let mut writers: Vec<u32> = graph.sinks().map(|task| task.id).collect();
     writers.sort_unstable();
     let failed = |err| storage_failed(to.folder.display(), err);
-    let outs =
-        (writers.iter().enumerate()).map(|(at, &task)| Ok((task, to.out(&output.layout, at)?)));
-    let mut outs: BTreeMap<u32, Out> = outs.collect::<io::Result<_>>().map_err(failed)?;
     let mut run = on.run(exec, &steps.tables, |task| {
-        outs.remove(&task).expect("each sink is a writer")
+        let at = writers.partition_point(|&before| before < task);
+        to.out(&output.layout, at).map_err(failed)
     })?;
     run.sinks.sort_unstable_by_key(|sink| sink.task);
     let outs = run.sinks.into_iter().map(|sink| sink.out);

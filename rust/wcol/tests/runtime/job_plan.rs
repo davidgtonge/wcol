@@ -19,7 +19,7 @@ use jobs::{
     plan, query, request, same_answer, table_answer, thread_counts, FileRun, BATCH_ROWS,
 };
 use wcol::native_job::{run_job, Runner};
-use wcol_data::error::ErrorClass;
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::stream_pool::{
     PoolPorts, ReadAt, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
@@ -2834,8 +2834,15 @@ fn a_stop_or_a_failed_read_ends_a_run_whose_scans_wait_to_grow() {
             reads: AtomicUsize::new(usize::from(fails.is_none())),
         };
         let sources = [Source::Remote(&source)];
-        run_until_stopped(exec, &sources, threads, mib << 20, &stop, |_| Vec::new())
-            .map(|ran| ran.memory)
+        run_until_stopped(
+            exec,
+            &sources,
+            threads,
+            mib << 20,
+            &stop,
+            |_| Ok(Vec::new()),
+        )
+        .map(|ran| ran.memory)
     };
     let refused = |ran: Result<Memory, NativeError>| match ran {
         Err(NativeError::Task { error, .. }) => error.class() == ErrorClass::Refused,
@@ -3194,6 +3201,29 @@ fn a_run_fails_with_reads_in_flight() {
     }
 }
 
+/// A sink that its caller cannot make fails the run with the caller's own error, before a task
+/// reads.
+#[test]
+fn a_sink_that_cannot_be_made_fails_its_run() {
+    use std::sync::atomic::AtomicBool;
+    use wcol_host::run_native::run_until_stopped;
+    let file = fixture();
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) =
+        json_job(&file, "SELECT COUNT(DISTINCT p) AS u FROM t", 3, "")
+    else {
+        panic!("expected json");
+    };
+    let full = || WcolError::new(ErrorClass::Retryable, "no room for a file");
+    for executor in executors() {
+        let stop = AtomicBool::new(false);
+        let sources = [Source::Memory(&[])];
+        let sink = |_| Err::<Vec<u8>, _>(full());
+        let ran = run_until_stopped(&exec, &sources, executor, u64::MAX, &stop, sink);
+        let failed = ran.map(drop).expect_err("a run with no sink");
+        assert_eq!(WcolError::from(failed), full(), "{executor:?}");
+    }
+}
+
 /// A sink whose caller stops the run as a step writes to it, or as its task ends and flushes it.
 struct StopsAt<'a> {
     flush: bool,
@@ -3215,7 +3245,7 @@ impl std::io::Write for StopsAt<'_> {
 
 /// A stop before any task has run, or while one runs, cancels the run. One that comes as the
 /// last task is freed finds nothing left to stop, and the answer stands. The sink's task is the
-/// last to be freed on one worker; on more, one that fed it may still be ending its last pass,
+/// last to be freed on one thread; on more, one that fed it may still be ending its last pass,
 /// and the stop then cancels the run.
 #[test]
 fn a_stop_cancels_a_run_until_its_last_task_has_finished() {
@@ -3229,16 +3259,17 @@ fn a_stop_cancels_a_run_until_its_last_task_has_finished() {
         panic!("expected json");
     };
     let sources = [Source::Memory(&file)];
-    for threads in thread_counts() {
+    for executor in executors() {
+        let side_by_side = matches!(executor, Executor::Threads(threads) if threads.workers > 1);
         for (stopped, flush, cancels, answers) in [
             (true, true, true, false),
             (false, false, true, false),
-            (false, true, threads.workers > 1, true),
+            (false, true, side_by_side, true),
         ] {
             let stop = AtomicBool::new(stopped);
-            let sink = |_| StopsAt { flush, stop: &stop };
-            let ran = run_until_stopped(&exec, &sources, threads, u64::MAX, &stop, sink);
-            let case = format!("{threads:?}, stopped: {stopped}, at the flush: {flush}");
+            let sink = |_| Ok(StopsAt { flush, stop: &stop });
+            let ran = run_until_stopped(&exec, &sources, executor, u64::MAX, &stop, sink);
+            let case = format!("{executor:?}, stopped: {stopped}, at the flush: {flush}");
             match ran.map(drop) {
                 Err(NativeError::Cancelled) => assert!(cancels, "{case}"),
                 other => assert!(answers && other.is_ok(), "{case}: {other:?}"),

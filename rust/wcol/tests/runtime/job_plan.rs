@@ -3430,6 +3430,8 @@ fn a_thread_the_os_refuses_fails_the_run() {
         let said = String::from_utf8_lossy(&child.stdout);
         let case = format!("stacks of {stack}, {workers} workers");
         assert!(child.status.success(), "{case}: {}: {said}", child.status);
+        // A name that is no test's runs none, and succeeds.
+        assert!(said.contains("1 passed"), "{case}: {said}");
     }
 }
 

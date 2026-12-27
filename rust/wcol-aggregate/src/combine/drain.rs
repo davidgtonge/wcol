@@ -129,8 +129,6 @@ impl Combiner {
 impl Local {
     /// Write the flush's next frame into `out`, if one waits. With the last, the table is empty
     /// again, or gone for what forwards from here on ([`Local::refill`]).
-    // Kept out of `next_frame_into`, as `Forward::join` is.
-    #[inline(never)]
     fn next_frame(
         &mut self,
         c: &mut Common,

@@ -10,6 +10,8 @@ import path from "node:path";
 import { strict as assert } from "node:assert";
 import { after, before, describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
+import { type JobRecord, jobRows } from "../scripts/harness.ts";
+import { deferred } from "../src/runtime/concurrency.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
 import { inProcessCluster, installWorkerWasm, jobBucket, mortalCoordinator, nativeContainers, parquetOf, SOURCE } from "./helpers/in-process-cluster.ts";
 
@@ -202,6 +204,58 @@ describe("the nodes of a job's later graphs", () => {
       }
     });
   }
+
+  it("are not opened by an attempt that lost the job in its first graph, and the next attempt's answer and timing stand", { timeout: 60_000 }, async () => {
+    const jobId = "later-lost";
+    const { Mortal, record, expire } = mortalCoordinator(jobId);
+    const bucket = jobBucket(source);
+    const get = bucket.get.bind(bucket);
+    const [reading, reread] = [deferred(), deferred()];
+    let held = false;
+    // The first read of the table's rows, in the first attempt's step; its footer is at its end.
+    bucket.get = async (key, options) => {
+      if (!held && key === SOURCE && (options?.range?.offset ?? Infinity) < 1024) {
+        held = true;
+        reading.resolve();
+        await reread.promise;
+      }
+      return get(key, options);
+    };
+    const called = new Set<number>();
+    const jobs = inProcessCluster(bucket, {
+      Coordinator: Mortal,
+      env: { WCOL_JOB_SYNC_MS: "0" },
+      before: ({ method, params }) => {
+        if (method === "runTask") called.add((params as { executionAttempt: number }).executionAttempt);
+      },
+    });
+    const timing = () => {
+      const file = bucket.objects.get(`_jobs/${jobId}/timing.json`);
+      return file && (JSON.parse(new TextDecoder().decode(file)) as { attempt: number; outcome: string });
+    };
+    try {
+      const accepted = await jobs.submit({ ...job(jobId, wider, { format: "json" }), hashReducers: 2 });
+      assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
+      await reading.promise;
+      // Recovery reads the job's graph and descriptor, written beside the first attempt.
+      await until(() => ["graph", "descriptor"].every((kind) => [...bucket.objects.keys()].some((key) => key.startsWith(`_jobs/${jobId}/${kind}-`))));
+      await expire();
+      await jobs.alarm(jobId);
+      await until(async () => (await record()).state !== "running" && timing() !== undefined);
+      const won = await record();
+      assert.deepEqual([won.state, won.executionAttempt, won.failedAttempts], ["completed", 2, 0]);
+      reread.resolve();
+      await jobs.idle();
+      assert.deepEqual([...called], [2]);
+      assert.deepEqual(await record(), won);
+      assert.deepEqual([timing()?.attempt, timing()?.outcome], [2, "ok"]);
+      const rows = jobRows((await jobs.status(jobId)) as JobRecord).map((row) => row.map(Number));
+      assert.deepEqual(rows, await duckRows(wider, [path.join(dir, SOURCE)]));
+    } finally {
+      reread.resolve();
+      await jobs.idle();
+    }
+  });
 
   it("cost one write of the job's record, and only where a graph uses more of them than the first", { timeout: 60_000 }, async () => {
     const writes = async (jobId: string, sql: string) => {

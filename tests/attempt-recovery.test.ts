@@ -17,6 +17,7 @@ import {
 } from "../cloudflare/src/coordinator/record.ts";
 import { noteBeat, startRenewal, type StallWatch, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
 import { attemptKey } from "../src/runtime/coordinator/unit-claims.ts";
+import { writeAttemptTiming } from "../cloudflare/src/coordinator/attempt-timing.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
 import { graphOf, loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
@@ -25,6 +26,7 @@ import { graphJobStatus, inlineDelivery, recoverGraphJob } from "../cloudflare/s
 import { timedRecord } from "../scripts/harness.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
+import { createStageTimeline } from "../src/runtime/coordinator/stage-timeline.ts";
 import { sinkTaskIds } from "../src/runtime/coordinator/job-replay.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
@@ -488,6 +490,15 @@ describe("a job's status", () => {
     objects.set("_jobs/job/timing.json", JSON.stringify({ attempt: 1, outcome: "failed", stages }));
     const status = await graphJobStatus(ctx, "job");
     assert.deepEqual([status.executionAttempt, status.timingAttempt, status.stages], [2, 1, stages]);
+  });
+
+  it("keeps the later attempt's timing when an earlier one ends after it", async () => {
+    const { ctx, job } = coordinator(record({ executionAttempt: 2 }));
+    const timingAfter = async (attempt: number) => {
+      await writeAttemptTiming(ctx, job(), attempt, null, { timeline: createStageTimeline(), facts: new Map() }, undefined);
+      return (await graphJobStatus(ctx, "job")).timingAttempt;
+    };
+    assert.deepEqual([await timingAfter(1), await timingAfter(2), await timingAfter(1)], [1, 2, 2]);
   });
 
   it("leaves out what only recovery reads: a publication's tries, and which attempt's outputs are written", async () => {

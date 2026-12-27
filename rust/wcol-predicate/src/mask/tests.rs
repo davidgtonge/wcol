@@ -92,6 +92,13 @@ fn and_bits_matches_retain_row_at_every_offset() {
     }
 }
 
+/// The block's rows from 60 on: its second word lies past the mask's two.
+#[test]
+#[should_panic(expected = "index out of bounds")]
+fn rows_past_the_mask_panic_rather_than_pass_unfiltered() {
+    and_bits(&mut full_mask(64), 60, 0, 8);
+}
+
 #[test]
 fn and_values_unaligned_matches_retain_row() {
     let values: Vec<i32> = (0..32).collect();

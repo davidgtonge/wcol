@@ -2,12 +2,16 @@
 
 #[path = "../../wcol-athena/tests/fake/mod.rs"]
 mod fake_athena;
+#[expect(dead_code, reason = "only a part of it is used here")]
+#[path = "../../wcol-remote/tests/server/mod.rs"]
+mod site;
 mod warehouse;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,7 +24,8 @@ use wcol_athena::Athena;
 use wcol_plan::plan::job::Dialect;
 use wcol_remote::s3::{Config, Credentials};
 use wcol_server::callers::Callers;
-use wcol_server::engine::Limits;
+use wcol_server::engine::{Engine, Limits};
+use wcol_server::remote::STORE_REQUESTS;
 use wcol_server::server::{Mode, Server, Settings, Tables};
 use wcol_server::tables::Table;
 
@@ -92,7 +97,11 @@ fn start_beside(
 }
 
 fn start_of(served: &Arc<Served>, mode: Mode, settings: Settings) -> String {
-    let server = Server::new(client(served, TOKEN), mode, settings).unwrap();
+    start_with(client(served, TOKEN), mode, settings)
+}
+
+fn start_with(engine: Engine, mode: Mode, settings: Settings) -> String {
+    let server = Server::new(engine, mode, settings).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let callers = Callers::of(vec!["wcol.internal".into()]).unwrap();
@@ -354,6 +363,81 @@ fn each_table_is_looked_at_by_itself() {
         until(&address, sql, |got| got.body["rows"] == wanted);
     }
     drop(silent);
+}
+
+/// A site with a file at every path, which says nothing while it is `silent`.
+#[derive(Default)]
+struct Site {
+    silent: AtomicBool,
+    /// Requests that hear nothing.
+    held: AtomicUsize,
+}
+
+impl Site {
+    fn serve(self: &Arc<Self>) -> String {
+        let site = Arc::clone(self);
+        let bytes = std::fs::read(warehouse::fixtures().join("partitioned/data-1.parquet"));
+        let bytes = bytes.unwrap();
+        let address = site::serve("127.0.0.1:0", move |request| {
+            site.held.fetch_add(1, Ordering::Relaxed);
+            while site.silent.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            site.held.fetch_sub(1, Ordering::Relaxed);
+            site::Reply::bytes(request, &bytes, "\"1\"")
+        });
+        format!("http://{}", address.unwrap())
+    }
+}
+
+/// However many requests wait for the silent one.
+#[test]
+fn a_site_that_says_nothing_holds_up_no_other() {
+    let [silent, other] = [(); 2].map(|()| Arc::new(Site::default()));
+    let (at, elsewhere) = (silent.serve(), other.serve());
+    let table = |name: &str, at: &str, files: usize| {
+        let files = (0..files).map(|file| format!("{at}/{name}/{file}.parquet").into());
+        Table::Files(wcol::query::Table {
+            name: name.into(),
+            files: files.collect(),
+            types: Vec::new(),
+            uncut: false,
+        })
+    };
+    // Looking at these alone takes all the requests that a store may have at once.
+    let mut tables: Vec<Table> = (["a", "b", "c", "d"].iter())
+        .map(|name| table(name, &at, STORE_REQUESTS / 4))
+        .collect();
+    tables.push(table("other", &elsewhere, 1));
+    let settings = Settings {
+        at_once: 3,
+        ..SETTINGS
+    };
+    let address = start_with(warehouse::remote(None), Mode::Alone(tables), settings);
+
+    silent.silent.store(true, Ordering::Relaxed);
+    thread::scope(|scope| {
+        let held = ["a", "b"].map(|name| {
+            let sql = format!("SELECT SUM(id) FROM {name}");
+            let address = &address;
+            scope.spawn(move || ask(address, &sql).status)
+        });
+        let began = Instant::now();
+        while silent.held.load(Ordering::Relaxed) < STORE_REQUESTS {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "too few requests"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let asked = Instant::now();
+        let got = ask(&address, "SELECT SUM(id) FROM other");
+        let took = asked.elapsed();
+        silent.silent.store(false, Ordering::Relaxed);
+        assert_eq!(got.status, 200, "{}", got.body);
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert_eq!(held.map(|held| held.join().unwrap()), [200, 200]);
+    });
 }
 
 #[test]

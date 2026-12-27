@@ -18,7 +18,6 @@ use crate::addresses::Addresses;
 use crate::concurrent;
 use crate::ticks::{is_tick, wanted, Ticks};
 use crate::traffic::{Next, Open, Progress, Traffic};
-use crate::turns::Turns;
 use wcol_data::stop::Until;
 
 /// How long the hosts' addresses are used before they are looked up again, as a store may move.
@@ -104,8 +103,6 @@ pub struct Client<S> {
     store: S,
     agent: Agent,
     patience: Patience,
-    /// Of requests, held until each has given all its bytes.
-    turns: Turns,
     traffic: Traffic,
 }
 
@@ -149,16 +146,16 @@ enum Part {
 }
 
 /// An answer that gives what was asked for.
-struct Answer<'a> {
+struct Answer {
     /// Of the file, if the answer is a part of it.
     version: Option<Version>,
-    body: Body<'a>,
+    body: Body,
 }
 
 /// An answer's body, yet to be read.
-struct Body<'a> {
+struct Body {
     reader: ureq::BodyReader<'static>,
-    open: Open<'a>,
+    open: Open,
     patience: Patience,
     began: Instant,
     /// When it last gave something.
@@ -179,7 +176,7 @@ enum Failed {
 }
 
 impl<S: Store> Client<S> {
-    /// Asks for at most `at_once` things at a time, and keeps as many connections open.
+    /// Asks each host for at most `at_once` things at a time, and keeps as many connections open.
     pub(crate) fn with(store: S, at_once: usize, patience: Patience) -> Self {
         let config = Agent::config_builder()
             .user_agent("wcol")
@@ -209,8 +206,7 @@ impl<S: Store> Client<S> {
             store,
             agent,
             patience,
-            turns: Turns::new(at_once),
-            traffic: Traffic::new(),
+            traffic: Traffic::new(at_once),
         }
     }
 
@@ -220,7 +216,7 @@ impl<S: Store> Client<S> {
 
     /// All of `file`, which may have at most `most` bytes.
     pub fn whole(&self, file: &S::File, most: u64, until: &Until) -> WcolResult<Vec<u8>> {
-        let bytes = self.attempts(until, |_| {
+        let bytes = self.attempts(file, until, |_| {
             let mut body = self.get(file, Part::Whole, None)?.body;
             let (mut bytes, mut piece) = (Vec::new(), [0; RECEIVE_BYTES]);
             while bytes.len() as u64 <= most {
@@ -265,7 +261,7 @@ impl<S: Store> Client<S> {
         }
         // What has come of it, and of which version: an attempt asks for the rest of that one.
         let (mut arrived, mut seen) = (0, None);
-        self.attempts(until, |repeats| {
+        self.attempts(file, until, |repeats| {
             let part = Part::Range {
                 offset: offset + arrived as u64,
                 length: (buf.len() - arrived) as u64,
@@ -299,7 +295,7 @@ impl<S: Store> Client<S> {
         length: u64,
         until: &Until,
     ) -> WcolResult<(Version, Vec<u8>)> {
-        self.attempts(until, |repeats| {
+        self.attempts(file, until, |repeats| {
             let mut answer = self.get(file, Part::Last(length), None)?;
             let version = answer.version.ok_or_else(sizeless)?;
             let mut bytes = vec![0; length.min(version.size) as usize];
@@ -317,7 +313,7 @@ impl<S: Store> Client<S> {
         headers: Headers,
         until: &Until,
     ) -> WcolResult<()> {
-        self.attempts(until, |_| {
+        self.attempts(file, until, |_| {
             let url = self.store.url(file)?;
             let mut headers = headers.clone();
             headers.push(("host", host(&url)));
@@ -336,19 +332,21 @@ impl<S: Store> Client<S> {
         .map_err(|why| why.context(file))
     }
 
-    /// `ask` for something of a file until it has it, asking again would not help, or it is wanted no
+    /// `ask` for something of `file` until it has it, asking again would not help, or it is wanted no
     /// longer than `until`. It is told how often it was asked again as an answer was slow.
     fn attempts<T>(
         &self,
+        file: &S::File,
         until: &Until,
         mut ask: impl FnMut(u32) -> Result<T, Failed>,
     ) -> WcolResult<T> {
+        let host = self.traffic.of(host(&self.store.url(file)?));
         let mut wait = self.patience.backoff;
         let (mut attempt, mut repeats) = (1, 0);
         loop {
             let turn = match until {
-                Until::Never => self.turns.wait_for(Duration::MAX),
-                Until::Set(_) => self.turns.wait_unless(Duration::MAX, || until.is_over()),
+                Until::Never => host.turns.wait_for(Duration::MAX),
+                Until::Set(_) => host.turns.wait_unless(Duration::MAX, || until.is_over()),
             };
             // One may come as its query stops.
             let Some(turn) = turn.filter(|_| !until.is_over()) else {
@@ -384,12 +382,7 @@ impl<S: Store> Client<S> {
     }
 
     /// An answer that gives `part` of `file`, of `version` if one is given.
-    fn get(
-        &self,
-        file: &S::File,
-        part: Part,
-        version: Option<&Version>,
-    ) -> Result<Answer<'_>, Failed> {
+    fn get(&self, file: &S::File, part: Part, version: Option<&Version>) -> Result<Answer, Failed> {
         let range = part.header();
         let mut url = self.store.url(file)?;
         for _ in 0..=S::REDIRECTS {
@@ -398,7 +391,7 @@ impl<S: Store> Client<S> {
             headers.extend(etag.map(|etag| ("if-match", etag.to_owned())));
             headers.extend(range.clone().map(|range| ("range", range)));
             let headers = self.store.headers(Method::Get, &url, headers)?;
-            let open = self.traffic.open(host(&url));
+            let open = self.traffic.of(host(&url)).open();
             let response = self.send(&url, &headers)?;
             if S::REDIRECTS > 0 && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
             {
@@ -469,7 +462,7 @@ impl<S: Store> Client<S> {
     }
 }
 
-impl Body<'_> {
+impl Body {
     /// Fill the rest of `buf`, of which so much has `arrived`, with all that it gives. Its rest was
     /// asked for again `repeats` times before.
     fn fill(&mut self, buf: &mut [u8], arrived: &mut usize, repeats: u32) -> Result<(), Failed> {

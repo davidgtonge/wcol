@@ -25,8 +25,9 @@ pub const PREFETCHES: usize = 32;
 /// Data files whose footers are read before a query asks: of a table with more, the first ones,
 /// as all of theirs might not fit in what is kept.
 const WARM_FILES: usize = 1000;
-/// The requests of all queries in flight at once, of each store: what one alone may use, and room
-/// beside it.
+/// The requests of all queries in flight at once, to each host: what one alone may use, and room
+/// beside it. S3 has a host for each bucket. Over all hosts, their threads bound them: those of the
+/// queries that run, and of the tables that are looked at.
 pub const STORE_REQUESTS: usize = 256;
 
 pub struct Remote {

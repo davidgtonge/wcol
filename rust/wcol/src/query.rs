@@ -24,7 +24,7 @@ use crate::file_version::FileVersion;
 use crate::native_job::{
     default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner, NEVER,
 };
-pub use crate::open_file::{is_elsewhere, Lent, RemoteVersion};
+pub use crate::open_file::{check_written_here, is_elsewhere, Lent, RemoteVersion};
 use crate::open_file::{OpenFile, Place, ToOpen};
 use wcol_host::run_native::{Executor, Source, Threads, IO_PLACES};
 

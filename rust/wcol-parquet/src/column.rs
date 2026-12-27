@@ -24,8 +24,6 @@ mod dictionaries;
 mod load;
 mod output;
 
-use std::ops::Range;
-
 pub use self::dictionaries::Dictionaries;
 use self::dictionaries::Dictionary;
 pub use self::load::Loading;
@@ -144,8 +142,8 @@ pub struct Filling<'a> {
     /// The string region of the column being filled: where its byte-array values go, from the
     /// front.
     pub strings: &'a mut [u8],
-    /// Batch selection, when a fused filter is running.
-    pub selection: Option<&'a mut Selection>,
+    /// The batch's rows still kept.
+    pub selection: &'a mut Selection,
     /// What the scan does with the column: the predicates its pages evaluate, and whether its
     /// values are kept. Borrowed from the scan, which plans each column once.
     pub plan: &'a ColumnPlan,
@@ -310,7 +308,7 @@ impl ChunkReader {
         cx: &mut Filling<'_>,
     ) -> Result<Fill, ColumnError> {
         loop {
-            let to = match selected(cx.selection.as_deref(), out.rows, rows) {
+            let to = match cx.selection.run(out.rows, rows) {
                 Some(run) if run.start == out.rows => run.end,
                 Some(run) => {
                     self.pass(out, run.start - out.rows);
@@ -338,9 +336,7 @@ impl ChunkReader {
             match (self.phase, self.unread) {
                 (_, Unread::Drop(d)) => {
                     let n = (to - out.rows).min(usize::try_from(d).unwrap_or(usize::MAX));
-                    if let Some(selection) = cx.selection.as_deref_mut() {
-                        crate::predicate::and_dict_run(selection, out.rows, n as u32, false);
-                    }
+                    crate::predicate::and_dict_run(cx.selection, out.rows, n as u32, false);
                     self.pass(out, n);
                 }
                 (Phase::Reading(page), Unread::Skip(n)) if n > 0 => {
@@ -629,7 +625,7 @@ impl ChunkReader {
         let (bytes, present) = (&room[..page.size], &mut present[filled..filled + rows]);
         let reader = &mut page.reader;
         let mask = Mask {
-            selection: cx.selection.as_deref_mut(),
+            selection: &mut *cx.selection,
             row_base: filled,
         };
         let counters = &mut *cx.counters;
@@ -693,54 +689,44 @@ impl ChunkReader {
     /// in the values read from it.
     fn test_values(&self, read: usize, out: &Output, cx: &mut Filling<'_>) {
         let filled = out.rows;
-        if let Some(mask) = cx.selection.as_mut() {
-            let present = &out.present[filled..filled + read];
-            match (&cx.plan.preds, &out.values) {
-                (ColumnPreds::None, _) => {}
-                (ColumnPreds::Ints(tests), Values::Ints(v)) => {
-                    let values = v.view().slice(filled..filled + read);
-                    and_int_tests(mask, filled, values, present, tests)
-                }
-                (
-                    ColumnPreds::Texts(preds),
-                    Values::Bytes {
+        let mask = &mut *cx.selection;
+        let present = &out.present[filled..filled + read];
+        match (&cx.plan.preds, &out.values) {
+            (ColumnPreds::None, _) => {}
+            (ColumnPreds::Ints(tests), Values::Ints(v)) => {
+                let values = v.view().slice(filled..filled + read);
+                and_int_tests(mask, filled, values, present, tests)
+            }
+            (
+                ColumnPreds::Texts(preds),
+                Values::Bytes {
+                    offsets,
+                    lengths,
+                    layout,
+                },
+            ) => {
+                // Lent values are where the page holds them; packed ones in the column's
+                // string region.
+                let values = match layout {
+                    Layout::Lent => ByteValues {
                         offsets,
-                        lengths,
-                        layout,
+                        lengths: Some(lengths),
+                        bytes: self.page(cx.arena).expect("a column's page is in its slot"),
                     },
-                ) => {
-                    // Lent values are where the page holds them; packed ones in the column's
-                    // string region.
-                    let values = match layout {
-                        Layout::Lent => ByteValues {
-                            offsets,
-                            lengths: Some(lengths),
-                            bytes: self.page(cx.arena).expect("a column's page is in its slot"),
-                        },
-                        Layout::Packed { .. } => ByteValues {
-                            offsets,
-                            lengths: None,
-                            bytes: cx.strings,
-                        },
-                    };
-                    and_text_preds(mask, filled, values, present, preds)
-                }
-                (ColumnPreds::Ints(_) | ColumnPreds::Texts(_), _) => {
-                    unreachable!("a column's predicates are compiled for its type")
-                }
+                    Layout::Packed { .. } => ByteValues {
+                        offsets,
+                        lengths: None,
+                        bytes: cx.strings,
+                    },
+                };
+                and_text_preds(mask, filled, values, present, preds)
+            }
+            (ColumnPreds::Ints(_) | ColumnPreds::Texts(_), _) => {
+                unreachable!("a column's predicates are compiled for its type")
             }
         }
         if !cx.plan.materialize {
             cx.counters.filter_only_materialized_bytes += value_bytes(&out.values, filled, read);
         }
-    }
-}
-
-/// The run of rows of `from..to` to read next ([`Selection::run`]); all of them without a
-/// selection.
-fn selected(selection: Option<&Selection>, from: usize, to: usize) -> Option<Range<usize>> {
-    match selection {
-        Some(selection) => selection.run(from, to),
-        None => (from < to).then_some(from..to),
     }
 }

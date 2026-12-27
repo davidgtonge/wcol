@@ -616,7 +616,7 @@ impl Scanner {
                 dictionaries: &self.dictionaries,
                 strings: &mut self.strings[current.regions[k].clone()],
                 plan: &self.plans[k],
-                selection: Some(&mut self.selection),
+                selection: &mut self.selection,
                 counters: &mut self.counters,
                 source_ns: &mut self.source_ns,
             };

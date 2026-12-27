@@ -21,6 +21,7 @@ use wcol_parquet::column::{
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::Chunk;
 use wcol_parquet::page::ColumnType;
+use wcol_parquet::selection::Selection;
 use wcol_parquet::{ColumnPlan, Counters, SourceNs};
 
 /// The most rows a read takes.
@@ -50,6 +51,7 @@ struct Scan<'a> {
     decompressor: Decompressor,
     header: Vec<u8>,
     strings: Vec<u8>,
+    selection: Selection,
     plan: ColumnPlan,
     counters: Counters,
     source_ns: SourceNs,
@@ -68,6 +70,8 @@ impl<'a> Scan<'a> {
             decompressor: Decompressor::new([column.codec]).unwrap(),
             header: vec![0; feed.header],
             strings: vec![0; feed.strings],
+            // More rows than any batch here has.
+            selection: Selection::all(512),
             plan: ColumnPlan::keep(),
             counters: Counters::default(),
             source_ns: SourceNs::default(),
@@ -91,7 +95,7 @@ impl<'a> Scan<'a> {
             arena: self.arena,
             dictionaries: self.dictionaries,
             strings: &mut self.strings,
-            selection: None,
+            selection: &mut self.selection,
             plan: &self.plan,
             counters: &mut self.counters,
             source_ns: &mut self.source_ns,

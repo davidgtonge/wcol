@@ -178,13 +178,12 @@ fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
             })?,
             deleted: {
                 let mut next = Some(0u32);
-                cur.var_list(|cur| {
+                cur.var_shared(|cur| {
                     let kept = cur.var_u32()?;
                     let row = next.and_then(|next| next.checked_add(kept));
                     next = row.and_then(|row| row.checked_add(1));
                     row.ok_or(Malformed::Invalid("a deleted row past 32 bits"))
                 })?
-                .into()
             },
         })
     })?;

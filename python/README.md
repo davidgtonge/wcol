@@ -86,6 +86,28 @@ to its end or close its reader, or use `wcol.query()` for one of them.
 Each query reads the files as they are when it starts. Once the connection is closed it takes no more
 queries. An answer that is being read can be read to its end, and then the files close.
 
+## Files in S3
+
+With `s3=True`, on `query` or `connect`, a table's files may be Parquet files in S3:
+
+```python
+wcol.query({"hits": "s3://my-bucket/hits.parquet"}, sql, s3=True)
+```
+
+It needs AWS credentials where the AWS tools have them, in environment variables, the shared files or
+a container's role
+([the whole list](https://github.com/davidgtonge/wcol/blob/main/docs/command.md#files-in-s3-and-at-urls)),
+and none for a public bucket. S3 charges for each request, and for bytes that leave its region: a
+query makes one request for each file, to open it, and more for the columns it reads.
+
+- It is off unless you ask, and no environment variable turns it on. If others choose the names of
+  the files, leave it off: they would read with your credentials.
+- Write the name as a string, as `Path` takes a `/` out of `s3://`.
+- `connect` opens a file in S3 again for each query, so that it sees a new version.
+- Copy a CSV file to your machine first, and name each file, as `*` is not expanded. Answers are
+  written to your machine only.
+- A file at a URL is not read: copy it first.
+
 ## Values
 
 What a value is depends on its column's type, never on the value.
@@ -136,8 +158,8 @@ wcol.query(tables, sql, threads=4, memory=512 * 2**20)
 A query that fails raises a `wcol.WcolError` with a `code`:
 
 - `WCOL_REFUSED`: WCOL does not support this SQL, or cannot run it in this much memory.
-- `WCOL_BAD_INPUT`: a file or column that is not there, a file that is not valid Parquet or CSV, or text that is not SQL, such as a string that never ends.
-- `WCOL_RETRYABLE`: the machine failed, such as a full disk, or a file was written to meanwhile.
+- `WCOL_BAD_INPUT`: a file or column that is not there, a file in S3 that you may not read, a file that is not valid Parquet or CSV, or text that is not SQL, such as a string that never ends.
+- `WCOL_RETRYABLE`: the machine failed, such as a full disk, S3 did not answer, or a file was written to meanwhile.
 - `WCOL_CLOSED`: the connection was closed before the answer was read.
 - `WCOL_BUG`: a fault in WCOL. Please [report it](https://github.com/davidgtonge/wcol/issues).
 
@@ -155,7 +177,8 @@ CPython 3.10 or later, but not its free-threaded build, on:
 
 On x64 the CPU needs AVX2: Intel since 2013, AMD since 2015.
 
-It reads and writes files on local disk, not over HTTP or in S3. It does not read Arrow in memory yet.
+It reads files on local disk and [in S3](#files-in-s3), not over HTTP, and writes them on local disk.
+It does not read Arrow in memory yet.
 
 ## Licence
 

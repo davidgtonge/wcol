@@ -16,13 +16,16 @@ on:
       - rust/Cargo.lock
       - rust/wcol-arrow/**
       - rust/wcol-python/**
+      - rust/wcol-remote/**
       - rust/wcol/src/answer.rs
       - rust/wcol/src/arrow_c.rs
       - rust/wcol/src/arrow_c/**
       - rust/wcol/src/export.rs
       - rust/wcol/src/export/**
+      - rust/wcol/src/open_file.rs
       - rust/wcol/src/package.rs
       - rust/wcol/src/query.rs
+      - rust/wcol/src/remote.rs
       - scripts/third-party-licences.sh
   workflow_dispatch:
     inputs:

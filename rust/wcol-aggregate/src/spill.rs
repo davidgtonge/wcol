@@ -185,6 +185,11 @@ pub(crate) fn most_partitions(s: &Schema) -> usize {
 }
 
 /// What a reducer has spilled and not yet read back, and the buffers it writes and reads it by.
+///
+/// `writing` is for a spill alone, and `reading` for a rebuild and the spills it stops for. No type
+/// says so, as neither can go in its phase: their buffers are allocated once and serve every run,
+/// and a phase is moved whole when it ends. Instead `tests/scratch.rs` fills each with garbage
+/// while it is not in use, which changes nothing a reducer does.
 pub(crate) struct Spills {
     /// Spilled blocks kept in memory.
     pub blocks: Blocks,

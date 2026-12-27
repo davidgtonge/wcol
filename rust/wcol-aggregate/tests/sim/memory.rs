@@ -429,6 +429,59 @@ fn a_receiving_table_grows_into_the_blocks_budget_until_its_first_spill() {
     }
 }
 
+/// A receiving table that grew past the config's size opens again within it once its first spill
+/// is sealed: its old buffers go before its new ones are made, so that step never holds more than
+/// it began with.
+#[test]
+fn a_table_that_opens_again_holds_no_more_than_it_gave_up() {
+    let mut rng = Rng(41);
+    for keys in [Keys::Numeric, Keys::Strings] {
+        let schema = keys.schema();
+        let (bytes, _) = input(&mut rng, keys, 6, 400, 1_000_000);
+        let c = Config {
+            block_memory: 1 << 17,
+            ..config(schema, 1, 64, 1 << 10)
+        };
+        let mut r = Reducer::new(c).unwrap();
+        let mut host = Host {
+            fed: vec![0],
+            ended: vec![false],
+            inputs: vec![bytes],
+            rng: Rng(1),
+            max_chunk: 1 << 20,
+            cut: false,
+            carries: 0,
+        };
+        let (mut event, mut written) = (Event::Poll, 0);
+        let sealed = loop {
+            event = match step(&mut r, event) {
+                Action::NeedInput => host.feed(&mut r).expect("input for the reducer"),
+                // A block kept in memory needs no old buffer, and nor do some growths: refused,
+                // the table spills, and to the host.
+                Action::Grow {
+                    op,
+                    temporary_bytes: 0,
+                    ..
+                } => Event::Refused(op),
+                Action::Grow { op, .. } => Event::Done(op),
+                Action::Write { op, .. } => {
+                    written += 1;
+                    Event::Done(op)
+                }
+                Action::Seal { op, .. } => break Event::Done(op),
+                other => panic!("a first spill comes before anything else: {other:?}"),
+            }
+        };
+        assert!(written > 1, "{keys:?}: a spill of {written} blocks");
+        let before = live_bytes();
+        reset_peak();
+        step(&mut r, sealed);
+        let (after, peak) = (live_bytes() - before, peak_bytes() - before);
+        assert!(after < 0, "{keys:?}: gave up nothing, {after}");
+        assert_eq!(peak, 0, "{keys:?}: held more on the way to {after}");
+    }
+}
+
 /// Every growth refused alone, the rest granted: a reducer asks as it receives, spills, rebuilds
 /// and folds pairs, for its table, a wider column and its blocks, and whichever the host
 /// refuses, it outputs the oracle's groups. A count of 200 in each of the later partials fits a

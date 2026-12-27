@@ -322,6 +322,12 @@ pub(crate) fn give_back(
 }
 
 /// Release the empty table and open it again at `size`, with its order.
+///
+/// `size` holds no more than the table and its order did, and the table's old bytes go before any
+/// new are made, so they are never all held at once
+/// (`a_table_that_opens_again_holds_no_more_than_it_gave_up`). When the old order goes matters
+/// less: an order takes 8 bytes a group, and a table more than that for its hash and index alone, so
+/// a new order takes less than half of what was held, which is less than the table gave up.
 fn reopen(resident: &mut Resident, size: TableSize) -> Result<(), Error> {
     let Resident { table, order, .. } = resident;
     table::release(table).map_err(refused)?;

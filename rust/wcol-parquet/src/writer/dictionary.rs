@@ -4,7 +4,8 @@
 use wcol_data::catalog::PhysicalType;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::{Chunk, ParquetSinkColumn, Values};
+use super::held::{Chunk, Values};
+use super::ParquetSinkColumn;
 
 /// The values between two looks at whether a dictionary pays: one of few repeats is given up
 /// after the first.

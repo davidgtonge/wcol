@@ -1,3 +1,4 @@
+use super::held::Values;
 use super::*;
 use compact_parquet_thrift::{Error as ThriftError, Reader, WireType};
 use wcol_data::catalog::PhysicalType::{Int32, Int64};

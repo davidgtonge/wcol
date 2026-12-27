@@ -124,6 +124,8 @@ impl TopKOp {
                 .ok_or_else(|| format!("topk column {} was not decoded", key.column))?;
             key_columns.push(*column);
         }
+        // Read out of the vector here, once, and not for each row.
+        let key_columns = key_columns.as_slice();
         let is_selected = |&row: &usize| selected.is_none_or(|words| is_set(words, row));
         for row in (from..view.row_count).filter(is_selected) {
             if let Some(bytes) = self.offer(view, key_columns, row, room)? {

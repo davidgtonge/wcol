@@ -31,7 +31,6 @@ pub fn rest() {
         return;
     }
     let waiting = Builder::new().name("wcol rest".into()).spawn(|| {
-        alloc_track::init_thread();
         while let Some(left) = left() {
             sleep(left);
         }

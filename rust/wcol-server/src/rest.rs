@@ -34,7 +34,6 @@ impl Rest {
 
     /// Give memory back after each last heavy query, for as long as the process lives.
     pub fn keep(&self) -> ! {
-        alloc_track::init_thread();
         loop {
             sleep(LOOK);
             if self.is_over(Instant::now()) {

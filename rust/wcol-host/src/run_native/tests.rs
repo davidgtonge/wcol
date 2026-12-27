@@ -340,9 +340,12 @@ fn a_task_that_opens_in_freed_room_gives_back_what_was_freed() {
     unsafe extern "C" fn collects(force: bool, _: c_ulonglong, _: *mut c_void) {
         FORCED.set(FORCED.get() + u32::from(force));
     }
-    crate::alloc_track::init_thread();
-    // SAFETY: any thread may call `collects`, which uses nothing but its own count.
-    unsafe { mi_register_deferred_free(Some(collects), std::ptr::null_mut()) };
+    // SAFETY: any thread may call both, and `collects`, which uses nothing but its own count. It is
+    // called only on a thread that has a heap, which one that has allocated nothing has not.
+    unsafe {
+        libmimalloc_sys::mi_thread_init();
+        mi_register_deferred_free(Some(collects), std::ptr::null_mut());
+    };
     let Some(Slot::Unopened(task)) = unopenable().into_iter().next() else {
         panic!("the producer is not open yet");
     };

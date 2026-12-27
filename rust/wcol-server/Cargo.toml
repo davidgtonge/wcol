@@ -22,7 +22,7 @@ wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-remote = { path = "../wcol-remote" }
 wcol-request = { path = "../wcol-request" }
 wcol-plan = { path = "../wcol-plan", features = ["trino", "iceberg"] }
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 serde_json = { version = "1", features = ["raw_value"] }
 
 [target.'cfg(unix)'.dependencies]

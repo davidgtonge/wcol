@@ -1,5 +1,6 @@
 //! Syntax tree of the hand-written SQL subset.
 
+use super::Function;
 use super::NumberKind;
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -375,7 +376,10 @@ pub enum Expr<'a> {
 
     /// Function call: name(args...), e.g. length(URL), DATE_TRUNC('minute', EventTime)
     Call {
+        /// As written, which names its column.
         name: Ident<'a>,
+        /// The one of that name, if WCOL knows one.
+        function: Option<Function>,
         args: Vec<Expr<'a>>,
     },
 
@@ -478,6 +482,7 @@ impl<'a> Expr<'a> {
     pub(super) fn call(name: &'a str, args: impl Into<Vec<Self>>) -> Self {
         Self::Call {
             name: Ident(name),
+            function: Function::named(name),
             args: args.into(),
         }
     }

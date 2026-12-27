@@ -6,14 +6,15 @@ use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::scaled::{literal, Groups, Held};
 use super::{Column, Columns, Numbers, PlanError, TYPED};
-use crate::plan::sql_parser::quantiles::{BETWEEN, HIGH};
 use crate::plan::sql_parser::walk::{children, visit_mut};
-use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident, Over, SpreadOf};
+use crate::plan::sql_parser::{AggFn, BinOp, Expr, Function, Ident, Over, SpreadOf};
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::CastTo;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, GroupValue, Operand, ValueOp};
 use wcol_predicate::{CmpOp, Literal};
+
+const NOT_OVER_GROUPS: &str = "an expression over aggregates WCOL cannot compute";
 
 const NOT_BETWEEN: &str = "a MEDIAN or QUANTILE_CONT of other than numbers: write \
     QUANTILE_DISC(x, 0.5), which is one of the values";
@@ -192,34 +193,39 @@ pub(super) fn group_operand(
         }
         Expr::Compare { op, left, right } => (ValueOp::Compare(*op), left, right),
         Expr::And(..) | Expr::Or(..) => return connected(expr, cols, groups),
-        Expr::Call { name, args } if name.0.eq_ignore_ascii_case("round") => {
-            let (value, places) = cols.rounded(args)?;
-            let value = group_operand(value, cols, groups)?;
-            return groups.round(value, places, cols);
-        }
-        Expr::Call { name, args } if name.0.eq_ignore_ascii_case("nullif") => {
-            let [value, other] = &args[..] else {
-                return Err(PlanError::Invalid("NULLIF of other than two values"));
-            };
-            return groups.compute(ValueOp::NullIf, value, other, cols);
-        }
-        Expr::Call { name, args } if name.0.eq_ignore_ascii_case("coalesce") => {
-            return coalesced(args, cols, groups)
-        }
-        Expr::Call { name, args } if name.0 == BETWEEN => return between(args, cols, groups),
-        Expr::Call { name, args } if name.0 == HIGH => return high(args, cols, groups),
+        Expr::Call { function, args, .. } => return called(*function, args, cols, groups),
         Expr::Ident(_) | Expr::Qualified { .. } => {
             return Err(PlanError::Unsupported(
                 "selected column is neither a key nor an aggregate",
             ))
         }
-        _ => {
-            return Err(PlanError::Unsupported(
-                "an expression over aggregates WCOL cannot compute",
-            ))
-        }
+        _ => return Err(PlanError::Unsupported(NOT_OVER_GROUPS)),
     };
     groups.compute(op, left, right, cols)
+}
+
+/// [`group_operand`] of `function` of `args`, one of the few that the finaliser computes.
+fn called(
+    function: Option<Function>,
+    args: &[Expr<'_>],
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<Operand, PlanError> {
+    match (function, args) {
+        (Some(Function::Round), _) => {
+            let (value, places) = cols.rounded(args)?;
+            let value = group_operand(value, cols, groups)?;
+            groups.round(value, places, cols)
+        }
+        (Some(Function::NullIf), [value, other]) => {
+            groups.compute(ValueOp::NullIf, value, other, cols)
+        }
+        (Some(Function::NullIf), _) => Err(PlanError::Invalid("NULLIF of other than two values")),
+        (Some(Function::Coalesce), _) => coalesced(args, cols, groups),
+        (Some(Function::Between), _) => between(args, cols, groups),
+        (Some(Function::High), _) => high(args, cols, groups),
+        _ => Err(PlanError::Unsupported(NOT_OVER_GROUPS)),
+    }
 }
 
 /// [`group_operand`] of the aggregate `func(arg)`, of distinct values when `distinct`.

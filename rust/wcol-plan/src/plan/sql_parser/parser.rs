@@ -287,7 +287,7 @@ impl<'a> Parser<'a> {
         if args.len() < 2 && self.eat(TokKind::KwFrom)? {
             args.insert(0, self.parse_expr_bp(0)?);
         }
-        Ok(Expr::Call { name, args })
+        Ok(Expr::call(name.0, args))
     }
 
     /// Whether a `(` follows the token, which calls the aggregate it names.

@@ -74,7 +74,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 self.add(ColumnExpr::Compare { op, left, right })
             }
             Expr::Cast { expr: value, to } => self.cast(expr, value, *to, std::convert::identity),
-            Expr::Call { name, args } => self.call(&name.0.to_ascii_lowercase(), args),
+            Expr::Call { function, args, .. } => self.call(*function, args),
             Expr::Case {
                 branches,
                 otherwise,

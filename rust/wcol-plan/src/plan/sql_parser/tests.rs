@@ -103,10 +103,7 @@ fn a_quoted_word_is_a_name() {
     assert_eq!(query.alias, Some(Ident("fetch")));
     for word in ["both", "leading", "trailing"] {
         let sql = format!(r#"SELECT TRIM("{word}") FROM hits"#);
-        let trimmed = Expr::Call {
-            name: Ident("TRIM"),
-            args: vec![Expr::Ident(Ident(word))],
-        };
+        let trimmed = Expr::call("TRIM", [Expr::Ident(Ident(word))]);
         assert_eq!(parse_query(&sql).unwrap().select[0].expr, trimmed);
     }
 }
@@ -178,7 +175,7 @@ fn parse_function_call() {
     let q = parse_query("SELECT length(URL) FROM hits").unwrap();
     assert_eq!(q.select.len(), 1);
     match &q.select[0].expr {
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             assert_eq!(name.0, "length");
             assert_eq!(args.len(), 1);
             assert!(matches!(args[0], Expr::Ident(_)));
@@ -193,7 +190,7 @@ fn parse_agg_of_call() {
     assert_eq!(q.select.len(), 1);
     match &q.select[0].expr {
         Expr::Agg { arg, .. } => match arg.as_ref() {
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 assert_eq!(name.0, "length");
                 assert_eq!(args.len(), 1);
             }
@@ -793,7 +790,7 @@ fn pattern_operators_are_calls() {
             (other, _) => panic!("{sql}: {other:?}"),
         };
         assert!(
-            matches!(&call, Expr::Call { name, args } if name.0 == function && args.len() > 1),
+            matches!(&call, Expr::Call { name, args, .. } if name.0 == function && args.len() > 1),
             "{sql}"
         );
     }

@@ -10,7 +10,7 @@ use super::split::is_alias;
 use super::unnest::{derived, keep_names};
 use super::walk::visit_mut;
 use super::{
-    AggFn, Cte, Expr, Ident, Names, OrderItem, PlanError, SelectItem, SetOp, SetOpKind, Source,
+    AggFn, Cte, Expr, Function, Names, OrderItem, PlanError, SelectItem, SetOp, SetOpKind, Source,
     Subquery, Written,
 };
 use wcol_predicate::CmpOp;
@@ -135,7 +135,12 @@ fn of_set<'a>(groups: &Written<'a>, set: &[usize]) -> Result<Written<'a>, PlanEr
                 return false;
             }
             match expr {
-                Expr::Call { name, args } if is_grouping(*name) => {
+                // Of its keys, a bit each, the first the highest, set of one that the row's set lacks.
+                Expr::Call {
+                    function: Some(Function::Grouping),
+                    args,
+                    ..
+                } => {
                     let mut bits = 0;
                     for arg in args.iter() {
                         if !groups.group_by.iter().any(|key| same(key, arg)) {
@@ -152,14 +157,6 @@ fn of_set<'a>(groups: &Written<'a>, set: &[usize]) -> Result<Written<'a>, PlanEr
         });
     }
     read.map(|()| query)
-}
-
-/// Whether `name` is GROUPING's: of its keys, a bit each, the first the highest, set of one that
-/// the row's set lacks.
-pub(super) fn is_grouping(name: Ident<'_>) -> bool {
-    ["grouping", "grouping_id"]
-        .iter()
-        .any(|own| name.0.eq_ignore_ascii_case(own))
 }
 
 /// The NULL of `key`'s type, which a group has whatever its rows: its least value among none.

@@ -13,8 +13,8 @@ use super::split::{is_alias, nest};
 use super::union::named;
 use super::walk::{children, children_mut, exprs, nested_mut};
 use super::{
-    AggFn, BinOp, Expr, Fraction, Ident, Names, Number, NumberKind, OrderItem, PlanError, Quantile,
-    QuantileOf, Query, SelectItem, Window, Written,
+    AggFn, BinOp, Expr, Fraction, Function, Ident, Names, Number, NumberKind, OrderItem, PlanError,
+    Quantile, QuantileOf, Query, SelectItem, Window, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -31,7 +31,13 @@ const UNGROUPED: PlanError =
 
 /// Whether `expr` is a call of [`BETWEEN`], a group's value as an aggregate is.
 pub(super) fn is_between(expr: &Expr<'_>) -> bool {
-    matches!(expr, Expr::Call { name, .. } if name.0 == BETWEEN)
+    matches!(
+        expr,
+        Expr::Call {
+            function: Some(Function::Between),
+            ..
+        }
+    )
 }
 
 /// `query`, and each query nested in it, with its quantiles [`counted`].

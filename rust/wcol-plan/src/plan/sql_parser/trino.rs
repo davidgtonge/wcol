@@ -8,8 +8,8 @@
 use super::lexer::{Lexer, TokKind};
 use super::walk::{children, children_mut, exprs_mut, size, visit_queries};
 use super::{
-    AggFn, BinOp, Expr, Ident, Join, JoinKind, Names as MadeUp, PlanError, Query, SelectItem,
-    Source, TableShape, Written,
+    AggFn, BinOp, Expr, Function, Ident, Join, JoinKind, Names as MadeUp, PlanError, Query,
+    SelectItem, Source, TableShape, Written,
 };
 use regex::Pattern;
 use std::mem::take;
@@ -193,10 +193,12 @@ impl<'c, 'a> Names<'c, 'a> {
                 ..
             } => self.is_double(arg),
             Expr::Binary { left, right, .. } => self.is_double(left) || self.is_double(right),
-            Expr::Call { name, args } if name.0.eq_ignore_ascii_case("round") => {
-                args.first().is_some_and(|arg| self.is_double(arg))
-            }
-            Expr::Call { name, .. } => name.0 == EPOCH,
+            Expr::Call {
+                function: Some(Function::Round),
+                args,
+                ..
+            } => args.first().is_some_and(|arg| self.is_double(arg)),
+            Expr::Call { function, .. } => *function == Some(Function::Epoch),
             _ => false,
         }
     }
@@ -318,7 +320,11 @@ impl<'c, 'a> Names<'c, 'a> {
                     _ => self.read(expr),
                 };
             }
-            Expr::Call { name, args } if name.0.eq_ignore_ascii_case("nullif") => {
+            Expr::Call {
+                function: Some(Function::NullIf),
+                args,
+                ..
+            } => {
                 return self.read_compared(args.iter_mut().collect());
             }
             // No query as written has one.
@@ -349,7 +355,7 @@ impl<'c, 'a> Names<'c, 'a> {
         match expr {
             Expr::Binary { op, left, right } => self.check_binary(*op, left, right)?,
             Expr::Cast { expr, to } => read_cast(expr, to.0)?,
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 let name = name.0.to_ascii_lowercase();
                 if let Some(read) = self.read_call(&name, args)? {
                     *expr = read;
@@ -487,7 +493,7 @@ impl<'c, 'a> Names<'c, 'a> {
                 Expr::call("date_sub", [Expr::Str(unit.into()), from, to])
             }
             ("date", [time]) => Expr::cast(taken(time), "date"),
-            ("to_unixtime", [time]) => Expr::call(EPOCH, vec![taken(time)]),
+            ("to_unixtime", [time]) => Expr::call("epoch", [taken(time)]),
             ("date_trunc", [Expr::Str(unit), time]) => {
                 let unit = field(unit).ok_or(DIFFERS)?;
                 if !self.may_be(time, Alike::Date) {
@@ -531,9 +537,6 @@ const UNITS: [&str; 9] = [
     "quarter",
     "year",
 ];
-
-/// DuckDB's name for the seconds since 1970, a DOUBLE.
-const EPOCH: &str = "epoch";
 
 /// DuckDB's name for the part of a date that Trino names `name`, of those that are the same.
 fn field(name: &str) -> Option<&'static str> {

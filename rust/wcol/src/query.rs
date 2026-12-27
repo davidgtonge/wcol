@@ -6,6 +6,7 @@
 
 mod rows;
 
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use wcol_plan::plan::physical_plan::ParquetMetadataCatalog;
 use wcol_plan::plan::{ResultType, TableFile};
 
 use crate::arrow_c::ArrowTable;
-use crate::export::{self, parquet_job, write_export, Exported, Options, Target, Unfinished};
+use crate::export::{self, parquet_job, write_export, Exported, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
     default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner, NEVER,
@@ -297,14 +298,14 @@ impl Query {
         })
     }
 
-    /// Run it on `executor` until `stop` is set, writing its rows as Parquet to `target`, as
-    /// `options` say. Once it is planned `begin` is given `target`, and gives the place to write
-    /// them ([`Unfinished::begin`]): a caller may have to see that nothing is left of it should the
-    /// process stop.
+    /// Run it on `executor` until `stop` is set, writing its rows as Parquet to `target`, in
+    /// row groups of at most `row_group_rows`, or as large as DuckDB's. Once it is planned `begin`
+    /// is given `target`, and gives the place to write them ([`Unfinished::begin`]): a caller may
+    /// have to see that nothing is left of it should the process stop.
     pub fn export(
         &self,
         target: Target,
-        options: &Options,
+        row_group_rows: Option<NonZeroU32>,
         executor: Executor,
         stop: &AtomicBool,
         begin: impl FnOnce(Target) -> WcolResult<Unfinished>,
@@ -313,7 +314,7 @@ impl Query {
             &self.tables.named(),
             &self.sql,
             &target,
-            options,
+            row_group_rows,
             self.hints(),
         );
         let request = self.request(job, export::BATCH_ROWS);

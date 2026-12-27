@@ -96,10 +96,9 @@ fn an_export_has_duckdbs_rows() {
                 let many = folder.join("many");
                 for (target, path, files_in) in [
                     (Target::File(file.clone()), &file, 1),
-                    (Target::Folder(many.clone()), &many, *in_folder),
+                    (Target::folder(many.clone()), &many, *in_folder),
                 ] {
-                    let options = Options::default();
-                    let exported = export(&source, sql, target, &options, executor, BUDGET)
+                    let exported = export(&source, sql, target, None, executor, BUDGET)
                         .unwrap_or_else(|err| panic!("{sql}: {err}"));
                     let written = files(path);
                     assert_eq!(written.len(), files_in, "{sql}");
@@ -134,9 +133,8 @@ fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     let written = "SELECT n, CASE WHEN n % 7 = 0 THEN NULL \
                    WHEN n % 11 = 0 THEN CAST('NaN' AS DOUBLE) \
                    ELSE n % 20 / 8 - 1 END AS x FROM t WHERE n % 97 = 0";
-    let options = Options::default();
     let sorted = |from: &Path, sql: &str, target, executor| {
-        export(from, sql, target, &options, executor, BUDGET)
+        export(from, sql, target, None, executor, BUDGET)
             .unwrap_or_else(|err| panic!("{sql}: {err}"))
     };
     let ranges = fixture_path(RANGES);
@@ -144,7 +142,7 @@ fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     // Its integers have bounds, and a worker for each scan the host may run.
     let many = folder.join("bounded");
     let by_integer = "SELECT n FROM t ORDER BY n DESC";
-    let exported = sorted(&source, by_integer, Target::Folder(many), threads());
+    let exported = sorted(&source, by_integer, Target::folder(many), threads());
     assert_eq!(exported.written.files, 3);
     let queries = [
         "SELECT n FROM t ORDER BY x, n",
@@ -157,7 +155,7 @@ fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     for (sql, expected) in queries.iter().zip(answers) {
         for executor in executors() {
             let path = folder.join("sorted");
-            let exported = sorted(&source, sql, Target::Folder(path.clone()), executor);
+            let exported = sorted(&source, sql, Target::folder(path.clone()), executor);
             assert_eq!((exported.written.rows, exported.written.files), (64, 1));
             let rows = read_back(&path, "SELECT * FROM t");
             assert_eq!(rows, json_rows(&expected, false), "{sql}, on {executor:?}");
@@ -175,10 +173,9 @@ fn window_rows_have_several_writers() {
     let file = File::open(&source).unwrap();
     let sql = "SELECT n, s, ROW_NUMBER() OVER (PARTITION BY s ORDER BY n) AS r FROM t";
     let written = |target: Target, path: &Path, tasks: u32| {
-        let options = Options::default();
         let request = PlanRequest {
             hash_reducers: Some(tasks),
-            ..export_request(&source, &file, sql, &target, &options, BUDGET).unwrap()
+            ..export_request(&source, &file, sql, &target, None, BUDGET).unwrap()
         };
         let job = plan(&request).unwrap();
         let to = Unfinished::begin(target, &Progress::default()).unwrap();
@@ -200,7 +197,7 @@ fn window_rows_have_several_writers() {
         written(Target::File(one.clone()), &one, 4),
         (rows.clone(), 1)
     );
-    let (split, in_folder) = written(Target::Folder(many.clone()), &many, 4);
+    let (split, in_folder) = written(Target::folder(many.clone()), &many, 4);
     assert_eq!(split, rows);
     assert!((2..=4).contains(&in_folder), "{in_folder} files");
 }
@@ -213,15 +210,7 @@ fn a_joined_file_keeps_its_parts_statistics() {
     let path = folder.join("all.parquet");
     let target = Target::File(path.clone());
     let source = fixture_path(RANGES);
-    export(
-        &source,
-        "SELECT * FROM t",
-        target,
-        &Options::default(),
-        threads(),
-        BUDGET,
-    )
-    .unwrap();
+    export(&source, "SELECT * FROM t", target, None, threads(), BUDGET).unwrap();
     let plan = footer(&File::open(&path).unwrap()).unwrap();
     assert_eq!(plan.rows, 6144);
     // `e` is an integer with NULLs, `n` the rows' numbers, `s` a text.
@@ -275,8 +264,7 @@ fn a_csv_file_converts_to_parquet() {
     ];
     for (executor, budget) in [(single, 64 << 20), (threads(), BUDGET)] {
         let target = Target::File(path.clone());
-        let options = Options::default();
-        let exported = export(&csv, "SELECT * FROM t", target, &options, executor, budget).unwrap();
+        let exported = export(&csv, "SELECT * FROM t", target, None, executor, budget).unwrap();
         assert_eq!(exported.written.rows, 200_000);
         let leaves = &footer(&File::open(&path).unwrap()).unwrap().leaves;
         let types: Vec<_> = leaves
@@ -328,10 +316,6 @@ fn a_csv_file_converts_to_parquet() {
 fn rows_go_to_their_values_folders() {
     let folder = Folder::new("partitions");
     let source = fixture_path(TEXT);
-    let by = Options {
-        partition_by: vec!["d".into()],
-        ..Options::default()
-    };
     let sql = "SELECT i, d FROM t";
     let counts = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
     let [expected] = &duckdb_answers(&source, "native_export_partitions", &[counts])[..] else {
@@ -339,8 +323,8 @@ fn rows_go_to_their_values_folders() {
     };
     for (run, executor) in executors().enumerate() {
         let path = folder.join(&run.to_string());
-        let target = Target::Folder(path.clone());
-        let exported = export(&source, sql, target, &by, executor, BUDGET).unwrap();
+        let target = split_by("d", path.clone());
+        let exported = export(&source, sql, target, None, executor, BUDGET).unwrap();
         assert_eq!(exported.written.rows, 12);
         // One file a value, as one scan wrote them.
         assert_eq!(exported.written.files, 10);
@@ -358,12 +342,8 @@ fn rows_go_to_their_values_folders() {
     // Three scans write files of their own for a value.
     let path = folder.join("scans");
     let sql = "SELECT n, n % 2 AS odd FROM t";
-    let target = Target::Folder(path.clone());
-    let by = Options {
-        partition_by: vec!["odd".into()],
-        ..Options::default()
-    };
-    let exported = export(&fixture_path(RANGES), sql, target, &by, threads(), BUDGET).unwrap();
+    let target = split_by("odd", path.clone());
+    let exported = export(&fixture_path(RANGES), sql, target, None, threads(), BUDGET).unwrap();
     assert_eq!(exported.written.rows, 6144);
     assert_eq!(exported.written.files, files(&path).len());
     assert_eq!(names(&path), ["odd=0", "odd=1"]);
@@ -378,19 +358,15 @@ fn a_value_the_disk_has_no_folder_for_is_not_to_be_tried_again() {
         fs::create_dir(folder.join("case")).unwrap();
         folder.join("CASE").exists()
     };
-    let by = Options {
-        partition_by: vec!["d".into()],
-        ..Options::default()
-    };
     let export = |name: &str, values: &str| {
         let source = folder.join(&format!("{name}.csv"));
         fs::write(&source, format!("d,n\n{values}")).unwrap();
-        let target = Target::Folder(folder.join(name));
+        let target = split_by("d", folder.join(name));
         export(
             &source,
             "SELECT d, n FROM t",
             target,
-            &by,
+            None,
             threads(),
             BUDGET,
         )
@@ -413,39 +389,32 @@ fn a_value_the_disk_has_no_folder_for_is_not_to_be_tried_again() {
     }
 }
 
-/// The options of a job's `parquet` output do what they say there.
+/// A folder's files and an export's row groups have the size asked for.
 #[test]
-fn options_size_the_files_and_row_groups() {
-    let folder = Folder::new("options");
+fn files_and_row_groups_have_the_size_asked_for() {
+    let folder = Folder::new("sizes");
     let source = fixture_path(RANGES);
     let sql = "SELECT * FROM t";
-    let (few, groups) = (folder.join("few"), folder.join("groups.parquet"));
-    let options = Options {
-        target_file_bytes: NonZeroU64::new(512 << 20),
-        ..Options::default()
+    let sized = |path, bytes| Target::Folder {
+        path,
+        partition_by: Vec::new(),
+        file_bytes: NonZeroU64::new(bytes),
     };
-    let target = Target::Folder(few.clone());
-    let exported = export(&source, sql, target, &options, threads(), BUDGET).unwrap();
+    let target = sized(folder.join("few"), 512 << 20);
+    let exported = export(&source, sql, target, None, threads(), BUDGET).unwrap();
     assert_eq!(exported.written.files, 1);
     // A sorted folder's range workers are no more than the files asked for.
     let sorted = "SELECT * FROM t ORDER BY n";
     // The planner takes a value for 16 bytes.
     let columns = footer(&File::open(&source).unwrap()).unwrap().leaves.len() as u64;
     for (bytes, files) in [(1, 3), (6144 * 16 * columns / 2, 2)] {
-        let options = Options {
-            target_file_bytes: NonZeroU64::new(bytes),
-            ..Options::default()
-        };
-        let target = Target::Folder(folder.join(&format!("sorted{files}")));
-        let exported = export(&source, sorted, target, &options, threads(), BUDGET).unwrap();
+        let target = sized(folder.join(&format!("sorted{files}")), bytes);
+        let exported = export(&source, sorted, target, None, threads(), BUDGET).unwrap();
         assert_eq!(exported.written.files, files);
     }
-    let options = Options {
-        target_row_group_rows: NonZeroU32::new(1000),
-        ..Options::default()
-    };
-    let target = Target::File(groups.clone());
-    export(&source, sql, target, &options, threads(), BUDGET).unwrap();
+    let groups = folder.join("groups.parquet");
+    let (target, rows) = (Target::File(groups.clone()), NonZeroU32::new(1000));
+    export(&source, sql, target, rows, threads(), BUDGET).unwrap();
     let plan = footer(&File::open(&groups).unwrap()).unwrap();
     assert!(plan.row_groups.iter().all(|rows| *rows <= 1000));
     assert_eq!(plan.row_groups.iter().sum::<u64>(), 6144);

@@ -40,6 +40,11 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-server": ["wcol", "wcol-athena", "wcol-cache", "wcol-data", "wcol-exec", "wcol-host", "wcol-http", "wcol-lake", "wcol-parquet", "wcol-plan", "wcol-remote", "wcol-request"],
 };
 
+/** The modules of `wcol-aggregate` that compute, on buffers alone (its AGENTS.md). */
+const AGGREGATE_KERNELS = [
+  "agg", "arena", "bypass", "bytes", "columns", "fold", "frame", "heap", "key", "pack", "rank", "raw", "run", "schema", "sketch", "stream", "table", "text",
+];
+
 /**
  * The TypeScript runtime, lowest first: what the graph is, a host that runs one task of it,
  * and a coordinator that runs the graph. A Cloudflare node is a host, so it knows no coordinator.
@@ -128,6 +133,19 @@ describe("architecture (docs/crate-layout.md)", () => {
       for (const file of own) {
         const code = fs.readFileSync(path.join(src, file), "utf8").replace(/\/\/.*/g, "").split(/#\[cfg\(test\)\]\s+mod \w+ \{/)[0] ?? "";
         assert.equal(upward.exec(code)?.[0], undefined, `${file} uses a module above its own`);
+      }
+    }
+  });
+
+  it("has no kernel module of wcol-aggregate take the config, the state or the statistics", () => {
+    const src = path.join(rust, "wcol-aggregate/src");
+    const files = fs.readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".rs") && !TEST_FILE.test(file));
+    for (const module of AGGREGATE_KERNELS) {
+      const own = files.filter((file) => file === `${module}.rs` || file.startsWith(`${module}${path.sep}`));
+      assert.ok(own.length > 0, `wcol-aggregate has no module ${module}`);
+      for (const file of own) {
+        const code = fs.readFileSync(path.join(src, file), "utf8").replace(/\/\/.*/g, "");
+        assert.equal(/\bcrate::(?:state|config|stats)\b|\b(?:\w*Config|(?:Reduce|Combine|Spill)Stats)\b/.exec(code)?.[0], undefined, `${file} is a kernel`);
       }
     }
   });

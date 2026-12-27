@@ -115,6 +115,8 @@ pub(crate) struct Dims {
     pub(crate) label: frame::Label,
     /// For pairs, the longest key of a group they fold into.
     pub(crate) folded_key: Option<usize>,
+    /// Words of a pair's row as it folds: none for rows that are not pairs.
+    pub(crate) fold_words: usize,
     /// Bytes of the held states of a slice of pairs as they fold: none for rows that are not
     /// pairs, or hold none.
     pub(crate) sink_sketches: usize,
@@ -389,31 +391,54 @@ pub(crate) fn group_sizes(key: Option<usize>, schema: &Schema) -> (usize, usize,
     }
 }
 
-/// Room for one call's own work: each writes what it reads of it, and leaves nothing in it for
-/// the next. The groups of an output frame are read through `written` as the host reads them,
-/// each written there first.
+/// Room for one call's own work, by the work it is for: each writes what it reads of it, and
+/// leaves nothing in it for the next.
 pub(crate) struct Scratch {
+    pub(crate) take: TakeScratch,
+    pub(crate) fold: FoldScratch,
+    pub(crate) output: OutputScratch,
+    pub(crate) spill: SpillScratch,
+}
+
+/// Room to put rows in the table.
+pub(crate) struct TakeScratch {
     /// The groups of a batch's rows ([`upsert`]), at most a slice's ([`Decoded`]).
     ///
     /// [`upsert`]: crate::table::upsert
     pub(crate) ids: Box<[u32]>,
-    /// The held states of a slice of pairs' contributions as they fold ([`table::fold_pairs`]).
+    /// A group to put in alone: the table's one, whose sketches are packed again
+    /// ([`spill::repacked`]), or the empty one of an aggregate over no rows. A rank cuts keys in
+    /// its key's room.
+    pub(crate) held: Group,
+}
+
+/// Room to fold pairs: none unless rows are pairs.
+pub(crate) struct FoldScratch {
+    /// A pair's row.
+    pub(crate) row: Box<[u64]>,
+    /// The held states of a slice of pairs' contributions ([`table::fold_pairs`]).
     ///
     /// [`table::fold_pairs`]: crate::table::fold_pairs
     pub(crate) sink: Arena,
-    /// The one group of a table whose sketches are packed again ([`spill::repacked`]), and the
-    /// buffer a rank cuts keys in.
-    pub(crate) held: Group,
-    /// A group's row: a resident one's to output or spill.
-    pub(crate) record: Box<[u64]>,
-    /// A run header's column description.
+}
+
+/// Room to output groups.
+pub(crate) struct OutputScratch {
+    /// A row of [`Config::written`]: one an output frame is measured by, or is read from. A host
+    /// reads a frame's groups through it, each written there first.
+    pub(crate) row: Box<[u64]>,
+    /// The highest counts of the resident groups a rank cuts: [`Rank::keep`] of them, or none.
+    pub(crate) top: Box<[u64]>,
+}
+
+/// Room to write a block of a run.
+pub(crate) struct SpillScratch {
+    /// A resident group's row.
+    pub(crate) row: Box<[u64]>,
+    /// The header's column description.
     pub(crate) state: Box<[u8]>,
-    /// A block's LZ4 encoding as it is written ([`run::zip_bytes`]). Empty until the first spill.
+    /// The block's LZ4 encoding ([`run::zip_bytes`]). Empty until the first spill.
     ///
     /// [`run::zip_bytes`]: crate::run::zip_bytes
     pub(crate) zipped: Box<[u8]>,
-    /// A row of [`Config::written`]: one an output frame is measured by, or is read from.
-    pub(crate) written: Box<[u64]>,
-    /// The highest counts of the resident groups a rank cuts: [`Rank::keep`] of them, or none.
-    pub(crate) top: Box<[u64]>,
 }

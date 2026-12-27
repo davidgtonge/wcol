@@ -35,8 +35,8 @@ use crate::grow::{answered, ask, give_back, refit};
 use crate::receive::{all_ended, input_stream, receive, Received};
 use crate::spill::{Fold, Parts, Rebuild, Rebuilt, SpillStats, Spills, Split, Target};
 use crate::state::{
-    At, Common, Folded, Input, Last, Phase, RebuildWait, Receiving, Room, Source, Spill, SpillWait,
-    Then,
+    At, Common, Folded, Input, Last, Phase, RebuildWait, Receiving, Room, Scratch, Source, Spill,
+    SpillWait, Then,
 };
 use crate::stream::{self, HEADER_BYTES};
 use crate::table::{GroupTable, TableRows};
@@ -294,7 +294,7 @@ fn receiving(c: &mut Common, from: &mut Receiving, mut room: Room) -> Result<Opt
             }
         }
         let table = &mut c.resident.table;
-        let (decoded, scratch) = (&mut c.decoded, &mut c.scratch);
+        let (decoded, scratch) = (&mut c.decoded, &mut c.scratch.take);
         let received = receive(
             &c.setup,
             &mut c.input,
@@ -336,7 +336,7 @@ fn rebuilding(
             }
         }
         let table = &mut c.resident.table;
-        let (decoded, ids) = (&mut c.decoded, &mut c.scratch.ids);
+        let (decoded, ids) = (&mut c.decoded, &mut c.scratch.take.ids);
         let rebuilt = spill::rebuild(
             &c.setup,
             of,
@@ -375,7 +375,7 @@ fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error
         Parts::Unwritten(split) if c.setup.config.schema.pairs() => match split {
             Split::Groups { level } => fold(c, source, level, Room::Made),
             Split::Keys { fold: ends, .. } => {
-                let (s, row) = (&c.setup.config.schema, &mut c.scratch.record);
+                let (s, row) = (&c.setup.config.schema, &mut c.scratch.fold.row);
                 spill::fold_one(s, &mut c.resident, &mut c.folded, row)?;
                 match ends {
                     Fold::Ends => output(c),
@@ -393,7 +393,7 @@ fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error
 
 /// Spill the resident groups to `parts`, then go on as `then`.
 fn start_spill(c: &mut Common, parts: Parts, then: Then) -> Result<Phase, Error> {
-    spill::provision(&c.setup.config, &mut c.spills, &mut c.scratch)?;
+    spill::provision(&c.setup.config, &mut c.spills, &mut c.scratch.spill)?;
     let (s, stats) = (&c.setup.config.schema, &mut c.stats.spill);
     let mut spill = spill::start(s, &mut c.resident, &mut c.spills, parts, stats)?;
     match write(c, &mut spill)? {
@@ -404,7 +404,13 @@ fn start_spill(c: &mut Common, parts: Parts, then: Then) -> Result<Phase, Error>
 
 /// Write `spill`'s blocks as far as the host need do nothing ([`spill::spill`]).
 fn write(c: &mut Common, spill: &mut Spill) -> Result<Option<SpillWait>, Error> {
-    spill::spill(&c.setup, &c.resident, &mut c.spills, spill, &mut c.scratch)
+    spill::spill(
+        &c.setup,
+        &c.resident,
+        &mut c.spills,
+        spill,
+        &mut c.scratch.spill,
+    )
 }
 
 /// `spill`'s run is sealed, so its groups are the partitions': go on as `then`.
@@ -477,7 +483,14 @@ fn fold(c: &mut Common, source: Source, level: u8, mut room: Room) -> Result<Pha
             }
         }
         let (s, staged) = (&c.setup.config.schema, c.decoded.staging()?);
-        let short = spill::fold(s, &mut c.resident, &mut c.folded, staged, &mut c.scratch)?;
+        let Scratch { take, fold, .. } = &mut c.scratch;
+        let short = spill::fold(
+            s,
+            &mut c.resident,
+            &mut c.folded,
+            (staged, &mut take.ids),
+            fold,
+        )?;
         room = match short {
             None => return output(c),
             Some(short) => ask(c, source, short)?,
@@ -488,16 +501,22 @@ fn fold(c: &mut Common, source: Source, level: u8, mut room: Room) -> Result<Pha
 /// Output the table's groups, which are whole: those that never spilled, or a rebuilt
 /// partition's, or the one group its pairs folded into.
 fn output(c: &mut Common) -> Result<Phase, Error> {
-    let ids = &mut c.scratch.ids;
+    let Scratch { take, output, .. } = &mut c.scratch;
+    let ids = &mut take.ids;
     spill::unfold(&c.setup, &mut c.resident, &mut c.folded, ids, &mut c.stats)?;
-    spill::cut_groups(&c.setup, &mut c.resident, &mut c.owed, &mut c.scratch);
+    spill::cut_groups(
+        &c.setup,
+        &mut c.resident,
+        &mut c.owed,
+        (&mut output.top, &mut take.held.key),
+    );
     send(c, 0)
 }
 
 /// Send the table's groups from `next`, or, once every one is sent, go on to the next partition;
 /// but a cut to any that has output every group it keeps leaves the rest unread.
 fn send(c: &mut Common, next: usize) -> Result<Phase, Error> {
-    let row = &mut c.scratch.written;
+    let row = &mut c.scratch.output.row;
     if let Some(sent) = spill::send(&c.setup, &c.resident.table, next, row)? {
         return Ok(Phase::Sending { next, sent });
     }
@@ -526,7 +545,7 @@ fn partial(r: &mut Common, ids: Range<usize>) -> Partial<'_> {
         groups: table_rows(
             &r.resident.table,
             &r.setup.written_at,
-            &mut r.scratch.written,
+            &mut r.scratch.output.row,
             ids,
         ),
     }

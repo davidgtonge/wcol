@@ -11,37 +11,43 @@ written to disk: `answer.write_parquet("totals.parquet")`.
 
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import os
 import threading
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from typing import Any, Literal, NamedTuple, TypedDict, Union
 
 
-def _load() -> None:
-    """Load the engine in a thread that never ends, if this is not the main one, which does not.
+def _open_library() -> None:
+    """Open the engine's library in a thread that never ends, if this is not the main one.
 
-    Its allocator, mimalloc 3.3, takes the thread that loads it for the process's main thread. Once
+    Its allocator, mimalloc 3.3, takes the thread that opens it for the process's main thread. Once
     that has ended, the system may give its number to a new thread, whose queries would then crash.
     """
     if threading.current_thread() is threading.main_thread():
         return
-    loaded = threading.Event()
+    import ctypes  # Which not every Python has.
 
-    def load() -> None:
+    found = importlib.util.find_spec("._native", __package__)
+    path = found.origin if found else None
+    opened = threading.Event()
+
+    def open_it() -> None:
         try:
-            importlib.import_module("._native", __package__)
-        except ImportError:
+            # Not an import: from Python 3.14 that waits for this module's own, which waits here.
+            ctypes.CDLL(path)
+        except OSError:
             pass  # The import below says why.
         finally:
-            loaded.set()
+            opened.set()
         threading.Event().wait()
 
-    threading.Thread(target=load, name="wcol", daemon=True).start()
-    loaded.wait()
+    if path:
+        threading.Thread(target=open_it, name="wcol", daemon=True).start()
+        opened.wait()
 
 
-_load()
+_open_library()
 
 from . import _native
 from ._native import WcolError

@@ -20,6 +20,8 @@
 //! - `scratch`: room for a call's own work. What a step leaves in it, no later one reads
 //!   (`tests/scratch.rs` fills it with garbage between steps). A buffer that outlives a step is
 //!   with its owner: the block being read back and the one being written, in `spills`.
+//!
+//! [`machine`]: crate::machine
 
 use crate::arena::Arena;
 use crate::checked::filled;
@@ -48,6 +50,8 @@ pub(crate) struct Common {
     pub(crate) resident: Resident,
     pub(crate) spills: spill::Spills,
     /// The groups a cut to any may still output ([`Cut::Any`]); `None` when nothing bounds them.
+    ///
+    /// [`Cut::Any`]: crate::Cut::Any
     pub(crate) owed: Option<usize>,
     pub(crate) folded: Folded,
     pub(crate) decoded: Decoded,
@@ -82,13 +86,15 @@ pub(crate) struct Resident {
     /// between it is empty and the spill has it ([`spill::Writing::order`]), so that nothing else
     /// can write what the spill reads. Asked for with [`Resident::parts`]. Not an `Option`: with
     /// one, ClickBench's Q8 ran about 0.3% more instructions on x86-64.
+    ///
+    /// [`table::group_pairs`]: crate::table::group_pairs
     pub(crate) order: Box<[u32]>,
     /// Bytes the table and `order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth, granted by the host or,
     /// in a rebuild, moved from the blocks' grant; less what the first spill gave the blocks
     /// ([`give_back`]).
     ///
-    /// [`give_back`]: grow::give_back
+    /// [`give_back`]: crate::grow::give_back
     pub(crate) held: usize,
 }
 
@@ -166,6 +172,8 @@ pub(crate) struct PendingFrame {
 
 /// What the reducer is doing, with all that only that phase knows, and what it waits for the host
 /// to do: the operation [`Reducer::op`], or input. [`machine`] has the moves between them.
+///
+/// [`machine`]: crate::machine
 pub(crate) enum Phase {
     /// Taking the streams' rows into the table.
     Receiving(Receiving),
@@ -387,9 +395,11 @@ pub(crate) fn group_sizes(key: Option<usize>, schema: &Schema) -> (usize, usize,
 pub(crate) struct Scratch {
     /// The groups of a batch's rows ([`upsert`]), at most a slice's ([`Decoded`]).
     ///
-    /// [`upsert`]: table::upsert
+    /// [`upsert`]: crate::table::upsert
     pub(crate) ids: Box<[u32]>,
     /// The held states of a slice of pairs' contributions as they fold ([`table::fold_pairs`]).
+    ///
+    /// [`table::fold_pairs`]: crate::table::fold_pairs
     pub(crate) sink: Arena,
     /// The one group of a table whose sketches are packed again ([`spill::repacked`]), and the
     /// buffer a rank cuts keys in.
@@ -399,6 +409,8 @@ pub(crate) struct Scratch {
     /// A run header's column description.
     pub(crate) state: Box<[u8]>,
     /// A block's LZ4 encoding as it is written ([`run::zip_bytes`]). Empty until the first spill.
+    ///
+    /// [`run::zip_bytes`]: crate::run::zip_bytes
     pub(crate) zipped: Box<[u8]>,
     /// A row of [`Config::written`]: one an output frame is measured by, or is read from.
     pub(crate) written: Box<[u64]>,

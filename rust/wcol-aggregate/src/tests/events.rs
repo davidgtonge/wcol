@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::*;
 use crate::agg::State;
 use crate::schema::{put_key, Part as KeyPart, COUNT_DISTINCT};
-use crate::state::{At, Growth, Grown, Last, RebuildWait, Then};
+use crate::state::{At, Grown, Growth, Last, RebuildWait, Then};
 use crate::stream::MAX_FRAME;
 use crate::table::{clear, Find};
 use crate::testutil::{write_at, Groups};

@@ -5,9 +5,11 @@ use super::Problem;
 use crate::alloc::zeroed;
 use crate::encoding::{plain_bools, Physical};
 use crate::page::{self, Out};
+use crate::state::{ColumnPreds, IntTest};
 use crate::{Error, Malformed};
 use wcol_data::Entries;
 use wcol_predicate::integer::in_range;
+use wcol_predicate::IntPred;
 
 /// The scan's dictionaries, filled during a row group and emptied at its end. Each takes the
 /// larger of its page's decompressed size and 4 bytes an entry, from `bytes`: room for its
@@ -143,12 +145,12 @@ impl Dictionaries {
         entries_in(&self.bytes, &self.ends, dictionary, physical)
     }
 
-    /// Whether each of `dictionary`'s entries passes every one of `preds`, and whether any does.
+    /// Whether each of `dictionary`'s entries passes `preds`, and whether any does.
     pub(super) fn accept_entries(
         &mut self,
         dictionary: Dictionary,
         physical: Physical,
-        preds: &[wcol_predicate::CompiledPredicate],
+        preds: &ColumnPreds,
     ) -> bool {
         let entries = entries_in(&self.bytes, &self.ends, dictionary, physical);
         let accept = &mut self.accept[dictionary.accept_at..][..dictionary.entries as usize];
@@ -189,38 +191,25 @@ fn entries_in<'a>(
 }
 
 /// Each entry's acceptance, 1 when it passes every one of `preds`: one typed pass over the
-/// entries per predicate. A predicate of another type than the entries rejects them all.
-fn fill_acceptance(
-    accept: &mut [u8],
-    entries: Entries<'_>,
-    preds: &[wcol_predicate::CompiledPredicate],
-) {
-    use wcol_predicate::CompiledPredicate::{Float, Int, Text};
+/// entries per predicate.
+fn fill_acceptance(accept: &mut [u8], entries: Entries<'_>, preds: &ColumnPreds) {
     accept.fill(1);
-    for pred in preds {
-        match (pred, entries) {
-            (Int { pred, negated }, Entries::Bools(e)) => {
-                and_ints(accept, e.iter().map(|&b| i64::from(b)), pred, *negated)
-            }
-            (Int { pred, negated }, Entries::Int32(e)) => {
-                let values = e.as_chunks::<4>().0.iter();
-                let values = values.map(|&b| i64::from(i32::from_le_bytes(b)));
-                and_ints(accept, values, pred, *negated)
-            }
-            (Int { pred, negated }, Entries::Int64(e)) => {
-                let values = e.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b));
-                and_ints(accept, values, pred, *negated)
-            }
-            (Float { pred, negated }, Entries::Float(e)) => {
-                let values = e.as_chunks::<4>().0.iter();
-                let values = values.map(|&b| f64::from(f32::from_le_bytes(b)));
-                and_each(accept, values, |v| pred.test(v) != *negated)
-            }
-            (Float { pred, negated }, Entries::Double(e)) => {
-                let values = e.as_chunks::<8>().0.iter().map(|&b| f64::from_le_bytes(b));
-                and_each(accept, values, |v| pred.test(v) != *negated)
-            }
-            (Text(pred), Entries::Bytes(ends, data)) => {
+    match (preds, entries) {
+        (ColumnPreds::None, _) => {}
+        (ColumnPreds::Ints(tests), Entries::Bools(e)) => {
+            and_ints(accept, e.iter().map(|&b| i64::from(b)), tests)
+        }
+        (ColumnPreds::Ints(tests), Entries::Int32(e)) => {
+            let values = e.as_chunks::<4>().0.iter();
+            let values = values.map(|&b| i64::from(i32::from_le_bytes(b)));
+            and_ints(accept, values, tests)
+        }
+        (ColumnPreds::Ints(tests), Entries::Int64(e)) => {
+            let values = e.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b));
+            and_ints(accept, values, tests)
+        }
+        (ColumnPreds::Texts(preds), Entries::Bytes(ends, data)) => {
+            for pred in preds {
                 let starts = std::iter::once(0).chain(ends.iter().copied());
                 let values = starts
                     .zip(ends)
@@ -229,26 +218,26 @@ fn fill_acceptance(
                     wcol_predicate::text::test_bytes(pred, v)
                 })
             }
-            _ => accept.fill(0),
+        }
+        (ColumnPreds::Ints(_) | ColumnPreds::Texts(_), _) => {
+            unreachable!("a column's predicates are compiled for its type")
         }
     }
 }
 
-/// AND each entry's acceptance with whether its integer value passes `pred`, `negated`
-/// inverting it. A range, as `=`, `<` and BETWEEN compile to, is matched once for all the
-/// entries, so its test has no branch and they are tested in vector lanes: a dictionary of
-/// millions, a filter's on an id, costs a few instructions an entry, not a call each.
-fn and_ints(
-    accept: &mut [u8],
-    values: impl Iterator<Item = i64>,
-    pred: &wcol_predicate::IntPred,
-    negated: bool,
-) {
-    match *pred {
-        wcol_predicate::IntPred::Range { lo, hi } => {
-            and_each(accept, values, |v| in_range(lo, hi, v) != negated)
+/// AND each entry's acceptance with whether its integer value passes every one of `tests`. A
+/// range, as `=`, `<` and BETWEEN compile to, is matched once for all the entries, so its test
+/// has no branch and they are tested in vector lanes: a dictionary of millions, a filter's on an
+/// id, costs a few instructions an entry, not a call each.
+fn and_ints(accept: &mut [u8], values: impl Iterator<Item = i64> + Clone, tests: &[IntTest]) {
+    for IntTest { pred, negated } in tests {
+        let values = values.clone();
+        match *pred {
+            IntPred::Range { lo, hi } => {
+                and_each(accept, values, |v| in_range(lo, hi, v) != *negated)
+            }
+            _ => and_each(accept, values, |v| pred.test(v) != *negated),
         }
-        _ => and_each(accept, values, |v| pred.test(v) != negated),
     }
 }
 

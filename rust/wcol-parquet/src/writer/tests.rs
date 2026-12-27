@@ -21,8 +21,10 @@ fn row_groups_keep_only_the_dictionary_entries_they_use() {
     let schema = column("d", false, PhysicalType::ByteArray);
     let chunk = |ids: &[u32]| {
         let held = Held {
-            dictionary: Some(DictEntries::byte_arrays(&["a", "b", "c", "d"])),
-            ids: ids.to_vec(),
+            values: HeldValues::Ids {
+                dictionary: DictEntries::byte_arrays(&["a", "b", "c", "d"]),
+                ids: ids.to_vec(),
+            },
             ..Held::new(&schema)
         };
         held.into_chunk(&schema)
@@ -50,7 +52,9 @@ fn presence_goes_on_from_one_batch_to_the_next() {
     held.extend(&schema, &batch, Selected::of(Some(&[0b111_0011]), 7))
         .unwrap();
     assert_eq!(held.present, [0b0010_1101, 0b11]);
-    assert!(matches!(held.values, Values::I64(values) if values == [0, 2, 3, 0, 5, 6]));
+    assert!(
+        matches!(held.values, HeldValues::Plain(Values::I64(values)) if values == [0, 2, 3, 0, 5, 6])
+    );
 }
 
 /// The footer says what a DATE and a TIMESTAMP of each of Parquet's units mean, and the
@@ -354,12 +358,12 @@ fn opening_a_sink_reserves_no_row_group() {
     assert_eq!(sink.out.pending.capacity(), 0);
     assert!((sink.pages.iter()).all(|pages| pages.encoded.capacity() == 0));
     for held in &sink.held {
-        assert_eq!((held.present.capacity(), held.ids.capacity()), (0, 0));
+        assert_eq!(held.present.capacity(), 0);
         match &held.values {
-            Values::Bytes { ends, bytes } => {
+            HeldValues::Plain(Values::Bytes { ends, bytes }) => {
                 assert_eq!((ends.capacity(), bytes.capacity()), (0, 0));
             }
-            Values::I64(values) => assert_eq!(values.capacity(), 0),
+            HeldValues::Plain(Values::I64(values)) => assert_eq!(values.capacity(), 0),
             _ => panic!("the columns are text and INT64"),
         }
     }

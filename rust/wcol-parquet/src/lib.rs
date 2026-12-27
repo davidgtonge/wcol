@@ -62,7 +62,10 @@ pub use footer_plan::{
     plan_footer, Leaf, Plan,
 };
 pub use scanner::Scanner;
-pub use state::{plan_fusion, ColumnPlan, ColumnRole, Fusion, FusionPlan, Listed, PageKernel};
+pub use state::{
+    plan_fusion, ColumnPlan, ColumnPreds, ColumnRole, Fusion, FusionPlan, IntTest, Listed,
+    PageKernel,
+};
 #[cfg(feature = "test-support")]
 pub use test_support::open_plan;
 pub use writer::{sink_columns, FileFooter, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};

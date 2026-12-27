@@ -15,11 +15,11 @@ use crate::column::{
 use crate::encoding::Physical;
 use crate::footer::Footer;
 use crate::schedule::{self, Buffer, Chunk, Limits, Next, Op, Read};
-use crate::state::ColumnPlan;
+use crate::state::{ColumnPlan, ColumnPreds};
 use crate::{
     clock, selection, state, Action, Batch, Config, Counters, Error, Event, Setting, SourceNs,
 };
-use wcol_predicate::{CompiledPredicate, Predicate};
+use wcol_predicate::Predicate;
 
 /// Whether row groups can be asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,7 +209,7 @@ impl Scanner {
     }
 
     /// `specs`, on planned column indexes, compiled: each planned column's predicates.
-    fn column_preds(&self, specs: &[Predicate]) -> Result<Vec<Vec<CompiledPredicate>>, Error> {
+    fn column_preds(&self, specs: &[Predicate]) -> Result<Vec<ColumnPreds>, Error> {
         let n = self.config.columns.len();
         let meta: Vec<wcol_predicate::ColumnMeta> = (0..n)
             .map(|k| {
@@ -231,15 +231,13 @@ impl Scanner {
             .then(|| wcol_predicate::compile(specs, &meta))
             .flatten()
             .ok_or(Error::Config(Setting::Fusion))?;
-        Ok((0..n)
+        (0..n)
             .map(|slot| {
-                compiled
-                    .iter()
-                    .filter(|filter| filter.column() as usize == slot)
-                    .map(|filter| filter.pred.clone())
-                    .collect()
+                let own = (compiled.iter()).filter(|filter| filter.column() as usize == slot);
+                ColumnPreds::of(own.map(|filter| filter.pred.clone()))
             })
-            .collect())
+            .collect::<Option<_>>()
+            .ok_or(Error::Config(Setting::Fusion))
     }
 
     /// Order the batch rule's columns by [`fill_rank`], then as planned.
@@ -257,7 +255,7 @@ impl Scanner {
     /// selection.
     fn filters(&self) -> bool {
         !matches!(self.rows, state::Listed::All)
-            || self.plans.iter().any(|plan| !plan.preds.is_empty())
+            || self.plans.iter().any(|plan| !plan.preds.is_none())
     }
 
     /// Give the scan's pages and its row group's dictionaries the room `budgets` gives them, each
@@ -704,7 +702,7 @@ impl Scanner {
 /// other byte arrays, which may cut the batch short, before the numbers, which must reach what
 /// is left of it. A column that reads past the batch keeps those rows for the next.
 fn fill_rank(plan: &ColumnPlan, output: &Output) -> u8 {
-    match (!plan.preds.is_empty(), output.holds_bytes()) {
+    match (!plan.preds.is_none(), output.holds_bytes()) {
         (true, false) => 0,
         (true, true) => 1,
         (false, true) => 2,

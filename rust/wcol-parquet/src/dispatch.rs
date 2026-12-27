@@ -1,7 +1,9 @@
 //! Compose a [`PageKernel`](crate::PageKernel) with a decode consumer. Match happens once per
 //! resume block.
 
+use wcol_data::mask::retain_row;
 use wcol_predicate::mask;
+use wcol_predicate::text::{LikeMatcher, TextPred};
 
 use crate::page::DataPage;
 use crate::predicate;
@@ -85,61 +87,54 @@ pub fn consume_plain_bytes(
     bytes: &[u8],
     present: &mut [u8],
     mask: Mask<'_>,
-    preds: &[wcol_predicate::CompiledPredicate],
+    preds: &[TextPred],
     counters: &mut Counters,
 ) -> Result<usize, Malformed> {
-    let (mut selection, row_base) = (mask.selection, mask.row_base);
-    use wcol_predicate::text::{LikeMatcher, TextPred};
-    use wcol_predicate::CompiledPredicate;
-    // Counted in a local and added once: a store through `counters` for each value cost the
-    // LIKE filter an instruction a row (Q20, +0.3%).
-    let mut searched_bytes = 0u64;
-    let mut searched = |slice: Option<&[u8]>| {
-        if let Some(s) = slice {
-            searched_bytes += s.len() as u64;
-        }
-    };
-    let read = match preds {
-        [CompiledPredicate::Text(TextPred::Eq(want))] => {
+    match preds {
+        [TextPred::Eq(want)] => {
             let want = want.as_ref();
-            page.consume_plain_bytes(bytes, present, |row, slice| {
-                searched(slice);
-                if let Some(selection) = selection.as_mut() {
-                    selection.retain(row_base + row, slice == Some(want));
-                }
+            retain_texts(page, bytes, present, mask, counters, move |text| {
+                text == want
             })
         }
-        [CompiledPredicate::Text(TextPred::Like {
+        [TextPred::Like {
             matcher: LikeMatcher::Contains(finder),
             negated,
-        })] => {
-            let negated = *negated;
-            page.consume_plain_bytes(bytes, present, |row, slice| {
-                searched(slice);
-                if let Some(selection) = selection.as_mut() {
-                    let hit = slice.is_some_and(|s| finder.find(s).is_some());
-                    selection.retain(
-                        row_base + row,
-                        if negated {
-                            slice.is_some() && !hit
-                        } else {
-                            hit
-                        },
-                    );
-                }
+        }] => {
+            let (finder, negated) = (finder.as_ref(), *negated);
+            retain_texts(page, bytes, present, mask, counters, move |text| {
+                finder.find(text).is_some() != negated
             })
         }
-        _ => page.consume_plain_bytes(bytes, present, |row, slice| {
-            searched(slice);
-            if let Some(selection) = selection.as_mut() {
-                selection.retain(
-                    row_base + row,
-                    slice.is_some_and(|s| predicate::bytes_pass(preds, s)),
-                );
-            }
+        _ => retain_texts(page, bytes, present, mask, counters, move |text| {
+            predicate::bytes_pass(preds, text)
         }),
-    };
-    counters.string_predicate_bytes += searched_bytes;
+    }
+}
+
+/// Keep the rows of `mask` whose text is not NULL and passes.
+// A function for each test, and never part of its caller: inlined in `ChunkReader::fill`, whose
+// values took the registers, the loop read its own from the stack for every row, and took a few
+// instructions a row more or fewer with each change around it (Q20, up to 0.9%).
+#[inline(never)]
+fn retain_texts(
+    page: &mut DataPage,
+    bytes: &[u8],
+    present: &mut [u8],
+    mask: Mask<'_>,
+    counters: &mut Counters,
+    passes: impl Fn(&[u8]) -> bool,
+) -> Result<usize, Malformed> {
+    let row_base = mask.row_base;
+    let words = mask.selection.map_or(&mut [][..], |s| &mut s.words[..]);
+    // Counted in a local and added once: a store through `counters` for each value cost the
+    // LIKE filter an instruction a row (Q20, +0.3%).
+    let mut searched = 0;
+    let read = page.consume_plain_bytes(bytes, present, |row, text| {
+        searched += text.map_or(0, <[u8]>::len);
+        retain_row(words, row_base + row, text.is_some_and(&passes));
+    });
+    counters.string_predicate_bytes += searched as u64;
     read
 }
 

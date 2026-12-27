@@ -128,11 +128,11 @@ export const JSON_MAX_BYTES = 1_048_576;
 
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 const isString = (value: unknown): value is string => typeof value === "string";
-const isCount = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
+export const isCount = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const unsetOr = (is: (value: unknown) => boolean, value: unknown): boolean => value === undefined || is(value);
 const isKind = (value: unknown): boolean => value === "json" || value === "parquet" || value === "model";
-const isObject = (value: unknown): value is Readonly<Record<string, unknown>> => value !== null && typeof value === "object";
+export const isObject = (value: unknown): value is Readonly<Record<string, unknown>> => value !== null && typeof value === "object";
 const isListOf = (is: (value: unknown) => boolean, value: unknown): boolean => Array.isArray(value) && value.every((item) => is(item));
 const isPublishing = (value: unknown): boolean => isObject(value) && isCount(value.tries);
 const isDurableOutputs = (value: unknown): boolean => isObject(value) && isCount(value.attempt);

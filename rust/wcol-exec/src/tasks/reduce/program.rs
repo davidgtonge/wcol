@@ -101,10 +101,7 @@ fn read_program(cur: &mut Cursor<'_>) -> Result<HashReducerProgram, Malformed> {
     }
     let (catalog, group_by, aggregates) = decode_schema_inputs(cur)?;
     let skip = cur.u64()?;
-    let fetch = match cur.u8()? {
-        0 => None,
-        _ => Some(cur.u64()?),
-    };
+    let fetch = cur.option("option's flag", Cursor::u64)?;
     let cut = decode_cut(cur.u32()?);
     let ties = cur.list(Cursor::u32)?;
     let having = decode_count_bound(cur)?;

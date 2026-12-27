@@ -7,12 +7,6 @@ use super::write::write_port;
 use crate::tasks::join::{JoinAction, JoinTask};
 use crate::transport::ports::{InPort, OutPort, Ports};
 
-/// A join task, and whether it has finished.
-pub(super) struct Joining {
-    pub(super) task: JoinTask,
-    pub(super) finished: bool,
-}
-
 /// Step the join task until it waits on the host: for input none of the ports it reads
 /// has, room in a port's slot, a growth, or its spill's operation. It reads only its build
 /// ports until they have all ended: its probe ports' slots stay full, which holds the probe
@@ -21,27 +15,17 @@ pub(super) fn step_ports(
     inputs: &mut [InPort],
     outputs: &mut [OutPort],
     error: &mut Option<WcolError>,
-    join: &mut Joining,
+    task: &mut JoinTask,
     max_work: u32,
     touched: &mut Ports,
 ) -> u32 {
-    step_until(max_work, error, || {
-        if join.finished {
-            return Ok(false);
+    step_until(max_work, error, || match task.step()? {
+        JoinAction::Write { port } => {
+            write_port(outputs, touched, port, |out| task.write(port, out))
         }
-        match join.task.step()? {
-            JoinAction::Write { port } => {
-                let task = &mut join.task;
-                write_port(outputs, touched, port, |out| task.write(port, out))
-            }
-            JoinAction::Input => feed(inputs, &mut join.task),
-            JoinAction::Progress => Ok(true),
-            JoinAction::Host => Ok(false),
-            JoinAction::Finished => {
-                join.finished = true;
-                Ok(true)
-            }
-        }
+        JoinAction::Input => feed(inputs, task),
+        JoinAction::Progress => Ok(true),
+        JoinAction::Host | JoinAction::Finished => Ok(false),
     })
 }
 

@@ -390,4 +390,61 @@ mod tests {
         ];
         assert_eq!(found, expected);
     }
+
+    /// The file closed for room is the one a row went to longest ago; the rest close by slot. A
+    /// value whose file was closed opens another.
+    #[test]
+    fn the_least_recently_used_file_closes_for_room() {
+        let column = |name: &str| ParquetSinkColumn {
+            name: name.into(),
+            optional: false,
+            physical: wcol_data::catalog::PhysicalType::Int64,
+            type_length: 0,
+            logical: wcol_data::catalog::Logical::None,
+            field_id: None,
+        };
+        let columns = vec![column("day"), column("v")];
+        let config = ParquetEncodeConfig::default();
+        let mut sink = PartitionedParquetEncode::open(columns, &[0, 1], &[0], config).unwrap();
+        // Eight files, then day 0 again, so that day 1's is the oldest when day 8 comes.
+        for day in [0, 1, 2, 3, 4, 5, 6, 7, 0, 8, 1] {
+            let columns = [0, 1].map(|id| OwnedColumn::i64(id, vec![day], vec![1]));
+            let batch = OwnedWcolBatch::of_columns(columns.into()).unwrap();
+            sink.push_rows(&batch).unwrap();
+        }
+        sink.finish().unwrap();
+        let mut frames = Vec::new();
+        sink.take_output(&mut frames);
+        let (mut opened, mut closed) = (Vec::new(), Vec::new());
+        let mut rest = &frames[..];
+        while let Some((&tag, after)) = rest.split_first() {
+            let (slot, after) = after.split_first_chunk().unwrap();
+            let slot = u32::from_le_bytes(*slot);
+            rest = match tag {
+                FRAME_CLOSE => {
+                    let (rows, after) = after.split_first_chunk().unwrap();
+                    closed.push((slot, u64::from_le_bytes(*rows)));
+                    after
+                }
+                _ => {
+                    let (len, after) = after.split_first_chunk().unwrap();
+                    let (body, after) = after.split_at(u32::from_le_bytes(*len) as usize);
+                    if tag == FRAME_OPEN {
+                        opened.push((slot, String::from_utf8(body.to_vec()).unwrap()));
+                    }
+                    after
+                }
+            };
+        }
+        let days = [0, 1, 2, 3, 4, 5, 6, 7, 8, 1];
+        assert_eq!(
+            opened,
+            (0..)
+                .zip(days.map(|day| format!("day={day}")))
+                .collect::<Vec<_>>()
+        );
+        // Slot 9 is day 1's second file, opened as day 2's closed for it.
+        let left = [(3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (8, 1), (9, 1)];
+        assert_eq!(closed, [&[(1, 1), (2, 1), (0, 2)][..], &left].concat());
+    }
 }

@@ -9,6 +9,7 @@ import {
   MAX_ATTEMPTS,
   readJobRecord,
   requireJobRecord,
+  shouldArmAlarm,
 } from "../cloudflare/src/coordinator/record.ts";
 import type { GraphJobContext } from "../cloudflare/src/coordinator/context.ts";
 import { liveSnapshot } from "../cloudflare/src/coordinator/live-status.ts";
@@ -213,5 +214,16 @@ describe("a job's transitions", () => {
     assert.deepEqual(decideRetry(publicationTry(openJob()), "retryable"), { kind: "publish" });
     assert.deepEqual(decideRetry(tries, "retryable"), { kind: "exhausted", of: "publication" });
     assert.deepEqual(failedAttempt(tries, "retryable", "R2 unavailable").step, { kind: "exhausted", of: "publication" });
+  });
+});
+
+describe("a job without an alarm", () => {
+  it("is stranded only while it goes on and no attempt holds it", () => {
+    const now = 1_000_000;
+    assert.equal(shouldArmAlarm(openJob({ leaseUntil: now + 1 }), null, now), false);
+    assert.equal(shouldArmAlarm(openJob({ state: "accepted", leaseUntil: now - 1 }), null, now), true);
+    assert.equal(shouldArmAlarm(openJob({ leaseUntil: now - 1 }), now + 10, now), false);
+    assert.equal(shouldArmAlarm(completedJob(openJob({ kind: "json" }), results[0]!), null, now), false);
+    assert.equal(shouldArmAlarm(failedAttempt(openJob(), "bug", "broken").record, null, now), false);
   });
 });

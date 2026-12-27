@@ -10,6 +10,7 @@
  * (`iceberg-append.ts`).
  */
 import type { OutputLayout } from "../../../src/runtime/execution-graph.ts";
+import type { ModelOptions } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import { r2Bucket } from "../node/node.ts";
@@ -60,6 +61,9 @@ export function publishedPointerMatches(body: string, jobId: string, attempt: nu
     return false;
   }
 }
+
+/** A trained model as it is published, but for what says how its training went. */
+export type ModelArtifact = { centroids: number[]; features: string[]; means: number[]; scales: number[]; options: ModelOptions };
 
 const stagedModelKey = (jobId: string, attempt: number) => `_jobs/${jobId}/a${attempt}/model.json`;
 
@@ -112,7 +116,7 @@ export async function publishModel(
   job: GraphJobRecord,
   attempt: number,
   publication: Extract<Publication, { kind: "model" }>,
-  artifact: { centroids: number[]; features: string[]; means: number[]; scales: number[]; options: Record<string, number> },
+  artifact: ModelArtifact,
   summary: ModelTrainingSummary,
 ): Promise<boolean> {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(publication.name)) throw new WcolError("bad_input", "invalid model name");

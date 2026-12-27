@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { loadPrepared } from "../cloudflare/src/coordinator/plan.ts";
+import { graphOf, loadPrepared } from "../cloudflare/src/coordinator/plan.ts";
 import { publishModel, publishParquet, publishedPointerMatches } from "../cloudflare/src/coordinator/publish.ts";
 import { graphObjectKey, type GraphJobRecord, type JobDescriptor } from "../cloudflare/src/coordinator/record.ts";
 import { abortAttemptOnNode, acceptEdgeOnNode, completeScanOnNode, refuseScanEdge, sealInputsOnNode } from "../cloudflare/src/node/reducer.ts";
@@ -233,7 +233,7 @@ describe("job publication", () => {
     const created = fakeCtx(stored, (next) => { stored = next; }, async () => ({ etag: "model" }), async () => "");
     await publishModel(created, record, 1, { kind: "model", name: "segments" }, {
       centroids: [0.5, 1.5], features: ["income", "spending"], means: [10, 20], scales: [2, 4],
-      options: { numClusters: 1, seed: 42 },
+      options: { numClusters: 1, maxIterations: 10, seed: 42, tolerance: 1e-4 },
     }, { iterations: 3, converged: true, inertia: 0.25 });
     assert.equal(stored.state, "completed");
     assert.equal(stored.modelKey, "_models/segments/model.json");
@@ -242,7 +242,7 @@ describe("job publication", () => {
     const collisionRecord = runningRecord({ kind: "model" });
     const collision = fakeCtx(collisionRecord, () => undefined, async () => null, async () => "");
     await assert.rejects(() => publishModel(collision, record, 1, { kind: "model", name: "segments" }, {
-      centroids: [], features: [], means: [], scales: [], options: {},
+      centroids: [], features: [], means: [], scales: [], options: { numClusters: 1, maxIterations: 10, seed: 42, tolerance: 1e-4 },
     }, { iterations: 1, converged: false, inertia: 0 }), /model segments already exists/);
   });
 });
@@ -254,10 +254,10 @@ describe("job recovery", () => {
     const wire = new Uint8Array([WIRE_TAG_FOOTER_ROWS, rows.length, 0, 0, 0, ...rows, columns.length, 0, 0, 0, ...columns]);
     const OUTPUT = createMemoryR2SpillBucket();
     OUTPUT.objects.set(graphObjectKey("job", "abc"), wire);
-    const descriptor: JobDescriptor = { fingerprint: "f", sources: [], rowCap: 10, byteCap: 100, kind: "json" };
+    const descriptor: JobDescriptor = { sources: [], rowCap: 10, byteCap: 100, kind: "json" };
     const ctx = { env: { OUTPUT } } as unknown as Parameters<typeof loadPrepared>[0];
     const prepared = await loadPrepared(ctx, "job", descriptor, "abc");
-    assert.equal(prepared.graph, null);
+    assert.equal(graphOf(prepared.plan), null);
     assert.deepEqual(prepared.plan.graph, {
       kind: "footer",
       rows: new Uint8Array(rows),

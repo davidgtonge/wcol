@@ -72,16 +72,18 @@ impl Query {
         stop: &AtomicBool,
         begin: impl FnOnce(Vec<Column>) -> WcolResult<To>,
     ) -> WcolResult<()> {
-        self.rows_from(None, threads, stop, begin)
+        self.rows_from(None, threads, stop, |columns, _| begin(columns))
     }
 
-    /// [`Self::rows`], from its `first` graph if that is planned.
+    /// [`Self::rows`], from its `first` graph if that is planned. `begin` is also told how many
+    /// batches the query's memory has room for beside one in each call: as many may be kept once
+    /// their calls have returned.
     pub(crate) fn rows_from<To: Fn(Batch) -> WcolResult<()> + Sync>(
         &self,
         first: Option<&JobPlan>,
         threads: Threads,
         stop: &AtomicBool,
-        begin: impl FnOnce(Vec<Column>) -> WcolResult<To>,
+        begin: impl FnOnce(Vec<Column>, usize) -> WcolResult<To>,
     ) -> WcolResult<()> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
         let next = |steps: &[&[u8]]| plan_rows(&request, steps);
@@ -97,10 +99,11 @@ impl Query {
             let steps = run_steps(job, next, |exec, tables| on.run_graph(exec, tables))?;
             let last = last_graph(steps.last.as_ref().unwrap_or(job))?;
             let types = answer_types(&request, &last.columns)?;
-            let batch_bytes = answer_batch_bytes(on.memory, sinks(&last.exec));
+            let sinks = sinks(&last.exec);
+            let batch_bytes = answer_batch_bytes(on.memory, sinks);
             let answer = Reader {
                 batch_bytes: batch_bytes as usize,
-                to: begin(named(&last.columns, &types))?,
+                to: begin(named(&last.columns, &types), sinks as usize)?,
                 ids: last.columns.iter().map(|column| column.column).collect(),
                 types: (types.into_iter().zip(&last.columns))
                     .map(|(ty, column)| (ty, column.print))
@@ -117,7 +120,7 @@ impl Query {
                     rows.take(frames).and_then(|()| rows.hand_over())
                 }
                 graph => {
-                    let memory = on.memory - 2 * batch_bytes * sinks(graph);
+                    let memory = on.memory - 2 * batch_bytes * sinks;
                     let on = Runner { memory, ..*on };
                     on.run(graph, &steps.tables, |_| Ok(rows())).map(drop)
                 }
@@ -143,8 +146,8 @@ fn sinks(exec: &ExecutionPlan) -> u64 {
     }
 }
 
-/// The most bytes of a batch, of an answer in `memory` that `sinks` make: each has one it fills
-/// and one that waits for the reader, within [`ANSWER_PART`] of the memory.
+/// The most bytes of a batch, of an answer in `memory` that `sinks` make: each has one it fills,
+/// or hands over, and one that waits for the reader, within [`ANSWER_PART`] of the memory.
 fn answer_batch_bytes(memory: u64, sinks: u64) -> u64 {
     ANSWER_BYTES.min(memory / (ANSWER_PART * 2 * sinks.max(1)))
 }

@@ -1,16 +1,17 @@
 //! Growing the table: what a part opens at and grows to, asking the host for the bytes, and
 //! widening, refitting and reopening it.
 
+use crate::agg::Agg;
 use crate::budget::{growth_bytes, held};
 use crate::checked::{filled, lengthen, mul};
 use crate::columns::Widen;
 use crate::machine::Answer;
 use crate::schema::Schema;
-use crate::spill::Blocks;
+use crate::spill::{Blocks, Spills};
 use crate::table::{self, GroupTable, Part, Short, TableSize};
 use crate::{
     pack, spill, Charge, Common, Config, ConfigError, Error, Grown, Growth, Meter, Resident, Room,
-    Setup, Source,
+    Scratch, Setup, Source,
 };
 
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
@@ -91,7 +92,8 @@ fn ask_to_grow(r: &mut Common, source: Source, part: Part) -> Result<Room, Error
         return Ok(Room::Grow(growth));
     }
     *r.meter.stats.spill.at_size.of(part) += 1;
-    without_growth(r, part)
+    let aggs = r.setup.config.schema.aggs();
+    without_growth(aggs, &mut r.resident.table, &mut r.scratch, part)
 }
 
 /// What to ask the host for to grow the table's `part`; none when it cannot grow
@@ -103,7 +105,7 @@ pub(crate) fn growth(r: &Common, source: Source, part: Part) -> Result<Option<Gr
     let past = have >= most
         && match source {
             Source::Partition { .. } => true,
-            Source::Streams => receiving_room(r) > r.setup.dims.most_held,
+            Source::Streams => receiving_room(&r.setup, &r.spills) > r.setup.dims.most_held,
         };
     let to = match past {
         true => have.saturating_mul(2),
@@ -116,7 +118,7 @@ pub(crate) fn growth(r: &Common, source: Source, part: Part) -> Result<Option<Gr
     }
     let column = table.states().largest();
     let temporary = old_buffer(part, have, column, config.schema.packing()).map_err(|_| SIZE)?;
-    let room = table_room(r, source, temporary)?;
+    let room = table_room(&r.setup, &r.spills, source, temporary)?;
     let size = |to| held_at(config, table, part, to, past).map_err(|_| SIZE);
     // A size the table cannot represent, past the most groups or arena bytes it indexes, does
     // not fit: the table spills there rather than fail.
@@ -144,14 +146,19 @@ pub(crate) fn growth(r: &Common, source: Source, part: Part) -> Result<Option<Gr
 /// in memory leave ([`spill::block_budget`]): the blocks it reads free theirs. A growth's old
 /// buffer past [`growth_bytes`] comes out of that room too, so the table, its move and the
 /// blocks stay within [`Reducer::bytes_for`]; a split is left for when they do not fit.
-fn table_room(r: &Common, source: Source, temporary: usize) -> Result<usize, Error> {
-    let config = &r.setup.config;
+fn table_room(
+    setup: &Setup,
+    spills: &Spills,
+    source: Source,
+    temporary: usize,
+) -> Result<usize, Error> {
+    let config = &setup.config;
     let room = match source {
         Source::Partition { .. } => {
-            let blocks = spill::blocks_bytes(&r.spills.blocks);
-            r.setup.dims.most_held + spill::block_budget(config, blocks)
+            let blocks = spill::blocks_bytes(&spills.blocks);
+            setup.dims.most_held + spill::block_budget(config, blocks)
         }
-        Source::Streams => receiving_room(r),
+        Source::Streams => receiving_room(setup, spills),
     };
     let growth = growth_bytes(config).map_err(|_| Error::Internal("a growth's size"))?;
     Ok(room.saturating_sub(temporary.saturating_sub(growth)))
@@ -163,11 +170,11 @@ fn table_room(r: &Common, source: Source, temporary: usize) -> Result<usize, Err
 /// never spills, and one whose groups do not still keeps its first spill in memory, as a spill
 /// writes fewer bytes than the table holds; that spill gives back what the table held past
 /// that size ([`give_back`]).
-fn receiving_room(r: &Common) -> usize {
-    let most = r.setup.dims.most_held;
-    match r.spills.spilled() {
+fn receiving_room(setup: &Setup, spills: &Spills) -> usize {
+    let most = setup.dims.most_held;
+    match spills.spilled() {
         true => most,
-        false => most.max(most.saturating_add(r.setup.config.block_memory) / 2),
+        false => most.max(most.saturating_add(setup.config.block_memory) / 2),
     }
 }
 
@@ -227,7 +234,7 @@ fn ask_to_widen(r: &mut Common, source: Source, w: Widen) -> Result<Room, Error>
     }
     let need = widened_held(&r.setup.config, table, w, table.capacity(Part::Groups))?;
     let temporary = table.states().column_bytes(w.column);
-    if need > table_room(r, source, temporary)? {
+    if need > table_room(&r.setup, &r.spills, source, temporary)? {
         r.meter.stats.spill.at_size.widen += 1;
         return Ok(Room::Spill(Some(w)));
     }
@@ -365,10 +372,14 @@ fn largest(
 pub(crate) fn answered(r: &mut Common, growth: Growth, answer: Answer) -> Result<Room, Error> {
     let refused = &mut r.meter.stats.spill.refused;
     match (answer, growth.of) {
-        (Answer::Done, _) => grown(r, growth).map(|()| Room::Made),
+        (Answer::Done, _) => {
+            let blocks = &mut r.spills.blocks;
+            grown(&mut r.resident, blocks, &mut r.meter, growth).map(|()| Room::Made)
+        }
         (Answer::Refused, Grown::Table { part, .. }) => {
             *refused.of(part) += 1;
-            without_growth(r, part)
+            let aggs = r.setup.config.schema.aggs();
+            without_growth(aggs, &mut r.resident.table, &mut r.scratch, part)
         }
         (Answer::Refused, Grown::Widen(w)) => {
             refused.widen += 1;
@@ -378,19 +389,26 @@ pub(crate) fn answered(r: &mut Common, growth: Growth, answer: Answer) -> Result
 }
 
 /// How the table gets room in `part` without growing.
-fn without_growth(r: &mut Common, part: Part) -> Result<Room, Error> {
-    let aggs = r.setup.config.schema.aggs();
-    let repacked = spill::repacked(aggs, &mut r.resident.table, part, &mut r.scratch)?;
-    Ok(match repacked {
+fn without_growth(
+    aggs: &[Agg],
+    table: &mut GroupTable,
+    scratch: &mut Scratch,
+    part: Part,
+) -> Result<Room, Error> {
+    Ok(match spill::repacked(aggs, table, part, scratch)? {
         true => Room::Made,
         false => Room::Spill(None),
     })
 }
 
 /// The host granted `growth`: grow the table.
-fn grown(r: &mut Common, growth: Growth) -> Result<(), Error> {
-    let (resident, meter) = (&mut r.resident, &mut r.meter);
-    r.spills.blocks.granted -= growth.from_blocks;
+fn grown(
+    resident: &mut Resident,
+    blocks: &mut Blocks,
+    meter: &mut Meter,
+    growth: Growth,
+) -> Result<(), Error> {
+    blocks.granted -= growth.from_blocks;
     resident.held += growth.extra + growth.from_blocks;
     match growth.of {
         Grown::Table { part, to } => grow(resident, meter, part, to),

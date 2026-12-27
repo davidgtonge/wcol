@@ -3,7 +3,7 @@
  * keys and the limits it counts against. Pure: no R2 or SQLite calls, and no bindings.
  */
 import { CONTAINER_INSTANCES, type ContainerInstance } from "../node/containers.ts";
-import type { IcebergName, JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import type { IcebergName, JobSourceLocation, ModelOptions } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { TaskSource } from "../node/types.ts";
 import { parseJsonObject } from "../http.ts";
 import { isErrorClass, messageOf, WcolError, type ErrorClass } from "../../../src/runtime/error-class.ts";
@@ -97,7 +97,6 @@ export type IcebergAppend = {
 export type PinnedSource = { location: JobSourceLocation; etag: string; size: number };
 
 export type JobDescriptor = {
-  fingerprint: string;
   sources: PinnedSource[];
   /** The Iceberg tables whose data files are among the sources, in the planner's own text. */
   icebergTables?: readonly string[];
@@ -109,7 +108,7 @@ export type JobDescriptor = {
   append?: IcebergAppend;
   kind: JobKind;
   modelName?: string;
-  modelOptions?: { numClusters: number; maxIterations: number; seed: number; tolerance: number };
+  modelOptions?: ModelOptions;
   /** The request body of a job of steps: each next graph is planned from the steps' rows. */
   stepBody?: string;
 };
@@ -213,6 +212,14 @@ export function requireJobRecord(value: unknown): GraphJobRecord {
 /** Whether the job has ended: nothing changes its record after. */
 export function jobHasEnded(record: GraphJobRecord): record is Exclude<GraphJobRecord, OpenJob> {
   return record.state === "completed" || record.state === "failed";
+}
+
+/**
+ * Whether a job is stranded: it goes on, no attempt holds it, and it has no alarm to recover it.
+ * `alarmAt` alone does not say so: it is null too while the alarm's handler runs. Pure.
+ */
+export function shouldArmAlarm(record: GraphJobRecord, alarmAt: number | null, now: number): boolean {
+  return !jobHasEnded(record) && record.leaseUntil <= now && alarmAt === null;
 }
 
 /** What a job's status shows of `record`: all but what only recovery reads. Pure. */

@@ -4,7 +4,7 @@
  * operators all come from that one plan. This module only encodes requests and decodes plans.
  */
 
-import { decodeExecutionPlanWire, type ExecutionPlan } from "../execution-graph.ts";
+import { decodeExecutionPlanWire, wireReader, type ExecutionPlan } from "../execution-graph.ts";
 import { wasmLastError, wasmMemoryOffset, wasmMemoryU8 } from "../host/wasm.ts";
 import { plannerWasm, type PlannerWasm, type WcolStreamWasm } from "../host/wasm-stream.ts";
 import { WcolError } from "../error-class.ts";
@@ -72,8 +72,6 @@ export type JobSources = {
   idempotencyKey?: string;
   /** The Iceberg table a `parquet` job appends its files to. */
   appendTo?: IcebergName;
-  modelName?: string;
-  modelOptions?: { numClusters: number; maxIterations: number; seed: number; tolerance: number };
 };
 
 /**
@@ -81,6 +79,9 @@ export type JobSources = {
  * its keys' distinct values, or only the most they can take, a group for every row read.
  */
 export type GroupBytes = { kind: "estimate" | "upper_bound"; bytes: number };
+
+/** How `CREATE MODEL` trains, as its `OPTIONS` say. */
+export type ModelOptions = { numClusters: number; maxIterations: number; seed: number; tolerance: number };
 
 export type JobPlan =
   /**
@@ -99,7 +100,7 @@ export type JobPlan =
   | {
       kind: "model";
       name: string;
-      options: { numClusters: number; maxIterations: number; seed: number; tolerance: number };
+      options: ModelOptions;
       graph: ExecutionPlan;
       graphWire: Uint8Array;
     };
@@ -249,55 +250,26 @@ const PLAN_PARQUET_STEP = 5;
 /** The job's next graph, after its steps run so far gave `steps`, their root rows in order. */
 export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: readonly Uint8Array[] = []): JobPlan {
   const out = callPlanner(wasm, "wcol_plan_job", [encodeJobPlanRequest(options, steps)]);
-  const outView = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  let pos = 1;
-  const read32 = () => {
-    const value = outView.getUint32(pos, true);
-    pos += 4;
-    return value;
+  const wire = wireReader(out);
+  const kind = wire.u8();
+  const plannedGraph = () => {
+    // Its own bytes: they are kept with the plan, and a view would keep all of `out`.
+    const graphWire = wire.counted().slice();
+    return { graph: decodeExecutionPlanWire(graphWire), graphWire };
   };
-  const readBytes = () => {
-    const len = read32();
-    const value = out.subarray(pos, pos + len);
-    pos += len;
-    return value;
-  };
-  const text = () => new TextDecoder().decode(readBytes());
-  const groupBytes = (): GroupBytes => ({
-    kind: out[pos] === 0 ? "estimate" : "upper_bound",
-    bytes: Number(outView.getBigUint64(pos + 1, true)),
-  });
-  const kind = out[0];
+  const groupBytes = (): GroupBytes => ({ kind: wire.u8() === 0 ? "estimate" : "upper_bound", bytes: wire.u64() });
   switch (kind) {
     case PLAN_JSON:
-    case PLAN_JSON_STEP: {
-      const rowCap = read32();
-      const graphWire = readBytes().slice();
-      return { kind: "json", rowCap, graph: decodeExecutionPlanWire(graphWire), graphWire, step: kind === PLAN_JSON_STEP, groupBytes: groupBytes() };
-    }
+    case PLAN_JSON_STEP:
+      return { kind: "json", rowCap: wire.u32(), ...plannedGraph(), step: kind === PLAN_JSON_STEP, groupBytes: groupBytes() };
     case PLAN_PARQUET:
-    case PLAN_PARQUET_STEP: {
-      const bucket = text();
-      const prefix = text();
-      const graphWire = readBytes().slice();
-      return { kind: "parquet", bucket, prefix, graph: decodeExecutionPlanWire(graphWire), graphWire, step: kind === PLAN_PARQUET_STEP, groupBytes: groupBytes() };
-    }
+    case PLAN_PARQUET_STEP:
+      return { kind: "parquet", bucket: wire.text(), prefix: wire.text(), ...plannedGraph(), step: kind === PLAN_PARQUET_STEP, groupBytes: groupBytes() };
     case PLAN_MODEL: {
-      const name = text();
-      const numClusters = read32();
-      const maxIterations = read32();
-      const seed = Number(outView.getBigUint64(pos, true));
-      pos += 8;
-      const tolerance = outView.getFloat64(pos, true);
-      pos += 8;
-      const graphWire = readBytes().slice();
-      return {
-        kind: "model", name,
-        options: { numClusters, maxIterations, seed, tolerance },
-        graph: decodeExecutionPlanWire(graphWire), graphWire,
-      };
+      const name = wire.text();
+      const options = { numClusters: wire.u32(), maxIterations: wire.u32(), seed: wire.u64(), tolerance: wire.f64() };
+      return { kind: "model", name, options, ...plannedGraph() };
     }
-    case undefined:
     default:
       throw new WcolError("bug", `unknown job plan kind ${kind}`);
   }

@@ -1,6 +1,6 @@
 /** CREATE MODEL: K-means over resident scan partitions, checkpointed per round. */
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
-import { COORDINATOR_SLOT, type ExecutionTask } from "../../../src/runtime/execution-graph.ts";
+import { COORDINATOR_SLOT, resultColumnNames, type ExecutionTask } from "../../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { attemptKey } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
@@ -46,14 +46,14 @@ export async function runKMeansModel(
   report: AttemptReport,
   coordinatorWasm: WcolStreamWasm,
 ): Promise<GraphRun> {
-  if (prepared.plan.kind !== "model" || prepared.plan.graph.kind !== "graph" || !prepared.graph) throw new WcolError("bug", "invalid model plan");
+  if (prepared.plan.kind !== "model" || prepared.plan.graph.kind !== "graph") throw new WcolError("bug", "invalid model plan");
   const plan = prepared.plan.graph;
   const modelOptions = prepared.plan.options;
   const tasks = residentTasks(plan);
   if (tasks.length === 0) throw new WcolError("bug", "model plan has no resident scan tasks");
   const slots = tasks.map((task) => task.slot);
   if (new Set(slots).size !== slots.length) throw new WcolError("bug", "model scan tasks share a node slot and cannot own separate resident partitions");
-  const featureColumns = decodeFeatureNames(plan.resultColumns);
+  const featureColumns = resultColumnNames(plan.resultColumns);
   const dimensions = featureColumns.length;
   if (dimensions === 0) throw new WcolError("bad_input", "model query must select at least one feature");
   const clusters = modelOptions.numClusters;
@@ -203,38 +203,14 @@ export async function runKMeansModel(
     },
   });
   return {
-    outputs: [],
-    model: {
-      artifact: {
-        centroids: residentKMeansCentroids(coordinatorWasm, result.state, kernelConfig),
-        features: featureColumns,
-        ...decodeResidentKMeansNormalization(preparation.normalization, dimensions),
-        options: {
-          numClusters: clusters,
-          maxIterations: modelOptions.maxIterations,
-          seed: modelOptions.seed,
-          tolerance: modelOptions.tolerance,
-        },
-      },
-      summary: { iterations: result.iterations, converged: result.converged, inertia },
+    kind: "model",
+    name: prepared.plan.name,
+    artifact: {
+      centroids: residentKMeansCentroids(coordinatorWasm, result.state, kernelConfig),
+      features: featureColumns,
+      ...decodeResidentKMeansNormalization(preparation.normalization, dimensions),
+      options: modelOptions,
     },
+    summary: { iterations: result.iterations, converged: result.converged, inertia },
   };
-}
-
-function decodeFeatureNames(bytes: Uint8Array): string[] {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes.byteLength < 4) throw new WcolError("bug", "model plan has no result columns");
-  let at = 0;
-  const count = view.getUint32(at, true); at += 4;
-  const names: string[] = [];
-  for (let i = 0; i < count; i++) {
-    if (at + 4 > bytes.byteLength) throw new WcolError("bug", "truncated model result columns");
-    const length = view.getUint32(at, true); at += 4;
-    if (at + length + 6 > bytes.byteLength) throw new WcolError("bug", "truncated model result column name");
-    names.push(new TextDecoder().decode(bytes.subarray(at, at + length))); at += length;
-    // The column id, then how it prints (two bytes).
-    at += 4 + 2;
-  }
-  if (at !== bytes.byteLength) throw new WcolError("bug", "trailing model result columns bytes");
-  return names;
 }

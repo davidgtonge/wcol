@@ -18,7 +18,7 @@ import {
 import { noteBeat, startRenewal, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
 import { attemptKey } from "../src/runtime/coordinator/unit-claims.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
-import { loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
+import { graphOf, loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
 import { graphJobStatus, inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
@@ -307,7 +307,7 @@ describe("Parquet publication", () => {
 
 describe("model publication", () => {
   const model = { kind: "model", name: "segments" } as const;
-  const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options: { numClusters: 1 } };
+  const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options: { numClusters: 1, maxIterations: 10, seed: 42, tolerance: 1e-4 } };
   const summary = { iterations: 2, converged: true, inertia: 0.5 };
 
   it("completes after the model's write landed but its answer was lost", async () => {
@@ -336,16 +336,16 @@ describe("model publication", () => {
 describe("an attempt's commit", () => {
   it("stores the rows it does not answer under its own attempt, so a superseded one cannot replace them", async () => {
     const { ctx, job, objects } = coordinator(record({ kind: "json", executionAttempt: 2 }));
-    const prepared = { plan: { kind: "json" }, graph: null } as unknown as Prepared;
-    assert.deepEqual(await finishPrepared(ctx, job(), prepared, { outputs: [], jsonText: "[1]" }, 2, false), { kind: "json", text: "[1]" });
+    const prepared = { plan: { kind: "json" } } as unknown as Prepared;
+    assert.deepEqual(await finishPrepared(ctx, job(), prepared, { kind: "json", text: "[1]" }, 2, false), { kind: "json", text: "[1]" });
     assert.equal(job().resultKey, "_jobs/job/a2/result.json");
     assert.equal(objects.get("_jobs/job/a2/result.json"), "[1]");
   });
 
   it("answers superseded, not published, when a newer attempt holds the job", async () => {
     const { ctx, job, objects } = coordinator(record({ executionAttempt: 2 }));
-    const prepared = { plan: { kind: "parquet", bucket: "output", prefix: "out/" }, graph: null } as unknown as Prepared;
-    assert.deepEqual(await finishPrepared(ctx, job(), prepared, { outputs: [part] }, 1, false), { kind: "superseded" });
+    const prepared = { plan: { kind: "parquet", bucket: "output", prefix: "out/" } } as unknown as Prepared;
+    assert.deepEqual(await finishPrepared(ctx, job(), prepared, { kind: "objects", outputs: [part], graph: {} as GraphPlan }, 1, false), { kind: "superseded" });
     assert.equal(job().state, "running");
     assert.ok(!objects.has("out/_manifest.json"));
   });
@@ -493,7 +493,6 @@ describe("alarm recovery", () => {
   const MAY_BE_OUT = "; its result may be published all the same";
   const flat = new Uint8Array(fs.readFileSync(new URL("./fixtures/flat.parquet", import.meta.url)));
   const descriptor: JobDescriptor = {
-    fingerprint: "f",
     sources: [{ location: { bucket: "output", key: "flat.parquet" }, etag: "v1", size: flat.byteLength }],
     rowCap: 10,
     byteCap: 1 << 20,
@@ -582,7 +581,7 @@ describe("alarm recovery", () => {
     const { ctx, job, objects, pending } = held;
     objects.set(descriptorKey("job", "d"), JSON.stringify({ ...descriptor, kind: "model", modelName: "segments" }));
     const summary = { iterations: 2, converged: true, inertia: 0.5 };
-    const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options: { numClusters: 1 } };
+    const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options: { numClusters: 1, maxIterations: 10, seed: 42, tolerance: 1e-4 } };
     await lostOnItsLastTry(held, "_models/segments/model.json", () => publishModel(ctx, job(), 1, { kind: "model", name: "segments" }, artifact, summary));
     await recoverGraphJob(ctx);
     await Promise.all(pending);
@@ -705,9 +704,11 @@ describe("alarm recovery", () => {
     for (const taskId of sinks) objects.set(`out/${taskId}.parquet`, "abc");
     const outputs = sinks.map((taskId) => ({ taskId, objectKey: `out/${taskId}.parquet`, bytes: 3, parts: 1, partitionValues: [] }));
     const prepared = await loadPrepared(ctx, "job", descriptor, "d");
+    const graph = graphOf(prepared.plan);
+    assert.ok(graph);
     // Attempt 1 ran, and went away as it staged its manifest: before its publication began.
     io.refusePut = (key) => key === "_jobs/job/a1/manifest.json";
-    await assert.rejects(finishPrepared(ctx, job(), prepared, { outputs }, 1, false), /R2 refused/);
+    await assert.rejects(finishPrepared(ctx, job(), prepared, { kind: "objects", outputs, graph }, 1, false), /R2 refused/);
     assert.deepEqual([job().durableOutputs, job().publishing], [{ attempt: 1 }, undefined]);
     io.refusePut = () => false;
     await recoverGraphJob(ctx);

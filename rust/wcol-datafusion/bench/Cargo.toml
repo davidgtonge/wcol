@@ -18,5 +18,5 @@ wcol = { path = "../../wcol", default-features = false, features = ["native"] }
 wcol-datafusion = { path = ".." }
 cpu-time = "1"
 datafusion = { version = "56", default-features = false, features = ["sql", "parquet", "compression", "datetime_expressions", "regex_expressions", "string_expressions", "unicode_expressions"] }
-mimalloc = "0.1"
+mimalloc = "3.7.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

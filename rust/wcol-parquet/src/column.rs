@@ -306,6 +306,9 @@ impl ChunkReader {
     /// ([`Selection::run`]), and needs no page for rows past those. Rows of pages taken unread
     /// because every one fails the column's predicates ([`Unread::Drop`]) are dropped from the
     /// selection and passed over as they are reached.
+    // Never part of the scanner's step, which calls it once a column and batch: the loops over
+    // rows inlined here took more instructions there (Q2, 0.1%).
+    #[inline(never)]
     pub fn fill(
         &mut self,
         rows: usize,

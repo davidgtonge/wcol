@@ -36,7 +36,7 @@ use wcol_aggregate::agg::Agg;
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::{DecodeError, Origin, Rows};
 use wcol_aggregate::pack::MAX_FIXED;
-use wcol_aggregate::schema::{read_key, Schema};
+use wcol_aggregate::schema::{read_key, Schema, MAX, MIN, SUM};
 use wcol_aggregate::stream::MAX_PAYLOAD;
 
 use crate::kernels::sort::{
@@ -48,11 +48,6 @@ use wcol_data::OwnedWcolBatch;
 
 use crate::program::types::{GroupValue, KeyOrder, Num, Operand};
 use crate::tasks::reduce::frames;
-
-const SUM: u8 = 2;
-const MIN: u8 = 4;
-const MAX: u8 = 5;
-const AVG: u8 = 3;
 
 /// A limit of `n` rows drops groups once it holds `2 * max(n, HELD_ROWS)`: each pass over the
 /// groups held then drops at least as many as it keeps. A pass sorts the groups held; after

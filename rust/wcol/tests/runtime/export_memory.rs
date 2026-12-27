@@ -165,6 +165,7 @@ fn exported(file: &[u8], rows: u32, scans: u32) -> WcolResult<(usize, usize)> {
         files: vec![TableFile::Parquet(footer(file))],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

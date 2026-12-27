@@ -64,6 +64,7 @@ fn main() {
             files: vec![TableFile::Parquet(footer.clone())],
             iceberg: Vec::new(),
             append: None,
+            statistics: Vec::new(),
             min_bytes_per_node: None,
             hash_reducers: None,
         };

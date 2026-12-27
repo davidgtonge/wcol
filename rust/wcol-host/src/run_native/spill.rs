@@ -114,6 +114,16 @@ impl Spill {
         (status, Some(Grown(())))
     }
 
+    /// The answer to an op that is `waits` came, and it is `next`. One the task does not wait for
+    /// is a bug: its session would go on from an op it never offered.
+    pub fn answered(&mut self, waits: SpillOp, next: SpillOp) -> WcolResult<()> {
+        if self.op != waits {
+            return Err(not_asked(waits, self.op));
+        }
+        self.op = next;
+        Ok(())
+    }
+
     /// The I/O of `run`, the op `session` offers, in the task's own block, lent until the op
     /// completes ([`Lent`]): a put writes its part from where it lies there
     /// ([`RUN_PARTS`](super::RUN_PARTS)), and a read lands there.
@@ -181,6 +191,14 @@ impl Spill {
 
 /// A spill op the task's own session offered that no run of its file answers: the session
 /// and the host disagree, which is a bug of ours.
+/// Out of the way of the ops that complete, which are many.
+#[cold]
+fn not_asked(waits: SpillOp, op: SpillOp) -> WcolError {
+    bug(format!(
+        "an answer to a spill op {waits:?}, where it is {op:?}"
+    ))
+}
+
 fn bug(why: String) -> WcolError {
     WcolError::new(ErrorClass::Bug, why)
 }
@@ -204,9 +222,12 @@ impl RunFile {
 /// the pending put's write in a reducer's spill block or a row spill's, or the pending read's
 /// room in its merge block or the row spill's (`StreamPoolSession::spill_run_upload_body`,
 /// `spill_run_read_slot`). The task cannot reach them until the op completes: its session steps
-/// no reducer, nor a finaliser's rows, while a spill op waits on the host, and the host keeps the session until every op it took
-/// has completed (a task with an op out never finishes; a failed run joins the I/O threads
-/// before it drops any task).
+/// no reducer, nor a finaliser's rows, while a spill op waits on the host.
+///
+/// No type says that they outlive the op. Two things the host does see to it: the task stays in
+/// the executor's table until the op lands, as one that finishes with an op out fails its run
+/// (`Task::check_done`), and a run that fails, or is stopped, joins its I/O threads before it
+/// drops any task.
 pub(super) struct Lent {
     at: NonNull<u8>,
     len: usize,

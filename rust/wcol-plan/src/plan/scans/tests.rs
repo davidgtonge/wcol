@@ -33,16 +33,15 @@ fn sample_meta() -> ParquetMetadataCatalog {
     ParquetMetadataCatalog {
         row_id: None,
         leaves: Vec::new(),
-        objects: vec![ParquetObject {
-            object_id: "hits.parquet".into(),
-            chunks: vec![
+        objects: vec![ParquetObject::of_chunks(
+            "hits.parquet",
+            vec![
                 chunk(0, 0, 0),
                 chunk(1, 0, 64),
                 chunk(0, 1, 128),
                 chunk(1, 1, 192),
             ],
-            deleted: Vec::new(),
-        }],
+        )],
     }
 }
 
@@ -539,12 +538,10 @@ fn bounded_objects() -> Vec<ParquetObject> {
     [[Some((0, 1)); 4], ranges]
         .into_iter()
         .enumerate()
-        .map(|(at, ranges)| ParquetObject {
-            object_id: format!("t#{at}"),
-            chunks: (0..4)
-                .flat_map(|g| [chunk(0, g, Some((0, 9))), chunk(1, g, ranges[g as usize])])
-                .collect(),
-            deleted: Vec::new(),
+        .map(|(at, ranges)| {
+            let chunks =
+                (0..4).flat_map(|g| [chunk(0, g, Some((0, 9))), chunk(1, g, ranges[g as usize])]);
+            ParquetObject::of_chunks(format!("t#{at}"), chunks.collect())
         })
         .collect()
 }

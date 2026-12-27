@@ -14,6 +14,7 @@ fn rows_graph(sql: &str) -> ExecutionPlan {
         files: vec![TableFile::Parquet(footer(&hits_subset()))],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

@@ -28,6 +28,7 @@ fn full_hits_requests(memory: Option<u64>) -> Vec<(String, PlanRequest)> {
             files: vec![TableFile::Parquet(Arc::clone(&footer))],
             iceberg: Vec::new(),
             append: None,
+            statistics: Vec::new(),
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -154,6 +155,7 @@ fn q23_read_back(
         files: vec![TableFile::Parquet(Arc::new(footer))],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

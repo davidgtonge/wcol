@@ -38,10 +38,10 @@ pub(super) fn within<T>(
 
 /// Begin the export to `target`, of which nothing is left if the process is stopped, or out of
 /// time ([`within`]): `export` has its folder for them from when it is there.
-pub(super) fn begin(target: &Target, export: &Progress) -> WcolResult<Unfinished> {
+pub(super) fn begin(target: Target, export: &Progress) -> WcolResult<Unfinished> {
     #[cfg(unix)]
     let stopped = hold_signals().map_err(|err| storage_failed("handling signals", err))?;
-    let to = Unfinished::begin(target.clone(), export)?;
+    let to = Unfinished::begin(target, export)?;
     #[cfg(unix)]
     remove_if_stopped(stopped, export.clone())?;
     Ok(to)

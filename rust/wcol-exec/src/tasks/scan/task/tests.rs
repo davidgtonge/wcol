@@ -23,7 +23,7 @@ use wcol_data::error::ErrorClass;
 use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
 use wcol_data::{IntValues, WcolBatch, WcolColumn};
-use wcol_predicate::{CmpOp, DictScratch, Filter, Literal, Predicate};
+use wcol_predicate::{CmpOp, Literal, Predicate, FILTER_BYTES};
 
 fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
     let source = ScanSource {
@@ -315,7 +315,7 @@ fn a_scans_floor_holds_its_residual_filter() {
     let none = residual_floor(Vec::new(), Vec::new());
     let floor = |filter: Vec<Predicate>| residual_floor(filter, Vec::new()) - none;
     assert_eq!(floor(vec![gt_zero()]), fused_bytes(&[gt_zero()]));
-    let (test, filter) = (DICTIONARY_BYTES / 4 + TEST_BYTES, filter_bytes());
+    let (test, filter) = (DICTIONARY_BYTES / 4 + FILTER_BYTES, filter_bytes());
     let residual = test + filter + wcol_predicate::in_bytes(&values);
     let one = [listed.clone()];
     assert_eq!(floor(one.to_vec()), residual + predicates_bytes(&one));
@@ -325,7 +325,7 @@ fn a_scans_floor_holds_its_residual_filter() {
     // An OR's branches are filters of their own in a list of them. It has two masks, which come
     // to one a branch here.
     let or = [Predicate::Or(vec![vec![gt_zero()], vec![listed]])];
-    let own = filter + TEST_BYTES + size_of::<Vec<BatchFilter>>();
+    let own = filter + FILTER_BYTES + size_of::<Vec<BatchFilter>>();
     let held = own + (test + filter) + residual + predicates_bytes(&or);
     assert_eq!(floor(or.to_vec()), held);
 }
@@ -368,12 +368,9 @@ fn a_scans_floor_holds_a_mask_for_each_of_its_filters() {
     let late = residual_floor(vec![listed.clone(), computed], vec![five.clone()])
         - residual_floor(vec![listed], vec![five]);
     // The late predicate's copy holds no more than itself, as it compares with a number.
-    let test = DICTIONARY_BYTES / 4 + TEST_BYTES;
+    let test = DICTIONARY_BYTES / 4 + FILTER_BYTES;
     assert_eq!(late, test + filter_bytes() + size_of::<Predicate>());
 }
-
-/// What a batch filter holds of each predicate besides its dictionary's entries and its list.
-const TEST_BYTES: usize = size_of::<Filter>() + size_of::<DictScratch>();
 
 /// A task's filter of no predicates, with the mask of the fixture's batches.
 fn filter_bytes() -> usize {

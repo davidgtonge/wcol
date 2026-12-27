@@ -647,7 +647,7 @@ fn compile(
         .flatten()
         .ok_or(refused)?;
     for (slot, plan) in plans.iter_mut().enumerate() {
-        let own = (compiled.iter()).filter(|filter| filter.column() as usize == slot);
+        let own = (compiled.iter()).filter(|filter| filter.column as usize == slot);
         plan.preds = ColumnPreds::of(own.map(|filter| filter.pred.clone())).ok_or(refused)?;
     }
     Ok(())

@@ -22,6 +22,7 @@ pub mod footers;
 pub mod open_files;
 mod prefetch;
 pub mod remote;
+mod rest;
 pub mod server;
 pub mod tables;
 mod versions;

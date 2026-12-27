@@ -137,6 +137,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                 files: vec![TableFile::Parquet(footer.clone())],
                 iceberg: Vec::new(),
                 append: None,
+                statistics: Vec::new(),
                 min_bytes_per_node: Some(1),
                 hash_reducers: None,
             })
@@ -258,6 +259,7 @@ fn a_stop_or_a_failed_read_ends_a_run_whose_scans_wait_to_grow() {
             files: vec![TableFile::Parquet(footer(&file))],
             iceberg: Vec::new(),
             append: None,
+            statistics: Vec::new(),
             min_bytes_per_node: Some(1),
             hash_reducers: None,
         })

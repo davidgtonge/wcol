@@ -3,7 +3,6 @@
 
 use std::io;
 use std::sync::atomic::AtomicBool;
-use std::sync::OnceLock;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
@@ -109,25 +108,23 @@ impl Query {
                 types: (types.into_iter().zip(&last.columns))
                     .map(|(ty, column)| (ty, column.print))
                     .collect(),
-                failed: OnceLock::new(),
             };
             let rows = || Rows {
                 frames: RowBatchWcsIngress::new(),
                 filling: None,
                 answer: &answer,
             };
-            let ran = match &last.exec {
+            match &last.exec {
                 ExecutionPlan::Footer(frames) => {
                     let mut rows = rows();
                     rows.take(frames).and_then(|()| rows.hand_over())
                 }
                 graph => {
                     let memory = on.memory - 2 * batch_bytes * sinks;
-                    (Runner { memory, ..*on }.run(graph, &steps.tables, |_| Ok(rows()))).map(drop)
+                    let on = Runner { memory, ..*on };
+                    on.run(graph, &steps.tables, |_| Ok(rows())).map(drop)
                 }
-            };
-            // Why it took no more, which the run's own error says only in words.
-            answer.failed.into_inner().map_or(ran, Err)
+            }
         })
     }
 }
@@ -164,8 +161,6 @@ struct Reader<To> {
     ids: Vec<u32>,
     /// The type of each, and how its plan prints it.
     types: Vec<(ResultType, Print)>,
-    /// Why it first took no more, which the run's own error says only in words.
-    failed: OnceLock<WcolError>,
 }
 
 /// Where a sink writes its row frames, which fill one batch after another.
@@ -212,26 +207,16 @@ impl<To: Fn(Batch) -> WcolResult<()>> Rows<'_, To> {
             .collect::<WcolResult<_>>()?;
         to(Batch { rows, columns })
     }
-
-    /// Keep why it took no more, if it is the first to: the run's own error says it in words.
-    fn told(&self, done: WcolResult<()>) -> io::Result<()> {
-        done.map_err(|why| {
-            // Only the first is kept.
-            let _ = self.answer.failed.set(why.clone());
-            io::Error::other(why)
-        })
-    }
 }
 
 impl<To: Fn(Batch) -> WcolResult<()>> io::Write for Rows<'_, To> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let taken = self.take(bytes);
-        self.told(taken).map(|()| bytes.len())
+        self.take(bytes).map_err(io::Error::other)?;
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let handed = self.hand_over();
-        self.told(handed)
+        self.hand_over().map_err(io::Error::other)
     }
 }
 

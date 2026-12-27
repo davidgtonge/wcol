@@ -40,6 +40,7 @@ fn run(
         files: vec![TableFile::Parquet(footer(file).unwrap())],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

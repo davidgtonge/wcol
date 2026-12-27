@@ -33,6 +33,18 @@ impl Columns<'_, '_> {
         result
     }
 
+    /// `expr`, read of `guard`'s rows alone where it holds a cast, and else as written.
+    pub(super) fn read_within<'e>(
+        &mut self,
+        expr: &Expr<'e>,
+        guard: impl FnOnce() -> Guard,
+    ) -> Result<Expr<'e>, PlanError> {
+        match casts(expr) {
+            true => self.within(expr, guard, |cols| cols.once(expr)),
+            false => Ok(expr.clone()),
+        }
+    }
+
     /// Column `id` of type `of` for the rows it is read of, NULL on the others.
     pub(super) fn guarded(&mut self, id: u32, of: Type) -> Result<u32, PlanError> {
         let guards = self.guards.clone();

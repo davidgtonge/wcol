@@ -123,6 +123,10 @@ const REFUSED: &[(&str, &[&str])] = &[
         &["F13", "F90", "F91", "F92"],
     ),
     (
+        "a CAST to DOUBLE of a grouped text: the finaliser computes one of numbers alone. TRY_CAST runs",
+        &["E624"],
+    ),
+    (
         "a NOT IN of a set past the 4 MiB of an IN list, which has a NULL",
         &["S348"],
     ),

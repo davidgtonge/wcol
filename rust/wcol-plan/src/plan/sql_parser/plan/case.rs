@@ -36,12 +36,12 @@ impl Columns<'_, '_> {
                     when: when.clone(),
                     ..guard.clone()
                 };
-                values.push(self.within(then, read, |cols| cols.once(then))?);
+                values.push(self.read_within(then, read)?);
             }
             guard.taken.push(when.clone());
         }
         if let Some(otherwise) = otherwise.filter(given) {
-            values.push(self.within(otherwise, || guard, |cols| cols.once(otherwise))?);
+            values.push(self.read_within(otherwise, || guard)?);
         }
         let (values, of) = self.alike(&values.iter().collect::<Vec<_>>())?;
         let mut values = values.into_iter();

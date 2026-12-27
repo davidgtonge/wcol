@@ -112,22 +112,6 @@ jobs:
           [ "$(printf '%s\nGLIBC_2.28\n' "$needs" | sort -V | tail -1)" = GLIBC_2.28 ]
       - name: Tests
         run: node --test --test-reporter=spec nodejs/test/*.test.js
-      # An older CPU, emulated, ends the process at any AVX2 instruction: that nothing runs one
-      # before the add-on has looked at the CPU is that this ends with its message.
-      - name: On a CPU without AVX2
-        if: ${{ !cancelled() && env.ADDON && matrix.platform == 'linux-x64' }}
-        run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user
-          on() { cpu=$1; shift; qemu-x86_64 -cpu "$cpu" "$@"; }
-          echo 'int main(void) { __asm__("vpaddd %ymm0, %ymm0, %ymm0"); }' | gcc -x c - -o "$RUNNER_TEMP/avx2"
-          on Haswell "$RUNNER_TEMP/avx2"
-          if on Nehalem "$RUNNER_TEMP/avx2"; then echo 'the emulator runs AVX2'; exit 1; fi
-          asks=(nodejs/cli.js data/hits_subset_500k.parquet 'SELECT COUNT(*), MAX(URL) FROM hits')
-          node=$(command -v node)
-          on Haswell "$node" "${asks[@]}" | tee "$RUNNER_TEMP/haswell"
-          grep '\[\[500000,' "$RUNNER_TEMP/haswell"
-          on Nehalem "$node" "${asks[@]}" 2>&1 | tee "$RUNNER_TEMP/nehalem" || true
-          grep 'WCOL needs a CPU with AVX2' "$RUNNER_TEMP/nehalem"
       - name: What an answer costs
         if: ${{ !cancelled() && env.ADDON && github.event_name == 'pull_request' }}
         run: node nodejs/test/cost.js

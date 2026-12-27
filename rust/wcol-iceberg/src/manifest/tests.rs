@@ -269,6 +269,25 @@ fn a_manifest_cut_short_or_damaged_is_an_error_and_never_a_panic() {
     }
 }
 
+#[test]
+fn a_manifest_may_be_longer_than_its_list_says_and_not_shorter() {
+    let bytes = manifest_of(&[ADDED]);
+    let read = |length| {
+        let mut files = TableFiles::default();
+        let listed = Manifest {
+            length,
+            ..manifest(Content::Data, 0, &bytes)
+        };
+        let room = &mut { Room::WHOLE };
+        (files.read(&table(), &listed, &bytes, &[], room)).map(|()| files.data.len())
+    };
+    let length = bytes.len() as u64;
+    for listed in [0, length - 1, length] {
+        assert_eq!(read(listed), Ok(1), "{listed} of {length}");
+    }
+    assert!(matches!(read(length + 1), Err(Malformed(_))));
+}
+
 /// A column a file leaves to its partition would be read as NULL.
 #[test]
 fn a_manifest_of_a_spec_the_table_does_not_list_is_malformed() {

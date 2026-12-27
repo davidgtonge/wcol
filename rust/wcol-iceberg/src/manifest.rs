@@ -173,9 +173,10 @@ impl TableFiles {
         ranged: &[&Column],
         room: &mut Room,
     ) -> Result<(), Error> {
-        // Cut at the end of a block, it would only seem to name fewer files.
-        if bytes.len() as u64 != manifest.length {
-            return Err(Malformed("a manifest is not as long as its list says"));
+        // Cut at the end of a block, it would only seem to name fewer files. A longer one has lost
+        // nothing: its writer gave the wrong length, by which no buffer is sized.
+        if (bytes.len() as u64) < manifest.length {
+            return Err(Malformed("a manifest is shorter than its list says"));
         }
         let spec = table.spec(manifest.spec)?;
         let mut wanted = ENTRY.to_vec();

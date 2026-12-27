@@ -204,12 +204,10 @@ fn given(mut args: impl Iterator<Item = OsString>) -> Result<Given, String> {
                 options.partition_by = list.split(',').map(str::to_string).collect();
             }
             "--target-file-bytes" => {
-                let bytes: NonZeroU64 = number(args.next(), flag)?;
-                options.target_file_bytes = Some(bytes.get());
+                options.target_file_bytes = Some(number(args.next(), flag)?);
             }
             "--target-row-group-rows" => {
-                let rows: NonZeroU32 = number(args.next(), flag)?;
-                options.target_row_group_rows = Some(rows.get());
+                options.target_row_group_rows = Some(number(args.next(), flag)?);
             }
             "--help" | "-h" | "--version" => return Err(USAGE.into()),
             _ => match unknown_option(&arg) {

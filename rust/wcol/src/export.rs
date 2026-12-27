@@ -14,6 +14,7 @@ mod split;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -57,13 +58,13 @@ impl Target {
 /// file a row group to a thread.
 const ROW_GROUP_ROWS: u32 = 122_880;
 
-/// The options of a job's `parquet` output, by its names for them. No size is 0.
+/// The options of a job's `parquet` output, by its names for them.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub partition_by: Vec<String>,
     /// The bytes a folder's files are planned to have. Without it every scan writes one.
-    pub target_file_bytes: Option<u64>,
-    pub target_row_group_rows: Option<u32>,
+    pub target_file_bytes: Option<NonZeroU64>,
+    pub target_row_group_rows: Option<NonZeroU32>,
 }
 
 /// The job that exports `sql` over `tables` to `target`: as [`json_job`](crate::native_job::json_job)
@@ -88,8 +89,9 @@ pub fn parquet_job(
             partition_by: options.partition_by.clone(),
             layout: Some(layout),
             // The planner takes as many scans as files of this size need. One byte needs them all.
-            target_file_bytes: options.target_file_bytes.unwrap_or(1),
-            target_row_group_rows: options.target_row_group_rows.unwrap_or(ROW_GROUP_ROWS),
+            target_file_bytes: options.target_file_bytes.map_or(1, NonZeroU64::get),
+            target_row_group_rows: (options.target_row_group_rows)
+                .map_or(ROW_GROUP_ROWS, NonZeroU32::get),
         },
         dialect: Dialect::default(),
         hints,

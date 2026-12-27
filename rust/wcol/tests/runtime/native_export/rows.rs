@@ -421,14 +421,14 @@ fn options_size_the_files_and_row_groups() {
     let sql = "SELECT * FROM t";
     let (few, groups) = (folder.join("few"), folder.join("groups.parquet"));
     let options = Options {
-        target_file_bytes: Some(512 << 20),
+        target_file_bytes: NonZeroU64::new(512 << 20),
         ..Options::default()
     };
     let target = Target::Folder(few.clone());
     let exported = export(&source, sql, target, &options, threads(), BUDGET).unwrap();
     assert_eq!(exported.written.files, 1);
     let options = Options {
-        target_row_group_rows: Some(1000),
+        target_row_group_rows: NonZeroU32::new(1000),
         ..Options::default()
     };
     let target = Target::File(groups.clone());

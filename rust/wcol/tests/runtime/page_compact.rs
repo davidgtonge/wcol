@@ -1,5 +1,9 @@
 //! Page-copy concat: every source row group copied into one file without decode.
 
+#[path = "../common/duckdb.rs"]
+mod duckdb;
+#[path = "../common/jobs.rs"]
+mod jobs;
 #[path = "../common/temp.rs"]
 mod temp;
 
@@ -34,13 +38,23 @@ fn write_three_row_group_fixture(path: &Path, codec: i32) {
 
 /// Three identical row groups of `columns`, without dictionaries.
 fn write_fixture(path: &Path, columns: &[Column<'_>]) {
+    write_row_groups(path, columns, &[true; 3]);
+}
+
+/// A row group for each of `held`: `columns`, 4 rows, or none, whose chunks are then at byte 0 of
+/// the file, where parquet-cpp puts those of an empty table.
+fn write_row_groups(path: &Path, columns: &[Column<'_>], held: &[bool]) {
     let mut scratch = vec![0u8; 4096];
     let mut snappy = [0u32; 4096];
     let mut out = vec![0u8; 64 * 1024];
     let mut at = write_magic(&mut out).unwrap();
     let mut all_places: Vec<Vec<ChunkPlace>> = Vec::new();
-    for _ in 0..3 {
+    for &held in held {
         let mut places = vec![ChunkPlace::default(); columns.len()];
+        if !held {
+            all_places.push(places);
+            continue;
+        }
         let rg_len = write_row_group(
             &mut out[at..],
             4,
@@ -62,8 +76,9 @@ fn write_fixture(path: &Path, columns: &[Column<'_>]) {
     }
     let footers: Vec<RowGroupFooter<'_>> = all_places
         .iter()
-        .map(|places| RowGroupFooter {
-            num_rows: 4,
+        .zip(held)
+        .map(|(places, &held)| RowGroupFooter {
+            num_rows: if held { 4 } else { 0 },
             columns,
             places,
         })
@@ -73,12 +88,18 @@ fn write_fixture(path: &Path, columns: &[Column<'_>]) {
     std::fs::write(path, &out).unwrap();
 }
 
-/// Concat `path` into a file of its own in a stream pool, as Workers run it: the output and
-/// the reads it took.
-fn compact_file(path: &std::path::Path) -> (Vec<u8>, usize) {
-    let (_, plan) = open_plan(path).unwrap();
-    let file = std::fs::read(path).unwrap();
-    let wire = concat_program_from_footers(&[plan]).unwrap();
+/// Concat `paths` into one file in a stream pool, as Workers run it: the output and the reads it
+/// took.
+fn compact_files(paths: &[&Path]) -> (Vec<u8>, usize) {
+    let plans: Vec<_> = paths
+        .iter()
+        .map(|path| open_plan(path).unwrap().1)
+        .collect();
+    let files: Vec<_> = paths
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    let wire = concat_program_from_footers(&plans).unwrap();
     let mut pool = StreamPoolSession::open_graph(
         &wire,
         PoolPorts {
@@ -106,6 +127,7 @@ fn compact_file(path: &std::path::Path) -> (Vec<u8>, usize) {
         if let Some(read) = pool.read_at() {
             pool.take_read_at();
             reads += 1;
+            let file = &files[usize::from(read.source)];
             let bytes = file[read.offset as usize..][..read.len as usize].to_vec();
             pool.complete_read_at(read.ticket, bytes).unwrap();
         } else if status & STEP_FINISHED != 0 && !drained {
@@ -138,7 +160,7 @@ fn page_compact_copies_each_row_group() {
 fn copies_each_row_group(codec: i32) {
     let path = TempPath::new("page-compact-src.parquet");
     write_three_row_group_fixture(&path, codec);
-    let (output, reads) = compact_file(&path);
+    let (output, reads) = compact_files(&[&path]);
     let out_plan = footer_plan(&output);
     assert_eq!(out_plan.rows, 12);
     assert_eq!(out_plan.chunks.len(), 3);
@@ -186,7 +208,7 @@ fn page_compact_keeps_each_column_type_in_the_built_footer() {
             },
         ],
     );
-    let (output, _) = compact_file(&path);
+    let (output, _) = compact_files(&[&path]);
     let out_plan = footer_plan(&output);
     let types: Vec<(String, i32)> = out_plan
         .leaves
@@ -202,4 +224,43 @@ fn page_compact_keeps_each_column_type_in_the_built_footer() {
         ]
     );
     assert_eq!(out_plan.rows, 12);
+}
+
+/// A row group of no rows is not copied, wherever its chunks are, so that the file has none: it
+/// reads as the inputs' rows, by WCOL and by DuckDB. Inputs of no rows make a file of none.
+#[test]
+fn page_compact_leaves_out_row_groups_of_no_rows() {
+    let queries = ["SELECT COUNT(*), SUM(v), MIN(v), MAX(v) FROM t"];
+    let columns = [Column {
+        name: "v",
+        rows: 4,
+        codec: SNAPPY,
+        present: None,
+        values: ColumnValues::I64(&[1, 2, 3, 4]),
+    }];
+    let [first, second, empty, copy] = ["first", "second", "empty", "copy"]
+        .map(|name| TempPath::new(&format!("page-compact-empty-{name}.parquet")));
+    write_row_groups(&first, &columns, &[true, false, true]);
+    write_row_groups(&second, &columns, &[true]);
+    write_row_groups(&empty, &columns, &[false, false]);
+    let cases: [(&str, &[&Path], usize); 2] = [
+        ("some", &[&first, &empty, &second], 3),
+        ("all", &[&empty, &empty], 0),
+    ];
+    for (name, inputs, row_groups) in cases {
+        let (output, reads) = compact_files(inputs);
+        let plan = footer_plan(&output);
+        assert_eq!(plan.row_groups, vec![4; row_groups], "{name}");
+        assert_eq!(reads, row_groups, "{name}");
+        std::fs::write(&copy, &output).unwrap();
+        let golden = format!("page_compact_no_rows_{name}");
+        let theirs = duckdb::duckdb_answers(&copy, &golden, &queries);
+        for (sql, theirs) in queries.iter().zip(&theirs) {
+            let ours = jobs::file_answer(&copy, sql, 1024).unwrap();
+            assert!(
+                jobs::same_answer(&ours, theirs, true),
+                "{name}: WCOL {ours}, DuckDB {theirs}"
+            );
+        }
+    }
 }

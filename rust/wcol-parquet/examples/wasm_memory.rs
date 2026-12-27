@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use support::{mib, Sizing, WINDOW};
-use wcol_parquet::{bytes_for, Scanner};
+use wcol_parquet::{bytes_for, Fusion, Scanner};
 
 struct Counting;
 
@@ -62,7 +62,7 @@ fn check(bytes: &[u8], footer: &wcol_parquet::footer::Footer, columns: &[usize])
     let expected = bytes_for(footer, &config).unwrap();
     let (footer, row_groups) = (footer.clone(), footer.row_groups.len());
     let before = LIVE.load(Relaxed);
-    let mut scanner = Scanner::new(footer, config).unwrap();
+    let mut scanner = Scanner::new(footer, config, Fusion::default()).unwrap();
     assert_eq!(
         LIVE.load(Relaxed) - before,
         expected,

@@ -26,7 +26,7 @@ use support::{file, watchdog, Pages, Rng};
 use support::{DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, PLAIN};
 use wcol_data::{Entries, WcolColumn};
 use wcol_parquet::arena::TooLarge;
-use wcol_parquet::column::{ColumnError, Problem};
+use wcol_parquet::column::{ColumnError, Problem, Shortage};
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer;
 use wcol_parquet::footer::{Footer, Unsupported};
@@ -119,8 +119,7 @@ fn scan_bounded(
 ) -> Result<Counters, Error> {
     let (window, batch_rows, columns) = (config.window, config.batch_rows, config.columns.len());
     let rows_of = footer.row_groups.clone();
-    let mut scanner = Scanner::new(footer, config)?;
-    scanner.set_fusion(fusion)?;
+    let mut scanner = Scanner::new(footer, config, fusion)?;
     let (mut in_flight, mut finished) = (Vec::new(), Vec::new());
     let (mut asked, mut given, mut answer) = (None, 0, Vec::new());
     let mut batched = vec![0u64; rows_of.len()];
@@ -179,6 +178,13 @@ fn scan_bounded(
                 }
                 seen.drops += scanner.drops();
                 return Ok(scanner.counters());
+            }
+            Action::NeedRoom(need) => {
+                assert!(
+                    scanner.lent().is_none(),
+                    "a scan short of room lends a batch"
+                );
+                return Err(need.into());
             }
             Action::Failed(error) => {
                 assert!(scanner.lent().is_none(), "a failed scan lends a batch");
@@ -373,7 +379,7 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
         let longest = goldens.longest(leaf);
         let largest = order
             .iter()
-            .map(|&g| footer.chunk(g, leaf).uncompressed)
+            .map(|&g| footer.chunk(g, leaf).largest_page())
             .max();
         let largest = largest.unwrap_or(0) as usize;
         let strings = longest.max(1) + rng.below(4 * longest as u64 + 64) as usize;
@@ -466,7 +472,7 @@ fn truncated_files_end_in_rows_or_an_error() {
         };
         let largest = |c| {
             (0..groups)
-                .map(|g| footer.chunk(g, c).uncompressed as usize)
+                .map(|g| footer.chunk(g, c).largest_page() as usize)
                 .max()
         };
         let largest = |c| largest(c).unwrap();
@@ -839,7 +845,7 @@ fn settings_that_cannot_work_are_errors() {
     ];
     for (config, setting) in cases {
         assert_eq!(bytes_for(footer, &config), Err(Error::Config(setting)));
-        let built = Scanner::new(footer.clone(), config).map(|_| ());
+        let built = Scanner::new(footer.clone(), config, Fusion::default()).map(|_| ());
         assert_eq!(built, Err(Error::Config(setting)));
     }
     assert!(bytes_for(footer, &config).is_ok());
@@ -884,12 +890,14 @@ fn predicates_the_scanner_cannot_evaluate_are_errors() {
         },
         compare(3, CmpOp::Eq, Literal::Int(5)),
     ] {
-        let mut scanner = Scanner::new(file.footer.clone(), config.clone()).unwrap();
-        let fused = scanner.set_fusion(Fusion {
+        let fused = Fusion {
             specs: vec![compare(0, CmpOp::Gt, Literal::Int(0)), spec.clone()],
             ..Fusion::default()
-        });
-        assert_eq!(fused, refused, "{spec:?}");
+        };
+        let built = Scanner::new(file.footer.clone(), config.clone(), fused);
+        assert_eq!(built.map(drop), refused, "{spec:?}");
+        let fused = Fusion::default();
+        let mut scanner = Scanner::new(file.footer.clone(), config.clone(), fused).unwrap();
         scanner.bound(spec.clone());
         let scanned = drive(&mut scanner, &file, &mut (0..1), |_| {});
         assert_eq!(scanned, refused, "{spec:?} as a bound");
@@ -932,7 +940,7 @@ fn unsupported_columns_and_chunks_are_errors() {
             });
             assert_eq!(bytes_for(&footer, &config).map(|_| ()), error);
             assert_eq!(
-                Scanner::new(footer.clone(), config.clone()).map(|_| ()),
+                Scanner::new(footer.clone(), config.clone(), Fusion::default()).map(|_| ()),
                 error
             );
             let others = Config {
@@ -940,7 +948,7 @@ fn unsupported_columns_and_chunks_are_errors() {
                 ..config.clone()
             };
             if !others.columns.is_empty() {
-                assert!(Scanner::new(footer, others).is_ok());
+                assert!(Scanner::new(footer, others, Fusion::default()).is_ok());
             }
         }
     }
@@ -970,7 +978,7 @@ fn row_groups_are_asked_for_as_soon_as_there_is_room() {
             queued_row_groups: 2,
             ..config
         };
-        let mut scanner = Scanner::new(file.footer.clone(), config).unwrap();
+        let mut scanner = Scanner::new(file.footer.clone(), config, Fusion::default()).unwrap();
         let (mut given, mut answer) = (0, Vec::new());
         let mut batched = vec![0u64; groups];
         // A row group has ended, others are left, and the scanner has not yet asked.
@@ -1017,7 +1025,7 @@ fn row_groups_are_asked_for_as_soon_as_there_is_room() {
 
 /// The scanner of `file` with `config`, having asked for row groups.
 fn asking(file: &file::File, config: Config) -> (Scanner, usize) {
-    let mut scanner = Scanner::new(file.footer.clone(), config).unwrap();
+    let mut scanner = Scanner::new(file.footer.clone(), config, Fusion::default()).unwrap();
     match scanner.step(Event::Poll) {
         Action::NeedRowGroups { room } => (scanner, room),
         other => panic!("{other:?}"),
@@ -1049,8 +1057,8 @@ fn row_groups_given_wrongly_are_errors() {
 }
 
 /// Drive `scanner` over `file`, reads completed at once, each batch going to `to`, until it is
-/// done or fails. `groups` are the row groups it has yet to be given, so that a scan that goes
-/// on after a failure is not given one twice.
+/// done, fails or needs room. `groups` are the row groups it has yet to be given, so that a scan
+/// that goes on with more room is not given one twice.
 fn drive(
     scanner: &mut Scanner,
     file: &file::File,
@@ -1078,14 +1086,15 @@ fn drive(
                 Event::Poll
             }
             Action::Done => return Ok(()),
+            Action::NeedRoom(need) => return Err(need.into()),
             Action::Failed(error) => return Err(error),
             Action::Wait => panic!("waiting with every read done"),
         };
     }
 }
 
-/// A dictionary too large for its room fails the scan before its page is taken, and the scan
-/// goes on from that page once the room grows ([`Scanner::grow`]). A dictionary
+/// A dictionary too large for its room is asked room for before its page is taken, at every step
+/// until the room grows ([`Scanner::grow`]), and the scan then goes on from that page. A dictionary
 /// page that decompresses past the size its header gives, which the room was checked against,
 /// is malformed: growing the room leaves that failure as it is.
 #[test]
@@ -1127,21 +1136,23 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
             problem,
         }))
     };
-    let too_large = Problem::DictionaryTooLarge {
+    let short = Problem::Room(Shortage::Dictionary {
         needs: room,
         free: room - 1,
-    };
+    });
     let grown = |dictionary_bytes: usize| Budgets {
         page_bytes: config.page_bytes,
         dictionary_bytes,
         string_bytes: config.string_bytes,
     };
-    // Refused, then given the room: every row, as written.
-    let mut scanner = Scanner::new(file.footer.clone(), config.clone()).unwrap();
+    // Asked for until it is given: then every row, as written.
+    let mut scanner = Scanner::new(file.footer.clone(), config.clone(), Fusion::default()).unwrap();
     let (mut groups, mut results) = (0..1, no_rows(&file, &[0]));
     let mut to = |batch: &Batch| append_batch(&mut results, batch);
-    let first = drive(&mut scanner, &file, &mut groups, &mut to);
-    assert_eq!(first, refused(too_large));
+    for _ in 0..3 {
+        let first = drive(&mut scanner, &file, &mut groups, &mut to);
+        assert_eq!(first, refused(short));
+    }
     scanner.grow(grown(room)).unwrap();
     assert_eq!(drive(&mut scanner, &file, &mut groups, &mut to), Ok(()));
     assert_written(0, &file, &[0], &results);
@@ -1160,7 +1171,7 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
     assert_eq!(short.len(), len, "the header keeps its length");
     let mut bad = file;
     bad.bytes[start..start + len].copy_from_slice(&short);
-    let mut scanner = Scanner::new(bad.footer.clone(), config.clone()).unwrap();
+    let mut scanner = Scanner::new(bad.footer.clone(), config.clone(), Fusion::default()).unwrap();
     let malformed = Problem::Malformed(wcol_parquet::Malformed::PageSize);
     let first = drive(&mut scanner, &bad, &mut (0..1), |_| {});
     assert_eq!(first, refused(malformed));
@@ -1172,12 +1183,12 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
     );
 }
 
-/// A page its room does not hold fails the scan before any of it is taken, wherever in its chunk
-/// it is, and the scan goes on from it once the room grows: a scan that opens with no room for
-/// pages or dictionaries, and is given what each refusal names, returns every row and never needs
+/// A page its room does not hold is asked room for before any of it is taken, wherever in its
+/// chunk it is, and the scan goes on from it once the room grows: a scan that opens with no room
+/// for pages or dictionaries, and is given what each ask names, returns every row and never needs
 /// more than the footer's bounds.
 #[test]
-fn a_scan_given_the_room_each_refusal_names_returns_every_row() {
+fn a_scan_given_the_room_it_asks_for_returns_every_row() {
     let _watchdog = watchdog();
     let mut rng = Rng(43);
     let (mut pages, mut dictionaries) = (0, 0);
@@ -1195,14 +1206,14 @@ fn a_scan_given_the_room_each_refusal_names_returns_every_row() {
             dictionary_bytes: 0,
             ..config
         };
-        let mut scanner = Scanner::new(file.footer.clone(), config).unwrap();
+        let mut scanner = Scanner::new(file.footer.clone(), config, Fusion::default()).unwrap();
         let (mut groups, mut results) = (order.iter().copied(), no_rows(&file, &planned));
         while let Err(error) = drive(&mut scanner, &file, &mut groups, |batch| {
             append_batch(&mut results, batch)
         }) {
             match error {
                 Error::Column(ColumnError {
-                    problem: Problem::PageTooLarge(TooLarge { page, held, arena }),
+                    problem: Problem::Room(Shortage::Page(TooLarge { page, held, arena })),
                     ..
                 }) => {
                     assert!(arena == room.page_bytes && held + page > arena, "{error:?}");
@@ -1210,7 +1221,7 @@ fn a_scan_given_the_room_each_refusal_names_returns_every_row() {
                     pages += 1;
                 }
                 Error::Column(ColumnError {
-                    problem: Problem::DictionaryTooLarge { needs, free },
+                    problem: Problem::Room(Shortage::Dictionary { needs, free }),
                     ..
                 }) => {
                     room.dictionary_bytes += needs - free;
@@ -1268,8 +1279,8 @@ fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
             .map(|v| v.as_ref().is_some_and(&pass))
             .collect();
         let role = match rng.one_in(2) {
-            true => ColumnRole::FilterMask,
-            false => ColumnRole::Both,
+            true => ColumnRole::FilterOnly,
+            false => ColumnRole::Materialize,
         };
         let (layouts, truths, roles) = match beside {
             None => (vec![(physical, optional)], vec![truth], vec![role]),
@@ -1399,8 +1410,8 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
         let file = file::groups_of(&mut rng, &layouts, groups.collect(), Pages::Random, listing);
         let order: Vec<usize> = (0..cuts.len() - 1).collect();
         let filter = match rng.one_in(2) {
-            true => ColumnRole::FilterMask,
-            false => ColumnRole::Both,
+            true => ColumnRole::FilterOnly,
+            false => ColumnRole::Materialize,
         };
         let fused = |rng: &mut Rng, columns: usize, to: &mut dyn FnMut(&Batch)| {
             let columns: Vec<usize> = (0..columns).collect();
@@ -1442,7 +1453,7 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
         let mut got: Vec<Rows> = layouts.iter().map(|&(p, _)| rows::empty(p)).collect();
         let mut kept = Vec::with_capacity(rows);
         // The filtered column's values are kept only when it is materialized too.
-        let filtered_only = usize::from(filter == ColumnRole::FilterMask);
+        let filtered_only = usize::from(filter == ColumnRole::FilterOnly);
         let counters = fused(&mut rng, layouts.len(), &mut |batch| {
             let words = batch.selection().expect("a fused scan selects");
             kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
@@ -1594,8 +1605,8 @@ fn pages_failing_every_row_drop_their_rows_after_those_passed_over() {
             .count();
         let mut roles: Vec<ColumnRole> = (0..2)
             .map(|_| match rng.one_in(2) {
-                true => ColumnRole::FilterMask,
-                false => ColumnRole::Both,
+                true => ColumnRole::FilterOnly,
+                false => ColumnRole::Materialize,
             })
             .collect();
         roles.resize(layouts.len(), ColumnRole::Materialize);
@@ -1638,7 +1649,7 @@ fn pages_failing_every_row_drop_their_rows_after_those_passed_over() {
                 let words = batch.selection().expect("a fused scan selects");
                 kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
                 for (k, ours) in got.iter_mut().enumerate() {
-                    if roles[k] != ColumnRole::FilterMask {
+                    if roles[k] != ColumnRole::FilterOnly {
                         rows::append(ours, batch.column(k, k as u32));
                     }
                 }
@@ -1647,7 +1658,7 @@ fn pages_failing_every_row_drop_their_rows_after_those_passed_over() {
         .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
         assert_eq!(kept, keep, "seed {seed}");
         for (k, &(physical, _)) in layouts.iter().enumerate() {
-            if roles[k] == ColumnRole::FilterMask {
+            if roles[k] == ColumnRole::FilterOnly {
                 continue;
             }
             let truth: Vec<Option<Value>> = (0..rows)
@@ -1861,7 +1872,7 @@ fn a_bound_filters_the_row_groups_begun_after_it() {
         let (roles, specs) = match rng.one_in(2) {
             true => (Vec::new(), Vec::new()),
             false => {
-                let mut roles = vec![ColumnRole::Both];
+                let mut roles = vec![ColumnRole::Materialize];
                 roles.resize(layouts.len(), ColumnRole::Materialize);
                 let spec = Predicate::Compare {
                     column: 0,

@@ -54,6 +54,11 @@ const USES: readonly Use[] = [
     files: ["wcol-server/src/main.rs"],
   },
   {
+    what: "How many files the server may open",
+    why: "Each connection is one. Asks the system for its limit, in a struct of WCOL's own, and raises it. Only WCOL's server has this",
+    files: ["wcol-server/src/open_files.rs"],
+  },
+  {
     what: "Calls to and from Node.js",
     why: "Its interface is C. Only the Node.js package has these",
     files: ["wcol-nodejs/src/napi.rs"],
@@ -61,17 +66,12 @@ const USES: readonly Use[] = [
   {
     what: "Calls to and from Python",
     why: "Its interface is C. Only the Python package has these, and those in PyO3, the library it uses",
-    files: ["wcol-python/src/lib.rs", "wcol-python/src/failure.rs"],
+    files: ["wcol-python/src/failure.rs"],
   },
   {
     what: "Waiting before a copy of the process is made",
     why: "If a Python program forks while WCOL gives memory back, the copy could never give back its own. Only the Python package has this",
     files: ["wcol-python/src/rest.rs"],
-  },
-  {
-    what: "Questions to the processor",
-    why: "Whether it has the instructions WCOL is built for. Only the Node.js and Python packages ask",
-    files: ["wcol/src/package.rs"],
   },
   {
     what: "Arrow tables and answers",

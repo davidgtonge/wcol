@@ -11,6 +11,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/pypi.yml
+      - dbt/**
       - python/**
       - rust/Cargo.lock
       - rust/wcol-arrow/**
@@ -18,6 +19,8 @@ on:
       - rust/wcol/src/answer.rs
       - rust/wcol/src/arrow_c.rs
       - rust/wcol/src/arrow_c/**
+      - rust/wcol/src/export.rs
+      - rust/wcol/src/export/**
       - rust/wcol/src/package.rs
       - rust/wcol/src/query.rs
       - scripts/third-party-licences.sh
@@ -111,7 +114,7 @@ jobs:
           python -m zipfile -e python/wheels/*.whl "$RUNNER_TEMP/unpacked"
           exports=$(nm -D --defined-only "$RUNNER_TEMP/unpacked/wcol/_native.abi3.so" | awk '{ print $NF }')
           echo "$exports"
-          [ "$(echo $exports)" = 'PyInit__checked PyInit__native' ]
+          [ "$(echo $exports)" = PyInit__native ]
       # Each environment has the wheel and what is named here, and nothing else of WCOL's.
       - name: Tests, with the libraries that read Arrow
         run: |
@@ -130,6 +133,16 @@ jobs:
           pip install --quiet "$(grep pytest python/tests/requirements.txt)" python/wheels/*.whl
           pip list
           pytest -v python/tests --ignore=python/tests/test_arrow.py
+      # Models built on this machine: Linux and Windows, whose files behave otherwise.
+      - name: The dbt adapter, with the wheel
+        if: ${{ !cancelled() && matrix.platform != 'linux-arm64' }}
+        run: |
+          case "$RUNNER_OS" in
+            Windows) py -3.10 -m venv "$RUNNER_TEMP/dbt"; . "$RUNNER_TEMP/dbt/Scripts/activate";;
+            *) python3.10 -m venv "$RUNNER_TEMP/dbt"; . "$RUNNER_TEMP/dbt/bin/activate";;
+          esac
+          pip install --quiet './dbt[test]' python/wheels/*.whl
+          pytest -rs --durations=5 dbt/tests
       - name: Types
         if: ${{ !cancelled() && matrix.platform == 'linux-x64' }}
         run: |
@@ -143,21 +156,6 @@ jobs:
             /tmp/env/bin/pip install --quiet python/wheels/*.whl
             /tmp/env/bin/python -c "$0"
           ' "$ASK" | grep 500000
-      # An older CPU, emulated, ends the process at any AVX2 instruction: that nothing runs one
-      # before the module has looked at the CPU is that this ends with its message.
-      - name: On a CPU without AVX2
-        if: ${{ !cancelled() && matrix.platform == 'linux-x64' }}
-        run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user
-          on() { cpu=$1; shift; qemu-x86_64 -cpu "$cpu" "$@"; }
-          echo 'int main(void) { __asm__("vpaddd %ymm0, %ymm0, %ymm0"); }' | gcc -x c - -o "$RUNNER_TEMP/avx2"
-          on Haswell "$RUNNER_TEMP/avx2"
-          if on Nehalem "$RUNNER_TEMP/avx2"; then echo 'the emulator runs AVX2'; exit 1; fi
-          python="$RUNNER_TEMP/with/bin/python"
-          on Haswell "$python" -c "$ASK" | tee "$RUNNER_TEMP/haswell"
-          grep 500000 "$RUNNER_TEMP/haswell"
-          on Nehalem "$python" -c "$ASK" 2>&1 | tee "$RUNNER_TEMP/nehalem" || true
-          grep 'ImportError: WCOL needs a CPU with AVX2' "$RUNNER_TEMP/nehalem"
       - name: What an answer costs
         if: ${{ !cancelled() && github.event_name == 'pull_request' && runner.os == 'Linux' }}
         run: |

@@ -1,4 +1,4 @@
-"""The adapter's two services: the coordinator over HTTP, and the bucket over R2's S3 API."""
+"""What `cloudflare` talks to: the coordinator over HTTP, and the bucket over R2's S3 API."""
 
 import json
 import time
@@ -12,8 +12,9 @@ from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from dbt.adapters.wcol.engine import Rows
 from dbt.adapters.wcol.errors import WcolError
-from dbt.adapters.wcol.wire import MAX_BODY_BYTES, Done, Failed, Pending, read_answer
+from dbt.adapters.wcol.wire import MAX_BODY_BYTES, Failed, Pending, read_answer
 
 _TRIES = 3
 _UNAVAILABLE = {502, 503, 504}
@@ -31,7 +32,7 @@ class Coordinator:
         self._sleep = sleep
         self._http = requests.Session()
 
-    def run(self, job: Mapping[str, Any]) -> Done:
+    def run(self, job: Mapping[str, Any]) -> Rows:
         """Send `job` and wait until it ends. A job that fails, or runs past the timeout, raises."""
         kind = job["output"]["format"]
         body = json.dumps(job).encode()

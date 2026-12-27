@@ -200,6 +200,17 @@ fn v1_and_v2_pages_resume_at_any_row() {
         assert_eq!(read_i32(&v1_page, v1_data, sizes), Ok(want.clone()));
         assert_eq!(read_i32(&v2_page, v2_data, sizes), Ok(want.clone()));
     }
+    // Repetition levels, which say nothing of a flat column, are passed over.
+    let repeated = |mut h: PageHeader| {
+        h.data_v2.as_mut().unwrap().repetition_levels_bytes = Some(2);
+        h
+    };
+    let header = repeated(v2(100, nulls, levels.len() as i32));
+    let page = [&[200, 1][..], &v2_page].concat();
+    assert_eq!(
+        read_i32(&page, data(header, OPTIONAL_INT32), &[3, 8]),
+        Ok(want)
+    );
     // A required column's page has no levels, and every row is present.
     let required = ColumnType {
         optional: false,
@@ -208,6 +219,9 @@ fn v1_and_v2_pages_resume_at_any_row() {
     let all = vec![true; 100];
     let page = plain_i32(&all, &values);
     let read = read_i32(&page, data(v1(100, 0), required), &[3, 8]);
+    assert_eq!(read, Ok(expected(&all, &values)));
+    let page = [&[200, 1][..], &page].concat();
+    let read = read_i32(&page, data(repeated(v2(100, 0, 0)), required), &[3, 8]);
     assert_eq!(read, Ok(expected(&all, &values)));
 }
 
@@ -512,7 +526,7 @@ fn headers_are_checked_against_their_column() {
         f(h.data_v2.as_mut().unwrap());
         h
     };
-    let cases: [(PageHeader, ColumnType, Result<(), Malformed>); 22] = [
+    let cases: [(PageHeader, ColumnType, Result<(), Malformed>); 24] = [
         (v1(10, 0), int32, Ok(())),
         (v2(10, 2, 4), int32, Ok(())),
         (dictionary(Some(0)), int32, Ok(())),
@@ -554,9 +568,20 @@ fn headers_are_checked_against_their_column() {
         (v1(10, 1), int32, Err(Bad)),
         (v1(10, -9), int32, Err(Bad)),
         (dictionary(Some(77)), int32, Err(Bad)),
-        // V2: flat, and a required column has no NULLs or levels.
+        // V2: flat, its levels within the page's 100 bytes, and a required column has no NULLs
+        // or definition levels.
         (
-            v2_edit(|v| v.repetition_levels_bytes = Some(1)),
+            v2_edit(|v| v.repetition_levels_bytes = Some(96)),
+            int32,
+            Ok(()),
+        ),
+        (
+            v2_edit(|v| v.repetition_levels_bytes = Some(97)),
+            int32,
+            Err(Bad),
+        ),
+        (
+            v2_edit(|v| v.repetition_levels_bytes = Some(-1)),
             int32,
             Err(Bad),
         ),
@@ -573,6 +598,8 @@ fn headers_are_checked_against_their_column() {
     assert_eq!(check(v1(10, 0), snappy).unwrap().codec, Codec::Snappy);
     let v2_page = check(v2(10, 2, 4), snappy).unwrap();
     assert_eq!((v2_page.raw, v2_page.codec), (4, Codec::Snappy));
+    let repeated = v2_edit(|v| v.repetition_levels_bytes = Some(2));
+    assert_eq!(check(repeated, snappy).unwrap().raw, 6);
     let raw = v2_edit(|v| v.is_compressed = false);
     assert_eq!(check(raw, snappy).unwrap().codec, Codec::Uncompressed);
 }
@@ -636,4 +663,41 @@ fn a_v2_pages_levels_are_stored_uncompressed() {
     );
     let short = header.decompress(&levels[..2], &mut page, &mut decompressor);
     assert_eq!(short, Err(Malformed::Truncated));
+}
+
+/// A page's part of no bytes, which the page says holds none, is of no codec, though none of
+/// them compresses nothing to nothing: a V2 page of NULLs alone, whose values it is, or a
+/// dictionary of no entries. One that says it holds bytes, or stores fewer than it says, is cut
+/// short, and one that stores its codec's empty stream reads as it did.
+#[test]
+fn a_page_that_stores_no_values_has_nothing_to_decompress() {
+    let levels = [9, 8, 7];
+    for codec in [Codec::Snappy, Codec::Gzip, Codec::Zstd] {
+        let column = ColumnType {
+            codec,
+            ..OPTIONAL_INT32
+        };
+        let mut decompressor = Decompressor::new([codec]).unwrap();
+        let mut read = |mut h: PageHeader, stored: i32, size: i32, body: &[u8]| {
+            (h.compressed_size, h.uncompressed_size) = (Some(stored), Some(size));
+            let header = check(h, column).unwrap();
+            let mut page = vec![0; header.size];
+            let read = header.decompress(body, &mut page, &mut decompressor);
+            read.map(|()| page)
+        };
+        let nulls = || v2(3, 3, 3);
+        assert_eq!(read(nulls(), 3, 3, &levels), Ok(levels.to_vec()));
+        assert_eq!(read(nulls(), 3, 3, &levels[..2]), Err(Malformed::Truncated));
+        assert_eq!(read(nulls(), 3, 7, &levels), Err(Malformed::Truncated));
+        let dictionary = PageHeader {
+            page_type: Some(2),
+            dictionary_encoding: Some(0),
+            dictionary_num_values: Some(0),
+            ..PageHeader::default()
+        };
+        assert_eq!(read(dictionary, 0, 0, &[]), Ok(Vec::new()));
+        if codec == Codec::Snappy {
+            assert_eq!(read(nulls(), 4, 3, &[9, 8, 7, 0]), Ok(levels.to_vec()));
+        }
+    }
 }

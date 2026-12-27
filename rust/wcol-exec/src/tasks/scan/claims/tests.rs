@@ -45,7 +45,7 @@ fn a_claiming_scan_knows_its_units_by_footer_index() {
     assert_eq!(claims.units, HashMap::from([(3, vec![0]), (7, vec![1, 2])]));
     assert_eq!((claims.more, claims.ready.len()), (More::Claimable, 0));
     let unplanned = Claims::open(&units, [3, 7].into_iter()).err().unwrap();
-    assert!(unplanned.as_str().contains("row group 9"), "{unplanned}");
+    assert!(unplanned.as_str().contains("member 9"), "{unplanned}");
 }
 
 #[test]

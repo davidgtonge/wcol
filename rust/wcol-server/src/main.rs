@@ -75,6 +75,7 @@ use wcol_request::stop::{Stop, Watch};
 use wcol_server::callers::Callers;
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::footers::FOOTER_BYTES;
+use wcol_server::open_files;
 use wcol_server::remote::{CacheFile, Remote, STORE_REQUESTS};
 use wcol_server::server::{Mode, Server, Settings, Tables};
 use wcol_server::tables::Table;
@@ -235,22 +236,18 @@ fn run() -> Result<(), String> {
             };
             // Before the tables are read, so that an address in use shows at once.
             let listener = TcpListener::bind(&listen).map_err(|why| format!("{listen}: {why}"))?;
-            let server = match of {
-                Of::Tables(tables) => {
-                    let engine = engine(&tables, &args.cache)?;
-                    Server::new(engine, Mode::Alone(tables), settings)
-                }
+            let (engine, mode) = match of {
+                Of::Tables(tables) => (engine(&tables, &args.cache)?, Mode::Alone(tables)),
                 Of::Athena(database) => {
                     let (lake, athena) = in_front_of(database)?;
                     let engine = engine_of(Some(lake), &args.cache)?;
-                    Server::new(
-                        engine,
-                        Mode::Beside(Box::new(athena), Tables::Learned),
-                        settings,
-                    )
+                    (engine, Mode::Beside(Box::new(athena), Tables::Learned))
                 }
             };
-            let server = server.map_err(|why| why.to_string())?;
+            if let Some(why) = open_files::make_room(at_once, engine.remote.is_some()) {
+                eprintln!("{why}");
+            }
+            let server = Server::new(engine, mode, settings).map_err(|why| why.to_string())?;
             // Which port, where it was to be any that is free.
             let address = listener.local_addr().map_err(|why| why.to_string())?;
             eprintln!("listening on {address}");

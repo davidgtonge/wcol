@@ -9,9 +9,11 @@ use crate::plan::query_dispatch::NodeProgram;
 use crate::plan::refusal::refused;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::ResultColumn;
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, FinaliseSink, TailProgram};
 use wcol_exec::tasks::finalise::json::rows_json;
-use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+use wcol_exec::tasks::finalise::{
+    encode_finalise_program, FinaliseInput, FinaliseProgram, Groups, MergeInput,
+};
 use wcol_exec::tasks::join::{encode_join_program, JoinProgram};
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::tasks::scan::program::{encode_scan_program, RowSend, ScanOutput, ScanProgram};
@@ -64,8 +66,12 @@ fn root_slot(nodes: &[NodeProgram]) -> SlotId {
     if nodes.len() <= 1 {
         return SlotId::Coordinator;
     }
-    let last = nodes.iter().map(|node| node.node.0).max().unwrap_or(0);
-    SlotId::Node(last + 1)
+    SlotId::Node(node_after(nodes))
+}
+
+/// The first node after those `nodes` run on.
+fn node_after(nodes: &[NodeProgram]) -> u32 {
+    nodes.iter().map(|node| node.node.0).max().unwrap_or(0) + 1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,10 +298,10 @@ pub fn write_json_at_root(
     if graph.root_output != RootOutputKind::Rows {
         return Err(format!("a json root that writes {:?}", graph.root_output).into());
     }
-    finaliser.steps.push(CoordinatorStep::Json {
+    finaliser.tail.sink = FinaliseSink::Json {
         columns: columns.to_vec(),
         row_cap,
-    });
+    };
     graph.root_output = RootOutputKind::Json;
     Ok(())
 }
@@ -310,7 +316,7 @@ pub fn write_rows_at_producers(exec: &mut ExecutionPlan) {
     let root = graph.root_task_id;
     let idle = graph.tasks.iter().any(|task| match &task.program {
         TaskProgram::Finaliser(program) if task.id == root => {
-            program.input == FinaliseInput::Rows && program.steps.is_empty()
+            program.input == FinaliseInput::Rows && program.tail == TailProgram::default()
         }
         _ => false,
     });
@@ -362,15 +368,11 @@ fn writes_parquet_file(program: &TaskProgram) -> bool {
     match program {
         TaskProgram::Scan(scan) => sends_parquet(&scan.output),
         TaskProgram::Join(join) => sends_parquet(&join.output),
-        TaskProgram::Finaliser(finaliser) => exports_parquet(&finaliser.steps),
+        TaskProgram::Finaliser(finaliser) => {
+            matches!(finaliser.tail.sink, FinaliseSink::Parquet { .. })
+        }
         TaskProgram::Reducer(_) => false,
     }
-}
-
-fn exports_parquet(steps: &[CoordinatorStep]) -> bool {
-    steps
-        .iter()
-        .any(|step| matches!(step, CoordinatorStep::Parquet { .. }))
 }
 
 /// Tasks that each write one Parquet attempt object, ascending: every task that writes Parquet

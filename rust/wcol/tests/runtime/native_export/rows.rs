@@ -18,7 +18,7 @@ const CASES: [Cases; 4] = [
             // Each scan writes its rows.
             ("SELECT * FROM t WHERE n % 10 = 0", 3),
             // Workers each sort and write a range.
-            ("SELECT n, s FROM t WHERE n % 10 = 0 ORDER BY n DESC", 2),
+            ("SELECT n, s FROM t WHERE n % 10 = 0 ORDER BY n DESC", 3),
             // One root sorts, or stops.
             ("SELECT s, n FROM t ORDER BY s, n LIMIT 700", 1),
             // Aggregates: of groups, and of all rows.
@@ -141,11 +141,11 @@ fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     };
     let ranges = fixture_path(RANGES);
     sorted(&ranges, written, Target::File(source.clone()), threads());
-    // Its integers have bounds, and two workers.
+    // Its integers have bounds, and a worker for each scan the host may run.
     let many = folder.join("bounded");
     let by_integer = "SELECT n FROM t ORDER BY n DESC";
     let exported = sorted(&source, by_integer, Target::Folder(many), threads());
-    assert_eq!(exported.written.files, 2);
+    assert_eq!(exported.written.files, 3);
     let queries = [
         "SELECT n FROM t ORDER BY x, n",
         "SELECT n FROM t ORDER BY x DESC, n",
@@ -369,6 +369,50 @@ fn rows_go_to_their_values_folders() {
     assert_eq!(names(&path), ["odd=0", "odd=1"]);
 }
 
+/// A partition whose folder a disk cannot have fails the export for good, and not as one to try
+/// again: a value too long for a name, and on a disk that ignores case two that differ in it alone.
+#[test]
+fn a_value_the_disk_has_no_folder_for_is_not_to_be_tried_again() {
+    let folder = Folder::new("folders");
+    let ignores_case = {
+        fs::create_dir(folder.join("case")).unwrap();
+        folder.join("CASE").exists()
+    };
+    let by = Options {
+        partition_by: vec!["d".into()],
+        ..Options::default()
+    };
+    let export = |name: &str, values: &str| {
+        let source = folder.join(&format!("{name}.csv"));
+        fs::write(&source, format!("d,n\n{values}")).unwrap();
+        let target = Target::Folder(folder.join(name));
+        export(
+            &source,
+            "SELECT d, n FROM t",
+            target,
+            &by,
+            threads(),
+            BUDGET,
+        )
+    };
+
+    let long = export("long", &format!("{},1\n", "x".repeat(300))).unwrap_err();
+    assert_eq!(long.class(), ErrorClass::BadInput, "{long}");
+
+    let both = export("both", "a,1\nA,2\n");
+    if ignores_case {
+        let why = both.unwrap_err();
+        assert_eq!(why.class(), ErrorClass::Refused, "{why}");
+        assert!(
+            why.as_str().starts_with("this disk has one name for d="),
+            "{why}"
+        );
+    } else {
+        assert_eq!(names(&folder.join("both")), ["d=A", "d=a"]);
+        assert_eq!(both.unwrap().written.rows, 2);
+    }
+}
+
 /// The options of a job's `parquet` output do what they say there.
 #[test]
 fn options_size_the_files_and_row_groups() {
@@ -383,6 +427,19 @@ fn options_size_the_files_and_row_groups() {
     let target = Target::Folder(few.clone());
     let exported = export(&source, sql, target, &options, threads(), BUDGET).unwrap();
     assert_eq!(exported.written.files, 1);
+    // A sorted folder's range workers are no more than the files asked for.
+    let sorted = "SELECT * FROM t ORDER BY n";
+    // The planner takes a value for 16 bytes.
+    let columns = footer(&File::open(&source).unwrap()).unwrap().leaves.len() as u64;
+    for (bytes, files) in [(1, 3), (6144 * 16 * columns / 2, 2)] {
+        let options = Options {
+            target_file_bytes: Some(bytes),
+            ..Options::default()
+        };
+        let target = Target::Folder(folder.join(&format!("sorted{files}")));
+        let exported = export(&source, sorted, target, &options, threads(), BUDGET).unwrap();
+        assert_eq!(exported.written.files, files);
+    }
     let options = Options {
         target_row_group_rows: Some(1000),
         ..Options::default()

@@ -10,7 +10,9 @@ use wcol_exec::tasks::scan::program::scanner::{describe, RowGroupAt};
 use wcol_iceberg::Room;
 use wcol_parquet::footer::{metadata_range, Footer, FooterError};
 use wcol_parquet::footer_plan::{self, Plan};
-use wcol_parquet::{bytes_for, footer_budgets, plan_footer, Action, Batch, Config, Event, Scanner};
+use wcol_parquet::{
+    bytes_for, footer_budgets, plan_footer, Action, Batch, Config, Event, Fusion, Scanner,
+};
 
 use crate::plan::iceberg_table::classed;
 
@@ -75,7 +77,7 @@ pub fn position_rows(
     };
     let scanner_bytes = bytes_for(&footer, &config).map_err(&unreadable)?;
     room.less(scanner_bytes as u64).map_err(classed)?;
-    let mut scanner = Scanner::new(footer, config).map_err(&unreadable)?;
+    let mut scanner = Scanner::new(footer, config, Fusion::default()).map_err(&unreadable)?;
     let mut given = 0;
     let mut event = Event::Poll;
     loop {
@@ -103,6 +105,8 @@ pub fn position_rows(
             }
             Action::Wait => return Err("a scan of bytes in memory waits on nothing".into()),
             Action::Done => return Ok(()),
+            // It opened with the room the footer's bounds give.
+            Action::NeedRoom(need) => return Err(unreadable(need.into())),
             Action::Failed(error) => return Err(unreadable(error)),
         };
     }

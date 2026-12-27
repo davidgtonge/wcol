@@ -40,7 +40,7 @@ use wcol_data::{OwnedColumn, OwnedWcolBatch};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
 use wcol_parquet::Plan;
 
 use crate::plan::execution_graph::ExecutionPlan;
@@ -318,17 +318,17 @@ impl FingerprintQuery {
                 ..key.clone()
             })
             .collect();
-        let steps = vec![
+        let then = TailProgram::rows(vec![
             CoordinatorStep::Sort(sort),
             CoordinatorStep::Limit {
                 skip,
                 fetch: Some(fetch),
             },
             CoordinatorStep::Project(columns.iter().map(|column| column.column).collect()),
-        ];
+        ]);
         let text = LateQuery::of_columns(&self.pick.0.table, vec![self.text], self.row_id);
         let sources = (objects, start);
-        let exec = read_back_graph(&text, sources, ids, beside, steps, batch_rows, config)?;
+        let exec = read_back_graph(&text, sources, ids, beside, then, batch_rows, config)?;
         Ok(Some((exec, columns)))
     }
 }
@@ -404,7 +404,7 @@ mod tests {
             rows,
             dictionary_in_span: false,
             codec: 0,
-            uncompressed: 1,
+            uncompressed: std::num::NonZeroU64::new(1),
             encodings: None,
             dictionary_bytes: None,
             int_range,
@@ -416,11 +416,7 @@ mod tests {
                 chunk(row_group, rows[1], 1, None),
             ]
         });
-        let hits = ParquetObject {
-            object_id: "hits.parquet".to_string(),
-            chunks: chunks.collect(),
-            deleted: Vec::new(),
-        };
+        let hits = ParquetObject::of_chunks("hits.parquet", chunks.collect());
         let metadata = ParquetMetadataCatalog {
             objects: vec![hits],
             leaves: (columns.iter())

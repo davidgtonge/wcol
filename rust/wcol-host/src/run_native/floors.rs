@@ -186,13 +186,13 @@ fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Co
                 .map(Some)
                 .map_err(WcolError::from)
         }
-        TaskProgram::Finaliser(finaliser) => match finaliser.input {
-            finalise::FinaliseInput::Merge { spill_target, .. } => {
-                finalise::config(finaliser, spill_target, BUDGET_SHARE)
+        TaskProgram::Finaliser(finaliser) => match &finaliser.input {
+            finalise::FinaliseInput::Merge(merge) => {
+                finalise::config(finaliser.producer_count, merge, BUDGET_SHARE)
                     .map(Some)
                     .map_err(WcolError::from)
             }
-            finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => Ok(None),
+            finalise::FinaliseInput::Stream(_) | finalise::FinaliseInput::Rows => Ok(None),
         },
         TaskProgram::Scan(_) | TaskProgram::Join(_) => Ok(None),
     }
@@ -207,19 +207,13 @@ fn with_target(program: &TaskProgram, target: u64) -> TaskProgram {
                 ..reducer.clone()
             })
         }
-        TaskProgram::Finaliser(finaliser) => match finaliser.input {
-            finalise::FinaliseInput::Merge {
-                partition, having, ..
-            } => TaskProgram::Finaliser(finalise::FinaliseProgram {
-                input: finalise::FinaliseInput::Merge {
-                    spill_target: SpillTarget::Bytes(target),
-                    partition,
-                    having,
-                },
-                ..finaliser.clone()
-            }),
-            finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => program.clone(),
-        },
+        TaskProgram::Finaliser(finaliser) => {
+            let mut finaliser = finaliser.clone();
+            if let finalise::FinaliseInput::Merge(merge) = &mut finaliser.input {
+                merge.spill_target = SpillTarget::Bytes(target);
+            }
+            TaskProgram::Finaliser(finaliser)
+        }
         TaskProgram::Scan(_) | TaskProgram::Join(_) => program.clone(),
     }
 }
@@ -297,11 +291,7 @@ mod tests {
         TaskProgram::Finaliser(finalise::FinaliseProgram {
             producer_count: 1,
             input,
-            catalog: Vec::new(),
-            group_by: Vec::new(),
-            aggregates: Vec::new(),
-            computed: Vec::new(),
-            steps: Vec::new(),
+            tail: Default::default(),
         })
     }
 
@@ -323,7 +313,7 @@ mod tests {
             codec: 1,
             length: 100,
             dict_encoded: false,
-            uncompressed: 100,
+            uncompressed: std::num::NonZeroU64::new(100),
             encodings: Some(1),
             dictionary_bytes: None,
             int_range: None,
@@ -389,7 +379,7 @@ mod tests {
             input: 0,
             output: usize::MAX - SESSION_BYTES,
         };
-        let stream = finaliser(finalise::FinaliseInput::Stream);
+        let stream = finaliser(finalise::FinaliseInput::Stream(Default::default()));
         let summed = floor(&stream, &ports, most).unwrap_err();
         assert_eq!(summed.class(), ErrorClass::Refused);
         assert_eq!(summed.as_str(), "the task's floor is larger than memory");
@@ -400,7 +390,7 @@ mod tests {
     #[test]
     fn scans_take_turns_only_in_a_graph_of_rows_alone() {
         let rows = finaliser(finalise::FinaliseInput::Rows);
-        let groups = finaliser(finalise::FinaliseInput::Stream);
+        let groups = finaliser(finalise::FinaliseInput::Stream(Default::default()));
         assert_eq!(turns([&rows, &rows].into_iter()), Turns::Allowed);
         assert_eq!(turns([&rows, &groups].into_iter()), Turns::Never);
         assert_eq!(turns([&groups].into_iter()), Turns::Never);

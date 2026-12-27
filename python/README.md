@@ -31,7 +31,8 @@ Which SQL runs is in
 
 ## Reading an answer
 
-Nothing runs until you read the answer. You can read it once: as Arrow, or a row at a time.
+Nothing runs until you read the answer. You can read it once: as Arrow, a row at a time, or into
+[a Parquet file](#writing-an-answer-as-parquet).
 
 ```python
 # As Arrow, by any library that takes its C streams.
@@ -51,6 +52,20 @@ Arrow is several times as fast as rows, so use it for large answers.
 The query waits for its reader, so a large answer does not fill memory. To read one as Arrow a
 batch at a time, use `pyarrow.RecordBatchReader.from_stream(answer)`. Leave a loop early, or close
 the reader, and the query stops. So does Ctrl-C.
+
+## Writing an answer as Parquet
+
+```python
+written = wcol.query(tables, sql).write_parquet("totals.parquet")
+print(written.rows, written.bytes, written.files)
+```
+
+The engine writes the files itself, so the rows never become Python objects. A name that ends in
+`/` makes a folder of files, one for each task that writes. The name must be new, and the folder it
+goes in must be there. It appears only when every file is complete: if the query fails, or Ctrl-C
+stops it, nothing is left.
+
+`answer.columns` names an answer's columns, and the answer can still be read or written after.
 
 ## Many queries
 
@@ -108,7 +123,8 @@ wcol.query(tables, sql, threads=4, memory=512 * 2**20)
   as only one query runs.
 - Past its memory, a query writes to temporary files. If it cannot, it is refused.
 - What queries have freed goes back to the system a second after the last one ends.
-- A table has at most 128 files. Each is read on its own, so more files need more memory.
+- A table's files are all open at once, so it can have about as many as the system lets a process
+  open (`ulimit -n`). Each is read on its own, so more files need more memory.
 - Integer columns that hold dates can be named:
   `{"hits": {"files": "hits.parquet", "types": {"EventDate": "DATE", "EventTime": "TIMESTAMP_S"}}}`.
 - A table can be one CSV file, whose name ends in `.csv`. Its columns' types come from samples of
@@ -139,7 +155,7 @@ CPython 3.10 or later, but not its free-threaded build, on:
 
 On x64 the CPU needs AVX2: Intel since 2013, AMD since 2015.
 
-It reads files on local disk. It does not read over HTTP, or from Arrow in memory yet.
+It reads and writes files on local disk, not over HTTP or in S3. It does not read Arrow in memory yet.
 
 ## Licence
 

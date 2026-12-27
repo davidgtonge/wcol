@@ -1,7 +1,7 @@
 //! The scan's dictionaries: the room a row group's dictionary pages are decoded into, and each
 //! entry's acceptance by its column's predicates.
 
-use super::Problem;
+use super::{Problem, Shortage};
 use crate::alloc::zeroed;
 use crate::encoding::{plain_bools, Physical};
 use crate::page::{self, Out};
@@ -20,10 +20,10 @@ pub struct Dictionaries {
     bytes: Vec<u8>,
     ends: Vec<u32>,
     used: usize,
-    /// One byte per dictionary entry, filled once when a fused dictionary is loaded. A
+    /// Whether each dictionary entry passes, filled once when a fused dictionary is loaded. A
     /// dictionary of `n` entries takes at least `4 * n` of `bytes`, so a quarter of them holds
     /// every entry's byte.
-    accept: Vec<u8>,
+    accept: Vec<bool>,
     accept_used: usize,
 }
 
@@ -130,13 +130,13 @@ impl Dictionaries {
         let free = self.bytes.len() - self.used;
         let needs = (entries as usize).saturating_mul(4).max(size);
         match needs > free {
-            true => Err(Problem::DictionaryTooLarge { needs, free }),
+            true => Err(Problem::Room(Shortage::Dictionary { needs, free })),
             false => Ok(needs),
         }
     }
 
-    /// Acceptance bytes for `dictionary`, one per entry.
-    pub(super) fn accept(&self, dictionary: Dictionary) -> &[u8] {
+    /// Whether each entry of `dictionary` passes.
+    pub(super) fn accept(&self, dictionary: Dictionary) -> &[bool] {
         &self.accept[dictionary.accept_at..][..dictionary.entries as usize]
     }
 
@@ -155,7 +155,7 @@ impl Dictionaries {
         let entries = entries_in(&self.bytes, &self.ends, dictionary, physical);
         let accept = &mut self.accept[dictionary.accept_at..][..dictionary.entries as usize];
         fill_acceptance(accept, entries, preds);
-        accept.contains(&1)
+        accept.contains(&true)
     }
 }
 
@@ -190,10 +190,10 @@ fn entries_in<'a>(
     }
 }
 
-/// Each entry's acceptance, 1 when it passes every one of `preds`: one typed pass over the
-/// entries per predicate.
-fn fill_acceptance(accept: &mut [u8], entries: Entries<'_>, preds: &ColumnPreds) {
-    accept.fill(1);
+/// Whether each entry passes every one of `preds`: one typed pass over the entries per
+/// predicate.
+fn fill_acceptance(accept: &mut [bool], entries: Entries<'_>, preds: &ColumnPreds) {
+    accept.fill(true);
     match (preds, entries) {
         (ColumnPreds::None, _) => {}
         (ColumnPreds::Ints(preds), Entries::Bools(e)) => {
@@ -229,7 +229,7 @@ fn fill_acceptance(accept: &mut [u8], entries: Entries<'_>, preds: &ColumnPreds)
 /// range, as `=`, `<` and BETWEEN compile to, is matched once for all the entries, so its test
 /// has no branch and they are tested in vector lanes: a dictionary of millions, a filter's on an
 /// id, costs a few instructions an entry, not a call each.
-fn and_ints(accept: &mut [u8], values: impl Iterator<Item = i64> + Clone, preds: &[IntPred]) {
+fn and_ints(accept: &mut [bool], values: impl Iterator<Item = i64> + Clone, preds: &[IntPred]) {
     for pred in preds {
         let values = values.clone();
         match *pred {
@@ -240,9 +240,9 @@ fn and_ints(accept: &mut [u8], values: impl Iterator<Item = i64> + Clone, preds:
 }
 
 /// AND each entry's acceptance with whether its value passes.
-fn and_each<T>(accept: &mut [u8], values: impl Iterator<Item = T>, pass: impl Fn(T) -> bool) {
+fn and_each<T>(accept: &mut [bool], values: impl Iterator<Item = T>, pass: impl Fn(T) -> bool) {
     for (slot, value) in accept.iter_mut().zip(values) {
-        *slot &= u8::from(pass(value));
+        *slot &= pass(value);
     }
 }
 
@@ -289,7 +289,7 @@ mod tests {
         );
         assert!(matches!(
             dictionaries.add(&[1], Physical::Boolean, 1),
-            Err(Problem::DictionaryTooLarge { needs: 4, free: 0 })
+            Err(Problem::Room(Shortage::Dictionary { needs: 4, free: 0 }))
         ));
     }
 }

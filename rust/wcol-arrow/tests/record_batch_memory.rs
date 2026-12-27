@@ -16,8 +16,9 @@ use wcol_host::alloc_track::{reset_peak, snapshot};
 const MIB: usize = 1 << 20;
 const MEMORY: usize = 192 * MIB;
 
-/// `sql` over a million rows of `hits`, within [`MEMORY`], until `stop` is set.
-fn query(sql: &str, stop: &Arc<AtomicBool>) -> RecordBatches {
+/// `sql` over a million rows of `hits` by two scans on `threads`, within [`MEMORY`], until `stop`
+/// is set.
+fn query(sql: &str, threads: usize, stop: &Arc<AtomicBool>) -> RecordBatches {
     let hits = "../../data/hits_subset_500k.parquet";
     let hits = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(hits);
     let table = Table {
@@ -35,7 +36,7 @@ fn query(sql: &str, stop: &Arc<AtomicBool>) -> RecordBatches {
         sql: sql.into(),
         limits,
     };
-    record_batches(query, Threads::new(4), Arc::clone(stop)).unwrap()
+    record_batches(query, Threads::new(threads), Arc::clone(stop)).unwrap()
 }
 
 /// This process's open files, and on Linux its threads.
@@ -58,14 +59,12 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-#[test]
-fn a_query_holds_its_memory_while_unread_and_nothing_once_dropped() {
-    let (none, live) = (held(), snapshot().live_bytes);
+/// Run `sql` on `threads`, and read none of it until it rests, then all: it never holds more than
+/// its memory and the one batch that its reader does.
+fn holds_its_memory(sql: &str, threads: usize) {
+    let live = snapshot().live_bytes;
     reset_peak();
-    let mut answer = query(
-        "SELECT WatchID, URL, Referer, Title FROM hits",
-        &Arc::default(),
-    );
+    let mut answer = query(sql, threads, &Arc::default());
     let first = answer.next().unwrap().unwrap();
     // Nobody reads: it comes to rest, no thread allocating.
     until("at rest", || {
@@ -83,23 +82,31 @@ fn a_query_holds_its_memory_while_unread_and_nothing_once_dropped() {
     }
     let peak = snapshot().peak_bytes - live;
     let [read, at_most, unread] = [bytes, peak, waiting].map(|bytes| bytes / MIB);
-    println!("{read} MiB read, {at_most} held at most, {unread} while unread");
+    println!("{read} MiB read, {at_most} held at most, {unread} while unread: {sql}");
     assert_eq!(rows, 1_000_000);
     assert!(bytes > 2 * peak);
-    // The reader's batch, the four that wait for it, and one in each scan's hands.
-    assert!(peak < MEMORY + 7 * most);
-    assert_gone(none);
+    assert!(peak < MEMORY + most);
+}
+
+#[test]
+fn a_query_holds_its_memory_while_unread_and_nothing_once_dropped() {
+    let (none, live) = (held(), snapshot().live_bytes);
+    // On as many threads as may be: its two scans alone hand batches over.
+    for threads in [4, 16] {
+        holds_its_memory("SELECT WatchID, URL, Referer, Title FROM hits", threads);
+        assert_gone(none);
+    }
 
     // Dropped as it waits for its reader; as it writes temporary files; and cancelled there.
     let spilling = "SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL";
-    let mut answer = query("SELECT URL FROM hits", &Arc::default());
+    let mut answer = query("SELECT URL FROM hits", 4, &Arc::default());
     answer.next().unwrap().unwrap();
     drop(answer);
     assert_gone(none);
 
     for cancel in [false, true] {
         let stop = Arc::new(AtomicBool::new(false));
-        let mut answer = query(spilling, &stop);
+        let mut answer = query(spilling, 4, &stop);
         // Two files of the table, and one that has no name.
         until("spilling", || held()[0] > none[0] + 2);
         if cancel {

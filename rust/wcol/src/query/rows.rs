@@ -3,7 +3,6 @@
 
 use std::io;
 use std::sync::atomic::AtomicBool;
-use std::sync::OnceLock;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
@@ -73,16 +72,18 @@ impl Query {
         stop: &AtomicBool,
         begin: impl FnOnce(Vec<Column>) -> WcolResult<To>,
     ) -> WcolResult<()> {
-        self.rows_from(None, threads, stop, begin)
+        self.rows_from(None, threads, stop, |columns, _| begin(columns))
     }
 
-    /// [`Self::rows`], from its `first` graph if that is planned.
+    /// [`Self::rows`], from its `first` graph if that is planned. `begin` is also told how many
+    /// batches the query's memory has room for beside one in each call: as many may be kept once
+    /// their calls have returned.
     pub(crate) fn rows_from<To: Fn(Batch) -> WcolResult<()> + Sync>(
         &self,
         first: Option<&JobPlan>,
         threads: Threads,
         stop: &AtomicBool,
-        begin: impl FnOnce(Vec<Column>) -> WcolResult<To>,
+        begin: impl FnOnce(Vec<Column>, usize) -> WcolResult<To>,
     ) -> WcolResult<()> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
         let next = |steps: &[&[u8]]| plan_rows(&request, steps);
@@ -98,33 +99,33 @@ impl Query {
             let steps = run_steps(job, next, |exec, tables| on.run_graph(exec, tables))?;
             let last = last_graph(steps.last.as_ref().unwrap_or(job))?;
             let types = answer_types(&request, &last.columns)?;
-            let batch_bytes = answer_batch_bytes(on.memory, sinks(&last.exec));
+            let sinks = sinks(&last.exec);
+            let batch_bytes = answer_batch_bytes(on.memory, sinks);
             let answer = Reader {
                 batch_bytes: batch_bytes as usize,
-                to: begin(named(&last.columns, &types))?,
+                to: begin(named(&last.columns, &types), sinks as usize)?,
                 ids: last.columns.iter().map(|column| column.column).collect(),
                 types: (types.into_iter().zip(&last.columns))
                     .map(|(ty, column)| (ty, column.print))
                     .collect(),
-                failed: OnceLock::new(),
             };
             let rows = || Rows {
                 frames: RowBatchWcsIngress::new(),
                 filling: None,
                 answer: &answer,
             };
-            let ran = match &last.exec {
+            match &last.exec {
                 ExecutionPlan::Footer(frames) => {
                     let mut rows = rows();
                     rows.take(frames).and_then(|()| rows.hand_over())
                 }
                 graph => {
-                    let memory = on.memory - 2 * batch_bytes * sinks(graph);
-                    (Runner { memory, ..*on }.run(graph, &steps.tables, |_| Ok(rows()))).map(drop)
+                    let memory = on.memory - 2 * batch_bytes * sinks;
+                    let on = Runner { memory, ..*on };
+                    on.run(graph, &steps.tables, |_| Ok(rows()))?;
+                    Ok(())
                 }
-            };
-            // Why it took no more, which the run's own error says only in words.
-            answer.failed.into_inner().map_or(ran, Err)
+            }
         })
     }
 }
@@ -146,8 +147,8 @@ fn sinks(exec: &ExecutionPlan) -> u64 {
     }
 }
 
-/// The most bytes of a batch, of an answer in `memory` that `sinks` make: each has one it fills
-/// and one that waits for the reader, within [`ANSWER_PART`] of the memory.
+/// The most bytes of a batch, of an answer in `memory` that `sinks` make: each has one it fills,
+/// or hands over, and one that waits for the reader, within [`ANSWER_PART`] of the memory.
 fn answer_batch_bytes(memory: u64, sinks: u64) -> u64 {
     ANSWER_BYTES.min(memory / (ANSWER_PART * 2 * sinks.max(1)))
 }
@@ -161,8 +162,6 @@ struct Reader<To> {
     ids: Vec<u32>,
     /// The type of each, and how its plan prints it.
     types: Vec<(ResultType, Print)>,
-    /// Why it first took no more, which the run's own error says only in words.
-    failed: OnceLock<WcolError>,
 }
 
 /// Where a sink writes its row frames, which fill one batch after another.
@@ -209,26 +208,16 @@ impl<To: Fn(Batch) -> WcolResult<()>> Rows<'_, To> {
             .collect::<WcolResult<_>>()?;
         to(Batch { rows, columns })
     }
-
-    /// Keep why it took no more, if it is the first to: the run's own error says it in words.
-    fn told(&self, done: WcolResult<()>) -> io::Result<()> {
-        done.map_err(|why| {
-            // Only the first is kept.
-            let _ = self.answer.failed.set(why.clone());
-            io::Error::other(why)
-        })
-    }
 }
 
 impl<To: Fn(Batch) -> WcolResult<()>> io::Write for Rows<'_, To> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let taken = self.take(bytes);
-        self.told(taken).map(|()| bytes.len())
+        self.take(bytes).map_err(io::Error::other)?;
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let handed = self.hand_over();
-        self.told(handed)
+        self.hand_over().map_err(io::Error::other)
     }
 }
 

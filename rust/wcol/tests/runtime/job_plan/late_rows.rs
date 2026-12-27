@@ -28,6 +28,7 @@ fn full_hits_requests(memory: Option<u64>) -> Vec<(String, PlanRequest)> {
             files: vec![TableFile::Parquet(Arc::clone(&footer))],
             iceberg: Vec::new(),
             append: None,
+            statistics: Vec::new(),
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -107,7 +108,7 @@ fn a_read_back_plans_each_scan_as_if_alone() {
 
 /// Within a budget that does not hold Q23's read-back scans at once, they take turns, on every
 /// executor. Sharing 128 MiB out gave the group holding Referer, whose page is its 10.7 MB
-/// chunk, 15 MB for two such pages, and it failed when the second came (`PageTooLarge`).
+/// chunk, 15 MB for two such pages, and it failed when the second came.
 #[test]
 fn a_read_back_answers_in_a_budget_its_scans_do_not_fit_together() {
     for executor in [
@@ -154,6 +155,7 @@ fn q23_read_back(
         files: vec![TableFile::Parquet(Arc::new(footer))],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

@@ -295,8 +295,17 @@ fn dates_and_times_give_their_fields_and_starts() {
         "SELECT EXTRACT(HOUR FROM n) FROM t",
         "SELECT EXTRACT(HOUR FROM t) FROM t",
         "SELECT DATE_TRUNC('decade', ts) FROM t",
+        "SELECT DATE_TRUNC('epoch', ts) FROM t",
+        "SELECT EXTRACT(decade FROM ts) FROM t",
     ] {
         assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
+    }
+    // The field names the function, in any case.
+    let computed = |sql: &str| plan(sql).unwrap().0.computed;
+    for (field, function) in [("Epoch", "EPOCH"), ("dow", "DAYOFWEEK"), ("Year", "YEAR")] {
+        let extracted = computed(&format!("SELECT EXTRACT({field} FROM ts) + 1 AS x FROM t"));
+        let called = computed(&format!("SELECT {function}(ts) + 1 AS x FROM t"));
+        assert_eq!(extracted, called, "{field}");
     }
 }
 

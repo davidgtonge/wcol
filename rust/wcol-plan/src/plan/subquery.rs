@@ -18,12 +18,13 @@ use std::sync::Arc;
 #[cfg(feature = "trino")]
 use crate::plan::column_types::alike;
 use crate::plan::column_types::typed_step;
-use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
+use crate::plan::output_plan::TARGET_ROW_GROUP_ROWS;
 use crate::plan::physical_plan::{
-    GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan, ESTIMATED_GROUP_BYTES,
+    GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
+    ESTIMATED_GROUP_BYTES,
 };
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error, Table};
 use crate::plan::result::row_frames;
@@ -78,6 +79,8 @@ pub struct SourceTable {
     /// Where its objects are among those of all the tables, in their order: the ReadAt sources
     /// its scans read. A host lists the objects it keeps so, after the job's sources.
     places: Range<usize>,
+    /// [`TableFiles::statistics`] of its files, if the host keeps them.
+    statistics: Option<Arc<ParquetMetadataCatalog>>,
     /// Of a step's table, what DuckDB computes the numbers of each of its columns as.
     numbers: Option<Vec<NumberKind>>,
 }
@@ -118,7 +121,11 @@ impl SourceTable {
     /// What planning reads of it: its scans read its objects where they are among all the
     /// tables'.
     pub(crate) fn planned(&self) -> WcolResult<Table<'_>> {
-        Table::new(self.files(), self.places.start)
+        let (files, start) = (self.files(), self.places.start);
+        match &self.statistics {
+            Some(known) => Table::known(files, Cow::Borrowed(known), start),
+            None => Table::new(files, start),
+        }
     }
 }
 
@@ -129,6 +136,7 @@ impl Sources {
         name: &str,
         files: Vec<(String, TableFile)>,
         hosted: usize,
+        statistics: Option<Arc<ParquetMetadataCatalog>>,
         numbers: Option<Vec<NumberKind>>,
     ) {
         let start = self.tables.last().map_or(0, |table| table.places.end);
@@ -136,21 +144,28 @@ impl Sources {
             name: name.to_string(),
             files,
             places: start..start + hosted,
+            statistics,
             numbers,
         });
     }
 
-    /// The job's next table, `table`, its files `files` by id: each before any step's.
-    pub fn add_own(&mut self, table: &str, files: Vec<(String, TableFile)>) {
+    /// The job's next table, `table`, its files `files` by id, and their `statistics` if the host
+    /// keeps them: each before any step's.
+    pub fn add_own(
+        &mut self,
+        table: &str,
+        files: Vec<(String, TableFile)>,
+        statistics: Option<Arc<ParquetMetadataCatalog>>,
+    ) {
         let hosted = files.len();
-        self.push(table, files, hosted, None);
+        self.push(table, files, hosted, statistics, None);
     }
 
     /// The job's next table, `table`, which has no data files, and `columns`' schema: a footer of
     /// no rows.
     pub fn add_empty(&mut self, table: &str, columns: Plan) {
         let file = TableFile::Parquet(Arc::new(columns));
-        self.push(table, vec![(table.to_string(), file)], 0, None);
+        self.push(table, vec![(table.to_string(), file)], 0, None, None);
     }
 
     /// What a query's rewrites know of the job's own tables.
@@ -208,7 +223,7 @@ impl Sources {
             }
             None => {
                 let hosted = files.len();
-                self.push(&name, files, hosted, Some(columns.numbers));
+                self.push(&name, files, hosted, None, Some(columns.numbers));
             }
         }
         Ok(name)
@@ -452,8 +467,7 @@ fn plan_nested(
             config.sink = Sink::ROWS;
         }
         Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
-            let rows = ParquetOutputPolicy::default().target_row_group_rows;
-            config.sink = Sink::Parquet(ExportFormat::plain(rows as u32));
+            config.sink = Sink::Parquet(ExportFormat::plain(TARGET_ROW_GROUP_ROWS));
             config.share_files(match nesting {
                 Nesting::Operand { count, .. } => count,
                 _ => 1,

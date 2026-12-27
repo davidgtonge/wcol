@@ -1,0 +1,36 @@
+version: 2
+
+models:
+  - name: stg_hits
+    columns:
+      - name: id
+        data_tests: [not_null]
+      - name: region_id
+        data_tests: [not_null]
+  - name: users
+    columns:
+      - name: user_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_hits')
+                field: user_id
+  - name: regions
+    columns:
+      - name: id
+        data_tests: [not_null, unique]
+  - name: top_users
+    columns:
+      - name: region
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('regions')
+                field: name
+      - name: place
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3]
+                quote: false

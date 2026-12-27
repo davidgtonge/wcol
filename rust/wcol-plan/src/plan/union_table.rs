@@ -9,7 +9,7 @@ use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::Print;
-use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
+use wcol_exec::tasks::finalise::coordinator::{ExportColumn, FinaliseSink};
 use wcol_exec::tasks::join::JoinProgram;
 use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput, ScanProgram};
 
@@ -107,12 +107,10 @@ pub(crate) fn written_columns(exec: &mut ExecutionPlan) -> Vec<&mut Vec<ExportCo
                 }) => Some(columns),
                 _ => None,
             },
-            TaskProgram::Finaliser(program) => {
-                program.steps.iter_mut().find_map(|step| match step {
-                    CoordinatorStep::Parquet { columns, .. } => Some(columns),
-                    _ => None,
-                })
-            }
+            TaskProgram::Finaliser(program) => match &mut program.tail.sink {
+                FinaliseSink::Parquet { columns, .. } => Some(columns),
+                FinaliseSink::Rows | FinaliseSink::Json { .. } => None,
+            },
             TaskProgram::Reducer(_) => None,
         });
     written.collect()

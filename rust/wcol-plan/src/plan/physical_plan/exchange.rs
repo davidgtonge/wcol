@@ -49,9 +49,9 @@ pub(super) fn range_exchange_for(
     if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
+    let bytes = sorted_bytes(&held_columns(plan, project), rows.source, metadata);
     // On Workers, whose range workers each have an isolate's memory.
-    let isolated = (config.cross_slot == CrossSlot::DoRpcWcs)
-        .then(|| sorted_bytes(&held_columns(plan, project), rows.source, metadata));
+    let isolated = (config.cross_slot == CrossSlot::DoRpcWcs).then_some(bytes);
     let Some(samples) = range_sample::samples_from_catalog(&plan.sort, metadata)? else {
         return match isolated.is_none_or(range_sort::fits_one) {
             true => Ok(None),
@@ -61,19 +61,36 @@ pub(super) fn range_exchange_for(
             )),
         };
     };
-    // Range workers that share their host's memory need no more to fit it.
     let by_count = range_sort::sort_partitions(rows.source.saturating_mul(16));
     let partitions = match isolated {
-        None => by_count,
+        None => by_count.max(shared_workers(bytes, config, metadata)),
         Some(bytes) => isolated_partitions(plan, by_count, bytes, metadata)?,
     };
     range_sample::boundaries_from_samples(&plan.sort, partitions, samples).map(Some)
 }
 
+/// The most range workers that share their host's memory ([`range_sort::shared_partitions`]): none
+/// where no budget is known, and for a join, whose rows' text no footer tells of.
+fn shared_workers(
+    bytes: u64,
+    config: &PhysicalPlannerConfig,
+    metadata: &ParquetMetadataCatalog,
+) -> u32 {
+    match config.memory {
+        Some(memory) if !metadata.objects.is_empty() => {
+            // The most scans are one a thread, or four where the files are elsewhere, and no more
+            // than the files that a target size asks for.
+            let threads = config.max_nodes;
+            range_sort::shared_partitions(threads, bytes, memory.graph as u64, shard_bytes())
+        }
+        _ => 0,
+    }
+}
+
 /// The range workers, an isolate each, that hold `bytes` of `plan`'s rows, where `by_count` are
 /// what the rows' count alone asks. Nothing says how many rows a filter keeps, or a join gives,
 /// which reads no object: such a plan is never refused, and takes more than `by_count` only
-/// where those could not hold every row.
+/// where those could not hold every row. A table's deleted rows count as kept, for the footers do.
 fn isolated_partitions(
     plan: &WcolLogicalPlan,
     by_count: u32,
@@ -107,8 +124,9 @@ fn held_columns(plan: &WcolLogicalPlan, project: Option<&[u32]>) -> Vec<u32> {
 
 /// The bytes a sort of `rows` rows of `columns` holds, as the footer tells: each value as a word,
 /// and a text's bytes besides, the size of all its pages once decompressed. That is too little
-/// where a dictionary holds a repeated text once, and for a computed text, of which it says
-/// nothing; and too much where a filter skips row groups.
+/// where a dictionary holds a repeated text once, where the footer gives no size, so that the
+/// pages' bytes in the file stand for it, and for a computed text, of which it says nothing; and
+/// too much where a filter skips row groups.
 fn sorted_bytes(columns: &[u32], rows: u64, metadata: &ParquetMetadataCatalog) -> u64 {
     let text = |column: &u32| {
         let leaf = metadata.leaf(*column).and_then(|leaf| leaf.physical);
@@ -118,7 +136,7 @@ fn sorted_bytes(columns: &[u32], rows: u64, metadata: &ParquetMetadataCatalog) -
     let texts = chunks.filter(|chunk| text(&chunk.column));
     texts.fold(
         rows.saturating_mul(window_row_bytes(columns.len(), &[])),
-        |bytes, chunk| bytes.saturating_add(chunk.uncompressed),
+        |bytes, chunk| bytes.saturating_add(chunk.weight()),
     )
 }
 

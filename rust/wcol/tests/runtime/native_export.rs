@@ -16,7 +16,7 @@ mod types;
 mod unfinished;
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::sync_channel;
@@ -110,6 +110,7 @@ fn export_request(
         files: vec![table_file(source, file)?],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     })

@@ -1,5 +1,6 @@
 use super::fixtures::{catalog, two_row_groups};
 use super::*;
+use std::num::NonZeroU64;
 use wcol_parquet::codec::Codec;
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer::Unsupported;
@@ -47,19 +48,22 @@ fn the_footer_holds_the_scans_chunks_in_its_decode_order() {
     let chunk = |start, len, uncompressed, dictionary| Chunk {
         start: address(7, start, len).unwrap(),
         len,
-        uncompressed,
+        uncompressed: NonZeroU64::new(uncompressed),
         dictionary,
         codec: Codec::Snappy.code(),
         encodings: Some(1),
     };
     // A chunk spans its dictionary and data reads.
-    assert_eq!(footer.footer.chunk(0, 0), chunk(4000, 800, 5000, None));
+    assert_eq!(*footer.footer.chunk(0, 0), chunk(4000, 800, 5000, None));
     assert_eq!(
-        footer.footer.chunk(0, 1),
+        *footer.footer.chunk(0, 1),
         chunk(5000, 1000, 5002, Some(100))
     );
-    assert_eq!(footer.footer.chunk(1, 0), chunk(2000, 600, 3000, None));
-    assert_eq!(footer.footer.chunk(1, 1), chunk(3000, 800, 3002, Some(100)));
+    assert_eq!(*footer.footer.chunk(1, 0), chunk(2000, 600, 3000, None));
+    assert_eq!(
+        *footer.footer.chunk(1, 1),
+        chunk(3000, 800, 3002, Some(100))
+    );
     let column = |column| footer.footer.column_type(0, column).unwrap().physical;
     assert_eq!(column(0), Physical::Int64);
     assert_eq!(column(1), Physical::ByteArray);
@@ -331,7 +335,7 @@ fn a_scan_reserves_its_dictionaries_what_they_likely_need() {
     {
         chunk.offset = (at as u64 + 1) * (64 << 20);
         chunk.length = 32 << 20;
-        chunk.uncompressed = 64 << 20;
+        chunk.uncompressed = NonZeroU64::new(64 << 20);
         chunk.dictionary_bytes = chunk.dictionary_bytes.map(|_| 16 << 20);
     }
     let footer = groups_footer(&groups, None, &catalog()).unwrap();
@@ -343,6 +347,43 @@ fn a_scan_reserves_its_dictionaries_what_they_likely_need() {
         (scan.page_bytes, scan.dictionary_bytes),
         (bounds.page_bytes, page)
     );
+}
+
+/// A footer that gives a chunk no size leaves its pages all but unbound. The scan reserves them
+/// what they likely need, within any limit, and may grow to the bound.
+#[test]
+fn a_scan_of_a_chunk_of_no_size_reserves_its_pages_what_they_likely_need() {
+    let mut groups = two_row_groups();
+    for (at, chunk) in groups
+        .iter_mut()
+        .flat_map(|group| &mut group.chunks)
+        .enumerate()
+    {
+        chunk.offset = (at as u64 + 1) * (64 << 20);
+        chunk.length = 32 << 20;
+        chunk.uncompressed = NonZeroU64::new(64 << 20);
+    }
+    groups[1].chunks[0].uncompressed = None;
+    let footer = groups_footer(&groups, None, &catalog()).unwrap();
+    let sized = |limit| size_scan(&footer, reads(), 1024, Dictionaries::Lent, limit);
+    let scan = sized(usize::MAX).unwrap();
+    // `url`'s and `id`'s pages.
+    let likely = 2 * LIKELY_PAGE_BYTES as u64;
+    assert_eq!(scan.page_bytes, likely);
+    // What 32 MiB of Snappy can hold, and `id`'s chunk.
+    let bounds = bounds(&footer, reads()).unwrap();
+    assert_eq!(
+        bounds.page_bytes,
+        ((32u64 << 20) * 64).div_ceil(3) + (64 << 20)
+    );
+    let bytes = |scan: &ScannerSettings| scan_bytes(&footer, scan, 1024, Dictionaries::Lent);
+    let whole = bytes(&scan).unwrap();
+    for limit in (whole / 4..whole).step_by(256 << 10) {
+        match sized(limit) {
+            Ok(scan) => assert!(bytes(&scan).unwrap() <= limit),
+            Err(error) => assert!(matches!(error, Unscannable::TooLarge { .. })),
+        }
+    }
 }
 
 /// A footer bounds a page by its whole chunk, far past what a writer puts in one. Under a
@@ -359,7 +400,7 @@ fn a_squeezed_scan_keeps_what_its_dictionaries_likely_need() {
     {
         chunk.offset = (at as u64 + 1) * (64 << 20);
         chunk.length = 32 << 20;
-        chunk.uncompressed = 64 << 20;
+        chunk.uncompressed = NonZeroU64::new(64 << 20);
         // A dictionary page this large could decompress to the whole chunk.
         chunk.dictionary_bytes = chunk.dictionary_bytes.map(|_| 16 << 20);
     }

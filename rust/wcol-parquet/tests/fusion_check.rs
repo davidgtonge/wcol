@@ -6,7 +6,7 @@ use wcol_data::IntValues;
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::predicate;
 use wcol_parquet::selection::Selection;
-use wcol_parquet::{ColumnPlan, ColumnPreds, ColumnRole, PageKernel};
+use wcol_parquet::{ColumnPlan, ColumnPreds, PageKernel};
 use wcol_predicate::integer::{IntList, IntPred};
 use wcol_predicate::{CmpOp, ColumnMeta, CompiledPredicate, Literal, Predicate, TextPred};
 
@@ -257,19 +257,8 @@ fn plan_fusion_accepts_scanner_shapes_only() {
 }
 
 #[test]
-fn column_usage_is_independent_materialize_and_filter() {
-    assert_eq!(ColumnRole::from_usage(false, true), ColumnRole::FilterMask);
-    assert_eq!(ColumnRole::from_usage(true, true), ColumnRole::Both);
-    assert_eq!(ColumnRole::from_usage(true, false), ColumnRole::Materialize);
-    assert_eq!(
-        ColumnRole::from_usage(false, false),
-        ColumnRole::Materialize
-    );
-}
-
-#[test]
 fn dict_ids_lookup_acceptance() {
-    let accept = [0u8, 1, 0, 1];
+    let accept = [false, true, false, true];
     let ids = [0u32, 1, 3, 2];
     let mut mask = Selection::all(4);
     predicate::and_dict_ids(&mut mask, 0, &ids, &accept);

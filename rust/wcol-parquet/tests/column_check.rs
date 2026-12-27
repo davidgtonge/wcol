@@ -11,12 +11,14 @@ mod rows;
 mod support;
 
 use oracle::first_difference;
+use std::num::NonZeroU64;
 use support::{Rng, Value};
 use wcol_data::{DictRef, WcolColumn};
 use wcol_parquet::arena::Arena;
 use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::column::{
     ChunkReader, Dictionaries, Fill, Filling, IdRoom, Load, Loading, Output, Place, Problem,
+    Shortage,
 };
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::Chunk;
@@ -126,7 +128,7 @@ fn bad_chunk_case(dictionary: bool) -> (ColumnType, Vec<Value>, support::Chunk, 
     let at = Chunk {
         start: 4,
         len: chunk.bytes.len() as u64,
-        uncompressed: chunk.uncompressed as u64,
+        uncompressed: NonZeroU64::new(chunk.uncompressed as u64),
         dictionary: None,
         codec: column.codec.code(),
         encodings: None,
@@ -219,12 +221,15 @@ fn bad_chunks_are_errors() {
     let arena = memory(enough.arena - 1, enough.dictionaries);
     assert!(matches!(
         run(&file, at, 500, &arena),
-        Err(Problem::PageTooLarge(_))
+        Err(Problem::Room(Shortage::Page(_)))
     ));
     let dictionaries = memory(enough.arena, 16);
     let too_large = run(&file, at, 500, &dictionaries);
     assert!(
-        matches!(too_large, Err(Problem::DictionaryTooLarge { free: 16, .. })),
+        matches!(
+            too_large,
+            Err(Problem::Room(Shortage::Dictionary { free: 16, .. }))
+        ),
         "{too_large:?}"
     );
 }
@@ -366,7 +371,7 @@ fn dictionaries_are_emptied_between_row_groups() {
     }
     let twice = read(&mut arena, &mut dictionaries);
     assert!(
-        matches!(twice, Err(Problem::DictionaryTooLarge { .. })),
+        matches!(twice, Err(Problem::Room(Shortage::Dictionary { .. }))),
         "{twice:?}"
     );
 }
@@ -387,7 +392,7 @@ fn a_read_page_gives_its_room_back_at_once() {
     let chunk = |start| Chunk {
         start,
         len: page.len() as u64,
-        uncompressed: page.len() as u64,
+        uncompressed: NonZeroU64::new(page.len() as u64),
         dictionary: None,
         codec: Codec::Uncompressed.code(),
         encodings: None,
@@ -437,7 +442,7 @@ fn dictionary_chunk(
     let at = Chunk {
         start: 4,
         len: chunk.bytes.len() as u64,
-        uncompressed: chunk.uncompressed as u64,
+        uncompressed: NonZeroU64::new(chunk.uncompressed as u64),
         dictionary: None,
         codec: column.codec.code(),
         encodings: None,
@@ -485,10 +490,10 @@ fn dictionary_budgets_are_exact() {
             read().and_then(|_| read())
         };
         assert!(twice(2 * room).is_ok(), "{physical:?}");
-        let error = Problem::DictionaryTooLarge {
+        let error = Problem::Room(Shortage::Dictionary {
             needs: room,
             free: room - 1,
-        };
+        });
         assert_eq!(twice(2 * room - 1), Err(error), "{physical:?}");
     }
 }

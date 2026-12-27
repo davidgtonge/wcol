@@ -27,9 +27,9 @@ use crate::tasks::output::{
 use crate::tasks::reduce::Unsupported;
 use crate::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
 use crate::transport::spill::Grant;
-use wcol_parquet::Listed;
+use wcol_parquet::{Fusion, Listed};
 
-use fusion::{bound_column, bound_slot, split_fusion};
+use fusion::{bound_column, bound_slot, rows_named, split_fusion};
 pub use memory::task_bytes;
 
 /// What the task needs of its host. The Parquet concat's page copy asks the same of it.
@@ -168,38 +168,30 @@ fn open_computing(
     Ok(Some(Box::new(computing)))
 }
 
-/// Give `source`'s scanner the predicates it fuses and the rows it reads, a read-back's or
-/// all but the deleted: the predicates left for the task's own filters.
-fn fuse(
-    program: &ScanProgram,
-    planned: &[u32],
-    source: &mut Input,
-) -> Result<Vec<Predicate>, ScanTaskError> {
-    let groups = program.source.input.row_groups();
+/// What `program`'s scanner does of its filter, the predicates it fuses and the rows it reads (a
+/// read-back's, or all but the deleted), and the predicates left for the task's own filters.
+fn split(program: &ScanProgram) -> Result<(Fusion, Vec<Predicate>), ScanTaskError> {
+    let input = &program.source.input;
+    let groups = input.row_groups();
     let deletes = groups.iter().any(|group| !group.deleted.is_empty());
     if program.filter.is_empty() && !deletes {
-        return Ok(Vec::new());
+        return Ok((Fusion::default(), Vec::new()));
     }
-    let split = split_fusion(program, planned, program.row_id()).map_err(ScanTaskError::open)?;
-    if let Some(scanner) = source.parquet_mut() {
-        let rows = match split.row_ids {
-            Some(_) if deletes => {
-                return Err(ScanTaskError::open("a read-back's rows are live ones"));
-            }
-            Some(ids) => Listed::Only(scanner.rows_named(ids)),
-            None if deletes => Listed::AllBut(groups.iter().map(|g| g.deleted.clone()).collect()),
-            None => Listed::All,
-        };
-        let selects = rows != Listed::All;
-        let fused = wcol_parquet::Fusion {
-            rows,
-            ..split.fused
-        };
-        if !fused.specs.is_empty() || selects {
-            scanner.set_fusion(fused).map_err(ScanTaskError::open)?;
+    let split = split_fusion(program, &input.scanned_columns(), program.row_id())
+        .map_err(ScanTaskError::open)?;
+    let rows = match split.row_ids {
+        Some(_) if deletes => {
+            return Err(ScanTaskError::open("a read-back's rows are live ones"));
         }
-    }
-    Ok(split.remaining)
+        Some(ids) => Listed::Only(rows_named(ids, groups)),
+        None if deletes => Listed::AllBut(groups.iter().map(|g| g.deleted.clone()).collect()),
+        None => Listed::All,
+    };
+    let fused = Fusion {
+        rows,
+        ..split.fused
+    };
+    Ok((fused, split.remaining))
 }
 
 /// The filter of `predicates`, none for none of them.
@@ -242,8 +234,10 @@ impl ScanTask {
     /// Open `program`, its output ports' slots `slot_bytes` each: its frames are at most a
     /// slot.
     pub fn open(program: &ScanProgram, slot_bytes: usize) -> Result<Self, ScanTaskError> {
-        let source = Input::open(program, program.output.dictionaries());
-        Self::over(source.map_err(ScanTaskError::open)?, program, slot_bytes)
+        let (fused, remaining) = split(program)?;
+        let source = Input::open(program, program.output.dictionaries(), fused)
+            .map_err(ScanTaskError::open)?;
+        Self::over(source, program, remaining, slot_bytes)
     }
 
     /// [`Self::open`] of a program that reads `table`, a table in memory.
@@ -253,13 +247,17 @@ impl ScanTask {
         slot_bytes: usize,
         table: std::sync::Arc<dyn HeldTable>,
     ) -> Result<Self, ScanTaskError> {
+        // A table in memory has no scanner: every predicate is left.
+        let (_, remaining) = split(program)?;
         let source = Input::held(program, table).map_err(ScanTaskError::open)?;
-        Self::over(source, program, slot_bytes)
+        Self::over(source, program, remaining, slot_bytes)
     }
 
+    /// The task over `source`, `remaining` of `program`'s predicates its own to run.
     fn over(
-        mut source: Input,
+        source: Input,
         program: &ScanProgram,
+        remaining: Vec<Predicate>,
         slot_bytes: usize,
     ) -> Result<Self, ScanTaskError> {
         let catalog = &program.catalog;
@@ -276,7 +274,6 @@ impl ScanTask {
             bounded_column(program, planned),
         )
         .map_err(ScanTaskError::output)?;
-        let remaining = fuse(program, planned, &mut source)?;
         let predicates = early_and_late(program, remaining);
         let computing = open_computing(program, &predicates[1])?;
         let [filter, late] =

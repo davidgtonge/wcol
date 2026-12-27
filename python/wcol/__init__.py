@@ -5,53 +5,20 @@
     answer = wcol.query({"hits": "hits.parquet"}, "SELECT COUNT(*) AS n FROM hits")
     table = pyarrow.table(answer)
 
-An answer is read once: by any library that takes Arrow, or in a loop, a `dict` a row.
+An answer is read once: by any library that takes Arrow, or in a loop, a `dict` a row. Or it is
+written to disk: `answer.write_parquet("totals.parquet")`.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import os
-import threading
 from collections.abc import Generator, Iterable, Mapping, Sequence
-from typing import Any, Literal, TypedDict, Union
-
-
-def _open_library() -> None:
-    """Open the engine's library in a thread that never ends, if this is not the main one.
-
-    Its allocator, mimalloc 3.3, takes the thread that opens it for the process's main thread. Once
-    that has ended, the system may give its number to a new thread, whose queries would then crash.
-    """
-    if threading.current_thread() is threading.main_thread():
-        return
-    import ctypes  # Which not every Python has.
-
-    found = importlib.util.find_spec("._native", __package__)
-    path = found.origin if found else None
-    opened = threading.Event()
-
-    def open_it() -> None:
-        try:
-            # Not an import: from Python 3.14 that waits for this module's own, which waits here.
-            ctypes.CDLL(path)
-        except OSError:
-            pass  # The import below says why.
-        finally:
-            opened.set()
-        threading.Event().wait()
-
-    if path:
-        threading.Thread(target=open_it, name="wcol", daemon=True).start()
-        opened.wait()
-
-
-_open_library()
+from typing import Any, Literal, NamedTuple, TypedDict, Union
 
 from . import _native
 from ._native import WcolError
 
-__all__ = ["Answer", "Connection", "Table", "WcolError", "connect", "query"]
+__all__ = ["Answer", "Connection", "Table", "WcolError", "Written", "connect", "query"]
 
 Path = Union[str, "os.PathLike[str]"]
 
@@ -63,9 +30,9 @@ class _Files(TypedDict):
 class Table(_Files, total=False):
     """A table whose files do not say what every column holds.
 
-    `files` are paths of files, at most 128, which have the same columns. `types` names integer
-    columns that hold days (`DATE`) or seconds (`TIMESTAMP_S`) since 1970, or of a CSV file only
-    columns to read as text (`VARCHAR`).
+    `files` are paths of files, which have the same columns. `types` names integer columns that
+    hold days (`DATE`) or seconds (`TIMESTAMP_S`) since 1970, or of a CSV file only columns to
+    read as text (`VARCHAR`).
     """
 
     types: Mapping[str, Literal["DATE", "TIMESTAMP_S", "VARCHAR"]]
@@ -130,6 +97,14 @@ class Connection:
         self.close()
 
 
+class Written(NamedTuple):
+    """What `Answer.write_parquet` wrote."""
+
+    rows: int
+    bytes: int
+    files: int
+
+
 class Answer:
     """A query's answer, which can be read once. A reader that ends early stops the query."""
 
@@ -147,6 +122,24 @@ class Answer:
         if self._source is None:
             raise RuntimeError("This answer was read before: call query() again.")
         return self._source
+
+    @property
+    def columns(self) -> list[str]:
+        """The columns' names, as a row's `dict` has them. An answer of no rows has them too."""
+        return _distinct(self._reading().names)
+
+    def write_parquet(self, to: Path) -> Written:
+        """Write the answer to `to` as a Parquet file, or as a folder of them if it ends in `/`.
+
+        `to` must be new, and the folder it goes in must be there. It appears once it is whole: if
+        the query fails or is stopped, nothing is left. With `ORDER BY`, a folder's files are in the
+        order of their names.
+        """
+        connection = self._source
+        if not isinstance(connection, _native.Connection):
+            raise RuntimeError("This answer was read before: call query() again.")
+        self._source = None
+        return Written(*connection.export(self._sql, os.fspath(to)))
 
     def __arrow_c_schema__(self) -> object:
         """The answer's columns, for a library that looks at them first, as DuckDB does."""

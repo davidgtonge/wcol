@@ -175,6 +175,7 @@ pub fn scan(
                 scanned.drops = scanner.drops();
                 return Ok(scanned);
             }
+            Action::NeedRoom(need) => return Err(need.into()),
             Action::Failed(error) => return Err(error),
         }
         event = match next {

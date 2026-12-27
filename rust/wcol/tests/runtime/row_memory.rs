@@ -74,6 +74,7 @@ fn run_batches(
         files: vec![TableFile::Parquet(footer)],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -115,6 +116,7 @@ fn a_scan_holds_deleted_rows_within_its_floor() {
         files: vec![TableFile::Parquet(Arc::new(file))],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -289,6 +291,7 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
             files: vec![TableFile::Parquet(footer(&file).unwrap())],
             iceberg: Vec::new(),
             append: None,
+            statistics: Vec::new(),
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -337,6 +340,7 @@ fn answer_of(
         files: vec![TableFile::Parquet(footer(&file).unwrap())],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: tasks,
     };
@@ -615,6 +619,7 @@ fn many_tiny_files_are_read_in_little_memory() {
             files: vec![TableFile::Parquet(footer.clone()); files],
             iceberg: Vec::new(),
             append: None,
+            statistics: Vec::new(),
             min_bytes_per_node: None,
             hash_reducers: None,
         };

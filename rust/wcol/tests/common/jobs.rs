@@ -114,7 +114,7 @@ pub struct FileRun<'a> {
 /// The answer to `sql` over the Parquet file at `path` (table `t`) as `wcol` gives it, or
 /// why it is refused: the footer read from the file, one scan of `batch_rows`-row batches, run
 /// by the single-thread executor in tier order within [`FILE_BUDGET`].
-pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, String> {
+pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> WcolResult<String> {
     let run = FileRun {
         table: "t",
         types: &[],
@@ -124,7 +124,7 @@ pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, St
         budget: Some(FILE_BUDGET),
         hash_reducers: None,
     };
-    table_answer(path, sql, &run).map_err(|err| err.as_str().to_owned())
+    table_answer(path, sql, &run)
 }
 
 /// The answer to `sql` over the Parquet file at `path` as `wcol` gives it, run as `run`
@@ -186,6 +186,7 @@ pub fn staged_tables_answer<'a>(
         files: read,
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: run.hash_reducers,
     };

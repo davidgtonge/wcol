@@ -17,7 +17,7 @@ import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { createInProcessRemote } from "../src/runtime/coordinator/in-process.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
 import { createEdgeScans } from "./helpers/edge-scans.ts";
-import { reducerBin } from "./helpers/in-process-cluster.ts";
+import { reducerBin, reducerPort } from "./helpers/in-process-cluster.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
@@ -96,11 +96,10 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
     const children: ChildProcess[] = [];
     const statuses: string[] = [];
     const scans = createEdgeScans({ wasm: await instantiateNodeWasm(), readAt, nextUnit });
-    let port = 20_000 + Math.floor(Math.random() * 20_000);
 
     const reducers: GraphRemote = {
       prepareTask: async (task, inputs, output) => {
-        const { base, child } = await startReducer(port++, path.join(spillRoot, String(task.taskId)));
+        const { base, child } = await startReducer(reducerPort(), path.join(spillRoot, String(task.taskId)));
         children.push(child);
         const started = await fetch(`${base}/start?inputs=${inputs}`, { method: "POST", body: task.program as Uint8Array<ArrayBuffer> });
         assert.equal(started.status, 200, await started.text());

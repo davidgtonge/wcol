@@ -21,7 +21,8 @@ pub enum NativeError {
         task: u32,
         error: WcolError,
     },
-    /// The caller's sink of a task could not be made: its own error, and nothing ran.
+    /// The caller's sink of a task could not be made, and nothing ran, or it took no more: its own
+    /// error, which a sink's writer gives in its [`std::io::Error`].
     Sink(WcolError),
     /// Tasks are unfinished, but none is runnable and no I/O is outstanding.
     Stalled {

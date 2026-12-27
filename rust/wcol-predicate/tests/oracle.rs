@@ -1,16 +1,20 @@
 //! Independent batch-oracle tests for every compiled predicate variant.
 //! These do not share a decoder with a fused path.
 
+use std::sync::Arc;
+
 use wcol_data::catalog::{ColumnKind, PhysicalType};
-use wcol_data::mask::{count, for_each_set, full_mask};
+use wcol_data::error::ErrorClass;
+use wcol_data::mask::{count, for_each_set, full_mask, is_set};
 use wcol_data::{
     DictEntries, DictRef, FloatValues, IntValues, OwnedColumn, OwnedWcolBatch, WcolBatch,
     WcolColumn,
 };
 use wcol_predicate::float::FloatPred;
-use wcol_predicate::integer::{IntList, IntPred};
+use wcol_predicate::integer::{retain_ints, IntList, IntPred};
+use wcol_predicate::mask::{retain, retain_range};
 use wcol_predicate::text::TextPred;
-use wcol_predicate::{compile, evaluate_conjunction, scratch_for};
+use wcol_predicate::{compile, CompiledPredicate, Conjunction, Filter};
 use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
 
 fn int_meta() -> ColumnMeta {
@@ -33,8 +37,8 @@ fn apply(filters: &[wcol_predicate::Filter], column: WcolColumn<'_>, mask: &mut 
         dict_scope: 0,
         columns: &[column],
     };
-    let mut scratch = scratch_for(filters);
-    evaluate_conjunction(filters, &mut scratch, &batch, mask).unwrap();
+    let mut filters = Conjunction::new(filters.to_vec());
+    filters.retain(&batch, mask).unwrap();
 }
 
 fn float_meta() -> ColumnMeta {
@@ -578,7 +582,7 @@ fn a_filter_tells_dictionaries_of_one_column_number_apart() {
     ];
     for (kind, spec) in specs.into_iter().enumerate() {
         let filters = compile(&[spec], &[of([0, 0])[kind].0]).unwrap();
-        let mut scratch = scratch_for(&filters);
+        let mut filters = Conjunction::new(filters);
         for (scope, column, values, kept) in batches {
             let (_, dictionary) = of(values)[kind].clone();
             let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
@@ -592,8 +596,182 @@ fn a_filter_tells_dictionaries_of_one_column_number_apart() {
             let mut mask = full_mask(4);
             let mut columns = Vec::new();
             let view = batch.view_with(&mut columns);
-            evaluate_conjunction(&filters, &mut scratch, &view, &mut mask).unwrap();
+            filters.retain(&view, &mut mask).unwrap();
             assert_eq!(selected(&mask), kept, "kind {kind}, scope {scope}");
+        }
+    }
+}
+
+/// Tests run from the cheapest: a number's, a whole text's, then a LIKE's.
+#[test]
+fn a_like_is_compiled_last() {
+    let compare = |column, op, value| Predicate::Compare { column, op, value };
+    let specs = [
+        Predicate::Like {
+            column: 1,
+            pattern: "%a%".into(),
+            negated: false,
+        },
+        compare(1, CmpOp::NotEq, Literal::Text(String::new())),
+        compare(0, CmpOp::Gt, Literal::Int(1)),
+    ];
+    let compiled = compile(&specs, &[int_meta(), text_meta()]).unwrap();
+    let preds: Vec<&CompiledPredicate> = compiled.iter().map(|filter| &filter.pred).collect();
+    assert!(matches!(
+        preds[..],
+        [
+            CompiledPredicate::Int(_),
+            CompiledPredicate::Text(TextPred::Ne(_)),
+            CompiledPredicate::Text(TextPred::Like { .. }),
+        ]
+    ));
+}
+
+/// A batch whose column is not of the type its filter was compiled for breaks an invariant, plain
+/// or as dictionary ids, whichever the types.
+#[test]
+fn a_column_of_another_type_than_the_catalogs_is_a_bug() {
+    let equal = |value| Predicate::Compare {
+        column: 0,
+        op: CmpOp::Eq,
+        value,
+    };
+    let filters = [
+        (equal(Literal::Int(7)), int_meta()),
+        (equal(Literal::float(7.0)), float_meta()),
+        (equal(Literal::Text("7".into())), text_meta()),
+    ];
+    let dictionary = |entries| OwnedColumn::dict_id(0, vec![0], vec![1], entries);
+    let columns = [
+        vec![
+            OwnedColumn::i64(0, vec![7], vec![1]),
+            dictionary(DictEntries::int64(&[7])),
+        ],
+        vec![
+            OwnedColumn::f64(0, vec![7.0], vec![1]),
+            dictionary(DictEntries::double(&[7.0])),
+        ],
+        vec![
+            OwnedColumn::utf8(0, vec![0, 1], b"7".to_vec(), vec![1]),
+            dictionary(DictEntries::byte_arrays(&["7"])),
+        ],
+    ];
+    for (of_filter, (spec, meta)) in filters.into_iter().enumerate() {
+        let mut filter = Conjunction::new(compile(&[spec], &[meta]).unwrap());
+        for (of_column, column) in columns.iter().enumerate() {
+            for column in column {
+                let batch = OwnedWcolBatch::of_columns(vec![column.clone()]).unwrap();
+                let mut views = Vec::new();
+                let mut mask = full_mask(1);
+                let result = filter.retain(&batch.view_with(&mut views), &mut mask);
+                match of_filter == of_column {
+                    true => assert_eq!((result, mask), (Ok(()), vec![1])),
+                    false => assert_eq!(result.unwrap_err().class(), ErrorClass::Bug),
+                }
+            }
+        }
+    }
+}
+
+/// Masks of `rows` rows with about none, few, a quarter and all of them selected, on both sides
+/// of the edge between testing the selected rows and testing 32 at a time.
+fn masks(rows: usize) -> Vec<Vec<u32>> {
+    let keeping = |keep: &dyn Fn(usize) -> bool| {
+        let mut mask = full_mask(rows);
+        retain(&mut mask, keep);
+        mask
+    };
+    let edge = rows / 4;
+    vec![
+        keeping(&|_| false),
+        keeping(&|row| row % 16 == 5),
+        keeping(&|row| row < edge.saturating_sub(1)),
+        keeping(&|row| row < edge),
+        keeping(&|row| row >= rows - edge),
+        keeping(&|row| row % 3 != 0),
+        full_mask(rows),
+    ]
+}
+
+/// However many rows are selected, a predicate keeps those that pass it one by one: at every
+/// width, on dictionary ids, with NULLs, with rows that do not fill the last word, and from a row
+/// inside a word, as the scanner's pages start.
+#[test]
+fn a_predicate_keeps_the_same_rows_however_many_are_selected() {
+    let range = |lo, hi| IntPred::Range { lo, hi };
+    let preds = [
+        range(1, 1),
+        range(-3, 4),
+        range(i64::MIN, 0),
+        range(1, i64::MAX),
+        IntPred::NotEq(1),
+        IntPred::AnyValid,
+        IntPred::Never,
+        IntPred::In {
+            list: IntList::Small(vec![0, 4]),
+            negated: true,
+        },
+    ];
+    let filters = preds.map(|pred| {
+        let pred = CompiledPredicate::Int(pred);
+        [Filter { column: 0, pred }]
+    });
+    let entries = (-5i64..8).flat_map(i64::to_le_bytes).collect();
+    let entries = DictEntries::Int64(Arc::new(entries));
+    for rows in [1, 31, 32, 33, 100, 257] {
+        let small: Vec<i32> = (0..rows as i32).map(|row| row * 7 % 13 - 5).collect();
+        let wide: Vec<i64> = small.iter().map(|&v| i64::from(v)).collect();
+        let bools: Vec<u8> = (0..rows).map(|row| u8::from(row % 5 < 2)).collect();
+        let nulls: Vec<u8> = (0..rows).map(|row| u8::from(row % 7 != 3)).collect();
+        // A NULL row's id is past the entries.
+        let ids: Vec<u32> = (wide.iter().zip(&nulls))
+            .map(|(&v, &n)| if n == 0 { 99 } else { (v + 5) as u32 })
+            .collect();
+        let columns = [
+            IntValues::I64(&wide),
+            IntValues::I32(&small),
+            IntValues::Bools(&bools),
+        ];
+        for (filter, mask) in
+            (filters.iter()).flat_map(|f| masks(rows).into_iter().map(move |m| (f, m)))
+        {
+            let CompiledPredicate::Int(pred) = &filter[0].pred else {
+                unreachable!("every one is of integers")
+            };
+            let kept_of = |values: IntValues<'_>| -> Vec<usize> {
+                let passes = |&row: &usize| nulls[row] != 0 && pred.test(values.get(row));
+                selected(&mask).into_iter().filter(passes).collect()
+            };
+            for values in columns {
+                let mut kept = mask.clone();
+                let nulls = &nulls[..];
+                let column = WcolColumn::I64 {
+                    column: 0,
+                    values,
+                    nulls,
+                };
+                apply(filter, column, &mut kept);
+                assert_eq!(selected(&kept), kept_of(values), "{pred:?} on {values:?}");
+
+                let start = 13;
+                let mut kept = full_mask(start + rows);
+                retain_range(&mut kept, start, start + rows, |r| is_set(&mask, r - start));
+                retain_ints(&mut kept, start, values, nulls, pred);
+                let expected = (0..start).chain(kept_of(values).into_iter().map(|r| start + r));
+                assert!(
+                    selected(&kept).into_iter().eq(expected),
+                    "{pred:?} from {start}"
+                );
+            }
+            let mut kept = mask.clone();
+            let column = WcolColumn::DictId {
+                column: 0,
+                ids: &ids,
+                nulls: &nulls,
+                dictionary: DictRef::Shared(&entries),
+            };
+            apply(filter, column, &mut kept);
+            assert_eq!(selected(&kept), kept_of(columns[0]), "{pred:?} on ids");
         }
     }
 }

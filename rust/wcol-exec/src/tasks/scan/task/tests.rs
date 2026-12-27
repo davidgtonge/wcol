@@ -1,10 +1,12 @@
 use super::memory::fused_bytes;
 use super::*;
+use crate::program::row_id::{row_id, RowPosition};
 use crate::program::types::{AggExpr, AggKind, KeyOrder, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::output::{Combines, Kept, RowOutput};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
+use crate::tasks::scan::program::ingest::IngestGroup;
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use crate::tasks::scan::program::scanner::ScannerSettings;
 use crate::tasks::scan::program::{predicates_bytes, RowGroups, ScanInput};
@@ -21,7 +23,7 @@ use wcol_data::error::ErrorClass;
 use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
 use wcol_data::{IntValues, WcolBatch, WcolColumn};
-use wcol_predicate::{CmpOp, DictScratch, Filter, Literal, Predicate};
+use wcol_predicate::{CmpOp, Literal, Predicate, FILTER_BYTES};
 
 fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
     let source = ScanSource {
@@ -183,7 +185,7 @@ fn fused_scan_starts_with_zero_counters() {
 }
 
 #[test]
-fn fused_plus_residual_without_output_is_both() {
+fn fused_plus_residual_without_output_materializes() {
     let filter = vec![
         gt_zero(),
         Predicate::Compare {
@@ -194,7 +196,7 @@ fn fused_plus_residual_without_output_is_both() {
     ];
     let program = program(filter, count_by(Vec::new(), 1));
     let split = split_fusion(&program, &[0, 1, 2], None).unwrap();
-    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::Both);
+    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::Materialize);
     assert_eq!(split.fused.specs.len(), 1);
     assert_eq!(split.remaining.len(), 1);
 }
@@ -209,16 +211,16 @@ fn an_integer_list_fuses() {
     };
     let program = program(vec![listed], count_by(Vec::new(), 1));
     let split = split_fusion(&program, &[0, 1, 2], None).unwrap();
-    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterMask);
+    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterOnly);
     assert_eq!(split.fused.specs.len(), 1);
     assert!(split.remaining.is_empty());
 }
 
 #[test]
-fn fused_only_without_output_is_filter_mask() {
+fn fused_only_without_output_is_filter_only() {
     let program = program(vec![gt_zero()], count_by(Vec::new(), 1));
     let split = split_fusion(&program, &[0, 1, 2], None).unwrap();
-    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterMask);
+    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterOnly);
     assert!(split.remaining.is_empty());
 }
 
@@ -265,6 +267,38 @@ fn a_list_of_row_ids_is_the_rows_the_scanner_keeps() {
     assert_eq!((without.row_ids, without.remaining.len()), (None, 4));
 }
 
+#[test]
+fn row_ids_name_rows_of_the_scans_own_row_groups() {
+    let id = |source, row_group, row| {
+        let position = RowPosition {
+            source,
+            row_group,
+            row,
+        };
+        row_id(position).unwrap()
+    };
+    let at = |source, row_group| IngestGroup {
+        source,
+        row_group,
+        rows: 50,
+        chunks: Vec::new(),
+        deleted: Default::default(),
+    };
+    // The scan reads row groups 7 and 2 of object 1 and 7 of object 0, in that order.
+    let scanned = [at(1, 7), at(1, 2), at(0, 7)];
+    let ids = vec![
+        id(1, 2, 40),
+        id(1, 7, 3),
+        id(1, 2, 5),
+        id(0, 7, 1),
+        id(1, 3, 0),
+        id(1, 2, 40),
+        -1,
+    ];
+    assert_eq!(rows_named(ids, &scanned), [vec![3], vec![5, 40], vec![1]]);
+    assert_eq!(rows_named(vec![], &scanned), vec![Vec::<u64>::new(); 3]);
+}
+
 /// A predicate the scanner does not fuse runs on a filter of the task's, which holds the mask of
 /// the batch it filters, a byte for each entry of the dictionary it last tested, and an IN's
 /// compiled list: the scan's floor counts them, a quarter of the scanner's dictionary room for
@@ -281,7 +315,7 @@ fn a_scans_floor_holds_its_residual_filter() {
     let none = residual_floor(Vec::new(), Vec::new());
     let floor = |filter: Vec<Predicate>| residual_floor(filter, Vec::new()) - none;
     assert_eq!(floor(vec![gt_zero()]), fused_bytes(&[gt_zero()]));
-    let (test, filter) = (DICTIONARY_BYTES / 4 + TEST_BYTES, filter_bytes());
+    let (test, filter) = (DICTIONARY_BYTES / 4 + FILTER_BYTES, filter_bytes());
     let residual = test + filter + wcol_predicate::in_bytes(&values);
     let one = [listed.clone()];
     assert_eq!(floor(one.to_vec()), residual + predicates_bytes(&one));
@@ -291,7 +325,7 @@ fn a_scans_floor_holds_its_residual_filter() {
     // An OR's branches are filters of their own in a list of them. It has two masks, which come
     // to one a branch here.
     let or = [Predicate::Or(vec![vec![gt_zero()], vec![listed]])];
-    let own = filter + TEST_BYTES + size_of::<Vec<BatchFilter>>();
+    let own = filter + FILTER_BYTES + size_of::<Vec<BatchFilter>>();
     let held = own + (test + filter) + residual + predicates_bytes(&or);
     assert_eq!(floor(or.to_vec()), held);
 }
@@ -334,12 +368,9 @@ fn a_scans_floor_holds_a_mask_for_each_of_its_filters() {
     let late = residual_floor(vec![listed.clone(), computed], vec![five.clone()])
         - residual_floor(vec![listed], vec![five]);
     // The late predicate's copy holds no more than itself, as it compares with a number.
-    let test = DICTIONARY_BYTES / 4 + TEST_BYTES;
+    let test = DICTIONARY_BYTES / 4 + FILTER_BYTES;
     assert_eq!(late, test + filter_bytes() + size_of::<Predicate>());
 }
-
-/// What a batch filter holds of each predicate besides its dictionary's entries and its list.
-const TEST_BYTES: usize = size_of::<Filter>() + size_of::<DictScratch>();
 
 /// A task's filter of no predicates, with the mask of the fixture's batches.
 fn filter_bytes() -> usize {

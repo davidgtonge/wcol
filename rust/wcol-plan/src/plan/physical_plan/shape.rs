@@ -234,14 +234,9 @@ pub(super) fn metadata_answer(
     }
     let mut rows = 0u64;
     for object in &metadata.objects {
-        let mut seen = BTreeMap::<u32, u64>::new();
-        for chunk in &object.chunks {
-            seen.entry(chunk.row_group).or_insert(chunk.rows);
-        }
-        for (&row_group, count) in &seen {
-            let live = count - object.deleted(row_group).len() as u64;
-            rows = rows.checked_add(live).ok_or(PlaceError::Overflow)?;
-        }
+        let deleted: usize = object.deleted.iter().map(|rows| rows.len()).sum();
+        let live = object.rows - deleted as u64;
+        rows = rows.checked_add(live).ok_or(PlaceError::Overflow)?;
     }
     // A footer's bounds may be a deleted row's.
     let deletes = (metadata.objects.iter()).any(|object| !object.deleted.is_empty());

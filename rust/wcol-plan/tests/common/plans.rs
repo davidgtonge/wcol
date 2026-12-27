@@ -62,6 +62,7 @@ pub fn request(
         files: files.collect(),
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     })

@@ -15,4 +15,6 @@ models:
 
 seeds:
   wcol_shop:
-    +enabled: "{{ var('refused', false) }}"
+    +enabled: "{{ var('seeds', false) }}"
+    regions:
+      +column_types: { zip: varchar, rate: double }

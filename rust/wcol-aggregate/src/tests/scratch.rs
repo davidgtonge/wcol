@@ -60,10 +60,8 @@ fn scribble(r: &mut Reducer) {
         waiting.applied(rows);
         decoded.begin(0).unwrap();
     }
-    // A spill has it while it writes the groups in it.
-    if let Some(order) = &mut resident.order {
-        order.fill(u32::MAX);
-    }
+    // Empty while a spill has it.
+    resident.order.fill(u32::MAX);
     let (writes, reads) = match &r.phase {
         Phase::Spilling { then, .. } => (true, matches!(then, Then::Rebuild { .. })),
         Phase::Rebuilding { .. } => (false, true),

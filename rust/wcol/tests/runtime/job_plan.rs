@@ -40,8 +40,8 @@ use jobs::{
     same_answer, scan_programs_in, scan_tasks, table_answer, ten_picks, thread_counts, under_out,
     FileRun, BATCH_ROWS, NULLS,
 };
-use wcol::native_job::{run_job, Runner};
-use wcol_data::error::{ErrorClass, WcolError};
+use wcol::native_job::{run_job, run_job_on, Runner};
+use wcol_data::error::{ErrorClass, TooLarge, WcolError};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::stream_pool::{
     PoolPorts, ReadAt, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
@@ -171,6 +171,7 @@ fn late_request(file: &[u8], body: &str, nodes: u32) -> PlanRequest {
         files: vec![TableFile::Parquet(footer(file))],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     }

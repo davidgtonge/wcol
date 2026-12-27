@@ -33,6 +33,7 @@ The first query to need a part of a file fetches it, and the server keeps it in 
 
 - **What tells that a file changed** is its size, its `ETag` and its `Last-Modified` time: it is another file if any of them differs. A file replaced by another of the same size, with its time kept or within the same second, is not seen as new where the server's `ETag` goes by size and time too, as nginx's does. Answers may then mix the old file with the new one until the server is restarted. Give a new file a new name where that may happen.
 - **These requests go on when nobody asks anything**, about 520,000 a month for each file, and S3 bills them.
+- **A site that says nothing** holds up no request for another. A query of its files keeps its turn, though, until its time limit: as many of those as `--at-once` leave none for others.
 - **A site that cannot be reached for over 60 s** makes its tables fail with status 503, even where all that a query needs is in the cache, as they may have changed.
 
 ## The cache
@@ -97,6 +98,8 @@ Each can be a flag, or be set in the environment. A flag goes first.
 
 Heavy queries run in the background on half the cores, half as many at once, so that short ones stay fast beside them. If one person asks one query at a time, set `--at-once 1` and a large `--heavy`: each then has all the memory and cores.
 
+A second or two after the last heavy query, the server gives the memory that queries freed back to the system. Until then it is kept for the next one.
+
 ## In a container
 
 Build the image from the root of the repository. It is not published anywhere yet:
@@ -117,6 +120,7 @@ An image built on an ARM machine runs on ARM only (Graviton), and one built on x
 - **Health**: ECS and Kubernetes ignore the image's own health check, so give `GET /health` on port 8080 to the load balancer or the pod's probes. For a check that is a command, there is `/usr/local/bin/wcol-server --health`.
 - **No shell**: the image has none, nor a package manager. `kubectl debug` can bring one beside it.
 - **User**: it runs as user 10001, needs no privileges, and takes a read-only disk. Files it reads must be readable by that user.
+- **Open files**: each connection is one, and a busy server may need about 2,000. It raises its own limit to 10,240, or as far as the system lets it (`ulimit -H -n`), and says so at the start if that may be too few.
 - **Restarts**: it stops at once when told to, and the queries running then are lost.
 
 ## In front of Athena

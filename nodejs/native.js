@@ -67,20 +67,11 @@ function load() {
       'A Debian image such as node:24-slim has it.';
     throw unsupported(why, undefined);
   }
-  /** @type {unknown} */
-  let loaded;
   try {
-    loaded = createRequire(import.meta.url)(packageOf(platform));
+    return /** @type {Addon} */ (createRequire(import.meta.url)(packageOf(platform)));
   } catch (cause) {
     throw whyNot(platform, cause);
   }
-  // It looks at the CPU before it runs anything, and exports nothing where it cannot run.
-  const addon = /** @type {Addon | {}} */ (loaded);
-  if (!('start' in addon)) {
-    const why = 'WCOL needs a CPU with AVX2, BMI2 and FMA: Intel since 2013, AMD since 2015.';
-    throw unsupported(why, undefined);
-  }
-  return addon;
 }
 
 export const addon = load();

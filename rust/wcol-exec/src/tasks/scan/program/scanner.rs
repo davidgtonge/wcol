@@ -207,8 +207,7 @@ fn error_class(error: Error) -> ErrorClass {
         Error::OutOfMemory => ErrorClass::Retryable,
         Error::Unsupported { .. } => ErrorClass::Refused,
         Error::Column(ColumnError { problem, .. }) => match problem {
-            Problem::PageTooLarge(_)
-            | Problem::DictionaryTooLarge { .. }
+            Problem::Room(_)
             | Problem::HeaderTooLarge
             | Problem::ValueTooLong
             | Problem::Malformed(wcol_parquet::Malformed::Encoding(_)) => ErrorClass::Refused,
@@ -413,16 +412,14 @@ pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) ->
 /// The footer bounds a page only by its whole chunk, which holds many pages, and a dictionary
 /// by what its page on disk could decompress to, so neither waits for its bound. Where both do
 /// not fit, the read window first gives up buffers, as few as leave both their bounds: a
-/// smaller window only reads ahead less, where a page over its budget asks the host for the
-/// rest when it comes, and fails the scan if refused (`Problem::PageTooLarge`,
-/// `Problem::DictionaryTooLarge`), as a file of one page a chunk may at its bound. Where one
-/// buffer still leaves them short, the window keeps as many buffers as leave both what they
-/// likely need (`likely`), or one. The pages then get at most half the room, but leave the
-/// dictionaries their likely need; where the room holds less than both likely needs, the two
-/// share it in proportion to them. The
-/// dictionaries get what the pages leave, and the pages then what the dictionaries leave. An
-/// error if the scan needs `limit` before its pages and dictionaries, or the scanner cannot
-/// scan it.
+/// smaller window only reads ahead less, where a page over its budget asks the host for the rest
+/// when it comes, and fails the scan if refused (`NeedRoom`), as a file of one page a chunk may at
+/// its bound. Where one buffer still leaves them short, the window keeps as many buffers as leave
+/// both what they likely need (`likely`), or one. The pages then get at most half the room, but
+/// leave the dictionaries their likely need; where the room holds less than both likely needs, the
+/// two share it in proportion to them. The dictionaries get what the pages leave, and the pages
+/// then what the dictionaries leave. An error if the scan needs `limit` before its pages and
+/// dictionaries, or the scanner cannot scan it.
 ///
 /// The scan is charged a copy of its dictionaries only if it makes one (`dictionaries`), so a
 /// combine scan's dictionaries get the room a rows scan's copy takes.
@@ -492,16 +489,22 @@ pub fn size_scan(
     })
 }
 
-/// `bounds` with its dictionaries at what they likely need ([`likely`]) where that is less:
-/// the most a scan reserves for them. The footer bounds a dictionary by what its page could
-/// decompress to, three to ten times what ClickBench's dictionaries take, and a scan's
-/// computed columns charge their dictionaries again, so the bound took room from every
-/// reducer while it stayed empty. A dictionary past it, twice the size at which writers close a
-/// dictionary page, asks the host for the rest when it comes.
+/// `bounds` with its dictionaries at what they likely need ([`likely`]) where that is less, and
+/// its pages too where the footer gives no size of a chunk: the most a scan reserves for them. The
+/// footer bounds a dictionary by what its page could decompress to, three to ten times what
+/// ClickBench's dictionaries take, and a scan's computed columns charge their dictionaries again,
+/// so the bound took room from every reducer while it stayed empty. A dictionary past it, twice
+/// the size at which writers close a dictionary page, asks the host for the rest when it comes.
+/// Without a chunk's size the pages' bound is as loose, up to 2 GiB for ZSTD, and a larger page
+/// asks too.
 fn wanted(footer: &ScanFooter, bounds: ScannerSettings) -> Result<ScannerSettings, Unscannable> {
-    Ok(ScannerSettings {
-        dictionary_bytes: likely(footer, bounds)?.dictionary_bytes,
-        ..bounds
+    let likely = likely(footer, bounds)?;
+    Ok(match footer.footer.sizes_every_chunk() {
+        true => ScannerSettings {
+            dictionary_bytes: likely.dictionary_bytes,
+            ..bounds
+        },
+        false => likely,
     })
 }
 

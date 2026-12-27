@@ -267,7 +267,8 @@ pub(crate) fn node_programs(
         .into_iter()
         .chain(plan.computed.iter().cloned())
         .collect();
-    // Uncompressed bytes are the decode work; compressed sizes hide dense string columns. Found
+    // Uncompressed bytes are the decode work; compressed sizes hide dense string columns, so they
+    // weigh only a chunk whose footer gives no other. Found
     // by search, as a footer's chunks are in row group and leaf order: only the scanned chunks
     // are looked up, where a map of every chunk took most of a small query's plan.
     let scans = node_scans(&plan.scans, &|source, row_group, leaf| {
@@ -277,14 +278,12 @@ pub(crate) fn node_programs(
         footer
             .chunks
             .binary_search_by_key(&(row_group, leaf), |chunk| (chunk.row_group, chunk.leaf))
-            .map_or(0, |at| footer.chunks[at].pages.uncompressed)
+            .map_or(0, |at| footer.chunks[at].pages.weight())
     })?;
-    let memory = match plan.shape {
-        Shape::Parts { .. } => config.row_scan_memory(),
-        _ => config
-            .scans_memory
-            .map(|memory| memory / scans.len().max(1)),
-    };
+    let memory = config.memory.map(|memory| match plan.shape {
+        Shape::Parts { .. } => memory.row_scan(),
+        _ => memory.scans / scans.len().max(1),
+    });
     scans
         .into_iter()
         .map(|scan| {
@@ -364,7 +363,7 @@ mod tests {
             codec: 0,
             length: 1,
             dict_encoded: false,
-            uncompressed: 1,
+            uncompressed: std::num::NonZeroU64::new(1),
             encodings: None,
             dictionary_bytes: None,
             int_range: None,

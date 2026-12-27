@@ -15,6 +15,11 @@ fn estimated_requests_follow_coalescing() {
     );
     // 5 MiB chunk: split at the 2 MiB request cap.
     assert_eq!(estimated_requests(&[read_at(0, 5 << 20)]), 3);
+    // The last of its pieces, 1 MiB, and a chunk just after it: one request, as they are read.
+    assert_eq!(
+        estimated_requests(&[read_at(0, 5 << 20), read_at(5 << 20, 1000)]),
+        3
+    );
     assert_eq!(estimated_requests(&[]), 0);
 }
 
@@ -138,12 +143,12 @@ fn a_memory_budget_bounds_the_reducers_and_shares_the_scans_part() {
     // 256 MiB holds sixteen 16 MiB tables; the scans' floors may take 160 MiB of it.
     let small = within(256 << 20);
     assert_eq!(small.hash_aggregate.max_reducers, 16);
-    assert_eq!(small.scans_memory, Some(160 << 20));
-    assert_eq!(small.memory, Some(256 << 20));
+    let held = |graph, scans| Some(GraphMemory { graph, scans });
+    assert_eq!(small.memory, held(256 << 20, 160 << 20));
     // A few GiB leave the reducers as the stream limit has them.
     let large = within(12 << 30);
     assert_eq!(large.hash_aggregate.max_reducers, 128);
-    assert_eq!(large.scans_memory, Some((12 << 30) / 8 * 5));
+    assert_eq!(large.memory, held(12 << 30, (12 << 30) / 8 * 5));
     // Less than one table's memory still plans one reducer.
     assert_eq!(within(1 << 20).hash_aggregate.max_reducers, 1);
     // A shard's sink holds a row group, about 85 MiB: the 3/8 the scans leave of 1 GiB hold

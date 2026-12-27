@@ -11,7 +11,6 @@ use std::time::Duration;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::query::{Batch, Column, Planned, Query};
-use wcol_host::alloc_track;
 use wcol_host::run_native::Threads;
 
 /// What is said of a query that panicked, in place of the query's own error.
@@ -57,26 +56,24 @@ impl Asked {
         stop: Arc<AtomicBool>,
         make: impl Fn(&[Column], Batch) -> WcolResult<T> + Send + Sync + 'static,
     ) -> WcolResult<Answer<T>> {
-        // Each worker may have one batch wait for the reader, and another in its hands.
-        let (to, batches) = sync_channel(threads.workers.max(1));
         let (tell, told) = sync_channel(1);
         let stopped = Arc::clone(&stop);
         let run = move || {
-            alloc_track::init_thread();
             let (query, first) = match &self {
                 Self::Query(query) => (query, None),
                 Self::Planned(planned) => (&planned.query, Some(&planned.first)),
             };
-            query.rows_from(first, threads, &stopped, |columns| {
+            query.rows_from(first, threads, &stopped, |columns, ahead| {
                 let gone = || WcolError::from("an answer's reader is gone");
-                tell.send(columns.clone()).map_err(|_| gone())?;
+                let (to, batches) = sync_channel(ahead);
+                tell.send((columns.clone(), batches)).map_err(|_| gone())?;
                 Ok(move |batch| to.send(make(&columns, batch)?).map_err(|_| gone()))
             })
         };
         let thread = Builder::new().name("wcol query".into()).spawn(run);
         let query = thread.map_err(|err| WcolError::new(ErrorClass::Retryable, err.to_string()))?;
         match told.recv() {
-            Ok(columns) => Ok(Answer {
+            Ok((columns, batches)) => Ok(Answer {
                 columns,
                 running: Some(Running {
                     batches,
@@ -91,8 +88,8 @@ impl Asked {
     }
 }
 
-/// A query's answer, at most two batches a worker made ahead of its reader. An error is its last
-/// item. Dropped early, it stops the query, and waits until its threads and files are gone.
+/// A query's answer, made as far ahead of its reader as its memory has room for. An error is its
+/// last item. Dropped early, it stops the query, and waits until its threads and files are gone.
 pub struct Answer<T = Batch> {
     columns: Vec<Column>,
     /// `None` once the query has ended.

@@ -2,15 +2,14 @@
 
 use super::tables::job_tables;
 use super::{next_graph, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
-use crate::plan::distributed::workers_for_target_file;
 use crate::plan::execution_graph::{
     attach_output_plan, parquet_export_shard_task_ids, ExecutionPlan, RootOutputKind,
 };
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::job::{ExportTo, JobRequest};
 use crate::plan::output_plan::{
-    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, OutputDestination,
-    OutputFinalizer, OutputLayout, OutputPlan,
+    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, workers_for_target_file,
+    OutputDestination, OutputFinalizer, OutputLayout, OutputPlan,
 };
 use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
@@ -44,7 +43,7 @@ pub(super) fn plan_export(
     };
     let destination = Destination::of(to, layout, host.append.as_ref())?;
     let batch_rows = host.batch_rows;
-    let mut sources = job_tables(request, &host.files, &host.iceberg)?;
+    let mut sources = job_tables(host)?;
     let sql = export_sql(sql, &request.sources()[0].table);
     // A top-k a JSON answer reads late is exported from the same two graphs. A
     // partitioned export of a top-k is refused below, as one pass refuses it.
@@ -256,7 +255,7 @@ fn export_format(rows: u32, partitioned: bool, config: &PhysicalPlannerConfig) -
             ..plain
         },
         CrossSlot::Thread => {
-            let share = config.memory.unwrap_or(usize::MAX) / 8;
+            let share = config.memory.map_or(usize::MAX, |memory| memory.graph) / 8;
             let row_group_bytes = share.clamp(2 << 20, 16 << 20) as u32;
             ExportFormat {
                 row_group_rows: rows,

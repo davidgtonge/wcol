@@ -1,6 +1,7 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
 use std::borrow::Cow;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use wcol_data::catalog::{PhysicalType, TimeUnit};
 use wcol_exec::program::compute::{
@@ -19,14 +20,21 @@ pub struct ChunkMeta {
     pub dictionary_in_span: bool,
     /// Parquet compression codec of the column chunk (a decoder input).
     pub codec: i32,
-    /// Its pages' bytes once decompressed, headers included.
-    pub uncompressed: u64,
+    /// Its pages' bytes once decompressed ([`wcol_parquet::footer_plan::Chunk::uncompressed`]).
+    pub uncompressed: Option<NonZeroU64>,
     /// The encodings its data pages may use ([`wcol_parquet::footer_plan::Chunk::encodings`]).
     pub encodings: Option<u64>,
     /// Its dictionary page's bytes on disk ([`wcol_parquet::footer_plan::Chunk::dictionary_bytes`]).
     pub dictionary_bytes: Option<u64>,
     /// Footer integer `(min, max)` of the chunk's non-null values (see [`int_range`]).
     pub int_range: Option<(i64, i64)>,
+}
+
+impl ChunkMeta {
+    /// As [`wcol_parquet::footer::Chunk::weight`].
+    pub fn weight(&self) -> u64 {
+        self.uncompressed.map_or(self.length, NonZeroU64::get)
+    }
 }
 
 /// A chunk's integer bounds, read as signed, as the scanner widens INT32 and INT64: `None`
@@ -41,12 +49,26 @@ pub(crate) fn int_range(min: Option<i64>, max: Option<i64>) -> Option<(i64, i64)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParquetObject {
     pub object_id: String,
+    /// Those its table has deleted among them.
+    pub rows: u64,
     pub chunks: Vec<ChunkMeta>,
     /// [`wcol_parquet::Plan::deleted`].
     pub deleted: Vec<Arc<[u32]>>,
 }
 
 impl ParquetObject {
+    /// One of `chunks`, in a footer's order, whose table has deleted none of its rows.
+    #[cfg(test)]
+    pub(crate) fn of_chunks(object_id: impl Into<String>, chunks: Vec<ChunkMeta>) -> Self {
+        let groups = chunks.chunk_by(|a, b| a.row_group == b.row_group);
+        Self {
+            object_id: object_id.into(),
+            rows: groups.map(|group| group[0].rows).sum(),
+            chunks,
+            deleted: Vec::new(),
+        }
+    }
+
     /// The rows of `row_group` its table has deleted.
     pub fn deleted(&self, row_group: u32) -> Arc<[u32]> {
         let deleted = self.deleted.get(row_group as usize);
@@ -439,6 +461,7 @@ impl ParquetMetadataCatalog {
                 .iter()
                 .map(|(object_id, footer)| ParquetObject {
                     object_id: object_id.to_string(),
+                    rows: footer.rows,
                     chunks: footer
                         .chunks
                         .iter()

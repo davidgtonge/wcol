@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use wcol_data::catalog::PhysicalType;
 
 use support::{mib, Sizing, READ_BYTES, WINDOW};
-use wcol_parquet::{bytes_for, Config, Scanner};
+use wcol_parquet::{bytes_for, Config, Fusion, Scanner};
 
 struct Tracking;
 
@@ -79,7 +79,8 @@ fn time_scan(
     for _ in 0..RUNS {
         // The scanner owns its footer and settings, which `bytes_for` does not count.
         let (owned, settings) = (footer.clone(), config.clone());
-        let (mut scanner, built) = peak_of(|| Scanner::new(owned, settings).unwrap());
+        let (mut scanner, built) =
+            peak_of(|| Scanner::new(owned, settings, Fusion::default()).unwrap());
         assert_eq!(built, expected, "new allocates bytes_for");
         let ((time, scanned), held) = peak_of(|| {
             let start = Instant::now();

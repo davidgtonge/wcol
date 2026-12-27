@@ -1,17 +1,16 @@
 //! Evaluate compiled filters on a batch's columns.
 
 use wcol_data::error::WcolResult;
-use wcol_data::mask::is_zero;
-use wcol_data::{
-    utf8_span, DictionaryId, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn,
-};
+use wcol_data::mask::{count, is_zero};
+use wcol_data::{utf8_span, DictionaryId, EntryKind, FloatValues, WcolBatch, WcolColumn};
 
 use crate::float::FloatPred;
-use crate::integer::IntPred;
+use crate::integer::{retain_few_ints, retain_ints, IntPred};
 use crate::mask;
 use crate::text::{retain_slices, test_bytes, TextPred};
 
-/// Immutable compiled predicate on one column.
+/// A predicate on one column, compiled for the column's type. It keeps nothing of the batches it
+/// tests: a [`Conjunction`] does.
 #[derive(Clone, Debug)]
 pub struct Filter {
     pub column: u32,
@@ -30,52 +29,83 @@ pub enum CompiledPredicate {
     NotNull,
 }
 
+/// Filters that must all hold, each with what it found of its column's dictionary.
+pub struct Conjunction {
+    tests: Vec<Test>,
+}
+
+struct Test {
+    column: u32,
+    kernel: Kernel,
+}
+
+/// A [`CompiledPredicate`] with the entries it has tested: a test of numbers takes a dictionary
+/// whole, and a test of texts, which costs more, only the entries that rows have.
+enum Kernel {
+    Int(IntPred, Tested<bool>),
+    Float(FloatPred, Tested<bool>),
+    Text(TextPred, Tested<Option<bool>>),
+    Null,
+    NotNull,
+}
+
+/// What a [`Conjunction`] holds of each filter at its most, besides a list's values and the
+/// dictionary's entries: the filter, and the test made of it.
+pub const FILTER_BYTES: usize = size_of::<Filter>() + size_of::<Test>();
+
 /// What a test found of each entry of one dictionary, kept while batches have it: whether the
 /// entry passes (`bool`), or, tested as a row first has it, `None` until one does. A byte for
 /// each entry of the largest dictionary it has seen, no more: what a floor counts for it.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Tested<T> {
     dictionary: Option<DictionaryId>,
     entries: Vec<T>,
 }
 
-/// Caller-owned dictionary acceptance of one [`Filter`]: a test of numbers takes a dictionary
-/// whole, and a test of texts, which costs more, only the entries that rows have.
-#[derive(Clone, Debug, Default)]
-pub struct DictScratch {
-    numbers: Tested<bool>,
-    texts: Tested<Option<bool>>,
-}
-
-impl Filter {
-    pub fn column(&self) -> u32 {
-        self.column
+impl Conjunction {
+    pub fn new(filters: Vec<Filter>) -> Self {
+        let tests = filters.into_iter().map(|Filter { column, pred }| {
+            let kernel = match pred {
+                CompiledPredicate::Int(pred) => Kernel::Int(pred, Tested::default()),
+                CompiledPredicate::Float(pred) => Kernel::Float(pred, Tested::default()),
+                CompiledPredicate::Text(pred) => Kernel::Text(pred, Tested::default()),
+                CompiledPredicate::Null => Kernel::Null,
+                CompiledPredicate::NotNull => Kernel::NotNull,
+            };
+            Test { column, kernel }
+        });
+        Self {
+            tests: tests.collect(),
+        }
     }
 
-    /// Clear the rows of `mask` whose value in this filter's column of `batch` fails.
-    fn retain(
-        &self,
-        scratch: &mut DictScratch,
-        batch: &WcolBatch<'_>,
-        mask: &mut [u32],
-    ) -> WcolResult<()> {
-        match &self.pred {
-            CompiledPredicate::Int(pred) => {
-                retain_int(pred, &mut scratch.numbers, batch, self.column, mask)
+    /// Clear the rows of `mask` that a filter does not hold on, each on its column of `batch` (by
+    /// catalog id). Each one tests only rows that are still selected.
+    pub fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> WcolResult<()> {
+        for test in &mut self.tests {
+            if is_zero(mask) {
+                break;
             }
-            CompiledPredicate::Float(pred) => {
-                retain_float(pred, &mut scratch.numbers, batch, self.column, mask)
-            }
-            CompiledPredicate::Text(pred) => {
-                retain_text(pred, &mut scratch.texts, batch, self.column, mask)
-            }
-            CompiledPredicate::Null => {
-                let nulls = column_of(batch, self.column)?.nulls();
+            test.retain(batch, mask)?;
+        }
+        Ok(())
+    }
+}
+
+impl Test {
+    fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> WcolResult<()> {
+        let column = self.column;
+        match &mut self.kernel {
+            Kernel::Int(pred, tested) => retain_int(pred, tested, batch, column, mask),
+            Kernel::Float(pred, tested) => retain_float(pred, tested, batch, column, mask),
+            Kernel::Text(pred, tested) => retain_text(pred, tested, batch, column, mask),
+            Kernel::Null => {
+                let nulls = column_of(batch, column)?.nulls();
                 mask::retain(mask, |row| nulls[row] == 0);
                 Ok(())
             }
-            CompiledPredicate::NotNull => {
-                let nulls = column_of(batch, self.column)?.nulls();
+            Kernel::NotNull => {
+                let nulls = column_of(batch, column)?.nulls();
                 mask::retain(mask, |row| nulls[row] != 0);
                 Ok(())
             }
@@ -107,54 +137,55 @@ impl<T> Tested<T> {
     }
 }
 
-pub fn scratch_for(filters: &[Filter]) -> Vec<DictScratch> {
-    vec![DictScratch::default(); filters.len()]
-}
-
-/// AND the predicates onto `mask`, each on its column of `batch` (by catalog id). Each one
-/// tests only rows that are still selected.
-pub fn evaluate_conjunction(
-    filters: &[Filter],
-    scratch: &mut [DictScratch],
-    batch: &WcolBatch<'_>,
-    mask: &mut [u32],
-) -> WcolResult<()> {
-    if scratch.len() < filters.len() {
-        return Err("filter scratch shorter than filters".into());
-    }
-    for (filter, scratch) in filters.iter().zip(scratch.iter_mut()) {
-        if is_zero(mask) {
-            break;
-        }
-        filter.retain(scratch, batch, mask)?;
-    }
-    Ok(())
-}
-
 fn column_of<'a>(batch: &WcolBatch<'a>, column: u32) -> Result<WcolColumn<'a>, &'static str> {
     (batch.columns.iter().copied())
         .find(|col| col.column() == column)
         .ok_or("filter column was not decoded")
 }
 
-/// Clear the rows of `mask` whose value of `values`, widened to `W`, fails `test`, or that
-/// `nulls` says are NULL. Generic over the width, so each width's loop is its own.
-fn retain_values<T: Copy + Into<W>, W>(
+/// A filter is compiled for its column's type in the catalog, which every batch's column has: one
+/// that has not is a broken invariant, as a bare message is classed.
+const OTHER_TYPE: &str = "a filter's column is not of the type the catalog gives it";
+
+/// Clear the rows of `mask` whose value of `values` fails `pred`, or that `nulls` says are NULL.
+/// Generic over the width, so each width's loop is its own.
+fn retain_floats<T: Copy + Into<f64>>(
     mask: &mut [u32],
     values: &[T],
     nulls: &[u8],
-    test: impl Fn(W) -> bool,
+    pred: &FloatPred,
 ) {
     mask::retain(mask, |row| {
-        let pass = test(values[row].into());
+        let pass = pred.test(values[row].into());
         nulls[row] != 0 && pass
     });
+}
+
+/// Whether under a quarter of the `rows` are selected, so that testing those alone beats testing
+/// all of them 32 at a time. On an M-series Mac (2026-12-27), of 32 rows a range broke even at 4
+/// selected by time and 9 by instructions, dictionary ids at 10 and 16: with 2 selected, 32 at a
+/// time took 1.8 and 4 times as long, and with all, a quarter as long for a range. The scanner
+/// does not ask: its rows are mostly all selected, and counting them costs its `=` on an id 0.1%.
+fn few_left(mask: &[u32], rows: usize) -> bool {
+    count(mask) < rows as u64 / 4
 }
 
 /// Clear the rows of `mask` whose dictionary entry `accepted` does not hold, or that `nulls`
 /// says are NULL: a NULL row's id may be any the scanner left.
 fn retain_ids(mask: &mut [u32], ids: &[u32], nulls: &[u8], accepted: &[bool]) {
-    mask::retain(mask, |row| nulls[row] != 0 && accepted[ids[row] as usize]);
+    if few_left(mask, ids.len()) {
+        return mask::retain(mask, |row| nulls[row] != 0 && accepted[ids[row] as usize]);
+    }
+    // `accepted_word` drops a row whose id is past the entries, and only a NULL's may be.
+    debug_assert!(
+        (ids.iter().zip(nulls)).all(|(&id, &n)| n == 0 || (id as usize) < accepted.len()),
+        "a row that is not NULL has an id past its dictionary's entries"
+    );
+    for (block, (ids, nulls)) in ids.chunks(32).zip(nulls.chunks(32)).enumerate() {
+        let valued = mask::filter_word(nulls, |n| n != 0);
+        let passed = mask::accepted_word(ids, accepted) & valued;
+        mask::and_bits(mask, block * 32, passed, ids.len() as u32);
+    }
 }
 
 /// Not inlined, nor is [`retain_float`]: their loops over the rows are to have the registers to
@@ -168,17 +199,10 @@ fn retain_int(
     mask: &mut [u32],
 ) -> WcolResult<()> {
     match column_of(batch, column)? {
-        WcolColumn::I64 { values, nulls, .. } => {
-            let test = |v: i64| pred.test(v);
-            match values {
-                IntValues::I64(v) => retain_values(mask, v, nulls, test),
-                IntValues::I32(v) => retain_values(mask, v, nulls, test),
-                IntValues::Bools(v) => {
-                    let passes = [test(0), test(1)];
-                    retain_values(mask, v, nulls, |b: u8| passes[usize::from(b != 0)])
-                }
-            }
-        }
+        WcolColumn::I64 { values, nulls, .. } => match few_left(mask, values.len()) {
+            true => retain_few_ints(mask, values, nulls, pred),
+            false => retain_ints(mask, 0, values, nulls, pred),
+        },
         WcolColumn::DictId {
             ids,
             nulls,
@@ -187,14 +211,13 @@ fn retain_int(
         } => {
             let entries = dictionary.as_entries();
             if entries.kind() != EntryKind::Int {
-                return Err("integer filter on a non-integer column".into());
+                return Err(OTHER_TYPE.into());
             }
             let passes = (0..entries.len()).map(|id| entries.int(id).is_some_and(|v| pred.test(v)));
             let accepted = tested.of(batch.dictionary_id(column, dictionary), passes);
             retain_ids(mask, ids, nulls, accepted);
         }
-        WcolColumn::F64 { .. } => return Err("integer filter on float column".into()),
-        WcolColumn::Utf8 { .. } => return Err("integer filter on string column".into()),
+        WcolColumn::F64 { .. } | WcolColumn::Utf8 { .. } => return Err(OTHER_TYPE.into()),
     }
     Ok(())
 }
@@ -208,13 +231,10 @@ fn retain_float(
     mask: &mut [u32],
 ) -> WcolResult<()> {
     match column_of(batch, column)? {
-        WcolColumn::F64 { values, nulls, .. } => {
-            let test = |v: f64| pred.test(v);
-            match values {
-                FloatValues::F64(v) => retain_values(mask, v, nulls, test),
-                FloatValues::F32(v) => retain_values(mask, v, nulls, test),
-            }
-        }
+        WcolColumn::F64 { values, nulls, .. } => match values {
+            FloatValues::F64(v) => retain_floats(mask, v, nulls, pred),
+            FloatValues::F32(v) => retain_floats(mask, v, nulls, pred),
+        },
         WcolColumn::DictId {
             ids,
             nulls,
@@ -223,16 +243,14 @@ fn retain_float(
         } => {
             let entries = dictionary.as_entries();
             if entries.kind() != EntryKind::Float {
-                return Err("float filter on a non-float column".into());
+                return Err(OTHER_TYPE.into());
             }
             let passes =
                 (0..entries.len()).map(|id| entries.float(id).is_some_and(|v| pred.test(v)));
             let accepted = tested.of(batch.dictionary_id(column, dictionary), passes);
             retain_ids(mask, ids, nulls, accepted);
         }
-        WcolColumn::I64 { .. } | WcolColumn::Utf8 { .. } => {
-            return Err("float filter on a non-float column".into());
-        }
+        WcolColumn::I64 { .. } | WcolColumn::Utf8 { .. } => return Err(OTHER_TYPE.into()),
     }
     Ok(())
 }
@@ -291,11 +309,11 @@ pub fn retain_text_by(
         ..
     } = col
     else {
-        return Err("string filter on numeric column".into());
+        return Err(OTHER_TYPE.into());
     };
     let entries = dictionary.as_entries();
     if entries.kind() != EntryKind::Bytes {
-        return Err("string filter on numeric column".into());
+        return Err(OTHER_TYPE.into());
     }
     let untested = std::iter::repeat_n(None, entries.len());
     let tested = tested.of(batch.dictionary_id(column, dictionary), untested);
@@ -320,6 +338,19 @@ fn first_tested(text: Option<&[u8]>, test: &mut impl FnMut(&[u8]) -> bool) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::mask::full_mask;
+
+    /// The edge is a quarter of the rows, those of a last word that is not whole among them.
+    #[test]
+    fn few_are_left_below_a_quarter_of_the_rows() {
+        for n in [32, 40, 100, 8192] {
+            for (selected, few) in [(0, true), (n / 4 - 1, true), (n / 4, false), (n, false)] {
+                let mut mask = full_mask(n);
+                mask::retain(&mut mask, |row| row < selected);
+                assert_eq!(few_left(&mask, n), few, "{selected} of {n}");
+            }
+        }
+    }
 
     /// A table filled for a larger dictionary than the last holds its entries, not twice the
     /// last's: a floor counts a byte for each entry of the largest dictionary.

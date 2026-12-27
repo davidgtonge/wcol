@@ -96,7 +96,13 @@ function namespace<T>(make: (name: string) => T) {
   };
 }
 
-let nextPort = 20_000 + Math.floor(Math.random() * 20_000);
+let nextPort = 20_000 + Math.floor(Math.random() * 10_000);
+
+/**
+ * A port for the next native reducer. Below 32768, where Linux takes the ports of outgoing
+ * connections from: this process has many open, and a reducer cannot listen on one's port.
+ */
+export const reducerPort = () => nextPort++;
 
 /** Containers that run the native reducer as a local process; `stop` ends every one. */
 export function nativeContainers(spillRoot: string) {
@@ -111,7 +117,7 @@ export function nativeContainers(spillRoot: string) {
         return child !== undefined && child.exitCode === null && child.signalCode === null;
       },
       start() {
-        const port = nextPort++;
+        const port = reducerPort();
         base = `http://127.0.0.1:${port}`;
         const spillDir = fs.mkdtempSync(path.join(spillRoot, "reducer-"));
         const started = spawn(reducerBin, [], { env: { ...process.env, PORT: String(port), TMPDIR: spillDir }, stdio: "inherit" });

@@ -5,6 +5,7 @@
 //! here every worker copies.
 
 use std::fs::File;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
@@ -14,8 +15,9 @@ use wcol_parquet::{footer_plan::Chunk, Plan};
 use wcol_plan::plan::{chunk_stats, concat_program};
 
 use crate::footer::{footer, footer_counts, FooterCounts};
+use crate::native_job::Runner;
 use wcol_host::file_at::{read_exact_at, storage_failed, write_all_at};
-use wcol_host::run_native::Executor;
+use wcol_host::run_native::{Executor, NativeError};
 
 /// Where a file's pages start: after its magic, `PAR1`.
 const PAGES_START: u64 = 4;
@@ -32,19 +34,20 @@ struct Run {
     len: u64,
 }
 
-/// Put the rows of `parts` after those of `file`, on as many threads as `executor` has workers,
-/// within `budget` bytes. Copying holds less than the tasks that wrote the parts did.
-pub(super) fn join(file: &File, parts: &[File], executor: Executor, budget: u64) -> WcolResult<()> {
+/// Put the rows of `parts` after those of `file`, on as many threads as `on` has workers, within
+/// its memory and until its stop is set. Copying holds less than the tasks that wrote the parts did.
+pub(super) fn join(file: &File, parts: &[File], on: &Runner) -> WcolResult<()> {
     let files = || std::iter::once(file).chain(parts);
     let counts = (files().map(footer_counts)).collect::<WcolResult<Vec<_>>>()?;
     if counts[1..].iter().all(|part| part.chunks == 0) {
         return Ok(());
     }
     let takes = joining_bytes(&counts);
-    if takes > budget {
+    if takes > on.memory {
         let why = format!(
             "joining the export's parts takes {takes} bytes for their footers, over the host's \
-             budget of {budget}"
+             budget of {}",
+            on.memory
         );
         return Err(WcolError::new(ErrorClass::Refused, why));
     }
@@ -57,11 +60,15 @@ pub(super) fn join(file: &File, parts: &[File], executor: Executor, budget: u64)
     let copied = || runs.iter().filter(|run| run.input > 0);
     let to_copy: u64 = copied().map(piece_count).sum();
     let pieces = Mutex::new(copied().flat_map(pieces));
-    let workers = match executor {
+    let workers = match on.executor {
         Executor::Single(_) => 1,
         Executor::Threads(threads) => threads.workers as u64,
     };
-    let next = || pieces.lock().unwrap_or_else(PoisonError::into_inner).next();
+    let stopped = || on.stop.load(Ordering::Relaxed);
+    let next = || match stopped() {
+        true => None,
+        false => pieces.lock().unwrap_or_else(PoisonError::into_inner).next(),
+    };
     let copy = || {
         let mut held = vec![0; COPY_BYTES as usize];
         while let Some(piece) = next() {
@@ -80,6 +87,9 @@ pub(super) fn join(file: &File, parts: &[File], executor: Executor, budget: u64)
         let mut ends = others.into_iter().map(|other| other.join());
         ends.try_for_each(|end| end.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
     });
+    if stopped() {
+        return Err(NativeError::Cancelled.into());
+    }
     let written = copied.and_then(|()| {
         let mut at = end;
         for piece in footer {
@@ -168,6 +178,8 @@ fn pieces(run: &Run) -> impl Iterator<Item = Run> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use wcol_host::file_at::temp_file;
     use wcol_host::run_native::{run_native, Order, Source, Threads};
     use wcol_plan::plan::job::PlannerHints;
@@ -203,6 +215,7 @@ mod tests {
             files: vec![TableFile::Parquet(footer(&source).unwrap())],
             iceberg: Vec::new(),
             append: None,
+            statistics: Vec::new(),
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -219,8 +232,8 @@ mod tests {
     #[test]
     #[ignore = "where threads start, as they do here, it fails"]
     fn a_join_without_threads() {
-        let joined =
-            |parts: &[File]| join(&part(), parts, Executor::Threads(Threads::new(8)), u64::MAX);
+        let on = Runner::new(&[], Threads::new(8).into());
+        let joined = |parts: &[File]| join(&part(), parts, &on);
         // One piece, which takes no thread but this.
         assert_eq!(joined(&[part()]), Ok(()));
         let why = joined(&[part(), part()]).unwrap_err();
@@ -245,10 +258,23 @@ mod tests {
 
     #[test]
     fn a_join_past_its_budget_is_refused() {
-        let executor = Executor::Single(Order::Tiers);
-        let refused = join(&open(), &[open()], executor, 1).unwrap_err();
+        let on = Runner {
+            memory: 1,
+            ..Runner::new(&[], Order::Tiers.into())
+        };
+        let refused = join(&open(), &[open()], &on).unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused);
         assert!(refused.to_string().ends_with("budget of 1"), "{refused}");
+    }
+
+    #[test]
+    fn a_join_ends_once_it_is_stopped() {
+        let on = Runner {
+            stop: &AtomicBool::new(true),
+            ..Runner::new(&[], Threads::new(2).into())
+        };
+        let stopped = join(&part(), &[part(), part()], &on);
+        assert_eq!(stopped, Err(NativeError::Cancelled.into()));
     }
 
     #[test]

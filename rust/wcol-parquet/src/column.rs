@@ -54,14 +54,8 @@ pub struct ColumnError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Problem {
     Malformed(Malformed),
-    /// A page that does not fit the page arena beside the other columns' pages.
-    PageTooLarge(TooLarge),
-    /// A dictionary that `needs` more than the dictionary budget's `free` bytes left in this
-    /// row group: the larger of its decompressed page and 4 bytes an entry.
-    DictionaryTooLarge {
-        needs: usize,
-        free: usize,
-    },
+    /// The scan has less room than the page takes, which its host may give it.
+    Room(Shortage),
     /// A page header longer than the header buffer.
     HeaderTooLarge,
     /// A single value larger than the column's whole string region: its share of the scan's
@@ -84,20 +78,7 @@ impl std::fmt::Display for Problem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Malformed(malformed) => return malformed.fmt(f),
-            Self::PageTooLarge(TooLarge { page, held, arena }) => {
-                return write!(
-                    f,
-                    "it needs {page} bytes, and the scan has {arena} for pages, {held} of \
-                     them in use"
-                )
-            }
-            Self::DictionaryTooLarge { needs, free } => {
-                return write!(
-                    f,
-                    "the dictionary needs {needs} bytes, and the scan has {free} left for \
-                     dictionaries"
-                )
-            }
+            Self::Room(shortage) => return shortage.fmt(f),
             Self::HeaderTooLarge => "its header is longer than the scan has room for",
             Self::ValueTooLong => "a single value is longer than the scan has room for",
             Self::UndeclaredIds => {
@@ -107,6 +88,31 @@ impl std::fmt::Display for Problem {
             Self::Bytes => "there is more data after the column's last row",
             Self::DictionaryOrder => "it is a dictionary page after other pages, not the first",
         })
+    }
+}
+
+/// What a scan has too little room for: what [`Scanner::grow`](crate::Scanner::grow) grows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortage {
+    /// A page that does not fit the page arena beside the other columns' pages.
+    Page(TooLarge),
+    /// A dictionary that `needs` more than the dictionary budget's `free` bytes left in this
+    /// row group: the larger of its decompressed page and 4 bytes an entry.
+    Dictionary { needs: usize, free: usize },
+}
+
+impl std::fmt::Display for Shortage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Page(TooLarge { page, held, arena }) => write!(
+                f,
+                "it needs {page} bytes, and the scan has {arena} for pages, {held} of them in use"
+            ),
+            Self::Dictionary { needs, free } => write!(
+                f,
+                "the dictionary needs {needs} bytes, and the scan has {free} left for dictionaries"
+            ),
+        }
     }
 }
 

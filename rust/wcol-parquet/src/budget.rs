@@ -191,9 +191,9 @@ pub fn fit_reads(
 /// The budgets a scan of `columns` needs in the row group that needs the most, from the footer
 /// alone, so that any file the footer describes fits:
 ///
-/// - each page at most its chunk's uncompressed size, or twice that where the column's type and
-///   the footer allow DELTA_BYTE_ARRAY, whose pages keep their previous value beside them in the
-///   arena;
+/// - each page at most its chunk's uncompressed size ([`footer::Chunk::largest_page`]), or twice
+///   that where the column's type and the footer allow DELTA_BYTE_ARRAY, whose pages keep their
+///   previous value beside them in the arena;
 /// - each dictionary at most that size, and at most what its page on disk can decompress to
 ///   ([`dictionary_bound`]), times how many times its page's size the dictionary budget charges
 ///   it ([`entry_factor`]).
@@ -202,7 +202,7 @@ pub fn fit_reads(
 ///
 /// A page cannot be bounded tighter than its chunk without reading the file, and a chunk holds
 /// many pages, so the page budget is loose: a planner with a memory limit may give pages less
-/// ([`Problem::PageTooLarge`](column::Problem::PageTooLarge) if one does not fit).
+/// ([`Action::NeedRoom`](crate::Action::NeedRoom) if one does not fit).
 pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Error> {
     check_columns(footer, columns)?;
     let mut most = (0usize, 0usize);
@@ -210,11 +210,11 @@ pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Err
         let mut group = (0usize, 0usize);
         for &c in columns {
             let (chunk, physical) = (footer.chunk(g, c), physical(footer, c));
-            let size = usize::try_from(chunk.uncompressed).unwrap_or(usize::MAX);
+            let size = usize::try_from(chunk.largest_page()).unwrap_or(usize::MAX);
             let delta = Encoding::DeltaByteArray;
             let delta = encoding::supported(physical, delta) && chunk.may_use(delta);
             let page = size.saturating_mul(if delta { 2 } else { 1 });
-            let dictionary = dictionary_bound(&chunk, size).saturating_mul(entry_factor(physical));
+            let dictionary = dictionary_bound(chunk, size).saturating_mul(entry_factor(physical));
             group = (
                 group.0.saturating_add(page),
                 group.1.saturating_add(dictionary),
@@ -264,12 +264,12 @@ fn entry_factor(physical: Physical) -> usize {
 }
 
 /// Column `column`'s claim on the string buffer in row group `row_group`: its chunk's
-/// uncompressed size, if its data pages may hold values that are packed rather than lent, as
-/// the footer says: a byte array's DELTA_LENGTH_BYTE_ARRAY or DELTA_BYTE_ARRAY values, or any
-/// fixed-length array's values. PLAIN byte arrays are lent from their page, and dictionary ids
-/// stay ids, so neither claims. A footer that does not say claims. A column with no claim gets
-/// no region; a scan in which no column claims any needs no `string_bytes`. Panics if either
-/// index is out of range.
+/// uncompressed size ([`footer::Chunk::largest_page`]), if its data pages may hold values that are
+/// packed rather than lent, as the footer says: a byte array's DELTA_LENGTH_BYTE_ARRAY or
+/// DELTA_BYTE_ARRAY values, or any fixed-length array's values. PLAIN byte arrays are lent from
+/// their page, and dictionary ids stay ids, so neither claims. A footer that does not say claims.
+/// A column with no claim gets no region; a scan in which no column claims any needs no
+/// `string_bytes`. Panics if either index is out of range.
 pub fn string_share(footer: &Footer, row_group: usize, column: usize) -> Option<u64> {
     let chunk = footer.chunk(row_group, column);
     let packed: &[Encoding] = match footer.layout(column).map(|l| l.physical) {
@@ -278,7 +278,7 @@ pub fn string_share(footer: &Footer, row_group: usize, column: usize) -> Option<
         _ => &[],
     };
     let claims = packed.iter().any(|&e| chunk.may_use(e));
-    claims.then_some(chunk.uncompressed)
+    claims.then(|| chunk.largest_page())
 }
 
 /// Split `bytes` into `regions`, one for each share, back to back: shares of `None` get none.

@@ -1,5 +1,6 @@
 //! Tables, and the queries that read them one at a time.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::Poll;
@@ -8,7 +9,10 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use wcol::export::{Options, Progress, Target, Unfinished, Written};
 use wcol::package::{self, part_of_memory, Named, CLOSED, PANICKED};
+use wcol::query::{check_written_here, Query};
+use wcol::{Executor, Threads};
 
 use crate::answer::{Answer, Reading};
 use crate::failure::{Failure, WcolError};
@@ -45,6 +49,41 @@ impl Connection {
     /// failed by then, and can still be raised as what it is: a library that reads the rest raises
     /// an error of its own.
     fn ask(&self, py: Python<'_>, sql: String) -> PyResult<Reading> {
+        let turn = self.turn(py)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (batches, first) = self.run(py, sql, &stop, |query, threads| {
+            let mut batches = wcol_arrow::record_batches(query, threads, Arc::clone(&stop))?;
+            let first = batches.next().transpose().map_err(Failure::of)?;
+            Ok((batches, first))
+        })?;
+        Ok(Reading::new(Answer::new(first, batches, turn)))
+    }
+
+    /// Run `sql` once it is its turn, and write its answer as Parquet to `to`, a file, or a folder
+    /// if it ends in a separator: the rows, bytes and files written.
+    fn export(&self, py: Python<'_>, sql: String, to: PathBuf) -> PyResult<(u64, u64, usize)> {
+        check_written_here(&to).map_err(Failure::from)?;
+        let _turn = self.turn(py)?;
+        let stop = AtomicBool::new(false);
+        let exported = self.run(py, sql, &stop, |query, threads| {
+            let begin = |target| Unfinished::begin(target, &Progress::default());
+            let on = Executor::Threads(threads);
+            Ok(query.export(Target::named(to), &Options::default(), on, &stop, begin)?)
+        })?;
+        let Written { rows, bytes, files } = exported.written;
+        Ok((rows, bytes, files))
+    }
+
+    /// Take no more queries, and close the files once the one that reads them has ended.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.tables.close();
+    }
+}
+
+impl Connection {
+    /// Wait for the calling thread's turn.
+    fn turn(&self, py: Python<'_>) -> PyResult<Turn> {
         if self.closed.load(Ordering::Relaxed) {
             let why = "The connection is closed.".into();
             return Err(WcolError::with(CLOSED, why));
@@ -56,8 +95,18 @@ impl Connection {
                  of the iterator or of pyarrow's reader), or use `wcol.query()` for one of them.",
             ));
         }
-        let turn = wait(py, |time| self.turns.take(time))?;
-        let stop = Arc::new(AtomicBool::new(false));
+        wait(py, |time| self.turns.take(time))
+    }
+
+    /// What `run` makes of `sql` as a query of the tables, on a thread of its own. A signal sets
+    /// `stop`, which must end it soon.
+    fn run<T: Send>(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        stop: &AtomicBool,
+        run: impl FnOnce(Query, Threads) -> Result<T, Failure> + Send,
+    ) -> PyResult<T> {
         let query = || {
             let memory = self.memory.map_or_else(|| part_of_memory(self.parts), Ok);
             let (query, threads) = self.tables.query(sql, self.threads, memory)?;
@@ -65,26 +114,15 @@ impl Connection {
             if self.closed.load(Ordering::Relaxed) {
                 self.tables.close();
             }
-            let mut batches = wcol_arrow::record_batches(query, threads, Arc::clone(&stop))?;
-            let first = batches.next().transpose();
-            Ok((batches, first))
+            run(query, threads)
         };
-        let panicked = || Err(PANICKED.into());
-        let answer = attend(py, &stop, query).and_then(|asked| {
-            let (batches, first) = asked.unwrap_or_else(panicked).map_err(Failure::Query)?;
-            Ok(Answer::new(first.map_err(Failure::of)?, batches, turn))
-        });
+        let panicked = || Err(Failure::Query(PANICKED.into()));
+        let ran = attend(py, stop, query).and_then(|ran| Ok(ran.unwrap_or_else(panicked)?));
         // The exception's traceback may hold this connection for long: it must not hold the files.
-        if answer.is_err() {
+        if ran.is_err() {
             self.tables.close();
         }
-        answer.map(Reading::new)
-    }
-
-    /// Take no more queries, and close the files once the one that reads them has ended.
-    fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        self.tables.close();
+        ran
     }
 }
 

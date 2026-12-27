@@ -17,17 +17,18 @@
 //!   fail the task. With no producers the tail ends as the task opens.
 
 use wcol_aggregate::frame;
+use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::{FrameKind, StreamError, StreamState};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{WcolError, WcolResult};
 
-use super::coordinator::CoordinatorStep;
+use super::coordinator::FinaliseSink;
 use super::tail::{split_keys, Sees, Tail};
 use super::values;
 use super::values::{FinalValues, GroupOrder, ValuesError};
-use super::{FinaliseInput, FinaliseProgram};
+use super::{FinaliseInput, FinaliseProgram, Groups, MergeInput};
 use crate::tasks::reduce;
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
@@ -81,34 +82,32 @@ impl From<FinaliseError> for WcolError {
     }
 }
 
-/// The reducer config of a merging finaliser of `program` and `spill_target`, on a host whose group
-/// target is shared by `budget_share` tasks: a reducer's ([`sized_config`]) with its input's
+/// The reducer config of a finaliser that merges `producers` streams of `merge`, on a host whose
+/// group target is shared by `budget_share` tasks: a reducer's ([`sized_config`]) with its input's
 /// HAVING and no LIMIT or rank, as its final values sort and limit.
 pub fn config(
-    program: &FinaliseProgram,
-    spill_target: SpillTarget,
+    producers: u32,
+    merge: &MergeInput,
     budget_share: u32,
 ) -> Result<Config, FinaliseError> {
-    let schema = schema(&program.group_by, &program.aggregates, &program.catalog)
-        .map_err(FinaliseError::Unsupported)?;
-    let inputs = program.producer_count as usize;
-    let having = match program.input {
-        FinaliseInput::Merge { having, .. } => having,
-        FinaliseInput::Stream | FinaliseInput::Rows => None,
-    };
     let limit = Limit {
-        having,
+        having: merge.having,
         ..Limit::default()
     };
     sized_config(
-        schema,
-        inputs,
+        groups_schema(&merge.groups)?,
+        producers as usize,
         limit,
-        spill_target,
+        merge.spill_target,
         budget_share,
         Output::WHOLE,
     )
     .map_err(FinaliseError::Unsupported)
+}
+
+fn groups_schema(groups: &Groups) -> Result<Schema, FinaliseError> {
+    schema(&groups.group_by, &groups.aggregates, &groups.catalog)
+        .map_err(FinaliseError::Unsupported)
 }
 
 /// Everything a finaliser of `program` holds before it runs, the floor a host reserves, with
@@ -130,31 +129,32 @@ pub fn task_bytes(
     parts: RunParts,
 ) -> Result<usize, FinaliseError> {
     let too_large = FinaliseError::Unsupported(Unsupported::Config(ConfigError::TooLarge));
-    match program.input {
-        FinaliseInput::Merge { spill_target, .. } => {
-            let config = config(program, spill_target, budget_share)?;
-            let (schema, computed) = (config.schema.output(), program.computed.len());
-            let (order, _) = GroupOrder::split(&program.steps).map_err(FinaliseError::tail)?;
+    let steps = &program.tail.steps;
+    match &program.input {
+        FinaliseInput::Merge(merge) => {
+            let config = config(program.producer_count, merge, budget_share)?;
+            let (schema, computed) = (config.schema.output(), merge.groups.computed.len());
+            let (order, _) = GroupOrder::split(steps).map_err(FinaliseError::tail)?;
             let values = values::sort_room(schema, computed, &order)
                 .and_then(|room| room.checked_add(values::frame_bytes(schema, computed)))
                 .ok_or(too_large.clone())?;
             reduce::task_bytes(&config, slots, parts)
                 .map_err(|e| FinaliseError::Unsupported(Unsupported::Config(e)))?
                 .checked_add(values)
-                .and_then(|bytes| bytes.checked_add(merge_sink_bytes(program, values)?))
+                .and_then(|bytes| bytes.checked_add(merge_sink_bytes(&program.tail.sink, values)?))
                 .ok_or(too_large)
         }
-        FinaliseInput::Stream | FinaliseInput::Rows => {
+        FinaliseInput::Stream(_) | FinaliseInput::Rows => {
             let held = match program.input {
                 FinaliseInput::Rows => rows_held_bytes(slots)
-                    .and_then(|bytes| bytes.checked_add(spill_floor(&split_keys(&program.steps)))),
+                    .and_then(|bytes| bytes.checked_add(spill_floor(&split_keys(steps)))),
                 _ => Some(0),
             };
             slots
                 .input
                 .checked_mul(program.producer_count as usize)
                 .and_then(|bytes| bytes.checked_add(slots.output)?.checked_add(held?))
-                .and_then(|bytes| bytes.checked_add(sink_held_bytes(program, slots)?))
+                .and_then(|bytes| bytes.checked_add(sink_held_bytes(&program.tail.sink, slots)?))
                 .ok_or(too_large)
         }
     }
@@ -177,8 +177,8 @@ fn rows_held_bytes(slots: Slots) -> Option<usize> {
 /// nothing if it spills none.
 pub fn run_bytes(program: &FinaliseProgram) -> usize {
     match program.input {
-        FinaliseInput::Rows if !split_keys(&program.steps).is_empty() => row_spill::RUN_BYTES,
-        FinaliseInput::Rows | FinaliseInput::Stream | FinaliseInput::Merge { .. } => 0,
+        FinaliseInput::Rows if !split_keys(&program.tail.steps).is_empty() => row_spill::RUN_BYTES,
+        FinaliseInput::Rows | FinaliseInput::Stream(_) | FinaliseInput::Merge(_) => 0,
     }
 }
 
@@ -193,31 +193,25 @@ fn spill_floor(keys: &[u32]) -> usize {
 /// What a merge's Parquet sink holds past [`SINK_BYTES`], given batches of its final values,
 /// at most `values` bytes each ([`parquet_sink_bytes`]): it holds its rows until a row group
 /// is full, which the merge's table does not bound.
-fn merge_sink_bytes(program: &FinaliseProgram, values: usize) -> Option<usize> {
-    let parquet = program.steps.iter().find_map(|step| match step {
-        CoordinatorStep::Parquet { format, .. } => Some(*format),
-        _ => None,
-    });
-    parquet.map_or(Some(0), |format| parquet_sink_bytes(format, values))
+fn merge_sink_bytes(sink: &FinaliseSink, values: usize) -> Option<usize> {
+    match sink {
+        FinaliseSink::Rows => Some(0),
+        FinaliseSink::Parquet { format, .. } => parquet_sink_bytes(*format, values),
+        #[cfg(feature = "coordinator")]
+        FinaliseSink::Json { .. } => Some(0),
+    }
 }
 
 /// What a stream's or rows' sink holds past [`SINK_BYTES`]: a Parquet sink's held rows, given
 /// batches of a slot's rows decoded ([`parquet_sink_bytes`]), and client JSON's printed text
 /// ([`JSON_TEXT_SLOTS`]).
-fn sink_held_bytes(program: &FinaliseProgram, slots: Slots) -> Option<usize> {
-    program
-        .steps
-        .iter()
-        .try_fold(0usize, |bytes, step| match step {
-            CoordinatorStep::Parquet { format, .. } => {
-                bytes.checked_add(parquet_sink_bytes(*format, slots.decoded_input()?)?)
-            }
-            #[cfg(feature = "coordinator")]
-            CoordinatorStep::Json { .. } => {
-                bytes.checked_add(slots.output.checked_mul(JSON_TEXT_SLOTS)?)
-            }
-            _ => Some(bytes),
-        })
+fn sink_held_bytes(sink: &FinaliseSink, slots: Slots) -> Option<usize> {
+    match sink {
+        FinaliseSink::Rows => Some(0),
+        FinaliseSink::Parquet { format, .. } => parquet_sink_bytes(*format, slots.decoded_input()?),
+        #[cfg(feature = "coordinator")]
+        FinaliseSink::Json { .. } => slots.output.checked_mul(JSON_TEXT_SLOTS),
+    }
 }
 
 /// Client JSON's text, in output slots: each write prints rows until the text fills the slot
@@ -283,55 +277,50 @@ impl FinaliseTask {
         }
         // Final values keep the groups HAVING does, and a merge's take its leading sort and
         // limit; the tail runs the rest.
+        let (steps, sink) = (&program.tail.steps, &program.tail.sink);
         let (order, steps) = match program.input {
-            FinaliseInput::Merge { .. } => {
-                GroupOrder::split(&program.steps).map_err(FinaliseError::tail)?
-            }
-            FinaliseInput::Stream => GroupOrder::of_stream(&program.steps),
-            FinaliseInput::Rows => (GroupOrder::KEYS, program.steps.iter().collect()),
+            FinaliseInput::Merge(_) => GroupOrder::split(steps).map_err(FinaliseError::tail)?,
+            FinaliseInput::Stream(_) => GroupOrder::of_stream(steps),
+            FinaliseInput::Rows => (GroupOrder::KEYS, steps.iter().collect()),
         };
         let sees = match program.input {
-            FinaliseInput::Stream => Sees::Frames,
-            FinaliseInput::Merge { .. } | FinaliseInput::Rows => Sees::Whole,
+            FinaliseInput::Stream(_) => Sees::Frames,
+            FinaliseInput::Merge(_) | FinaliseInput::Rows => Sees::Whole,
         };
-        let mut tail = Tail::open(&steps, sees, slot_bytes)?;
-        let input = match program.input {
-            FinaliseInput::Merge {
-                spill_target,
-                partition,
-                ..
-            } => {
-                if spill_target == SpillTarget::HostShare {
+        let mut tail = Tail::open(&steps, sink, sees, slot_bytes)?;
+        let input = match &program.input {
+            FinaliseInput::Merge(merge) => {
+                if merge.spill_target == SpillTarget::HostShare {
                     return Err(FinaliseError::Unsupported(Unsupported::Unsized).into());
                 }
-                let config = config(program, spill_target, budget_share)?;
+                let config = config(program.producer_count, merge, budget_share)?;
                 let schema = config.schema.output().clone();
-                let room = values::sort_room(&schema, program.computed.len(), &order).ok_or(
+                let computed = merge.groups.computed.clone();
+                let room = values::sort_room(&schema, computed.len(), &order).ok_or(
                     FinaliseError::Unsupported(Unsupported::Config(ConfigError::TooLarge)),
                 )?;
-                let values = FinalValues::new(schema, program.computed.clone(), order)
-                    .map_err(FinaliseError::tail)?;
-                let reduce = ReduceTask::new(config, partition, parts)?;
+                let values =
+                    FinalValues::new(schema, computed, order).map_err(FinaliseError::tail)?;
+                let reduce = ReduceTask::new(config, merge.partition, parts)?;
                 Input::Merge(Box::new(Merge {
                     reduce,
                     values,
                     room: Room::new(room),
                 }))
             }
-            FinaliseInput::Stream => {
-                let schema = schema(&program.group_by, &program.aggregates, &program.catalog)
-                    .map_err(FinaliseError::Unsupported)?;
+            FinaliseInput::Stream(groups) => {
+                let schema = groups_schema(groups)?;
                 if schema.pairs() {
                     return Err(FinaliseError::StreamOfPairs.into());
                 }
                 Input::Stream(Box::new(Stream {
-                    values: FinalValues::new(schema, program.computed.clone(), order)
+                    values: FinalValues::new(schema, groups.computed.clone(), order)
                         .map_err(FinaliseError::tail)?,
                     stream: StreamState::new(Box::default()),
                 }))
             }
             FinaliseInput::Rows => {
-                let keys = split_keys(&program.steps);
+                let keys = split_keys(&program.tail.steps);
                 Input::Rows(Box::new(Rows {
                     ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
                     room: Room::new(spill_floor(&keys)),

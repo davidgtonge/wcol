@@ -195,6 +195,14 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
     }
 }
 
+/// The config of an export on a host whose edges move by `cross_slot`.
+fn exporting(cross_slot: CrossSlot) -> PhysicalPlannerConfig {
+    PhysicalPlannerConfig {
+        cross_slot,
+        ..export_config(false)
+    }
+}
+
 /// The shape of an export of columns 0, a number of type `physical` that `bounds` bound, and 1, a
 /// text of `text_bytes` in all, sorted by 0: `rows` rows on two nodes that pass `filter`.
 fn sorted_export(
@@ -202,7 +210,7 @@ fn sorted_export(
     rows: u64,
     text_bytes: u64,
     filter: Vec<Predicate>,
-    cross_slot: CrossSlot,
+    config: &PhysicalPlannerConfig,
 ) -> Result<Shape, PlaceError> {
     let logical = WcolLogicalPlan {
         sort: vec![SortKey {
@@ -215,7 +223,7 @@ fn sorted_export(
     let chunks = (0..2).flat_map(|row_group| {
         [0, 1].map(|column| ChunkMeta {
             rows: rows / 2,
-            uncompressed: if column == 1 { text_bytes / 2 } else { 4_000 },
+            uncompressed: NonZeroU64::new(if column == 1 { text_bytes / 2 } else { 4_000 }),
             ..chunk(
                 column,
                 row_group,
@@ -235,11 +243,7 @@ fn sorted_export(
         ],
         ..catalog(chunks.collect())
     };
-    let config = PhysicalPlannerConfig {
-        cross_slot,
-        ..export_config(false)
-    };
-    lower_to_physical(&logical, &meta, 2, &config).map(|plan| placed(plan).shape)
+    lower_to_physical(&logical, &meta, 2, config).map(|plan| placed(plan).shape)
 }
 
 /// A number without footer bounds has no split points, so one root sorts by it, but not on
@@ -248,13 +252,14 @@ fn sorted_export(
 fn a_sort_by_a_number_without_bounds_runs_at_one_root() {
     let double = (PhysicalType::Double, None);
     let one_root = |bytes, cross_slot| {
-        let shape = sorted_export(double, 1_000, bytes, Vec::new(), cross_slot);
+        let shape = sorted_export(double, 1_000, bytes, Vec::new(), &exporting(cross_slot));
         matches!(shape, Ok(Shape::Rows { .. }))
     };
     assert!(one_root(1 << 20, CrossSlot::DoRpcWcs));
     assert!(one_root(1 << 20, CrossSlot::Thread));
     assert!(one_root(1 << 30, CrossSlot::Thread));
-    let refused = sorted_export(double, 1_000, 1 << 30, Vec::new(), CrossSlot::DoRpcWcs);
+    let isolates = exporting(CrossSlot::DoRpcWcs);
+    let refused = sorted_export(double, 1_000, 1 << 30, Vec::new(), &isolates);
     let Err(PlaceError::Unsupported(why)) = refused else {
         panic!("{refused:?}");
     };
@@ -263,12 +268,12 @@ fn a_sort_by_a_number_without_bounds_runs_at_one_root() {
 
 /// On Workers there are as many range workers as the rows' width asks, at most 128, and more than
 /// those cannot hold is refused; under a filter only as many as could hold every row, and nothing
-/// is refused. Natively, where they share the host's memory, their count alone says.
+/// is refused. Natively, with no budget known, their count alone says.
 #[test]
 fn range_workers_scale_with_the_rows_width_on_workers() {
     let workers = |rows, text_bytes, filter, cross_slot| {
         let integer = (PhysicalType::Int64, Some((0, 1 << 40)));
-        match sorted_export(integer, rows, text_bytes, filter, cross_slot) {
+        match sorted_export(integer, rows, text_bytes, filter, &exporting(cross_slot)) {
             Ok(Shape::RangeSort { splits, .. }) => Ok(splits.len() + 1),
             Ok(shape) => panic!("{shape:?}"),
             Err(error) => Err(error.to_string()),
@@ -294,6 +299,32 @@ fn range_workers_scale_with_the_rows_width_on_workers() {
     assert_eq!(native(1_000_000, 100 << 30), Ok(2));
     assert_eq!(native(100_000_000, 0), Ok(27));
     assert_eq!(native(1_000_000_000, 0), Ok(128));
+}
+
+/// The native host has a range worker for each of its threads while its budget has room for them
+/// and the rows, and never fewer than the rows' count asks.
+#[test]
+fn native_range_workers_are_one_a_thread_where_the_budget_has_room() {
+    let worker = shard_bytes();
+    let workers = |threads, rows, text_bytes, memory| {
+        let mut config = PhysicalPlannerConfig {
+            max_nodes: threads,
+            ..exporting(CrossSlot::Thread)
+        };
+        config.within(memory);
+        let integer = (PhysicalType::Int64, Some((0, 1 << 40)));
+        match sorted_export(integer, rows, text_bytes, Vec::new(), &config) {
+            Ok(Shape::RangeSort { splits, .. }) => splits.len() + 1,
+            shape => panic!("{shape:?}"),
+        }
+    };
+    assert_eq!(workers(5, 1_000, 0, 32 * worker), 5);
+    assert_eq!(workers(16, 1_000, 0, 32 * worker), 8);
+    assert_eq!(workers(16, 1_000, 0, 32 * worker - 8), 7);
+    assert_eq!(workers(16, 1_000, 11 * worker, 32 * worker), 8);
+    assert_eq!(workers(16, 1_000, 12 * worker, 32 * worker), 7);
+    assert_eq!(workers(16, 1_000, 16 * worker, 32 * worker), 2);
+    assert_eq!(workers(2, 100_000_000, 0, 32 * worker), 27);
 }
 
 /// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.

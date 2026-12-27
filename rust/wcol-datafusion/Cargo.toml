@@ -23,18 +23,22 @@ todo = "warn"
 wcol = { path = "../wcol", default-features = false }
 wcol-arrow = { path = "../wcol-arrow" }
 wcol-data = { path = "../wcol-data" }
+wcol-parquet = { path = "../wcol-parquet", default-features = false }
 arrow-array = { version = "60.1", default-features = false }
 arrow-cast = { version = "60.1", default-features = false }
 arrow-schema = { version = "60.1", default-features = false }
 async-trait = "0.1"
 futures = { version = "0.3", default-features = false }
+datafusion = { version = "56", default-features = false, features = ["parquet"] }
 datafusion-catalog = { version = "56", default-features = false }
 datafusion-common = { version = "56", default-features = false }
+datafusion-common-runtime = { version = "56", default-features = false }
 datafusion-execution = { version = "56", default-features = false }
 datafusion-expr = { version = "56", default-features = false }
 datafusion-functions = { version = "56", default-features = false, features = ["datetime_expressions", "regex_expressions", "unicode_expressions"] }
 datafusion-functions-aggregate = { version = "56", default-features = false }
 datafusion-optimizer = { version = "56", default-features = false }
+datafusion-physical-expr = { version = "56", default-features = false }
 datafusion-physical-plan = { version = "56", default-features = false }
 
 [dev-dependencies]

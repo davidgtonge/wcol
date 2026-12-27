@@ -34,13 +34,13 @@ fn integers(values: &[i64]) -> OwnedWcolBatch {
 /// What a tail of `steps` sends on of `batches`: each row's `ID`, as text.
 fn sent(steps: &[CoordinatorStep], batches: Vec<OwnedWcolBatch>) -> Vec<String> {
     let steps: Vec<&CoordinatorStep> = steps.iter().collect();
-    let mut tail = Tail::open(&steps, Sees::Whole, 1 << 16).unwrap();
+    let mut tail = Tail::open(&steps, &FinaliseSink::Rows, Sees::Whole, 1 << 16).unwrap();
     for batch in batches {
         tail.push(batch).unwrap();
     }
     tail.end_now().unwrap();
     let RowSink::Coordinator(egress) = &mut tail.sink else {
-        panic!("a tail without a sink step sends row frames");
+        panic!("a tail into row frames sends them");
     };
     let mut frames = RowBatchWcsIngress::new();
     frames.feed(&egress.drain_to_vec().unwrap()).unwrap();

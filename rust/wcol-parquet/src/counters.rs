@@ -17,7 +17,7 @@ pub struct Counters {
     /// Rows still evaluated by a residual filter (unfused specs or extra same-column
     /// specs after a fused kernel).
     pub residual_rows: u64,
-    /// Decoded value bytes written for [`super::ColumnRole::FilterMask`] columns.
+    /// Decoded value bytes written for [`super::ColumnRole::FilterOnly`] columns.
     pub filter_only_materialized_bytes: u64,
     /// Decompressed page bytes placed in the arena.
     pub decompressed_bytes: u64,

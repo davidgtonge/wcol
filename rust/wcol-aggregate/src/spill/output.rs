@@ -24,9 +24,9 @@ pub(crate) fn cut_groups(
     resident: &mut Resident,
     owed: &mut Option<usize>,
     scratch: &mut Scratch,
-) -> Result<(), Error> {
+) {
     let config = &setup.config;
-    let (table, order) = resident.parts()?;
+    let (table, order) = resident.parts();
     if let Some(having) = config.limit.having {
         let word = agg::row_words(&config.schema.aggs()[..having.aggregate]);
         retain_counts(table, word, having.min..=having.max, order);
@@ -45,7 +45,6 @@ pub(crate) fn cut_groups(
         let (top, key) = (&mut scratch.top, &mut scratch.held.key);
         rank::cut_table(table, rank.word, config.ties(), top, order, key);
     }
-    Ok(())
 }
 
 /// Fold the table's pairs, every pair of their groups, into them, in place: what the table is
@@ -64,7 +63,7 @@ pub(crate) fn fold(
     staged: &mut [u64],
     scratch: &mut Scratch,
 ) -> Result<Option<Short>, Error> {
-    let (t, order) = resident.parts()?;
+    let (t, order) = resident.parts();
     if let Some(w) = table::fold_widen(t, s) {
         return Ok(Some(Short::Wide(w)));
     }
@@ -94,7 +93,7 @@ pub(crate) fn fold_one(
     folded: &mut Folded,
     row: &mut [u64],
 ) -> Result<(), Error> {
-    let (t, order) = resident.parts()?;
+    let (t, order) = resident.parts();
     if table::group_pairs(t, s, order).groups() != 1 {
         return Err(Error::Internal("pairs split by their hash hold two groups"));
     }

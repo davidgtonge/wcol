@@ -29,7 +29,7 @@ use wcol_parquet::footer::Footer;
 use wcol_parquet::page;
 use wcol_parquet::page::{ColumnType, DataPage, Kind, Out};
 use wcol_parquet::schedule::Op;
-use wcol_parquet::{bytes_for, Action, Config, Event, Scanner};
+use wcol_parquet::{bytes_for, Action, Config, Event, Fusion, Scanner};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 struct Counting;
@@ -279,7 +279,7 @@ fn scan(
     let rows_of = footer.row_groups.clone();
     let mut batched = vec![0u64; rows_of.len()];
     let window_bytes = window * config.read_bytes;
-    let (scanner, kept, peak, zeroed) = held(|| Scanner::new(footer, config));
+    let (scanner, kept, peak, zeroed) = held(|| Scanner::new(footer, config, Fusion::default()));
     let mut scanner = scanner.unwrap();
     assert_eq!(
         (kept, peak),
@@ -325,7 +325,7 @@ fn scan(
             }
             Action::Wait => {}
             Action::Done => break,
-            Action::Failed(error) => panic!("{error:?}"),
+            other @ (Action::NeedRoom(_) | Action::Failed(_)) => panic!("{other:?}"),
         }
         let polling = matches!(next, Event::Poll);
         if polling && !in_flight.is_empty() && (wait || rng.one_in(2)) {
@@ -356,7 +356,7 @@ fn scanning_fixture_columns_allocates_only_when_built() {
         let largest = order
             .iter()
             .flat_map(|&g| (0..footer.leaves().len()).map(move |c| (g, c)))
-            .map(|(g, c)| footer.chunk(g, c).uncompressed as usize)
+            .map(|(g, c)| footer.chunk(g, c).largest_page() as usize)
             .max()
             .unwrap();
         for leaf in 0..footer.leaves().len() {
@@ -458,7 +458,7 @@ fn a_bound_allocates_only_where_a_row_group_begins() {
             queued_row_groups: 1,
         };
         let rows_of = file.footer.row_groups.clone();
-        let mut scanner = Scanner::new(file.footer, config).unwrap();
+        let mut scanner = Scanner::new(file.footer, config, Fusion::default()).unwrap();
         // One bound all through, or another after every batch.
         let changes = rng.one_in(2);
         let bound = |value| Predicate::Compare {
@@ -499,7 +499,7 @@ fn a_bound_allocates_only_where_a_row_group_begins() {
                 Action::NeedRowGroups { .. } => next = Event::NoMoreRowGroups,
                 Action::Wait => panic!("the scan waits on nothing"),
                 Action::Done => break,
-                Action::Failed(error) => panic!("{error:?}"),
+                other @ (Action::NeedRoom(_) | Action::Failed(_)) => panic!("{other:?}"),
             }
         }
         assert!(changes || allocating <= 1, "a bound given again compiled");

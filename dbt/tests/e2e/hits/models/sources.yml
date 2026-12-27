@@ -1,0 +1,18 @@
+version: 2
+
+sources:
+  - name: web
+    tables:
+      - name: hits
+        config:
+          meta:
+            wcol: { key: "{{ var('hits') }}", types: { EventDate: DATE } }
+      # Two files as one table.
+      - name: hits_twice
+        config:
+          meta:
+            wcol: { keys: ["{{ var('hits') }}", "{{ var('hits') }}"] }
+      - name: regions
+        config:
+          meta:
+            wcol: { key: raw/regions.csv }

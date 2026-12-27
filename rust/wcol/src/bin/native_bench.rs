@@ -60,6 +60,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Out, Runner};
+use wcol::query::BATCH_ROWS;
 use wcol_data::error::ErrorClass;
 use wcol_host::alloc_track;
 use wcol_host::run_native::{Executor, NativeRun, Order, Source, Threads};
@@ -71,8 +72,6 @@ use wcol_plan::plan::TableFile;
 
 use timing::{ms, timing};
 
-/// Workers' batch rows (`plan-dispatch.ts`).
-const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold, so a checked answer is never cut short (the ladder's oracle cap).
 const ROW_CAP: u32 = 100_000;
 /// How often the counted run samples the process's memory.
@@ -261,6 +260,7 @@ fn request(job: Job, footer: Arc<Plan>, args: &Args) -> PlanRequest {
         files: vec![TableFile::Parquet(footer)],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     }

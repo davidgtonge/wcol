@@ -16,7 +16,7 @@ use crate::program::types::{AggKind, Frame, KeyOrder, Pick, Window, WindowFuncti
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::ops::Range;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
 
 /// The most `window`'s values take for each row, each with whether it has one: a sum's, whatever
@@ -217,18 +217,18 @@ impl<'a> Reads<'a> {
             }
             let at = sorted[k];
             match function {
-                WindowFunction::RowNumber => values.set_int(at, k - start + 1),
-                WindowFunction::Rank => values.set_int(at, peer_start - start + 1),
-                WindowFunction::DenseRank => values.set_int(at, peers),
+                WindowFunction::RowNumber => values.set_int(at, k - start + 1)?,
+                WindowFunction::Rank => values.set_int(at, peer_start - start + 1)?,
+                WindowFunction::DenseRank => values.set_int(at, peers)?,
                 WindowFunction::Ntile { buckets } => {
-                    values.set_int(at, bucket(k - start, end - start, buckets))
+                    values.set_int(at, bucket(k - start, end - start, buckets))?
                 }
                 WindowFunction::PercentRank => {
                     let others = (end - start - 1).max(1);
-                    values.set_float(at, (peer_start - start) as f64 / others as f64);
+                    values.set_float(at, (peer_start - start) as f64 / others as f64, 1)?;
                 }
                 WindowFunction::CumeDist => {
-                    values.set_float(at, (peer_end - start) as f64 / (end - start) as f64)
+                    values.set_float(at, (peer_end - start) as f64 / (end - start) as f64, 1)?
                 }
                 WindowFunction::Aggregate {
                     kind,
@@ -243,7 +243,7 @@ impl<'a> Reads<'a> {
                         frame.remove_first(arg, &sorted[from..rows.end]);
                     }
                     taken = rows;
-                    values.set_aggregate(at, kind, &frame);
+                    values.set_aggregate(at, kind, &frame)?;
                 }
                 WindowFunction::Pick {
                     row: pick,
@@ -439,6 +439,18 @@ enum Values {
     Float(Vec<f64>, Vec<u8>),
 }
 
+/// A value for which [`Values::of`] made no room. It has no size, so that a check of each row costs
+/// it nothing.
+struct NoRoom;
+
+impl From<NoRoom> for WcolError {
+    #[cold]
+    #[inline(never)]
+    fn from(_: NoRoom) -> Self {
+        "a window's value that its column has no room for".into()
+    }
+}
+
 impl Values {
     /// Room for `function`'s value at `rows` rows, `arg` the column it aggregates.
     fn of(function: WindowFunction, arg: Option<&PlainCol>, rows: usize) -> WcolResult<Self> {
@@ -483,33 +495,42 @@ impl Values {
         })
     }
 
-    fn set_int(&mut self, at: usize, value: usize) {
-        if let Self::Int(values) = self {
-            values[at] = value as i64;
-        }
+    fn set_int(&mut self, at: usize, value: usize) -> Result<(), NoRoom> {
+        let Self::Int(values) = self else {
+            return Err(NoRoom);
+        };
+        values[at] = value as i64;
+        Ok(())
     }
 
-    fn set_float(&mut self, at: usize, value: f64) {
-        if let Self::Float(values, present) = self {
-            (values[at], present[at]) = (value, 1);
-        }
+    fn set_float(&mut self, at: usize, value: f64, present: u8) -> Result<(), NoRoom> {
+        let Self::Float(values, presence) = self else {
+            return Err(NoRoom);
+        };
+        (values[at], presence[at]) = (value, present);
+        Ok(())
     }
 
-    /// `kind` of `frame`'s rows at `at`, as [`Self::of`] made room for it.
-    fn set_aggregate(&mut self, at: usize, kind: AggKind, frame: &Sum) {
+    /// `kind` of `frame`'s rows at `at`.
+    fn set_aggregate(&mut self, at: usize, kind: AggKind, frame: &Sum) -> Result<(), NoRoom> {
         let present = u8::from(frame.count > 0);
-        match self {
-            Self::Int(_) if kind == AggKind::CountStar => self.set_int(at, frame.rows),
-            Self::Int(_) => self.set_int(at, frame.count),
-            Self::Wide(values, presence) => (values[at], presence[at]) = (frame.int, present),
-            Self::Float(values, presence) => {
-                let sum = frame.float();
-                values[at] = match kind {
-                    AggKind::Avg => sum / frame.count.max(1) as f64,
-                    _ => sum,
-                };
-                presence[at] = present;
-            }
+        match kind {
+            AggKind::CountStar => self.set_int(at, frame.rows),
+            AggKind::Count => self.set_int(at, frame.count),
+            AggKind::Sum => match self {
+                Self::Wide(values, presence) => {
+                    (values[at], presence[at]) = (frame.int, present);
+                    Ok(())
+                }
+                Self::Int(_) | Self::Float(..) => self.set_float(at, frame.float(), present),
+            },
+            AggKind::Avg => self.set_float(at, frame.float() / frame.count.max(1) as f64, present),
+            AggKind::Min
+            | AggKind::Max
+            | AggKind::CountDistinct
+            | AggKind::ApproxDistinct
+            | AggKind::VarPop
+            | AggKind::VarSamp => Err(NoRoom),
         }
     }
 

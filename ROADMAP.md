@@ -38,5 +38,5 @@ ClickBench has a language model write new queries over its data, so that no engi
 ## 6. Run dbt models
 
 - **Today:** a first [dbt adapter](dbt/README.md). It builds `table` models, joins too, from declared Parquet and CSV files and from other models, keeps them as Parquet, and runs dbt's four generic tests. WCOL runs inside dbt, over a folder of your machine, or on Cloudflare, where Iceberg tables can be sources too. Both have built only small projects.
-- **Next:** the adapter and the Python package on PyPI, then seeds, `view` and `incremental` models. On Cloudflare, tables that WCOL itself keeps and names, so that the adapter needs no keys to the bucket. Writing Iceberg tables comes after.
+- **Next:** the adapter and the Python package on PyPI, then `view` and `incremental` models. On Cloudflare, tables that WCOL itself keeps and names, so that the adapter needs no keys to the bucket. Writing Iceberg tables comes after.
 - **Done when:** `dbt build --target wcol --select ...` builds part of a real project, and its tables match the warehouse's.

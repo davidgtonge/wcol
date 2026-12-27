@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING, Mapping
+
 from dbt_common.exceptions import DbtRuntimeError
 
 from dbt.adapters.base import BaseRelation, available
@@ -9,7 +11,11 @@ from dbt.adapters.wcol.column import WcolColumn
 from dbt.adapters.wcol.connections import WcolConnectionManager
 from dbt.adapters.wcol.refs import Model
 from dbt.adapters.wcol.relation import WcolRelation
+from dbt.adapters.wcol.seeds import seed_query
 from dbt.adapters.wcol.session import Session
+
+if TYPE_CHECKING:
+    import agate
 
 # Rows read to tell a table's column types, as answers carry no schema.
 TYPE_SAMPLE_ROWS = 100
@@ -41,6 +47,16 @@ class WcolAdapter(SQLAdapter):
         sql = self.connections._add_query_comment(sql)
         built = self._session().build(Model(relation.schema, relation.identifier), sql)
         return AdapterResponse(_message=f"BUILT {built.files} file(s)", code="BUILT", query_id=built.run_id)
+
+    @available.parse(lambda *a, **k: AdapterResponse(_message="OK"))
+    def build_seed(self, relation: BaseRelation, seed: "agate.Table", types: Mapping[str, str]) -> AdapterResponse:
+        if self.config.credentials.path is None:
+            raise DbtRuntimeError(
+                "dbt-wcol does not support seeds on Cloudflare: the adapter does not copy files there. "
+                "Put the file in the bucket as Parquet and declare it as a source"
+            )
+        table = Model(relation.schema, relation.identifier)
+        return self.build_table(relation, seed_query(table, seed.original_abspath, seed.column_names, types))
 
     def list_schemas(self, database: str) -> list:
         return self._session().schemas()

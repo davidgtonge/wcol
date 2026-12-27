@@ -26,7 +26,7 @@ import { type GraphJobRecord } from "./record.ts";
 import { liveGraph } from "./live.ts";
 import { takesEdges } from "../../../src/runtime/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
-import { runKMeansModel } from "./kmeans.ts";
+import { residentTasks, runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";
 import { recordFailure } from "./ledger.ts";
 import { beatingYield, watchStall } from "./renewal.ts";
@@ -175,6 +175,32 @@ async function keptTable(
   };
 }
 
+/**
+ * Train a job's model under a stall watch, as each graph run has: a model whose nodes go quiet is
+ * failed at once, and only then are its nodes told to stop, which ends the calls it waits on.
+ */
+async function runModel(
+  ctx: GraphJobContext,
+  job: GraphJobRecord,
+  prepared: Prepared,
+  graph: GraphPlan,
+  attempt: number,
+  report: AttemptReport,
+  wasm: WcolStreamWasm,
+): Promise<GraphRun> {
+  const watch = watchStall(ctx, job.jobId, attempt);
+  try {
+    const training = report.timeline.span("iterativeModel", {}, () => runKMeansModel(ctx, job, prepared, attempt, report, wasm));
+    const ended = await Promise.race([training, watch.stalled]);
+    if (!(ended instanceof WcolError)) return ended;
+    await recordFailure(ctx, job.jobId, attempt, ended).catch(() => undefined);
+    await abortAttempt(ctx.env, job, { tasks: residentTasks(graph) }, attempt, ended.message);
+    throw ended;
+  } finally {
+    watch.stop();
+  }
+}
+
 async function runAttempt(
   ctx: GraphJobContext,
   job: GraphJobRecord,
@@ -187,8 +213,7 @@ async function runAttempt(
   const plan = prepared.plan;
   if (plan.kind === "model") {
     if (!prepared.graph || plan.graph.kind !== "graph") throw new WcolError("bug", "CREATE MODEL requires a row execution graph");
-    const run = () => runKMeansModel(ctx, job, prepared, attempt, report, wasm);
-    return await report.timeline.span("iterativeModel", {}, run);
+    return await runModel(ctx, job, prepared, plan.graph, attempt, report, wasm);
   }
   const limits = {
     openingConcurrency: ctx.settings.dispatchConcurrency,

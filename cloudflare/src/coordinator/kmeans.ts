@@ -1,6 +1,8 @@
 /** CREATE MODEL: K-means over resident scan partitions, checkpointed per round. */
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
-import { COORDINATOR_SLOT } from "../../../src/runtime/execution-graph.ts";
+import { COORDINATOR_SLOT, type ExecutionTask } from "../../../src/runtime/execution-graph.ts";
+import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
+import { attemptKey } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { graphNodeStub } from "../node/node.ts";
 import type { Prepared } from "./plan.ts";
@@ -19,8 +21,8 @@ import { taskSources, type GraphJobRecord } from "./record.ts";
 import type { GraphRun } from "./run.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import { rememberSlots } from "./slots.ts";
-import { heartbeatMs } from "./renewal.ts";
-import { present, WcolError } from "../../../src/runtime/error-class.ts";
+import { heartbeatMs, noteBeat } from "./renewal.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** The last committed round. `state` is stored as bytes: a JSON number array is 4x larger. */
 type KMeansCheckpoint = {
@@ -30,6 +32,11 @@ type KMeansCheckpoint = {
   inertia: number;
   converged: boolean;
 };
+
+/** A model's scan tasks, each on the node that keeps its rows: also one planned for the coordinator, which has no scan's Wasm. */
+export function residentTasks(graph: GraphPlan): ExecutionTask[] {
+  return graph.tasks.map((task) => (task.slot === COORDINATOR_SLOT ? { ...task, slot: 0 } : task));
+}
 
 export async function runKMeansModel(
   ctx: GraphJobContext,
@@ -42,9 +49,9 @@ export async function runKMeansModel(
   if (prepared.plan.kind !== "model" || prepared.plan.graph.kind !== "graph" || !prepared.graph) throw new WcolError("bug", "invalid model plan");
   const plan = prepared.plan.graph;
   const modelOptions = prepared.plan.options;
-  const residentTasks = plan.tasks;
-  if (residentTasks.length === 0) throw new WcolError("bug", "model plan has no resident scan tasks");
-  const slots = residentTasks.map((task) => task.slot === COORDINATOR_SLOT ? 0 : task.slot);
+  const tasks = residentTasks(plan);
+  if (tasks.length === 0) throw new WcolError("bug", "model plan has no resident scan tasks");
+  const slots = tasks.map((task) => task.slot);
   if (new Set(slots).size !== slots.length) throw new WcolError("bug", "model scan tasks share a node slot and cannot own separate resident partitions");
   const featureColumns = decodeFeatureNames(plan.resultColumns);
   const dimensions = featureColumns.length;
@@ -67,16 +74,22 @@ export async function runKMeansModel(
     executionAttempt: attempt,
     sessionId,
   };
-  const residentNodes = residentTasks.map((task, index) => {
-    const slot = present(slots[index], `the slot of resident task ${index}`);
-    return { task, slot, stub: graphNodeStub(ctx.env, job.jobId, attempt, slot) };
-  });
+  const residentNodes = tasks.map((task) => ({ task, slot: task.slot, stub: graphNodeStub(ctx.env, job.jobId, attempt, task.slot) }));
+  /**
+   * A resident's answer, which is a beat for its attempt: a load beats as it reads, but a node
+   * answers a normalization or a round in one step of its Wasm, and can send nothing meanwhile.
+   */
+  const answered = async <T>(answer: Promise<T>): Promise<T> => {
+    const value = await answer;
+    noteBeat(ctx.liveness, attemptKey(job.jobId, attempt));
+    return value;
+  };
   const releaseResidents = () => Promise.allSettled(residentNodes.map(({ stub }) => opening(() => stub.releaseResidentKMeans(common))));
   await rememberSlots(ctx, job.jobId, attempt, slots);
   const loadedResults = await report.timeline.span("iterativeLoad", {}, () => Promise.allSettled(residentNodes.map(({ task, slot, stub }) => opening(async () => ({
     slot,
     taskId: task.id,
-    moments: (await stub.loadResidentKMeans({
+    moments: (await answered(stub.loadResidentKMeans({
       ...common,
       step: undefined,
       deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
@@ -87,7 +100,7 @@ export async function runKMeansModel(
       sources: taskSources(prepared.descriptor),
       startIteration: (checkpoint?.iteration ?? 0) + 1,
       trace: ctx.env.WCOL_DISPATCH_TRACE === "1",
-    })).moments,
+    }))).moments,
   })))));
   const loadFailure = loadedResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
   if (loadFailure) {
@@ -112,10 +125,10 @@ export async function runKMeansModel(
       throw error;
     }
   })();
-  const normalized = await report.timeline.span("iterativeNormalize", {}, () => Promise.allSettled(residentNodes.map(({ stub }) => opening(() => stub.normalizeResidentKMeans({
+  const normalized = await report.timeline.span("iterativeNormalize", {}, () => Promise.allSettled(residentNodes.map(({ stub }) => opening(() => answered(stub.normalizeResidentKMeans({
     ...common,
     normalization: preparation.normalization,
-  })))));
+  }))))));
   const normalizeFailure = normalized.find((result): result is PromiseRejectedResult => result.status === "rejected");
   if (normalizeFailure) {
     await releaseResidents();
@@ -148,13 +161,13 @@ export async function runKMeansModel(
       slot,
       runRound: ({ jobId, attempt: executionAttempt, sessionId: residentSession, iteration: round, globalState }: {
         jobId: string; attempt: number; sessionId: string; iteration: number; globalState: Uint8Array;
-      }) => report.timeline.span("iterativeRound", {}, () => stub.runResidentKMeansRound({
+      }) => report.timeline.span("iterativeRound", {}, () => answered(stub.runResidentKMeansRound({
         jobId,
         executionAttempt,
         sessionId: residentSession,
         iteration: round,
         globalState,
-      })),
+      }))),
       release: ({ jobId, attempt: executionAttempt, sessionId: residentSession }: { jobId: string; attempt: number; sessionId: string }) =>
         stub.releaseResidentKMeans({ jobId, executionAttempt, sessionId: residentSession }),
     })),

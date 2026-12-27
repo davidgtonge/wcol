@@ -1,7 +1,6 @@
 //! A query's answer as typed batches ([`Query::rows`]): the row frames that its last graph's sinks
 //! write, as the types that its columns have.
 
-use std::borrow::Cow;
 use std::io;
 use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
@@ -43,16 +42,21 @@ impl Query {
     pub fn planned(self) -> WcolResult<Planned> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
         let first = plan_rows(&request, &[])?;
+        let other;
         let columns = match last_graph(&first) {
-            Ok(last) => Some(Cow::Borrowed(&last.columns)),
+            Ok(last) => Some(last.columns.as_slice()),
             // Its first graph is not its last, and may be a late read's pick.
-            Err(_) => answer_columns(&request)?.map(Cow::Owned),
+            Err(_) => {
+                other = answer_columns(&request)?;
+                other.as_deref()
+            }
         };
-        let typed = |columns: Cow<Vec<ResultColumn>>| {
-            answer_types(&request, &columns).map(|types| named(&columns, &types))
+        let columns = match columns {
+            Some(columns) => Some(named(columns, &answer_types(&request, columns)?)),
+            None => None,
         };
         Ok(Planned {
-            columns: columns.map(typed).transpose()?,
+            columns,
             first,
             query: self,
         })

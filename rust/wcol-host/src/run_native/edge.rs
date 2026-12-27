@@ -70,8 +70,9 @@ impl Peer {
         }
     }
 
-    /// What it means that this peer's end of the edge is gone. A task of this process keeps its
-    /// ends until the run is over, so one gone is a bug of the host's. A transport lets its half
+    /// What it means that this peer's end of the edge is gone before the stream's end has crossed
+    /// it. A task of this process ends only after that, and one that fails keeps its ends until
+    /// the run is over, so one gone is a bug of the host's. A transport lets its half
     /// go when the other process's connection ends, which the job may be run again past.
     fn gone(&self) -> ErrorClass {
         match self {

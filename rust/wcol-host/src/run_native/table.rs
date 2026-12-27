@@ -16,7 +16,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use wcol_exec::transport::spill::Grant;
+use wcol_data::error::WcolResult;
+use wcol_exec::transport::spill::{Grant, GrowPlan};
 
 use super::claims::Claims;
 use super::io::Completion;
@@ -35,8 +36,8 @@ pub(super) struct Table<U, T, E> {
     completions: Vec<VecDeque<Completion>>,
     /// Whether any of a task's `completions` wait, set and cleared with them.
     pending: Arc<[AtomicBool]>,
-    pub claims: Claims,
-    pub pool: Pool,
+    claims: Claims,
+    pool: Pool,
     /// Tasks not ended yet.
     unfinished: usize,
 }
@@ -191,9 +192,27 @@ impl<U, T, E> Table<U, T, E> {
         }
     }
 
+    /// The next unit for scan `task`, `None` when its group has none left.
+    pub fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
+        self.claims.next(task)
+    }
+
+    /// The pool's answer to task `at`'s growth: `None` for one that waits, and lands for the task
+    /// once memory comes back ([`Pool::grow`]).
+    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Grant> {
+        self.pool.grow(at, plan)
+    }
+
+    /// Task `at` has grown: its temporary bytes go back, and the growths there is then room for
+    /// are granted. How many tasks that put on the ready queue.
+    pub fn grown(&mut self, at: usize) -> Result<usize, BadTransition> {
+        self.pool.grown(at);
+        self.grant_growths()
+    }
+
     /// Grant the waiting growths that memory given back has room for: how many tasks that put
     /// on the ready queue.
-    pub fn grant_growths(&mut self) -> Result<usize, BadTransition> {
+    fn grant_growths(&mut self) -> Result<usize, BadTransition> {
         let granted = self.pool.granted();
         self.answer_growths(granted, Grant::Granted)
     }

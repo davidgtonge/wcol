@@ -91,17 +91,26 @@ fn a_name_taken_meanwhile_is_kept() {
         fs::create_dir(path).unwrap();
         file(&path.join("a"));
     };
+    let empty = |path: &Path| fs::create_dir(path).unwrap();
+    let kinds = [
+        ("file", &file as &dyn Fn(&Path)),
+        ("folder", &full),
+        ("empty", &empty),
+    ];
     let targets: [fn(PathBuf) -> Target; 2] = [Target::File, Target::Folder];
     for (at, target) in targets.into_iter().enumerate() {
-        for (kind, take) in [("file", &file as &dyn Fn(&Path)), ("folder", &full)] {
+        for (kind, take) in kinds {
             let raced = format!("raced-{at}-{kind}");
             let (folder, why) = export_after(&raced, target, |path, _| take(path));
             let path = folder.join("out.parquet");
             let exists = "exists, and an export replaces nothing";
             let exists = format!("{}: {exists}", path.display());
             assert_eq!(why, WcolError::new(ErrorClass::BadInput, exists), "{raced}");
-            let kept = if path.is_dir() { path.join("a") } else { path };
-            assert_eq!(fs::read(kept).unwrap(), b"another's", "{raced}");
+            match kind {
+                "file" => assert_eq!(fs::read(path).unwrap(), b"another's", "{raced}"),
+                "folder" => assert_eq!(names(&path), ["a"], "{raced}"),
+                _ => assert!(names(&path).is_empty(), "{raced}"),
+            }
             assert_eq!(folder.names(), ["out.parquet"], "{raced}");
         }
     }

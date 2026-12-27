@@ -240,8 +240,12 @@ impl Unfinished {
                 })
                 // Before it is done, as a process that ends then leaves what is there.
                 .inspect(|()| remove(&self.folder)),
-            // A folder replaces no file, and no folder that holds any.
-            Target::Folder(to) => fs::rename(&self.folder, to),
+            // A rename replaces an empty folder, and on Windows a file: std has none that never
+            // does. So the name is looked for first, which leaves the instant between.
+            Target::Folder(to) => match taken(to) {
+                Some(_) => Err(ErrorKind::AlreadyExists.into()),
+                None => fs::rename(&self.folder, to),
+            },
         };
         let (Target::File(to) | Target::Folder(to)) = &self.target;
         // The system has many errors for a name taken: what counts is whether it is.

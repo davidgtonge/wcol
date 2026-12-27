@@ -11,7 +11,7 @@ use std::sync::Arc;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatValues, IntValues, WcolBatch, WcolColumn};
 
-use super::claims::{more, Claims, More};
+use super::claims::{Claims, More};
 use super::program::held::{HeldInput, Part};
 use super::program::ScanProgram;
 use super::source::{Lent, Next};
@@ -317,11 +317,13 @@ impl HeldScan {
             (rows.end < end).then_some((at, rows.end))
         });
         let Some((at, start)) = left.or_else(|| Some((self.ready.pop_front()?, 0))) else {
-            return Ok(match (more(self.claims.as_ref()), self.claims.as_mut()) {
-                (More::Claimable, Some(claims)) => claims.ask(),
-                (More::Claiming, _) => Next::Claiming,
-                (More::Claimable, None) => return Err("units to claim, and no claims".into()),
-                (More::Nothing, _) => Next::Done,
+            let Some(claims) = &mut self.claims else {
+                return Ok(Next::Done);
+            };
+            return Ok(match claims.more {
+                More::Claimable => claims.ask(),
+                More::Claiming(_) => Next::Claiming,
+                More::Nothing => Next::Done,
             });
         };
         let part = self.input.parts[at];

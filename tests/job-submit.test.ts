@@ -131,7 +131,7 @@ function supersededContext(): GraphJobContext {
  * R2 writes, and say why a storage write of a job record fails, if it does.
  */
 function coordinator(
-  env: Record<string, string>,
+  env: Record<string, string | undefined>,
   faults: { put?: (key: string) => boolean | Promise<boolean>; store?: (record: Partial<GraphJobRecord>) => string | undefined } = {},
 ) {
   const rows = new Map<string, unknown>();
@@ -147,6 +147,7 @@ function coordinator(
     async delete(key: string) {
       return rows.delete(key);
     },
+    async setAlarm() {},
   };
   const storage = {
     ...store,
@@ -156,7 +157,6 @@ function coordinator(
     async list() {
       return new Map(rows);
     },
-    async setAlarm() {},
     async getAlarm() {
       return null;
     },
@@ -185,6 +185,15 @@ describe("coordinator settings", () => {
     const text = await response.text();
     assert.equal(response.status, 200, text);
     assert.equal(JSON.parse(text).jobId, "good");
+  });
+
+  it("does nothing of a job without the bucket its Worker should be bound to, and says so", async () => {
+    const unbound = coordinator({ OUTPUT: undefined });
+    for (const request of [countJob("unbound"), new Request("http://coordinator/jobs?jobId=unbound")]) {
+      const response = await unbound.fetch(request);
+      assert.equal(response.status, 500);
+      assert.deepEqual(await response.json(), { error: "R2 output binding is missing", errorClass: "bug" });
+    }
   });
 
   it("refuses a job when a setting is not a value it takes, naming it", async () => {

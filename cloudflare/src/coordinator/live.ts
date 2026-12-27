@@ -243,7 +243,8 @@ export function liveJobView(input: LiveInput): LiveJobView {
   const tasks: LiveTask[] = input.graph.tasks.map((task) => {
     const facts = input.facts.get(task.id);
     if (task.role === "scan") {
-      // A hash graph's scans stream to reducers; a gather graph's tasks are gathered whole.
+      // No graph run now has a "gatherTask" span: the console's recorded runs
+      // (`cloudflare/console/recordings/`) have them for the scans of a gather graph.
       const streamed = phaseOf(index, "scan", task.id, base);
       const phase = streamed.state === "waiting" ? phaseOf(index, "gatherTask", task.id, base) : streamed;
       const scan = facts?.kind === "scan" ? facts : undefined;

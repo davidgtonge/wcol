@@ -2,8 +2,9 @@
 
 use serde_json::{json, Value as Json};
 
-use super::{long, optional, required, sync_marker, Target};
+use super::{long, optional, required, sync_marker, FormatVersion, Target};
 use crate::avro_write::{container, Record};
+use crate::field_ids::entry;
 use crate::Error;
 
 /// A data file to add, and what its footer says of its columns.
@@ -29,7 +30,7 @@ pub struct FileColumn {
 }
 
 /// An optional map from a column's id to `value`, as Avro holds it: an array of pairs.
-fn map(id: i32, name: &str, [key, value]: [i32; 2], of: &str) -> Json {
+fn map([id, key, value]: [i32; 3], name: &str, of: &str) -> Json {
     let pair = json!({"type": "record", "name": format!("k{key}_v{value}"), "fields": [
         required(key, "key", json!("int")),
         required(value, "value", json!(of)),
@@ -41,39 +42,39 @@ fn map(id: i32, name: &str, [key, value]: [i32; 2], of: &str) -> Json {
     )
 }
 
-fn entry_schema(format_version: u8) -> String {
+fn entry_schema(format_version: FormatVersion) -> String {
     let mut data_file = vec![
-        required(134, "content", json!("int")),
-        required(100, "file_path", json!("string")),
-        required(101, "file_format", json!("string")),
+        required(entry::CONTENT, "content", json!("int")),
+        required(entry::PATH, "file_path", json!("string")),
+        required(entry::FORMAT, "file_format", json!("string")),
         required(
-            102,
+            entry::PARTITION,
             "partition",
             json!({"type": "record", "name": "r102", "fields": []}),
         ),
-        required(103, "record_count", json!("long")),
-        required(104, "file_size_in_bytes", json!("long")),
-        map(108, "column_sizes", [117, 118], "long"),
-        map(109, "value_counts", [119, 120], "long"),
-        map(110, "null_value_counts", [121, 122], "long"),
-        map(125, "lower_bounds", [126, 127], "bytes"),
-        map(128, "upper_bounds", [129, 130], "bytes"),
+        required(entry::RECORDS, "record_count", json!("long")),
+        required(entry::LENGTH, "file_size_in_bytes", json!("long")),
+        map(entry::COLUMN_SIZES, "column_sizes", "long"),
+        map(entry::VALUE_COUNTS, "value_counts", "long"),
+        map(entry::NULL_COUNTS, "null_value_counts", "long"),
+        map(entry::LOWER_BOUNDS, "lower_bounds", "bytes"),
+        map(entry::UPPER_BOUNDS, "upper_bounds", "bytes"),
         optional(
-            132,
+            entry::SPLIT_OFFSETS,
             "split_offsets",
-            json!({"type": "array", "items": "long", "element-id": 133}),
+            json!({"type": "array", "items": "long", "element-id": entry::SPLIT_OFFSET}),
         ),
-        optional(140, "sort_order_id", json!("int")),
+        optional(entry::SORT_ORDER, "sort_order_id", json!("int")),
     ];
-    if format_version >= 3 {
-        data_file.push(optional(142, "first_row_id", json!("long")));
+    if format_version == FormatVersion::V3 {
+        data_file.push(optional(entry::FIRST_ROW, "first_row_id", json!("long")));
     }
     json!({"type": "record", "name": "manifest_entry", "fields": [
-        required(0, "status", json!("int")),
-        optional(1, "snapshot_id", json!("long")),
-        optional(3, "sequence_number", json!("long")),
-        optional(4, "file_sequence_number", json!("long")),
-        required(2, "data_file", json!({"type": "record", "name": "r2", "fields": data_file})),
+        required(entry::STATUS, "status", json!("int")),
+        optional(entry::SNAPSHOT, "snapshot_id", json!("long")),
+        optional(entry::SEQUENCE_NUMBER, "sequence_number", json!("long")),
+        optional(entry::FILE_SEQUENCE_NUMBER, "file_sequence_number", json!("long")),
+        required(entry::DATA_FILE, "data_file", json!({"type": "record", "name": "r2", "fields": data_file})),
     ]})
     .to_string()
 }
@@ -140,7 +141,7 @@ pub fn manifest(target: &Target, snapshot_id: i64, files: &[NewFile]) -> Result<
             records.array(&offsets, |records, &offset| records.long(offset));
         });
         records.optional(Some(0), Record::long); // Unsorted.
-        if target.format_version >= 3 {
+        if target.format_version == FormatVersion::V3 {
             records.optional(None, Record::long);
         }
     }
@@ -149,7 +150,7 @@ pub fn manifest(target: &Target, snapshot_id: i64, files: &[NewFile]) -> Result<
         ("schema-id", target.schema_id.to_string()),
         ("partition-spec", "[]".to_owned()),
         ("partition-spec-id", target.spec_id.to_string()),
-        ("format-version", target.format_version.to_string()),
+        ("format-version", target.format_version.number().to_string()),
         ("content", "data".to_owned()),
     ];
     Ok(container(

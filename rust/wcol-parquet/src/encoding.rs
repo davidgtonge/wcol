@@ -82,6 +82,23 @@ impl Encoding {
     }
 }
 
+/// What Parquet calls the encoding of this Thrift code, whether the scanner decodes it or not.
+/// `None` for a code that is no encoding's.
+pub fn name(code: i32) -> Option<&'static str> {
+    Some(match code {
+        0 => "PLAIN",
+        2 => "PLAIN_DICTIONARY",
+        3 => "RLE",
+        4 => "BIT_PACKED",
+        5 => "DELTA_BINARY_PACKED",
+        6 => "DELTA_LENGTH_BYTE_ARRAY",
+        7 => "DELTA_BYTE_ARRAY",
+        8 => "RLE_DICTIONARY",
+        9 => "BYTE_STREAM_SPLIT",
+        _ => return None,
+    })
+}
+
 /// Whether values of `physical` type in `encoding` can be decoded: the one place that says so.
 pub fn supported(physical: Physical, encoding: Encoding) -> bool {
     use Encoding::*;

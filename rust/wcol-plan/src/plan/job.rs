@@ -626,7 +626,7 @@ fn parse_table_objects(value: &Value, what: &str) -> WcolResult<Vec<ObjectLocati
     Ok(locations)
 }
 
-/// `"rowGroups": [start, end]`, half-open and non-empty.
+/// One object, `{"bucket":..,"key":..}`, or `{"key":..}` of an http(s) URL; `what` names it.
 fn parse_object(value: &Value, what: &str) -> WcolResult<ObjectLocation> {
     let obj = value
         .as_object()

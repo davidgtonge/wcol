@@ -107,20 +107,9 @@ fn opened(tasks: &[ExecutionTask], at: usize, error: WcolError) -> NativeError {
     }
 }
 
-/// A table's config that cannot be made or sized, with its class.
+/// A table's config that cannot be made or sized, as the reducer's own.
 fn config_error(error: reduce::ConfigError) -> WcolError {
-    WcolError::new(reduce::config_class(error), format!("{error:?}"))
-}
-
-/// A table its task cannot hold, with the class it has at run time.
-fn unsupported(error: reduce::Unsupported) -> WcolError {
-    WcolError::new(error.class(), format!("{error:?}"))
-}
-
-/// A finaliser that cannot be sized, with the class it has at run time.
-fn finalise_error(error: finalise::FinaliseError) -> WcolError {
-    let text = format!("{error:?}");
-    WcolError::new(WcolError::from(error).class(), text)
+    reduce::Unsupported::Config(error).into()
 }
 
 /// The planned floors' sum.
@@ -195,13 +184,13 @@ fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Co
         TaskProgram::Reducer(reducer) if reducer.spill.is_some() => {
             reduce::config(reducer, BUDGET_SHARE, frame_bytes(slots.output))
                 .map(Some)
-                .map_err(unsupported)
+                .map_err(WcolError::from)
         }
         TaskProgram::Finaliser(finaliser) => match finaliser.input {
             finalise::FinaliseInput::Merge { spill_target, .. } => {
                 finalise::config(finaliser, spill_target, BUDGET_SHARE)
                     .map(Some)
-                    .map_err(finalise_error)
+                    .map_err(WcolError::from)
             }
             finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => Ok(None),
         },
@@ -284,13 +273,13 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
         }
         TaskProgram::Reducer(program) => {
             reduce::config(program, BUDGET_SHARE, frame_bytes(slots.output))
-                .map_err(unsupported)
+                .map_err(WcolError::from)
                 .and_then(|config| {
                     reduce::task_bytes(&config, slots, RUN_PARTS).map_err(config_error)
                 })
         }
         TaskProgram::Finaliser(program) => {
-            finalise::task_bytes(program, BUDGET_SHARE, slots, RUN_PARTS).map_err(finalise_error)
+            finalise::task_bytes(program, BUDGET_SHARE, slots, RUN_PARTS).map_err(WcolError::from)
         }
         TaskProgram::Join(program) => {
             join::task_bytes(program, slots, ports.outputs as usize).map_err(WcolError::from)
@@ -393,16 +382,11 @@ mod tests {
             "task 4 did not open: the scan task cannot open: scanner: column 0 of row group 0 \
              ends past 128 TiB of its file"
         );
-        // A reducer's and a finaliser's keep their text, a config's as its fields are printed.
-        // A table past what `usize` counts is WCOL's limit on a valid plan, as a floor is.
+        // A reducer's and a finaliser's are what they are at run time.
+        let config = reduce::Unsupported::Config(reduce::ConfigError::TooLarge);
         let past_memory = config_error(reduce::ConfigError::TooLarge);
+        assert_eq!(past_memory, config.into());
         assert_eq!(past_memory.class(), ErrorClass::Refused);
-        assert_eq!(past_memory.as_str(), "TooLarge");
-        let merge = finalise_error(finalise::FinaliseError::Unsupported(
-            reduce::Unsupported::Config(reduce::ConfigError::TooLarge),
-        ));
-        assert_eq!(merge.class(), ErrorClass::Refused);
-        assert_eq!(merge.as_str(), "Unsupported(Config(TooLarge))");
         let most = Slots {
             input: 0,
             output: usize::MAX - SESSION_BYTES,
@@ -411,20 +395,6 @@ mod tests {
         let summed = floor(&stream, &ports, most).unwrap_err();
         assert_eq!(summed.class(), ErrorClass::Refused);
         assert_eq!(summed.as_str(), "the task's floor is larger than memory");
-        let invalid = config_error(reduce::ConfigError::Invalid(
-            wcol_aggregate::Invalid::KeyParts,
-        ));
-        assert_eq!(invalid.class(), ErrorClass::Bug);
-        let no_memory = unsupported(reduce::Unsupported::Config(
-            reduce::ConfigError::OutOfMemory,
-        ));
-        assert_eq!(no_memory.class(), wcol_data::error::ErrorClass::Retryable);
-        assert_eq!(no_memory.as_str(), "Config(OutOfMemory)");
-        let pairs = finalise_error(finalise::FinaliseError::Unsupported(
-            reduce::Unsupported::Config(reduce::ConfigError::OutOfMemory),
-        ));
-        assert_eq!(pairs.class(), wcol_data::error::ErrorClass::Retryable);
-        assert_eq!(pairs.as_str(), "Unsupported(Config(OutOfMemory))");
     }
 
     /// A graph's scans take turns only when every task moves rows: one task that groups, and

@@ -30,10 +30,6 @@ pub(super) fn read_at(offset: u64, length: u32) -> IngestGroupChunk {
     }
 }
 
-pub(super) fn nodes(count: u32) -> Vec<NodeId> {
-    (0..count).map(NodeId).collect()
-}
-
 pub(super) fn chunk(column: u32, row_group: u32, offset: u64, length: u64) -> ChunkMeta {
     ChunkMeta {
         column,
@@ -53,13 +49,10 @@ pub(super) fn chunk(column: u32, row_group: u32, offset: u64, length: u64) -> Ch
 pub(super) fn catalog(chunks: Vec<ChunkMeta>) -> ParquetMetadataCatalog {
     ParquetMetadataCatalog {
         row_id: None,
-        tables: vec![TableMeta {
-            table: "respondents".into(),
-            objects: vec![ParquetObject {
-                object_id: "respondents.parquet".into(),
-                chunks,
-                deleted: Vec::new(),
-            }],
+        objects: vec![ParquetObject {
+            object_id: "respondents.parquet".into(),
+            chunks,
+            deleted: Vec::new(),
         }],
         leaves: Vec::new(),
     }
@@ -166,7 +159,7 @@ pub(super) fn nearby_groups() -> Vec<ChunkMeta> {
 /// `respondents` as `parts` objects of `groups` row groups each (column 0 only).
 pub(super) fn split_catalog(parts: u32, groups: u32) -> ParquetMetadataCatalog {
     let mut meta = catalog(Vec::new());
-    meta.tables[0].objects = (0..parts)
+    meta.objects = (0..parts)
         .map(|part| ParquetObject {
             object_id: format!("respondents#{part}"),
             chunks: (0..groups)

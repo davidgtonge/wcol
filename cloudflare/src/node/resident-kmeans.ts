@@ -1,6 +1,6 @@
 /**
- * A K-means job's resident session on a node: the graph one load leaves in the node's Wasm,
- * which the job's rounds then ask in turn. The node (`node.ts`) decides when a session may be
+ * A K-means job's resident session on a node: the graph one load leaves in its Wasm, which the
+ * session keeps and the job's rounds then ask in turn. The node (`node.ts`) decides when a session may be
  * used and when it ends; this file is what is done with one.
  */
 

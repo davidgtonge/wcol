@@ -1329,7 +1329,6 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
             room: Room::new(0),
             spill: None,
             scopes: Scopes::default(),
-            next_scope: 0,
             copied: 0,
         };
         let (first, rest) = bytes.split_at(bytes.len() / 2);

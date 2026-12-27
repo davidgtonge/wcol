@@ -200,16 +200,29 @@ fn a_sink_drained_through_any_room_prints_what_row_frames_print() {
         sink.end();
         let printed = rows_json(&columns, &egress.drain_to_vec().unwrap(), row_cap).unwrap();
         // Rooms of 0 bytes, a byte, and odd sizes: rows split across writes, and none lost.
-        let mut sent = Vec::new();
-        let mut room = [0u8; 97];
-        for write in 0.. {
-            if !sink.pending() {
-                break;
+        let drain = |sink: &mut JsonSink, sent: &mut Vec<u8>| {
+            let mut room = [0u8; 97];
+            for write in 0.. {
+                if !sink.pending() {
+                    break;
+                }
+                let size = [0, 1, 97, 13][write % 4];
+                let n = sink.write(&mut room[..size]).unwrap();
+                sent.extend_from_slice(&room[..n]);
             }
-            let size = [0, 1, 97, 13][write % 4];
-            let n = sink.write(&mut room[..size]).unwrap();
-            sent.extend_from_slice(&room[..n]);
+        };
+        let mut sent = Vec::new();
+        drain(&mut sink, &mut sent);
+        assert_eq!(String::from_utf8(sent).unwrap(), printed, "cap {row_cap}");
+        // Drained before each batch and before the end: the body stays open until then.
+        let (mut sink, mut sent) = (JsonSink::new(columns.clone(), row_cap), Vec::new());
+        for batch in batches(1000, 300) {
+            drain(&mut sink, &mut sent);
+            sink.push(batch);
         }
+        drain(&mut sink, &mut sent);
+        sink.end();
+        drain(&mut sink, &mut sent);
         assert_eq!(String::from_utf8(sent).unwrap(), printed, "cap {row_cap}");
         assert!(printed.len() > 20_000 || (row_cap != 0 && row_cap < 1000));
         assert_eq!(

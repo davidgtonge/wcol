@@ -1,9 +1,9 @@
 //! Plan a `POST /jobs` request (see `docs/job-api.md`) on the coordinator.
 //!
 //! The host asks [`job_sources`] which objects to read footers from, fetches them, and calls
-//! [`plan_job`]. A `json` or `parquet` job becomes one execution graph: its root prints rows,
+//! [`plan_next`]. A `json` or `parquet` job becomes one execution graph: its root prints rows,
 //! or every task (or the root) writes a Parquet object. No SQL reaches a node. Some jobs run
-//! steps first, graphs whose root rows the host hands back to [`plan_next`] for the next.
+//! steps first, graphs whose root rows the host hands back to it for the next.
 
 mod export;
 #[cfg(feature = "kmeans")]
@@ -21,7 +21,6 @@ use core::num::NonZeroU32;
 use export::plan_export;
 #[cfg(feature = "kmeans")]
 use model::plan_model;
-use std::sync::Arc;
 use tables::job_tables;
 
 #[cfg(feature = "native")]
@@ -55,12 +54,11 @@ use crate::plan::table_files::TableFile;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::MAX_SOURCES;
-use wcol_parquet::Plan;
 
 pub enum JobPlan {
     /// Iterative training over a row-producing query graph. The host retains each worker's
     /// partition while the coordinator runs versioned kernel rounds. Only a build with the
-    /// `kmeans` feature plans one; without it [`plan_job`] refuses `CREATE MODEL`.
+    /// `kmeans` feature plans one; without it [`plan_next`] refuses `CREATE MODEL`.
     CreateModel {
         exec: ExecutionPlan,
         columns: Vec<ResultColumn>,
@@ -106,7 +104,7 @@ pub enum JobPlan {
     },
 }
 
-/// The parsed job and the objects whose footers [`plan_job`] needs, in order. An Iceberg table's
+/// The parsed job and the objects whose footers [`plan_next`] needs, in order. An Iceberg table's
 /// are its data files, which its metadata names (`iceberg_table`): none here.
 pub fn job_sources(body: &str) -> WcolResult<(Job, Vec<ObjectLocation>)> {
     let job = parse_job(body)?;
@@ -134,28 +132,6 @@ fn needs_iceberg(request: &JobRequest) -> bool {
     );
     let reads = |source: &NamedObject| matches!(source.location, TableLocation::Iceberg(_));
     appends || request.sources().iter().any(reads)
-}
-
-/// The first graph of `job`, over `footers`, one per [`job_sources`] entry.
-pub fn plan_job(
-    job: &Job,
-    footers: &[Arc<Plan>],
-    max_nodes: u32,
-    batch_rows: u32,
-    min_bytes_per_node: Option<u64>,
-    hash_reducers: Option<u32>,
-) -> WcolResult<JobPlan> {
-    let host = PlanRequest {
-        max_nodes,
-        batch_rows,
-        job: job.clone(),
-        files: footers.iter().cloned().map(TableFile::Parquet).collect(),
-        iceberg: Vec::new(),
-        append: None,
-        min_bytes_per_node,
-        hash_reducers,
-    };
-    plan_next(&host, &[])
 }
 
 /// The graph of the job `host` asks for that runs after `steps`, what its step graphs
@@ -249,11 +225,7 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
 /// The next graph of [`plan_next`], a JSON job's last with a root that sends row frames.
 fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     let &PlanRequest {
-        max_nodes,
-        ref job,
-        min_bytes_per_node,
-        hash_reducers,
-        ..
+        max_nodes, ref job, ..
     } = host;
     let host_stream_cap = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
     if max_nodes > host_stream_cap {
@@ -261,7 +233,7 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
             "max_nodes {max_nodes} exceeds host limit of {host_stream_cap} input streams per node"
         )));
     }
-    let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, &job.hints)?;
+    let config = job_config(host)?;
     match &job.request {
         #[cfg(not(feature = "kmeans"))]
         JobRequest::CreateModel { .. } => Err(refused(
@@ -445,7 +417,7 @@ fn next_graph<'s>(
     }
     let start = table.places().start;
     // What planning reads of the table's files, and the query's one graph over that.
-    let derive = || table.planned(&planned.0.table);
+    let derive = || table.planned();
     let whole =
         |read, planned| Next::Query(Planned::Table(Box::new(planned), Box::new(read), table));
     // A few of a column's most counted groups, as far as the query says, are an aggregate's, so
@@ -496,22 +468,17 @@ fn next_graph<'s>(
     }
 }
 
-/// The planner config of a job on at most `max_nodes` scans.
-fn job_config(
-    max_nodes: u32,
-    min_bytes_per_node: Option<u64>,
-    hash_reducers: Option<u32>,
-    hints: &PlannerHints,
-) -> WcolResult<PhysicalPlannerConfig> {
-    let mut config = PhysicalPlannerConfig::for_coordinator(max_nodes);
-    apply_planner_hints(&mut config, hints)?;
-    if let Some(bytes) = min_bytes_per_node {
+/// The planner config of the job `host` asks for: its hints, then what the host overrides.
+fn job_config(host: &PlanRequest) -> WcolResult<PhysicalPlannerConfig> {
+    let mut config = PhysicalPlannerConfig::for_coordinator(host.max_nodes);
+    apply_planner_hints(&mut config, &host.job.hints)?;
+    if let Some(bytes) = host.min_bytes_per_node {
         if bytes == 0 {
             return Err(bad_input("min_bytes_per_node must be at least 1"));
         }
         config.min_bytes_per_node = bytes;
     }
-    if let Some(reducers) = hash_reducers {
+    if let Some(reducers) = host.hash_reducers {
         config.hash_aggregate.reducers = Some(FixedReducers::new(reducers)?);
     }
     Ok(config)
@@ -578,6 +545,7 @@ pub fn job_sources_json(request: &JobRequest) -> String {
 
 /// A host planning request: the job, its files, and the host's planner overrides.
 pub struct PlanRequest {
+    /// The most scans a graph runs at once.
     pub max_nodes: u32,
     pub batch_rows: u32,
     pub job: Job,
@@ -588,7 +556,10 @@ pub struct PlanRequest {
     pub iceberg: Vec<IcebergTable>,
     /// The Iceberg table the job appends to, if it does.
     pub append: Option<AppendTarget>,
+    /// The planned bytes a scan is worth, in place of the planner's own.
     pub min_bytes_per_node: Option<u64>,
+    /// The reducers of a hash exchange: the host knows what it runs them on, so its count wins
+    /// over the job's own hint ([`PlannerHints::hash_reducers`]).
     pub hash_reducers: Option<u32>,
 }
 

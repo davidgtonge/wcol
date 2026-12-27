@@ -99,7 +99,13 @@ impl NativeError {
 
 impl From<NativeError> for WcolError {
     fn from(error: NativeError) -> Self {
-        WcolError::new(error.class(), error.to_string())
+        let (class, message) = (error.class(), error.to_string());
+        match error {
+            NativeError::Open { error, .. } | NativeError::Task { error, .. } => {
+                error.saying(message)
+            }
+            _ => WcolError::new(class, message),
+        }
     }
 }
 

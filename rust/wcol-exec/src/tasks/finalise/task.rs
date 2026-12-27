@@ -339,7 +339,6 @@ impl FinaliseTask {
                         .filter(|keys| !keys.is_empty())
                         .map(|keys| RowSpill::new(vec![keys], parts)),
                     scopes: Scopes::default(),
-                    next_scope: 0,
                     copied: 0,
                 }))
             }

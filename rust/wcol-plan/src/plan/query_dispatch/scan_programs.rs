@@ -311,11 +311,7 @@ pub(crate) fn node_programs(
             };
             let mut program =
                 scan_program(plan, node, source, &computed, &catalog, sizing, results)?;
-            let table_objects = table.metadata.tables.first();
-            top_k_ranges(
-                &mut program,
-                table_objects.map_or(&[], |table| &table.objects),
-            );
+            top_k_ranges(&mut program, &table.metadata.objects);
             best_units_first(&mut own_units, &program);
             // Planned over its table's objects alone, it reads them where they stand in the job.
             program.source.shift(table.first_source)?;

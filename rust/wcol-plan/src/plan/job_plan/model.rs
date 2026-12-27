@@ -27,7 +27,7 @@ pub(super) fn plan_model(
     let table = sources.table(one_table(&query)?)?;
     let leaves = table.files().leaves()?;
     let planned = plan_inlined(query, &items, leaves, &[]).map_err(|err| err.context("sql"))?;
-    let table = table.planned(&planned.0.table)?;
+    let table = table.planned()?;
     let (mut exec, plan, columns) =
         plan_logical_job(planned, &table, config.max_nodes, host.batch_rows, config)?;
     let WcolPhysicalPlan::Scans(plan) = &plan else {

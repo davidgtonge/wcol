@@ -160,7 +160,7 @@ mod tests {
     fn catalog_int(min: i64, max: i64) -> ParquetMetadataCatalog {
         ParquetMetadataCatalog {
             row_id: None,
-            tables: Vec::new(),
+            objects: Vec::new(),
             leaves: vec![LeafStats {
                 min_i64: Some(min),
                 max_i64: Some(max),
@@ -238,7 +238,7 @@ mod tests {
         }];
         let metadata = ParquetMetadataCatalog {
             row_id: None,
-            tables: Vec::new(),
+            objects: Vec::new(),
             leaves: vec![LeafStats {
                 distinct_upper: Some(100),
                 min_bytes: Some(b"a".to_vec()),

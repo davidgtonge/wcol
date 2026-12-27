@@ -33,7 +33,7 @@
 //!   beneath it. A growth's move is not in the share: the pool keeps room for one move a worker.
 
 use wcol_exec::tasks::reduce::{self, ConfigError, SharedTable};
-use wcol_exec::transport::spill::GrowPlan;
+use wcol_exec::transport::spill::{Grant, GrowPlan};
 use wcol_plan::plan::physical_plan::ROW_SCAN_EIGHTHS;
 
 use super::NativeError;
@@ -198,9 +198,6 @@ pub(super) struct Pool {
     turns: u64,
     /// What growths have had of that room, which is owed to it from what growths give back.
     lent: u64,
-    /// The scans whose floors are not reserved yet, and those of them that found no room.
-    waiting: usize,
-    refused: Vec<usize>,
     /// The growths that wait for room, oldest first.
     growths: Vec<(usize, GrowPlan)>,
     /// The most a scan of rows has asked to hold past its floor.
@@ -212,7 +209,7 @@ pub(super) struct Pool {
 #[derive(Clone, Copy, Debug, Default)]
 struct Held {
     floor: Floor,
-    /// Its floor is not reserved yet.
+    /// Its floor is not reserved yet: it is a scan's, and waits its turn.
     waits: bool,
     extra: u64,
     temporary: u64,
@@ -248,11 +245,11 @@ impl Pool {
         let tasks: Vec<Held> = floors
             .into_iter()
             .map(|floor| Held {
+                waits: take_turns && floor.takes_turns(),
                 floor: Floor {
                     run: floor.run.min(run),
                     ..floor
                 },
-                waits: take_turns && floor.takes_turns(),
                 ..Held::default()
             })
             .collect();
@@ -267,8 +264,6 @@ impl Pool {
             free,
             turns: if take_turns { turns } else { 0 },
             lent: 0,
-            waiting: tasks.iter().filter(|held| held.waits).count(),
-            refused: Vec::new(),
             growths: Vec::new(),
             scan_asked: 0,
             tasks,
@@ -278,20 +273,18 @@ impl Pool {
 
     /// Whether task `at` may open: its floor is reserved, now if it takes turns and there is
     /// room ([`Self::left_by`]), which the process then gets back from what ended tasks freed.
-    /// If not, it is one of the next [`Self::woken`].
+    /// If not, there may be once a task has ended.
     pub fn open(&mut self, at: usize) -> bool {
         if !self.tasks[at].waits {
             return true;
         }
         let Some(left) = self.left_by(self.tasks[at].floor.bytes) else {
-            self.refused.push(at);
             return false;
         };
         alloc_track::give_back_freed();
         self.tasks[at].waits = false;
         self.turns = left;
-        self.waiting -= 1;
-        if self.waiting == 0 {
+        if !self.scans_wait() {
             // No scan needs the room any more: growths may.
             self.free += std::mem::take(&mut self.turns);
             self.lent = 0;
@@ -299,35 +292,38 @@ impl Pool {
         true
     }
 
-    /// What a scan whose floor is `floor` leaves of the room for turns, if it may open: no
-    /// growth waits, and it is alone or what is left holds the most a scan has asked for, and no
-    /// less than half its floor, as scans open before any has asked.
+    /// What a scan whose floor is `floor` leaves of the room for turns, if it may open: it is
+    /// alone or what is left holds the most a scan has asked for, and no less than half its
+    /// floor, as scans open before any has asked. So none opens while a growth waits: the scan
+    /// that waits is open, and asked for more than all there is before this one takes its floor.
     fn left_by(&self, floor: u64) -> Option<u64> {
         let left = self.turns.checked_sub(floor)?;
         let grows = left + self.free >= self.scan_asked.max(floor / 2);
         let alone = || !(self.tasks.iter()).any(|held| held.floor.takes_turns() && !held.waits);
-        (self.growths.is_empty() && (grows || alone())).then_some(left)
+        (grows || alone()).then_some(left)
     }
 
-    /// The tasks that found no room since a task last ended: there may be room now.
-    pub fn woken(&mut self) -> Vec<usize> {
-        std::mem::take(&mut self.refused)
+    /// Whether any scan's floor is not reserved yet.
+    fn scans_wait(&self) -> bool {
+        self.tasks.iter().any(|held| held.waits)
     }
 
-    /// Answer task `at`'s growth: granted or refused, or `None` for a scan that waits for room,
-    /// to be one of the next [`Self::granted`] or [`Self::refuse_waiting`].
-    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<bool> {
+    /// Answer task `at`'s growth: `None` for a scan's there is no room for, which waits to be one
+    /// of the next [`Self::granted`] or [`Self::refuse_waiting`].
+    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Grant> {
         let Held { floor, extra, .. } = self.tasks[at];
         if floor.takes_turns() {
             self.scan_asked = self.scan_asked.max(extra.saturating_add(plan.bytes()));
         }
-        let granted = self.grant(at, plan);
-        if !granted && floor.scan.is_some() {
+        if self.grant(at, plan) {
+            return Some(Grant::Granted);
+        }
+        if floor.scan.is_some() {
             self.growths.push((at, plan));
             return None;
         }
-        self.memory.refusals += u64::from(!granted);
-        Some(granted)
+        self.memory.refusals += 1;
+        Some(Grant::Refused)
     }
 
     /// Whether any growth waits for room.
@@ -355,6 +351,7 @@ impl Pool {
     /// back once it has grown (section 6's first policy), beside what is kept from it. What the
     /// pool lacks for a scan, the room for turns lends.
     fn grant(&mut self, at: usize, plan: GrowPlan) -> bool {
+        debug_assert!(!self.tasks[at].waits, "{at} grows before its floor is held");
         let request = plan.bytes();
         let kept = match plan.or_spill_rows {
             true => self.kept_for_scans() + self.kept_for_runs(at),
@@ -422,7 +419,7 @@ impl Pool {
         let held = std::mem::take(&mut self.tasks[at]);
         let freed = held.floor.bytes - held.floor.outputs;
         self.give_back(held.extra + held.temporary);
-        if held.floor.takes_turns() && self.waiting > 0 {
+        if held.floor.takes_turns() && self.scans_wait() {
             self.turns += freed;
         } else {
             self.free += freed;

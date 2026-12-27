@@ -1437,3 +1437,91 @@ fn group_by_all_is_the_items_that_read_a_column_and_hold_no_aggregate() {
     assert_eq!(quoted.group_by, [Expr::Ident(Ident("all"))]);
     assert!(parse_query("SELECT a FROM t GROUP BY ALL, a").is_err());
 }
+
+/// ORDER BY ALL is each SELECT item by its place, all in its one direction.
+#[test]
+fn order_by_all_is_every_item_by_its_place() {
+    let ordered = |sql: &str| {
+        let query = parse_query(sql.to_string().leak()).map_err(|err| err.msg)?;
+        Ok::<_, &str>(query.order_by.clone())
+    };
+    for direction in ["", "DESC", "ASC NULLS FIRST", "DESC NULLS LAST"] {
+        for query in [
+            "SELECT a, b + 1 AS all FROM t",
+            "SELECT DISTINCT 'x', a FROM t",
+            "SELECT a, b FROM t UNION ALL SELECT c, d FROM u",
+            "SELECT a, b FROM t INTERSECT SELECT c, d FROM u EXCEPT SELECT e, f FROM v",
+        ] {
+            assert_eq!(
+                ordered(&format!("{query} ORDER BY ALL {direction}")),
+                ordered(&format!("{query} ORDER BY 1 {direction}, 2 {direction}")),
+                "{query} {direction}"
+            );
+        }
+    }
+    for star in ["*", "a, t.*"] {
+        let refused = ordered(&format!("SELECT {star} FROM t ORDER BY ALL"));
+        assert_eq!(refused, Err("ORDER BY ALL of a *: name its columns"));
+    }
+    let quoted = ordered(r#"SELECT a FROM t ORDER BY "all""#).unwrap();
+    assert_eq!(quoted[0].expr, Expr::Ident(Ident("all")));
+}
+
+/// A bare `ALL` names no column, as in DuckDB, whose parser refuses each of these; in quotes, of
+/// a table, or as an alias it does.
+#[test]
+fn all_is_a_column_only_in_quotes() {
+    for sql in [
+        "SELECT g FROM t GROUP BY g, ALL",
+        "SELECT g FROM t GROUP BY (all)",
+        "SELECT g FROM t ORDER BY g, All",
+        "SELECT g FROM t WHERE all > 1",
+        "SELECT row_number() OVER (PARTITION BY all) FROM t",
+        "SELECT row_number() OVER (ORDER BY ALL) FROM t",
+        "SELECT all FROM t",
+        "SELECT all, id FROM t",
+        "SELECT all AS a FROM t",
+        "SELECT COUNT(all) FROM t",
+        "SELECT median(all) FROM t",
+    ] {
+        let refused = parse_query(sql).map(|_| ()).map_err(|err| err.msg);
+        let why = "ALL is a keyword here: a column of that name is written \"all\"";
+        assert_eq!(refused, Err(why), "{sql}");
+    }
+    for sql in [
+        "SELECT g FROM t WHERE id > ALL (SELECT id FROM t)",
+        "SELECT g FROM t WHERE id = all(SELECT id FROM t)",
+        "SELECT g FROM t WHERE id <> ALL (1, 2)",
+    ] {
+        let refused = parse_query(sql).map(|_| ()).map_err(|err| err.msg);
+        assert_eq!(refused, Err("a comparison with ALL (...)"), "{sql}");
+    }
+    for sql in [
+        "SELECT g FROM t GROUP BY ALL, g",
+        "SELECT g FROM t ORDER BY ALL, g",
+        "SELECT g FROM t ORDER BY all + 1",
+    ] {
+        assert!(parse_query(sql).is_err(), "{sql}");
+    }
+    for sql in [
+        r#"SELECT "all" FROM t GROUP BY "all", g ORDER BY t.all"#,
+        "SELECT g AS all FROM t",
+    ] {
+        assert!(parse_query(sql).is_ok(), "{sql}");
+    }
+    for (all, plain) in [
+        ("SELECT ALL g FROM t", "SELECT g FROM t"),
+        ("SELECT ALL (g) FROM t", "SELECT g FROM t"),
+        ("SELECT COUNT(ALL g) FROM t", "SELECT COUNT(g) FROM t"),
+        ("SELECT COUNT(ALL *) FROM t", "SELECT COUNT(*) FROM t"),
+        ("SELECT SUM(ALL g + 1) FROM t", "SELECT SUM(g + 1) FROM t"),
+        ("SELECT median(ALL g) FROM t", "SELECT median(g) FROM t"),
+    ] {
+        let select = |sql| {
+            parse_query(sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+                .select
+        };
+        assert_eq!(select(all), select(plain), "{all}");
+    }
+}

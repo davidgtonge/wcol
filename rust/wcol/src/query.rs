@@ -109,7 +109,10 @@ pub(crate) enum Place {
         not(feature = "remote"),
         expect(dead_code, reason = "only the `remote` feature opens a file elsewhere")
     )]
-    Elsewhere(Box<dyn RangeRead>),
+    Elsewhere {
+        name: String,
+        file: Box<dyn RangeRead>,
+    },
     /// In memory, which nothing writes to while it is held.
     Memory(Arc<dyn HeldTable>),
 }
@@ -190,7 +193,7 @@ impl Tables {
                 let now = std::fs::metadata(path).and_then(|file| FileVersion::of(&file));
                 now.is_ok_and(|now| now == *version)
             }
-            Place::Elsewhere(_) => false,
+            Place::Elsewhere { .. } => false,
             Place::Memory(_) => true,
         })
     }
@@ -211,12 +214,26 @@ impl Tables {
                 let why = "it was written to while a query read it";
                 Err(WcolError::new(ErrorClass::Retryable, why).context(path.display()))
             }
-            Place::Elsewhere(_) | Place::Memory(_) => Ok(()),
+            Place::Elsewhere { .. } | Place::Memory(_) => Ok(()),
         })
     }
 
+    /// `why` a query of these failed, led by the name of the file it is about, if it is about one:
+    /// the tables a job's steps wrote come after these, and have none.
+    fn naming(&self, why: WcolError) -> WcolError {
+        let source = why.source().map(usize::from);
+        match source
+            .and_then(|at| self.files.get(at))
+            .map(|open| &open.from)
+        {
+            Some(Place::Here { path, .. }) => why.context(path.display()),
+            Some(Place::Elsewhere { name, .. }) => why.context(name),
+            Some(Place::Memory(_)) | None => why,
+        }
+    }
+
     fn any_elsewhere(&self) -> bool {
-        (self.files.iter()).any(|open| matches!(open.from, Place::Elsewhere(_)))
+        (self.files.iter()).any(|open| matches!(open.from, Place::Elsewhere { .. }))
     }
 
     /// The scans of a query on `workers` within `memory` bytes, if it is not told.
@@ -278,7 +295,7 @@ impl Query {
     fn sources(&self) -> impl Iterator<Item = Source<'_>> {
         self.tables.files.iter().map(|open| match &open.from {
             Place::Here { file, .. } => Source::File(file),
-            Place::Elsewhere(file) => Source::Remote(&**file),
+            Place::Elsewhere { file, .. } => Source::Remote(&**file),
             Place::Memory(table) => Source::Held(table),
         })
     }
@@ -286,9 +303,11 @@ impl Query {
     /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them).
     pub fn json(&self, row_cap: u32, executor: Executor) -> WcolResult<JobRun> {
         let request = self.request(self.rows_job(row_cap), BATCH_ROWS);
-        let job = plan(&request)?;
         let sources: Vec<Source> = self.sources().collect();
-        run_job(&sources, &request, &job, executor, Some(self.limits.memory))
+        let memory = Some(self.limits.memory);
+        plan(&request)
+            .and_then(|job| run_job(&sources, &request, &job, executor, memory))
+            .map_err(|why| self.tables.naming(why))
     }
 
     /// Run it on `executor`, writing its rows as Parquet to `target`, as `options` say. Once it
@@ -309,11 +328,12 @@ impl Query {
             self.hints(),
         );
         let request = self.request(job, export::BATCH_ROWS);
-        let job = plan(&request)?;
+        let naming = |why| self.tables.naming(why);
+        let job = plan(&request).map_err(naming)?;
         let to = begin()?;
         let sources: Vec<Source> = self.sources().collect();
         let memory = Some(self.limits.memory);
-        run_export(&sources, &request, &job, executor, memory, to)
+        run_export(&sources, &request, &job, executor, memory, to).map_err(naming)
     }
 
     /// The columns of its answer, planning it but running none of it: `None` where a subquery
@@ -341,13 +361,14 @@ impl Query {
     ) -> WcolResult<()> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
         let memory = self.limits.memory;
-        let next = |steps: &[&[u8]]| plan_rows(&request, steps);
+        let naming = |why| self.tables.naming(why);
+        let next = |steps: &[&[u8]]| plan_rows(&request, steps).map_err(naming);
         let job = next(&[])?;
         let steps = run_steps(&job, next, |exec, tables| {
             let outs = tables.outs(exec)?;
             let sources: Vec<Source> = self.sources().chain(tables.sources()).collect();
-            let run = run_until_stopped(exec, &sources, threads, memory, stop, outs)?;
-            graph_run(exec, run)
+            let run = run_until_stopped(exec, &sources, threads, memory, stop, outs);
+            graph_run(exec, run.map_err(|why| naming(why.into()))?)
         })?;
         let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
         let types = answer_types(&request, last.columns)?;
@@ -376,7 +397,7 @@ impl Query {
                 let memory = memory - 2 * batch_bytes * sinks(graph);
                 run_until_stopped(graph, &sources, threads, memory, stop, |_| rows())
                     .map(drop)
-                    .map_err(WcolError::from)
+                    .map_err(|why| naming(why.into()))
             }
         };
         match answer.failed.into_inner() {

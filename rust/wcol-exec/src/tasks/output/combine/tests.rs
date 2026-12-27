@@ -877,12 +877,15 @@ fn a_segment_ends_when_its_key_bytes_are_full() {
 
 /// A key that breaks what the plan proved of its column, a value wider than the column's type
 /// or a NULL in a column that has none, REQUIRED or with statistics that count none, fails the
-/// scan rather than packing wrong; the rows before it key.
+/// scan rather than packing wrong; the rows before it key. Only the NULL may be the file's fault.
 #[test]
 fn a_key_past_its_proofs_is_an_error() {
     let wide: (&[i64], &[u8]) = (&[1, 1 << 40], &[1, 1]);
     let null: (&[i64], &[u8]) = (&[1, 2], &[1, 0]);
-    for ((values, nulls), id) in [(wide, 5), (null, 5), (null, 6)] {
+    let bug = (ErrorClass::Bug, "wider than its column's type");
+    let file = (ErrorClass::BadInput, "statistics count none");
+    let cases = [(wide, 5, bug), (null, 5, file), (null, 6, file)];
+    for ((values, nulls), id, (class, said)) in cases {
         let (schema, inputs, mut keyed) = keying(vec![id], 2);
         let Packing::Fixed(fixed) = schema.packing() else {
             panic!("an integer key packs");
@@ -895,10 +898,8 @@ fn a_key_past_its_proofs_is_an_error() {
         }];
         keyed.keep_words(None, 2);
         let err = key(&mut keyed, &schema, &inputs, &column, 0..2).unwrap_err();
-        assert!(
-            err.as_str().contains("breaks what the plan proved"),
-            "{err}"
-        );
+        assert_eq!(err.class(), class, "{err}");
+        assert!(err.as_str().contains(said), "{err}");
         assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..1), Ok(1));
         assert_eq!(key_at(&keyed, &schema, keyed.refs[0]), [Part::Int(1)]);
     }
@@ -959,12 +960,15 @@ fn run(
             assert!(output
                 .take_words(batch, selection.words(), selection.selected_count())
                 .is_err());
+            assert!(output.end().is_err(), "rows of the batch are left");
             output.resume(batch).unwrap();
             takes += 1;
             drain(output, Some(batch));
         }
     }
-    output.end();
+    output.end().unwrap();
+    let late = output.take_words(batch, selection.words(), selection.selected_count());
+    assert!(late.is_err(), "the last batch has gone");
     drain(output, None);
     // Then each port's End frame, in port order.
     let mut ended = Vec::new();
@@ -1545,7 +1549,7 @@ fn two_keyless_partials_merge_to_the_full_fold() {
             2,
         )
         .unwrap();
-    output.end();
+    output.end().unwrap();
     let mut frames = Vec::new();
     let mut slot = vec![0; SLOT];
     while let Some(port) = output.combiner.next_partition() {
@@ -1607,7 +1611,7 @@ fn run_tiny(
             drain(output, Some(batch));
         }
     }
-    output.end();
+    output.end().unwrap();
     drain(output, None);
     (frames, takes)
 }

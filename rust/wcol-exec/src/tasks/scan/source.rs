@@ -7,7 +7,6 @@
 
 use std::collections::VecDeque;
 use std::mem::size_of;
-use std::ops::Range;
 
 use wcol_parquet::schedule::Op;
 use wcol_parquet::{footer_budgets, reservation, Action, Budgets, Event, Scanner};
@@ -16,6 +15,7 @@ use super::claims::{more, Claims, More};
 use super::scan_memory::ScanMemory;
 
 use crate::program::row_id::row_position;
+use crate::program::types::READ_TICKETS;
 use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{
     describe, scan_config, source_offset, Dictionaries, RowGroupAt,
@@ -31,9 +31,6 @@ use lending::{begin, lend, Lending, RowIds};
 use room::ScannerRoom;
 pub use skipping::skipping_bytes;
 use skipping::Skipping;
-
-/// The tickets of this scan's reads, apart from claim tickets.
-const READ_TICKETS: Range<u32> = 0x6000_0000..0x8000_0000;
 
 /// What the scan needs of the graph.
 #[derive(Debug)]
@@ -113,7 +110,7 @@ fn answer(room: usize, ready: usize, more: More) -> Answer {
     match more {
         More::Nothing => Answer::NoMore,
         More::Claimable => Answer::Claim,
-        More::Claiming => Answer::Hold,
+        More::Claiming(_) => Answer::Hold,
     }
 }
 
@@ -316,9 +313,10 @@ impl ParquetScan {
             }
             Action::Wait => {
                 let more = more(self.claims.as_ref());
+                let claiming = matches!(more, More::Claiming(_));
                 let room = self.asked.map(|room| self.skipping.room(room));
                 let idle = self.finished.is_empty() && self.reads.is_empty();
-                if room == Some(0) && idle && more != More::Claiming {
+                if room == Some(0) && idle && !claiming {
                     // The scanner ended the row group it had queued with no bound from it, so
                     // the scan reads on as one without bounds.
                     self.skipping.awaiting = false;
@@ -331,7 +329,7 @@ impl ParquetScan {
                     Ok(Next::Stepped)
                 } else if !self.reads.is_empty() {
                     Ok(Next::Reading)
-                } else if more == More::Claiming {
+                } else if claiming {
                     Ok(Next::Claiming)
                 } else {
                     Err("the scanner waits with no read or claim in flight".into())
@@ -348,22 +346,15 @@ impl ParquetScan {
     /// The growth the scanner's pages or dictionaries wait on the host for, encoded
     /// ([`crate::transport::spill`]).
     pub fn growth(&self) -> Option<&[u8]> {
-        self.room.held.asking()
+        self.room.asking()
     }
 
     /// The host granted the growth [`Self::growth`] asks for, and the scanner's room grows by
     /// it, or refused it, which fails the scan as the page or dictionary did.
     pub fn grown(&mut self, grant: Grant) -> WcolResult<()> {
-        let (room, error) =
-            (self.room.wanted.take()).ok_or("a scan's growth answered with none asked for")?;
         let describe = |error| describe(error, &self.names, &self.lending.row_groups);
-        self.room
-            .held
-            .answer(grant)
-            .map_err(|refused| describe(error).context(refused))?;
-        self.scanner.grow(room).map_err(describe)?;
-        self.room.now = room;
-        Ok(())
+        let room = self.room.answer(grant, describe)?;
+        self.scanner.grow(room).map_err(describe)
     }
 
     /// The rows [`Next::Rows`] last lent, again, until the next call to

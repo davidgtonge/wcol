@@ -351,19 +351,6 @@ pub fn give_back_freed() {
     };
 }
 
-/// Give the calling thread its mimalloc heap, which its first allocation would otherwise make.
-/// Until then the heap is null on macOS and Windows, and mimalloc 3.3.2 crashes reading it if the
-/// thread's first call is a realloc that fits the block it has, as when a worker takes over a
-/// task another worker opened. mimalloc 3.4.0 fixed it (microsoft/mimalloc#1304), so this can go
-/// once `libmimalloc-sys` carries that or later.
-pub fn init_thread() {
-    #[cfg(feature = "native")]
-    // SAFETY: any thread may call `mi_thread_init`, which does nothing where the heap is made.
-    unsafe {
-        libmimalloc_sys::mi_thread_init()
-    };
-}
-
 /// The smallest budget at which the native binaries keep huge pages.
 #[cfg(all(feature = "native", target_os = "linux"))]
 const HUGE_PAGES_FROM: u64 = 4 << 30;

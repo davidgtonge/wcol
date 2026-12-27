@@ -21,7 +21,6 @@ use std::thread::{Builder, JoinHandle};
 use napi_sys::{self as sys, napi_callback_info, napi_env, napi_value};
 use wcol::package::{code, PANICKED};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_host::alloc_track;
 
 use crate::gate::Gate;
 
@@ -191,10 +190,7 @@ impl Call {
             sys::napi_unref_threadsafe_function(env, function);
             sys::napi_add_env_cleanup_hook(env, Some(leave), running.cast());
             let callback = Callback(function);
-            let thread = Builder::new().spawn(move || {
-                alloc_track::init_thread();
-                work(callback);
-            });
+            let thread = Builder::new().spawn(move || work(callback));
             // The machine has no thread to give, which it may have later.
             let thread = thread.map_err(|err| {
                 WcolError::new(ErrorClass::Retryable, format!("start a thread: {err}"))
@@ -407,7 +403,6 @@ unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_value)
     static NODE: Once = Once::new();
     // SAFETY: the process is Node.js, whose functions these are, and it is never closed.
     NODE.call_once(|| std::mem::forget(unsafe { sys::setup() }));
-    alloc_track::init_thread();
     for (name, function) in crate::FUNCTIONS {
         let (name, length) = (name.as_ptr().cast::<c_char>(), name.len() as isize);
         let data = (function as *const Function).cast_mut().cast();

@@ -23,7 +23,8 @@ use super::super::tests::{
 use super::super::Wait;
 use super::*;
 
-/// Without [`crate::alloc_track::init_thread`] this crashes on macOS and Windows, each time.
+/// As when a worker takes over a task that another opened. mimalloc 3.3 crashed here on macOS and
+/// Windows, each time (microsoft/mimalloc#1304).
 #[cfg(feature = "native")]
 #[test]
 fn a_threads_first_allocator_call_may_be_a_realloc_that_fits() {

@@ -42,8 +42,6 @@ use std::time::{Duration, Instant};
 use wcol_data::error::WcolResult;
 use wcol_exec::transport::spill::GrowPlan;
 
-use crate::alloc_track;
-
 use super::error::task_error;
 use super::events::{Event, Message, Outside};
 use super::io::{run_io, Completion, Io};
@@ -209,15 +207,11 @@ fn refused(why: &io::Error) -> NativeError {
     NativeError::Host(format!("start a thread: {why}"))
 }
 
-/// Start a thread of `scope` that runs `run`, once the allocator is ready for it.
+/// Start a thread of `scope` that runs `run`.
 fn start_thread<'scope>(
     scope: &'scope Scope<'scope, '_>,
     run: impl FnOnce() + Send + 'scope,
 ) -> io::Result<()> {
-    let run = move || {
-        alloc_track::init_thread();
-        run();
-    };
     Builder::new().spawn_scoped(scope, run).map(drop)
 }
 

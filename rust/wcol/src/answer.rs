@@ -11,7 +11,6 @@ use std::time::Duration;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::query::{Batch, Column, Planned, Query};
-use wcol_host::alloc_track;
 use wcol_host::run_native::Threads;
 
 /// What is said of a query that panicked, in place of the query's own error.
@@ -62,7 +61,6 @@ impl Asked {
         let (tell, told) = sync_channel(1);
         let stopped = Arc::clone(&stop);
         let run = move || {
-            alloc_track::init_thread();
             let (query, first) = match &self {
                 Self::Query(query) => (query, None),
                 Self::Planned(planned) => (&planned.query, Some(&planned.first)),

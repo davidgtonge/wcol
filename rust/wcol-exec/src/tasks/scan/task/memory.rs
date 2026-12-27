@@ -6,9 +6,8 @@ use wcol_predicate::Predicate;
 use super::fusion::split_fusion;
 use super::{computed_after_filter, computed_limits, early_and_late, ScanTaskError};
 use crate::kernels::compute::Computing;
-use crate::kernels::filter::BatchFilter;
 use crate::program::types::ClaimUnit;
-use crate::tasks::output::{output_bytes, views_bytes};
+use crate::tasks::output::{output_bytes, views_bytes, TaskFilter};
 #[cfg(feature = "csv")]
 use crate::tasks::scan::csv::CsvScan;
 #[cfg(feature = "native")]
@@ -70,7 +69,7 @@ fn computed_bytes(program: &ScanProgram, lent: usize) -> usize {
 
 /// What a scan's predicates hold ([`split_fusion`]): those its scanner fuses
 /// ([`fused_bytes`]), and those it does not on its residual filters, each as a `CASE`'s does
-/// ([`BatchFilter::bytes_for`]): its mask, a byte for each entry of the dictionary each
+/// ([`TaskFilter::bytes_for`]): its mask, a byte for each entry of the dictionary each
 /// predicate last tested, and each IN's compiled list; and the predicates themselves, copied
 /// from the program, while they compile. The scanner charges a dictionary of `n` entries at
 /// least `4n` bytes of its room.
@@ -87,7 +86,7 @@ fn filters_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
     Ok(early_and_late(program, split.remaining)
         .iter()
         .filter(|predicates| !predicates.is_empty())
-        .map(|predicates| BatchFilter::bytes_for(predicates, batch_rows, entries))
+        .map(|predicates| TaskFilter::bytes_for(predicates, batch_rows, entries))
         .fold(copied, usize::saturating_add))
 }
 

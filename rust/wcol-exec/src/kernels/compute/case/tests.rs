@@ -1,5 +1,5 @@
 use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
-use wcol_data::mask::is_set;
+use wcol_data::mask::{is_set, words_for};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use super::*;

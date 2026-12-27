@@ -38,6 +38,14 @@ const KINDS: [JoinKind; 5] = [
     JoinKind::Anti,
 ];
 
+/// What a join has of each of its sides.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sides<T> {
+    /// The side whose rows a table holds, which come first.
+    pub build: T,
+    pub probe: T,
+}
+
 /// One part of the key the sides join on: the build side's column and the probe side's,
 /// equal by `=`, which a NULL never is, or, `null_safe`, by `IS NOT DISTINCT FROM`, which two
 /// NULLs are.
@@ -56,8 +64,8 @@ pub struct JoinProgram {
     pub kind: JoinKind,
     pub build_ports: u32,
     pub probe_ports: u32,
-    /// Each side's columns as its producers number them, and in the joined rows: build, probe.
-    pub sides: [Vec<Renamed>; 2],
+    /// Each side's columns as its producers number them, and in the joined rows.
+    pub sides: Sides<Vec<Renamed>>,
     pub keys: Vec<KeyPair>,
     /// Predicates a pair of equal keys must pass to match, over the joined rows and the
     /// columns computed over them: a probe row whose pairs all fail has no match.
@@ -119,17 +127,23 @@ pub fn joins_on(physical: PhysicalType) -> bool {
     matches!(physical, Boolean | Int32 | Int64) || physical.is_bytes()
 }
 
+/// The place of `kind` in [`KINDS`].
+fn kind_tag(kind: JoinKind) -> u8 {
+    match kind {
+        JoinKind::Inner => 0,
+        JoinKind::Left => 1,
+        JoinKind::Full => 2,
+        JoinKind::Semi => 3,
+        JoinKind::Anti => 4,
+    }
+}
+
 pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
     let mut body = vec![JOIN_WIRE_VERSION];
-    body.push(
-        KINDS
-            .iter()
-            .position(|&kind| kind == program.kind)
-            .unwrap_or(0) as u8,
-    );
+    body.push(kind_tag(program.kind));
     push_u32(&mut body, program.build_ports);
     push_u32(&mut body, program.probe_ports);
-    for side in &program.sides {
+    for side in [&program.sides.build, &program.sides.probe] {
         push_u32(&mut body, side.len() as u32);
         for renamed in side {
             push_u32(&mut body, renamed.from);
@@ -201,7 +215,7 @@ fn read_program(cur: &mut Cursor<'_>) -> Result<JoinProgram, Malformed> {
         kind,
         build_ports,
         probe_ports,
-        sides: [build, probe],
+        sides: Sides { build, probe },
         keys,
         residual,
         batch_rows,

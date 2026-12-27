@@ -5,7 +5,7 @@
 use std::io::{PipeReader, Read};
 #[cfg(unix)]
 use std::os::fd::IntoRawFd;
-use std::path::PathBuf;
+use std::path::Path;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -15,7 +15,7 @@ use std::time::Duration;
 use wcol_data::error::{ErrorClass, WcolResult};
 
 use super::{exit_code, report};
-use crate::export::{Progress, Target, Unfinished, Work};
+use crate::export::{Progress, Target, Unfinished};
 use wcol_host::file_at::storage_failed;
 
 /// Do `work`, whose export, if it has one, tells `progress`, and which `limit` ends if it is not
@@ -59,9 +59,8 @@ pub(super) fn begin(target: &Target, export: &Progress) -> WcolResult<Unfinished
 fn end_after(limit: Duration, progress: Progress) -> WcolResult<()> {
     let end = move || {
         thread::sleep(limit);
-        match progress.end() {
-            Work::Done => return,
-            work => remove_unfinished(work),
+        if !progress.end(remove_unfinished) {
+            return;
         }
         report_soon(format!(
             "the query took longer than --timeout {}",
@@ -103,25 +102,21 @@ fn start(does: &str, run: impl FnOnce() + Send + 'static) -> WcolResult<()> {
     started.map(drop).map_err(failed)
 }
 
-/// Remove the folder of an export if `work` was one, unfinished, when the process began to end: its
-/// tasks still write. It first gets another name, under which they make no file: one made in it as
-/// it is removed would keep it there, and the export could end whole with files gone.
-fn remove_unfinished(work: Work) {
-    let Work::Unfinished(folder) = work else {
-        return;
-    };
-    let mut ending = folder.clone().into_os_string();
+/// Remove the hidden folder of an export whose tasks still write. It first gets another name, under
+/// which they make no file: one made in it as it is removed would keep it there.
+fn remove_unfinished(folder: &Path) {
+    let mut ending = folder.to_path_buf().into_os_string();
     ending.push(".ending");
     // Windows renames no folder that has a file open: there it is removed where it is, which
     // may take more than one try, each after a pause in which a task may close its file. The
     // process ends within a second of them all.
     const TRIES: usize = 100;
     const PAUSE: Duration = Duration::from_millis(10);
-    let folder = match std::fs::rename(&folder, &ending) {
-        Ok(()) => PathBuf::from(ending),
+    let folder = match std::fs::rename(folder, &ending) {
+        Ok(()) => Path::new(&ending),
         Err(_) => folder,
     };
-    let removed = || std::fs::remove_dir_all(&folder).is_ok() || !folder.exists();
+    let removed = || std::fs::remove_dir_all(folder).is_ok() || !folder.exists();
     let _ = retried(TRIES, PAUSE, removed);
 }
 
@@ -184,7 +179,7 @@ fn remove_if_stopped(mut stopped: PipeReader, export: Progress) -> WcolResult<()
         if stopped.read_exact(&mut signal).is_err() {
             return;
         }
-        remove_unfinished(export.end());
+        export.end(remove_unfinished);
         // SAFETY: the signal, no longer handled, ends the process. Were it blocked on this
         // thread, a command that waits for its end would wait for ever: then it ends with the
         // status a shell gives for the signal.

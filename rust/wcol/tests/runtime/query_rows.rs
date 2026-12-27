@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::Deserialize;
 use serde_json::Value;
 use wcol::native_job::footer;
-use wcol::query::{Batch, Column, Limits, Query, Table, Tables};
+use wcol::query::{Batch, Column, Limits, Planned, Query, Table, Tables};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn, OwnedData};
 use wcol_exec::program::result_columns::Print;
@@ -121,6 +121,19 @@ fn rows_on(threads: usize, query: &Query) -> WcolResult<(Vec<Column>, Vec<Value>
     Ok((columns.into_inner().unwrap(), rows, odd))
 }
 
+/// The rows of the answer to `planned`, as [`rows`] has them.
+fn planned_rows(planned: &Arc<Planned>) -> WcolResult<Vec<Value>> {
+    let batches =
+        Arc::clone(planned).answer(Threads::new(THREADS), Arc::default(), |_, batch| Ok(batch))?;
+    let columns = batches.columns().to_vec();
+    let mut rows = Vec::new();
+    for batch in batches {
+        let batch = batch?;
+        rows.extend((0..batch.rows).map(|row| printed(&columns, &batch, row)));
+    }
+    Ok(rows)
+}
+
 /// Row `row` of `batch`, each value printed as its column's type says.
 fn printed(columns: &[Column], batch: &Batch, row: usize) -> Value {
     let value = |(column, values): (&Column, &OwnedColumn)| {
@@ -224,9 +237,13 @@ fn run(asked: &Asked) -> Ended {
     if let Some(odd) = odd {
         return Wrong(format!("a value that is not of {odd}"));
     }
-    match query.columns() {
-        Ok(None) => {} // A subquery runs first.
-        Ok(Some(planned)) if planned == columns => {}
+    let planned = match query.planned() {
+        Ok(planned) => Arc::new(planned),
+        Err(why) => return Wrong(format!("not planned: {why}")),
+    };
+    match planned.columns() {
+        None => {} // A subquery runs first.
+        Some(planned) if planned == columns => {}
         planned => return Wrong(format!("{columns:?}, planned as {planned:?}")),
     }
     let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
@@ -234,6 +251,17 @@ fn run(asked: &Asked) -> Ended {
         return Wrong(format!("columns {}, and {columns:?}", json["columns"]));
     }
     let [printed, rows] = [json["rows"].as_array().unwrap().clone(), rows].map(sorted);
+    // Twice, as a run takes nothing of the plan.
+    for _ in 0..2 {
+        match planned_rows(&planned).map(sorted) {
+            Ok(again) if again.len() == rows.len() => {
+                if let Some(apart) = again.iter().zip(&rows).find(|(a, b)| !same_row(a, b)) {
+                    return Wrong(format!("from its plan: {apart:?}"));
+                }
+            }
+            again => return Wrong(format!("from its plan: {again:?}")),
+        }
+    }
     let apart = printed.iter().zip(&rows).find(|(a, b)| !same_row(a, b));
     if apart.is_none() && printed.len() == rows.len() {
         return Same;

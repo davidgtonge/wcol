@@ -10,9 +10,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use wcol_exec::transport::spill::GrowPlan;
 
-use super::super::memory::tests::{PoolKey, Standing};
+use super::super::memory::tests::{freed, PoolKey, Standing};
 use super::super::memory::{Floor, ScanFloor, Turns};
 use super::super::run::{Idle, State};
+use super::super::spill::tests::grown;
 use super::*;
 
 const FLOOR: u64 = 10;
@@ -273,14 +274,14 @@ impl Model {
                     or_spill_rows: !self.shape.scans(at),
                     ..GROWTH
                 };
-                if let Some(grant) = table.grow(at, plan) {
+                if let Some(grant) = table.grow(at, plan).unwrap() {
                     self.answer(at, grant);
                 }
             }
             Event::Grown(at) => {
                 self.tasks[at].growth = Growth::None;
                 self.tasks[at].grown -= GROWTH.temporary_bytes;
-                table.grown(at).unwrap();
+                table.grown(at, grown()).unwrap();
             }
             Event::Read(at) => self.tasks[at].read_out = true,
             Event::Land(at) => {
@@ -299,7 +300,7 @@ impl Model {
                 assert_eq!(table.passed(at, (), true).unwrap().0, Passed::End(()));
             }
             Event::Freed(at) => {
-                table.ended(at, drop).unwrap();
+                table.ended(at, freed(), drop).unwrap();
                 self.tasks[at].grown = 0;
                 (self.tasks.iter_mut()).for_each(|asked| asked.waits_its_turn = false);
             }

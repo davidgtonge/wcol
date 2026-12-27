@@ -121,7 +121,7 @@ pub(super) fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Arg
     while let Some(arg) = args.next() {
         match arg.to_str().unwrap_or_default() {
             "--threads" => threads = Some(number(args.next(), "--threads")?),
-            "--share" => share = number(args.next(), "--share")?.max(1),
+            "--share" => share = number(args.next(), "--share")?,
             "--nodes" => nodes = Some(small(args.next(), "--nodes")?),
             "--table" => table = text(args.next().ok_or("--table needs a name")?)?,
             "--memory" => memory = Some(number(args.next(), "--memory")? as u64),
@@ -183,6 +183,9 @@ pub(super) fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Arg
     }
     if nodes == Some(0) {
         return Err("--nodes must be positive".into());
+    }
+    if share == 0 {
+        return Err("--share must be positive".into());
     }
     Ok(Args {
         tables,
@@ -321,8 +324,6 @@ mod tests {
         };
         assert_eq!(takes(&said).unwrap(), taken);
         assert!(said.uncut());
-        // No process shares with fewer than itself.
-        assert_eq!(parse(&["--share", "0"]).share, 1);
     }
 
     #[test]
@@ -354,6 +355,15 @@ mod tests {
             let args = ["a.parquet", "SELECT 1", flag, "4294967297"].map(OsString::from);
             let why = parse_args(args.into_iter()).err();
             assert_eq!(why, Some(format!("{flag} is at most 4294967295")));
+        }
+    }
+
+    #[test]
+    fn none_of_what_must_be_some_is_refused() {
+        for flag in ["--share", "--nodes", "--timeout"] {
+            let args = ["a.parquet", "SELECT 1", flag, "0"].map(OsString::from);
+            let why = parse_args(args.into_iter()).err();
+            assert_eq!(why, Some(format!("{flag} must be positive")));
         }
     }
 

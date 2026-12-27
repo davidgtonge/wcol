@@ -6,6 +6,7 @@ use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::scaled::{literal, Groups, Held};
 use super::{Column, Columns, Numbers, PlanError, TYPED};
+use crate::plan::logical::Having;
 use crate::plan::sql_parser::walk::{children, visit_mut};
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Function, Ident, Over, SpreadOf};
 use wcol_aggregate::CountBound;
@@ -39,19 +40,24 @@ pub(super) fn plan_having(
     let (mut bounded, mut aggregates, mut bound) =
         (cols.clone(), groups.agg.aggregates.clone(), None);
     match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
-        Ok(()) => (*cols, groups.agg.aggregates, groups.agg.having) = (bounded, aggregates, bound),
-        Err(PlanError::Unsupported(_) | PlanError::UnsupportedFor(..)) => {}
+        Ok(()) => (*cols, groups.agg.aggregates) = (bounded, aggregates),
+        Err(PlanError::Unsupported(_) | PlanError::UnsupportedFor(..)) => bound = None,
         Err(other) => return Err(other),
     }
     // Any other HAVING keeps a group by its truth, once the group's values are final. So
     // does one beside a COUNT(DISTINCT), whose partials are pairs that no bound applies to.
-    let distinct = (groups.agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
-    if groups.agg.having.is_none() || distinct {
-        groups.agg.keep = match group_operand(having, cols, groups)? {
-            Operand::Computed(at) => Some(at),
-            _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
-        };
-    }
+    groups.agg.having = match bound {
+        Some(bound) if !groups.agg.has_distinct() => Having::Count(bound),
+        _ => {
+            let Operand::Computed(truth) = group_operand(having, cols, groups)? else {
+                return Err(PlanError::Unsupported("HAVING is not a comparison"));
+            };
+            match bound {
+                Some(bound) => Having::CountOfPairs { bound, truth },
+                None => Having::Truth(truth),
+            }
+        }
+    };
     Ok(())
 }
 

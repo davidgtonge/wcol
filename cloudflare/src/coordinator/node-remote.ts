@@ -5,8 +5,9 @@
  * prepared with `prepareTask`, its output streamed back, or uploaded as Parquet.
  */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
-import { COORDINATOR_SLOT, type TaskKind } from "../../../src/runtime/execution-graph.ts";
+import type { TaskKind } from "../../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
+import type { JobPlan } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import {
   type GraphRemote,
   type PreparedTask,
@@ -25,7 +26,7 @@ import type { PreparedOutput } from "../node/types.ts";
 import { raceTimeout } from "../timeout.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import type { TaskFacts } from "./live.ts";
-import type { Prepared } from "./plan.ts";
+import { nodeTasks, type Prepared } from "./plan.ts";
 import type { GraphJobContext } from "./context.ts";
 import { taskSources, type GraphJobRecord } from "./record.ts";
 import { heartbeatMs } from "./renewal.ts";
@@ -56,14 +57,14 @@ const ABORT_CONCURRENCY = 16;
 const ABORT_TIMEOUT_MS = 5_000;
 
 /**
- * Abort every task object of a superseded attempt, so its scans, reducers and containers stop
+ * Abort every task object of an attempt of `plan`, so its scans, reducers, residents and containers stop
  * before the next attempt starts beside them. Attempt objects are named by attempt, so this
  * frees resources rather than fencing results (the attempt fence does that): an abort that
  * fails or times out is logged and the next attempt goes ahead.
  */
-export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, graph: Pick<GraphPlan, "tasks">, attempt: number, reason: string): Promise<void> {
+export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, plan: JobPlan, attempt: number, reason: string): Promise<void> {
   const limit = createLimiter(ABORT_CONCURRENCY);
-  const tasks = graph.tasks.filter((task) => task.slot !== COORDINATOR_SLOT);
+  const tasks = nodeTasks(plan);
   const outcomes = await Promise.all(
     tasks.map((task) =>
       limit(() =>

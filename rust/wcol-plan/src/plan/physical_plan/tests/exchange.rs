@@ -20,7 +20,7 @@ fn sort_and_limit_run_after_the_final_aggregate() {
         lower_to_physical(
             &logical,
             &catalog(nearby_groups()),
-            &nodes(2),
+            2,
             &PhysicalPlannerConfig::default(),
         )
         .unwrap(),
@@ -50,15 +50,8 @@ fn a_sorted_limited_row_scan_runs_on_every_node_then_one_root() {
             .map(|row_group| chunk(0, row_group, u64::from(row_group) * 8_000, 100))
             .collect(),
     );
-    let plan = placed(
-        lower_to_physical(
-            &logical,
-            &meta,
-            &nodes(2),
-            &PhysicalPlannerConfig::default(),
-        )
-        .unwrap(),
-    );
+    let plan =
+        placed(lower_to_physical(&logical, &meta, 2, &PhysicalPlannerConfig::default()).unwrap());
     assert_eq!(
         plan.shape,
         Shape::Rows {
@@ -80,12 +73,7 @@ fn missing_dependencies_are_rejected() {
     let meta = catalog(vec![chunk(0, 0, 0, 10)]);
     let missing = scan(vec![3]);
     assert!(matches!(
-        lower_to_physical(
-            &missing,
-            &meta,
-            &nodes(1),
-            &PhysicalPlannerConfig::default()
-        ),
+        lower_to_physical(&missing, &meta, 1, &PhysicalPlannerConfig::default()),
         Err(PlaceError::MissingColumn { column: 3, .. })
     ));
     let sorted_on = |plan: WcolLogicalPlan, target| WcolLogicalPlan {
@@ -101,19 +89,14 @@ fn missing_dependencies_are_rejected() {
         sorted_on(example(), SortTarget::Column(1)),
         sorted_on(example(), SortTarget::Aggregate(1)),
     ] {
-        let lowered = lower_to_physical(
-            &unsortable,
-            &meta,
-            &nodes(1),
-            &PhysicalPlannerConfig::default(),
-        );
+        let lowered = lower_to_physical(&unsortable, &meta, 1, &PhysicalPlannerConfig::default());
         assert!(
             matches!(lowered, Err(PlaceError::Invariant(msg)) if msg.contains("sort key")),
             "{unsortable:?}"
         );
     }
     assert!(matches!(
-        lower_to_physical(&example(), &meta, &[], &PhysicalPlannerConfig::default()),
+        lower_to_physical(&example(), &meta, 0, &PhysicalPlannerConfig::default()),
         Err(PlaceError::EmptyNodes)
     ));
 }
@@ -129,11 +112,14 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
         column,
         offset: 0,
     };
-    let kept = |keep| match grouped(vec![0], vec![0], vec![count(None)]) {
+    let kept = |truth| match grouped(vec![0], vec![0], vec![count(None)]) {
         WcolLogicalPlan {
             body: Body::Aggregate(aggregate),
             ..
-        } => Body::Aggregate(Aggregate { keep, ..aggregate }),
+        } => Body::Aggregate(Aggregate {
+            having: Having::Truth(truth),
+            ..aggregate
+        }),
         plan => plan.body,
     };
     let rows = |project, windows| Body::Rows { project, windows };
@@ -176,7 +162,7 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
         ),
         (
             WcolLogicalPlan {
-                body: kept(Some(0)),
+                body: kept(0),
                 ..scan(vec![0])
             },
             "a computed value reads no aggregate or key",
@@ -199,7 +185,7 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
     let meta = catalog(vec![chunk(0, 0, 0, 10)]);
     for (plan, text) in wrong {
         let config = PhysicalPlannerConfig::default();
-        let error = lower_to_physical(&plan, &meta, &nodes(1), &config).unwrap_err();
+        let error = lower_to_physical(&plan, &meta, 1, &config).unwrap_err();
         let error = WcolError::from(error);
         assert_eq!(
             (error.class(), error.as_str()),
@@ -234,7 +220,7 @@ fn windowed(windows: Vec<Window>, config: &PhysicalPlannerConfig) -> Shape {
     };
     let mut meta = catalog(nearby_groups());
     meta.leaves = vec![LeafStats::of(PhysicalType::Int64); 3];
-    placed(lower_to_physical(&logical, &meta, &nodes(2), config).unwrap()).shape
+    placed(lower_to_physical(&logical, &meta, 2, config).unwrap()).shape
 }
 
 /// The native host's config with its window tasks fixed at four.

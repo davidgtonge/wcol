@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use jobs::{capped_json_body, executors, fixture_path, job, native_answer};
 use serde_json::Value;
 use wcol_host::run_native::{run_native, Executor, Order, Source};
-use wcol_plan::plan::job_plan::JobPlan;
+use wcol_plan::plan::job_plan::{JobPlan, JsonGraph, Stage};
 
 const TIES: &str = "ties/duckdb_ties.parquet";
 
@@ -180,7 +180,7 @@ fn random_spreads_are_their_exact_reference_resident_and_spilled() {
 
 /// Whether a reducer of `plan` spills, run on `file`.
 fn spilled(file: &[u8], plan: &JobPlan) -> bool {
-    let JobPlan::Json { exec, .. } = plan else {
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = plan else {
         panic!("expected a json plan");
     };
     let (sources, order) = ([Source::Memory(file)], Order::Tiers);

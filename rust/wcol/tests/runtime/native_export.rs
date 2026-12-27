@@ -26,7 +26,7 @@ use wcol_parquet::footer::Leaf;
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
-use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{JobPlan, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::TableFile;
 
 const RANGES: &str = "ranges/duckdb_ranges.parquet";
@@ -975,12 +975,15 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
         plan(&export_request(&source, &opened, sql, &target, &options, BUDGET).unwrap()).unwrap()
     };
     // The late read's pick is a step that prints row ids; one pass has no step.
-    let JobPlan::StepParquet { columns, .. } = planned(&late) else {
+    let JobPlan::Parquet(Stage::Step, ParquetGraph { columns, .. }) = planned(&late) else {
         panic!("{late} is read late");
     };
     assert_eq!(columns[0].name, "__row_id");
     let one_pass = format!("SELECT {LIST}");
-    assert!(matches!(planned(&one_pass), JobPlan::Parquet { .. }));
+    assert!(matches!(
+        planned(&one_pass),
+        JobPlan::Parquet(Stage::Last, _)
+    ));
 
     let executor = Executor::Single(Order::Tiers);
     export(
@@ -1012,7 +1015,10 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
     assert_eq!(written, file_columns(&whole));
     // A computed column is never read late: one root types it, as it prints.
     let computed = format!("SELECT EventTime + 1 AS next, {LIST} ORDER BY EventTime LIMIT 10");
-    assert!(matches!(planned(&computed), JobPlan::Parquet { .. }));
+    assert!(matches!(
+        planned(&computed),
+        JobPlan::Parquet(Stage::Last, _)
+    ));
 
     let run = FileRun {
         table: "t",

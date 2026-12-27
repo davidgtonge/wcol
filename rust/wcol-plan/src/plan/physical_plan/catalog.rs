@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use wcol_data::catalog::PhysicalType;
+use wcol_data::catalog::{PhysicalType, TimeUnit};
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
@@ -54,12 +54,6 @@ impl ParquetObject {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableMeta {
-    pub table: String,
-    pub objects: Vec<ParquetObject>,
-}
-
 /// What the footers say of one column's values over a whole table. Each is `None` where they
 /// do not say, or the planner should not trust what they say.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -97,9 +91,12 @@ impl LeafStats {
     }
 }
 
+/// What planning reads of one table's files, or of a join's two.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ParquetMetadataCatalog {
-    pub tables: Vec<TableMeta>,
+    /// Its Parquet objects, in job-source order: a CSV file, a table in memory and a join's
+    /// rows have none.
+    pub objects: Vec<ParquetObject>,
     /// Each column's statistics, parallel to the footer's leaves, then the row id's and the
     /// computed columns' ([`Self::with_computed`]). Empty means unknown: a hash exchange is
     /// not chosen, because a text group key must not be routed by guess.
@@ -320,9 +317,11 @@ impl ParquetMetadataCatalog {
                 (distinct(id), None)
             }
             ColumnExpr::Compare { .. } => (Some(2), Some((0, 1))),
-            ColumnExpr::TruncMinute { seconds } => {
-                trunc_minute_statistics(distinct(seconds), range(seconds))
-            }
+            ColumnExpr::DateTrunc {
+                column: seconds,
+                field: DateField::Minute,
+                ticks: Ticks::Of(TimeUnit::Seconds),
+            } => trunc_minute_statistics(distinct(seconds), range(seconds)),
             ColumnExpr::MinuteOfHour { seconds } => {
                 (min_known(distinct(seconds), Some(60)), Some((0, 59)))
             }
@@ -398,7 +397,7 @@ impl ParquetMetadataCatalog {
 
     /// One table backed by `objects` (same schema), in job-source order. Column statistics
     /// cover every object's chunks, so a table split into parts plans like the whole file.
-    pub fn from_footers(table: &str, objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
+    pub fn from_footers(objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
         use wcol_parquet::footer_plan::Chunk;
         use wcol_parquet::{
             leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds,
@@ -429,33 +428,30 @@ impl ParquetMetadataCatalog {
             })
             .collect();
         Self {
-            tables: vec![TableMeta {
-                table: table.to_string(),
-                objects: objects
-                    .iter()
-                    .map(|(object_id, footer)| ParquetObject {
-                        object_id: object_id.to_string(),
-                        chunks: footer
-                            .chunks
-                            .iter()
-                            .map(|chunk| ChunkMeta {
-                                column: chunk.leaf,
-                                row_group: chunk.row_group,
-                                offset: chunk.pages.start,
-                                length: chunk.pages.len,
-                                rows: footer.row_groups[chunk.row_group as usize],
-                                dictionary_in_span: chunk.pages.dictionary.is_some(),
-                                codec: chunk.pages.codec,
-                                uncompressed: chunk.pages.uncompressed,
-                                encodings: chunk.pages.encodings,
-                                dictionary_bytes: chunk.pages.dictionary,
-                                int_range: int_range(chunk.min_i64, chunk.max_i64),
-                            })
-                            .collect(),
-                        deleted: footer.deleted.clone(),
-                    })
-                    .collect(),
-            }],
+            objects: objects
+                .iter()
+                .map(|(object_id, footer)| ParquetObject {
+                    object_id: object_id.to_string(),
+                    chunks: footer
+                        .chunks
+                        .iter()
+                        .map(|chunk| ChunkMeta {
+                            column: chunk.leaf,
+                            row_group: chunk.row_group,
+                            offset: chunk.pages.start,
+                            length: chunk.pages.len,
+                            rows: footer.row_groups[chunk.row_group as usize],
+                            dictionary_in_span: chunk.pages.dictionary.is_some(),
+                            codec: chunk.pages.codec,
+                            uncompressed: chunk.pages.uncompressed,
+                            encodings: chunk.pages.encodings,
+                            dictionary_bytes: chunk.pages.dictionary,
+                            int_range: int_range(chunk.min_i64, chunk.max_i64),
+                        })
+                        .collect(),
+                    deleted: footer.deleted.clone(),
+                })
+                .collect(),
             leaves: stats,
             row_id: row_id_column(leaves.len()),
         }
@@ -508,7 +504,12 @@ mod tests {
         assert_eq!(range(arith(ArithOp::Mul, 0, 2)), Some((-int32_max, 0)));
         assert_eq!(range(arith(ArithOp::Mul, 1, 1)), None, "past INT64");
         assert_eq!(range(arith(ArithOp::Rem, 0, 3)), None);
-        assert_eq!(range(ColumnExpr::TruncMinute { seconds: 1 }), None);
+        let minute = ColumnExpr::DateTrunc {
+            column: 1,
+            field: DateField::Minute,
+            ticks: Ticks::Of(TimeUnit::Seconds),
+        };
+        assert_eq!(range(minute), None);
     }
 
     #[test]

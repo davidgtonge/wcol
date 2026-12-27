@@ -38,8 +38,8 @@ export function r2Bucket(env: R2Env, name: string) {
 }
 
 /**
- * The R2 binding a source names as `bucket`: `output`, or a bucket jobs only read, `lake` being
- * the binding `R2_LAKE`. The prefix keeps a job from naming any other binding.
+ * The R2 binding named `name`: `output`, or a bucket of sources and of tables appended to, `lake`
+ * being the binding `R2_LAKE`. The prefix keeps a job from naming any other binding.
  */
 export function sourceBucket(env: R2Env, name: string): R2OutputBucket {
   if (parseR2BindingName(name)) return r2Bucket(env, name);
@@ -342,10 +342,4 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
       isolatePeak: isolatePeak.peak(),
     });
   }
-}
-
-export function outputBucketFor(env: GraphTaskEnv, bindingName: string): R2OutputBucket {
-  // The coordinator names it (`sinkTarget`): `output`, or the bucket of a table appended to.
-  if (bindingName) return sourceBucket(env, bindingName);
-  return r2Bucket(env, "output");
 }

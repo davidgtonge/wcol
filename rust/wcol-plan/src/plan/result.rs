@@ -22,6 +22,7 @@ use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{
     CoordinatorStep, ExportColumn, ExportFormat, FinaliseSink, TailProgram,
 };
+use wcol_exec::tasks::finalise::RowsInput;
 
 /// Result columns for `plan` under the frontend's `SELECT` list `output`. An aggregate's row
 /// holds its keys, then its aggregates; a footer answer's, its aggregates.
@@ -100,30 +101,20 @@ pub fn row_steps(
     steps
 }
 
-/// A window root's steps over every window task's rows: [`row_steps`] without the `windows`,
-/// which the tasks computed. A task sends an integer SUM as `i64`, or as exact text where one
-/// of its own outgrew it, so a root that orders the rows is told which columns are such sums:
+/// Every window task's rows, as a root takes them. A task sends an integer SUM as `i64`, or as
+/// exact text where one of its own outgrew it, so the root is told which columns are such sums:
 /// it orders them as integers, and any other text as bytes.
-pub fn window_root_steps(
-    windows: &[Window],
-    catalog: &[CatalogColumn],
-    sort: &[SortKey],
-    limit: Option<Limit>,
-    project: Option<&[u32]>,
-) -> WcolResult<Vec<CoordinatorStep>> {
+pub fn window_root_rows(windows: &[Window], catalog: &[CatalogColumn]) -> WcolResult<RowsInput> {
     let mut sums = Vec::new();
     for window in windows {
         if sums_integers(window, catalog)? {
             sums.push(window.column);
         }
     }
-    let told = (!sort.is_empty() && !sums.is_empty()).then_some(CoordinatorStep::IntegerSums(sums));
-    let mut steps: Vec<_> = told.into_iter().collect();
-    steps.extend(row_steps(&[], sort, limit, project));
-    Ok(steps)
+    Ok(RowsInput::Sent { sums })
 }
 
-/// A window task's steps, before a root runs [`window_root_steps`] over every
+/// A window task's steps, before a root runs [`row_steps`] without the `windows` over every
 /// task's rows: its `windows`, then, under a LIMIT, its first `skip + fetch` rows by `sort`
 /// (any, unsorted), then the columns the root reads, `project`'s and `sort`'s.
 pub fn window_task_steps(
@@ -288,15 +279,11 @@ fn sums_integers(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<bool>
     Ok(!PhysicalType::is_float(summed.physical))
 }
 
-/// The finalizer's steps for an aggregate: the truth HAVING keeps its groups by, when a count
-/// does not bound them; its sort, with sort targets moved onto the finalized row columns; and
-/// its limit.
+/// The finalizer's steps for an aggregate: its sort, with sort targets moved onto the finalized
+/// row columns, and its limit.
 pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
     let group_by = &merge.aggregate.group_by;
     let keys = group_by.len() as u32;
-    let values = keys + merge.aggregate.aggregates.len() as u32;
-    let truth = merge.aggregate.having.truth();
-    let keep = truth.map(|at| CoordinatorStep::Keep(values + at));
     let sort = merge
         .sort
         .iter()
@@ -315,10 +302,7 @@ pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
             })
         })
         .collect::<WcolResult<Vec<_>>>()?;
-    Ok(keep
-        .into_iter()
-        .chain(order_steps(sort, merge.limit))
-        .collect())
+    Ok(order_steps(sort, merge.limit))
 }
 
 /// An aggregate export's finalizer tail: [`finalize_steps`], then the result columns in

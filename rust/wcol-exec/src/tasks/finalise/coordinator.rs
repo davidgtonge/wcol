@@ -13,8 +13,6 @@ use crate::program::types::{SortKey, Window};
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_parquet::codec::Codec;
 
-const COORDINATOR_WIRE_VERSION: u8 = 11;
-
 /// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportColumn {
@@ -158,35 +156,18 @@ pub enum FinaliseSink {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoordinatorStep {
     Project(Vec<u32>),
-    /// The groups whose truth in this column is true, as HAVING keeps them: the final values
-    /// drop the rest as they land ([`GroupOrder`](super::values::GroupOrder)).
-    Keep(u32),
     Sort(Vec<SortKey>),
-    /// The columns of the rows that are integer sums a task before made: `i64`, or exact
-    /// decimal text in a batch where one outgrew `i64`. A sort orders them as integers; any
-    /// other text is a table's, and orders as bytes whatever it spells.
-    IntegerSums(Vec<u32>),
     /// Each row with a column for each window, once every row is in (`kernels::window`).
     Window(Vec<Window>),
     Limit {
         skip: u64,
         fetch: Option<u64>,
     },
-    /// The rows `ids` names, in that order, put back together from a late read's column
-    /// groups by their `row_id` column (`GatheredRows::by_id`). `beside` is one more column
-    /// group, which the planner holds already: row frames of those rows, with their row ids,
-    /// or none.
-    RowsById {
-        row_id: u32,
-        ids: Vec<i64>,
-        beside: Vec<u8>,
-    },
 }
 
 /// `tail` as one list: its steps, then its sink, unless that is row frames.
 pub(crate) fn encode_tail(TailProgram { steps, sink }: &TailProgram) -> Vec<u8> {
     let mut out = Vec::new();
-    out.push(COORDINATOR_WIRE_VERSION);
     let listed = steps.len() + usize::from(*sink != FinaliseSink::Rows);
     push_u32(&mut out, listed as u32);
     for step in steps {
@@ -223,31 +204,6 @@ pub(crate) fn encode_tail(TailProgram { steps, sink }: &TailProgram) -> Vec<u8> 
                     None => out.push(0),
                 }
             }
-            CoordinatorStep::RowsById {
-                row_id,
-                ids,
-                beside,
-            } => {
-                out.push(5);
-                push_u32(&mut out, *row_id);
-                push_u32(&mut out, ids.len() as u32);
-                for id in ids {
-                    push_u64(&mut out, *id as u64);
-                }
-                push_u32(&mut out, beside.len() as u32);
-                out.extend_from_slice(beside);
-            }
-            CoordinatorStep::Keep(column) => {
-                out.push(7);
-                push_u32(&mut out, *column);
-            }
-            CoordinatorStep::IntegerSums(columns) => {
-                out.push(9);
-                push_u32(&mut out, columns.len() as u32);
-                for column in columns {
-                    push_u32(&mut out, *column);
-                }
-            }
         }
     }
     match sink {
@@ -275,7 +231,6 @@ enum Listed {
 
 pub(crate) fn decode_tail(bytes: &[u8]) -> Result<TailProgram, Malformed> {
     let mut cur = Cursor::new(bytes);
-    cur.version(COORDINATOR_WIRE_VERSION)?;
     let listed = cur.list(decode_listed)?;
     cur.end()?;
     let mut tail = TailProgram::default();
@@ -306,14 +261,7 @@ fn decode_listed(cur: &mut Cursor<'_>) -> Result<Listed, Malformed> {
                 columns: read_export_columns(cur)?,
             }))
         }
-        5 => CoordinatorStep::RowsById {
-            row_id: cur.u32()?,
-            ids: cur.list(Cursor::i64)?,
-            beside: cur.list(Cursor::u8)?,
-        },
-        7 => CoordinatorStep::Keep(cur.u32()?),
         8 => CoordinatorStep::Window(cur.list(decode_window)?),
-        9 => CoordinatorStep::IntegerSums(cur.list(Cursor::u32)?),
         #[cfg(feature = "coordinator")]
         6 => {
             return Ok(Listed::Sink(FinaliseSink::Json {
@@ -331,8 +279,7 @@ mod tests {
 
     #[test]
     fn a_step_count_beyond_the_input_is_rejected_before_allocating() {
-        let mut steps = vec![COORDINATOR_WIRE_VERSION];
-        steps.extend_from_slice(&u32::MAX.to_le_bytes());
+        let steps = u32::MAX.to_le_bytes();
         assert_eq!(decode_tail(&steps), Err(Malformed::CutShort));
     }
 
@@ -469,13 +416,13 @@ mod tests {
         };
         let wire = encode_tail(&file);
         assert_eq!(decode_tail(&wire).as_ref(), Ok(&file));
-        // Past the version and the count.
-        let (head, listed) = wire.split_at(5);
+        // Past the count.
+        let (head, listed) = wire.split_at(4);
         let step = encode_tail(&TailProgram::rows(file.steps.clone()));
         let sink = &listed[step.len() - head.len()..];
         for after in [&step[head.len()..], sink] {
             let mut wire = [head, listed, after].concat();
-            wire[1] += 1;
+            wire[0] += 1;
             assert_eq!(
                 decode_tail(&wire),
                 Err(Malformed::Invalid("a finaliser's sink is not its last"))

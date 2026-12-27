@@ -1,7 +1,7 @@
 use super::driver::Driver;
 use super::reading::{self, HostReader, Reading};
 use super::*;
-use crate::tasks::finalise::{FinaliseInput, FinaliseProgram, FinaliseTask};
+use crate::tasks::finalise::{FinaliseInput, FinaliseProgram, FinaliseTask, RowsInput};
 use crate::tasks::output::Written;
 use crate::tasks::scan::task::Action as TaskAction;
 use crate::transport::ports::{OutPort, Wrote};
@@ -26,7 +26,7 @@ fn ports(inputs: u32, outputs: u32) -> PoolPorts {
 fn passing_rows(input_ports: u32, output_ports: u32) -> WcolResult<StreamPoolSession> {
     let program = FinaliseProgram {
         producer_count: input_ports,
-        input: FinaliseInput::Rows,
+        input: FinaliseInput::Rows(RowsInput::PLAIN),
         tail: Default::default(),
     };
     let task = FinaliseTask::open(&program, input_ports, 1, SLOT as usize, RunParts::Any)?;

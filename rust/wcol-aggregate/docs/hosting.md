@@ -12,8 +12,7 @@ and is now `wcol-aggregate`, and `wcol-engine` is now `wcol-exec` (`reducer_v2::
 `wcol-exec/src/tasks/reduce/config.rs`). The engine's own reducer (`AggregateOp`) has since been
 removed, so every hash reducer is this one and decision 6 no longer holds: no other reducer is
 left to keep. `groupSpill` is still a planner hint (`wcol-plan/src/plan/job.rs`); with it off
-the planner gives a reducer no spill target and may refuse a plan whose groups do not fit its
-reducers.
+the planner refuses a plan that groups on reducers, each of which needs a spill target.
 
 ## Why
 

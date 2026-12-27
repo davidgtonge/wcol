@@ -431,7 +431,7 @@ fn reducer(group_by: u32, target: SpillTarget) -> HashReducerProgram {
         cut: wcol_aggregate::Cut::None,
         ties: Vec::new(),
         having: None,
-        spill: Some((target, 0)),
+        spill: (target, 0),
         emit_aggregates: None,
     }
 }

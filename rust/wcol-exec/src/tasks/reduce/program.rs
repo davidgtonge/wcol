@@ -10,6 +10,10 @@ use crate::program::types::AggExpr;
 use wcol_aggregate::{CountBound, Cut};
 use wcol_data::catalog::CatalogColumn;
 
+/// The body's first byte, which its layout's every change bumps: a host refuses a program of a
+/// planner that lays it out otherwise.
+const REDUCER_WIRE_VERSION: u8 = 1;
+
 /// The body of a hash reducer program, after its opcode, as [`decode_hash_reducer_program`]
 /// reads it: the same for both reducers.
 pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>) {
@@ -26,6 +30,7 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         spill,
         emit_aggregates,
     } = program;
+    out.push(REDUCER_WIRE_VERSION);
     push_u32(out, *producer_count);
     encode_schema_inputs(out, catalog, group_by, aggregates);
     push_u64(out, *skip);
@@ -42,14 +47,9 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         push_u32(out, part);
     }
     encode_count_bound(out, *having);
-    match spill {
-        Some((target, partition)) => {
-            out.push(1);
-            encode_target(out, *target);
-            push_u32(out, *partition);
-        }
-        None => out.push(0),
-    }
+    let (target, partition) = *spill;
+    encode_target(out, target);
+    push_u32(out, partition);
     if let Some(aggs) = emit_aggregates {
         out.push(1);
         let mut encoded = Vec::new();
@@ -78,8 +78,9 @@ pub struct HashReducerProgram {
     pub ties: Vec<u32>,
     /// The HAVING it applies to its groups, which are whole ([`wcol_aggregate::Limit`]).
     pub having: Option<CountBound>,
-    /// The spill target and the partition, when spill is on.
-    pub spill: Option<(SpillTarget, u32)>,
+    /// How large its table grows before it spills, and the partition whose session its runs are
+    /// of. The planner refuses a job whose reducers may not spill.
+    pub spill: (SpillTarget, u32),
     /// When set, output frames are padded to this aggregate list, folded (the query's union
     /// schema), so complementary producers merge at the finaliser. Each of `aggregates` takes
     /// the next of it alike, unfolded, so a COUNT(DISTINCT c) and a COUNT(c) keep their places.
@@ -93,6 +94,7 @@ pub fn decode_hash_reducer_program(cur: &mut Cursor<'_>) -> Result<HashReducerPr
 }
 
 fn read_program(cur: &mut Cursor<'_>) -> Result<HashReducerProgram, Malformed> {
+    cur.version(REDUCER_WIRE_VERSION)?;
     let producer_count = cur.u32()?;
     if producer_count == 0 {
         return Err(Malformed::Invalid("no scan producers"));
@@ -106,10 +108,7 @@ fn read_program(cur: &mut Cursor<'_>) -> Result<HashReducerProgram, Malformed> {
     let cut = decode_cut(cur.u32()?);
     let ties = cur.list(Cursor::u32)?;
     let having = decode_count_bound(cur)?;
-    let spill = match cur.u8()? {
-        0 => None,
-        _ => Some((decode_target(cur)?, cur.u32()?)),
-    };
+    let spill = (decode_target(cur)?, cur.u32()?);
     let emit_aggregates = match cur.exhausted() {
         true => None,
         false => match cur.u8()? {

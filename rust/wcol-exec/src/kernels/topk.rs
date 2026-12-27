@@ -119,11 +119,10 @@ impl TopKOp {
                 .ok_or_else(|| format!("topk column {} was not decoded", key.column))?;
             key_columns.push(*column);
         }
-        for row in from..view.row_count {
-            if selected.is_none_or(|words| is_set(words, row)) {
-                if let Some(bytes) = self.offer(view, key_columns, row, room)? {
-                    return Ok(Offered::Needs { bytes, row });
-                }
+        let is_selected = |&row: &usize| selected.is_none_or(|words| is_set(words, row));
+        for row in (from..view.row_count).filter(is_selected) {
+            if let Some(bytes) = self.offer(view, key_columns, row, room)? {
+                return Ok(Offered::Needs { bytes, row });
             }
         }
         Ok(Offered::All)

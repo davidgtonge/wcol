@@ -58,6 +58,6 @@ describe("R2 spill byte port", () => {
     assert.ok(bucket.puts >= 1, "expected at least one spill run upload");
     assert.ok(bucket.bytesUploaded > 0);
     assert.ok(bucket.gets >= 1, "merge scan should read spill runs back");
-    assert.ok([...bucket.objects.keys()].some((key) => key.includes("wcol-spill/")));
+    assert.deepEqual([...bucket.objects.keys()], [], "a finished task deletes its spill runs");
   });
 });

@@ -9,7 +9,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::json::check_time_of_day;
-use wcol_plan::plan::job_plan::{answer_types, plan_rows};
+use wcol_plan::plan::job_plan::{answer_columns, answer_types, plan_rows};
 use wcol_plan::plan::{ExecutionPlan, ResultType};
 
 use super::{Batch, Column, Query, BATCH_ROWS};
@@ -24,6 +24,17 @@ const ANSWER_BYTES: u64 = 4 << 20;
 const ANSWER_PART: u64 = 8;
 
 impl Query {
+    /// The columns of its answer, planning it but running none of it: `None` where a subquery
+    /// runs before the rest can be planned. [`Self::rows`] gives those too.
+    pub fn columns(&self) -> WcolResult<Option<Vec<Column>>> {
+        let request = self.request(self.rows_job(0), BATCH_ROWS);
+        let Some(columns) = answer_columns(&request)? else {
+            return Ok(None);
+        };
+        let types = answer_types(&request, &columns)?;
+        Ok(Some(named(&columns, &types)))
+    }
+
     /// Run it on `threads`. `begin` is given the answer's columns, once they are known, and what
     /// it returns each batch of its rows as it is made: in order, from one thread at a time, if
     /// the query orders them, else from several at once. A thread waits while its call does, the

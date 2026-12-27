@@ -205,7 +205,7 @@ impl<W> Host for Sched<'_, W> {
     }
 
     fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
-        self.table.grown(at).map(drop)
+        self.table.grown(at)
     }
 
     fn cancelled(&self) -> bool {

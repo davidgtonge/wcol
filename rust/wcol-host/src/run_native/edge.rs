@@ -18,10 +18,9 @@
 //! - **A buffer given back wakes its producer only if the producer waits for it:** its task
 //!   would write to its port, and found the free queue empty. A producer takes a free buffer as
 //!   it publishes, or once it would write; woken for every buffer back, a scan of 128 ports
-//!   would step again 128 times a flush, for nothing. The producer says it waits, then looks
-//!   again; the consumer gives back, then sees whether it waits: a fence between each pair, so
-//!   one of them sees the other, and no wakeup is lost. A transport producer is always told:
-//!   each buffer back is a credit it sends on.
+//!   would step again 128 times a flush, for nothing. No wakeup is lost
+//!   ([`waiting`]). A transport producer is always told: each buffer back is a credit it sends
+//!   on.
 //! - **An end goes with its task.** A producer ends once its stream's end is sent, with its
 //!   last buffers still published or being read: what the consumer gives back then is freed,
 //!   and what the free queue held went with the producer's end.
@@ -31,12 +30,14 @@
 //!   end rings the transport ([`Peer::Remote`]) where it would wake a task, and the transport
 //!   wakes the task from outside the executor.
 
-use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::Arc;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::stream_pool::{Origin, StreamPoolSession};
+
+use waiting::Waiting;
+
+mod waiting;
 
 /// What an edge's full queue carries, in order: each published buffer with the bytes it holds,
 /// then the stream's end, `Absent` when it carried none.
@@ -164,9 +165,6 @@ pub struct Receiving {
     free: Receiver<Box<[u8]>>,
 }
 
-/// Whether an edge's producer waits for a buffer back, shared by the edge's ends.
-type Waiting = Arc<AtomicBool>;
-
 /// The two queues of an edge, full and free, and whether its producer waits for a buffer.
 type Queues = (
     (SyncSender<Item>, Receiver<Item>),
@@ -262,7 +260,10 @@ impl Out {
             // A port with news that published nothing and has not ended is one its task would
             // write.
             let buf = match receive(&self.free, self.to.gone())? {
-                None if !took => self.wait_for_free()?,
+                None if !took => {
+                    let look = || receive(&self.free, self.to.gone());
+                    self.waiting.unless(look)?
+                }
                 buf => buf,
             };
             if let Some(buf) = buf {
@@ -271,18 +272,6 @@ impl Out {
             }
         }
         Ok(moved)
-    }
-
-    /// Ask the consumer to wake the producer when it gives a buffer back, then look again: one
-    /// may have come back meanwhile.
-    fn wait_for_free(&self) -> WcolResult<Option<Box<[u8]>>> {
-        self.waiting.store(true, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
-        let buf = receive(&self.free, self.to.gone())?;
-        if buf.is_some() {
-            self.waiting.store(false, Ordering::SeqCst);
-        }
-        Ok(buf)
     }
 }
 
@@ -365,20 +354,13 @@ impl Receiving {
     }
 }
 
-/// Give a read buffer back to its producer: whether the producer waits for it
-/// ([`Out::wait_for_free`]), and needs a wake.
-fn give_back(
-    free: &SyncSender<Box<[u8]>>,
-    waiting: &AtomicBool,
-    buf: Box<[u8]>,
-) -> WcolResult<bool> {
-    match free.try_send(buf) {
+/// Give a read buffer back to its producer: whether the producer waits for it, and needs a wake.
+fn give_back(free: &SyncSender<Box<[u8]>>, waiting: &Waiting, buf: Box<[u8]>) -> WcolResult<bool> {
+    waiting.given(|| match free.try_send(buf) {
         // A producer that has ended takes nothing back: the buffer is freed here.
-        Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-        Err(TrySendError::Full(_)) => return Err(full()),
-    }
-    fence(Ordering::SeqCst);
-    Ok(waiting.swap(false, Ordering::SeqCst))
+        Ok(()) | Err(TrySendError::Disconnected(_)) => Ok(()),
+        Err(TrySendError::Full(_)) => Err(full()),
+    })
 }
 
 /// What it means to a transport's half that the task's end of the edge is gone: the task

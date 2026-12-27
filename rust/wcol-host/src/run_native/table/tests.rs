@@ -121,6 +121,7 @@ impl Clone for Table<(), (), ()> {
             slots: self.slots.clone(),
             refused: self.refused.clone(),
             ready: self.ready.clone(),
+            queued: self.queued,
             turned_away: self.turned_away.clone(),
             completions: self.completions.clone(),
             pending: self.pending.iter().map(flag).collect(),
@@ -250,6 +251,7 @@ impl Model {
         self.trace.push(event);
         let busy = (0..self.tasks.len()).any(|at| self.runs(at) || self.life(at) == Life::Ending);
         let table = &mut self.table;
+        let (ready, queued) = (table.ready.len(), table.queued);
         match event {
             Event::Start(index) => {
                 let at = table.ready[index];
@@ -278,15 +280,13 @@ impl Model {
             Event::Grown(at) => {
                 self.tasks[at].growth = Growth::None;
                 self.tasks[at].grown -= GROWTH.temporary_bytes;
-                let before = table.ready.len();
-                let queued = table.grown(at).unwrap();
-                assert_eq!(table.ready.len(), before + queued, "{:?}", self.trace);
+                table.grown(at).unwrap();
             }
             Event::Read(at) => self.tasks[at].read_out = true,
             Event::Land(at) => {
                 self.tasks[at].read_out = false;
                 match table.landed(at, read()).unwrap() {
-                    Landed::Waits(_) => self.tasks[at].unseen = self.may_miss(at),
+                    Landed::Waits => self.tasks[at].unseen = self.may_miss(at),
                     Landed::Late(_) => assert!(self.finished(at), "dropped"),
                 }
             }
@@ -299,9 +299,7 @@ impl Model {
                 assert_eq!(table.passed(at, (), true).unwrap().0, Passed::End(()));
             }
             Event::Freed(at) => {
-                let before = table.ready.len();
-                let queued = table.ended(at, drop).unwrap();
-                assert_eq!(table.ready.len(), before + queued, "{:?}", self.trace);
+                table.ended(at, drop).unwrap();
                 self.tasks[at].grown = 0;
                 (self.tasks.iter_mut()).for_each(|asked| asked.waits_its_turn = false);
             }
@@ -327,6 +325,15 @@ impl Model {
                 }
             }
         }
+        // An executor tells a worker of each task queued, by this count.
+        let taken = usize::from(matches!(event, Event::Start(_)));
+        let table = &self.table;
+        assert_eq!(
+            table.ready.len() + taken - ready,
+            table.queued - queued,
+            "{:?}",
+            self.trace
+        );
     }
 
     fn place(&self, at: usize) -> Place {
@@ -567,9 +574,9 @@ fn a_completion_waits_only_for_a_task_that_will_apply_it() {
         let finished = matches!(from, Life::Ending | Life::Ended(()));
         let bad = |asked| BadTransition { from, asked };
         let refusal = || Completion::Grown(Grant::Refused);
+        let queued = table.queued();
         match table.landed(at, read()) {
-            Ok(Landed::Waits(Enqueue::Yes)) => assert_eq!(from, BLOCKED),
-            Ok(Landed::Waits(Enqueue::No)) => assert!(asks && from != BLOCKED, "{from:?}"),
+            Ok(Landed::Waits) => assert!(asks, "{from:?}"),
             Ok(Landed::Late(_)) => assert!(finished, "{from:?}"),
             Err(error) => assert_eq!((error, asks || finished), (bad(Asked::Land), false)),
         }
@@ -580,10 +587,11 @@ fn a_completion_waits_only_for_a_task_that_will_apply_it() {
             finished
         );
         match table.landed(at, refusal()) {
-            Ok(landed) => assert!(asks && matches!(landed, Landed::Waits(Enqueue::No))),
+            Ok(landed) => assert!(asks && matches!(landed, Landed::Waits)),
             Err(error) => assert_eq!((error, asks), (bad(Asked::Land), false)),
         }
         assert_ne!(table.slots()[at], BLOCKED);
+        assert_eq!(table.queued() - queued, usize::from(from == BLOCKED));
         assert_eq!(
             table.completions(at).len(),
             3 * usize::from(asks),

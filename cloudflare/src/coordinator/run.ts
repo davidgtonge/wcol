@@ -12,17 +12,17 @@ import {
   sinkObjects,
 } from "../../../src/runtime/coordinator/run-graph.ts";
 import { createStageTimeline, type StageSpan } from "../../../src/runtime/coordinator/stage-timeline.ts";
-import { r2Bucket } from "../node/node.ts";
+import { r2Bucket, readSources } from "../node/program.ts";
 import { attemptKey, forgetWork, nextUnit, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { coloOnce } from "../colo.ts";
-import { FOOTER_READS, graphOf, planNext, type Prepared, readSources, writtenFooter } from "./plan.ts";
+import { FOOTER_READS, graphOf, planNext, type Prepared, writtenFooter } from "./plan.ts";
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { createInProcessRemote, type TaskSink } from "../../../src/runtime/coordinator/in-process.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sinkTarget } from "./iceberg-append.ts";
 import { r2BindingSession } from "../r2.ts";
 import type { GraphJobContext, LiveAttempt } from "./context.ts";
-import { type GraphJobRecord, jobBucket, type ModelTrainingSummary } from "./record.ts";
+import { type GraphJobRecord, jobBucket, type ModelTrainingSummary, taskSources } from "./record.ts";
 import type { ModelArtifact } from "./publish.ts";
 import { liveGraph } from "./live.ts";
 import { takesEdges } from "../../../src/runtime/execution-graph.ts";
@@ -122,7 +122,6 @@ function coordinatorRemote(
   const target = sinkTarget(ctx.env, prepared.descriptor, job.jobId, attempt, step);
   const layout = graph.output?.layout ?? "single_file";
   const work = attemptKey(job.jobId, attempt);
-  const spillBucket = ctx.env.OUTPUT;
   const parquetSink = (task: RunnableTask): TaskSink => {
     const sink = exportSink(layout, (key) => r2BindingSession(target.store, key), target.key(task.taskId));
     return {
@@ -133,10 +132,10 @@ function coordinatorRemote(
   };
   return createInProcessRemote({
     instance: async () => wasm,
-    readAt: readSources(ctx.env, prepared.descriptor.sources),
+    readAt: readSources(ctx.env, taskSources(prepared.descriptor)),
     nextUnit: (taskId) => nextUnit(ctx.work, work, taskId),
     openSink: graph.rootOutput === "parquet" ? parquetSink : undefined,
-    spill: spillBucket ? (task) => ({ bucket: spillBucket, keyPrefix: `_jobs/${job.jobId}/a${attempt}/t${task.taskId}/` }) : undefined,
+    spill: (task) => ({ bucket: ctx.env.OUTPUT, keyPrefix: `_jobs/${job.jobId}/a${attempt}/t${task.taskId}/` }),
     yieldToEventLoop: beatingYield(ctx.liveness, job.jobId, attempt),
   });
 }

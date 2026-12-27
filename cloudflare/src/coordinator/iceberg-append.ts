@@ -18,7 +18,7 @@ import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { r2Bucket, sourceBucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { type CatalogTable, catalogError, catalogTable, fileLocation, icebergCatalog, metadataReader } from "./iceberg.ts";
-import { FOOTER_READS, outputBucket, writtenFooter } from "./plan.ts";
+import { FOOTER_READS, writtenFooter } from "./plan.ts";
 import type { GraphJobContext } from "./context.ts";
 import type { GraphJobEnv } from "./env.ts";
 import { type IcebergAppend, jobBucket, type JobDescriptor } from "./record.ts";
@@ -136,13 +136,13 @@ export async function stageAppend(ctx: GraphJobContext, jobId: string, append: I
   // A scan that kept no row wrote a file the table is not given.
   if (answer.empty.length > 0) await data.store.delete?.(answer.empty.map((at) => present(written[at], `written file ${at}`).objectKey));
   const body = JSON.stringify(staged);
-  await outputBucket(ctx.env).put(stagedKey(jobId, attempt), body);
+  await ctx.env.OUTPUT.put(stagedKey(jobId, attempt), body);
   return body;
 }
 
 /** What `attempt` staged. */
 async function readStaged(ctx: GraphJobContext, jobId: string, attempt: number): Promise<string> {
-  const found = await outputBucket(ctx.env).get(stagedKey(jobId, attempt));
+  const found = await ctx.env.OUTPUT.get(stagedKey(jobId, attempt));
   if (!found || found.body == null) throw new WcolError("bug", `staged ${stagedKey(jobId, attempt)} is missing`);
   return found.text();
 }

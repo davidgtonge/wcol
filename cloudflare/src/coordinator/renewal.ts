@@ -86,7 +86,7 @@ export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: numbe
     const renewed = updateAttempt(ctx, jobId, attempt, async (record, txn) => {
       // Stopped meanwhile: the attempt's failure may have released the lease for recovery.
       if (stopped) return record;
-      await txn.setAlarm?.(Date.now() + ALARM_MS);
+      await txn.setAlarm(Date.now() + ALARM_MS);
       return { ...record, leaseUntil: Date.now() + LEASE_MS };
     });
     // A missed renewal is retried on the next tick; the lease outlasts several of them.

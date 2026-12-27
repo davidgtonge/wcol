@@ -37,16 +37,10 @@ export function graphOf({ graph }: JobPlan): GraphPlan | null {
   return graph.kind === "graph" ? graph : null;
 }
 
-export function outputBucket(env: GraphJobEnv): R2OutputBucket {
-  if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing");
-  return env.OUTPUT;
-}
-
 /** An R2 object's size and etag, or null when it does not exist. */
 export async function objectHead(bucket: R2OutputBucket, key: string): Promise<{ size: number; etag: string } | null> {
-  // A binding without `head` (a test fake) answers a one-byte ranged read instead.
-  const head = bucket.head ? await bucket.head(key) : await bucket.get(key, { range: { suffix: 1 } });
-  if (!head || head.body === null) return null;
+  const head = await bucket.head(key);
+  if (!head) return null;
   return { size: head.size ?? 0, etag: head.etag || String(head.httpEtag ?? "").replaceAll('"', "") };
 }
 
@@ -69,13 +63,13 @@ export async function readFooter(
   // An etag names one immutable version, so its footer can be reused across jobs
   // (and fetched by tooling: R2 has no ranged reads from outside a Worker).
   const cacheKey = etag ? footerCacheKey(location.bucket, location.key, etag) : null;
-  const cached = cacheKey && env.OUTPUT ? await env.OUTPUT.get(cacheKey) : null;
+  const cached = cacheKey ? await env.OUTPUT.get(cacheKey) : null;
   if (cached && cached.body !== null) {
     return { fileSize, footer: new Uint8Array(await cached.arrayBuffer()), etag };
   }
   const range = new R2RangeSource(bucket, location.key, etag || undefined);
   const footer = await readParquetFooter((offset, length) => range.read(offset, length), fileSize);
-  if (cacheKey && env.OUTPUT) await env.OUTPUT.put(cacheKey, footer);
+  if (cacheKey) await env.OUTPUT.put(cacheKey, footer);
   return { fileSize, footer, etag };
 }
 
@@ -174,7 +168,7 @@ async function putImmutable(bucket: R2OutputBucket, key: string, bytes: Uint8Arr
 }
 
 export async function writeImmutable(env: GraphJobEnv, jobId: string, prepared: Prepared, digest: string): Promise<void> {
-  const bucket = outputBucket(env);
+  const bucket = env.OUTPUT;
   const descriptorBytes = new TextEncoder().encode(JSON.stringify(prepared.descriptor));
   await Promise.all([
     putImmutable(bucket, graphObjectKey(jobId, digest), prepared.plan.graphWire, digest),
@@ -203,7 +197,7 @@ async function objectBytes(bucket: R2OutputBucket, key: string): Promise<Uint8Ar
 }
 
 export async function loadDescriptor(ctx: GraphJobContext, jobId: string, digest: string): Promise<JobDescriptor> {
-  const bytes = await objectBytes(outputBucket(ctx.env), descriptorKey(jobId, digest));
+  const bytes = await objectBytes(ctx.env.OUTPUT, descriptorKey(jobId, digest));
   // Written once, beside the first attempt, from a plan held in memory: no later attempt can
   // write it again, so a job without it is lost, and trying again finds the same.
   if (!bytes) throw new WcolError("bug", "job descriptor missing");
@@ -242,26 +236,10 @@ function storedPlan(descriptor: JobDescriptor, graph: ExecutionPlan, graphWire: 
 
 /** A job as recovery runs it: its immutable graph, read back from R2 once. */
 export async function loadPrepared(ctx: GraphJobContext, jobId: string, descriptor: JobDescriptor, digest: string): Promise<Prepared> {
-  const graphWire = await objectBytes(outputBucket(ctx.env), graphObjectKey(jobId, digest));
+  const graphWire = await objectBytes(ctx.env.OUTPUT, graphObjectKey(jobId, digest));
   // As the descriptor: no attempt writes it again.
   if (!graphWire) throw new WcolError("bug", "job graph missing");
   return { plan: storedPlan(descriptor, decodeExecutionPlanWire(graphWire), graphWire), descriptor };
-}
-
-export function readSources(env: GraphJobEnv, pinned: PinnedSource[]) {
-  const readers = pinned.map((source) => {
-    if ("url" in source.location) {
-      const http = new HttpRangeSource(source.location.url, { etag: source.etag || null });
-      return (offset: number, length: number) => http.read(offset, length);
-    }
-    const range = new R2RangeSource(sourceBucket(env, source.location.bucket), source.location.key, source.etag || undefined);
-    return (offset: number, length: number) => range.read(offset, length);
-  });
-  return (source: number, offset: bigint | number, length: number) => {
-    const read = readers[source];
-    if (!read) throw new WcolError("bug", `ReadAt source ${source} out of range`);
-    return read(Number(offset), length);
-  };
 }
 
 /** The planner request for a job: the same for each of its graphs. */

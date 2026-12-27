@@ -10,7 +10,6 @@ import { slotsObjectKey } from "../node/records.ts";
 import type { TaskTimingRecord } from "../node/types.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { summarizeUsage, type AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
-import { outputBucket } from "./plan.ts";
 import type { GraphJobContext } from "./context.ts";
 import type { GraphJobRecord } from "./record.ts";
 import type { TaskFacts } from "./live.ts";
@@ -46,7 +45,7 @@ async function taskRecords(ctx: GraphJobContext, job: GraphJobRecord, attempt: n
   const waits = failed ? RECORD_WAITS_MS.slice(0, 1) : RECORD_WAITS_MS;
   const limit = createLimiter(16);
   const read = async (taskId: number): Promise<TaskRecordEntry | null> => {
-    const object = await outputBucket(ctx.env).get(slotsObjectKey(job.jobId, attempt, taskId));
+    const object = await ctx.env.OUTPUT.get(slotsObjectKey(job.jobId, attempt, taskId));
     if (!object || object.body === null) return null;
     return { taskId, record: JSON.parse(await object.text()) as Partial<TaskTimingRecord> };
   };
@@ -125,7 +124,7 @@ export async function writeAttemptTiming(
 ): Promise<void> {
   const records = graph ? await taskRecords(ctx, job, attempt, graph, failure !== undefined).catch(() => []) : [];
   const spans = [...report.timeline.spans(), ...reducerSpans(records)];
-  await outputBucket(ctx.env).put(
+  await ctx.env.OUTPUT.put(
     `_jobs/${job.jobId}/timing.json`,
     JSON.stringify({
       attempt,

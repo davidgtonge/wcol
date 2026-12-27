@@ -76,6 +76,7 @@ function coordinator(initial: OpenJob) {
       if (io.gone) throw new Error("this object is gone");
       rows.set(key, structuredClone(value));
     },
+    async setAlarm() {},
   };
   const metadata = new Map<string, Record<string, string>>();
   const io = {

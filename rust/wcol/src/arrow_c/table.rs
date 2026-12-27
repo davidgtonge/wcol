@@ -121,12 +121,17 @@ impl ArrowTable {
     }
 
     fn empty(schema: &ArrowSchema) -> WcolResult<Self> {
-        if schema.text(schema.format) != "+s" {
+        if schema.text(schema.format)? != "+s" {
             return Err(bad("a stream of no record batches"));
         }
-        let columns = schema.children()?.into_iter().map(column).collect();
+        let fields = schema.children()?;
+        let of = fields.len();
+        let columns = fields.into_iter().enumerate().map(|(at, field)| {
+            let placed = |why: WcolError| why.context(format!("column {} of {of}", at + 1));
+            column(field).map_err(placed)
+        });
         Ok(Self {
-            columns,
+            columns: columns.collect::<WcolResult<_>>()?,
             chunks: Vec::new(),
         })
     }
@@ -217,39 +222,40 @@ fn bad(why: &str) -> WcolError {
 }
 
 /// What `field` is as a column.
-fn column(field: &ArrowSchema) -> Column {
-    let name = field.text(field.name);
-    let format = field.text(field.format);
+fn column(field: &ArrowSchema) -> WcolResult<Column> {
+    let name = field.text(field.name)?;
+    let format = field.text(field.format)?;
     let read = match field.dictionary() {
-        None => plain(field),
-        Some(entries) => ints(format).zip(texts(entries)).map(|(keys, entries)| {
-            let (entries, physical, logical) = entries;
-            let keys = keys.0;
-            (Layout::Keyed { keys, entries }, physical, logical)
-        }),
+        None => plain(field, format),
+        Some(entries) => {
+            let entries = texts(entries, entries.text(entries.format)?);
+            ints(format).zip(entries).map(|(keys, entries)| {
+                let (entries, physical, logical) = entries;
+                let keys = keys.0;
+                (Layout::Keyed { keys, entries }, physical, logical)
+            })
+        }
     };
     let Some((layout, physical, logical)) = read else {
-        let ty = type_name(field);
-        return Column::Unread {
+        return Ok(Column::Unread {
             name: name.into(),
-            ty,
-        };
+            ty: type_name(field, format),
+        });
     };
     let nullable = field.flags & NULLABLE != 0;
     let leaf = Leaf {
         logical,
         ..Leaf::flat(name, physical, nullable)
     };
-    Column::Read {
+    Ok(Column::Read {
         leaf,
         layout,
         facts: Facts::default(),
-    }
+    })
 }
 
-/// What people call the type of `field`, which WCOL does not read.
-fn type_name(field: &ArrowSchema) -> String {
-    let format = field.text(field.format);
+/// What people call the type of `field`, of `format`, which WCOL does not read.
+fn type_name(field: &ArrowSchema, format: &str) -> String {
     if field.dictionary().is_some() {
         return "an Arrow dictionary of other than text or bytes".into();
     }
@@ -293,10 +299,9 @@ fn ints(format: &str) -> Option<Typed<IntKind>> {
     })
 }
 
-/// Text or bytes.
-fn texts(field: &ArrowSchema) -> Option<Typed<TextKind>> {
+/// Text or bytes, of `field`'s `format`.
+fn texts(field: &ArrowSchema, format: &str) -> Option<Typed<TextKind>> {
     use Physical::{ByteArray, FixedLenByteArray};
-    let format = field.text(field.format);
     Some(match format {
         "u" => (TextKind::Short, ByteArray, Logical::String),
         "U" => (TextKind::Long, ByteArray, Logical::String),
@@ -316,14 +321,13 @@ fn texts(field: &ArrowSchema) -> Option<Typed<TextKind>> {
     })
 }
 
-/// A column of `field`, which is no dictionary.
-fn plain(field: &ArrowSchema) -> Option<Typed<Layout>> {
+/// A column of `field`, of `format`, which is no dictionary.
+fn plain(field: &ArrowSchema, format: &str) -> Option<Typed<Layout>> {
     use Physical::{Boolean, Double, Float, Int32};
-    let format = field.text(field.format);
     if let Some((kind, physical, logical)) = ints(format) {
         return Some((Layout::Int(kind), physical, logical));
     }
-    if let Some((kind, physical, logical)) = texts(field) {
+    if let Some((kind, physical, logical)) = texts(field, format) {
         return Some((Layout::Text(kind), physical, logical));
     }
     Some(match format {
@@ -486,8 +490,8 @@ impl ArrowArrayStream {
         // SAFETY: the stream is live, and its last call failed, as this function asks.
         let why = self.get_last_error.map(|get| unsafe { get(self) });
         // SAFETY: null, or a C string that stays until the stream's next call.
-        let why = why.and_then(|why| unsafe { text(why) });
-        let why = why.unwrap_or("it says nothing of why").to_string();
+        let why = why.and_then(|why| unsafe { c_text(why) });
+        let why = why.map_or("it says nothing of why".into(), CStr::to_string_lossy);
         let class = match failed {
             super::EINVAL => ErrorClass::BadInput,
             _ => ErrorClass::Retryable,
@@ -496,16 +500,13 @@ impl ArrowArrayStream {
     }
 }
 
-/// The C string at `at`: `None` if it is null, or not UTF-8.
+/// The C string at `at`: `None` if it is null.
 ///
 /// # Safety
 /// `at` is null or a C string that outlives `'a`.
-unsafe fn text<'a>(at: *const c_char) -> Option<&'a str> {
+unsafe fn c_text<'a>(at: *const c_char) -> Option<&'a CStr> {
     // SAFETY: the caller's.
-    (!at.is_null())
-        .then(|| unsafe { CStr::from_ptr(at) })?
-        .to_str()
-        .ok()
+    (!at.is_null()).then(|| unsafe { CStr::from_ptr(at) })
 }
 
 impl ArrowSchema {
@@ -521,10 +522,13 @@ impl ArrowSchema {
         private_data: std::ptr::null_mut(),
     };
 
-    /// One of this schema's own C strings.
-    fn text(&self, own: *const c_char) -> &str {
+    /// One of this schema's own C strings, which the interface has in UTF-8: empty if it is null,
+    /// as a name may be.
+    fn text(&self, own: *const c_char) -> WcolResult<&str> {
         // SAFETY: its strings live as long as it does.
-        unsafe { text(own) }.unwrap_or("")
+        let text = unsafe { c_text(own) }.unwrap_or_default();
+        text.to_str()
+            .map_err(|_| bad("a name or a type that is not UTF-8"))
     }
 
     fn children(&self) -> WcolResult<Vec<&ArrowSchema>> {

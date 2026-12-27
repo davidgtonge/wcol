@@ -156,7 +156,11 @@ pub(super) fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Arg
                 options.target_row_group_rows =
                     Some(small(args.next(), "--target-row-group-rows")?);
             }
-            _ => positional.push(arg),
+            "--help" | "-h" | "--version" => return Err(USAGE.into()),
+            _ => match unknown_option(&arg) {
+                Some(why) => return Err(why),
+                None => positional.push(arg),
+            },
         }
     }
     let mut positional = positional.into_iter();
@@ -192,6 +196,20 @@ pub(super) fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Arg
         timeout,
         types,
         output: parse_output(output, options)?,
+    })
+}
+
+/// Why `arg`, which is no option there is, is refused if it was meant as one: what starts with `-`
+/// and has a space in it is a query, which starts with a comment. A value after `=` is not
+/// repeated, as it may be a URL with a signature.
+fn unknown_option(arg: &OsStr) -> Option<String> {
+    let arg = arg.to_str()?;
+    if !arg.starts_with('-') || arg == "-" || arg.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(match arg.split_once('=') {
+        Some((option, _)) => format!("{option}=…: an option's value comes after a space, not ="),
+        None => format!("unknown option {arg}"),
     })
 }
 
@@ -305,6 +323,29 @@ mod tests {
         assert!(said.uncut());
         // No process shares with fewer than itself.
         assert_eq!(parse(&["--share", "0"]).share, 1);
+    }
+
+    #[test]
+    fn an_option_that_there_is_not_is_named_and_its_value_is_not() {
+        let refused = |arg: &str| {
+            let args = ["a.parquet", "SELECT 1", arg, "3"].map(OsString::from);
+            parse_args(args.into_iter()).err().unwrap()
+        };
+        assert_eq!(refused("--thread"), "unknown option --thread");
+        assert_eq!(refused("-t"), "unknown option -t");
+        let equals = "--source=…: an option's value comes after a space, not =";
+        assert_eq!(refused("--source=t=https://a.b/c?signature=d"), equals);
+        for usage in ["--help", "--version", "-"] {
+            assert_eq!(refused(usage), USAGE);
+        }
+    }
+
+    #[test]
+    fn a_query_may_start_with_a_comment() {
+        for sql in ["-- all of them\nSELECT 1", "--all\nSELECT 1"] {
+            let args = ["a.parquet", sql].map(OsString::from);
+            assert_eq!(parse_args(args.into_iter()).unwrap().sql, sql);
+        }
     }
 
     #[test]

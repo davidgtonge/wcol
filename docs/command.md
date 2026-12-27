@@ -207,7 +207,9 @@ unknown column "Region"
 
 | Message | What to do |
 |---|---|
-| `usage: wcol <file.parquet \| file.csv> …` | The file or the query is missing, or an option is misspelled |
+| `usage: wcol <file.parquet \| file.csv> …` | The file or the query is missing, or there is an argument too many |
+| `unknown option …` | Check its spelling against [the options](#options). A file whose name starts with `-` is given as `./-…` |
+| `…=…: an option's value comes after a space, not =` | Write `--threads 4`, not `--threads=4` |
 | `…: it changed while a query read it` | Run the query again once nothing writes to the file |
 | `…: exists, and an export replaces nothing` | Give `--output` another name, or delete what is there |
 | `…: there is no such file (404 …)` | Check the bucket and the key, or the URL |

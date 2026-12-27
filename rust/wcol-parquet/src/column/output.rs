@@ -220,6 +220,24 @@ impl Output {
         )
     }
 
+    /// Whether it has room for dictionary ids.
+    pub(super) fn holds_ids(&self) -> bool {
+        !self.ids.is_empty()
+    }
+
+    /// Bytes its rows' dictionary ids take.
+    pub(super) fn id_bytes(&self) -> usize {
+        self.present.len().saturating_mul(size_of::<u32>())
+    }
+
+    /// Make room for dictionary ids: [`IdRoom::Rows`], for one made with none.
+    pub(crate) fn hold_ids(&mut self) -> Result<(), Error> {
+        if !self.holds_ids() {
+            self.ids = zeroed(self.present.len())?;
+        }
+        Ok(())
+    }
+
     /// Whether its rows are byte arrays, which a batch may stop short of the rows asked for.
     pub fn holds_bytes(&self) -> bool {
         matches!(self.values, Values::Bytes { .. })

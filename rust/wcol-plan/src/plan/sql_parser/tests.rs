@@ -598,6 +598,19 @@ fn every_word_of_sql_is_a_name_in_quotes() {
     }
 }
 
+/// An aggregate is a function, not a word of SQL: its name calls it in quotes too, and alone is
+/// a column's, as in DuckDB.
+#[test]
+fn an_aggregate_is_called_by_its_name() {
+    let query = parse_query(r#"SELECT "count"(*), "SUM"(a), max, "min" FROM t"#).unwrap();
+    let items: Vec<_> = query.select.iter().map(|item| &item.expr).collect();
+    assert_eq!(*items[0], Expr::aggregate(AggFn::Count, Expr::Star));
+    let a = Expr::Ident(Ident("a"));
+    assert_eq!(*items[1], Expr::aggregate(AggFn::Sum, a));
+    assert_eq!(*items[2], Expr::Ident(Ident("max")));
+    assert_eq!(*items[3], Expr::Ident(Ident("min")));
+}
+
 /// A set operation reaches no plan as written: it is refused by name ([`super::unnest`]
 /// rewrites those it can first). An INNER JOIN reads both its tables, each by its name.
 #[test]

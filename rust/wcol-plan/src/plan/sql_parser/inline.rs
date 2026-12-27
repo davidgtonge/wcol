@@ -59,10 +59,7 @@ impl Value {
             &Self::Decimal { units, scale } => Expr::Number(Number::Scaled { units, scale }),
             &Self::Float(value, kind) => Expr::Number(Number::Double(value, kind)),
             Self::Text(text) => Expr::Str(Cow::Borrowed(text)),
-            Self::Date(day) => Expr::Cast {
-                expr: Box::new(Expr::Str(Cow::Borrowed(day))),
-                to: Ident("date"),
-            },
+            Self::Date(day) => Expr::cast(Expr::Str(Cow::Borrowed(day)), "date"),
             Self::Null => Expr::Null,
         }
     }

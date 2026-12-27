@@ -171,11 +171,7 @@ impl<'a> Parser<'a> {
         };
         self.bump()?;
         let right = self.parse_expr_bp(0)?;
-        Ok(Expr::Compare {
-            op,
-            left: Box::new(left),
-            right: Box::new(right),
-        })
+        Ok(Expr::compare(op, left, right))
     }
 
     /// `( p AND ... )` as a predicate, or `None`, with the parser where it was, when the

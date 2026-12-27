@@ -161,10 +161,7 @@ pub(super) fn fuse<'a>(
     let not_null: Vec<_> = match nulls {
         Nulls::Equal => Vec::new(),
         Nulls::Unmatched => (keys.iter())
-            .map(|key| Expr::IsNull {
-                left: Box::new(key.clone()),
-                negated: true,
-            })
+            .map(|key| Expr::not_null(key.clone()))
             .collect(),
     };
     // A NULL key matches nothing: no group of one holds a row of a part that must match it,
@@ -254,19 +251,14 @@ pub(super) fn conjunction(predicates: Vec<Expr<'_>>) -> Option<Expr<'_>> {
 
 /// `COUNT(CASE WHEN filter THEN 1 END) > 0`: whether a group holds a row `filter` keeps.
 fn present(filter: Expr<'_>) -> Expr<'_> {
-    let count = Expr::Agg {
-        func: AggFn::Count,
-        distinct: false,
-        arg: Box::new(Expr::Case {
+    let count = Expr::aggregate(
+        AggFn::Count,
+        Expr::Case {
             branches: vec![(filter, Expr::Int(1))],
             otherwise: None,
-        }),
-    };
-    Expr::Compare {
-        op: CmpOp::Gt,
-        left: Box::new(count),
-        right: Box::new(Expr::Int(0)),
-    }
+        },
+    );
+    Expr::compare(CmpOp::Gt, count, Expr::Int(0))
 }
 
 /// Each aggregate of `expr` of the rows `filter` keeps: its argument NULL elsewhere, which no

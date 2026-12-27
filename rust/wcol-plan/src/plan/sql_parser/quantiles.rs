@@ -187,14 +187,15 @@ impl<'a> Counted<'_, 'a> {
         Ok(match func {
             AggFn::Quantile(quantile) => self.quantile(quantile, arg)?,
             AggFn::Count if !distinct => {
-                let count = self.over_parts(AggFn::Sum, agg(func, arg.clone()))?;
-                call("coalesce", vec![count, Expr::Int(0)])
+                let count = self.over_parts(AggFn::Sum, Expr::aggregate(func, arg.clone()))?;
+                Expr::call("coalesce", [count, Expr::Int(0)])
             }
             AggFn::Sum => self.sum(arg)?,
-            AggFn::Min | AggFn::Max => self.over_parts(func, agg(func, arg.clone()))?,
+            AggFn::Min | AggFn::Max => self.over_parts(func, Expr::aggregate(func, arg.clone()))?,
             AggFn::Avg => {
-                let count = self.over_parts(AggFn::Sum, agg(AggFn::Count, arg.clone()))?;
-                binary(BinOp::Div, self.sum(arg)?, count)
+                let count =
+                    self.over_parts(AggFn::Sum, Expr::aggregate(AggFn::Count, arg.clone()))?;
+                Expr::binary(BinOp::Div, self.sum(arg)?, count)
             }
             // Its running mean of the rows is no sum of the counted groups'.
             AggFn::Spread(_) => {
@@ -218,19 +219,19 @@ impl<'a> Counted<'_, 'a> {
     /// `func` over the counted groups' `part`.
     fn over_parts(&mut self, func: AggFn, part: Expr<'a>) -> Result<Expr<'a>, PlanError> {
         let column = self.groups.column(&part).ok_or(UNGROUPED)?;
-        Ok(agg(func, Expr::Ident(column)))
+        Ok(Expr::aggregate(func, Expr::Ident(column)))
     }
 
     /// `SUM(arg)`, from the counted groups' sums. One of integers may pass the 64 bits a column
     /// holds, so it is two columns: the 2^32s in it ([`HIGH`]), none in a float's, and the rest.
     fn sum(&mut self, arg: &Expr<'a>) -> Result<Expr<'a>, PlanError> {
-        let times = |high| binary(BinOp::Mul, high, Expr::Int(1 << 32));
-        let sum = agg(AggFn::Sum, arg.clone());
-        let high = call(HIGH, vec![sum.clone()]);
-        let low = binary(BinOp::Sub, sum, times(high.clone()));
+        let times = |high| Expr::binary(BinOp::Mul, high, Expr::Int(1 << 32));
+        let sum = Expr::aggregate(AggFn::Sum, arg.clone());
+        let high = Expr::call(HIGH, vec![sum.clone()]);
+        let low = Expr::binary(BinOp::Sub, sum, times(high.clone()));
         let high = self.over_parts(AggFn::Sum, high)?;
         let low = self.over_parts(AggFn::Sum, low)?;
-        Ok(binary(BinOp::Add, times(high), low))
+        Ok(Expr::binary(BinOp::Add, times(high), low))
     }
 
     /// The column of `expr`, by which the rows are grouped too.
@@ -250,16 +251,12 @@ impl<'a> Counted<'_, 'a> {
         let [of, upto, all] = [value.value, value.upto, value.all].map(Expr::Ident);
         // The least value whose running count, `upto`, is far enough.
         let least = |left, op, right| {
-            let reached = Expr::Compare {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            let reached = Expr::compare(op, left, right);
             let value = Expr::Case {
                 branches: vec![(reached, of.clone())],
                 otherwise: None,
             };
-            agg(AggFn::Min, value)
+            Expr::aggregate(AggFn::Min, value)
         };
         let Fraction { units, scale } = quantile.fraction;
         let one = 10i64.pow(scale.into());
@@ -270,18 +267,18 @@ impl<'a> Counted<'_, 'a> {
                     "a QUANTILE_DISC of a fraction with more than 9 digits after its point",
                 ));
             }
-            let upto = binary(BinOp::Mul, upto, Expr::Int(one));
-            let place = binary(BinOp::Mul, all, Expr::Int(units));
+            let upto = Expr::binary(BinOp::Mul, upto, Expr::Int(one));
+            let place = Expr::binary(BinOp::Mul, all, Expr::Int(units));
             return Ok(least(upto, CmpOp::GtEq, place));
         }
         let fraction = Number::Double(units as f64 / one as f64, NumberKind::Double);
-        let before = |count| binary(BinOp::Sub, count, Expr::Int(1));
-        let place = binary(BinOp::Mul, before(all), Expr::Number(fraction));
-        let whole = call("floor", vec![place.clone()]);
-        let past = agg(AggFn::Min, binary(BinOp::Sub, place.clone(), whole));
+        let before = |count| Expr::binary(BinOp::Sub, count, Expr::Int(1));
+        let place = Expr::binary(BinOp::Mul, before(all), Expr::Number(fraction));
+        let whole = Expr::call("floor", [place.clone()]);
+        let past = Expr::aggregate(AggFn::Min, Expr::binary(BinOp::Sub, place.clone(), whole));
         let first = least(upto.clone(), CmpOp::Gt, place.clone());
         let second = least(before(upto), CmpOp::GtEq, place);
-        Ok(call(BETWEEN, vec![first, second, past]))
+        Ok(Expr::call(BETWEEN, vec![first, second, past]))
     }
 
     /// The columns of `arg` as a value quantiles are of.
@@ -295,7 +292,7 @@ impl<'a> Counted<'_, 'a> {
         }
         let name = |of: &str| self.names.add(format!("#{of}{}", self.values.len()));
         let (upto, all) = (name("upto"), name("all"));
-        let count = agg(AggFn::Count, arg.clone());
+        let count = Expr::aggregate(AggFn::Count, arg.clone());
         let count = self.groups.column(&count).ok_or(UNGROUPED)?;
         let value = Value {
             value,
@@ -317,38 +314,12 @@ impl<'a> Value<'a> {
             nulls_first: false,
         };
         [(vec![by_value], self.upto), (Vec::new(), self.all)].map(|(order, name)| SelectItem {
-            expr: Expr::Window(Box::new(Window {
-                function: agg(AggFn::Sum, Expr::Ident(self.count)),
-                partition: keys.to_vec(),
+            expr: Expr::Window(Box::new(Window::new(
+                Expr::aggregate(AggFn::Sum, Expr::Ident(self.count)),
+                keys.to_vec(),
                 order,
-                frame: None,
-                at_most: None,
-                alias: None,
-            })),
+            ))),
             alias: Some(name),
         })
-    }
-}
-
-fn agg(func: AggFn, arg: Expr<'_>) -> Expr<'_> {
-    Expr::Agg {
-        func,
-        distinct: false,
-        arg: Box::new(arg),
-    }
-}
-
-fn binary<'a>(op: BinOp, left: Expr<'a>, right: Expr<'a>) -> Expr<'a> {
-    Expr::Binary {
-        op,
-        left: Box::new(left),
-        right: Box::new(right),
-    }
-}
-
-fn call<'a>(name: &'static str, args: Vec<Expr<'a>>) -> Expr<'a> {
-    Expr::Call {
-        name: Ident(name),
-        args,
     }
 }

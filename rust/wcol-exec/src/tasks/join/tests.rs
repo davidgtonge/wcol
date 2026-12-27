@@ -1,6 +1,6 @@
 use super::*;
 use crate::program::compute::{ColumnExpr, Computed};
-use crate::program::error::tests::assert_refuses_damage;
+use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
 use crate::program::stream_program::{plan_operator, OP_JOIN};
 use crate::stream_pool::{PoolPorts, StreamPoolSession};
 use crate::tasks::output::combine::{route, RowHashes};
@@ -468,9 +468,9 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     let (op, mut body) = plan_operator(&bytes).unwrap();
     assert_eq!(op, OP_JOIN);
     assert_eq!(decode_join_program(&mut body).unwrap(), program);
-    assert_refuses_damage("join program", &bytes, |bytes| {
-        Ok(decode_join_program(&mut plan_operator(bytes)?.1)?)
-    });
+    let decode = |bytes: &[u8]| Ok(decode_join_program(&mut plan_operator(bytes)?.1)?);
+    assert_refuses_damage("join program", &bytes, decode);
+    assert_refuses_version("join program", &bytes, decode);
     let kinds = [
         JoinKind::Inner,
         JoinKind::Left,

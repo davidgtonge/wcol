@@ -139,7 +139,7 @@ fn kind_tag(kind: JoinKind) -> u8 {
 }
 
 pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
-    let mut body = vec![JOIN_WIRE_VERSION];
+    let mut body = Vec::new();
     body.push(kind_tag(program.kind));
     push_u32(&mut body, program.build_ports);
     push_u32(&mut body, program.probe_ports);
@@ -169,7 +169,7 @@ pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
         encode_predicate(predicate, &mut body);
     }
     encode_output(&program.output, &mut body);
-    let mut out = plan_header(OP_JOIN);
+    let mut out = plan_header(OP_JOIN, JOIN_WIRE_VERSION);
     out.extend_from_slice(&program.batch_rows.to_le_bytes());
     encode_catalog(&mut out, &program.catalog);
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -183,11 +183,11 @@ pub fn decode_join_program(cur: &mut Cursor<'_>) -> Result<JoinProgram, WireErro
 }
 
 fn read_program(cur: &mut Cursor<'_>) -> Result<JoinProgram, Malformed> {
+    cur.version(JOIN_WIRE_VERSION)?;
     let batch_rows = cur.u32()?;
     let catalog = decode_catalog(cur)?;
     let mut body = Cursor::new(cur.bytes()?);
     cur.end()?;
-    body.version(JOIN_WIRE_VERSION)?;
     let kind = body.tag(&KINDS, "kind of join")?;
     let build_ports = body.u32()?;
     let probe_ports = body.u32()?;

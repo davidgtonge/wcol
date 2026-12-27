@@ -164,11 +164,12 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// The version what follows was written in, which is the one `read` here.
-    pub fn version(&mut self, read: u8) -> Result<(), Malformed> {
+    /// The version what follows was written in, which is the one `expected` here. A program's
+    /// comes first of its body, as [`plan_header`](super::stream_program::plan_header) puts it.
+    pub fn version(&mut self, expected: u8) -> Result<(), Malformed> {
         match self.u8()? {
-            version if version == read => Ok(()),
-            version => Err(Malformed::Version(version)),
+            written if written == expected => Ok(()),
+            written => Err(Malformed::Version { written, expected }),
         }
     }
 

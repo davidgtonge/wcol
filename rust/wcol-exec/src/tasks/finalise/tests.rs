@@ -1,5 +1,5 @@
 use super::*;
-use crate::program::error::tests::assert_refuses_damage;
+use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
 use crate::program::types::{AddMultiple, AggKind, Apply, GroupValue, Operand, ValueOp};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_data::catalog::{Logical, PhysicalType};
@@ -221,9 +221,9 @@ fn a_streaming_finaliser_reads_one_producer() {
 #[test]
 fn a_damaged_finaliser_program_is_refused() {
     let bytes = encode_finalise_program(&program());
-    assert_refuses_damage("finaliser program", &bytes, |bytes| {
-        Ok(decode_finalise_program(bytes)?)
-    });
+    let decode = |bytes: &[u8]| Ok(decode_finalise_program(bytes)?);
+    assert_refuses_damage("finaliser program", &bytes, decode);
+    assert_refuses_version("finaliser program", &bytes, decode);
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(decode_finalise_program(&trailing).is_err());

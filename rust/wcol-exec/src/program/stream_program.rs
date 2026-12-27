@@ -154,13 +154,15 @@ fn read_header(cur: &mut Cursor<'_>) -> Result<u8, Malformed> {
     cur.u8()
 }
 
-/// The header of a single-operator program, as `plan_operator` reads it; the operator's body
-/// follows.
-pub fn plan_header(op: u8) -> Vec<u8> {
+/// The header of a single-operator program, as `plan_operator` reads it, and the version of the
+/// operator's body, which follows. Each program's version is bumped with every change of its
+/// layout, the catalog's and any other part's too: a host refuses one written otherwise.
+pub fn plan_header(op: u8, version: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     out.push(PROGRAM_TAG);
     out.extend_from_slice(&1u32.to_le_bytes());
     out.push(op);
+    out.push(version);
     out
 }
 

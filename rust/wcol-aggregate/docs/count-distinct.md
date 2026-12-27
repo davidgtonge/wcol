@@ -130,7 +130,7 @@ the final sinks.
   a pair's value starts.
 - `fold.rs` (new): `contribute`.
 - `lib.rs`, `spill.rs`: a pass's `Source` (the table sorted, or a rank's kept groups); the fold
-  of a run of pairs into the sinks, `fold_run`; the folded group's buffers in `Workspace` and
+  of a run of pairs into the sinks, `fold_run`; the folded group's buffers in `Folded` and
   `bytes_for`.
 - `rank.rs`: unchanged; it sees folded counts.
 - `wcol-engine`: `exec/reducer_v2` (the schema) and `ops/query/batch` (the shared text rule).

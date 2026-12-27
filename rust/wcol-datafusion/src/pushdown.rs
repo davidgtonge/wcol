@@ -100,6 +100,9 @@ struct Value {
     /// Whether it is a constant alone, which is no key: a whole number is there the position of a
     /// column to WCOL.
     constant: bool,
+    /// The narrower value that it is a cast of, if it is one: their counts, sums and averages are
+    /// the same, and WCOL makes no new column for that of the narrower.
+    widened: Option<String>,
 }
 
 impl Value {
@@ -108,7 +111,13 @@ impl Value {
             sql,
             ty,
             constant: false,
+            widened: None,
         }
+    }
+
+    /// What to count or add up for it, as SQL.
+    fn summed(self) -> String {
+        self.widened.unwrap_or(self.sql)
     }
 }
 
@@ -258,10 +267,10 @@ impl Select {
         if *func == count_udaf() {
             let sql = match (arg, distinct) {
                 (Expr::Literal(value, _), false) if !value.is_null() => "COUNT(*)".into(),
-                (arg, false) => format!("COUNT({})", self.value(arg, schema)?.sql),
+                (arg, false) => format!("COUNT({})", self.value(arg, schema)?.summed()),
                 (arg, true) => {
-                    let Value { sql, ty, .. } = self.value(arg, schema)?;
-                    (!ty.is_floating()).then(|| format!("COUNT(DISTINCT {sql})"))?
+                    let of = self.value(arg, schema)?;
+                    (!of.ty.is_floating()).then(|| format!("COUNT(DISTINCT {})", of.summed()))?
                 }
             };
             return Some(Value::new(sql, DataType::Int64));
@@ -271,19 +280,20 @@ impl Select {
             let Value { sql, ty, .. } = self.value(arg, schema)?;
             return (!ty.is_floating()).then(|| Value::new(format!("{name}({sql})"), ty));
         }
-        // Of whole numbers, which DataFusion widens first.
-        let wide = match *func == avg_udaf() {
-            true => DataType::Float64,
-            false => DataType::Int64,
-        };
+        // Of whole numbers, which DataFusion makes floats of first for an average.
         let arg = match arg {
-            Expr::Cast(Cast { expr, field }) if *field.data_type() == wide => expr,
+            Expr::Cast(Cast { expr, field })
+                if *func == avg_udaf() && *field.data_type() == DataType::Float64 =>
+            {
+                expr
+            }
             arg => arg,
         };
-        let Value { sql, ty, .. } = self.value(arg, schema)?;
-        if *distinct || !matches!(ty, DataType::Int32 | DataType::Int64) {
+        let of = self.value(arg, schema)?;
+        if *distinct || !matches!(of.ty, DataType::Int32 | DataType::Int64) {
             return None;
         }
+        let sql = of.summed();
         if *func == sum_udaf() {
             return Some(Value::new(format!("SUM({sql})"), DataType::Int64));
         }
@@ -301,12 +311,15 @@ impl Select {
                     sql: filter::literal(expr, &ty)?,
                     ty,
                     constant: true,
+                    widened: None,
                 })
             }
             Expr::Cast(Cast { expr, field }) if *field.data_type() == DataType::Int64 => {
                 let Value { sql, ty, .. } = self.value(expr, schema)?;
-                let sql = format!("CAST({sql} AS BIGINT)");
-                (ty == DataType::Int32).then(|| Value::new(sql, DataType::Int64))
+                (ty == DataType::Int32).then(|| Value {
+                    widened: Some(sql.clone()),
+                    ..Value::new(format!("CAST({sql} AS BIGINT)"), DataType::Int64)
+                })
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 let op = match op {
@@ -412,7 +425,9 @@ impl Select {
     fn first(self, order: &[SortExpr], fetch: usize, schema: &DFSchema) -> Option<Self> {
         let mut keys = Vec::new();
         for by in order {
-            let Value { sql, ty, constant } = self.value(&by.expr, schema)?;
+            let Value {
+                sql, ty, constant, ..
+            } = self.value(&by.expr, schema)?;
             // An AVG here is of whole numbers, so never NaN.
             if ty.is_floating() && !self.grouped {
                 return None;

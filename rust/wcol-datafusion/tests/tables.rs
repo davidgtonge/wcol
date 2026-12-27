@@ -145,6 +145,9 @@ async fn what_wcol_is_asked_whole_is_what_datafusion_finds() {
         "SELECT s, AVG(length(s)), MAX(length(s)) FROM t GROUP BY s",
         "SELECT n + 1, 3 - n, COUNT(*) FROM t GROUP BY n + 1, 3 - n",
         "SELECT SUM(n + 2), SUM(n - 7) FROM t",
+        "SELECT SUM(n), SUM(n + 1), SUM(n + 2) FROM t",
+        "SELECT s, SUM(b), COUNT(b), COUNT(DISTINCT b), AVG(b), MAX(b) \
+         FROM (SELECT s, CAST(n AS BIGINT) AS b FROM t) GROUP BY s",
         "SELECT n, n - 1, n - 2, COUNT(*) AS c FROM t GROUP BY n, n - 1, n - 2",
         "SELECT wide - 1, wide + 1, COUNT(*) FROM t GROUP BY wide - 1, wide + 1",
         "SELECT date_part('minute', at), date_part('HOUR', at), COUNT(*) FROM t GROUP BY 1, 2",
@@ -338,6 +341,15 @@ async fn wcol_is_asked_for_the_columns_that_are_read() {
     }
     let one = asked(&beside, "SELECT COUNT(*) FROM (SELECT MAX(n) FROM t)").await;
     assert!(one.contains("WCOL(SELECT COUNT(*) FROM ("), "{one}");
+}
+
+/// DataFusion makes `SUM(n + 1)` of the sum of `n` and its count, both of `n` as 64 bits.
+#[tokio::test(flavor = "multi_thread")]
+async fn wcol_is_asked_to_add_up_a_column_as_it_is() {
+    let [_, beside] = both(wcol_datafusion::optimizer_rules()).await;
+    let asked = asked(&beside, "SELECT SUM(n), SUM(n + 1), SUM(n + 2) FROM t").await;
+    assert!(asked.contains("SUM(\"n\")"), "{asked}");
+    assert!(!asked.contains("CAST"), "{asked}");
 }
 
 /// To plan a query runs none of it, so one that WCOL has to run in parts is not asked whole.

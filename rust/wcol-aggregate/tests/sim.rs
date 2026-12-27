@@ -9,6 +9,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::panic;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -851,17 +852,44 @@ fn run_tampered(
     tamper: Tamper,
     read_at: ReadAt,
 ) -> Result<(Vec<u8>, Stats), Error> {
-    on_host_thread(WATCHDOG, move |steps| {
-        host_run(
-            steps,
-            c,
-            inputs,
-            seed,
-            max_chunk,
-            (fail, tamper, read_at),
-            Grants::Pool(isize::MAX),
-        )
-    })
+    let grants = Grants::Pool(isize::MAX);
+    in_slices(c, inputs, seed, max_chunk, (fail, tamper, read_at), grants)
+}
+
+/// Rows decoded at a time, fewer than most frames and blocks here hold: the table stops, and
+/// spills, partway through a slice with more to come.
+const FEW: NonZeroUsize = NonZeroUsize::new(7).unwrap();
+
+/// [`host_run`] on a watched thread, decoding a few rows at a time and then as many as a
+/// reducer does: it asks for the same and outputs the same. The latter's.
+fn in_slices(
+    c: Config,
+    inputs: Vec<Vec<u8>>,
+    seed: u64,
+    max_chunk: usize,
+    store: Store,
+    grants: Grants,
+) -> Result<(Vec<u8>, Stats), Error> {
+    let [few, whole] = [FEW, NonZeroUsize::MAX].map(|rows| {
+        let (c, inputs) = (c.clone(), inputs.clone());
+        on_host_thread(WATCHDOG, move |steps| {
+            host_run(steps, (c, rows), inputs, seed, max_chunk, store, grants)
+        })
+    });
+    // What it holds is less by what its slices take.
+    let asked = |run: &Result<(Vec<u8>, Stats), Error>| {
+        let run = run.as_ref().map_err(|&error| error);
+        run.map(|(out, stats)| {
+            let stats = Stats {
+                peak: 0,
+                held: 0,
+                ..*stats
+            };
+            (out.clone(), stats)
+        })
+    };
+    assert!(asked(&few) == asked(&whole), "slices change what it does");
+    whole
 }
 
 /// [`run`], the host granting growths from a pool of `pool` bytes past the reducer's floor and
@@ -874,10 +902,7 @@ fn run_granting(
     pool: isize,
 ) -> (Vec<u8>, Stats) {
     let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::Pool(pool));
-    on_host_thread(WATCHDOG, move |steps| {
-        host_run(steps, c, inputs, seed, max_chunk, store, grants)
-    })
-    .unwrap()
+    in_slices(c, inputs, seed, max_chunk, store, grants).unwrap()
 }
 
 /// The steps a host was last seen to have taken, and when it was first seen at them.
@@ -1028,7 +1053,7 @@ fn check_step(s: StepBytes, most: isize) {
 /// Counts the steps that return in `steps`, for [`on_host_thread`].
 fn host_run(
     steps: &AtomicUsize,
-    c: Config,
+    (c, slice): (Config, NonZeroUsize),
     inputs: Vec<Vec<u8>>,
     seed: u64,
     max_chunk: usize,
@@ -1042,7 +1067,7 @@ fn host_run(
     // Bytes granted that the reducer keeps, and those it holds only in the step it grows in.
     let (mut granted, mut lent) = (0isize, 0isize);
     let before = live_bytes();
-    let mut r = Reducer::new(c).unwrap();
+    let mut r = Reducer::with_slices(c, slice).unwrap();
     // What the reducer holds: what it opened with, and what each step grew it by. The host
     // allocates only between steps.
     let mut held = live_bytes() - before;
@@ -3506,8 +3531,9 @@ fn growing_holds_one_old_buffer_beside_a_full_size_that_bytes_for_counts() {
 
 #[test]
 fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
-    // With a row of one word the index is the table's largest buffer. Held beside its new one
-    // it would pass `bytes_for`, which counts rows, keys and key offsets as old buffers.
+    // Opened at groups that do not fill its index, a table with a row of one word has no larger
+    // buffer. Held beside its new one it would pass what the growth was granted, which counts
+    // rows, keys, hashes and the order as old buffers, and not the index.
     let count = AggSpec {
         kind: 0,
         column: u32::MAX,
@@ -3540,12 +3566,11 @@ fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
     }
     let n = encode_frame(FRAME_END, 0, &[], &mut frame).unwrap();
     stream.extend_from_slice(&frame[..n]);
-    // 129 groups grow last from 65, whose index of 256 slots outweighs its rows.
-    let c = config(schema, 1, 129, 16);
-    let most = Reducer::bytes_for(&c).unwrap() as isize;
-    let (_, grown) = run_grown(c, vec![stream], 1, 1_000);
-    assert!(grown.writes > 0, "expected a spill: {grown:?}");
-    assert!(grown.peak <= most, "{grown:?}, {most}");
+    let c = Config {
+        start_groups: 65,
+        ..config(schema, 1, 129, 16)
+    };
+    grow_alone(c, stream, 1);
 }
 
 #[test]
@@ -3618,6 +3643,15 @@ fn a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_ret
     let mut rng = Rng(5);
     let (bytes, _) = input(&mut rng, Keys::Numeric, 4, 150, 120);
     let c = config(grouped_schema(), 1, 500, 16);
+    let held_old = grow_alone(c, bytes, 6);
+    assert!(held_old > 0, "no growth held an old buffer");
+}
+
+/// Feed `bytes` to a reducer of `c`, whose table grows `most` times before it does anything
+/// else. After each growth it holds no more than its floor and what it was granted to keep, and
+/// within the growth's step no more past that than its temporary bytes. How many held an old
+/// buffer.
+fn grow_alone(c: Config, bytes: Vec<u8>, most: usize) -> usize {
     // Its floor but the spill block and the read buffer, which nothing here allocates: what it opened
     // with, and its columns' room to widen in its opening table.
     let floor = (Reducer::floor_bytes(&c).unwrap() - 2 * c.io_bytes) as isize;
@@ -3635,7 +3669,7 @@ fn a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_ret
     };
     let (mut event, mut granted, mut extras) = (Event::Poll, None, 0);
     let (mut growths, mut held_old) = (0, 0);
-    while growths < 6 {
+    loop {
         let before = live_bytes();
         reset_peak();
         let action = step(&mut r, event);
@@ -3650,10 +3684,17 @@ fn a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_ret
             held + peak <= floor + extras + temporary,
             "held {peak} bytes of {extra} + {temporary} granted, beside {held}"
         );
+        // Alone, as the floor's room for wider columns would hide it.
+        assert!(
+            peak - kept.max(0) <= temporary,
+            "held {} bytes past what it kept, of {temporary} granted",
+            peak - kept
+        );
         // The old buffer is held beside the new one only within the step.
         held_old += usize::from(temporary > 0 && peak > kept);
         held += kept;
         event = match action {
+            _ if growths == most => break,
             Action::NeedInput => host.feed(&mut r).expect("input for the reducer"),
             Action::Grow {
                 op,
@@ -3667,7 +3708,7 @@ fn a_growth_keeps_its_extra_bytes_and_frees_its_temporary_ones_when_its_step_ret
             other => panic!("the table grows before anything else: {other:?}"),
         };
     }
-    assert!(held_old > 0, "no growth held an old buffer");
+    held_old
 }
 
 #[test]
@@ -4563,7 +4604,7 @@ fn any_one_growth_refused_changes_no_group() {
             let seed = nth as u64;
             let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::AllBut(nth));
             let ran = on_host_thread(WATCHDOG, move |steps| {
-                host_run(steps, c, inputs, seed, 2_000, store, grants)
+                host_run(steps, (c, FEW), inputs, seed, 2_000, store, grants)
             });
             let (out, stats) = ran.unwrap();
             let case = format!("case {i}, growth {nth} refused: {stats:?}");

@@ -412,6 +412,10 @@ impl OpenFile {
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
         let failed = |err| path_failed(path, err);
+        // Asked first: Unix opens a folder as a file, and Windows says of one that access is denied.
+        if path.is_dir() {
+            return Err(failed(ErrorKind::IsADirectory.into()));
+        }
         let file = File::open(path).map_err(failed)?;
         // Before it is read: a file written to in between is then not current.
         let version = file.metadata().and_then(|file| FileVersion::of(&file));

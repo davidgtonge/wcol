@@ -1,6 +1,6 @@
 /** Commit one attempt: record outputs, then publish JSON, Parquet, an append or a model. */
 import { type ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
-import { outputBucket, type Prepared } from "./plan.ts";
+import { type Prepared } from "./plan.ts";
 import { publicationOf, publishAppend, publishModel, publishParquet } from "./publish.ts";
 import { runQueryConcatFinalizer } from "./finalizer-concat.ts";
 import { updateAttempt } from "./ledger.ts";
@@ -30,7 +30,7 @@ async function rememberOutputs(ctx: GraphJobContext, jobId: string, outputs: Obj
     rows,
     partitionValues,
   }));
-  await outputBucket(ctx.env).put(outputsKey(jobId, attempt), JSON.stringify(committed));
+  await ctx.env.OUTPUT.put(outputsKey(jobId, attempt), JSON.stringify(committed));
   return (await updateAttempt(ctx, jobId, attempt, (record) => ({ ...record, durableOutputs: { attempt } }))) !== undefined;
 }
 
@@ -63,7 +63,7 @@ export type StoredResult = { kind: "none" } | { kind: "kept"; result: unknown } 
 export async function readResult(ctx: GraphJobContext, record: GraphJobRecord): Promise<StoredResult> {
   if (record.state !== "completed" || record.kind !== "json") return { kind: "none" };
   await ctx.storing.get(record.resultKey);
-  const body = await outputBucket(ctx.env).get(record.resultKey);
+  const body = await ctx.env.OUTPUT.get(record.resultKey);
   return body && body.body !== null ? { kind: "kept", result: JSON.parse(await body.text()) } : { kind: "not_kept" };
 }
 
@@ -83,7 +83,7 @@ export function resultFields(stored: StoredResult): { result?: unknown; resultKe
 async function finishJson(ctx: GraphJobContext, jobId: string, attempt: number, text: string, sync: boolean): Promise<Committed> {
   // Named by attempt: it is written before the fenced commit, which a newer attempt may win.
   const key = `_jobs/${jobId}/a${attempt}/result.json`;
-  const stored = outputBucket(ctx.env).put(key, text);
+  const stored = ctx.env.OUTPUT.put(key, text);
   // A request that answers the rows itself does not wait for them to be stored.
   if (sync) storeInBackground(ctx, key, stored);
   else await stored;

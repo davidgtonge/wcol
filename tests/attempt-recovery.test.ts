@@ -76,6 +76,7 @@ function coordinator(initial: OpenJob) {
       if (io.gone) throw new Error("this object is gone");
       rows.set(key, structuredClone(value));
     },
+    async setAlarm() {},
   };
   const metadata = new Map<string, Record<string, string>>();
   const io = {
@@ -494,7 +495,6 @@ describe("alarm recovery", () => {
   const flat = new Uint8Array(fs.readFileSync(new URL("./fixtures/flat.parquet", import.meta.url)));
   const descriptor: JobDescriptor = {
     sources: [{ location: { bucket: "output", key: "flat.parquet" }, etag: "v1", size: flat.byteLength }],
-    rowCap: 10,
     byteCap: 1 << 20,
     bucket: "output",
     prefix: "out/",
@@ -512,6 +512,17 @@ describe("alarm recovery", () => {
     await Promise.all(pending);
     assert.equal(job().state, "completed");
     assert.equal(job().manifestKey, "_jobs/job/a1/manifest.json");
+  });
+
+  it("fails a job whose descriptor is not what WCOL wrote, and tries no more", async () => {
+    const { bucket: _bucket, ...unplaced } = descriptor;
+    for (const stored of ["{", JSON.stringify(unplaced)]) {
+      const { ctx, job, objects, pending } = coordinator(record({ graphDigest: "d", leaseUntil: 0 }));
+      objects.set(descriptorKey("job", "d"), stored);
+      await recoverGraphJob(ctx);
+      await Promise.all(pending);
+      assert.deepEqual([job().state, job().errorClass, job().error, job().executionAttempt], ["failed", "bug", "job descriptor is invalid", 1]);
+    }
   });
 
   it("fails a publication that never lands once its tries run out, keeping what its manifest names", async () => {
@@ -577,11 +588,12 @@ describe("alarm recovery", () => {
   });
 
   it("completes a model whose last try wrote it and was lost before it completed the job", async () => {
+    const options = { numClusters: 1, maxIterations: 10, seed: 42, tolerance: 1e-4 };
     const held = coordinator(record({ kind: "model", graphDigest: "d", leaseUntil: 0 }));
     const { ctx, job, objects, pending } = held;
-    objects.set(descriptorKey("job", "d"), JSON.stringify({ ...descriptor, kind: "model", modelName: "segments" }));
+    objects.set(descriptorKey("job", "d"), JSON.stringify({ sources: descriptor.sources, byteCap: descriptor.byteCap, kind: "model", modelName: "segments", modelOptions: options }));
     const summary = { iterations: 2, converged: true, inertia: 0.5 };
-    const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options: { numClusters: 1, maxIterations: 10, seed: 42, tolerance: 1e-4 } };
+    const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options };
     await lostOnItsLastTry(held, "_models/segments/model.json", () => publishModel(ctx, job(), 1, { kind: "model", name: "segments" }, artifact, summary));
     await recoverGraphJob(ctx);
     await Promise.all(pending);

@@ -46,10 +46,8 @@ export async function sweepJob(bucket: R2OutputBucket, jobId: string, keep: read
  */
 export async function jobEnded(ctx: GraphJobContext, jobId: string, keep: () => Promise<readonly string[]>): Promise<void> {
   await ctx.deleteAlarm().catch(() => undefined);
-  const bucket = ctx.env.OUTPUT;
-  if (!bucket) return;
   ctx.waitUntil(
-    (async () => sweepJob(bucket, jobId, await keep()))().catch((error: unknown) => {
+    (async () => sweepJob(ctx.env.OUTPUT, jobId, await keep()))().catch((error: unknown) => {
       console.warn(JSON.stringify({ event: "sweep failed", jobId, error: String(error) }));
     }),
   );

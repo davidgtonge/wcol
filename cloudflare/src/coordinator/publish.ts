@@ -17,7 +17,6 @@ import { r2Bucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { type Appended, commitAppend, committedAppend, stageAppend } from "./iceberg-append.ts";
 import { updateAttempt } from "./ledger.ts";
-import { outputBucket } from "./plan.ts";
 import { jobEnded } from "./sweep.ts";
 import type { GraphJobContext } from "./context.ts";
 import {
@@ -41,12 +40,16 @@ export type Publication =
   | { kind: "model"; name: string };
 
 export function publicationOf(descriptor: JobDescriptor): Publication {
-  if (descriptor.kind === "parquet" && descriptor.append) return { kind: "iceberg", append: descriptor.append };
-  if (descriptor.kind === "parquet" && descriptor.bucket && descriptor.prefix !== undefined) {
-    return { kind: "parquet", bucket: descriptor.bucket, prefix: descriptor.prefix };
+  switch (descriptor.kind) {
+    case "json":
+      throw new WcolError("bug", "a json job has no publication");
+    case "parquet": {
+      const { append, bucket, prefix } = descriptor;
+      return append ? { kind: "iceberg", append } : { kind: "parquet", bucket, prefix };
+    }
+    case "model":
+      return { kind: "model", name: descriptor.modelName };
   }
-  if (descriptor.kind === "model" && descriptor.modelName) return { kind: "model", name: descriptor.modelName };
-  throw new WcolError("bug", `a ${descriptor.kind} job has no publication`);
 }
 
 /**
@@ -124,7 +127,7 @@ export async function publishModel(
     throw new WcolError("bug", "invalid model training summary");
   }
   const body = JSON.stringify({ formatVersion: 1, ...artifact, training: summary, jobId: job.jobId });
-  const staged = await putOnce(outputBucket(ctx.env), stagedModelKey(job.jobId, attempt), body);
+  const staged = await putOnce(ctx.env.OUTPUT, stagedModelKey(job.jobId, attempt), body);
   return publish(ctx, job.jobId, attempt, publication, staged);
 }
 
@@ -214,7 +217,7 @@ async function published(ctx: GraphJobContext, jobId: string, attempt: number, p
     }
     case "model": {
       const key = modelKey(publication.name);
-      const model = await outputBucket(ctx.env).get(key);
+      const model = await ctx.env.OUTPUT.get(key);
       return model && model.body != null && modelIsOf(jobId)(model) ? modelResult(publication.name, key, await model.text()) : undefined;
     }
     case "iceberg": {
@@ -263,7 +266,7 @@ async function finishModel(
   { name }: Extract<Publication, { kind: "model" }>,
   staged: string | undefined,
 ): Promise<boolean> {
-  const bucket = outputBucket(ctx.env);
+  const bucket = ctx.env.OUTPUT;
   const key = modelKey(name);
   const ours = modelIsOf(jobId);
   const body = staged ?? (await stagedBody(bucket, stagedModelKey(jobId, attempt), key, ours));

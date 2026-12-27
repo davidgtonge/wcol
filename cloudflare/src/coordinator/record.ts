@@ -96,22 +96,27 @@ export type IcebergAppend = {
 
 export type PinnedSource = { location: JobSourceLocation; etag: string; size: number };
 
-export type JobDescriptor = {
+/** What a job's descriptor holds whatever its kind. */
+export type DescriptorFacts = {
   sources: PinnedSource[];
   /** The Iceberg tables whose data files are among the sources, in the planner's own text. */
   icebergTables?: readonly string[];
-  rowCap: number;
+  /** The most bytes of a JSON answer. */
   byteCap: number;
-  bucket?: string;
-  prefix?: string;
-  /** Set for a `parquet` job whose files are appended to an Iceberg table, not published under `prefix`. */
-  append?: IcebergAppend;
-  kind: JobKind;
-  modelName?: string;
-  modelOptions?: ModelOptions;
-  /** The request body of a job of steps: each next graph is planned from the steps' rows. */
-  stepBody?: string;
 };
+
+/**
+ * What recovery runs a job from, beside its graph: fixed when it is planned, and kept in R2 at
+ * `descriptorKey`. `stepBody` is the request body of a job of steps: each next graph is planned
+ * from the steps' rows.
+ */
+export type JobDescriptor = DescriptorFacts &
+  (
+    | { kind: "json"; rowCap: number; stepBody?: string }
+    /** Its files are published under `prefix`, or appended to an Iceberg table; its steps' tables are in `bucket` either way. */
+    | { kind: "parquet"; bucket: string; prefix: string; append?: IcebergAppend; stepBody?: string }
+    | { kind: "model"; modelName: string; modelOptions: ModelOptions }
+  );
 
 export const LEASE_MS = 120_000;
 export const RENEW_MS = 30_000;
@@ -123,12 +128,14 @@ export const JSON_MAX_BYTES = 1_048_576;
 
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 const isString = (value: unknown): value is string => typeof value === "string";
-const isCount = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
-const isTime = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+export const isCount = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
+const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const unsetOr = (is: (value: unknown) => boolean, value: unknown): boolean => value === undefined || is(value);
 const isKind = (value: unknown): boolean => value === "json" || value === "parquet" || value === "model";
-const isPublishing = (value: unknown): boolean => value !== null && typeof value === "object" && "tries" in value && isCount(value.tries);
-const isDurableOutputs = (value: unknown): boolean => value !== null && typeof value === "object" && "attempt" in value && isCount(value.attempt);
+export const isObject = (value: unknown): value is Readonly<Record<string, unknown>> => value !== null && typeof value === "object";
+const isListOf = (is: (value: unknown) => boolean, value: unknown): boolean => Array.isArray(value) && value.every((item) => is(item));
+const isPublishing = (value: unknown): boolean => isObject(value) && isCount(value.tries);
+const isDurableOutputs = (value: unknown): boolean => isObject(value) && isCount(value.attempt);
 /** What a job that has not completed may be in the middle of, whatever its state. */
 const hasUnfinished = (row: Readonly<Record<string, unknown>>): boolean =>
   isKind(row.kind) && unsetOr(isPublishing, row.publishing) && unsetOr(isDurableOutputs, row.durableOutputs);
@@ -144,9 +151,9 @@ function hasJobFacts(row: Readonly<Record<string, unknown>>): boolean {
     isCount(row.executionAttempt) &&
     isCount(row.failedAttempts) &&
     isCount(row.nodeCount) &&
-    isTime(row.createdAt) &&
-    isTime(row.updatedAt) &&
-    isTime(row.leaseUntil) &&
+    isNumber(row.createdAt) &&
+    isNumber(row.updatedAt) &&
+    isNumber(row.leaseUntil) &&
     typeof row.syncOnly === "boolean" &&
     unsetOr(isCount, row.maxActiveIngress) &&
     typeof row.reducerReason === "string" &&
@@ -164,7 +171,7 @@ function hasJobResult(row: Readonly<Record<string, unknown>>): boolean {
       return published && isCount(row.outputObjects) && isCount(row.outputBytes);
     }
     case "model":
-      return isText(row.modelName) && isText(row.modelKey) && row.modelSummary !== null && typeof row.modelSummary === "object";
+      return isText(row.modelName) && isText(row.modelKey) && isObject(row.modelSummary);
     default:
       return false;
   }
@@ -198,8 +205,8 @@ function asStoredNow({ publishFailures, ...row }: Readonly<Record<string, unknow
  * without the fields its `state` and `kind` promise, is not a job.
  */
 export function readJobRecord(value: unknown): GraphJobRecord | undefined {
-  if (value === null || typeof value !== "object") return undefined;
-  const row = asStoredNow(value as Readonly<Record<string, unknown>>);
+  if (!isObject(value)) return undefined;
+  const row = asStoredNow(value);
   return hasJobFacts(row) && hasJobState(row) ? (row as GraphJobRecord) : undefined;
 }
 
@@ -374,6 +381,44 @@ export function taskSources(descriptor: Pick<JobDescriptor, "sources">): TaskSou
     const pin = etag === "" ? null : etag;
     return "url" in location ? { url: location.url, etag: pin } : { bucket: location.bucket, key: location.key, etag: pin };
   });
+}
+
+/**
+ * The bucket a job writes to: an export's, and for any other the deployment's own, where its
+ * steps may keep tables.
+ */
+export function jobBucket(descriptor: JobDescriptor): string {
+  return descriptor.kind === "parquet" ? descriptor.bucket : "output";
+}
+
+const isLocation = (value: unknown): boolean => isObject(value) && ("url" in value ? isText(value.url) : isText(value.bucket) && isText(value.key));
+/** An unpinned source's etag is empty. */
+const isPinnedSource = (value: unknown): boolean => isObject(value) && isLocation(value.location) && isString(value.etag) && isCount(value.size);
+const isIcebergName = (value: unknown): boolean => isObject(value) && isText(value.catalog) && isListOf(isText, value.namespace) && isText(value.table);
+const isAppend = (value: unknown): boolean => isObject(value) && isIcebergName(value.name) && isText(value.target) && isText(value.snapshotId);
+const isModelOptions = (value: unknown): boolean =>
+  isObject(value) && isCount(value.numClusters) && isCount(value.maxIterations) && isCount(value.seed) && isNumber(value.tolerance);
+
+function isDescriptor(row: Readonly<Record<string, unknown>>): row is JobDescriptor {
+  const facts = isListOf(isPinnedSource, row.sources) && unsetOr((tables) => isListOf(isText, tables), row.icebergTables) && isCount(row.byteCap);
+  switch (row.kind) {
+    case "json":
+      return facts && isCount(row.rowCap) && unsetOr(isText, row.stepBody);
+    case "parquet":
+      // An append has no prefix: its is empty.
+      return facts && isText(row.bucket) && isString(row.prefix) && unsetOr(isAppend, row.append) && unsetOr(isText, row.stepBody);
+    case "model":
+      return facts && isText(row.modelName) && isModelOptions(row.modelOptions);
+    default:
+      return false;
+  }
+}
+
+/** Storage boundary: the one place a stored descriptor is checked. One without what its `kind` promises is not what WCOL wrote. */
+export function readDescriptor(text: string): JobDescriptor {
+  const row = jsonObject(text);
+  if (!row || !isDescriptor(row)) throw new WcolError("bug", "job descriptor is invalid");
+  return row;
 }
 
 /** One object an attempt committed, as `outputsKey` lists it. */

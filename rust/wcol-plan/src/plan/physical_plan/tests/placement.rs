@@ -6,12 +6,11 @@ fn q1_sized_scan_is_one_node_and_a_full_file_uses_several() {
     let config = PhysicalPlannerConfig::for_coordinator(32);
     assert_eq!(planned_node_slots(25_000, &config), 1);
     assert!(planned_node_slots(256 * 1024, &config) > 1);
-    let allowed: Vec<NodeId> = (0..32).map(NodeId).collect();
     let q1 = placed(
         lower_to_physical(
             &sum_column(),
             &catalog(vec![chunk(0, 0, 0, 25_000)]),
-            &allowed,
+            32,
             &config,
         )
         .unwrap(),
@@ -26,7 +25,7 @@ fn q1_sized_scan_is_one_node_and_a_full_file_uses_several() {
                     .map(|row_group| chunk(0, row_group, u64::from(row_group) * 200_000, 64 * 1024))
                     .collect(),
             ),
-            &allowed,
+            32,
             &config,
         )
         .unwrap(),
@@ -44,7 +43,7 @@ fn read_groups(logical: WcolLogicalPlan) -> Vec<u32> {
         .map(|row_group| chunk(0, row_group, u64::from(row_group) * 200_000, 64 * 1024))
         .collect();
     let config = PhysicalPlannerConfig::for_coordinator(4);
-    let plan = lower_to_physical(&logical, &catalog(chunks), &nodes(4), &config);
+    let plan = lower_to_physical(&logical, &catalog(chunks), 4, &config);
     let scans = placed(plan.unwrap()).scans;
     let mut groups: Vec<u32> = scans
         .values()
@@ -86,15 +85,8 @@ fn an_unordered_limit_reads_the_first_row_groups_that_hold_its_rows() {
 fn distributed_aggregate_coalesces_inside_each_node() {
     let logical = example();
     let meta = catalog(nearby_groups());
-    let plan = placed(
-        lower_to_physical(
-            &logical,
-            &meta,
-            &nodes(2),
-            &PhysicalPlannerConfig::default(),
-        )
-        .unwrap(),
-    );
+    let plan =
+        placed(lower_to_physical(&logical, &meta, 2, &PhysicalPlannerConfig::default()).unwrap());
     assert_eq!(read_bytes(&plan), 64 * 6);
     assert_eq!(plan.scans.len(), 2);
     for scan in plan.scans.values() {
@@ -123,15 +115,8 @@ fn distributed_aggregate_coalesces_inside_each_node() {
         .flat_map(|scan| &scan.groups)
         .all(|group| columns(group) == [0, 1, 2]));
 
-    let again = placed(
-        lower_to_physical(
-            &logical,
-            &meta,
-            &nodes(2),
-            &PhysicalPlannerConfig::default(),
-        )
-        .unwrap(),
-    );
+    let again =
+        placed(lower_to_physical(&logical, &meta, 2, &PhysicalPlannerConfig::default()).unwrap());
     assert_eq!(plan, again);
     let mut reversed = nearby_groups();
     reversed.reverse();
@@ -139,7 +124,7 @@ fn distributed_aggregate_coalesces_inside_each_node() {
         lower_to_physical(
             &logical,
             &catalog(reversed),
-            &nodes(2),
+            2,
             &PhysicalPlannerConfig::default(),
         )
         .unwrap(),
@@ -193,16 +178,14 @@ fn a_scan_node_reads_one_object_of_a_split_table_while_there_are_enough() {
         ..PhysicalPlannerConfig::for_coordinator(16)
     };
     // More nodes than objects: objects split across nodes, never shared by one.
-    let plan =
-        placed(lower_to_physical(&logical, &split_catalog(3, 4), &nodes(6), &config).unwrap());
+    let plan = placed(lower_to_physical(&logical, &split_catalog(3, 4), 6, &config).unwrap());
     let by_node = groups_per_node(&plan);
     assert_eq!(by_node.len(), 6);
     let one_object = |groups: &Vec<(u16, u32)>| groups.iter().all(|group| group.0 == groups[0].0);
     assert!(by_node.iter().all(one_object), "{by_node:?}");
     assert_eq!(by_node.concat().len(), 12);
     // As many nodes as objects: one each.
-    let plan =
-        placed(lower_to_physical(&logical, &split_catalog(4, 2), &nodes(4), &config).unwrap());
+    let plan = placed(lower_to_physical(&logical, &split_catalog(4, 2), 4, &config).unwrap());
     let by_node = groups_per_node(&plan);
     let each: Vec<_> = (0..4)
         .map(|object| vec![(object, 0), (object, 1)])
@@ -213,7 +196,7 @@ fn a_scan_node_reads_one_object_of_a_split_table_while_there_are_enough() {
         lower_to_physical(
             &logical,
             &split_catalog(3, 1),
-            &nodes(8),
+            8,
             &PhysicalPlannerConfig::for_coordinator(16),
         )
         .unwrap(),
@@ -226,7 +209,7 @@ fn a_chunk_longer_than_a_scan_reads_is_refused() {
     let err = lower_to_physical(
         &scan(vec![0]),
         &catalog(vec![chunk(0, 0, 0, 1 << 32)]),
-        &nodes(1),
+        1,
         &PhysicalPlannerConfig::default(),
     );
     assert_eq!(err, Err(PlaceError::Overflow));
@@ -241,21 +224,19 @@ fn more_objects_than_scan_nodes_share_nodes() {
         min_bytes_per_node: 1,
         ..PhysicalPlannerConfig::for_coordinator(16)
     };
-    let plan =
-        placed(lower_to_physical(&logical, &split_catalog(12, 1), &nodes(4), &config).unwrap());
+    let plan = placed(lower_to_physical(&logical, &split_catalog(12, 1), 4, &config).unwrap());
     let by_node = groups_per_node(&plan);
     assert_eq!(by_node.iter().map(Vec::len).collect::<Vec<_>>(), [3; 4]);
     let every: Vec<_> = (0..12).map(|object| (object, 0)).collect();
     assert_eq!(by_node.concat(), every);
     assert_eq!(fetches(&plan).len(), 12);
     let plan = split_catalog(1000, 1);
-    let plan = placed(lower_to_physical(&logical, &plan, &nodes(16), &config).unwrap());
+    let plan = placed(lower_to_physical(&logical, &plan, 16, &config).unwrap());
     let by_node = groups_per_node(&plan);
     assert_eq!((by_node.len(), by_node.concat().len()), (16, 1000));
     assert_eq!(by_node.iter().map(Vec::len).max(), Some(63));
     // One node reads a file and a half.
-    let plan =
-        placed(lower_to_physical(&logical, &split_catalog(3, 2), &nodes(2), &config).unwrap());
+    let plan = placed(lower_to_physical(&logical, &split_catalog(3, 2), 2, &config).unwrap());
     assert_eq!(
         groups_per_node(&plan),
         [[(0, 0), (0, 1), (1, 0)], [(1, 1), (2, 0), (2, 1)]]
@@ -269,15 +250,8 @@ fn gap_and_request_cap_bound_fetches() {
         chunk(0, 0, 0, 64),
         chunk(0, 1, 64 + 128 * 1024 + 1, 64),
     ]);
-    let split = placed(
-        lower_to_physical(
-            &logical,
-            &wide,
-            &nodes(1),
-            &PhysicalPlannerConfig::default(),
-        )
-        .unwrap(),
-    );
+    let split =
+        placed(lower_to_physical(&logical, &wide, 1, &PhysicalPlannerConfig::default()).unwrap());
     assert_eq!(fetches(&split).len(), 2);
     assert_eq!(
         fetches(&split)
@@ -289,13 +263,7 @@ fn gap_and_request_cap_bound_fetches() {
 
     let touching = catalog(vec![chunk(0, 0, 0, 64), chunk(0, 1, 64 + 128 * 1024, 64)]);
     let merged = placed(
-        lower_to_physical(
-            &logical,
-            &touching,
-            &nodes(1),
-            &PhysicalPlannerConfig::default(),
-        )
-        .unwrap(),
+        lower_to_physical(&logical, &touching, 1, &PhysicalPlannerConfig::default()).unwrap(),
     );
     let merged = fetches(&merged);
     assert_eq!(merged.len(), 1);
@@ -306,23 +274,15 @@ fn gap_and_request_cap_bound_fetches() {
         chunk(0, 0, 0, 1_500_000),
         chunk(0, 1, 1_500_000 + 100, 1_500_000),
     ]);
-    let capped = placed(
-        lower_to_physical(&logical, &fat, &nodes(1), &PhysicalPlannerConfig::default()).unwrap(),
-    );
+    let capped =
+        placed(lower_to_physical(&logical, &fat, 1, &PhysicalPlannerConfig::default()).unwrap());
     let capped = fetches(&capped);
     assert_eq!(capped.len(), 2);
     assert!(capped.iter().all(|fetch| fetch.length <= 2 * 1024 * 1024));
 
     let huge = catalog(vec![chunk(0, 0, 0, 3 * 1024 * 1024)]);
-    let one = placed(
-        lower_to_physical(
-            &logical,
-            &huge,
-            &nodes(1),
-            &PhysicalPlannerConfig::default(),
-        )
-        .unwrap(),
-    );
+    let one =
+        placed(lower_to_physical(&logical, &huge, 1, &PhysicalPlannerConfig::default()).unwrap());
     let one = fetches(&one);
     assert_eq!(one.len(), 2);
     assert!(one.iter().all(|fetch| fetch.length <= 2 * 1024 * 1024));
@@ -354,13 +314,8 @@ fn metadata_count_star_without_columns_is_footer_only() {
             limit,
             ..grouped(Vec::new(), Vec::new(), vec![count])
         };
-        let plan = lower_to_physical(
-            &logical,
-            &meta,
-            &nodes(2),
-            &PhysicalPlannerConfig::default(),
-        )
-        .unwrap();
+        let plan =
+            lower_to_physical(&logical, &meta, 2, &PhysicalPlannerConfig::default()).unwrap();
         let (values, computed) = (vec![20], Vec::new());
         let footer = WcolPhysicalPlan::Footer {
             values,
@@ -394,13 +349,7 @@ fn min_max_need_bounds_on_every_chunk() {
                 .collect(),
         );
         meta.leaves = vec![LeafStats::of(PhysicalType::Int32)];
-        lower_to_physical(
-            &min_max,
-            &meta,
-            &nodes(2),
-            &PhysicalPlannerConfig::default(),
-        )
-        .unwrap()
+        lower_to_physical(&min_max, &meta, 2, &PhysicalPlannerConfig::default()).unwrap()
     };
     let both = plan_with([Some((5, 9)), Some((-3, 7))]);
     assert_eq!(
@@ -444,7 +393,7 @@ fn dependent_columns_stay_on_the_same_node() {
         lower_to_physical(
             &example_two_columns(),
             &catalog(chunks),
-            &nodes(2),
+            2,
             &PhysicalPlannerConfig::default(),
         )
         .unwrap(),
@@ -471,7 +420,7 @@ fn placement_keeps_adjacent_row_groups_and_balances_bytes() {
         lower_to_physical(
             &logical,
             &catalog(chunks),
-            &nodes(2),
+            2,
             &PhysicalPlannerConfig::default(),
         )
         .unwrap(),

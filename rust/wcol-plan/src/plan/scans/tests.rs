@@ -2,7 +2,7 @@ use super::*;
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
-    PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan, Writers,
+    PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, Writers,
 };
 use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_data::error::ErrorClass;
@@ -32,18 +32,15 @@ fn sample_meta() -> ParquetMetadataCatalog {
     ParquetMetadataCatalog {
         row_id: None,
         leaves: Vec::new(),
-        tables: vec![TableMeta {
-            table: "hits".into(),
-            objects: vec![ParquetObject {
-                object_id: "hits.parquet".into(),
-                chunks: vec![
-                    chunk(0, 0, 0),
-                    chunk(1, 0, 64),
-                    chunk(0, 1, 128),
-                    chunk(1, 1, 192),
-                ],
-                deleted: Vec::new(),
-            }],
+        objects: vec![ParquetObject {
+            object_id: "hits.parquet".into(),
+            chunks: vec![
+                chunk(0, 0, 0),
+                chunk(1, 0, 64),
+                chunk(0, 1, 128),
+                chunk(1, 1, 192),
+            ],
+            deleted: Vec::new(),
         }],
     }
 }
@@ -65,7 +62,7 @@ fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
 }
 
 /// `COUNT(*)` of the rows with column 0 above 3, by column 1, over `nodes`.
-fn grouped_plan(nodes: &[NodeId]) -> ScanPlan {
+fn grouped_plan(nodes: u32) -> ScanPlan {
     let logical = WcolLogicalPlan {
         table: "hits".into(),
         computed: Vec::new(),
@@ -102,7 +99,7 @@ fn row_groups(groups: &[IngestGroup]) -> Vec<u32> {
 
 #[test]
 fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
-    let plan = grouped_plan(&[NodeId(0), NodeId(1)]);
+    let plan = grouped_plan(2);
     let own: Vec<&[IngestGroup]> = plan.scans.values().map(|scan| &scan.groups[..]).collect();
     assert_eq!(own.len(), 2, "one scan per node");
     for groups in &own {
@@ -252,7 +249,7 @@ const SIZED: ScannerSettings = ScannerSettings {
 
 /// A scan of row group 0's columns 0 and 1, with a row id in column 2.
 fn source() -> ScanSource {
-    let plan = grouped_plan(&[NodeId(0)]);
+    let plan = grouped_plan(1);
     ScanSource {
         input: ScanInput::Parquet(RowGroups {
             groups: plan.scans[&NodeId(0)].groups[..1].to_vec(),
@@ -320,7 +317,7 @@ fn hashed(keys: HashKeys, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape
 
 #[test]
 fn a_gather_scan_keeps_one_combine() {
-    let plan = grouped_plan(&[NodeId(0)]);
+    let plan = grouped_plan(1);
     assert_eq!(plan.filter, vec![gt(0, 3)]);
     assert_eq!(
         output(&plan.shape),

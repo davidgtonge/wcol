@@ -60,7 +60,12 @@ pub fn for_native(body: &str) -> String {
 
 /// `body`'s request over `files` for the native host, one file per source, on at most `nodes`
 /// scans of `batch_rows` rows.
-fn request(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolResult<PlanRequest> {
+pub fn request(
+    body: &str,
+    files: &[&[u8]],
+    nodes: u32,
+    batch_rows: u32,
+) -> WcolResult<PlanRequest> {
     let (job, sources) = job_sources(&for_native(body))?;
     assert_eq!(sources.len(), files.len());
     let files = files.iter().map(|file| TableFile::Parquet(footer(file)));

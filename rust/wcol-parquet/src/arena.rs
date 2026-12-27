@@ -31,9 +31,9 @@ pub struct Arena {
     end: usize,
     /// High-water of [`Self::end`] after a place, including pages pinned for a lent batch.
     peak: usize,
-    /// Room to sort the live slots by position when compacting, so that it allocates nothing:
-    /// each page's start, and its slot.
-    order: Vec<(usize, usize)>,
+    /// The slots that hold a page, by its position: each goes after the last one placed, and a
+    /// move keeps their order. It has room for every slot, so that it allocates nothing.
+    order: Vec<usize>,
 }
 
 impl Arena {
@@ -62,7 +62,7 @@ impl Arena {
 
     /// What [`Self::new`] allocates.
     pub fn bytes_for(bytes: usize, slots: usize) -> usize {
-        let slot = size_of::<Option<Range<usize>>>() + size_of::<(usize, usize)>();
+        let slot = size_of::<Option<Range<usize>>>() + size_of::<usize>();
         bytes.saturating_add(slots.saturating_mul(slot))
     }
 
@@ -81,6 +81,7 @@ impl Arena {
     /// Drop `slot`'s page.
     pub fn free(&mut self, slot: usize) {
         if let Some(range) = self.pages[slot].take() {
+            self.order.retain(|&held| held != slot);
             // The last page placed gives its room back at once.
             if range.end == self.end {
                 self.end = range.start;
@@ -106,6 +107,7 @@ impl Arena {
         self.end = range.end;
         self.peak = self.peak.max(self.end);
         self.pages[slot] = Some(range.clone());
+        self.order.push(slot);
         Ok(&mut self.bytes[range])
     }
 
@@ -118,15 +120,9 @@ impl Arena {
     /// never writes over a page not yet moved: each goes no further forward than the end of
     /// the one before it.
     fn compact(&mut self) {
-        let pages = &mut self.pages;
-        self.order.clear();
-        let live = pages.iter().enumerate();
-        self.order
-            .extend(live.filter_map(|(slot, page)| Some((page.as_ref()?.start, slot))));
-        self.order.sort_unstable();
         let mut to = 0;
-        for &(_, slot) in &self.order {
-            if let Some(range) = &mut pages[slot] {
+        for &slot in &self.order {
+            if let Some(range) = &mut self.pages[slot] {
                 let len = range.len();
                 self.bytes.copy_within(range.clone(), to);
                 *range = to..to + len;

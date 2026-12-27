@@ -49,7 +49,8 @@ struct Model {
     /// Work that arrived after the task's pass began, which no pass has seen.
     unseen: bool,
     starts_after_finish: u32,
-    /// The task failed, which ends the run: no task is taken again.
+    /// The task failed, which ends the run: no task is taken again, as each worker asks first
+    /// whether the run is over. Events come still, from those that run others.
     failed: bool,
 }
 
@@ -92,7 +93,7 @@ impl Model {
                 next.queued -= 1;
                 next.life.turned_away().unwrap();
             }
-            Event::TryAgain if !self.failed => {
+            Event::TryAgain => {
                 next.queued += u32::from(next.life.try_again() == Enqueue::Yes);
             }
             Event::Blocked if running => match next.life.passed((), false).unwrap() {
@@ -114,7 +115,6 @@ impl Model {
             }
             Event::Start
             | Event::TurnedAway
-            | Event::TryAgain
             | Event::Blocked
             | Event::Finished
             | Event::Failed(_)

@@ -50,14 +50,16 @@ pub enum NativeError {
 }
 
 /// What an unfinished task waits on when a run stalls. No I/O is outstanding then, so it is
-/// an edge, or nothing the graph can give.
+/// an edge, room that another task holds, or nothing the graph can give.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
     /// An output it filled, which no consumer takes, or a free buffer no consumer gives back.
     Output,
     /// An input edge that has not ended.
     Input,
-    /// Neither: its program waits on something the graph does not give it.
+    /// Room in the budget to open, which only another task's end gives back.
+    Room,
+    /// None of these: its program waits on something the graph does not give it.
     Nothing,
 }
 

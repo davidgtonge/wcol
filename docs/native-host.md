@@ -217,9 +217,10 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   - a completion was applied.
 
   So a task is never parked while it could go on without another event.
-- **A stall says what each parked task waits on** (`Wait`): an output, an input, or nothing the
-  graph gives it. With no I/O out, none waits on a read, a spill op or room for one. Nothing is
-  recorded as a task parks: `Task::wait` reads it from the task's ports and edge ends.
+- **A stall says what each task waits on** (`Wait`): an output, an input, room in the budget to
+  open, or nothing the graph gives it. With no I/O out, none waits on a read, a spill op or room
+  for one. Nothing is recorded as a task parks: `Task::wait` reads it from the task's ports and
+  edge ends, and a scan's slot says whether it waits its turn to open.
 - **A stalled graph is an error, not a hang.** If every unfinished task is idle, the ready queue
   is empty, and no I/O or completion is outstanding, nothing can wake anything. The host fails
   the job with a typed `Stalled` error naming each task's wait reason. Both executors check this.

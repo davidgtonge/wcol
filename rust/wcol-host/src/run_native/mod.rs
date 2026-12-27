@@ -249,7 +249,11 @@ fn assemble<W: Write, E>(
     executor: E,
     mut sink: impl FnMut(u32) -> WcolResult<W>,
 ) -> Result<Prepared<W, E>, NativeError> {
-    let unopened = |((task, program), (ports, ends)): ((&ExecutionTask, _), (TaskPorts, Ends))| {
+    // Of its exact size, which collecting `Result`s would not give it. The executor keeps the list
+    // for the whole run, and with 8 places for Q16's 6 tasks mimalloc freed and took back more
+    // pages, for 1% more instructions on arm64.
+    let mut slots = Vec::with_capacity(tasks.len());
+    for ((task, program), (ports, ends)) in tasks.iter().zip(programs).zip(wired) {
         let task = Unopened {
             id: task.id,
             program,
@@ -260,13 +264,10 @@ fn assemble<W: Write, E>(
             spill: Spill::default(),
             opening: opening(task, sources)?,
         };
-        let queued = true;
-        Ok(Slot::Unopened { task, queued })
-    };
+        slots.push(Slot::Unopened { task, queued: true });
+    }
     Ok(Prepared {
-        tasks: (tasks.iter().zip(programs).zip(wired))
-            .map(unopened)
-            .collect::<Result<_, NativeError>>()?,
+        tasks: slots,
         claims: Claims::new(tasks),
         pool,
         executor,

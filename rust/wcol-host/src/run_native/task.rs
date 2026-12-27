@@ -208,8 +208,15 @@ pub(super) fn waiting<W: Write>(slots: &[Slot<W>]) -> Vec<(u32, Wait)> {
         .iter()
         .filter_map(|slot| match slot {
             Slot::Parked { task, .. } => Some((task.id, task.wait())),
-            // Queued until it first runs, so never what a stall waits on.
-            Slot::Unopened { .. } | Slot::Running { .. } | Slot::Ending | Slot::Ended(_) => None,
+            Slot::Unopened {
+                task,
+                queued: false,
+            } => Some((task.id, Wait::Room)),
+            // Ready, running or ended, it waits on nothing.
+            Slot::Unopened { queued: true, .. }
+            | Slot::Running { .. }
+            | Slot::Ending
+            | Slot::Ended(_) => None,
         })
         .collect()
 }

@@ -482,11 +482,14 @@ fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
     }
 }
 
-/// A stall names the parked tasks alone, in plan order, each with what it waits on: a task
-/// that never ran is queued, and one running or ended waits on nothing.
+/// A stall names the tasks that are parked, or wait their turn to open, in plan order, each with
+/// what it waits on: one still queued to open, running or ended waits on nothing.
 #[test]
-fn only_parked_tasks_are_what_a_stall_waits_on() {
-    assert_eq!(task::waiting(&unopenable()), [(1, Wait::Input)]);
+fn a_stall_names_the_tasks_that_wait_and_no_other() {
+    let mut slots = unopenable();
+    assert_eq!(task::waiting(&slots), [(1, Wait::Input)]);
+    slots[0].turned_away().unwrap();
+    assert_eq!(task::waiting(&slots), [(0, Wait::Room), (1, Wait::Input)]);
     let mut slots = chain(passing(1, false), passing(2, true));
     assert_eq!(
         task::waiting(&slots),

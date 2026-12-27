@@ -25,7 +25,10 @@
 //! There is no failed state, as a failed task ends the whole run: one that fails to open or to
 //! run is put back as it was taken, `Unopened` or `Parked`, and kept until the run has stopped,
 //! and one that fails as it is freed stays `Ending`. The threaded executor keeps the failure
-//! beside the table and cancels the other workers' tasks.
+//! beside the table and cancels the other workers' tasks. One of those may still end first, and
+//! memory it gives back queues a task that failed to open again, as if it waited its turn. It is
+//! not run: the failure is there before the task is back in its slot, and a worker takes no task
+//! before it has asked, under the same lock, whether the run is over.
 
 /// A task's place in an executor's table, and the one record of where it is in its life. `U`
 /// is a task not opened yet, `T` one open, and `E` one's end.

@@ -102,6 +102,44 @@ fn a_task_that_failed_is_kept_in_the_table() {
     assert!(matches!(state.table.slots()[0], Life::Parked { .. }));
 }
 
+/// A task that ends once another has failed to open queues that one again, as a scan that waits
+/// its turn. No worker takes it: the run is over.
+#[test]
+fn a_task_that_failed_to_open_is_queued_again_and_never_run() {
+    let going = AtomicBool::new(false);
+    let shared = shared(unopenable(), &[], &going);
+    // Another worker runs the consumer.
+    let started = shared.change(&mut shared.lock(), |state| state.table.start(1));
+    let started = started.unwrap().expect("there is room");
+    let Taken::Open(consumer) = started.task else {
+        panic!("the consumer is open");
+    };
+    std::thread::scope(|scope| work(scope, &shared));
+
+    let passed = shared.change(&mut shared.lock(), |state| {
+        state.table.passed(1, consumer, true)
+    });
+    let Passed::End(consumer) = passed.unwrap().0 else {
+        panic!("it has finished");
+    };
+    let (freed, end) = consumer.end().unwrap();
+    shared
+        .change(&mut shared.lock(), |state| state.table.ended(1, freed, end))
+        .unwrap();
+    std::thread::scope(|scope| work(scope, &shared));
+    let state = shared.lock();
+    assert!(matches!(
+        state.failed,
+        Some(NativeError::Open { task: 0, .. })
+    ));
+    // Taken, it would fail to open again, and be off the queue.
+    assert_eq!(state.table.ready(), [0]);
+    assert!(matches!(
+        state.table.slots()[0],
+        Life::Unopened { queued: true, .. }
+    ));
+}
+
 /// A run stopped, or refused memory, while a task's spill op is out fails with that, and the
 /// task, whose memory the op uses, stays in its slot.
 #[test]

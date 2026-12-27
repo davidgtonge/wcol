@@ -50,6 +50,9 @@ fn rows() -> RecordBatch {
     let int: Int32Array = every(2)
         .map(|row| row.map(|row| row as i32 % 50 - 25))
         .collect();
+    let wide: Int32Array = every(4)
+        .map(|row| row.map(|row| [i32::MIN, i32::MAX, 0][row as usize % 3]))
+        .collect();
     let long: Int64Array = every(3).map(|row| row.map(|row| row << 40)).collect();
     let day: Date32Array = every(4)
         .map(|row| row.map(|row| row as i32 * 40 - 9_000))
@@ -63,6 +66,7 @@ fn rows() -> RecordBatch {
         .collect();
     RecordBatch::try_from_iter_with_nullable([
         ("n", Arc::new(int) as ArrayRef, true),
+        ("wide", Arc::new(wide), true),
         ("Long", Arc::new(long), true),
         ("s", Arc::new(text.collect::<StringArray>()), true),
         ("day", Arc::new(day), true),
@@ -140,6 +144,8 @@ async fn what_wcol_is_asked_whole_is_what_datafusion_finds() {
         "SELECT s, AVG(length(s)), MAX(length(s)) FROM t GROUP BY s",
         "SELECT n + 1, 3 - n, COUNT(*) FROM t GROUP BY n + 1, 3 - n",
         "SELECT SUM(n + 2), SUM(n - 7) FROM t",
+        "SELECT n, n - 1, n - 2, COUNT(*) AS c FROM t GROUP BY n, n - 1, n - 2",
+        "SELECT wide - 1, wide + 1, COUNT(*) FROM t GROUP BY wide - 1, wide + 1",
         "SELECT date_part('minute', at), date_part('HOUR', at), COUNT(*) FROM t GROUP BY 1, 2",
         "SELECT extract(year FROM at), extract(quarter FROM at), MIN(at) FROM t GROUP BY 1, 2",
         "SELECT date_trunc('month', at) AS m, MAX(at) FROM t GROUP BY m",

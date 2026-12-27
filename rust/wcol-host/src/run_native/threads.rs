@@ -535,16 +535,18 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         self.shared.passes.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn submit(
-        &mut self,
-        at: usize,
-        make: impl FnOnce() -> Result<Io, NativeError>,
-    ) -> Result<Submitted, NativeError> {
+    fn submit(&mut self, at: usize, make: impl FnOnce() -> WcolResult<Io>) -> Submitted {
         let shared = self.shared;
         if !shared.change(&mut shared.lock(), |state| state.reserve(at)) {
-            return Ok(Submitted::NoPlace);
+            return Submitted::NoPlace;
         }
-        let io = make().inspect_err(|_| shared.change(&mut shared.lock(), State::free_place))?;
+        let io = match make() {
+            Ok(io) => io,
+            Err(error) => {
+                shared.change(&mut shared.lock(), State::free_place);
+                return Submitted::Done(Completion::Failed(error));
+            }
+        };
         let most = shared.threads.io;
         let start = shared.change(&mut shared.lock(), |state| state.submit(at, io, most));
         if let Some(thread) = start {
@@ -552,7 +554,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
                 shared.fail(&mut shared.lock(), refused(&why));
             }
         }
-        Ok(Submitted::Out)
+        Submitted::Out
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {

@@ -191,16 +191,15 @@ impl<W> Host for Sched<'_, W> {
     fn progressed(&mut self) {}
 
     /// One thread has no submission queue to fill.
-    fn submit(
-        &mut self,
-        at: usize,
-        make: impl FnOnce() -> Result<Io, NativeError>,
-    ) -> Result<Submitted, NativeError> {
-        let completion = run_io(self.sources, make()?);
-        Ok(match self.complete(at, completion) {
+    fn submit(&mut self, at: usize, make: impl FnOnce() -> WcolResult<Io>) -> Submitted {
+        let completion = match make() {
+            Ok(io) => run_io(self.sources, io),
+            Err(error) => Completion::Failed(error),
+        };
+        match self.complete(at, completion) {
             Some(done) => Submitted::Done(done),
             None => Submitted::Out,
-        })
+        }
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {

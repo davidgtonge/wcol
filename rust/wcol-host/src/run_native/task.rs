@@ -98,11 +98,8 @@ pub(super) trait Host {
     fn progressed(&mut self);
     /// Submit I/O of task `at`, a read or a spill op, into the I/O submission queue. The op is
     /// taken only once it has a place there (§5), so `make`, which takes it, is called only then.
-    fn submit(
-        &mut self,
-        at: usize,
-        make: impl FnOnce() -> Result<Io, NativeError>,
-    ) -> Result<Submitted, NativeError>;
+    /// One it fails to make is done, as [`Completion::Failed`].
+    fn submit(&mut self, at: usize, make: impl FnOnce() -> WcolResult<Io>) -> Submitted;
     /// Ask the pool for task `at`'s growth: its answer, granted or refused, or `None` for one
     /// that waits until memory comes back, and lands for the task then.
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion>;
@@ -417,8 +414,7 @@ impl<W: Write> Task<W> {
         let Some(read) = self.session.read_at() else {
             return Ok(false);
         };
-        let id = self.id;
-        let fail = |error: WcolError| task_error(id, error);
+        let fail = |error: WcolError| task_error(self.id, error);
         let source = match read_step(read.source) {
             ReadStep::Claim => {
                 self.session.take_read_at();
@@ -436,16 +432,15 @@ impl<W: Write> Task<W> {
         let submitted = host.submit(at, || {
             session.take_read_at();
             // Only a page copy reads into no buffer of its own, and none runs natively.
-            let no_buffer = || fail("a read with no buffer of its own to land in".into());
-            let into = session.read_lend(read.ticket).map_err(fail)?;
+            let into = session.read_lend(read.ticket)?;
             Ok(Io::Read(Read {
                 ticket: read.ticket,
                 source,
                 offset: read.offset,
                 len: read.len as usize,
-                into: into.ok_or_else(no_buffer)?,
+                into: into.ok_or("a read with no buffer of its own to land in")?,
             }))
-        })?;
+        });
         self.submitted(submitted)
     }
 
@@ -475,11 +470,11 @@ impl<W: Write> Task<W> {
             };
         let spill = &mut self.spill;
         let submitted = host.submit(at, || {
-            let io = spill.lend(session, &run).map_err(fail)?;
+            let io = spill.lend(session, &run)?;
             spill.op = SpillOp::Out;
             let submitted = Instant::now();
             Ok(Io::Spill { io, submitted })
-        })?;
+        });
         self.submitted(submitted)
     }
 

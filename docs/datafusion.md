@@ -70,6 +70,7 @@ either allocator:
 | Kind that WCOL does not do | ClickBench's | 10M rows | 100M rows |
 | --- | --- | --- | --- |
 | The first groups, with any other `SUM` or `AVG` | Q30 to Q32 | 0.8 to 1.4 | 0.6 to 1.4 |
+| The first groups by one key of 16 bits or fewer, with a `SUM`, `AVG` or `COUNT(DISTINCT)` | none | not measured | not measured |
 | `COUNT`, `MIN` or `MAX` of a whole table | Q0, Q6 | 0.6 to 0.8 | 0.5 to 0.8 |
 | `SUM` or `AVG` of what a filter keeps | none | not measured | not measured |
 | The first rows by an order of a whole table | none | not measured | not measured |

@@ -527,6 +527,7 @@ fn order_by_partition(t: &GroupTable, order: &mut [u32], s: &Schema, target: Tar
     let mut ends = [0; PARTS + 1];
     for (id, (place, &hash)) in places.iter_mut().zip(t.hashes()).enumerate() {
         let p = partition_of(t, s, id, hash, target);
+        // As [`partitions::count`] does.
         (*place, ends[p + 1]) = (p as u32, ends[p + 1] + 1);
     }
     partitions::sort(places, 0..n as u32, ids, &mut ends);

@@ -3,10 +3,22 @@
 
 use core::ops::Range;
 
+/// Count each partition's items for [`sort`], item `j`'s being `partition[j]`: `p`'s in
+/// `ends[p + 1]`. `ends` has a place for each partition and one more.
+pub(crate) fn count(partition: &[u32], ends: &mut [u32]) {
+    ends.fill(0);
+    for &p in partition {
+        ends[p as usize + 1] += 1;
+    }
+}
+
 /// Put `items` in `order` by partition, item `j`'s being `partition[j]`, those of a partition as
-/// they came: a counting sort. Its caller counts as it finds the partitions, as a pass here for
-/// that ran up to 0.2% more instructions of queries that spill: `ends` comes with partition `p`'s
-/// items counted in `ends[p + 1]`, and gets where each one's run ends.
+/// they came: a counting sort. `ends` comes as [`count`] leaves it, and gets where each one's run
+/// ends.
+///
+/// Counting is apart from it as its callers are quickest in different ways: a spill counts as it
+/// finds the partitions, which a pass more would cost up to 0.2% of a query's instructions, and
+/// for a combiner it is counting in that loop which does.
 pub(crate) fn sort(
     partition: &[u32],
     items: impl Iterator<Item = u32>,

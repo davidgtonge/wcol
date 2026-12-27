@@ -454,7 +454,6 @@ impl Forwarding<'_> {
             .map_err(CombineError::Agg)?;
         let router = Router::of(&c.config);
         let n = kept.len().min(c.partition.len());
-        c.ends.fill(0);
         for (slot, &row) in c.partition[..n].iter_mut().zip(kept) {
             let k = *rows
                 .refs
@@ -465,8 +464,8 @@ impl Forwarding<'_> {
                 .get(k as usize)
                 .ok_or(CombineError::Internal("a forwarded row without a key"))?;
             *slot = router.partition(hash, || rows.key(k as usize).expect("keys checked"));
-            c.ends[*slot as usize + 1] += 1;
         }
+        partitions::count(&c.partition[..n], &mut c.ends);
         partitions::sort(
             &c.partition[..n],
             kept[..n].iter().copied(),
@@ -674,11 +673,10 @@ impl Local {
         }
         c.stats.flushes += 1;
         let router = Router::of(&c.config);
-        c.ends.fill(0);
         for (id, slot) in c.partition[..n].iter_mut().enumerate() {
             *slot = router.partition(table.hash(id), || table.key(id));
-            c.ends[*slot as usize + 1] += 1;
         }
+        partitions::count(&c.partition[..n], &mut c.ends);
         partitions::sort(&c.partition[..n], 0..n as u32, &mut c.order, &mut c.ends);
         self.drain = Some(Flush::sorted(n, partitions::at(&c.ends, 0), passed));
     }

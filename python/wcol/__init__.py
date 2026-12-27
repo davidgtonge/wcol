@@ -64,9 +64,9 @@ class _Files(TypedDict):
 class Table(_Files, total=False):
     """A table whose files do not say what every column holds.
 
-    `files` are paths of files, at most 128, which have the same columns. `types` names integer
-    columns that hold days (`DATE`) or seconds (`TIMESTAMP_S`) since 1970, or of a CSV file only
-    columns to read as text (`VARCHAR`).
+    `files` are paths of files, which have the same columns. `types` names integer columns that
+    hold days (`DATE`) or seconds (`TIMESTAMP_S`) since 1970, or of a CSV file only columns to
+    read as text (`VARCHAR`).
     """
 
     types: Mapping[str, Literal["DATE", "TIMESTAMP_S", "VARCHAR"]]

@@ -255,9 +255,6 @@ impl Forward {
     /// Put `partition`'s forwarded rows, its run of the order from `next`, in its frame open in
     /// `out`, opening one there if it has none, as many as fit; then close the frame if it is
     /// full, or these rows cannot join it. Returns how many rows went in, and what was written.
-    // Kept out of `next_frame`, so the row-at-a-time key reads are inlined into the loop
-    // that writes them.
-    #[inline(never)]
     fn join(
         &mut self,
         c: &mut Common,

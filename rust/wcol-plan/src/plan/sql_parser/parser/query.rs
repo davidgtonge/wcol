@@ -290,7 +290,7 @@ impl<'a> Parser<'a> {
     /// `key`, `(key, ...)` or `()`, onto `keys`: their places there.
     fn parse_set(&mut self, keys: &mut Vec<Expr<'a>>) -> PResult<Vec<usize>> {
         let from = keys.len();
-        let (at, cur, nodes, subqueries) = (self.lx.i, self.cur, self.nodes, self.subqueries);
+        let before = self.clone();
         if self.eat(TokKind::LParen)? {
             if self.eat(TokKind::RParen)? {
                 return Ok(Vec::new());
@@ -305,8 +305,7 @@ impl<'a> Parser<'a> {
                 return Ok((from..keys.len()).collect());
             }
             // The bracket opened an expression, `(a + 1) * 2`.
-            (self.lx.i, self.cur) = (at, cur);
-            (self.nodes, self.subqueries) = (nodes, subqueries);
+            *self = before;
         }
         keys.push(self.parse_expr_bp(0)?);
         Ok(vec![from])

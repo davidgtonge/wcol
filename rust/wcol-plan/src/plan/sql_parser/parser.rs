@@ -21,6 +21,8 @@ const MAX_NESTED: usize = 16;
 /// own, and one in another's is a level of nesting.
 const MAX_OPERANDS: usize = 32;
 
+/// Where the parser is and all it has counted, so that a clone is what to go back to.
+#[derive(Clone)]
 pub(super) struct Parser<'a> {
     pub(super) lx: Lexer<'a>,
     pub(super) cur: Tok<'a>,
@@ -310,9 +312,7 @@ impl<'a> Parser<'a> {
 
     /// The token after this one, if one lexes.
     fn peek(&self) -> Option<Tok<'a>> {
-        let mut rest = Lexer::new(self.lx.s);
-        rest.i = self.lx.i;
-        rest.next().ok()
+        self.lx.clone().next().ok()
     }
 
     /// Whether the token is a name: an aggregate's too, which SQL keeps for no other use.

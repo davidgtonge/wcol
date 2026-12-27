@@ -86,6 +86,7 @@ pub(super) struct Tok<'a> {
     pub(super) lex: &'a str,
 }
 
+#[derive(Clone)]
 pub(super) struct Lexer<'a> {
     pub(super) s: &'a str,
     pub(super) b: &'a [u8],

@@ -1095,6 +1095,31 @@ fn parse_grouping_sets() {
     }
 }
 
+/// A bracket tried as one thing, then read as another, counts the queries in it once.
+#[test]
+fn a_bracket_read_twice_counts_its_queries_once() {
+    let largest = |queries: usize| {
+        let union = vec!["SELECT x FROM u"; queries].join(" UNION ALL ");
+        format!("(a + (SELECT MAX(x) FROM ({union})))")
+    };
+    let condition = |queries| format!("SELECT a FROM t WHERE {} > 1", largest(queries));
+    // A ROLLUP of one key is two sets, each an operand too.
+    let key = |queries| {
+        let largest = largest(queries);
+        format!("SELECT COUNT(*) FROM t GROUP BY ROLLUP ({largest} * 2)")
+    };
+    for sql in [condition(32), key(31)] {
+        assert!(parse_query(&sql).is_ok(), "{sql}");
+    }
+    for sql in [condition(33), key(32)] {
+        let refused = parse_query(&sql).map(|_| ()).map_err(|err| err.msg);
+        assert!(
+            refused.is_err_and(|msg| msg.contains("more than 32")),
+            "{sql}"
+        );
+    }
+}
+
 /// INTERSECT binds tighter than UNION and EXCEPT, which group from the left; ORDER BY and LIMIT
 /// after the last operand are the whole operation's, and a WITH before the first is too.
 /// INTERSECT ALL and EXCEPT ALL are refused by name.

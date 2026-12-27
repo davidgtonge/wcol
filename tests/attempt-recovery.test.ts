@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import fs from "node:fs";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { recordFailure } from "../cloudflare/src/coordinator/ledger.ts";
 import { finishPublication, publishModel, publishParquet } from "../cloudflare/src/coordinator/publish.ts";
 import type { GraphJobContext } from "../cloudflare/src/coordinator/context.ts";
@@ -15,7 +15,7 @@ import {
   outputsKey,
   RENEW_MS,
 } from "../cloudflare/src/coordinator/record.ts";
-import { noteBeat, startRenewal, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
+import { noteBeat, startRenewal, type StallWatch, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
 import { attemptKey } from "../src/runtime/coordinator/unit-claims.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
 import { graphOf, loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
@@ -438,21 +438,36 @@ describe("a stall", () => {
 
 describe("a stall watch", () => {
   const ctx = { settings: { stallMs: 30 }, liveness: new Map() } as unknown as GraphJobContext;
-  const sleep = (ms: number) => new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), ms));
+  const STALLED = "stalled: no task progress for 30ms";
 
-  it("watches one graph run from its start, so the attempt's work before or between runs is no stall", async () => {
-    // Before the run: what survived is verified, or a late read-back is planned.
-    await sleep(60);
-    const watch = watchStall(ctx, "job", 1);
-    try {
-      assert.equal(await Promise.race([watch.stalled, sleep(10)]), "waiting");
-      noteBeat(ctx.liveness, attemptKey("job", 1));
-      assert.equal(await Promise.race([watch.stalled, sleep(25)]), "waiting");
-      assert.match((await watch.stalled).message, /^stalled: no task progress for 30ms/);
-    } finally {
+  /** What `watch` says once `ms` more of the test's own time have passed. */
+  async function after(t: TestContext, watch: StallWatch, ms: number): Promise<string> {
+    t.mock.timers.tick(ms);
+    const stall = await Promise.race([watch.stalled, Promise.resolve(undefined)]);
+    return stall?.message ?? "waiting";
+  }
+
+  it("watches one graph run from its start, so the attempt's work before or between runs is no stall", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    for (const run of ["first", "second"]) {
+      // Before each run: what survived is verified, or a late read-back is planned.
+      t.mock.timers.tick(60);
+      const watch = watchStall(ctx, "job", 1);
+      assert.equal(await after(t, watch, 29), "waiting", run);
+      assert.equal(await after(t, watch, 1), STALLED, run);
       watch.stop();
+      assert.equal(ctx.liveness.size, 0);
     }
-    assert.equal(ctx.liveness.size, 0);
+  });
+
+  it("gives a run a whole window from its last beat, and no more", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const watch = watchStall(ctx, "job", 1);
+    assert.equal(await after(t, watch, 10), "waiting");
+    noteBeat(ctx.liveness, attemptKey("job", 1));
+    assert.equal(await after(t, watch, 29), "waiting");
+    assert.equal(await after(t, watch, 1), STALLED);
+    watch.stop();
   });
 });
 

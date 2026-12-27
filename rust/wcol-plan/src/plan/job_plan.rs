@@ -37,8 +37,8 @@ use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
 use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{
-    CrossSlot, FixedReducers, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, Sink,
-    Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH, NATIVE_READS_AHEAD,
+    CrossSlot, FixedReducers, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig,
+    ReadWindow, Sink, Tables, WcolPhysicalPlan,
 };
 #[cfg(feature = "native")]
 use crate::plan::query_dispatch::parse_arranged;
@@ -595,8 +595,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
     // refuse the plan (the coordinator does not know the transport), so nothing runs it there.
     if hints.host == Host::Native {
         config.cross_slot = CrossSlot::Thread;
-        config.fetch_depth = NATIVE_FETCH_DEPTH;
-        config.reads_ahead = Some(NATIVE_READS_AHEAD);
+        config.read_window = ReadWindow::NATIVE;
         // It sizes its reducers' tables when it opens the graph, unless the job fixes their target.
         if hints.target_group_bytes.is_none() {
             config.hash_aggregate.tables = Tables::HostShare;

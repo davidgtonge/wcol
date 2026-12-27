@@ -20,7 +20,7 @@ use crate::plan::execution_graph::{
     build_row_graph, row_root_program, ExecutionPlan, TaskWork, WorkGroup,
 };
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
-use crate::plan::physical_plan::{GraphMemory, PhysicalPlannerConfig, Sink, MAX_SCANS};
+use crate::plan::physical_plan::{GraphMemory, PhysicalPlannerConfig, ReadWindow, Sink, MAX_SCANS};
 use crate::plan::query_dispatch::{
     lower_rows, node_programs, root_project, scan_graph, scans_whole, NodeProgram, PlannedQuery,
     Table,
@@ -350,7 +350,10 @@ fn read_back_scans(
     // A read-back takes a few rows' pages of each chunk, not its columns' pages in step, so its
     // window is not split a column (`scan_reads`).
     let config = &PhysicalPlannerConfig {
-        reads_ahead: None,
+        read_window: ReadWindow {
+            ahead: None,
+            ..config.read_window
+        },
         ..config.clone()
     };
     let read_back_rows = batch_rows.min(READ_BACK_BATCH_ROWS);

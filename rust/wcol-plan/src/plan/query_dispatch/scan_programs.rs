@@ -5,7 +5,7 @@ use super::{computed_catalog_column, lower_rows, row_id_catalog_column, NodeProg
 use crate::plan::execution_graph::{TaskWork, WorkGroup};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
-    row_id_column, rows_kept, PhysicalPlannerConfig, ScanPlan, Shape, MAX_GAP_BYTES,
+    row_id_column, rows_kept, PhysicalPlannerConfig, ReadWindow, ScanPlan, Shape, MAX_GAP_BYTES,
     MAX_REQUEST_BYTES, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
@@ -31,13 +31,13 @@ use wcol_exec::transport::port_budget::Slots;
 
 /// The planner's fetch settings for a scan of `groups`, as the scanner takes them: its window,
 /// split into a buffer for each column it reads and the reads ahead where the host reads
-/// ahead so ([`PhysicalPlannerConfig::reads_ahead`]), at most [`WINDOW_BUFFERS`].
+/// ahead so ([`ReadWindow::ahead`]), at most [`WINDOW_BUFFERS`].
 fn scan_reads(config: &PhysicalPlannerConfig, groups: &[IngestGroup]) -> Reads {
+    let ReadWindow { reads, ahead } = config.read_window;
     // One buffer asks for no split: the window's own reads.
-    let buffers =
-        (config.reads_ahead).map_or(1, |ahead| chunk_columns(groups).len().saturating_add(ahead));
+    let buffers = ahead.map_or(1, |ahead| chunk_columns(groups).len().saturating_add(ahead));
     Reads {
-        window: u32::try_from(config.fetch_depth).unwrap_or(u32::MAX),
+        window: reads,
         read_bytes: MAX_REQUEST_BYTES,
         gap_bytes: MAX_GAP_BYTES,
         buffers: buffers.min(WINDOW_BUFFERS) as u32,
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(fit_scan(MIB, |limit| Some(limit + MIB)), SCAN_BYTES_LIMIT);
     }
 
-    /// A scan's window holds `fetch_depth` reads' bytes, split into a buffer for each column it
+    /// A scan's window holds its reads' bytes, split into a buffer for each column it
     /// reads and the reads ahead: on the native host two reads, on R2 eight.
     #[test]
     fn a_scan_splits_its_window_into_a_buffer_a_column_and_its_reads_ahead() {
@@ -368,7 +368,7 @@ mod tests {
             dictionary_bytes: None,
             int_range: None,
         };
-        let window = |columns: u32, fetch_depth, reads_ahead| {
+        let window = |columns: u32, read_window| {
             let groups = [IngestGroup {
                 source: 0,
                 row_group: 0,
@@ -377,19 +377,24 @@ mod tests {
                 deleted: Default::default(),
             }];
             let config = PhysicalPlannerConfig {
-                fetch_depth,
-                reads_ahead,
+                read_window,
                 ..PhysicalPlannerConfig::default()
             };
             let reads = scan_reads(&config, &groups);
             (reads.window, reads.buffers)
         };
         // Native: two reads' bytes, in a buffer a column and one ahead.
-        assert_eq!(window(1, 2, Some(1)), (2, 2));
-        assert_eq!(window(3, 2, Some(1)), (2, 4));
-        assert_eq!(window(105, 2, Some(1)), (2, 8));
+        let native = ReadWindow::NATIVE;
+        assert_eq!(window(1, native), (2, 2));
+        assert_eq!(window(3, native), (2, 4));
+        assert_eq!(window(105, native), (2, 8));
         // R2, and a read-back: the window's own reads, unsplit.
-        assert_eq!((window(1, 8, None), window(105, 8, None)), ((8, 1), (8, 1)));
-        assert_eq!(window(105, 2, None), (2, 1));
+        let r2 = ReadWindow::R2;
+        assert_eq!((window(1, r2), window(105, r2)), ((8, 1), (8, 1)));
+        let read_back = ReadWindow {
+            ahead: None,
+            ..native
+        };
+        assert_eq!(window(105, read_back), (2, 1));
     }
 }

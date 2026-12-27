@@ -26,9 +26,9 @@ use partials::{
     frames_of, key_part, merge_partial_snapshots, snapshot_of, PartialAggSpec, PartialGroup,
     PartialKeyPart, PartialSnapshot, PartialStat, INT_FLAGS,
 };
-use wcol_aggregate::agg::{Agg, AggError, IntRows, Runs};
+use wcol_aggregate::agg::{Agg, AggError, IntRows};
 use wcol_aggregate::combine::{
-    CombineMode, Combiner, CombinerConfig, Combining, Route, Taking, Wrote,
+    CombineMode, Combiner, CombinerConfig, Combining, KeyRows, Route, Taking, Wrote,
 };
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
@@ -87,19 +87,18 @@ fn allocs() -> u64 {
 }
 
 /// Every one of `n` rows kept, each a run of its own: the heads and selection bits of keys a row
-/// each, for [`row_runs`].
+/// each, for [`key_rows`].
 fn each_row(n: usize) -> (Vec<u32>, Vec<u32>) {
     ((0..n as u32).collect(), vec![u32::MAX; n.div_ceil(32)])
 }
 
-/// The runs of keys a row each, `groups` their groups, from [`each_row`]'s heads and bits.
-fn row_runs<'a>(groups: &'a [u32], (heads, kept): &'a (Vec<u32>, Vec<u32>)) -> Runs<'a> {
-    Runs {
-        groups,
-        heads: &heads[..groups.len()],
-        kept: Some(kept),
+/// The rows of `n` keys a row each, from [`each_row`]'s heads and bits.
+fn key_rows((heads, kept): &(Vec<u32>, Vec<u32>), n: usize) -> KeyRows<'_> {
+    KeyRows {
+        heads: &heads[..n],
+        kept,
         start: 0,
-        end: groups.len(),
+        end: n,
     }
 }
 
@@ -2988,12 +2987,16 @@ fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_val
         c.pass(ROWS as u64);
         let mut at = 0;
         while at < ROWS {
-            let n = locally(&mut c)
+            let mut local = locally(&mut c);
+            let groups = local
                 .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
                 .unwrap();
-            let runs = row_runs(&ids[..n], &each);
-            at += locally(&mut c)
-                .update(runs, &[(Input::Present(&present[at..at + n]), 0)])
+            let n = groups.count();
+            at += groups
+                .update(
+                    key_rows(&each, n),
+                    &[(Input::Present(&present[at..at + n]), 0)],
+                )
                 .unwrap();
             if at < ROWS {
                 send(&mut c, &mut stream);
@@ -3893,16 +3896,17 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     };
     c.pass(3000);
     while at < 3000 {
-        let n = locally(&mut c)
+        let mut local = locally(&mut c);
+        let groups = local
             .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
             .unwrap();
+        let n = groups.count();
         let sketched = Input::Int {
             values: IntRows::I64(&values[at..at + n]),
             present: &present[at..at + n],
         };
-        let runs = row_runs(&ids[..n], &each);
-        at += locally(&mut c)
-            .update(runs, &[(Input::Rows, 0), (sketched, 0)])
+        at += groups
+            .update(key_rows(&each, n), &[(Input::Rows, 0), (sketched, 0)])
             .unwrap();
         // Short of the end, the table or its sketches are full.
         if at < 3000 {
@@ -3966,16 +3970,17 @@ fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
         c.pass(BATCH as u64);
         let mut at = 0;
         while at < BATCH {
-            let n = locally(&mut c)
+            let mut local = locally(&mut c);
+            let groups = local
                 .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
                 .unwrap();
+            let n = groups.count();
             let summed = Input::Int {
                 values: IntRows::I32(&ones[..n]),
                 present: &present[..n],
             };
-            let runs = row_runs(&ids[..n], &each);
-            at += locally(&mut c)
-                .update(runs, &[(Input::Rows, 0), (summed, 0)])
+            at += groups
+                .update(key_rows(&each, n), &[(Input::Rows, 0), (summed, 0)])
                 .unwrap();
             // Short of the batch's end, the table is full.
             if at < BATCH {

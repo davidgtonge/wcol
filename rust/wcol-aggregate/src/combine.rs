@@ -173,6 +173,60 @@ pub struct Combining<'c> {
     local: &'c mut Local,
 }
 
+/// The groups a filling gave a batch's leading keys ([`Combining::group_ids`]). While it is held
+/// nothing else reaches the combiner, so no flush comes between the ids and the rows they are
+/// for; and [`KeyGroups::update`] takes it, so rows update their groups once.
+///
+/// ```
+/// use wcol_aggregate::combine::{Combining, KeyRows};
+/// fn once(mut combiner: Combining, rows: KeyRows) {
+///     let groups = combiner.group_ids(&[], &[], &[], &mut []).unwrap();
+///     groups.update(rows, &[]).unwrap();
+/// }
+/// ```
+///
+/// Twice does not compile:
+///
+/// ```compile_fail,E0382
+/// use wcol_aggregate::combine::{Combining, KeyRows};
+/// fn twice(mut combiner: Combining, rows: KeyRows) {
+///     let groups = combiner.group_ids(&[], &[], &[], &mut []).unwrap();
+///     groups.update(rows, &[]).unwrap();
+///     groups.update(rows, &[]).unwrap();
+/// }
+/// ```
+///
+/// Nor does a flush, or anything else of the combiner's, in between:
+///
+/// ```compile_fail,E0499
+/// use wcol_aggregate::combine::{Combiner, KeyRows, Taking};
+/// fn flushed(combiner: &mut Combiner, rows: KeyRows) {
+///     if let Taking::Local(mut local) = combiner.taking() {
+///         let groups = local.group_ids(&[], &[], &[], &mut []).unwrap();
+///         combiner.flush();
+///         groups.update(rows, &[]).unwrap();
+///     }
+/// }
+/// ```
+#[must_use]
+pub struct KeyGroups<'a> {
+    common: &'a mut Common,
+    local: &'a mut Local,
+    /// Key `k`'s group.
+    ids: &'a [u32],
+}
+
+/// A batch's kept rows by key, as a scan keys them: key `k`'s are those from batch row
+/// `heads[k]` up to the next key's head, the last's up to `end`, whose bit in `kept` is set. The
+/// inputs' row `i` is batch row `start + i`, and no row before the first head is kept.
+#[derive(Clone, Copy)]
+pub struct KeyRows<'a> {
+    pub heads: &'a [u32],
+    pub kept: &'a [u32],
+    pub start: usize,
+    pub end: usize,
+}
+
 /// A combiner that forwards rows.
 pub struct Forwarding<'c> {
     common: &'c mut Common,
@@ -457,25 +511,25 @@ impl Combining<'_> {
         &self.common.config.schema
     }
 
-    /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`,
-    /// as the schema's tables store it ([`Schema::packing`]), and its hash `hashes[i]`
-    /// ([`crate::schema::key_hash`]): the offsets need not start at 0, so a
-    /// batch resumes at row `k` with `key_offsets[k..]` and `hashes[k..]`. New
-    /// groups are inserted with every state empty. Returns how many leading keys have
-    /// ids: fewer than all when the table is full, and the caller then updates those rows, flushes
-    /// and asks again for the rest. Ids stay a group's until the next flush.
+    /// The group of each key, held in `ids`, key `i` being
+    /// `keys[key_offsets[i]..key_offsets[i + 1]]`, as the schema's tables store it
+    /// ([`Schema::packing`]), and its hash `hashes[i]` ([`crate::schema::key_hash`]): the offsets
+    /// need not start at 0, so a batch resumes at row `k` with `key_offsets[k..]` and
+    /// `hashes[k..]`. New groups are inserted with every state empty. The leading keys have groups:
+    /// fewer than all when the table is full, and the caller then updates those rows, flushes and
+    /// asks again for the rest.
     ///
     /// Offsets that are no keys' are `Internal` or `KeyTooLong`, never a panic: ones that go
     /// backwards, give a key another length than the schema packs or holds, or end past `keys`.
     /// Offsets that pass those checks and are still not the keys' cannot be told from keys: they
     /// group other bytes, a wrong answer.
-    pub fn group_ids(
-        &mut self,
+    pub fn group_ids<'a>(
+        &'a mut self,
         key_offsets: &[u32],
         keys: &[u8],
         hashes: &[u64],
-        ids: &mut [u32],
-    ) -> Result<usize, CombineError> {
+        ids: &'a mut [u32],
+    ) -> Result<KeyGroups<'a>, CombineError> {
         let (c, local) = (&mut *self.common, &mut *self.local);
         if local.drain.is_some() {
             return Err(CombineError::Flushing);
@@ -516,28 +570,44 @@ impl Combining<'_> {
             Intake::Append { .. } => c.stats.appended += grouped as u64,
         }
         table.fill_states();
-        Ok(grouped)
+        Ok(KeyGroups {
+            common: c,
+            local,
+            ids: &ids[..grouped],
+        })
+    }
+}
+
+impl KeyGroups<'_> {
+    /// How many leading keys have groups.
+    pub fn count(&self) -> usize {
+        self.ids.len()
     }
 
-    /// Update every aggregate of each of `runs`' group with its kept rows' values of `inputs`:
-    /// each aggregate's, in the schema's order, and the constant added to its values
+    /// Update every aggregate of each key's group with its kept rows' values of `inputs`, `rows`
+    /// having a head for each key with a group: each aggregate's, in the schema's order, and the
+    /// constant added to its values
     /// ([`crate::columns::Columns::update`]). Returns how many leading rows were applied, each
     /// wholly: fewer than all when the held states' arena is full, the rest untouched; the
     /// caller then flushes, and asks for the rest's ids again. An error is terminal: the
     /// batch's earlier rows were applied. When every aggregate is a COUNT(DISTINCT), rows
     /// update nothing ([`Schema::counts_only`]).
-    pub fn update(&mut self, runs: Runs, inputs: &[(Input, i8)]) -> Result<usize, CombineError> {
-        let (c, local) = (&mut *self.common, &mut *self.local);
-        if local.drain.is_some() {
-            return Err(CombineError::Flushing);
-        }
+    pub fn update(self, rows: KeyRows, inputs: &[(Input, i8)]) -> Result<usize, CombineError> {
+        let (c, local) = (self.common, self.local);
         let aggs = c.config.schema.aggs();
         if inputs.len() != aggs.len() {
             return Err(CombineError::Internal("an input for each aggregate"));
         }
-        if runs.groups.len() != runs.heads.len() {
-            return Err(CombineError::Internal("a group for each run"));
+        if self.ids.len() != rows.heads.len() {
+            return Err(CombineError::Internal("a head for each key with a group"));
         }
+        let runs = Runs {
+            groups: self.ids,
+            heads: rows.heads,
+            kept: Some(rows.kept),
+            start: rows.start,
+            end: rows.end,
+        };
         // The Raw layout the rows would take forwarded, which Adaptive weighs at the flush. The
         // filling's first update's stands for the filling: a column keeps its kind through a
         // scan, so only a presence byte a row can differ, and filling once spares each update a

@@ -68,16 +68,17 @@ export function blobSource(blob: Blob): QuerySource {
 /**
  * A Parquet file at `url`, read with `Range` requests. Its server must answer them with 206
  * Partial Content and, from another origin, allow this page with CORS; both are checked here
- * with an error that says which is missing. Its version is its size and strong `ETag`, where
- * the server exposes one: a weak one may name other bytes. A read that is of another version
- * than the file was opened at fails: with the first's footer or columns it would give wrong rows.
+ * with an error that says which is missing. A read that is of another version than the file was
+ * opened at fails: with the first's footer or columns it would give wrong rows. Only a strong
+ * `ETag` names a version between queries, for a kept footer: a file replaced twice in a second
+ * has one `Last-Modified`.
  */
 export async function urlSource(url: string): Promise<QuerySource> {
   const opened = await urlHead(url);
-  const { size, etag } = opened;
+  const { size, tag } = opened;
   return {
     size,
-    version: etag === undefined ? undefined : `${size} ${etag} ${url}`,
+    version: tag.kind === "etag" ? `${size} ${tag.etag} ${url}` : undefined,
     fresh: true,
     read: async (offset, length) => {
       const response = await rangeFetch(url, offset, offset + length - 1, opened);
@@ -90,10 +91,41 @@ export async function urlSource(url: string): Promise<QuerySource> {
   };
 }
 
-/** A file as it was opened: its size, and its strong `ETag` if its server exposes one. */
-type FileVersion = { readonly size: number; readonly etag: string | undefined };
+/**
+ * What tells a file from another of its size. A strong `ETag`, where the server exposes one: a
+ * weak one may name other bytes. Else `Last-Modified`, which a page may read from any origin (a
+ * CORS-safelisted response header) but which says only the second. Never both: machines behind
+ * one address may give the same bytes one `ETag` and each its own `Last-Modified`.
+ */
+type VersionTag =
+  | { readonly kind: "etag"; readonly etag: string }
+  | { readonly kind: "modified"; readonly modified: string }
+  | { readonly kind: "none" };
+
+/** A file as it was opened. */
+type FileVersion = { readonly size: number; readonly tag: VersionTag };
 
 const strongEtag = (response: Response): string | undefined => response.headers.get("ETag")?.match(/^"[^"]*"$/)?.[0];
+const lastModified = (response: Response): string | undefined => response.headers.get("Last-Modified") ?? undefined;
+
+function versionTag(response: Response): VersionTag {
+  const etag = strongEtag(response);
+  if (etag !== undefined) return { kind: "etag", etag };
+  const modified = lastModified(response);
+  return modified === undefined ? { kind: "none" } : { kind: "modified", modified };
+}
+
+/** Whether `response` has the `tag` its file was opened with; one that has lost it does not. */
+function hasTag(response: Response, tag: VersionTag): boolean {
+  switch (tag.kind) {
+    case "etag":
+      return strongEtag(response) === tag.etag;
+    case "modified":
+      return lastModified(response) === tag.modified;
+    case "none":
+      return true;
+  }
+}
 
 /** The whole file's size, which reaches a page from another origin only if the server exposes `Content-Range`. */
 function totalSize(response: Response): number | undefined {
@@ -103,25 +135,25 @@ function totalSize(response: Response): number | undefined {
 
 /**
  * Whether `response`, to a range of the file `opened`, shows that the file is another now. One
- * without the `ETag` that `opened` has counts: a server may call a file it has just written weak.
+ * whose strong `ETag` became a weak one counts: a server may call a file it has just written weak.
  * 416 does too, as every range asked for lies inside the size it was opened at.
  */
 function isChanged(opened: FileVersion, response: Response): boolean {
   if (response.status === 416) return true;
   if (response.status !== 206) return false;
-  return (totalSize(response) ?? opened.size) !== opened.size || (opened.etag !== undefined && strongEtag(response) !== opened.etag);
+  return (totalSize(response) ?? opened.size) !== opened.size || !hasTag(response, opened.tag);
 }
 
 /**
  * The file's size, from the first byte's `Content-Range`, else a HEAD's `Content-Length`, and
- * its strong `ETag`, from the range's answer as every read's is compared with it.
+ * its tag, from the range's answer as every read's is compared with it.
  */
 async function urlHead(url: string): Promise<FileVersion> {
   const first = await rangeFetch(url, 0, 0);
   await first.body?.cancel();
-  const etag = strongEtag(first);
+  const tag = versionTag(first);
   const total = totalSize(first);
-  if (total !== undefined) return { size: total, etag };
+  if (total !== undefined) return { size: total, tag };
   // Asked for as a range, the size is the file's own: a plain HEAD may give its gzipped size.
   const head = await explainedFetch(url, { method: "HEAD", headers: { Range: "bytes=0-" } });
   const length = Number(head.headers.get("Content-Length"));
@@ -133,7 +165,7 @@ async function urlHead(url: string): Promise<FileVersion> {
       `${url} gives no file size: it must expose Content-Range on range requests, or answer HEAD with Content-Length`,
     );
   }
-  return { size: length, etag };
+  return { size: length, tag };
 }
 
 /**

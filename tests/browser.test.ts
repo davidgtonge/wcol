@@ -615,6 +615,8 @@ function replaceable(first: { text: string; headers?: Record<string, string>; si
 
 test("a read of a file replaced since it was opened fails, by what its server exposes", async () => {
   const etag = (tag: string) => ({ headers: { ETag: tag } });
+  const [noon, later] = ["Sun, 27 Dec 2026 12:00:00 GMT", "Sun, 27 Dec 2026 12:00:01 GMT"];
+  const modified = (at: string, tag?: string) => ({ headers: { "Last-Modified": at, ...(tag && { ETag: tag }) } });
   const old = "the old file";
   type File = Parameters<typeof replaceable>[0];
   const cases: { what: string; opened: File; now: File; changed: boolean }[] = [
@@ -623,6 +625,11 @@ test("a read of a file replaced since it was opened fails, by what its server ex
     { what: "a weak ETag, as a file just written may have", opened: { text: old, ...etag('"1"') }, now: { text: "the new file", ...etag('W/"1"') }, changed: true },
     { what: "another size, and no ETag", opened: { text: old }, now: { text: "the new, longer file" }, changed: true },
     { what: "a shorter file, and neither", opened: { text: old, sized: false }, now: { text: "new", sized: false }, changed: true },
+    { what: "another Last-Modified, of the same size, and no ETag", opened: { text: old, ...modified(noon) }, now: { text: "the new file", ...modified(later) }, changed: true },
+    { what: "another Last-Modified, and a weak ETag", opened: { text: old, ...modified(noon, 'W/"1"') }, now: { text: "the new file", ...modified(later, 'W/"1"') }, changed: true },
+    { what: "a Last-Modified no longer sent", opened: { text: old, ...modified(noon) }, now: { text: "the new file" }, changed: true },
+    { what: "one Last-Modified, and an ETag no longer weak", opened: { text: old, ...modified(noon, 'W/"1"') }, now: { text: old, ...modified(noon, '"1"') }, changed: false },
+    { what: "another Last-Modified under one strong ETag, as another machine may send", opened: { text: old, ...modified(noon, '"1"') }, now: { text: old, ...modified(later, '"1"') }, changed: false },
     { what: "the same file", opened: { text: old, ...etag('"1"') }, now: { text: old, ...etag('"1"') }, changed: false },
     { what: "a weak ETag throughout, which says nothing", opened: { text: old, ...etag('W/"1"') }, now: { text: old, ...etag('W/"2"') }, changed: false },
   ];
@@ -662,6 +669,19 @@ test("a query whose URL's file is replaced before it reads the columns fails, an
     await served.close();
     fs.rmSync(dir, { recursive: true });
   }
+});
+
+test("only a strong ETag names a version that a footer is kept by", async () => {
+  const named = async (headers: Record<string, string>) => {
+    const served = await listening(replaceable({ text: "a file", headers }).server);
+    try {
+      return (await urlSource(`${served.url}/t.parquet`)).version !== undefined;
+    } finally {
+      await served.close();
+    }
+  };
+  const modified = { "Last-Modified": "Sun, 27 Dec 2026 12:00:00 GMT" };
+  assert.deepEqual([await named({ ...modified, ETag: '"1"' }), await named({ ...modified, ETag: 'W/"1"' }), await named(modified), await named({})], [true, false, false, false]);
 });
 
 // Node's fetch has no HTTP cache to wait on, so this checks what a browser is asked for.

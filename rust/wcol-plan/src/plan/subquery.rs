@@ -115,10 +115,10 @@ impl SourceTable {
         self.numbers.as_deref().unwrap_or(&[])
     }
 
-    /// What planning reads of it as `name`, the table a query names: its scans read its
-    /// objects where they are among all the tables'.
-    pub(crate) fn planned(&self, name: &str) -> WcolResult<Table<'_>> {
-        Table::among(name, self.files(), self.places.start)
+    /// What planning reads of it: its scans read its objects where they are among all the
+    /// tables'.
+    pub(crate) fn planned(&self) -> WcolResult<Table<'_>> {
+        Table::new(self.files(), self.places.start)
     }
 }
 
@@ -467,7 +467,7 @@ fn plan_nested(
             let leaves = table.files().leaves()?;
             let planned = plan_inlined(query, &written, leaves, table.numbers())?;
             let output = planned.1.clone();
-            let table = table.planned(&planned.0.table)?;
+            let table = table.planned()?;
             let (exec, plan, results) =
                 plan_logical_job(planned, &table, config.max_nodes, batch_rows, &config)?;
             (exec, plan, StepColumns::new(results, &output))

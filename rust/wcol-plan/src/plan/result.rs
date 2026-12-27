@@ -274,10 +274,8 @@ pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
     let group_by = &merge.aggregate.group_by;
     let keys = group_by.len() as u32;
     let values = keys + merge.aggregate.aggregates.len() as u32;
-    let keep = merge
-        .aggregate
-        .keep
-        .map(|at| CoordinatorStep::Keep(values + at));
+    let truth = merge.aggregate.having.truth();
+    let keep = truth.map(|at| CoordinatorStep::Keep(values + at));
     let sort = merge
         .sort
         .iter()

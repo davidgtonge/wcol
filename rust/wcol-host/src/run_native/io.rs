@@ -114,11 +114,6 @@ pub(super) enum Completion {
     Failed(WcolError),
 }
 
-/// The pool's answer to a growth it did not make wait: `granted`, or refused.
-pub(super) fn grown(granted: bool) -> Completion {
-    Completion::Grown(Grant::of(granted))
-}
-
 /// Run `io`, reading `sources`: the I/O itself, on whichever thread runs it.
 pub(super) fn run_io(sources: &[Source], io: Io) -> Completion {
     match io {

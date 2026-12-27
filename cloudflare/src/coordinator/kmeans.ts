@@ -1,11 +1,10 @@
 /** CREATE MODEL: K-means over resident scan partitions, checkpointed per round. */
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
-import { COORDINATOR_SLOT, resultColumnNames, type ExecutionTask } from "../../../src/runtime/execution-graph.ts";
-import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
+import { resultColumnNames } from "../../../src/runtime/execution-graph.ts";
 import { attemptKey } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { graphNodeStub } from "../node/node.ts";
-import type { Prepared } from "./plan.ts";
+import { nodeTasks, type Prepared } from "./plan.ts";
 import {
   decodeResidentKMeansNormalization,
   residentKMeansCentroids,
@@ -65,11 +64,6 @@ async function settled<T>(calls: readonly Promise<T>[]): Promise<T[]> {
   return Promise.all(calls);
 }
 
-/** A model's scan tasks, each on the node that keeps its rows: also one planned for the coordinator, which has no scan's Wasm. */
-export function residentTasks(graph: GraphPlan): ExecutionTask[] {
-  return graph.tasks.map((task) => (task.slot === COORDINATOR_SLOT ? { ...task, slot: 0 } : task));
-}
-
 export async function runKMeansModel(
   ctx: GraphJobContext,
   job: GraphJobRecord,
@@ -81,7 +75,7 @@ export async function runKMeansModel(
   if (prepared.plan.kind !== "model" || prepared.plan.graph.kind !== "graph") throw new WcolError("bug", "invalid model plan");
   const plan = prepared.plan.graph;
   const modelOptions = prepared.plan.options;
-  const tasks = residentTasks(plan);
+  const tasks = nodeTasks(prepared.plan);
   if (tasks.length === 0) throw new WcolError("bug", "model plan has no resident scan tasks");
   const slots = tasks.map((task) => task.slot);
   if (new Set(slots).size !== slots.length) throw new WcolError("bug", "model scan tasks share a node slot and cannot own separate resident partitions");
@@ -96,6 +90,7 @@ export async function runKMeansModel(
   /**
    * Ask each resident at once. Its answer is a beat for the attempt: a load beats as it reads, but
    * a node answers a normalization or a round in one step of its Wasm, and can send nothing meanwhile.
+   * That step outlasts the stall window only with thousands of clusters, at a node's 40 MiB of features.
    */
   const ask = <T>(call: (resident: (typeof residents)[number]) => Promise<T>): Promise<T[]> =>
     settled(

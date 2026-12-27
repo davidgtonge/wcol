@@ -209,11 +209,11 @@ impl<'a> TableFiles<'a> {
         }
     }
 
-    /// What the files of table `name` say of its columns' values: nothing but their types, of
+    /// What the files say of the table's columns' values: nothing but their types, of
     /// a CSV file.
-    pub fn statistics(&self, name: &str) -> ParquetMetadataCatalog {
+    pub fn statistics(&self) -> ParquetMetadataCatalog {
         match self {
-            Self::Parquet(objects) => ParquetMetadataCatalog::from_footers(name, objects),
+            Self::Parquet(objects) => ParquetMetadataCatalog::from_footers(objects),
             #[cfg(feature = "csv")]
             Self::Csv(csv) => ParquetMetadataCatalog::without_statistics(&csv.leaves),
             #[cfg(feature = "native")]

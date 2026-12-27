@@ -44,10 +44,10 @@ fn row_ids_name_rows_of_the_scans_own_row_groups() {
 #[test]
 fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {
     assert_eq!(answer(4, 6, More::Claimable), Answer::Give(4));
-    assert_eq!(answer(4, 2, More::Claiming), Answer::Give(2));
+    assert_eq!(answer(4, 2, More::Claiming(1)), Answer::Give(2));
     assert_eq!(answer(1, 3, More::Nothing), Answer::Give(1));
     assert_eq!(answer(4, 0, More::Claimable), Answer::Claim);
-    assert_eq!(answer(4, 0, More::Claiming), Answer::Hold);
+    assert_eq!(answer(4, 0, More::Claiming(1)), Answer::Hold);
     assert_eq!(answer(4, 0, More::Nothing), Answer::NoMore);
 }
 

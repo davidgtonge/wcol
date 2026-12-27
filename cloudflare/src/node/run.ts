@@ -11,7 +11,7 @@ import {
   type RunParquetShardParams,
   type RunConcatTaskParams,
 } from "./types.ts";
-import { outputBucketFor, runProgram } from "./program.ts";
+import { runProgram, sourceBucket } from "./program.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 export type { NodeRunHooks } from "./types.ts";
@@ -45,7 +45,7 @@ export async function runParquetShardTaskOnNode(options: {
   signal?: AbortSignal;
 }): Promise<{ objects: ExportObject[] }> {
   const { env, params, background, onActivity, signal } = options;
-  const bucket = outputBucketFor(env, params.outputBucket);
+  const bucket = sourceBucket(env, params.outputBucket);
   const sink = exportSink(params.layout, (key) => r2BindingSession(bucket, key), params.objectKey);
   let written = 0;
   try {
@@ -76,7 +76,7 @@ export async function runConcatTaskOnNode(options: {
   params: RunConcatTaskParams;
   signal?: AbortSignal;
 }): Promise<{ bytes: number }> {
-  const bucket = outputBucketFor(options.env, options.params.outputBucket);
+  const bucket = sourceBucket(options.env, options.params.outputBucket);
   const wasm = await options.wasm.load();
   const bytes = await runConcatProgram({
     wasm,

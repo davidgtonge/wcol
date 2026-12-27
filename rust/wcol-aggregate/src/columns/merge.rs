@@ -221,7 +221,7 @@ fn take_back(layout: &Layout, stores: &mut [Store], ids: &[u32], p: Partials, ro
 
 /// Merge the float and held states of `ids`' rows, a row at a time, as [`agg::merge_row`]
 /// merges a row: how many rows, fewer than all when the next row's held states need more of
-/// `arena` than is left.
+/// `arena` than is left. `Mismatch` for such a state's column of another kind.
 fn merge_words(
     layout: &Layout,
     stores: &mut [Store],
@@ -243,9 +243,10 @@ fn merge_words(
     for (i, &id) in ids.iter().enumerate() {
         let mut growth = 0;
         for (c, agg, w) in words() {
-            let (Store::Words(d), s) = (&stores[c], p.state(i, w, agg)) else {
-                continue;
+            let Store::Words(d) = &stores[c] else {
+                return Err(AggError::Mismatch);
             };
+            let s = p.state(i, w, agg);
             let d = &d[layout.ops[c].at(id as usize)];
             agg::check(agg, d, s)?;
             growth += agg::held_growth(agg, d, arena, s, sketches);
@@ -254,9 +255,10 @@ fn merge_words(
             return Ok(i);
         }
         for (c, agg, w) in words() {
-            let (Store::Words(d), s) = (&mut stores[c], p.state(i, w, agg)) else {
-                continue;
+            let Store::Words(d) = &mut stores[c] else {
+                return Err(AggError::Mismatch);
             };
+            let s = p.state(i, w, agg);
             let d = &mut d[layout.ops[c].at(id as usize)];
             match agg.held() {
                 Some(_) => agg::apply_held(agg, d, arena, s, sketches),

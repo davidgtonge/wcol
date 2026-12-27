@@ -577,12 +577,14 @@ fn a_number_past_doubles_range_compares_as_infinity_and_is_no_value() {
     }
 }
 
-/// A cast is read of its branch's rows alone only where it can fail on others.
+/// Only a text's cast that fails is read of its branch's rows alone: a TRY_CAST fails for none,
+/// and a number's cast is one column for every branch.
 #[test]
-fn a_cast_that_cannot_fail_is_not_guarded() {
+fn a_cast_but_of_a_text_that_fails_is_not_guarded() {
     for cast in [
         "CAST(Income AS BIGINT)",
         "CAST(Income AS DOUBLE)",
+        "CAST(Income * 2 AS INTEGER)",
         "TRY_CAST(Income * 2 AS INTEGER)",
         "TRY_CAST(URL AS INTEGER)",
         "TRY_CAST(URL AS DOUBLE)",
@@ -591,6 +593,40 @@ fn a_cast_that_cannot_fail_is_not_guarded() {
         let computed = plan(&sql).unwrap().computed;
         let cases = (computed.iter()).filter(|c| matches!(c.expr, ColumnExpr::Case { .. }));
         assert_eq!(cases.count(), 1, "{sql}: {computed:?}");
+    }
+}
+
+/// Which rows each cast is read of takes as much of the plan as what it is a part of: a chain of
+/// twice as many branches or terms plans to about twice as much, not four times.
+#[test]
+fn the_guards_of_casts_grow_with_what_is_written() {
+    let joined = |n: i32, by: &str, term: &dyn Fn(i32) -> String| {
+        (0..n).map(term).collect::<Vec<_>>().join(by)
+    };
+    let value = |i| format!("WHEN Income = {i} THEN CAST(URL AS INTEGER) + {i}");
+    let condition = |i| format!("WHEN CAST(URL AS INTEGER) = {i} THEN {i}");
+    let term = |i| format!("CAST(URL AS INTEGER) + Income <> {i}");
+    let queries: [&dyn Fn(i32) -> String; 5] = [
+        &|n| format!("SELECT CASE {} END AS k FROM hits", joined(n, " ", &value)),
+        &|n| {
+            format!(
+                "SELECT CASE {} END AS k FROM hits",
+                joined(n, " ", &condition)
+            )
+        },
+        &|n| format!("SELECT URL FROM hits WHERE {}", joined(n, " AND ", &term)),
+        &|n| format!("SELECT URL FROM hits WHERE {}", joined(n, " OR ", &term)),
+        &|n| {
+            format!(
+                "SELECT COALESCE({}, 1) AS k FROM hits",
+                joined(n, ", ", &|i| { format!("CAST(URL AS INTEGER) + {i}") })
+            )
+        },
+    ];
+    for query in queries {
+        let size = |n| format!("{:?}", plan(&query(n)).unwrap().computed).len();
+        let (once, twice) = (size(150), size(300));
+        assert!(twice < once * 5 / 2, "{}: {once} to {twice}", query(2));
     }
 }
 
@@ -616,7 +652,7 @@ fn arithmetic_and_casts_become_number_columns() {
     let cast = |column, to| ColumnExpr::Cast { column, to };
     let exprs: Vec<_> = planned.computed.iter().map(|c| c.expr.clone()).collect();
     assert_eq!(
-        exprs[..10],
+        exprs[..8],
         [
             ColumnExpr::CharLength { text: 2 },
             cast(4, CastTo::Float),
@@ -626,25 +662,12 @@ fn arithmetic_and_casts_become_number_columns() {
                 column: 7,
                 f: MathFn::Floor,
             },
-            // The cast can fail, so it reads NULL where the branch before its own holds.
-            ColumnExpr::null(Type::Float),
-            ColumnExpr::Case {
-                branches: vec![Branch {
-                    when: vec![compare(2, CmpOp::Eq, Literal::Text(String::new()))],
-                    then: 9,
-                }],
-                otherwise: Some(8),
-                of: Type::Float,
-            },
-            cast(10, CastTo::Int32),
-            arith(ArithOp::Mul, 11, 6, Type::Int),
+            cast(8, CastTo::Int32),
+            arith(ArithOp::Mul, 9, 6, Type::Int),
             int(-1),
         ]
     );
-    assert_eq!(
-        exprs[11..],
-        [int(10), arith(ArithOp::Rem, 1, 15, Type::Int)]
-    );
+    assert_eq!(exprs[9..], [int(10), arith(ArithOp::Rem, 1, 13, Type::Int)]);
 
     let padded = plan(
         "SELECT CounterID, SUM(CASE WHEN length(URL) <> length(TRIM(URL)) THEN 1 ELSE 0 END), \

@@ -46,6 +46,13 @@ const READ: &[(&str, Option<i64>, Option<f64>)] = &[
     ("_1", None, None),
     ("1,000", None, None),
     ("0x10", Some(16), None),
+    (" 0x10", Some(16), None),
+    ("0x10 ", None, None),
+    ("0b11\t", None, None),
+    ("1e-32768", Some(0), Some(0.0)),
+    ("1e-32769", None, Some(0.0)),
+    ("0e32767", Some(0), Some(0.0)),
+    ("0e32768", None, Some(0.0)),
     ("0b11", Some(3), None),
     ("12abc", None, None),
     ("true", None, None),
@@ -266,7 +273,7 @@ const READ: &[(&str, Option<i64>, Option<f64>)] = &[
 #[test]
 fn a_text_is_the_number_duckdb_casts_it_to() {
     for &(text, whole, number) in READ {
-        let read = trimmed(text.as_bytes());
+        let read = text.as_bytes();
         assert_eq!(integer(read), whole, "{text:?} as an integer");
         let found = double(read);
         let same = match (found, number) {

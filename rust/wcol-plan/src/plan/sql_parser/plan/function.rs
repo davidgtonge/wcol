@@ -2,6 +2,8 @@
 
 use super::case::{coalesce, is_null, null_if};
 use super::columns::cast_to;
+use super::filter::collect_filters;
+use super::guard::Rows;
 use super::literal::expr_to_literal;
 use super::pattern::{escaped, regex_options};
 use super::{day, scaled, Columns, PlanError};
@@ -99,7 +101,17 @@ impl Columns<'_, '_> {
                 return self.resolve(&value);
             }
             ("coalesce", [values @ .., last]) => {
-                let values = self.each_once(values)?;
+                // Each is read of the rows that those before it are NULL on.
+                let values = self.within(Rows::default(), |cols| {
+                    let mut read = Vec::with_capacity(values.len());
+                    for value in values {
+                        let value = cols.once(value)?;
+                        let given = collect_filters(&is_null(&value, true), cols)?;
+                        cols.take(&given);
+                        read.push(value);
+                    }
+                    Ok::<_, PlanError>(read)
+                })?;
                 return self.resolve(&coalesce(&values, last));
             }
             ("mod", [left, right]) => {
@@ -345,7 +357,7 @@ impl Columns<'_, '_> {
             .iter()
             .filter(|arg| !matches!(arg, Expr::Null))
             .collect();
-        let (columns, of) = self.alike(&args)?;
+        let (columns, of) = self.alike(&args, |cols, _, arg| cols.resolve(arg))?;
         let mut values = Vec::with_capacity(columns.len());
         for value in columns {
             if !values.contains(&value) {

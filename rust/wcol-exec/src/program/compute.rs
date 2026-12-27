@@ -73,8 +73,8 @@ impl Ticks {
     }
 }
 
-/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE of a number or a text, or its
-/// DATE of a TIMESTAMP counting this unit.
+/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE of a number or a
+/// text, or its DATE of a TIMESTAMP counting this unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastTo {
     Int32,
@@ -196,8 +196,8 @@ pub enum ColumnExpr {
         of: Type,
     },
     /// A text as the number of type `to` it is ([`wcol_data::number`]); one that is none fails
-    /// the scan. Or a number as type `to`: a float rounded half to even, as DuckDB casts one; past `to`'s
-    /// range the scan fails. Or the day a TIMESTAMP is in.
+    /// the scan. Or a number as type `to`: a float rounded half to even, as DuckDB casts one; past
+    /// `to`'s range the scan fails. Or the day a TIMESTAMP is in.
     Cast { column: u32, to: CastTo },
     /// `f` of a number, a float.
     Math { column: u32, f: MathFn },

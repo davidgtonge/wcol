@@ -358,7 +358,8 @@ impl Computing {
     /// its predicates a byte for each entry of their columns' dictionaries, and a mask of the
     /// rows left. A mapped text column holds the most its map writes of its input's rows or
     /// dictionary; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of a
-    /// batch's values [`seen_bytes`]. A number read from text holds each dictionary entry's. A `||` holds its parts' rows back to back, and a mask.
+    /// batch's values [`seen_bytes`]. A number read from text holds each dictionary entry's. A `||`
+    /// holds its parts' rows back to back, and a mask.
     pub(crate) fn bytes_for(
         computed: &[Computed],
         catalog: &[CatalogColumn],

@@ -2,7 +2,7 @@
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
-use wcol_data::number::{double, integer, trimmed};
+use wcol_data::number::{double, integer};
 use wcol_data::{DictRef, DictionaryId, FloatValues, IntValues, WcolColumn};
 
 use super::row_text;
@@ -87,7 +87,7 @@ impl ReadNumber {
             }
             let value = match ids {
                 Some(ids) => self.entries.get(ids[row] as usize).copied().flatten(),
-                None => text_of(input, row).and_then(|text| (self.read)(trimmed(text))),
+                None => text_of(input, row).and_then(|text| (self.read)(text)),
             };
             match (value, &mut self.rows, self.fails_as) {
                 (Some(value), Rows::Ints(rows), _) => rows[row] = value,
@@ -109,7 +109,7 @@ impl ReadNumber {
         }
         let entries = dictionary.as_entries();
         self.entries.clear();
-        let read = |at| (self.read)(trimmed(entries.bytes(at)?));
+        let read = |at| (self.read)(entries.bytes(at)?);
         self.entries.extend((0..entries.len()).map(read));
         self.from = Some(dictionary.id());
     }

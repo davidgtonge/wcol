@@ -2,7 +2,7 @@
 
 use super::case::null_if;
 use super::exact::exact_number;
-use super::guard::Guard;
+use super::guard::Rows;
 use super::literal::expr_to_literal;
 use super::{interval, scaled, Column, Miss, NumberKind, Numbers, PlanError, TYPED};
 use crate::plan::sql_parser::fold::is_constant;
@@ -20,8 +20,8 @@ pub(super) struct Columns<'q, 'a> {
     pub(super) table: &'q [Column<'a>],
     /// Each with the scale of the DECIMAL that its arithmetic gives, if it is one.
     pub(super) computed: Vec<(Computed, Option<u8>)>,
-    /// The rows that what is resolved now is read of, each of those before it.
-    pub(super) guards: Vec<Guard>,
+    /// The rows that what is resolved now is read of, each within those before it.
+    pub(super) rows: Vec<Rows>,
 }
 
 impl<'q, 'a> Columns<'q, 'a> {
@@ -29,7 +29,7 @@ impl<'q, 'a> Columns<'q, 'a> {
         Self {
             table,
             computed: Vec::new(),
-            guards: Vec::new(),
+            rows: Vec::new(),
         }
     }
 
@@ -182,7 +182,12 @@ impl<'q, 'a> Columns<'q, 'a> {
         ))?;
         let resolved = self.resolve(value)?;
         if self.ty(resolved) == Some(Type::Text) {
-            return self.checked_cast(resolved, failing(to));
+            let to = failing(to);
+            let column = match to == to.or_null() {
+                true => resolved,
+                false => self.guarded(resolved, Type::Text)?,
+            };
+            return self.add(ColumnExpr::Cast { column, to });
         }
         let mut column = match to {
             CastTo::Float => self.as_operand(resolved)?,
@@ -195,20 +200,10 @@ impl<'q, 'a> Columns<'q, 'a> {
         if to != CastTo::Float && self.jumping([value])? == NumberKind::Decimal {
             column = self.add(ColumnExpr::Round { column, places: 0 })?;
         }
-        match to {
-            CastTo::Float => self.add(ColumnExpr::Cast { column, to }),
-            _ => self.checked_cast(column, failing(to)),
-        }
-    }
-
-    /// Column `column`'s cast to `to`, where one that fails does so for the rows read alone. An
-    /// integer is a BIGINT already.
-    fn checked_cast(&mut self, column: u32, to: CastTo) -> Result<u32, PlanError> {
-        let column = match self.ty(column) {
-            Some(of) if to != to.or_null() && (of, to) != (Type::Int, CastTo::Int64) => {
-                self.guarded(column, of)?
-            }
-            _ => column,
+        // A number is some double, and nothing for a TRY_CAST to give NULL for.
+        let to = match to {
+            CastTo::Float => to,
+            _ => failing(to),
         };
         self.add(ColumnExpr::Cast { column, to })
     }

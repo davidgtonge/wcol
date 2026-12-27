@@ -1,5 +1,8 @@
 //! A CSV column's values from its fields' bytes: numbers, dates and times straight into
 //! columns at their physical width, text where it lies.
+//!
+//! Its grammar is not a cast's ([`wcol_data::number`]): `007` and `+7`, numbers to a cast, make a
+//! column text here, so it reads numbers by itself.
 
 use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::date::{days_from_text, digits};

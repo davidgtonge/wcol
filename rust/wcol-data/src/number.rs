@@ -1,23 +1,34 @@
 //! Numbers written as text, as DuckDB casts them: `12`, `-1_000.5`, `.5`, `1e3`. A number is read
-//! where it lies, its digits walked and never copied.
+//! where it lies, its digits walked and never copied. The spaces, tabs and ends of line around it
+//! are left out.
 //!
 //! A CSV file's numbers have a reader of their own (`wcol-exec`'s `scan/csv/values.rs`), which takes
-//! fewer spellings and gives the same values. By this one a query of a CSV took 2.0 times the
+//! fewer spellings and gives the same values: a cast reads `007` and `+7`, which there make a
+//! column text. By this one a query of a CSV took 2.0 times the
 //! instructions for floats of 17 digits, walked here and then again by `str::parse`, 2.2% more for
 //! short decimals and 1.2% more for integers.
 
-/// `text` without the spaces, tabs and ends of line around it, which DuckDB's casts leave out.
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t'..=b'\r')
+}
+
+/// `text` from its first byte that is no space, tab or end of line.
 #[inline(never)]
-pub fn trimmed(mut text: &[u8]) -> &[u8] {
-    let space = |byte: &u8| matches!(byte, b' ' | b'\t'..=b'\r');
+fn after_spaces(mut text: &[u8]) -> &[u8] {
     while let [first, rest @ ..] = text {
-        if !space(first) {
+        if !is_space(*first) {
             break;
         }
         text = rest;
     }
+    text
+}
+
+/// `text` up to its last such byte.
+#[inline(never)]
+fn before_spaces(mut text: &[u8]) -> &[u8] {
     while let [rest @ .., last] = text {
-        if !space(last) {
+        if !is_space(*last) {
             break;
         }
         text = rest;
@@ -26,19 +37,21 @@ pub fn trimmed(mut text: &[u8]) -> &[u8] {
 }
 
 /// The integer nearest the number `text` is, a half away from zero, by its digits: 2 of `1.5`
-/// and 1 of `1.4999999999999999999`. Or of `0x1F` and `0b11`. None past an `i64`, as a number
-/// divided by its exponent is if what is before its point is past one.
+/// and 1 of `1.4999999999999999999`. Or of `0x1F` and `0b11`, with no space after them. None past an `i64`, as a number
+/// divided by its exponent is if what is before its point is past one, nor with an exponent past
+/// an `i16`.
 pub fn integer(text: &[u8]) -> Option<i64> {
+    let text = after_spaces(text);
     match text {
         [b'0', b'x' | b'X', digits @ ..] => return based(digits, 16)?.try_into().ok(),
         [b'0', b'b' | b'B', digits @ ..] => return based(digits, 2)?.try_into().ok(),
         _ => {}
     }
-    let number = decimal(text)?;
+    let number = decimal(before_spaces(text))?;
     if number.scale() == 0 && number.significant <= 19 {
         return with_sign(number.negative, number.head);
     }
-    let exponent = i64::from(i32::try_from(number.exponent).ok()?);
+    let exponent = i64::from(i16::try_from(number.exponent).ok()?);
     let point = number.whole as i64;
     if exponent < 0 {
         with_sign(number.negative, number.first(point)?.0)?;
@@ -49,6 +62,7 @@ pub fn integer(text: &[u8]) -> Option<i64> {
 /// The double nearest the number `text` is, its last bit even on a tie, or the infinity or NaN
 /// it names.
 pub fn double(text: &[u8]) -> Option<f64> {
+    let text = before_spaces(after_spaces(text));
     let Some(number) = decimal(text) else {
         let (negative, name) = signed(text);
         const NAMES: [(&str, f64); 3] = [
@@ -81,7 +95,7 @@ struct Decimal<'t> {
     /// The first 19 digits from the first that is not 0, and how many there are from it.
     head: u64,
     significant: usize,
-    /// Past every double, and every `i32`, where more digits write it.
+    /// Past every double, and every `i16`, where more digits write it.
     exponent: i64,
 }
 

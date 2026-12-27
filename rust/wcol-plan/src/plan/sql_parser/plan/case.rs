@@ -1,7 +1,7 @@
 //! What a `CASE` gives: values of one type, each cast to it as DuckDB casts them.
 
 use super::filter::collect_filters;
-use super::guard::Guard;
+use super::guard::Rows;
 use super::literal::expr_to_literal;
 use super::{Columns, PlanError};
 use crate::plan::sql_parser::Expr;
@@ -19,31 +19,34 @@ impl Columns<'_, '_> {
         branches: &[(Expr<'_>, Expr<'_>)],
         otherwise: Option<&Expr<'_>>,
     ) -> Result<ColumnExpr, PlanError> {
-        // Each condition is read of the rows no branch before it took, and each value of those its
-        // branch takes.
-        let mut guard = Guard::default();
-        for (when, _) in branches {
-            let read = || guard.clone();
-            let when = self.within(when, read, |cols| collect_filters(when, cols))?;
-            guard.taken.push(when);
-        }
-        let whens = std::mem::take(&mut guard.taken);
-        let given = |value: &&Expr<'_>| !matches!(value, Expr::Null);
-        let mut values = Vec::with_capacity(branches.len() + 1);
-        for (when, (_, then)) in whens.iter().zip(branches) {
-            if given(&then) {
-                let read = || Guard {
-                    when: when.clone(),
-                    ..guard.clone()
-                };
-                values.push(self.read_within(then, read)?);
+        // Each condition is read of the rows no branch before it took.
+        let whens = self.within(Rows::default(), |cols| {
+            let mut whens = Vec::with_capacity(branches.len());
+            for (when, _) in branches {
+                let when = collect_filters(when, cols)?;
+                cols.take(&when);
+                whens.push(when);
             }
-            guard.taken.push(when.clone());
-        }
-        if let Some(otherwise) = otherwise.filter(given) {
-            values.push(self.read_within(otherwise, || guard)?);
-        }
-        let (values, of) = self.alike(&values.iter().collect::<Vec<_>>())?;
+            Ok::<_, PlanError>(whens)
+        })?;
+        let given = |value: &&Expr<'_>| !matches!(value, Expr::Null);
+        let thens = branches.iter().map(|(_, then)| then);
+        let (places, values): (Vec<_>, Vec<_>) = (thens.chain(otherwise).enumerate())
+            .filter(|(_, value)| given(value))
+            .unzip();
+        // And each value of those its branch takes. A literal, which casts nothing, may be resolved
+        // out of turn.
+        let mut before = 0;
+        let (values, of) = self.within(Rows::default(), |cols| {
+            cols.alike(&values, |cols, nth, value| {
+                for when in whens.iter().take(places[nth]).skip(before) {
+                    cols.take(when);
+                    before += 1;
+                }
+                let own = whens.get(places[nth]).cloned().unwrap_or_default();
+                cols.within(Rows::kept(own), |cols| cols.resolve(value))
+            })
+        })?;
         let mut values = values.into_iter();
         let mut resolved = Vec::with_capacity(branches.len());
         for (when, (_, then)) in whens.into_iter().zip(branches) {

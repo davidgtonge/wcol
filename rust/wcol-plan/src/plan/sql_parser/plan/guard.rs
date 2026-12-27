@@ -1,79 +1,122 @@
-//! Which rows a value is read of. The scan computes a column for every row its filter keeps, though
+//! Which rows a value is read of. The scan computes a column for every row its filters keep, though
 //! DuckDB runs a `CASE`'s value for the rows of its branch alone, and an AND's or an OR's term for
-//! those the terms before it leave open. So what can fail for the others, a cast, reads NULL there.
+//! those the terms before it leave open. A text's cast that fails must not for the others, so it
+//! reads NULL there.
+//!
+//! What may hold one, a branch or a term, pushes a [`Rows`]. Only such a cast makes a column of it,
+//! so an expression without one plans as if there were none.
+
+use std::mem;
 
 use super::{Columns, PlanError};
-use crate::plan::sql_parser::walk::children;
-use crate::plan::sql_parser::Expr;
-use wcol_exec::program::compute::{Branch, ColumnExpr, Type};
-use wcol_predicate::Predicate;
+use wcol_exec::program::compute::{Branch, ColumnExpr, Type, Value};
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
-/// The rows that none of `taken` holds for, and `when` does.
+/// Of the rows its column is 1 on, or without one those of the [`Rows`] it is within: the ones that
+/// none of `taken` holds for and all of `kept` do.
 #[derive(Clone, Default)]
-pub(super) struct Guard {
-    pub(super) taken: Vec<Vec<Predicate>>,
-    pub(super) when: Vec<Predicate>,
+pub(super) struct Rows {
+    column: Option<u32>,
+    taken: Vec<Vec<Predicate>>,
+    kept: Vec<Predicate>,
+}
+
+impl Rows {
+    pub(super) fn kept(kept: Vec<Predicate>) -> Self {
+        Self {
+            kept,
+            ..Self::default()
+        }
+    }
 }
 
 impl Columns<'_, '_> {
-    /// `f`, which resolves `expr`, read of `guard`'s rows alone, of those already read. Only a
-    /// cast asks which they are, so for an `expr` without one their predicates are not copied.
-    pub(super) fn within<T>(
-        &mut self,
-        expr: &Expr<'_>,
-        guard: impl FnOnce() -> Guard,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        if !casts(expr) {
-            return f(self);
-        }
-        self.guards.push(guard());
+    /// `f`, of what is read of `rows` alone.
+    pub(super) fn within<T>(&mut self, rows: Rows, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.rows.push(rows);
         let result = f(self);
-        self.guards.pop();
+        self.rows.pop();
         result
     }
 
-    /// `expr`, read of `guard`'s rows alone where it holds a cast, and else as written.
-    pub(super) fn read_within<'e>(
-        &mut self,
-        expr: &Expr<'e>,
-        guard: impl FnOnce() -> Guard,
-    ) -> Result<Expr<'e>, PlanError> {
-        match casts(expr) {
-            true => self.within(expr, guard, |cols| cols.once(expr)),
-            false => Ok(expr.clone()),
+    /// What is resolved next is read of none of the rows `when` holds for.
+    pub(super) fn take(&mut self, when: &[Predicate]) {
+        if let Some(rows) = self.rows.last_mut() {
+            rows.taken.push(when.to_vec());
         }
     }
 
-    /// Column `id` of type `of` for the rows it is read of, NULL on the others.
+    /// What is resolved next is read only of the rows `when` holds for.
+    pub(super) fn keep(&mut self, when: &[Predicate]) {
+        if let Some(rows) = self.rows.last_mut() {
+            rows.kept.extend_from_slice(when);
+        }
+    }
+
+    /// Column `id` of type `of` on the rows it is read of, NULL on the others.
     pub(super) fn guarded(&mut self, id: u32, of: Type) -> Result<u32, PlanError> {
-        let guards = self.guards.clone();
-        guards.into_iter().try_fold(id, |value, guard| {
-            let Guard { taken, when } = guard;
-            if taken.is_empty() && when.is_empty() {
-                return Ok(value);
-            }
-            let mut branches = Vec::with_capacity(taken.len() + 1);
-            for when in taken {
-                let then = self.add(ColumnExpr::null(of))?;
-                branches.push(Branch { when, then });
-            }
-            let otherwise = match when.is_empty() {
-                true => Some(value),
-                false => {
-                    branches.push(Branch { when, then: value });
-                    None
-                }
-            };
-            self.add(ColumnExpr::Case {
-                branches,
-                otherwise,
+        match self.rows_read()? {
+            None => Ok(id),
+            Some(rows) => self.add(ColumnExpr::Case {
+                branches: vec![Branch {
+                    when: vec![is_one(rows)],
+                    then: id,
+                }],
+                otherwise: None,
                 of,
-            })
+            }),
+        }
+    }
+
+    /// The column that is 1 on the rows read now, if not on all. Each [`Rows`] takes the place of
+    /// its predicates by its column, so the next cast tests only what came after this one, and a
+    /// chain of them grows with its length alone.
+    fn rows_read(&mut self) -> Result<Option<u32>, PlanError> {
+        let mut within = None;
+        for at in 0..self.rows.len() {
+            let Rows {
+                column,
+                taken,
+                kept,
+            } = mem::take(&mut self.rows[at]);
+            within = column.or(within);
+            if !taken.is_empty() || !kept.is_empty() {
+                within = Some(self.narrowed(within, taken, kept)?);
+            }
+            self.rows[at].column = within;
+        }
+        Ok(within)
+    }
+
+    fn narrowed(
+        &mut self,
+        within: Option<u32>,
+        taken: Vec<Vec<Predicate>>,
+        kept: Vec<Predicate>,
+    ) -> Result<u32, PlanError> {
+        let mut branches = Vec::with_capacity(taken.len() + 1);
+        for when in taken {
+            let then = self.add(ColumnExpr::null(Type::Int))?;
+            branches.push(Branch { when, then });
+        }
+        let one = self.add(ColumnExpr::Constant(Value::Int(1)))?;
+        let when: Vec<_> = within.map(is_one).into_iter().chain(kept).collect();
+        let otherwise = when.is_empty().then_some(one);
+        if !when.is_empty() {
+            branches.push(Branch { when, then: one });
+        }
+        self.add(ColumnExpr::Case {
+            branches,
+            otherwise,
+            of: Type::Int,
         })
     }
 }
 
-fn casts(expr: &Expr<'_>) -> bool {
-    matches!(expr, Expr::Cast { .. }) || children(expr).into_iter().any(casts)
+fn is_one(column: u32) -> Predicate {
+    Predicate::Compare {
+        column,
+        op: CmpOp::Eq,
+        value: Literal::Int(1),
+    }
 }

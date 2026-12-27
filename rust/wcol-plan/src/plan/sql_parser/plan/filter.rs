@@ -1,6 +1,6 @@
 //! A condition as the predicates the scan tests.
 
-use super::guard::Guard;
+use super::guard::Rows;
 use super::literal::{column_literal, ColumnLiteral};
 use super::pattern::{like, matching};
 use super::{Columns, PlanError};
@@ -40,18 +40,15 @@ pub(super) fn collect_filters(
     cols: &mut Columns<'_, '_>,
 ) -> Result<Vec<Predicate>, PlanError> {
     let terms = terms(pred);
-    let mut out = Vec::with_capacity(terms.len());
-    for term in terms {
-        let guard = || Guard {
-            when: out.clone(),
-            ..Guard::default()
-        };
-        out.extend(cols.within(term, guard, |cols| {
-            let mut found = Vec::new();
-            collect_filter(term, cols, &mut found).map(|()| found)
-        })?);
-    }
-    Ok(out)
+    cols.within(Rows::default(), |cols| {
+        let mut out = Vec::with_capacity(terms.len());
+        for term in terms {
+            let before = out.len();
+            collect_filter(term, cols, &mut out)?;
+            cols.keep(&out[before..]);
+        }
+        Ok(out)
+    })
 }
 
 pub(super) fn collect_filter(
@@ -153,20 +150,19 @@ fn disjunction(
         Expr::Or(left, right) => Some((left, right)),
         _ => None,
     });
-    let mut branches = Vec::with_capacity(terms.len());
-    for term in terms {
-        let guard = || Guard {
-            taken: branches.clone(),
-            ..Guard::default()
-        };
-        let mut branch = cols.within(term, guard, |cols| collect_filters(term, cols))?;
-        match branch.as_mut_slice() {
-            [] => return Ok(None),
-            [Predicate::Or(inner)] => branches.append(inner),
-            _ => branches.push(branch),
+    cols.within(Rows::default(), |cols| {
+        let mut branches = Vec::with_capacity(terms.len());
+        for term in terms {
+            let mut branch = collect_filters(term, cols)?;
+            cols.take(&branch);
+            match branch.as_mut_slice() {
+                [] => return Ok(None),
+                [Predicate::Or(inner)] => branches.append(inner),
+                _ => branches.push(branch),
+            }
         }
-    }
-    Ok(Some(one_list(&branches).unwrap_or(Predicate::Or(branches))))
+        Ok(Some(one_list(&branches).unwrap_or(Predicate::Or(branches))))
+    })
 }
 
 /// An OR of equalities and IN lists on one column, as one IN list of their values, which one

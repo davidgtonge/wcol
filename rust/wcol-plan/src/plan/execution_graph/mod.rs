@@ -64,8 +64,12 @@ fn root_slot(nodes: &[NodeProgram]) -> SlotId {
     if nodes.len() <= 1 {
         return SlotId::Coordinator;
     }
-    let last = nodes.iter().map(|node| node.node.0).max().unwrap_or(0);
-    SlotId::Node(last + 1)
+    SlotId::Node(node_after(nodes))
+}
+
+/// The first node after those `nodes` run on.
+fn node_after(nodes: &[NodeProgram]) -> u32 {
+    nodes.iter().map(|node| node.node.0).max().unwrap_or(0) + 1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

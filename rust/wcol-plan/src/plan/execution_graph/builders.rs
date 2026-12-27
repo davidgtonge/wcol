@@ -239,6 +239,34 @@ pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> WcolResult<Executi
     ))
 }
 
+/// The tasks of `programs`' scans, each on its node, then `partitions` tasks on the nodes after
+/// them, each running `steps` over its partition of every scan's rows; and the edges between.
+/// `scan` and `worker` name the two kinds in a refusal.
+fn partitioned_rows(
+    programs: Vec<NodeProgram>,
+    config: &PhysicalPlannerConfig,
+    steps: Vec<CoordinatorStep>,
+    partitions: u32,
+    [scan, worker]: [&'static str; 2],
+) -> WcolResult<(Vec<ExecutionTask>, Vec<ExecutionEdge>)> {
+    let scan_count = programs.len() as u32;
+    check_stream_pool_layout(0, partitions, scan)?;
+    check_stream_pool_layout(scan_count, 1, worker)?;
+    let first_node = node_after(&programs);
+    let mut tasks = scan_tasks(programs, ScanSlots::Nodes);
+    // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
+    let program = TaskProgram::Finaliser(row_root_program(scan_count, steps));
+    let workers: Vec<ExecutionTask> = (0..partitions)
+        .map(|partition| {
+            let slot = SlotId::Node(first_node + partition);
+            ExecutionTask::fed_by_edges(scan_count + partition, slot, program.clone())
+        })
+        .collect();
+    let edges = partition_edges(&tasks, workers.iter(), config);
+    tasks.extend(workers);
+    Ok((tasks, edges))
+}
+
 /// Scans send their rows by their partition keys' hash to `partitions` window tasks, each
 /// running `window` over the rows of its partitions; `roots` roots each run `root` over the rows
 /// of their share of the window tasks, both powers of two. The first shares the coordinator's slot,
@@ -257,28 +285,18 @@ pub(crate) fn build_hash_window_graph(
     }
     let share = partitions / roots;
     let scan_count = programs.len() as u32;
-    check_stream_pool_layout(0, partitions, "window scan")?;
-    check_stream_pool_layout(scan_count, 1, "window task")?;
+    let after_windows = node_after(&programs) + partitions;
+    let names = ["window scan", "window task"];
+    let (mut tasks, mut edges) = partitioned_rows(programs, config, window, partitions, names)?;
     check_stream_pool_layout(share, 1, "window root")?;
-    let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
     let root_output = root_output(&root);
-    let mut tasks = scan_tasks(programs, ScanSlots::Nodes);
-    for partition in 0..partitions {
-        tasks.push(ExecutionTask::fed_by_edges(
-            scan_count + partition,
-            SlotId::Node(last_scan + 1 + partition),
-            // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
-            TaskProgram::Finaliser(row_root_program(scan_count, window.clone())),
-        ));
-    }
-    let (scans, windows) = tasks.split_at(scan_count as usize);
-    let mut edges = partition_edges(scans, windows.iter(), config);
+    let windows = &tasks[scan_count as usize..];
     let first_root = scan_count + partitions;
     let mut writers = Vec::new();
     for (at, windows) in (0..).zip(windows.chunks(share as usize)) {
         let slot = match at {
             0 => SlotId::Coordinator,
-            _ => SlotId::Node(last_scan + partitions + at),
+            _ => SlotId::Node(after_windows + at - 1),
         };
         let program = TaskProgram::Finaliser(row_root_program(share, root.clone()));
         let root = ExecutionTask::fed_by_edges(first_root + at, slot, program);
@@ -299,25 +317,13 @@ pub(crate) fn build_range_sort_graph(
     if programs.is_empty() || partitions < 2 {
         return Err("range sort graph requires scans and at least two partitions".into());
     }
-    let scan_count = programs.len() as u32;
-    check_stream_pool_layout(0, partitions, "range scan")?;
-    check_stream_pool_layout(scan_count, 1, "range worker")?;
-    let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
-    let mut tasks = scan_tasks(programs, ScanSlots::Nodes);
-    for partition in 0..partitions {
-        tasks.push(ExecutionTask::fed_by_edges(
-            scan_count + partition,
-            SlotId::Node(last_scan + 1 + partition),
-            // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
-            TaskProgram::Finaliser(row_root_program(scan_count, steps.clone())),
-        ));
-    }
-    let (scans, workers) = tasks.split_at(scan_count as usize);
-    let edges = partition_edges(scans, workers.iter(), config);
+    let root = programs.len() as u32;
+    let names = ["range scan", "range worker"];
+    let (tasks, edges) = partitioned_rows(programs, config, steps, partitions, names)?;
     Ok(ExecutionGraph::new(
         tasks,
         edges,
-        scan_count,
+        root,
         RootOutputKind::Parquet,
     ))
 }

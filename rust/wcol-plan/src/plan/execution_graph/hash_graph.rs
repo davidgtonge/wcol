@@ -190,7 +190,7 @@ pub(crate) fn build_hash_graph(
         pad_partials(&mut programs, &aggregate.aggregates)?;
     }
     // The slot of the first reducer.
-    let slot = programs.iter().map(|node| node.node.0).max().unwrap_or(0) + 1;
+    let slot = node_after(&programs);
     let mut tasks = scan_tasks(programs, ScanSlots::Nodes);
     for (reducer, numbers) in graph.reducers(&families)? {
         add_reducers(&mut tasks, &reducer, numbers, slot);

@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::mem::size_of;
+use std::num::{IntErrorKind, NonZeroU32, NonZeroU64, NonZeroUsize, ParseIntError};
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+use std::str::FromStr;
 use std::thread;
 use std::time::Duration;
 
@@ -33,28 +36,59 @@ pub(super) struct Args {
     /// Each table's files, by its name.
     pub tables: BTreeMap<String, Vec<PathBuf>>,
     pub sql: String,
+    /// The table that `types` are of.
     pub table: String,
+    pub types: BTreeMap<String, Logical>,
+    pub settings: Settings,
+    /// Where the answer goes as Parquet; none prints it as JSON.
+    pub output: Option<(Target, Options)>,
+}
+
+/// How a query runs, whatever it is.
+pub(super) struct Settings {
     /// None is this process's share of the cores.
     pub threads: Option<usize>,
-    /// How many such processes run at once: at least one.
-    pub share: usize,
+    /// How many such processes run at once.
+    pub share: NonZeroUsize,
     /// None is as many as suit the files ([`Tables::scans`](crate::query::Tables::scans)).
-    pub nodes: Option<u32>,
+    pub nodes: Option<NonZeroU32>,
     /// None is this process's share of the memory.
     pub memory: Option<u64>,
     pub row_cap: u32,
     /// How long the process may run, if it is limited.
     pub timeout: Option<Duration>,
-    pub types: BTreeMap<String, Logical>,
-    /// Where the answer goes as Parquet; none prints it as JSON.
-    pub output: Option<(Target, Options)>,
 }
 
-impl Args {
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            threads: None,
+            share: NonZeroUsize::MIN,
+            nodes: None,
+            memory: None,
+            row_cap: ROW_CAP,
+            timeout: None,
+        }
+    }
+}
+
+impl Settings {
     /// Whether a CSV file is read as one split: `--nodes 1` asks for it, one thread does not.
     pub fn uncut(&self) -> bool {
-        self.nodes == Some(1)
+        self.nodes == Some(NonZeroU32::MIN)
     }
+}
+
+/// What the arguments say, each read alone.
+#[derive(Default)]
+struct Given {
+    positional: Vec<OsString>,
+    sources: BTreeMap<String, Vec<PathBuf>>,
+    table: Option<String>,
+    types: BTreeMap<String, Logical>,
+    settings: Settings,
+    output: Option<OsString>,
+    options: Options,
 }
 
 /// What a query takes of the machine.
@@ -66,20 +100,24 @@ pub(super) struct Takes {
     pub budget: u64,
 }
 
-/// What `args` take of the machine: what they ask for, or else their share of its cores and of
-/// `budget_of` the memory this process may use. The machine is asked only what they do not say.
-pub(super) fn takes(args: &Args) -> WcolResult<Takes> {
+/// What a query with `settings` takes of the machine: what they ask for, or else their share of its
+/// cores and of `budget_of` the memory this process may use. The machine is asked only what they do
+/// not say.
+pub(super) fn takes(settings: &Settings) -> WcolResult<Takes> {
     let cores = || thread::available_parallelism().map_or(1, |n| n.get());
-    let budget = match args.memory {
+    let budget = match settings.memory {
         Some(bytes) => bytes,
         None => {
             let why = "cannot read the machine's memory: give --memory";
             let unknown = || WcolError::new(ErrorClass::BadInput, why);
-            budget_of(usable_memory().ok_or_else(unknown)?, args.share as u64)
+            budget_of(
+                usable_memory().ok_or_else(unknown)?,
+                settings.share.get() as u64,
+            )
         }
     };
     Ok(Takes {
-        threads: (args.threads).unwrap_or_else(|| (cores() / args.share).max(1)),
+        threads: (settings.threads).unwrap_or_else(|| (cores() / settings.share).max(1)),
         budget,
     })
 }
@@ -97,75 +135,68 @@ pub(super) fn about(args: &[OsString]) -> Option<String> {
 }
 
 /// The arguments, of which the name of a file may be any bytes, as on Unix it may, and no other.
-pub(super) fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Args, String> {
-    let mut positional = Vec::new();
-    let mut table = "hits".to_string();
-    let mut tables = BTreeMap::new();
-    let mut threads = None;
-    let mut share = 1;
-    let mut nodes = None;
-    let mut memory = None;
-    let mut row_cap = ROW_CAP;
-    let mut timeout = None;
-    let mut types = BTreeMap::new();
-    let mut output = None;
-    let mut options = Options::default();
-    let number = |value: Option<OsString>, flag: &str| {
-        value
-            .and_then(|v| v.to_str()?.parse::<usize>().ok())
-            .ok_or(format!("{flag} needs a number"))
-    };
-    let small = |value: Option<OsString>, flag: &str| {
-        u32::try_from(number(value, flag)?).map_err(|_| format!("{flag} is at most {}", u32::MAX))
-    };
+pub(super) fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, String> {
+    checked(given(args)?)
+}
+
+fn given(mut args: impl Iterator<Item = OsString>) -> Result<Given, String> {
+    let mut given = Given::default();
+    let (settings, options) = (&mut given.settings, &mut given.options);
     while let Some(arg) = args.next() {
-        match arg.to_str().unwrap_or_default() {
-            "--threads" => threads = Some(number(args.next(), "--threads")?),
-            "--share" => share = number(args.next(), "--share")?,
-            "--nodes" => nodes = Some(small(args.next(), "--nodes")?),
-            "--table" => table = text(args.next().ok_or("--table needs a name")?)?,
-            "--memory" => memory = Some(number(args.next(), "--memory")? as u64),
-            "--row-cap" => row_cap = small(args.next(), "--row-cap")?,
+        let flag = arg.to_str().unwrap_or_default();
+        match flag {
+            "--threads" => settings.threads = Some(number(args.next(), flag)?),
+            "--share" => settings.share = number(args.next(), flag)?,
+            "--nodes" => settings.nodes = Some(number(args.next(), flag)?),
+            "--memory" => settings.memory = Some(number(args.next(), flag)?),
+            "--row-cap" => settings.row_cap = number(args.next(), flag)?,
             "--timeout" => {
-                let seconds = number(args.next(), "--timeout")? as u64;
-                if seconds == 0 {
-                    return Err("--timeout must be positive".into());
-                }
-                timeout = Some(Duration::from_secs(seconds));
+                let seconds: NonZeroU64 = number(args.next(), flag)?;
+                settings.timeout = Some(Duration::from_secs(seconds.get()));
             }
+            "--table" => given.table = Some(text(args.next().ok_or("--table needs a name")?)?),
             "--source" => {
                 let source = args.next().ok_or("--source needs NAME=FILE,...")?;
                 let (name, files) = parse_source(&source)?;
-                if tables.insert(name.clone(), files).is_some() {
+                if given.sources.insert(name.clone(), files).is_some() {
                     return Err(format!("--source: table {name} is given twice"));
                 }
             }
             "--types" => {
-                types = parse_types(&text(args.next().ok_or("--types needs a list")?)?)?;
+                given.types = parse_types(&text(args.next().ok_or("--types needs a list")?)?)?;
             }
-            "--output" => output = Some(args.next().ok_or("--output needs a file or folder")?),
+            "--output" => {
+                given.output = Some(args.next().ok_or("--output needs a file or folder")?);
+            }
             "--partition-by" => {
                 let list = text(args.next().ok_or("--partition-by needs a list")?)?;
                 options.partition_by = list.split(',').map(str::to_string).collect();
             }
             "--target-file-bytes" => {
-                options.target_file_bytes =
-                    Some(number(args.next(), "--target-file-bytes")? as u64);
+                let bytes: NonZeroU64 = number(args.next(), flag)?;
+                options.target_file_bytes = Some(bytes.get());
             }
             "--target-row-group-rows" => {
-                options.target_row_group_rows =
-                    Some(small(args.next(), "--target-row-group-rows")?);
+                let rows: NonZeroU32 = number(args.next(), flag)?;
+                options.target_row_group_rows = Some(rows.get());
             }
             "--help" | "-h" | "--version" => return Err(USAGE.into()),
             _ => match unknown_option(&arg) {
                 Some(why) => return Err(why),
-                None => positional.push(arg),
+                None => given.positional.push(arg),
             },
         }
     }
-    let mut positional = positional.into_iter();
-    let given = [positional.next(), positional.next(), positional.next()];
-    let sql = text(match (given, tables.is_empty()) {
+    Ok(given)
+}
+
+/// What was `given`, if all of it goes together.
+fn checked(given: Given) -> Result<Args, String> {
+    let table = given.table.unwrap_or_else(|| "hits".to_string());
+    let mut tables = given.sources;
+    let mut positional = given.positional.into_iter();
+    let positional = [positional.next(), positional.next(), positional.next()];
+    let sql = text(match (positional, tables.is_empty()) {
         ([Some(path), Some(sql), None], true) => {
             tables.insert(table.clone(), vec![path.into()]);
             sql
@@ -173,7 +204,7 @@ pub(super) fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Arg
         ([Some(sql), None, None], false) => sql,
         _ => return Err(USAGE.to_string()),
     })?;
-    if !types.is_empty() && !tables.contains_key(&table) {
+    if !given.types.is_empty() && !tables.contains_key(&table) {
         return Err(format!(
             "--types types table {table}, which no --source names"
         ));
@@ -181,24 +212,31 @@ pub(super) fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Arg
     if sql.trim().is_empty() {
         return Err("the query is empty".into());
     }
-    if nodes == Some(0) {
-        return Err("--nodes must be positive".into());
-    }
-    if share == 0 {
-        return Err("--share must be positive".into());
-    }
     Ok(Args {
         tables,
         sql,
         table,
-        threads,
-        share,
-        nodes,
-        memory,
-        row_cap,
-        timeout,
-        types,
-        output: parse_output(output, options)?,
+        types: given.types,
+        settings: given.settings,
+        output: parse_output(given.output, given.options)?,
+    })
+}
+
+/// The number that `flag` is given as its `value`.
+fn number<N: FromStr<Err = ParseIntError>>(
+    value: Option<OsString>,
+    flag: &str,
+) -> Result<N, String> {
+    let value = value.and_then(|value| value.into_string().ok());
+    let number = value.unwrap_or_default().parse();
+    number.map_err(|why: ParseIntError| match why.kind() {
+        IntErrorKind::Zero => format!("{flag} must be positive"),
+        // Every `N` here is unsigned: at most, all its bits are set.
+        IntErrorKind::PosOverflow => {
+            let most = u64::MAX >> (u64::BITS as usize - 8 * size_of::<N>());
+            format!("{flag} is at most {most}")
+        }
+        _ => format!("{flag} needs a number"),
     })
 }
 
@@ -269,9 +307,6 @@ fn parse_output(
     if is_elsewhere(Path::new(&name)) {
         return Err("--output writes to this machine only, not to S3 or a URL".into());
     }
-    if options.target_file_bytes == Some(0) || options.target_row_group_rows == Some(0) {
-        return Err("--target-file-bytes and --target-row-group-rows must be positive".into());
-    }
     let end = name.as_encoded_bytes().last().copied().map(char::from);
     let ends_a_folder = end.is_some_and(|end| end == '/' || end == MAIN_SEPARATOR);
     let folder = ends_a_folder || !options.partition_by.is_empty();
@@ -308,11 +343,12 @@ mod tests {
     fn parsing_asks_the_machine_nothing_and_what_is_asked_for_is_taken() {
         let parse = |more: &[&str]| {
             let args = [&["a.parquet", "SELECT 1"], more].concat();
-            parse_args(args.into_iter().map(OsString::from)).unwrap()
+            let args = parse_args(args.into_iter().map(OsString::from));
+            args.unwrap().settings
         };
         let unsaid = parse(&["--share", "4"]);
         assert_eq!(
-            (unsaid.threads, unsaid.share, unsaid.memory),
+            (unsaid.threads, unsaid.share.get(), unsaid.memory),
             (None, 4, None)
         );
         assert!(!unsaid.uncut());
@@ -360,7 +396,14 @@ mod tests {
 
     #[test]
     fn none_of_what_must_be_some_is_refused() {
-        for flag in ["--share", "--nodes", "--timeout"] {
+        const POSITIVE: [&str; 5] = [
+            "--share",
+            "--nodes",
+            "--timeout",
+            "--target-file-bytes",
+            "--target-row-group-rows",
+        ];
+        for flag in POSITIVE {
             let args = ["a.parquet", "SELECT 1", flag, "0"].map(OsString::from);
             let why = parse_args(args.into_iter()).err();
             assert_eq!(why, Some(format!("{flag} must be positive")));

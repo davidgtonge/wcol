@@ -106,7 +106,7 @@ Options come before or after the file and the query, which are always in that or
 | `--partition-by COLUMN,…` | all rows together | With `--output`, [a folder for each value](transform.md#a-folder-for-each-value) |
 | `--target-file-bytes N` | a file for each task that writes | With `--output FOLDER/`, the size of file to aim for |
 | `--target-row-group-rows N` | 122,880 | With `--output`, the most rows of a [row group](transform.md#what-is-in-a-file) |
-| `--threads N` | one a core | How many threads work on the query |
+| `--threads N` | one a core | How many threads work on the query. `0` works on it on the command's own thread alone |
 | `--share N` | 1 | How many copies of `wcol` run at once. Each then takes its share of the memory and threads |
 | `--nodes N` | one a thread, up to 128 | The most scans to split the file between. For files [in S3 or at URLs](#files-in-s3-and-at-urls) the default is up to four a thread, as they mostly wait, and a server far away can be worth more. There is rarely a reason to set it, but `--nodes 1` reads a [CSV file with long quoted text](csv.md#how-it-is-read) that is refused without it |
 

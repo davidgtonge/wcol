@@ -116,13 +116,16 @@ runs as users have them.
   the slack.
 
 What an earlier allocation moves can still show as up to about 0.1% of the smallest queries (Q7,
-Q37): mimalloc's own bookkeeping.
+Q37): mimalloc's own bookkeeping. Q16 has a second level, about 1% up: two runs of PR 750 with the
+same engine counted 625.6 and 619.7 million.
 
-To see where a count moved, compare the two runs by function. Each run's `speed-gate` artifact
-holds `speed-gate-cachegrind/<query>.out`; run `cg_annotate --threshold=0 --auto=no` on the
-same query's file from both runs and compare the totals of each function. A difference that
-sits in `memset` and the `mi_` functions, with the engine's own functions unchanged, is memory
-asked for: more of it, or more often. A difference in a function of the engine is work.
+To see where a count moved, compare the two runs by function. Each run's log lists, in a group
+under each query, the functions that ran at least 0.5% of its instructions. For the rest, its
+`speed-gate` artifact holds `speed-gate-cachegrind/<query>.out`; run
+`cg_annotate --threshold=0 --auto=no` on the same query's file from both runs and compare the
+totals of each function. A difference that sits in `memset` and the `mi_` functions, with the
+engine's own functions unchanged, is memory asked for: more of it, or more often. A difference
+in a function of the engine is work.
 
 ## What it catches
 

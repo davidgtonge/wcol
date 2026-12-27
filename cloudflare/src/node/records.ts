@@ -31,7 +31,6 @@ export async function recordTaskError(
   const message = messageOf(error);
   const stack = error instanceof Error ? error.stack : undefined;
   console.error(JSON.stringify({ event: "runTask_failed", jobId, attempt, taskId, slot, phase, message }));
-  if (!env.OUTPUT) return;
   await env.OUTPUT.put(
     taskErrorObjectKey(jobId, attempt, taskId),
     JSON.stringify({ taskId, slot, phase, message, stack, at: Date.now() }),
@@ -45,11 +44,9 @@ export async function writeIsolateProgress(
   taskId: number,
   snapshot: IsolateProgress,
 ): Promise<void> {
-  if (!env.OUTPUT) return;
   await env.OUTPUT.put(progressObjectKey(jobId, attempt, taskId), JSON.stringify(snapshot));
 }
 
 export async function writeTaskTiming(env: R2Env, params: TaskParams, record: TaskTimingRecord): Promise<void> {
-  if (!env.OUTPUT) return;
   await env.OUTPUT.put(slotsObjectKey(params.jobId, params.executionAttempt, params.taskId), JSON.stringify(record));
 }

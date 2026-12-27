@@ -84,7 +84,6 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
   const runScan = async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
     const rpcAt = Date.now();
     if (params.trace) {
-      if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing for a dispatch trace");
       const programSha256 = await sha256Hex(params.program);
       await env.OUTPUT.put(
         traceObjectKey(params.jobId, params.taskId),

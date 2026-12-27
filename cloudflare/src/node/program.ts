@@ -31,9 +31,7 @@ export function eventLoopYield(): Promise<void> {
 }
 
 export function r2Bucket(env: R2Env, name: string) {
-  const binding = parseR2BindingName(name);
-  if (!binding) throw new WcolError("bad_input", `unknown bucket ${name}`);
-  if (!env.OUTPUT) throw new WcolError("bug", `R2 binding ${binding} is missing`);
+  if (!parseR2BindingName(name)) throw new WcolError("bad_input", `unknown bucket ${name}`);
   return env.OUTPUT;
 }
 
@@ -52,7 +50,6 @@ export function sourceBucket(env: R2Env, name: string): R2OutputBucket {
 /** Ask the job's coordinator for a scan's next unit of work. */
 export function nextUnitFromCoordinator(env: GraphTaskEnv, jobId: string, attempt: number, taskId: number): Promise<number | null> {
   const coordinators = env.WCOL_COORDINATOR;
-  if (!coordinators) throw new WcolError("bug", "scan work queues need the WCOL_COORDINATOR binding");
   const coordinator = coordinators.get(coordinators.idFromName(jobId)) as unknown as {
     nextUnit(params: { jobId: string; attempt: number; taskId: number }): Promise<number | null>;
   };

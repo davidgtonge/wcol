@@ -167,7 +167,7 @@ export type GraphTaskEnv = R2Env & {
   WCOL_NODE: DurableObjectNamespace;
   /** Container-backed hash reducers (`reducer-container.ts`), for jobs that ask for them. */
   WCOL_REDUCER_CONTAINER?: DurableObjectNamespace;
-  WCOL_COORDINATOR?: DurableObjectNamespace;
+  WCOL_COORDINATOR: DurableObjectNamespace;
   WCOL_DISPATCH_TRACE?: string;
   /** Maximum peak bytes for resident feature storage; default 40 MiB. */
   WCOL_RESIDENT_MEMORY_BYTES?: string;

@@ -34,7 +34,7 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use wcol::native_job::{json_job, plan, run_job, NativeTable, Out, Runner};
+use wcol::native_job::{json_job, plan, run_job, NativeTable, Runner};
 use wcol::{
     ErrorClass, Executor, Order, ParquetPlan, PlanRequest, PlannerHints, Source, TableFile,
     Threads, WcolResult,
@@ -283,17 +283,11 @@ fn answer(file: &[u8], footer: &Arc<ParquetPlan>, sql: &str, set_up: SetUp) -> W
     let ran = run_job(&on, &request, &job)?;
     let held = alloc_track::snapshot().peak_bytes.saturating_sub(before) as u64;
     let runs = || ran.graphs.iter().map(|graph| &graph.run);
-    let sinks = runs().flat_map(|run| &run.sinks);
-    let printed = sinks.map(|sink| match &sink.out {
-        Out::Rows(rows) => rows.capacity() as u64,
-        Out::Table(_) => 0,
-    });
-    let printed: u64 = printed.sum();
     Ok(Ran {
         reserved: runs().map(|run| run.memory.peak).max().unwrap_or(0),
         held,
         // Rows decoded whole beside the bytes they came in and the JSON they go to.
-        answer_bytes: 8 * (printed + ran.json.capacity() as u64),
+        answer_bytes: 8 * ran.answer_bytes(),
         spilled: runs().map(|run| run.spilled_bytes).sum(),
         refusals: runs().map(|run| run.memory.refusals).sum(),
         json: ran.json,

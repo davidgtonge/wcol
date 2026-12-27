@@ -1,10 +1,11 @@
 //! Small questions to a service, as a catalog or a role's keys: each answer whole, within one time
-//! limit. What a failure means is for who asks.
+//! limit.
 
 use std::time::Duration;
 
 use ureq::http::Request;
 use ureq::Agent;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::client::tls;
 
@@ -33,20 +34,27 @@ impl Services {
     }
 
     /// The status and the text of an answer, or why there is none, which tells nothing that was
-    /// sent.
+    /// sent. One that is too large would be so again, and is refused.
     pub fn ask(
         &self,
         method: &str,
         url: &str,
         headers: &[(&str, &str)],
         body: &str,
-    ) -> Result<(u16, String), String> {
+    ) -> WcolResult<(u16, String)> {
         let request = Request::builder().method(method).uri(url);
         let request = (headers.iter()).fold(request, |request, &(name, value)| {
             request.header(name, value)
         });
-        let request = (request.body(body)).map_err(|_| "it cannot be asked for".to_owned())?;
-        let unheard = |err: ureq::Error| format!("no answer: {err}");
+        let request = (request.body(body))
+            .map_err(|_| WcolError::new(ErrorClass::BadInput, "it cannot be asked for"))?;
+        let unheard = |err| match err {
+            ureq::Error::BodyExceedsLimit(_) => {
+                let why = format!("its answer is over the limit of {} MiB", ANSWER_BYTES >> 20);
+                WcolError::new(ErrorClass::Refused, why)
+            }
+            err => WcolError::new(ErrorClass::Retryable, format!("no answer: {err}")),
+        };
         let mut response = self.0.run(request).map_err(unheard)?;
         let answer = response.body_mut().with_config().limit(ANSWER_BYTES);
         let text = answer.read_to_string().map_err(unheard)?;

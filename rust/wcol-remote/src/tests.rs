@@ -12,6 +12,7 @@ use wcol_data::error::{ErrorClass, WcolError};
 use crate::client::{Patience, Usage};
 use crate::identity::{Identity, Role, Token};
 use crate::s3::{Config, Object, S3};
+use crate::service::Services;
 use crate::sign::{authorization, body_hash, Asked, Credentials};
 use crate::web::{Address, Servers, Web};
 use crate::{concurrent, RemoteFile};
@@ -538,10 +539,10 @@ fn a_file_that_changes_is_never_read_as_two_versions() {
         }
     }
     /// A server that compares nothing, and has `headers` for the file.
-    fn heedless(request: &Request, bytes: &[u8], name: &'static str, value: &str) -> Reply {
+    fn heedless(request: &Request, bytes: &[u8], headers: &[(&'static str, &str)]) -> Reply {
         let mut reply = Reply::bytes(&heeding_nothing(request), bytes, "");
         reply.headers.retain(|(name, _)| *name != "etag");
-        reply.with(name, value)
+        (headers.iter()).fold(reply, |reply, &(name, value)| reply.with(name, value))
     }
     fn heeding_nothing(request: &Request) -> Request {
         let mut headers = request.headers.clone();
@@ -554,43 +555,38 @@ fn a_file_that_changes_is_never_read_as_two_versions() {
         }
     }
     const OTHER: &[u8] = b"ABCDEFGHIJ0123456789";
+    const TIME: (&str, &str) = ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT");
+    const LATER: (&str, &str) = ("last-modified", "Mon, 01 Jan 2024 00:00:01 GMT");
+    const WEAK: (&str, &str) = ("etag", "W/\"1\"");
+    const OTHER_WEAK: (&str, &str) = ("etag", "W/\"2\"");
     type Version = fn(&Request) -> Reply;
-    let cases: [(Version, Version); 5] = [
+    let cases: [(Version, Version); 6] = [
         // S3 compares the `ETag` it is given.
         (
             |request| Reply::bytes(request, FILE, "\"1\""),
             |request| Reply::bytes(request, OTHER, "\"2\""),
         ),
         (
-            |request| heedless(request, FILE, "etag", "\"1\""),
-            |request| heedless(request, OTHER, "etag", "\"2\""),
+            |request| heedless(request, FILE, &[("etag", "\"1\"")]),
+            |request| heedless(request, OTHER, &[("etag", "\"2\"")]),
         ),
         (
-            |request| heedless(request, FILE, "etag", "W/\"1\""),
-            |request| heedless(request, OTHER, "etag", "W/\"2\""),
+            |request| heedless(request, FILE, &[TIME]),
+            |request| heedless(request, OTHER, &[LATER]),
+        ),
+        // One of the two stays the same.
+        (
+            |request| heedless(request, FILE, &[WEAK, TIME]),
+            |request| heedless(request, OTHER, &[OTHER_WEAK, TIME]),
         ),
         (
-            |request| {
-                heedless(
-                    request,
-                    FILE,
-                    "last-modified",
-                    "Mon, 01 Jan 2024 00:00:00 GMT",
-                )
-            },
-            |request| {
-                heedless(
-                    request,
-                    OTHER,
-                    "last-modified",
-                    "Mon, 01 Jan 2024 00:00:01 GMT",
-                )
-            },
+            |request| heedless(request, FILE, &[WEAK, TIME]),
+            |request| heedless(request, OTHER, &[WEAK, LATER]),
         ),
         // Shorter than what is asked for.
         (
-            |request| heedless(request, FILE, "etag", "W/\"1\""),
-            |request| heedless(request, &OTHER[..4], "etag", "W/\"2\""),
+            |request| heedless(request, FILE, &[TIME]),
+            |request| heedless(request, &OTHER[..4], &[LATER]),
         ),
     ];
     for (case, (before, after)) in cases.into_iter().enumerate() {
@@ -613,11 +609,16 @@ fn a_file_that_changes_is_never_read_as_two_versions() {
         );
         assert_eq!(web.usage().requests, 3);
     }
-    // One whose change could not be seen.
-    let untold = at(|request| heedless(request, FILE, "x", "y"));
-    let (class, why) = failure(RemoteFile::open(&web(), untold, 2, &Until::Never));
-    assert_eq!(class, ErrorClass::Refused);
-    assert!(why.contains("neither an ETag"), "{why}");
+    // Those whose change could not be seen.
+    let untold: [Version; 2] = [
+        |request| heedless(request, FILE, &[]),
+        |request| heedless(request, FILE, &[WEAK]),
+    ];
+    for untold in untold {
+        let (class, why) = failure(RemoteFile::open(&web(), at(untold), 2, &Until::Never));
+        assert_eq!(class, ErrorClass::Refused);
+        assert!(why.contains("neither a strong ETag"), "{why}");
+    }
 }
 
 /// A whole file in place of a part. Its body never comes: to read any of it would time out.
@@ -881,4 +882,18 @@ fn a_roles_keys_come_from_where_it_is() {
         assert!(!why.as_str().contains("HUSH"), "{why}");
     }
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// It would be as large the next time.
+#[test]
+fn a_services_answer_over_the_limit_is_refused() {
+    let address = server::serve("127.0.0.1:0", |_| Reply {
+        body: vec![b' '; (64 << 20) + 1],
+        ..Reply::status(200)
+    });
+    let url = format!("http://{}/", address.unwrap());
+    let asked = Services::new(Duration::from_secs(30), 0).ask("GET", &url, &[], "");
+    let (class, why) = failure(asked);
+    assert_eq!(class, ErrorClass::Refused);
+    assert!(why.contains("over the limit of 64 MiB"), "{why}");
 }

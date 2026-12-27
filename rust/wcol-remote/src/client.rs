@@ -90,18 +90,14 @@ impl Add for Usage {
     }
 }
 
-/// One version of a file: its size, and what its store calls it.
+/// One version of a file, by all that its store tells of it: where one of these stays the same
+/// though the bytes do not, another may tell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Version {
     pub size: u64,
-    stamp: Option<Stamp>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Stamp {
-    ETag(String),
-    /// When it was last written to, of a store that gives no `ETag`.
-    Modified(String),
+    etag: Option<String>,
+    /// When it was last written to, to the second.
+    modified: Option<String>,
 }
 
 pub struct Client<S> {
@@ -224,7 +220,7 @@ impl<S: Store> Client<S> {
 
     /// All of `file`, which may have at most `most` bytes.
     pub fn whole(&self, file: &S::File, most: u64, until: &Until) -> WcolResult<Vec<u8>> {
-        let bytes = self.attempts(file, until, |_| {
+        let bytes = self.attempts(until, |_| {
             let mut body = self.get(file, Part::Whole, None)?.body;
             let (mut bytes, mut piece) = (Vec::new(), [0; RECEIVE_BYTES]);
             while bytes.len() as u64 <= most {
@@ -234,7 +230,8 @@ impl<S: Store> Client<S> {
                 }
             }
             Ok(bytes)
-        })?;
+        });
+        let bytes = bytes.map_err(|why| why.context(file))?;
         if bytes.len() as u64 > most {
             let why = format!("{file} is over {most} bytes");
             return Err(WcolError::new(ErrorClass::Refused, why));
@@ -251,9 +248,10 @@ impl<S: Store> Client<S> {
         until: &Until,
     ) -> WcolResult<()> {
         self.range_of(file, None, offset, buf, until)
+            .map_err(|why| why.context(file))
     }
 
-    /// As [`Self::range`], of `version` if one is given.
+    /// As [`Self::range`], of `version` if one is given. An error does not say of which file.
     pub(crate) fn range_of(
         &self,
         file: &S::File,
@@ -267,7 +265,7 @@ impl<S: Store> Client<S> {
         }
         // What has come of it, and of which version: an attempt asks for the rest of that one.
         let (mut arrived, mut seen) = (0, None);
-        self.attempts(file, until, |repeats| {
+        self.attempts(until, |repeats| {
             let part = Part::Range {
                 offset: offset + arrived as u64,
                 length: (buf.len() - arrived) as u64,
@@ -301,13 +299,14 @@ impl<S: Store> Client<S> {
         length: u64,
         until: &Until,
     ) -> WcolResult<(Version, Vec<u8>)> {
-        self.attempts(file, until, |repeats| {
+        self.attempts(until, |repeats| {
             let mut answer = self.get(file, Part::Last(length), None)?;
             let version = answer.version.ok_or_else(sizeless)?;
             let mut bytes = vec![0; length.min(version.size) as usize];
             answer.body.fill(&mut bytes, &mut 0, repeats)?;
             Ok((version, bytes))
         })
+        .map_err(|why| why.context(file))
     }
 
     /// Have `file` hold `bytes`, as `headers` say.
@@ -318,7 +317,7 @@ impl<S: Store> Client<S> {
         headers: Headers,
         until: &Until,
     ) -> WcolResult<()> {
-        self.attempts(file, until, |_| {
+        self.attempts(until, |_| {
             let url = self.store.url(file)?;
             let mut headers = headers.clone();
             headers.push(("host", host(&url)));
@@ -334,13 +333,13 @@ impl<S: Store> Client<S> {
             let refusal = Refusal::of(response);
             Err(refusal.failed(self.store.advice(&refusal)))
         })
+        .map_err(|why| why.context(file))
     }
 
-    /// `ask` for something of `file` until it has it, asking again would not help, or it is wanted no
+    /// `ask` for something of a file until it has it, asking again would not help, or it is wanted no
     /// longer than `until`. It is told how often it was asked again as an answer was slow.
     fn attempts<T>(
         &self,
-        file: &S::File,
         until: &Until,
         mut ask: impl FnMut(u32) -> Result<T, Failed>,
     ) -> WcolResult<T> {
@@ -353,7 +352,7 @@ impl<S: Store> Client<S> {
             };
             // One may come as its query stops.
             let Some(turn) = turn.filter(|_| !until.is_over()) else {
-                let why = format!("{file}: it is no longer wanted");
+                let why = "it is no longer wanted";
                 return Err(WcolError::new(ErrorClass::Retryable, why));
             };
             let got = wanted(until, || ask(repeats));
@@ -380,7 +379,7 @@ impl<S: Store> Client<S> {
                 }
                 Err(Failed::Lasting(class, why)) => (class, why),
             };
-            return Err(WcolError::new(class, format!("{file}: {why}")));
+            return Err(WcolError::new(class, why));
         }
     }
 
@@ -539,7 +538,11 @@ impl Part {
         // No more than was asked for, whatever size a server says.
         let length = length.min(size);
         let offset = size - length;
-        let version = Version { size, stamp: None };
+        let version = Version {
+            size,
+            etag: None,
+            modified: None,
+        };
         Some((Self::Range { offset, length }, version))
     }
 
@@ -567,11 +570,13 @@ impl Part {
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} bytes", self.size)?;
-        match &self.stamp {
-            Some(Stamp::ETag(etag)) => write!(f, ", ETag {etag}"),
-            Some(Stamp::Modified(time)) => write!(f, ", of {time}"),
-            None => Ok(()),
+        if let Some(etag) = &self.etag {
+            write!(f, ", ETag {etag}")?;
         }
+        if let Some(time) = &self.modified {
+            write!(f, ", of {time}")?;
+        }
+        Ok(())
     }
 }
 
@@ -580,29 +585,28 @@ impl Version {
     fn of(response: &Response) -> Option<Self> {
         let (_, size) = content_range(response)?;
         let given = |name| header(response, name).map(str::to_owned);
-        let modified = || given("last-modified").map(Stamp::Modified);
         Some(Self {
             size,
-            stamp: given("etag").map(Stamp::ETag).or_else(modified),
+            etag: given("etag"),
+            modified: given("last-modified"),
         })
     }
 
     /// Whether `now` is this version, by all that is known of this one.
     fn is_still(&self, now: &Self) -> bool {
-        self.size == now.size && (self.stamp.is_none() || self.stamp == now.stamp)
+        let is_unstamped = self.etag.is_none() && self.modified.is_none();
+        self == now || (is_unstamped && self.size == now.size)
     }
 
-    /// Whether another version of the file would be seen to be one.
+    /// Whether another version of the file would be seen to be one. A weak `ETag` alone tells of
+    /// none: its server may keep it as the bytes change.
     pub(crate) fn is_told(&self) -> bool {
-        self.stamp.is_some()
+        self.modified.is_some() || self.strong_etag().is_some()
     }
 
     /// Its `ETag`, if a server compares it: never one that is weak.
     fn strong_etag(&self) -> Option<&str> {
-        match &self.stamp {
-            Some(Stamp::ETag(etag)) if !etag.starts_with("W/") => Some(etag),
-            _ => None,
-        }
+        (self.etag.as_deref()).filter(|etag| !etag.starts_with("W/"))
     }
 }
 

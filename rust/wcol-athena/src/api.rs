@@ -22,12 +22,12 @@ use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 use wcol_http::Reply;
-use wcol_remote::aws::{message, unheard};
+use wcol_remote::aws::message;
 use wcol_request::room::{held, NoRoom};
 use wcol_request::stop::{Stop, Watch, Why};
 
 use crate::beside::{header_text, show_fault, Beside};
-use crate::client::{token, CATALOG};
+use crate::client::{token, unheard, CATALOG};
 use crate::executions::{Begun, Execution, Outcome};
 use crate::output::Output;
 use crate::request::{About, Asked, Batch, Start};
@@ -212,7 +212,7 @@ fn ended(beside: &Beside, id: &str, stop: &Stop, outcome: Outcome) {
     };
     if !beside.executions.end(id, stop, outcome) {
         if let Some(theirs) = theirs {
-            let _ = beside.athena.api.forward("StopQueryExecution", &theirs);
+            let _ = beside.athena.forward("StopQueryExecution", &theirs);
         }
     }
 }
@@ -293,7 +293,7 @@ fn named(id: &str, engine: &str) -> Reply {
 }
 
 fn forwarded(beside: &Beside, operation: &str, request: &Value) -> Reply {
-    let (status, body) = beside.athena.api.forward(operation, request);
+    let (status, body) = beside.athena.forward(operation, request);
     said(status, &body)
 }
 
@@ -306,7 +306,7 @@ fn renamed(
     ours: &str,
 ) -> Reply {
     request["QueryExecutionId"] = json!(theirs);
-    let (status, mut body) = beside.athena.api.forward(operation, &request);
+    let (status, mut body) = beside.athena.forward(operation, &request);
     if let Some(id) = body.pointer_mut("/QueryExecution/QueryExecutionId") {
         *id = json!(ours);
     }
@@ -331,7 +331,7 @@ fn batch(beside: &Beside, request: &Batch) -> Reply {
             continue;
         };
         let asked = json!({ "QueryExecutionId": other });
-        let (status, mut body) = beside.athena.api.forward("GetQueryExecution", &asked);
+        let (status, mut body) = beside.athena.forward("GetQueryExecution", &asked);
         if status != 200 {
             return said(status, &body);
         }
@@ -341,7 +341,7 @@ fn batch(beside: &Beside, request: &Batch) -> Reply {
     let mut answer = json!({ "QueryExecutions": [], "UnprocessedQueryExecutionIds": [] });
     if !theirs.is_empty() || ours.is_empty() {
         let asked = json!({ "QueryExecutionIds": theirs });
-        let (status, body) = beside.athena.api.forward("BatchGetQueryExecution", &asked);
+        let (status, body) = beside.athena.forward("BatchGetQueryExecution", &asked);
         if status != 200 {
             return said(status, &body);
         }

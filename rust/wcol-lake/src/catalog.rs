@@ -142,7 +142,7 @@ impl Rest {
             .map(|token| ("authorization", token.as_str()))
             .collect();
         let answer = self.services.ask("GET", url.as_str(), &headers, "");
-        let (status, text) = answer.map_err(|why| failed(ErrorClass::Retryable, why))?;
+        let (status, text) = answer.map_err(|why| failed(why.class(), why.to_string()))?;
         if status == 200 {
             return serde_json::from_str(&text)
                 .map_err(|err| failed(ErrorClass::Retryable, err.to_string()));

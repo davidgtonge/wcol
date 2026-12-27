@@ -175,7 +175,8 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8], until: &Until) -> WcolRes
         None | Some(0) => Cow::Borrowed(held),
         Some(before) => {
             let mut bytes = vec![0; before as usize];
-            file.read_exact_at(&mut bytes, at.start, until)?;
+            file.read_exact_at(&mut bytes, at.start, until)
+                .map_err(named)?;
             bytes.extend(held);
             Cow::Owned(bytes)
         }

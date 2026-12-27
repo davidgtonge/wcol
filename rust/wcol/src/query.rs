@@ -272,6 +272,7 @@ impl Tables {
     }
 
     /// What is open of each file elsewhere.
+    #[cfg(feature = "remote")]
     pub(crate) fn elsewhere(&self) -> impl Iterator<Item = &dyn RemoteVersion> {
         self.files.iter().filter_map(|open| match &open.from {
             Place::Elsewhere { file, .. } => Some(&**file),

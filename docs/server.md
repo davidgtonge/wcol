@@ -31,9 +31,13 @@ wcol-server --source hits=https://example.com/hits.parquet --cache 20000000000 -
 
 The first query to need a part of a file fetches it, and the server keeps it in [the cache](#the-cache). The server asks every 5 s whether each file changed, which is one small request a file. One that did is opened anew, and nothing kept of the old one is used for it. Until then, a query that needs a part of the old one that was not kept fails with status 503.
 
+- **What tells that a file changed** is its size, its `ETag` and its `Last-Modified` time: it is another file if any of them differs. A file replaced by another of the same size, with its time kept or within the same second, is not seen as new where the server's `ETag` goes by size and time too, as nginx's does. Answers may then mix the old file with the new one until the server is restarted. Give a new file a new name where that may happen.
+- **These requests go on when nobody asks anything**, about 520,000 a month for each file, and S3 bills them.
+- **A site that cannot be reached for over 60 s** makes its tables fail with status 503, even where all that a query needs is in the cache, as they may have changed.
+
 ## The cache
 
-Blocks of files in S3 and at URLs, those of Iceberg tables included, are kept on local disk. `--cache` says how much of it, and `--cache-dir` where. A fast disk is best, and not one held in memory, such as `/tmp` on some Linux systems. When it is full, blocks that several queries read stay longest (S3-FIFO). If the disk fails to take a block, queries go on without it, and `/status` counts it under `unwritten`.
+Blocks of files in S3 and at URLs, those of Iceberg tables included, are kept on local disk. `--cache` says how much of it, and `--cache-dir` where. The folder must exist, as making it would hide that a disk is not mounted. A fast disk is best, and not one held in memory, such as `/tmp` on some Linux systems. When it is full, blocks that several queries read stay longest (S3-FIFO). If the disk fails to take a block, queries go on without it, and `/status` counts it under `unwritten`.
 
 The cache is empty after a restart, and its file goes with the process. Files on the server's own machine are read where they are. It keeps blocks of files, and no answers.
 
@@ -45,7 +49,7 @@ WCOL_CATALOG_URI=https://catalog.example WCOL_CATALOG_TOKEN=... wcol-server --ta
 
 `--table NAME=NAMESPACE.TABLE` names a table of an Iceberg REST catalog. `WCOL_CATALOG_WAREHOUSE` gives its warehouse, if it needs one. S3 and its credentials are found as the AWS tools find them: `AWS_ACCESS_KEY_ID` and the variables beside it, a web identity, a container's role, or a profile of the shared files. The role of an EC2 machine is not used here. Without any, requests are not signed, which a public bucket allows.
 
-The catalog is asked every 5 s for each table's current version, each table by itself, so one that is slow or cannot be reached holds up no other. The server keeps the tables' metadata and footers in memory, and blocks of their files in [the cache](#the-cache).
+The catalog is asked every 5 s for each table's current version, each table by itself, so one that is slow or cannot be reached holds up no other. An answer of the catalog's may take 15 s, and the first question to it is two. One of over 64 MiB is refused. The server keeps the tables' metadata and footers in memory, and blocks of their files in [the cache](#the-cache).
 
 ## Asking
 

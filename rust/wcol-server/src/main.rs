@@ -50,6 +50,7 @@
 
 use std::env;
 use std::ffi::OsStr;
+use std::fmt::Display;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -262,9 +263,10 @@ fn run() -> Result<(), String> {
 /// An error unless the server at `address` answers queries.
 fn health(address: &str) -> Result<(), String> {
     let url = format!("http://{address}/health");
-    match Services::new(HEALTH_LIMIT, 0).ask("GET", &url, &[], "")? {
-        (200, _) => Ok(()),
-        (status, _) => Err(format!("it answered {status}")),
+    match Services::new(HEALTH_LIMIT, 0).ask("GET", &url, &[], "") {
+        Ok((200, _)) => Ok(()),
+        Err(why) => Err(why.to_string()),
+        Ok((status, _)) => Err(format!("it answered {status}")),
     }
 }
 
@@ -507,8 +509,12 @@ fn engine(tables: &[Table], cache: &Cache) -> Result<Engine, String> {
 
 /// What reads files elsewhere too, and `lake`'s tables.
 fn engine_of(lake: Option<Lake>, cache: &Cache) -> Result<Engine, String> {
-    let file = temp_file_in(&cache.dir)
-        .map_err(|err| format!("the cache's file in {}: {err}", cache.dir.display()))?;
+    let failed = |why: &dyn Display| format!("the cache's file in {}: {why}", cache.dir.display());
+    // Not made: a disk that is not mounted would have the cache fill the one beneath.
+    if !cache.dir.is_dir() {
+        return Err(failed(&"there is no such folder"));
+    }
+    let file = temp_file_in(&cache.dir).map_err(|err| failed(&err))?;
     let blocks = Blocks::new(CacheFile(file), cache.bytes).map_err(|why| why.to_string())?;
     let remote = Some(Remote::new(lake, blocks));
     Ok(Engine { remote })

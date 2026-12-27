@@ -136,11 +136,6 @@ impl Blocks {
         }
     }
 
-    /// The bytes it has room for.
-    pub fn capacity(&self) -> u64 {
-        self.lock().versions.len() as u64 * BLOCK_BYTES
-    }
-
     /// Whether all of `blocks` are kept or being fetched.
     pub fn has(&self, file: &File, blocks: Range<u64>) -> bool {
         let state = self.lock();

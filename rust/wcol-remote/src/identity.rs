@@ -293,7 +293,7 @@ fn said(
             true => ". For a container on EC2, the machine's metadata hop limit must be 2",
             false => "",
         };
-        failed(ErrorClass::Retryable, format!("{why}{hint}"))
+        failed(why.class(), format!("{why}{hint}"))
     })?;
     if status == 200 {
         return Ok(text);

@@ -3,7 +3,7 @@
 use std::thread;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
@@ -87,16 +87,8 @@ impl Api {
         self.send(action, request)
     }
 
-    /// `action`'s answer to a client's own `request`, and its status, an error's too. It is asked
-    /// once, as a client asks again itself.
-    pub fn forward(&self, action: &str, request: &Value) -> (u16, Value) {
-        self.send(action, request)
-            .unwrap_or_else(|why| unheard(&why))
-    }
-
-    fn send(&self, action: &str, request: &Value) -> WcolResult<(u16, Value)> {
-        let failed =
-            |why: String| WcolError::new(ErrorClass::Retryable, format!("{action}: {why}"));
+    /// `action`'s answer to `request`, and its status, an error's too. It is asked once.
+    pub fn send(&self, action: &str, request: &Value) -> WcolResult<(u16, Value)> {
         let request = request.to_string();
         let headers = vec![
             ("content-type", "application/x-amz-json-1.1".to_owned()),
@@ -108,19 +100,16 @@ impl Api {
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
         let answer = (self.services).ask("POST", self.url.as_str(), &headers, &request);
-        let (status, text) = answer.map_err(failed)?;
+        let (status, text) = answer.map_err(|why| why.context(action))?;
         match serde_json::from_str(&text) {
             Ok(answer) => Ok((status, answer)),
             Err(_) if status != 200 => Ok((status, Value::Null)),
-            Err(why) => Err(failed(why.to_string())),
+            Err(why) => {
+                let why = WcolError::new(ErrorClass::Retryable, why.to_string());
+                Err(why.context(action))
+            }
         }
     }
-}
-
-/// What a client is told of an answer that did not come, for `why`.
-pub fn unheard(why: &WcolError) -> (u16, Value) {
-    let why = json!({ "__type": "InternalServerException", "Message": why.as_str() });
-    (500, why)
 }
 
 /// What `answer`, a refusal, says for people.

@@ -130,18 +130,28 @@ fn a_file_is_read_as_the_version_that_was_opened() {
 /// Of other rows, and as large as each other.
 const FILES: [&str; 2] = ["partitioned/data-1.parquet", "partitioned/data-2.parquet"];
 
+const MONDAY: &str = "Mon, 01 Jan 2024 00:00:00 GMT";
+const TUESDAY: &str = "Tue, 02 Jan 2024 00:00:00 GMT";
+
+struct Hosted {
+    /// Its `ETag` and its `Last-Modified` time.
+    stamps: [String; 2],
+    bytes: Vec<u8>,
+}
+
 /// Parquet files at URLs, whose bytes and version may change.
 #[derive(Default)]
 struct Site {
-    /// By their paths, with their queries: each file's version and bytes.
-    files: Mutex<BTreeMap<String, (String, Vec<u8>)>>,
+    /// By their paths, with their queries: each file.
+    files: Mutex<BTreeMap<String, Hosted>>,
     asked: AtomicUsize,
 }
 
 impl Site {
-    fn put(&self, path: &str, version: &str, file: &str) {
+    fn put(&self, path: &str, stamps: [&str; 2], file: &str) {
         let bytes = std::fs::read(warehouse::fixtures().join(file)).unwrap();
-        let file = (version.to_owned(), bytes);
+        let stamps = stamps.map(str::to_owned);
+        let file = Hosted { stamps, bytes };
         self.files.lock().unwrap().insert(path.into(), file);
     }
 
@@ -150,10 +160,11 @@ impl Site {
         let address = server::serve("127.0.0.1:0", move |request| {
             site.asked.fetch_add(1, Ordering::Relaxed);
             let files = site.files.lock().unwrap();
-            let Some((version, bytes)) = files.get(&request.path) else {
+            let Some(Hosted { stamps, bytes }) = files.get(&request.path) else {
                 return Reply::status(404);
             };
-            Reply::bytes(request, bytes, version)
+            let [etag, modified] = stamps;
+            Reply::bytes(request, bytes, etag).with("last-modified", modified)
         });
         format!("http://{}", address.unwrap())
     }
@@ -169,7 +180,7 @@ impl Site {
 #[test]
 fn a_file_at_a_url_is_kept_until_it_changes() {
     let site = Arc::new(Site::default());
-    site.put("/t.parquet?id=1", "\"v1\"", FILES[0]);
+    site.put("/t.parquet?id=1", ["\"v1\"", MONDAY], FILES[0]);
     let at = site.serve();
     let table = |id: u32| files("t", &[Path::new(&format!("{at}/t.parquet?id={id}"))]);
     let engine = warehouse::remote(None);
@@ -184,15 +195,51 @@ fn a_file_at_a_url_is_kept_until_it_changes() {
     engine.read(&table(1), Some(&first), &Until::Never).unwrap();
     assert_eq!(site.asked(), 1, "whether it changed");
 
-    site.put("/t.parquet?id=1", "\"v2\"", FILES[1]);
+    site.put("/t.parquet?id=1", ["\"v2\"", MONDAY], FILES[1]);
     let second = engine.read(&table(1), Some(&first), &Until::Never).unwrap();
     let changed = ask(&second).unwrap();
     assert_ne!(changed, answer);
 
-    site.put("/t.parquet?id=2", "\"v2\"", FILES[0]);
+    site.put("/t.parquet?id=2", ["\"v2\"", MONDAY], FILES[0]);
     let other = engine.read(&table(2), None, &Until::Never).unwrap();
     assert_eq!(ask(&other).unwrap(), answer);
     assert_eq!(ask(&second).unwrap(), changed);
+}
+
+/// A file is another if either of its server's stamps is: nothing kept of the old one is used for it.
+/// A query of the old one says that it changed, and not where it is.
+#[test]
+fn a_file_is_another_when_one_of_its_stamps_changes() {
+    const WEAK: &str = "W/\"1\"";
+    let read = |engine: &Engine, table: &Table, held: Option<&Version>| {
+        engine.read(table, held, &Until::Never).unwrap()
+    };
+    let ask = |engine: &Engine, version: &Version| {
+        rows(engine, std::slice::from_ref(version), "SELECT * FROM t")
+    };
+    for stamps in [[WEAK, TUESDAY], ["W/\"2\"", MONDAY]] {
+        let site = Arc::new(Site::default());
+        let at = site.serve();
+        let table = files("t", &[Path::new(&format!("{at}/t.parquet"))]);
+        let [engine, unread, new] = [(); 3].map(|()| warehouse::remote(None));
+
+        site.put("/t.parquet", [WEAK, MONDAY], FILES[0]);
+        let first = read(&engine, &table, None);
+        let answer = ask(&engine, &first).unwrap();
+        let old = read(&unread, &table, None);
+
+        site.put("/t.parquet", stamps, FILES[1]);
+        let changed = ask(&new, &read(&new, &table, None)).unwrap();
+        assert_ne!(changed, answer);
+        let second = read(&engine, &table, Some(&first));
+        assert_eq!(ask(&engine, &second).unwrap(), changed, "{stamps:?}");
+
+        let why = ask(&unread, &old).unwrap_err();
+        assert_eq!(why.class(), ErrorClass::Retryable);
+        let why = why.to_string();
+        assert!(why.contains("it changed while a query read it"), "{why}");
+        assert!(!why.contains(&at) && !why.contains("t.parquet"), "{why}");
+    }
 }
 
 /// Without what reads files elsewhere, none is asked for.
@@ -260,6 +307,24 @@ fn the_command_serves_files() {
         let refused = command().args(wrong).arg(sql).output().unwrap();
         assert!(!refused.status.success(), "{wrong:?}");
     }
+
+    // The disk that it is on may not be mounted.
+    let missing = path.with_file_name("not-there");
+    let mut refused = Command::new(env!("CARGO_BIN_EXE_wcol-server"));
+    let far = [
+        "--source",
+        "far=http://127.0.0.1:1/a.parquet",
+        "--cache-dir",
+    ];
+    let refused = refused
+        .env_clear()
+        .args(far)
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success() && !missing.exists());
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("there is no such folder"), "{why}");
 
     // Whoever asks is told that it is gone, and not where it was.
     std::fs::remove_file(&path).unwrap();

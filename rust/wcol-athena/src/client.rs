@@ -50,6 +50,12 @@ impl Athena {
         Ok(Self { api, database })
     }
 
+    /// Athena's answer to a client's own `request`, and its status, an error's too. It is asked once,
+    /// as a client asks again itself.
+    pub(crate) fn forward(&self, action: &str, request: &Value) -> (u16, Value) {
+        (self.api.send(action, request)).unwrap_or_else(|why| unheard(&why))
+    }
+
     /// Run `sql`, for as long as Athena lets it, `until` then, and read at most
     /// `row_cap` rows (0: all), as many as `share` finds room for.
     pub fn run(
@@ -71,7 +77,7 @@ impl Athena {
         if until.is_over() {
             // Else it is paid for to its end.
             let theirs = json!({ "QueryExecutionId": id });
-            let _ = self.api.forward("StopQueryExecution", &theirs);
+            let _ = self.forward("StopQueryExecution", &theirs);
         }
         finished.map_err(|why| why.context(format!("Athena's query {id}")))
     }
@@ -153,6 +159,12 @@ impl Athena {
             }
         }
     }
+}
+
+/// What a client is told of an answer of Athena's that did not come, for `why`.
+pub(crate) fn unheard(why: &WcolError) -> (u16, Value) {
+    let why = json!({ "__type": "InternalServerException", "Message": why.as_str() });
+    (500, why)
 }
 
 /// Whether a query of `status` has its rows; an error if it never will.

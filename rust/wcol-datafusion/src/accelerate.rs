@@ -11,7 +11,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_catalog::{Session, TableProvider};
 use datafusion_common::display::{PlanType, StringifiedPlan};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{internal_err, Result};
+use datafusion_common::{internal_err, DataFusionError, Result};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::MemoryLimit;
 use datafusion_expr::{Explain, Expr, LogicalPlan, TableType};
@@ -19,7 +19,7 @@ use datafusion_physical_plan::ExecutionPlan;
 use wcol::package::part_of_memory;
 use wcol::query::{Limits, Planned};
 
-use crate::exec::{Memory, WcolExec, LEAST_MEMORY};
+use crate::exec::{For, WcolExec, LEAST_MEMORY};
 use crate::files::{self, Files};
 use crate::select::{self, Aggregates, Kind, Left, Part};
 use crate::Asked;
@@ -40,6 +40,8 @@ pub fn accelerated(context: SessionContext) -> SessionContext {
 pub struct Accelerator {
     rest: Arc<dyn QueryPlanner + Send + Sync>,
     files: Arc<Files>,
+    /// Which kinds of query WCOL is given: those it [`is_faster`] at, but where a test asks for all.
+    takes: fn(Kind) -> bool,
 }
 
 impl fmt::Debug for Accelerator {
@@ -55,29 +57,38 @@ impl fmt::Debug for Accelerator {
 fn is_faster(kind: Kind) -> bool {
     match kind {
         Kind::First { filtered } => filtered,
-        Kind::FirstGroups(Aggregates::None | Aggregates::Counts) => true,
-        Kind::FirstGroups(Aggregates::Sums | Aggregates::Distinct)
+        Kind::FirstGroups(Aggregates::None | Aggregates::Counts | Aggregates::Lengths) => true,
+        // Of every row, DataFusion has counts, MIN and MAX in the files' metadata.
+        Kind::Whole {
+            works_out: Aggregates::None | Aggregates::Counts,
+            filtered,
+        } => filtered,
+        Kind::Whole {
+            works_out: Aggregates::Distinct,
+            ..
+        } => true,
+        Kind::Whole {
+            works_out: Aggregates::Lengths | Aggregates::Sums,
+            ..
+        }
+        | Kind::FirstGroups(Aggregates::Sums | Aggregates::Distinct)
         | Kind::FirstBySmallKey(_)
-        | Kind::Groups(_)
-        | Kind::Whole(_) => false,
+        | Kind::Groups(_) => false,
     }
 }
 
-/// The parts of `plan` that WCOL can do and is faster at, each with its place among the plan's
+/// The parts of `plan` that WCOL can do, of the kinds that it `takes`, each with its place among the plan's
 /// nodes from the top, or why there is none.
-fn parts(plan: &LogicalPlan) -> Result<std::result::Result<Vec<(usize, Part)>, Left>> {
+fn parts(
+    plan: &LogicalPlan,
+    takes: fn(Kind) -> bool,
+) -> Result<std::result::Result<Vec<(usize, Part)>, Left>> {
     let (mut at, mut parts, mut left) = (0, Vec::new(), None);
-    // Whether the next grouping is the lower of a COUNT(DISTINCT)'s, which are one above the other.
-    let mut split = false;
     plan.apply(|node| {
         match select::part(node) {
-            Some(Ok(_)) if split => split = false,
-            Some(Ok(part)) if is_faster(part.select.kind()) => parts.push((at, part)),
+            Some(Ok(part)) if takes(part.select.kind()) => parts.push((at, part)),
             Some(Ok(part)) => left = left.take().or(Some(Left::Kind(part.select.kind()))),
-            Some(Err(why)) => {
-                split = why == Left::Split;
-                left = left.take().or(Some(why));
-            }
+            Some(Err(why)) => left = left.take().or(Some(why)),
             None => {}
         }
         at += 1;
@@ -89,12 +100,16 @@ fn parts(plan: &LogicalPlan) -> Result<std::result::Result<Vec<(usize, Part)>, L
     })
 }
 
+/// A query that WCOL has planned, and the columns of its answer.
+type Planning = (Asked, Arc<Planned>, SchemaRef);
+
 impl Accelerator {
     /// One that leaves to `rest` what WCOL does not do.
     pub fn around(rest: Arc<dyn QueryPlanner + Send + Sync>) -> Self {
         Self {
             rest,
             files: Arc::default(),
+            takes: is_faster,
         }
     }
 
@@ -105,13 +120,13 @@ impl Accelerator {
         plan: &LogicalPlan,
         session: &dyn Session,
     ) -> Result<std::result::Result<LogicalPlan, Left>> {
-        let parts = match parts(plan)? {
+        let parts = match parts(plan, self.takes)? {
             Ok(parts) => parts,
             Err(why) => return Ok(Err(why)),
         };
         let mut left = None;
         for (place, part) in parts {
-            let answer = match self.answered(part, session).await {
+            let answer = match self.answered(part, session).await? {
                 Ok(answer) => Arc::new(answer),
                 Err(why) => {
                     left = left.or(Some(why));
@@ -133,8 +148,35 @@ impl Accelerator {
         Ok(Err(left.unwrap_or(Left::Over("nothing"))))
     }
 
-    /// `part` planned by WCOL.
-    async fn answered(&self, part: Part, session: &dyn Session) -> Result<Answer, Left> {
+    /// `part` planned by WCOL and by DataFusion, at the same time: a short query would feel one after
+    /// the other.
+    async fn answered(
+        &self,
+        part: Part,
+        session: &dyn Session,
+    ) -> Result<std::result::Result<Answer, Left>> {
+        let own = part.plan.clone();
+        let planning = match self.planning(part, session).await {
+            Ok(planning) => planning,
+            Err(why) => return Ok(Err(why)),
+        };
+        let instead = self.rest.create_physical_plan(&own, session).await?;
+        let planned = planning.join_unwind().await;
+        let planned = planned.map_err(|why| DataFusionError::ExecutionJoin(Box::new(why)))?;
+        Ok(planned.map(|(asked, planned, schema)| Answer {
+            asked,
+            planned,
+            instead,
+            schema,
+        }))
+    }
+
+    /// The planning of `part` by WCOL, which has begun on a thread of its own.
+    async fn planning(
+        &self,
+        part: Part,
+        session: &dyn Session,
+    ) -> Result<SpawnedTask<Result<Planning, Left>>, Left> {
         let runtime = session.runtime_env();
         if !runtime.disk_manager.tmp_files_enabled() {
             return Err(Left::Session("the session allows no temporary files"));
@@ -150,14 +192,15 @@ impl Accelerator {
         let workers = session.config().target_partitions();
         let files = Arc::clone(&self.files);
         // It reads files that are not open yet.
-        let planned = SpawnedTask::spawn_blocking(move || {
-            let tables = files.open(paths).map_err(refused)?;
+        Ok(SpawnedTask::spawn_blocking(move || {
+            let open = files.open(paths).map_err(refused)?;
+            let tables = Arc::clone(&open.tables);
             files::decoded(&tables)?;
             let limits = Limits {
                 scans: tables.scans(workers, memory),
                 memory,
             };
-            files::same_columns(&part.scan, &tables, limits)?;
+            files::same_columns(&part.scan, &open, limits)?;
             let schema = part.select.fields(&part.scan.source.schema());
             let names = schema.fields().iter().map(|field| field.name().as_str());
             let asked = Asked {
@@ -167,14 +210,8 @@ impl Accelerator {
                 tables,
             };
             let planned = asked.query().planned().map_err(refused)?;
-            Ok(Answer {
-                asked,
-                planned: Arc::new(planned),
-                schema: Arc::new(schema),
-            })
-        });
-        let stopped = |_| Left::Refused("its planning stopped".into());
-        planned.join_unwind().await.map_err(stopped)?
+            Ok((asked, Arc::new(planned), Arc::new(schema)))
+        }))
     }
 }
 
@@ -216,6 +253,8 @@ fn explained(explain: &Explain, why: &Left) -> LogicalPlan {
 struct Answer {
     asked: Asked,
     planned: Arc<Planned>,
+    /// DataFusion's own plan of it.
+    instead: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
 }
 
@@ -245,10 +284,14 @@ impl TableProvider for Answer {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let planned = Some(Arc::clone(&self.planned));
         let schema = Arc::clone(&self.schema);
-        let whole = WcolExec::new(self.asked.clone(), planned, Memory::OfPool, schema);
+        let instead = Arc::clone(&self.instead);
+        let whole = WcolExec::new(self.asked.clone(), planned, For::Part { instead }, schema);
         match projection {
             None => Ok(Arc::new(whole)),
             Some(_) => internal_err!("a part of WCOL's is read whole"),
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

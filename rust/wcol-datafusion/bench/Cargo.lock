@@ -2779,7 +2779,6 @@ dependencies = [
  "datafusion-expr",
  "datafusion-functions",
  "datafusion-functions-aggregate",
- "datafusion-optimizer",
  "datafusion-physical-expr",
  "datafusion-physical-plan",
  "futures",

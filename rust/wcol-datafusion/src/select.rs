@@ -39,6 +39,8 @@ struct Value {
     sql: String,
     ty: DataType,
     of: Of,
+    /// The length of a text, as a number of any type.
+    is_length: bool,
 }
 
 /// What a value is made of, as far as it matters.
@@ -56,8 +58,12 @@ enum Of {
 
 impl Value {
     fn new(sql: String, ty: DataType) -> Self {
-        let of = Of::Any;
-        Self { sql, ty, of }
+        Self {
+            sql,
+            ty,
+            of: Of::Any,
+            is_length: false,
+        }
     }
 
     fn is_constant(&self) -> bool {
@@ -107,7 +113,9 @@ pub enum Aggregates {
     None,
     /// Counts, `MIN` and `MAX`.
     Counts,
-    /// `SUM` or `AVG`.
+    /// `SUM` or `AVG` of the lengths of text, which WCOL need not make the text for.
+    Lengths,
+    /// `SUM` or `AVG` of anything else.
     Sums,
     /// `COUNT(DISTINCT)`.
     Distinct,
@@ -118,8 +126,11 @@ pub enum Aggregates {
 pub enum Kind {
     /// The first rows by an order, of all or of those that a filter keeps.
     First { filtered: bool },
-    /// One group of all rows.
-    Whole(Aggregates),
+    /// One group, of all rows or of those that a filter keeps.
+    Whole {
+        works_out: Aggregates,
+        filtered: bool,
+    },
     /// The first groups, all by one key of 16 bits or fewer.
     FirstBySmallKey(Aggregates),
     /// The first groups, by an order or any.
@@ -133,9 +144,6 @@ pub enum Kind {
 pub enum Left {
     /// Over something else than one table's rows, such as a join.
     Over(&'static str),
-    /// A `COUNT(DISTINCT)` that DataFusion has made two groupings of, the lower by its keys and what
-    /// it counts: that alone would give nearly every row.
-    Split,
     /// Of something that WCOL lacks, or might answer otherwise.
     Expression(String),
     /// By a filter of which that holds, or that is too large.
@@ -156,7 +164,6 @@ impl fmt::Display for Left {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Over(what) => write!(f, "it reads {what}"),
-            Self::Split => f.write_str("it is a COUNT(DISTINCT), split in two groupings"),
             Self::Expression(what) => write!(f, "WCOL may not have the same {what}"),
             Self::Filter(what) => write!(f, "WCOL may not filter the same by {what}"),
             Self::Kind(kind) => write!(f, "WCOL is not known to be faster at {kind:?}"),
@@ -172,6 +179,8 @@ impl fmt::Display for Left {
 /// A part of a plan that WCOL can do.
 pub struct Part {
     pub select: Select,
+    /// DataFusion's own for the same rows.
+    pub plan: LogicalPlan,
     /// The table that it is over.
     pub scan: TableScan,
 }
@@ -184,20 +193,30 @@ pub fn part(plan: &LogicalPlan) -> Option<Result<Part, Left>> {
         matches!(select.of, Rows::Groups(_)).then_some((select, scan))
     };
     let part = match plan {
-        LogicalPlan::Aggregate(_) => Select::of(plan),
-        LogicalPlan::Filter(_) => Ok(grouped(plan)?),
+        LogicalPlan::Aggregate(_) => Select::of(plan).map(|part| (part, plan.clone())),
+        LogicalPlan::Filter(_) => Ok((grouped(plan)?, plan.clone())),
         LogicalPlan::Sort(Sort {
             expr,
             input,
             fetch: Some(fetch),
-        }) => Select::of(input).and_then(|(select, scan)| Ok((select.first(expr, *fetch)?, scan))),
+        }) => Select::of(input).and_then(|(select, scan)| {
+            let first = select.first(expr, *fetch)?;
+            Ok(((first, scan), plan.clone()))
+        }),
         LogicalPlan::Limit(limit) => {
             let (select, scan) = grouped(&limit.input)?;
-            Ok((select.limited(most(limit)?), scan))
+            let most = most(limit)?;
+            // Without its OFFSET, which stays above.
+            let first = LogicalPlan::Limit(Limit {
+                skip: None,
+                fetch: Some(Box::new(datafusion_expr::lit(i64::try_from(most).ok()?))),
+                input: Arc::clone(&limit.input),
+            });
+            Ok(((select.limited(most), scan), first))
         }
         _ => return None,
     };
-    Some(part.map(|(select, scan)| Part { select, scan }))
+    Some(part.map(|((select, scan), plan)| Part { select, plan, scan }))
 }
 
 /// `plan`, which is a [`part`], with that done by `answer`, whose columns are [`Select::fields`].
@@ -302,15 +321,17 @@ impl Select {
     }
 
     pub fn kind(&self) -> Kind {
+        let filtered = !self.filters.is_empty();
         let small = |key: &Value| matches!(key.ty, DataType::Int8 | DataType::Int16);
         match &self.of {
-            Rows::Table => Kind::First {
-                filtered: !self.filters.is_empty(),
-            },
+            Rows::Table => Kind::First { filtered },
             Rows::Groups(Groups {
                 keys, works_out, ..
             }) => match keys.as_slice() {
-                [] => Kind::Whole(*works_out),
+                [] => Kind::Whole {
+                    works_out: *works_out,
+                    filtered,
+                },
                 _ if self.end.is_empty() => Kind::Groups(*works_out),
                 [key] if small(key) => Kind::FirstBySmallKey(*works_out),
                 _ => Kind::FirstGroups(*works_out),
@@ -339,11 +360,9 @@ impl Select {
     }
 
     fn grouped(self, aggregate: &Aggregate) -> Result<Self, Left> {
-        if let Rows::Groups(Groups { works_out, .. }) = &self.of {
-            return Err(match works_out {
-                Aggregates::None => Left::Split,
-                _ => Left::Over("another grouping"),
-            });
+        if let Rows::Groups(groups) = &self.of {
+            let of = self.distinct(groups, aggregate);
+            return of.ok_or(Left::Over("another grouping"));
         }
         let mut keys = Vec::new();
         let mut columns = Vec::new();
@@ -378,6 +397,47 @@ impl Select {
                 works_out,
             }),
             ..self
+        })
+    }
+
+    /// `aggregate` over these `groups`, where it is a `COUNT(DISTINCT)`: DataFusion makes two
+    /// groupings of one, this lower one by its keys and what it counts.
+    fn distinct(&self, groups: &Groups, aggregate: &Aggregate) -> Option<Self> {
+        if groups.works_out != Aggregates::None || !groups.having.is_empty() {
+            return None;
+        }
+        let keys = aggregate.group_expr.iter().map(|key| self.typed_value(key));
+        let mut columns = keys.collect::<Option<Vec<Value>>>()?;
+        let is_key = |of: &&Value| columns.iter().any(|key| key.sql == of.sql);
+        let (keys, counted): (Vec<_>, Vec<_>) = groups.keys.iter().partition(is_key);
+        let [counted] = counted.as_slice() else {
+            return None;
+        };
+        // Each is one of the keys below, or a constant, which is none.
+        let is_below =
+            |key: &Value| key.is_constant() || keys.iter().any(|below| below.sql == key.sql);
+        if keys.is_empty() != columns.is_empty() || !columns.iter().all(is_below) {
+            return None;
+        }
+        let counted = (*counted).clone().summed();
+        let keys = keys.into_iter().cloned().collect();
+        for one in &aggregate.aggr_expr {
+            let (value, _) = self.aggregated(one)?;
+            if value.sql != format!("COUNT({counted})") {
+                return None;
+            }
+            let sql = format!("COUNT(DISTINCT {counted})");
+            columns.push(Value::new(sql, DataType::Int64));
+        }
+        Some(Self {
+            schema: Arc::clone(&aggregate.schema),
+            columns,
+            of: Rows::Groups(Groups {
+                keys,
+                having: Vec::new(),
+                works_out: Aggregates::Distinct,
+            }),
+            ..self.clone()
         })
     }
 
@@ -424,9 +484,7 @@ impl Select {
         if let Some((_, name)) = extreme.iter().find(|(of, _)| of == func) {
             let Value { sql, ty, .. } = self.typed_value(arg)?;
             let value = Value::new(format!("{name}({sql})"), ty);
-            // Of text past 16 KiB WCOL has none, and it finds that out as it runs.
-            let may_differ = value.ty.is_floating() || filter::is_text(&value.ty);
-            return (!may_differ).then_some((value, Aggregates::Counts));
+            return (!value.ty.is_floating()).then_some((value, Aggregates::Counts));
         }
         // Of whole numbers, which DataFusion makes floats of first for an average.
         let arg = match arg {
@@ -438,16 +496,23 @@ impl Select {
             arg => arg,
         };
         let of = self.typed_value(arg)?;
-        if *distinct || !(is_narrow(&of.ty) || of.ty == DataType::Int64) {
+        // A sum of BIGINTs may be past BIGINT, where DataFusion's wraps around and WCOL's does not.
+        let is_small = is_narrow(&of.ty) || matches!(of.of, Of::Widened(_) | Of::Shifted(_));
+        let (name, ty) = if *func == sum_udaf() && is_small {
+            ("SUM", DataType::Int64)
+        } else if *func == avg_udaf() {
+            ("AVG", DataType::Float64)
+        } else {
+            return None;
+        };
+        if *distinct || !(is_small || of.ty == DataType::Int64) {
             return None;
         }
-        let sql = of.summed();
-        if *func == sum_udaf() {
-            let sum = Value::new(format!("SUM({sql})"), DataType::Int64);
-            return Some((sum, Aggregates::Sums));
-        }
-        let average = Value::new(format!("AVG({sql})"), DataType::Float64);
-        (*func == avg_udaf()).then_some((average, Aggregates::Sums))
+        let cost = match of.is_length {
+            true => Aggregates::Lengths,
+            false => Aggregates::Sums,
+        };
+        Some((Value::new(format!("{name}({})", of.summed()), ty), cost))
     }
 
     /// `expr` over the plan that this is.
@@ -463,15 +528,17 @@ impl Select {
             Expr::Literal(value, _) => {
                 let ty = value.data_type();
                 Some(Value {
-                    sql: filter::literal(expr, &ty)?,
-                    ty,
                     of: Of::Constant,
+                    ..Value::new(filter::literal(expr, &ty)?, ty)
                 })
             }
             Expr::Cast(Cast { expr, field }) if *field.data_type() == DataType::Int64 => {
-                let Value { sql, ty, .. } = self.typed_value(expr)?;
+                let Value {
+                    sql, ty, is_length, ..
+                } = self.typed_value(expr)?;
                 is_narrow(&ty).then(|| Value {
                     of: Of::Widened(sql.clone()),
+                    is_length,
                     ..Value::new(format!("CAST({sql} AS BIGINT)"), DataType::Int64)
                 })
             }
@@ -498,8 +565,10 @@ impl Select {
                     }
                     _ => Of::Any,
                 };
-                let ty = DataType::Int64;
-                Some(Value { sql, ty, of })
+                Some(Value {
+                    of,
+                    ..Value::new(sql, DataType::Int64)
+                })
             }
             Expr::Case(case) => self.case(case),
             Expr::ScalarFunction(function) => self.function(function),
@@ -548,7 +617,10 @@ impl Select {
         match call.args.as_slice() {
             [of] if is(character_length()) => {
                 let sql = format!("LENGTH({})", text(of)?.sql);
-                Some(Value::new(sql, DataType::Int32))
+                Some(Value {
+                    is_length: true,
+                    ..Value::new(sql, DataType::Int32)
+                })
             }
             [unit, of] if is(date_part()) => {
                 let sql = format!("EXTRACT({} FROM {})", part(unit)?, time(of)?.sql);

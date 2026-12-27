@@ -1,6 +1,6 @@
 name: DataFusion bench
 
-# ClickBench on 10 million rows of hits, in DataFusion alone and over a table of WCOL's
+# ClickBench on 10 million rows of hits, in DataFusion alone and accelerated by WCOL
 # (docs/ci.md). By hand, and on pull requests labelled `datafusion-bench`. It fails if a query does,
 # or its answers have different numbers of rows, never on speed.
 on:

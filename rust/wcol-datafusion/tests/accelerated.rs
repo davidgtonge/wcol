@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_array::types::Int32Type;
 use arrow_array::{
@@ -19,6 +20,7 @@ use datafusion::parquet::basic::Compression;
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_common::ScalarValue;
+use futures::StreamExt;
 use wcol_datafusion::accelerated;
 
 /// A directory of a test's own, which goes when it ends.
@@ -211,9 +213,13 @@ async fn what_wcol_does_is_what_datafusion_would() {
         "SELECT 1, text, COUNT(*) AS c FROM t GROUP BY 1, text LIMIT 100000",
         "SELECT i32, i32 - 1, i32 + 2, COUNT(*) AS c FROM t GROUP BY i32, i32 - 1, i32 + 2 ORDER BY c DESC, i32 LIMIT 100000",
         "SELECT i32, i32 + 1, MIN(i16) - 1, COUNT(*) FROM t GROUP BY i32 LIMIT 100000",
-        "SELECT text AS \"T\", MIN(day), MIN(i64) AS m FROM t GROUP BY text LIMIT 100000",
+        "SELECT text AS \"T\", MIN(text), MIN(i64) AS m FROM t GROUP BY text LIMIT 100000",
         "SELECT date_part('minute', us), text, COUNT(*) FROM t GROUP BY 1, 2 LIMIT 100000",
         "SELECT x.text, COUNT(*) FROM (SELECT text, i32 AS m FROM t WHERE i32 > 3) x WHERE m < 9 GROUP BY text LIMIT 100000",
+        "SELECT i32, AVG(LENGTH(text)), SUM(LENGTH(text)), MAX(text) FROM t GROUP BY i32 HAVING COUNT(*) > 9 LIMIT 100000",
+        "SELECT COUNT(DISTINCT id) FROM t",
+        "SELECT COUNT(DISTINCT text) FROM t WHERE i32 > 3",
+        "SELECT COUNT(*), MIN(text), MAX(day) FROM t WHERE text LIKE '%a%'",
         // Under what is DataFusion's.
         "SELECT a.id, b.c FROM t a JOIN (SELECT i32, COUNT(*) AS c FROM t GROUP BY i32, text LIMIT 100000) b ON a.id = b.i32",
         "SELECT COUNT(*), SUM(c) FROM (SELECT text, i32, COUNT(*) AS c FROM t GROUP BY text, i32 LIMIT 100000)",
@@ -284,7 +290,7 @@ async fn what_is_left_says_why() {
         ),
         (
             "SELECT COUNT(*) FROM t",
-            "not known to be faster at Whole(Counts)",
+            "faster at Whole { works_out: Counts, filtered: false }",
         ),
         (
             "SELECT i16, COUNT(*) FROM t GROUP BY i16 LIMIT 100000",
@@ -299,18 +305,22 @@ async fn what_is_left_says_why() {
             "at FirstGroups(Distinct)",
         ),
         (
-            "SELECT i32, MIN(text) FROM t GROUP BY i32 LIMIT 5",
-            "the same min(t.text)",
-        ),
-        (
             "SELECT text, COUNT(*) FROM t GROUP BY text",
             "at Groups(Counts)",
         ),
         (
             "SELECT text, COUNT(DISTINCT i32) AS c FROM t GROUP BY text ORDER BY c LIMIT 3",
-            "a COUNT(DISTINCT)",
+            "(Distinct)",
         ),
-        ("SELECT COUNT(DISTINCT id) FROM t", "a COUNT(DISTINCT)"),
+        (
+            "SELECT SUM(LENGTH(text)) FROM t WHERE i32 > 3",
+            "works_out: Lengths",
+        ),
+        // Past BIGINT DataFusion's wraps around.
+        (
+            "SELECT text, SUM(i64) FROM t GROUP BY text LIMIT 100000",
+            "the same sum(t.i64)",
+        ),
         ("SELECT f64, COUNT(*) FROM t GROUP BY f64", "the same t.f64"),
         (
             "SELECT upper(text), COUNT(*) FROM t GROUP BY 1",
@@ -531,8 +541,94 @@ async fn memory_is_the_sessions() {
     assert_eq!(sorted(&beside, sql).await, expected);
     assert_eq!(pool.reserved(), 900 << 20);
     neighbour.try_grow(100 << 20).unwrap();
-    let why = answer(&beside, sql).await.unwrap_err();
-    assert!(why.contains("bytes left for WCOL"), "{why}");
+    // There is too little now, so DataFusion's own plan runs, in what there is.
+    assert_eq!(sorted(&beside, sql).await, expected);
+    assert_refused(&beside, sql, "bytes left for WCOL").await;
+    assert_eq!(pool.reserved(), 1000 << 20);
+}
+
+/// That WCOL refuses `sql` as it runs, saying `why`, which `EXPLAIN ANALYZE` shows.
+async fn assert_refused(context: &SessionContext, sql: &str, why: &str) {
+    assert_left(context, sql, None).await;
+    let ran = answer(context, &format!("EXPLAIN ANALYZE {sql}")).await;
+    let ran = ran.unwrap().join("\n");
+    let (_, said) = ran.split_once("wcol_refused=").expect(&ran);
+    assert!(said.contains(why), "{said}");
+}
+
+/// `count` rows of which one has a text of 70 KiB, more than WCOL sends in one piece.
+fn with_a_long_text(count: i64) -> RecordBatch {
+    let text = (0..count).map(|row| match row {
+        9 => Some("long".repeat(70 << 8)),
+        row => (row % 7 != 1).then(|| format!("text {row}")),
+    });
+    let text: ArrayRef = Arc::new(text.collect::<StringArray>());
+    let id: ArrayRef = Arc::new(Int64Array::from_iter_values(0..count));
+    RecordBatch::try_from_iter_with_nullable([("text", text, true), ("id", id, false)]).unwrap()
+}
+
+/// A query that DataFusion answers does not fail for WCOL's refusing it as it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_wcol_refuses_as_it_runs_datafusion_does() {
+    let folder = Folder::new("refused");
+    let [alone, beside] = both(&folder.file("t.parquet", &with_a_long_text(30_000))).await;
+    for (sql, why) in [
+        (
+            "SELECT text, COUNT(*) FROM t GROUP BY text LIMIT 100000",
+            "longer than a frame holds",
+        ),
+        (
+            "SELECT id, text FROM t WHERE id > 3 ORDER BY id LIMIT 20",
+            "more than the",
+        ),
+        (
+            "SELECT id, MIN(text) FROM t GROUP BY id LIMIT 100000",
+            "a text MIN or MAX's value is longer",
+        ),
+        (
+            "SELECT id, text, COUNT(*) AS c FROM t GROUP BY id, text ORDER BY id LIMIT 7 OFFSET 5",
+            "longer than a frame holds",
+        ),
+    ] {
+        assert_refused(&beside, sql, why).await;
+        assert_eq!(
+            sorted(&beside, sql).await,
+            sorted(&alone, sql).await,
+            "{sql}"
+        );
+    }
+    // Any of the groups may be given, but no fewer.
+    let some = "SELECT text, COUNT(*) FROM t GROUP BY text LIMIT 40 OFFSET 25000";
+    assert_refused(&beside, some, "longer than a frame holds").await;
+    assert_eq!(answer(&beside, some).await.unwrap().len(), 1 + 40);
+}
+
+/// Dropped after WCOL refused it, a query of DataFusion's own ends too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_stream_stops_the_other_plan() {
+    let folder = Folder::new("dropped");
+    let path = folder.file("t.parquet", &with_a_long_text(60_000));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+    let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool));
+    let beside = accelerated(context(&path, runtime.build().unwrap()).await);
+    let sql = "SELECT text, COUNT(*) FROM t GROUP BY text LIMIT 100000";
+    assert_refused(&beside, sql, "longer than a frame holds").await;
+    let mut stream = beside
+        .sql(sql)
+        .await
+        .unwrap()
+        .execute_stream()
+        .await
+        .unwrap();
+    assert!(stream.next().await.unwrap().unwrap().num_rows() > 0);
+    drop(stream);
+    let given_back = async {
+        while pool.reserved() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let within = tokio::time::timeout(Duration::from_secs(20), given_back);
+    within.await.expect("the pool has all of its memory again");
 }
 
 #[tokio::test(flavor = "multi_thread")]

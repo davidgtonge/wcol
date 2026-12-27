@@ -335,13 +335,9 @@ impl<'a> Scope<'_, 'a> {
                 | SplitPart | Strftime,
             ) => Text,
             Some(
-                Length | ByteLength | DateDiff | DateSub | Field(_) | RowNumber | Rank | DenseRank
-                | Ntile | Grouping,
+                Length | ByteLength | DateDiff | DateSub | Extract | Field(_) | RowNumber | Rank
+                | DenseRank | Ntile | Grouping,
             ) => Int53,
-            Some(Extract) => match args {
-                [Expr::Str(field), _] if field.eq_ignore_ascii_case("epoch") => Float64,
-                _ => Int53,
-            },
             // DuckDB gives the start of a DATE's month as a TIMESTAMP. A plain integer counts
             // seconds, and its minute's start may lie below 32 bits.
             Some(DateTrunc) => match args.get(1).map_or(Ok(None), |time| self.of(time))? {
@@ -352,7 +348,9 @@ impl<'a> Scope<'_, 'a> {
                 Some(Int32) => Int53,
                 time => return Ok(time),
             },
-            Some(Floor | Sqrt | Ln | Log10 | Exp | Power | PercentRank | CumeDist) => Float64,
+            Some(Floor | Sqrt | Ln | Log10 | Exp | Power | Epoch | PercentRank | CumeDist) => {
+                Float64
+            }
             Some(Ceil | Round) => match first()? {
                 Some(Float32) => Float64,
                 other => return Ok(other),
@@ -379,7 +377,7 @@ impl<'a> Scope<'_, 'a> {
             // arguments, is none; and only a rewrite, after this, writes the last two.
             Some(
                 Contains | EndsWith | Glob | ILike | LikeEscape | RegexpFullMatch | RegexpMatches
-                | StartsWith | Concat | ConcatWs | Epoch | Left | Log | Strpos | Between | High,
+                | StartsWith | Concat | ConcatWs | Left | Log | Strpos | Between | High,
             )
             | None => {
                 return Err(PlanError::Unsupported(

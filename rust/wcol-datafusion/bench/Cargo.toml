@@ -3,11 +3,11 @@ name = "wcol-datafusion-bench"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
-description = "ClickBench in DataFusion alone, and over a table of WCOL's"
+description = "ClickBench in DataFusion alone, and accelerated by WCOL"
 license = "MIT"
 publish = false
 
-# Its own workspace, so that the tests of `wcol-datafusion` do not wait for DataFusion's Parquet reader.
+# Its own workspace, so that the tests of `wcol-datafusion` do not wait for it.
 [workspace]
 
 [lints.rust]

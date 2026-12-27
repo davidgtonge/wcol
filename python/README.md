@@ -123,7 +123,8 @@ wcol.query(tables, sql, threads=4, memory=512 * 2**20)
   as only one query runs.
 - Past its memory, a query writes to temporary files. If it cannot, it is refused.
 - What queries have freed goes back to the system a second after the last one ends.
-- A table has at most 128 files. Each is read on its own, so more files need more memory.
+- A table's files are all open at once, so it can have about as many as the system lets a process
+  open (`ulimit -n`). Each is read on its own, so more files need more memory.
 - Integer columns that hold dates can be named:
   `{"hits": {"files": "hits.parquet", "types": {"EventDate": "DATE", "EventTime": "TIMESTAMP_S"}}}`.
 - A table can be one CSV file, whose name ends in `.csv`. Its columns' types come from samples of

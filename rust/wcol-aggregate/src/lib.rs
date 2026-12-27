@@ -19,9 +19,9 @@
 //!   frame being applied; while rebuilding, the place of the partition's reader
 //!   ([`spill::Rebuild`]).
 //! - `decoded`: the rows of that frame, or of the reader's block, copied out and not yet
-//!   applied ([`decoded`]): nothing else tracks a source's progress by rows. A frame is checked
-//!   whole when it is taken, then copied a slice of rows at a time, its keys and sketches left
-//!   where they are.
+//!   applied ([`spill::Decoded`]): nothing else tracks a source's progress by rows. A frame is
+//!   checked whole when it is taken, then copied a slice of rows at a time, its keys and sketches
+//!   left where they are.
 //! - `owed` and `folded`: what the output of one partition leaves for the next's.
 //! - `setup`: what is fixed at open. `stats`: what is counted.
 //! - `scratch`: room for a call's own work. What a step leaves in it, no later one reads
@@ -61,7 +61,6 @@ mod checked;
 mod columns;
 pub mod combine;
 mod config;
-mod decoded;
 mod fold;
 pub mod frame;
 mod grow;
@@ -83,6 +82,7 @@ pub mod table;
 mod testutil;
 pub mod text;
 
+use core::num::NonZeroUsize;
 use core::ops::Range;
 
 use agg::AggError;
@@ -93,14 +93,14 @@ use columns::Widen;
 pub use columns::Widths;
 pub use combine::CombineStats;
 pub use config::{Config, ConfigError, CountBound, Cut, Emit, Invalid, Limit};
-use decoded::Decoded;
 use frame::DecodeError;
-use grow::opening;
+use grow::{opening, ORDER_BYTES};
 pub use key::{fingerprint, Fold, Layout};
 pub use machine::step;
 pub use receive::{input_carried, input_lend, input_reclaim};
 use schema::Schema;
 pub use schema::{canonical_key_hash, key_hash};
+use spill::Decoded;
 pub use spill::{SpillStats, Volume};
 pub use stats::ReduceStats;
 use stream::{Frame, FrameKind, StreamError, StreamState};
@@ -304,10 +304,12 @@ struct Input {
 /// The resident groups, and the bytes they may take.
 struct Resident {
     table: GroupTable,
-    /// [`spill::ORDER_WORDS`] words a group the table has room for. While a spill writes them, the
-    /// groups' ids by partition. At any other time room for one call: the ids of the groups an
-    /// output keeps, or each pair's group, then each group's sizes, as pairs fold
-    /// ([`table::group_pairs`]).
+    /// [`spill::ORDER_WORDS`] words a group the table has room for, for one call's work: the ids of
+    /// the groups an output keeps, or each pair's group, then each group's sizes, as pairs fold
+    /// ([`table::group_pairs`]). [`spill::start`] takes it, [`spill::commit`] gives it back, and in
+    /// between it is empty and the spill has it ([`spill::Writing::order`]), so that nothing else
+    /// can write what the spill reads. Asked for with [`Resident::parts`]. Not an `Option`: with
+    /// one, ClickBench's Q8 ran about 0.3% more instructions on x86-64.
     order: Box<[u32]>,
     /// Bytes the table and `order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth, granted by the host or,
@@ -326,7 +328,8 @@ struct Dims {
     most_held: usize,
     /// The longest key.
     max_key: usize,
-    /// Most rows per decoded slice: what a States frame of the schema holds.
+    /// Most rows per decoded slice: what a States frame of the schema holds
+    /// ([`Reducer::with_slices`]).
     frame_rows: usize,
     /// An output frame's payload bytes at most.
     payload: usize,
@@ -532,6 +535,18 @@ enum Then {
     Finish,
 }
 
+impl Resident {
+    /// The table, and the room of its groups' order.
+    fn parts(&mut self) -> (&mut GroupTable, &mut [u32]) {
+        let (table, order) = (&mut self.table, &mut self.order);
+        debug_assert!(
+            table.is_empty() || !order.is_empty(),
+            "a spill has the order"
+        );
+        (table, order)
+    }
+}
+
 impl Then {
     /// How the emptied table finds the groups it takes next.
     fn find(&self) -> Find {
@@ -621,10 +636,18 @@ struct Scratch {
 
 impl Reducer {
     pub fn new(config: Config) -> Result<Self, ConfigError> {
-        let dims = dims(&config)?;
+        Self::with_slices(config, NonZeroUsize::MAX)
+    }
+
+    /// [`Reducer::new`], decoding at most `rows` rows at a time, so that a test's small frames and
+    /// blocks take several slices each, as large ones do.
+    #[doc(hidden)]
+    pub fn with_slices(config: Config, rows: NonZeroUsize) -> Result<Self, ConfigError> {
+        let mut dims = dims(&config)?;
         // Every size below is part of this checked total, so none overflows.
         let growth = growth_bytes(&config)?;
         bytes(&config, &dims, dims.most_held, growth)?;
+        dims.frame_rows = dims.frame_rows.min(rows.get());
         let (s, rw) = (&config.schema, dims.row_words);
         let mut streams = vec_with(config.inputs)?;
         for _ in 0..config.inputs {
@@ -682,7 +705,7 @@ impl Reducer {
     pub fn stats(&self) -> ReduceStats {
         let mut table = self.table_memory();
         table.order = table::Bytes {
-            allocated: 4 * self.common.resident.order.len() as u64,
+            allocated: (self.common.resident.table.capacity(Part::Groups) * ORDER_BYTES) as u64,
             live: 4 * spill::ORDER_WORDS as u64 * table.groups,
         };
         ReduceStats {

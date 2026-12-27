@@ -2,7 +2,7 @@ use super::*;
 use crate::program::compute::{ArithOp, DateField, MathFn, Ticks};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::ErrorClass;
-use wcol_data::{utf8_span, DictionaryValues, Entry};
+use wcol_data::{utf8_span, DictionaryId, DictionaryValues, Entry};
 
 /// Batches of up to `batch_rows` rows, of text and dictionaries far within their room.
 pub(super) fn limits(batch_rows: usize) -> Limits {
@@ -198,7 +198,14 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
         WcolColumn::DictId { dictionary, .. } => Ok(dictionary.id()),
         _ => Err("a text column's length keeps its dictionary's ids".into()),
     });
-    assert_eq!(derived.unwrap(), (7, 14, 4));
+    assert_eq!(
+        derived.unwrap(),
+        DictionaryId {
+            scope: 7,
+            column: 14,
+            entries: 4
+        }
+    );
 }
 
 /// An integer sum is checked at its column's width on the rows a filter keeps, not on the

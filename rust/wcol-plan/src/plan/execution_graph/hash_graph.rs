@@ -45,7 +45,7 @@ pub(super) fn hash_reducer(reducer: HashReducerProgram) -> Result<HashReducerPro
 /// The program of the reducer of `partition`.
 pub(super) fn hash_reducer_program(reducer: &HashReducerProgram, partition: u32) -> TaskProgram {
     TaskProgram::Reducer(HashReducerProgram {
-        spill: reducer.spill.map(|(target, _)| (target, partition)),
+        spill: (reducer.spill.0, partition),
         ..reducer.clone()
     })
 }
@@ -259,6 +259,9 @@ impl HashGraph<'_> {
         emit_aggregates: Option<Vec<AggExpr>>,
     ) -> Result<HashReducerProgram, Refusal> {
         let hash = &self.config.hash_aggregate;
+        if !hash.group_spill_enabled {
+            return Err(Refusal::GroupsMayNotSpill);
+        }
         let limit = self.merge.limit;
         let (skip, fetch) = limit.map_or((0, None), |limit| (limit.skip, limit.fetch));
         // Each task's program takes its own partition ([`hash_reducer_program`]).
@@ -273,7 +276,7 @@ impl HashGraph<'_> {
             cut: kept.cut,
             ties: kept.ties,
             having: kept.having,
-            spill: (hash.group_spill_enabled).then(|| (reducer_target(hash), unplaced)),
+            spill: (reducer_target(hash), unplaced),
             emit_aggregates,
         })
     }

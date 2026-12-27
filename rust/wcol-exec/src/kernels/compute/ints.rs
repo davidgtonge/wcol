@@ -223,7 +223,7 @@ impl Ints {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
             let dictionary = DictionaryValues {
-                scope: id.0,
+                scope: id.scope,
                 column,
                 entries: DictEntries::Int64(Arc::new(bytes)),
             };

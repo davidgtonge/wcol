@@ -17,7 +17,7 @@ use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::json::check_time_of_day;
 use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
-use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
+use wcol_plan::plan::job_plan::{answer_columns, answer_types, plan_rows, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
 use crate::arrow_c::ArrowTable;
@@ -353,6 +353,17 @@ impl Query {
         })?;
         // Not before the files it read are known not to have changed.
         whole.name()
+    }
+
+    /// The columns of its answer, planning it but running none of it: `None` where a subquery
+    /// runs before the rest can be planned. [`Self::rows`] gives those too.
+    pub fn columns(&self) -> WcolResult<Option<Vec<Column>>> {
+        let request = self.request(self.rows_job(0), BATCH_ROWS);
+        let Some(columns) = answer_columns(&request)? else {
+            return Ok(None);
+        };
+        let types = answer_types(&request, &columns)?;
+        Ok(Some(named(&columns, &types)))
     }
 
     /// Run it on `threads`. `begin` is given the answer's columns, once they are known, and what

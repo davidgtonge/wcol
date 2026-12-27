@@ -298,8 +298,8 @@ impl RowBatchWcsEgress {
         column: u32,
         partition: u32,
     ) -> WcolResult<()> {
-        let (scope, dictionary_column, count) = dictionary.id();
-        if scope != view_scope || dictionary_column != column {
+        let id = dictionary.id();
+        if id.scope != view_scope || id.column != column {
             return Err(WcolError::from(
                 "dictionary scope does not match the batch column",
             ));
@@ -307,7 +307,7 @@ impl RowBatchWcsEgress {
         // A dictionary not yet sent goes even with no entries: the receiver decodes ids
         // against it.
         let sent = match self.sent_dict_entries.get(&column) {
-            Some(&sent) if sent >= count => return Ok(()),
+            Some(&sent) if sent >= id.entries => return Ok(()),
             Some(&sent) => sent,
             None => 0,
         };
@@ -320,7 +320,7 @@ impl RowBatchWcsEgress {
             base: 0,
             partition,
         });
-        self.sent_dict_entries.insert(column, count);
+        self.sent_dict_entries.insert(column, id.entries);
         Ok(())
     }
 

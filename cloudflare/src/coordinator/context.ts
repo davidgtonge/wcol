@@ -60,7 +60,6 @@ export type Liveness = Map<string, number>;
 export type JobStore = {
   get(key: string): Promise<unknown>;
   put(key: string, value: unknown): Promise<void>;
-  delete?(key: string): Promise<boolean | void>;
   setAlarm(time: number): Promise<void>;
 };
 

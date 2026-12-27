@@ -267,7 +267,8 @@ impl Text {
         count: usize,
         dictionary: impl Fn(usize) -> Option<DictRef<'a>>,
     ) -> WcolResult<()> {
-        let held = matches!(self.held, Held::Joined(_))
+        // Of no dictionary, a CASE of NULLs alone, only the scope says that they are.
+        let held = matches!(&self.held, Held::Joined(held) if held.scope == scope)
             && (0..count).all(|at| dictionary(at).map(DictRef::id) == Some(self.joined_from[at]));
         if held {
             return Ok(());

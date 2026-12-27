@@ -280,6 +280,30 @@ fn text_of_dictionaries_stays_a_dictionary() {
     );
 }
 
+/// A CASE of NULLs alone, which joins no dictionary, is one under each batch's scope: a stream
+/// refuses a column of another.
+#[test]
+fn text_of_nulls_alone_is_under_each_batchs_scope() {
+    let exprs = [Computed {
+        id: 4,
+        expr: ColumnExpr::null(Type::Text),
+    }];
+    let mut computing = Computing::open(&exprs, &catalog(), |id| id < 4, limits(2)).unwrap();
+    for scope in [1, 2] {
+        let batch = WcolBatch {
+            row_count: 2,
+            dict_scope: scope,
+            columns: &[],
+        };
+        computing.fill(&batch, None).unwrap();
+        let held = computing.with(&batch, |lent| match lent.columns[0] {
+            WcolColumn::DictId { dictionary, .. } => Ok(dictionary.id().0),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(held.unwrap(), scope);
+    }
+}
+
 /// Text of plain rows is written in two passes into a buffer of the batch's bytes, which take
 /// at most each value's bound: a dictionary written row by row past it fails.
 #[test]

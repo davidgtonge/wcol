@@ -247,7 +247,7 @@ fn memory_reports_the_fullest_table_once_it_holds_fewer() {
     upsert(&mut t, input(3, 2000, 300).all()).unwrap();
     let full = memory(&t, 4);
     // Fewer groups after a clear, then after keeping two: still the fullest.
-    clear(&mut t);
+    clear(&mut t, Find::ByKey);
     upsert(&mut t, input(5, 100, 20).all()).unwrap();
     assert_eq!(memory(&t, 4), full);
     retain_ids(&mut t, &mut [3, 0]);
@@ -372,7 +372,7 @@ fn a_table_out_of_sketch_arena_stops_at_the_first_row_whose_sketches_do_not_fit(
     assert_eq!(apply(&mut t, sketched(1, 0..4)), Ok(Consumed::All));
     assert_eq!(sketches(&t, 0), sketched(1, 0..4).2);
     // Clearing frees the arena.
-    clear(&mut t);
+    clear(&mut t, Find::ByKey);
     assert_eq!(apply(&mut t, sketched(3, 0..1)), Ok(Consumed::All));
     assert_eq!(apply(&mut t, sketched(4, 0..4)), Ok(Consumed::All));
     // Full again, then grown, the arena takes both rows, its slots where they were.
@@ -405,10 +405,10 @@ fn a_cleared_table_behaves_like_a_new_one() {
     }
     let mut used = open(64, 64 * 40, 0, &AGGS, &CANONICAL).unwrap();
     upsert(&mut used, long.all()).unwrap();
-    clear(&mut used);
+    clear(&mut used, Find::ByKey);
     let short = input(13, 50, 40);
     upsert(&mut used, short.all()).unwrap();
-    clear(&mut used);
+    clear(&mut used, Find::ByKey);
     upsert(&mut used, short.all()).unwrap();
     let mut fresh = open(64, 64 * 40, 0, &AGGS, &CANONICAL).unwrap();
     upsert(&mut fresh, short.all()).unwrap();
@@ -428,7 +428,7 @@ fn a_released_table_grown_again_behaves_like_a_new_one() {
     for (packing, rows) in inputs {
         let mut t = open(64, 64 * 20, 0, &AGGS, &packing).unwrap();
         upsert(&mut t, rows.batch(0..100)).unwrap();
-        clear(&mut t);
+        clear(&mut t, Find::ByKey);
         assert!(release(&mut t).unwrap() > 0);
         for (part, to) in [(Part::Groups, 64), (Part::Keys, 64 * 20)] {
             grow(&mut t, part, to).unwrap();
@@ -452,7 +452,7 @@ fn a_shrunk_table_behaves_like_a_new_one() {
         let mut t = open(128, 64 * 20, 0, &AGGS, &packing).unwrap();
         upsert(&mut t, rows.batch(0..100)).unwrap();
         let keys = t.capacity(Part::Keys);
-        clear(&mut t);
+        clear(&mut t, Find::ByKey);
         shrink_groups(&mut t, 48).unwrap();
         assert_eq!(t.capacity(Part::Groups), 48);
         if packing == CANONICAL {
@@ -762,8 +762,8 @@ fn retained_and_cleared_packed_tables_hold_what_canonical_ones_do() {
     retain_ids(&mut expect, &mut ids);
     both(&mut t, &mut expect, &canonical_input(2, 2000, 900));
     assert_eq!(unpacked(&t, &packing), groups(&expect));
-    clear(&mut t);
-    clear(&mut expect);
+    clear(&mut t, Find::ByKey);
+    clear(&mut expect, Find::ByKey);
     both(&mut t, &mut expect, &canonical_input(3, 500, 300));
     assert_eq!(unpacked(&t, &packing), groups(&expect));
 }

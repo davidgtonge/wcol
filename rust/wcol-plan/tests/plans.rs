@@ -97,6 +97,7 @@ fn create_model_plans_its_select_as_a_row_graph() {
     assert_eq!(root_output, RootOutputKind::Rows);
 }
 
+/// Exchange keys of the one hash exchange in `sql`'s plan on the 500k hits subset.
 fn hits_exchange_keys(sql: &str) -> wcol_plan::plan::HashKeys {
     use wcol_plan::plan::{
         plan_query_job, FixedReducers, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,

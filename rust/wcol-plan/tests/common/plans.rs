@@ -162,7 +162,6 @@ pub fn export_plan(
     exec
 }
 
-/// Exchange keys of the one hash exchange in `sql`'s plan on the 500k hits subset.
 pub const FULL_HITS_FOOTER: &str =
     "needs data/hits.footer.bin, the footer of the full ClickBench hits.parquet (gitignored); \
      the 500k sample plans these queries differently";

@@ -340,7 +340,7 @@ pub(crate) fn has_row_ids(table: &Table<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::physical_plan::{ChunkMeta, LeafStats, ParquetObject, TableMeta};
+    use crate::plan::physical_plan::{ChunkMeta, LeafStats, ParquetObject};
     use crate::plan::query_dispatch::row_id_catalog_column;
     use crate::plan::sql_parser::{parse_query, plan_query, Column, Numbers};
     use wcol_data::catalog::PhysicalType;
@@ -363,14 +363,16 @@ mod tests {
         dictionary: Option<u64>,
         fewest_rows: u64,
     ) -> Option<FingerprintQuery> {
-        planned_reading(sql, dictionary, fewest_rows).unwrap()
+        planned_reading(sql, dictionary, fewest_rows, 40).unwrap()
     }
 
-    /// [`query_reading`], or why `sql` cannot be planned over the table.
+    /// [`query_reading`], or why `sql` cannot be planned over the table, whose footer gives `URL`
+    /// `last_rows` rows of its last row group's 40.
     fn planned_reading(
         sql: &str,
         dictionary: Option<u64>,
         fewest_rows: u64,
+        last_rows: u64,
     ) -> WcolResult<Option<FingerprintQuery>> {
         let columns = [
             ("ClientIP", ColumnKind::Number, PhysicalType::Int32),
@@ -406,23 +408,20 @@ mod tests {
             dictionary_bytes: None,
             int_range,
         };
-        let row_groups = [(0, 60, (1, 5)), (1, 40, (10, 20))];
+        let row_groups = [(0, [60, 60], (1, 5)), (1, [40, last_rows], (10, 20))];
         let chunks = row_groups.iter().flat_map(|&(row_group, rows, ips)| {
             [
-                chunk(row_group, rows, 0, Some(ips)),
-                chunk(row_group, rows, 1, None),
+                chunk(row_group, rows[0], 0, Some(ips)),
+                chunk(row_group, rows[1], 1, None),
             ]
         });
-        let hits = TableMeta {
-            table: "hits".to_string(),
-            objects: vec![ParquetObject {
-                object_id: "hits.parquet".to_string(),
-                chunks: chunks.collect(),
-                deleted: Vec::new(),
-            }],
+        let hits = ParquetObject {
+            object_id: "hits.parquet".to_string(),
+            chunks: chunks.collect(),
+            deleted: Vec::new(),
         };
         let metadata = ParquetMetadataCatalog {
-            tables: vec![hits],
+            objects: vec![hits],
             leaves: (columns.iter())
                 .zip([None, dictionary])
                 .map(|(column, dictionary_bytes)| LeafStats {
@@ -440,11 +439,14 @@ mod tests {
     /// not taken for a query that is no fingerprint query.
     #[test]
     fn a_table_that_cannot_be_read_fails_the_query() {
-        let sql = "SELECT URL, COUNT(*) AS c FROM other GROUP BY URL ORDER BY c DESC LIMIT 10";
-        let error = planned_reading(sql, None, 0).map(|_| ()).unwrap_err();
+        let sql = "SELECT URL, COUNT(*) AS c FROM hits WHERE ClientIP > 0 GROUP BY URL ORDER BY c DESC LIMIT 10";
+        let error = planned_reading(sql, None, 0, 39).map(|_| ()).unwrap_err();
         assert_eq!(
             (error.class(), error.as_str()),
-            (ErrorClass::BadInput, "unknown table other")
+            (
+                ErrorClass::BadInput,
+                "row group 1 in hits.parquet has conflicting row counts"
+            )
         );
     }
 

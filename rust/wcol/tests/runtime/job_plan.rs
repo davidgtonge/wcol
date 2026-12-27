@@ -16,7 +16,7 @@ use duckdb::duckdb_answers;
 use jobs::{
     any_rows_at_limit, capped_json_body, executors, fixture_path, footer, footer_bytes, for_native,
     hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, native_orders,
-    query, same_answer, table_answer, thread_counts, FileRun,
+    plan, query, request, same_answer, table_answer, thread_counts, FileRun, BATCH_ROWS,
 };
 use wcol::native_job::run_job;
 use wcol_data::error::ErrorClass;
@@ -34,9 +34,7 @@ use wcol_host::run_native::{
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
-use wcol_plan::plan::job_plan::{
-    job_sources, plan_job, plan_next, plan_rows, JobPlan, PlanRequest,
-};
+use wcol_plan::plan::job_plan::{job_sources, plan_next, plan_rows, JobPlan, PlanRequest};
 use wcol_plan::plan::{
     concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TableFile,
     TaskProgram,
@@ -50,6 +48,15 @@ fn fixture() -> Vec<u8> {
 
 fn hits_subset() -> Vec<u8> {
     std::fs::read(hits_subset_path()).expect("committed hits sample")
+}
+
+/// The first graph of `body`'s job over `file`, as many of its `nodes` scans as it has row groups.
+fn spread_job(body: &str, file: &[u8], nodes: u32) -> JobPlan {
+    let request = PlanRequest {
+        min_bytes_per_node: Some(1),
+        ..request(body, &[file], nodes, BATCH_ROWS).unwrap()
+    };
+    plan_next(&request, &[]).unwrap()
 }
 
 /// How many of `plan`'s tasks run a scan program.
@@ -255,11 +262,11 @@ fn export_plan(
     let body = format!(
         r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},{sql}"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":{target_file_bytes}{output}}}{hints}}}"#
     );
-    let body = for_native(&body);
-    let (job, _) = job_sources(&body).unwrap();
-    let footers = [footer(file)];
-    let plan = plan_job(&job, &footers, nodes, 1024, min_bytes_per_node, None);
-    let Ok(JobPlan::Parquet { exec, prefix, .. }) = plan else {
+    let request = PlanRequest {
+        min_bytes_per_node,
+        ..request(&body, &[file], nodes, BATCH_ROWS).unwrap()
+    };
+    let Ok(JobPlan::Parquet { exec, prefix, .. }) = plan_next(&request, &[]) else {
         panic!("expected a parquet plan");
     };
     assert_eq!(prefix, "out/");
@@ -608,11 +615,10 @@ fn dates_and_timestamps_export_as_such_and_other_typed_columns_are_refused() {
         "SELECT MIN(t) AS lo FROM t WHERE i > 2",
         "SELECT uuid FROM t ORDER BY i",
     ] {
-        let body = for_native(&format!(
+        let body = format!(
             r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
-        ));
-        let (job, _) = job_sources(&body).unwrap();
-        let err = plan_job(&job, &[footer(&file)], 2, 1024, None, None)
+        );
+        let err = plan(&body, &[&file], 2, BATCH_ROWS)
             .err()
             .unwrap_or_else(|| panic!("{sql} was planned"));
         let message = err.as_str();
@@ -620,11 +626,8 @@ fn dates_and_timestamps_export_as_such_and_other_typed_columns_are_refused() {
         assert!(message.contains("cannot export"), "{sql}: {message}");
     }
     // A Hive path would hold a DATE's days.
-    let body = for_native(
-        r#"{"sources":{"t":{"bucket":"output","key":"t.parquet"}},"sql":"SELECT i, d FROM t","output":{"format":"parquet","bucket":"output","prefix":"out/","partitionBy":["d"]}}"#,
-    );
-    let (job, _) = job_sources(&body).unwrap();
-    let err = plan_job(&job, &[footer(&file)], 2, 1024, None, None).err();
+    let body = r#"{"sources":{"t":{"bucket":"output","key":"t.parquet"}},"sql":"SELECT i, d FROM t","output":{"format":"parquet","bucket":"output","prefix":"out/","partitionBy":["d"]}}"#;
+    let err = plan(body, &[&file], 2, BATCH_ROWS).err();
     assert!(err.is_some_and(|err| err.as_str().contains("partitionBy d is a DATE")));
 }
 
@@ -669,11 +672,12 @@ fn a_single_file_exports_shards_join_with_their_dictionaries() {
 fn distinct_group_job_plans_hash_reducers() {
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(DISTINCT p) AS c FROM t GROUP BY d","output":{"format":"json"},"hashReducers":2,"groupSpill":true}"#;
-    let body = &for_native(body);
-    let (job, _) = job_sources(body).unwrap();
-    let footers = vec![footer(&file)];
-    let JobPlan::Json { exec, .. } = plan_job(&job, &footers, 2, 1024, Some(1), Some(2)).unwrap()
-    else {
+    let request = PlanRequest {
+        min_bytes_per_node: Some(1),
+        hash_reducers: Some(2),
+        ..request(body, &[&file], 2, BATCH_ROWS).unwrap()
+    };
+    let JobPlan::Json { exec, .. } = plan_next(&request, &[]).unwrap() else {
         panic!("expected json");
     };
     let ExecutionPlan::Graph { tasks, .. } = exec else {
@@ -2325,14 +2329,12 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
         let body = format!(
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
         );
-        let body = for_native(&body);
-        let (job, _) = job_sources(&body).unwrap();
         let JobPlan::Json {
             exec,
             columns,
             row_cap,
             ..
-        } = plan_job(&job, &[footer(&file)], 3, 1024, Some(1), None).unwrap()
+        } = spread_job(&body, &file, 3)
         else {
             panic!("expected json");
         };
@@ -2367,11 +2369,7 @@ fn run_native_fails_a_graph_missing_a_producer() {
     let body = format!(
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
     );
-    let body = for_native(&body);
-    let (job, _) = job_sources(&body).unwrap();
-    let JobPlan::Json { mut exec, .. } =
-        plan_job(&job, &[footer(&file)], 3, 1024, Some(1), None).unwrap()
-    else {
+    let JobPlan::Json { mut exec, .. } = spread_job(&body, &file, 3) else {
         panic!("expected json");
     };
     let ExecutionPlan::Graph { tasks, edges, .. } = &mut exec else {
@@ -2411,10 +2409,13 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
     );
     let planned = |body: &str| {
-        let (job, _) = job_sources(body).unwrap();
-        let JobPlan::Json { exec, .. } =
-            plan_job(&job, &[footer(&file)], 3, 1024, Some(1), None).unwrap()
-        else {
+        let host = PlanRequest {
+            // `request`'s is the native host's, whatever `body` says.
+            job: job_sources(body).unwrap().0,
+            min_bytes_per_node: Some(1),
+            ..request(body, &[&file], 3, BATCH_ROWS).unwrap()
+        };
+        let JobPlan::Json { exec, .. } = plan_next(&host, &[]).unwrap() else {
             panic!("expected json");
         };
         exec
@@ -3010,10 +3011,7 @@ fn rows_over_an_empty_dictionary_reach_their_root_and_ranges() {
     let mut every = ordered.map(String::from).to_vec();
     every.sort();
     for nodes in [1, 4] {
-        let body = for_native(&json_body("SELECT s FROM t", ""));
-        let (job, _) = job_sources(&body).unwrap();
-        let plan = plan_job(&job, &[footer(&file)], nodes, 1024, Some(1), None);
-        let plan = plan.unwrap();
+        let plan = spread_job(&json_body("SELECT s FROM t", ""), &file, nodes);
         assert_eq!(scan_programs(&plan), nodes as usize);
         for order in executors() {
             let rows = json_rows(&native_answer(&file, &plan, order), true);
@@ -3421,14 +3419,12 @@ fn run_native_grows_each_table_to_its_share_and_spills_past_it() {
     let body = format!(
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true}}"#
     );
-    let body = for_native(&body);
-    let (job, _) = job_sources(&body).unwrap();
     let JobPlan::Json {
         exec,
         columns,
         row_cap,
         ..
-    } = plan_job(&job, &[footer(&file)], 1, 1024, Some(1), None).unwrap()
+    } = spread_job(&body, &file, 1)
     else {
         panic!("expected json");
     };
@@ -3508,14 +3504,12 @@ fn run_native_reads_long_spill_runs_back() {
     let body = format!(
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":1048576}}"#
     );
-    let body = for_native(&body);
-    let (job, _) = job_sources(&body).unwrap();
     let JobPlan::Json {
         exec,
         columns,
         row_cap,
         ..
-    } = plan_job(&job, &[footer(&file)], 1, 1024, Some(1), None).unwrap()
+    } = spread_job(&body, &file, 1)
     else {
         panic!("expected json");
     };

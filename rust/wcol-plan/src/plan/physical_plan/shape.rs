@@ -229,9 +229,8 @@ pub(super) fn metadata_answer(
     }) {
         return Ok(None);
     }
-    let table = find_table(metadata, &plan.table)?;
     let mut rows = 0u64;
-    for object in &table.objects {
+    for object in &metadata.objects {
         let mut seen = BTreeMap::<u32, u64>::new();
         for chunk in &object.chunks {
             seen.entry(chunk.row_group).or_insert(chunk.rows);
@@ -242,10 +241,7 @@ pub(super) fn metadata_answer(
         }
     }
     // A footer's bounds may be a deleted row's.
-    let deletes = table
-        .objects
-        .iter()
-        .any(|object| !object.deleted.is_empty());
+    let deletes = (metadata.objects.iter()).any(|object| !object.deleted.is_empty());
     let rows = i64::try_from(rows).map_err(|_| PlaceError::Overflow)?;
     let mut values = Vec::with_capacity(agg.aggregates.len());
     for aggregate in &agg.aggregates {
@@ -257,7 +253,7 @@ pub(super) fn metadata_answer(
                         .leaf(column)
                         .is_some_and(|leaf| integer(&leaf.physical)) =>
             {
-                match (kind, table_int_range(table, column)) {
+                match (kind, table_int_range(&metadata.objects, column)) {
                     (_, None) => return Ok(None),
                     (AggKind::Min, Some((min, _))) => min,
                     (_, Some((_, max))) => max,
@@ -271,9 +267,8 @@ pub(super) fn metadata_answer(
 }
 
 /// `column`'s integer `(min, max)` over the whole table, when every chunk of it has bounds.
-fn table_int_range(table: &TableMeta, column: u32) -> Option<(i64, i64)> {
-    let mut chunks = table
-        .objects
+fn table_int_range(objects: &[ParquetObject], column: u32) -> Option<(i64, i64)> {
+    let mut chunks = objects
         .iter()
         .flat_map(|object| &object.chunks)
         .filter(|chunk| chunk.column == column)

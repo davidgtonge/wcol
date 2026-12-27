@@ -1,7 +1,7 @@
 //! Physical plan for locality-aware R2 reads.
 //!
 //! [`lower_to_physical`] is a pure function of the logical plan, cached Parquet
-//! metadata, the node list, and [`PhysicalPlannerConfig`]. It does not read
+//! metadata, the number of nodes, and [`PhysicalPlannerConfig`]. It does not read
 //! files, open the network, or inspect coordinator state.
 //!
 //! A row group is the placement unit: columns that a filter or aggregate must
@@ -21,10 +21,7 @@ use wcol_predicate::{Literal, Predicate};
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlaceError {
     EmptyNodes,
-    DuplicateNode,
     BadConfig(BadConfig),
-    UnknownTable(String),
-    DuplicateTable(String),
     DuplicateObject(String),
     MissingColumn {
         table: String,
@@ -59,10 +56,7 @@ impl fmt::Display for PlaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyNodes => f.write_str("physical planning needs at least one node"),
-            Self::DuplicateNode => f.write_str("node ids must be unique"),
             Self::BadConfig(what) => write!(f, "planner config: {what}"),
-            Self::UnknownTable(what) => write!(f, "unknown table {what}"),
-            Self::DuplicateTable(what) => write!(f, "duplicate table {what}"),
             Self::DuplicateObject(what) => write!(f, "duplicate object id {what}"),
             Self::MissingColumn {
                 table,
@@ -219,10 +213,11 @@ pub struct Fetch {
     pub row_groups: Vec<u32>,
 }
 
+/// `logical` placed on nodes `0..nodes`, over the table whose footers `metadata` is of.
 pub fn lower_to_physical(
     logical: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
-    nodes: &[NodeId],
+    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<WcolPhysicalPlan, PlaceError> {
     check_placed(logical, nodes, config)?;
@@ -258,7 +253,7 @@ pub fn lower_splits(
     logical: &WcolLogicalPlan,
     splits: impl Iterator<Item = (u64, u64)>,
     metadata: &ParquetMetadataCatalog,
-    nodes: &[NodeId],
+    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<ScanPlan, PlaceError> {
     check_placed(logical, nodes, config)?;
@@ -277,12 +272,12 @@ pub fn lower_splits(
     place_units(logical, units, &metadata, nodes, config)
 }
 
-/// The nodes of `nodes` that may read a CSV file's splits for `logical`: one if it [`ends_early`].
+/// How many of `nodes` may read a CSV file's splits for `logical`: one if it [`ends_early`].
 #[cfg(feature = "csv")]
-pub fn split_nodes<'a>(logical: &WcolLogicalPlan, nodes: &'a [NodeId]) -> &'a [NodeId] {
-    match (ends_early(logical), nodes) {
-        (true, [first, ..]) => std::slice::from_ref(first),
-        _ => nodes,
+pub fn split_nodes(logical: &WcolLogicalPlan, nodes: u32) -> u32 {
+    match ends_early(logical) {
+        true => nodes.min(1),
+        false => nodes,
     }
 }
 
@@ -299,21 +294,16 @@ fn ends_early(logical: &WcolLogicalPlan) -> bool {
     matches!(kept, wcol_exec::tasks::scan::program::Keep::Any(_))
 }
 
-/// Whether `logical` can be placed on `nodes` at all.
+/// Whether `logical` can be placed on `nodes` nodes at all.
 fn check_placed(
     logical: &WcolLogicalPlan,
-    nodes: &[NodeId],
+    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<(), PlaceError> {
-    if nodes.is_empty() {
+    if nodes == 0 {
         return Err(PlaceError::EmptyNodes);
     }
     config.validate()?;
-    let mut seen = nodes.to_vec();
-    seen.sort();
-    if seen.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(PlaceError::DuplicateNode);
-    }
     check(logical)
 }
 
@@ -323,26 +313,25 @@ fn place_units(
     logical: &WcolLogicalPlan,
     mut units: Vec<Unit>,
     metadata: &ParquetMetadataCatalog,
-    nodes: &[NodeId],
+    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<ScanPlan, PlaceError> {
     let planned_bytes = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.weight));
-    let cap = (nodes.len() as u32).min(config.max_nodes).max(1);
+    let cap = nodes.min(config.max_nodes).max(1);
     let mut capped = config.clone();
     capped.max_nodes = cap;
     // An object gets a node of its own while there are enough: the scans of one object balance
     // at run time, which those of several do not.
     let objects = object_count(&units).min(cap as usize);
     let count = (planned_node_slots(planned_bytes, &capped) as usize).max(objects);
-    let placed: Vec<NodeId> = nodes.iter().copied().take(count).collect();
-    let nodes = placed.as_slice();
+    let nodes = count.min(nodes as usize);
     place(&mut units, nodes);
 
     let source_rows = rows_of(&units);
     let (shape, estimated_group_bytes) =
-        shape_after(logical, nodes.len(), source_rows, config, metadata)?;
+        shape_after(logical, nodes, source_rows, config, metadata)?;
     Ok(ScanPlan {
         shape,
         scans: scans_by_node(units)?,

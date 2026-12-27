@@ -2,6 +2,7 @@
 //! resume block.
 
 use wcol_predicate::mask;
+use wcol_predicate::text::{LikeMatcher, TextPred};
 
 use crate::page::DataPage;
 use crate::predicate;
@@ -85,12 +86,10 @@ pub fn consume_plain_bytes(
     bytes: &[u8],
     present: &mut [u8],
     mask: Mask<'_>,
-    preds: &[wcol_predicate::CompiledPredicate],
+    preds: &[TextPred],
     counters: &mut Counters,
 ) -> Result<usize, Malformed> {
     let (mut selection, row_base) = (mask.selection, mask.row_base);
-    use wcol_predicate::text::{LikeMatcher, TextPred};
-    use wcol_predicate::CompiledPredicate;
     // Counted in a local and added once: a store through `counters` for each value cost the
     // LIKE filter an instruction a row (Q20, +0.3%).
     let mut searched_bytes = 0u64;
@@ -100,7 +99,7 @@ pub fn consume_plain_bytes(
         }
     };
     let read = match preds {
-        [CompiledPredicate::Text(TextPred::Eq(want))] => {
+        [TextPred::Eq(want)] => {
             let want = want.as_ref();
             page.consume_plain_bytes(bytes, present, |row, slice| {
                 searched(slice);
@@ -109,10 +108,10 @@ pub fn consume_plain_bytes(
                 }
             })
         }
-        [CompiledPredicate::Text(TextPred::Like {
+        [TextPred::Like {
             matcher: LikeMatcher::Contains(finder),
             negated,
-        })] => {
+        }] => {
             let negated = *negated;
             page.consume_plain_bytes(bytes, present, |row, slice| {
                 searched(slice);

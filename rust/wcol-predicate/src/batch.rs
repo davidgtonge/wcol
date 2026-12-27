@@ -299,11 +299,19 @@ pub fn retain_text_by(
         }
         let id = ids[row] as usize;
         if table[id] == 0xFF {
-            table[id] = u8::from(test(entries.bytes(id).unwrap_or_default()));
+            table[id] = first_tested(entries.bytes(id), &mut test);
         }
         table[id] != 0
     });
     Ok(())
+}
+
+/// Whether a dictionary's `text` passes `test`. Its own function, as a row seldom comes to it:
+/// inlined, it would have the loop over the rows call its body for each.
+#[cold]
+#[inline(never)]
+fn first_tested(text: Option<&[u8]>, test: &mut impl FnMut(&[u8]) -> bool) -> u8 {
+    u8::from(test(text.unwrap_or_default()))
 }
 
 #[cfg(test)]

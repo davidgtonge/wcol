@@ -23,6 +23,18 @@ pub enum TextList {
     Set(FxHashSet<Arc<[u8]>>),
 }
 
+impl TextList {
+    /// Not inlined: its hash would have [`test_bytes`] save its registers for every text it
+    /// tests, whatever the test.
+    #[inline(never)]
+    fn holds(&self, text: &[u8]) -> bool {
+        match self {
+            Self::Small(texts) => texts.iter().any(|listed| listed.as_ref() == text),
+            Self::Set(texts) => texts.contains(text),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum LikeMatcher {
     /// Only `%`: every non-null value.
@@ -146,21 +158,8 @@ pub fn test_bytes(pred: &TextPred, slice: &[u8]) -> bool {
         TextPred::Never => false,
         TextPred::Eq(want) => slice == want.as_ref(),
         TextPred::Ne(want) => slice != want.as_ref(),
-        TextPred::In { list, negated } => {
-            let listed = match list {
-                TextList::Small(values) => values.iter().any(|v| v.as_ref() == slice),
-                TextList::Set(values) => values.contains(slice),
-            };
-            listed != *negated
-        }
-        TextPred::Like { matcher, negated } => {
-            let hit = like_match(matcher, slice);
-            if *negated {
-                !hit
-            } else {
-                hit
-            }
-        }
+        TextPred::In { list, negated } => list.holds(slice) != *negated,
+        TextPred::Like { matcher, negated } => like_match(matcher, slice) != *negated,
     }
 }
 

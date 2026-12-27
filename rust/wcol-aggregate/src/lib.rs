@@ -276,9 +276,8 @@ struct Common {
     input: Input,
     resident: Resident,
     spills: spill::Spills,
-    /// The groups the output may still take: what a cut to any keeps ([`Cut::Any`]), less those
-    /// sent; else no bound.
-    owed: usize,
+    /// The groups a cut to any may still output ([`Cut::Any`]); `None` when nothing bounds them.
+    owed: Option<usize>,
     folded: Folded,
     decoded: Decoded,
     scratch: Scratch,
@@ -647,7 +646,7 @@ impl Reducer {
             },
             resident,
             spills: spill::Spills::new(s)?,
-            owed: dims.any.unwrap_or(usize::MAX),
+            owed: dims.any,
             folded: Folded {
                 group: Group::new(dims.folded_key, s)?,
                 key_len: None,

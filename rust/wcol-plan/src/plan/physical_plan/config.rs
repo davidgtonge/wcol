@@ -26,6 +26,9 @@ pub struct PhysicalPlannerConfig {
     /// Output ordinals for `partitionBy`, in request order. Empty means one file
     /// per node. Non-empty is allowed only when every node already emits final
     /// rows. Aggregates, global `ORDER BY`, and `LIMIT` are rejected.
+    ///
+    /// Not part of `sink`, which is also what a shape's root writes to: a root never splits its
+    /// files by a column, and would then have a list that no graph runs.
     pub partition_columns: Vec<u32>,
     /// Floor for `clamp(ceil(planned_bytes / min_bytes_per_node), 1, max_nodes)`.
     /// `1` keeps a caller-supplied slot list fully used. The coordinator Wasm
@@ -357,7 +360,7 @@ pub const MAX_SIDE_SCANS: u32 = MAX_SCANS / 2;
 /// Estimated group state the gather plan may hold in one place. There every scan aggregates
 /// its own rows and the coordinator merges the partials, so only partial rows cross the
 /// network; a hash exchange ships every source row to reducers. Below this the merge is
-/// cheaper even above one reducer's `target_group_bytes`: full-hits RegionID (a footer bound
+/// cheaper even above one reducer's target: full-hits RegionID (a footer bound
 /// of 131K groups) ran in 2.6–3.5s gathered against 4.0–4.4s through 16 reducers. The
 /// estimate charges 384 bytes a group; the merge has no run-time budget to trip.
 pub const GATHER_GROUP_BYTES: u64 = 64 * 1024 * 1024;

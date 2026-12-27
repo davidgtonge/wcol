@@ -252,7 +252,7 @@ impl Scanner {
             .ok_or(Error::Config(Setting::Fusion))?;
         (0..n)
             .map(|slot| {
-                let own = (compiled.iter()).filter(|filter| filter.column() as usize == slot);
+                let own = (compiled.iter()).filter(|filter| filter.column as usize == slot);
                 ColumnPreds::of(own.map(|filter| filter.pred.clone()))
             })
             .collect::<Option<_>>()

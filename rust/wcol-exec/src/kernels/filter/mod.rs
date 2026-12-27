@@ -5,15 +5,15 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::WcolResult;
 use wcol_data::mask::{clear_tail, is_zero, words_for};
 use wcol_data::WcolBatch;
-use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate, Tested};
+use wcol_predicate::{ColumnMeta, Conjunction, Predicate, Tested, FILTER_BYTES};
 
 use crate::kernels::compute::{Regex, REGEX_BYTES};
 
 /// `WHERE` predicates, which clear the rows they do not hold on in their caller's mask.
 pub(crate) struct BatchFilter {
-    filters: Vec<Filter>,
-    scratch: Vec<DictScratch>,
-    /// Each OR among the predicates, run after `filters`.
+    /// The predicates on one column each, but for the regular expressions.
+    each: Conjunction,
+    /// Each OR among the predicates, run after `each`.
     any: Vec<Or>,
     /// Each regular expression among them, run last: they cost the most a row.
     matching: Vec<Matching>,
@@ -89,8 +89,7 @@ impl BatchFilter {
             .filter(|p| !matches!(p, Predicate::Or(_) | Predicate::Regex { .. }));
         Ok(
             wcol_predicate::compile(tests, &columns).map(|filters| Self {
-                scratch: wcol_predicate::scratch_for(&filters),
-                filters,
+                each: Conjunction::new(filters),
                 any,
                 matching,
             }),
@@ -120,15 +119,13 @@ impl BatchFilter {
                     }
                     _ => entries,
                 };
-                bytes
-                    .saturating_add(held)
-                    .saturating_add(size_of::<Filter>() + size_of::<DictScratch>())
+                bytes.saturating_add(held).saturating_add(FILTER_BYTES)
             })
     }
 
     /// Clear the rows of `mask`, words over `batch`'s rows, that not every predicate holds on.
     pub(crate) fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> WcolResult<()> {
-        wcol_predicate::evaluate_conjunction(&self.filters, &mut self.scratch, batch, mask)?;
+        self.each.retain(batch, mask)?;
         for or in &mut self.any {
             or.retain(batch, mask)?;
         }

@@ -76,7 +76,7 @@ const USES: readonly Use[] = [
   {
     what: "Arrow tables and answers",
     why: "Arrow's own interface between libraries is C: addresses of a table's columns, and a function that frees them. Only the Python package uses this, and Rust programs that ask for Arrow",
-    files: ["wcol/src/arrow_c.rs", "wcol/src/arrow_c/reader.rs", "wcol/src/arrow_c/table.rs", "wcol-arrow/src/lib.rs"],
+    files: ["wcol/src/arrow_c.rs", "wcol/src/arrow_c/reader.rs", "wcol/src/arrow_c/table.rs", "wcol/src/arrow_c/writer.rs", "wcol-arrow/src/lib.rs"],
   },
   {
     what: "Temporary files",

@@ -114,11 +114,11 @@ impl Selection {
             return None;
         }
         let (mut word, last_word) = (first >> 5, (to - 1) >> 5);
-        while word < last_word {
-            let ahead = &words[word + 1..(word + 1 + GAP_WORDS).min(last_word + 1)];
-            match ahead.iter().position(|&w| w != 0) {
-                Some(at) => word += 1 + at,
-                None => break,
+        for (ahead, &kept) in words[..=last_word].iter().enumerate().skip(word + 1) {
+            match kept {
+                0 if ahead - word == GAP_WORDS => break,
+                0 => {}
+                _ => word = ahead,
             }
         }
         // `first` is selected and below `end`, so the walk back stops at or after it.
@@ -145,7 +145,10 @@ fn clear(words: &mut [u32], rows: Range<usize>) {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::{Selection, GAP_WORDS};
+    use crate::testing::Rng;
 
     /// A selection of `rows` rows that keeps only `kept`.
     fn keeping(rows: usize, kept: &[usize]) -> Selection {
@@ -200,5 +203,70 @@ mod tests {
         assert_eq!(selection.run(32, third), Some(second..second + 1));
         assert_eq!(selection.run(32, second), None);
         assert_eq!(selection.run(1, 31), None);
+    }
+
+    /// [`Selection::run`] as it is defined, a row at a time.
+    fn run_by_rows(selection: &Selection, from: usize, to: usize) -> Option<Range<usize>> {
+        let kept = |&row: &usize| selection.words[row >> 5] >> (row & 31) & 1 == 1;
+        let mut kept = (from..to).filter(kept);
+        let first = kept.next()?;
+        // Words between the last row's and the next one's keep none.
+        let near = |last: usize, row: usize| (row >> 5) - (last >> 5) <= GAP_WORDS;
+        let last = kept.try_fold(first, |last, row| match near(last, row) {
+            true => Ok(row),
+            false => Err(last),
+        });
+        Some(first..last.unwrap_or_else(|last| last) + 1)
+    }
+
+    #[test]
+    fn runs_are_as_defined_from_and_to_anywhere_in_a_word() {
+        let mut rng = Rng(31);
+        let (mut runs, mut cut) = (0, [0; 2]);
+        for _ in 0..20_000 {
+            // Stretches of words that keep all, some or none of their rows, those that keep none
+            // about as long as a gap that ends a run.
+            let mut words = Vec::new();
+            while words.len() < 4 * GAP_WORDS {
+                match rng.below(3) {
+                    0 => words.push(u32::MAX),
+                    1 => words.push(rng.below(1 << 32) as u32 & rng.below(1 << 32) as u32),
+                    _ => {
+                        let gap = GAP_WORDS - 1 + rng.below(3) as usize;
+                        words.resize(words.len() + gap, 0);
+                    }
+                }
+            }
+            let rows = 32 * words.len();
+            let mut selection = Selection::all(rows);
+            selection.words = words;
+            // On a word's edge, or beside it, or anywhere.
+            let mut place = || match rng.below(2) {
+                0 => (32 * rng.below(rows as u64 / 32) as usize + rng.below(3) as usize)
+                    .saturating_sub(1),
+                _ => rng.below(rows as u64 + 1) as usize,
+            };
+            let (a, b) = (place(), place());
+            let (from, to) = (a.min(b), a.max(b));
+            let run = selection.run(from, to);
+            let words = &selection.words;
+            assert_eq!(
+                run,
+                run_by_rows(&selection, from, to),
+                "{from}..{to} of {words:x?}"
+            );
+            let Some(run) = run else { continue };
+            runs += 1;
+            // The words that keep none before the next run, if there is one.
+            if let Some(next) = selection.run(run.end, to) {
+                let gap = (next.start >> 5) - ((run.end - 1) >> 5) - 1;
+                assert!(gap >= GAP_WORDS, "cut at a gap of {gap}");
+                cut[usize::from(gap > GAP_WORDS)] += 1;
+            }
+        }
+        assert!(
+            runs > 10_000 && cut.iter().all(|&n| n > 500),
+            "{runs} runs, {cut:?} cut"
+        );
     }
 }

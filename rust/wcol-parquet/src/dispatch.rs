@@ -11,13 +11,13 @@ use crate::selection::Selection;
 use crate::Counters;
 use crate::Malformed;
 
-/// Where a fused kernel marks the rows it reads: the batch's selection, when a filter is running,
-/// and the batch's row that the first row read is.
+/// Where a fused kernel marks the rows it reads: the batch's selection, and the batch's row that
+/// the first row read is.
 // Two words, so it is passed as the two arguments it replaces, and the kernels take it apart
 // before their loops. One struct of everything the kernels share, read through `&mut self`,
 // cost the PLAIN byte-array filter 10 instructions a row (Q20, +1.6%).
 pub struct Mask<'a> {
-    pub selection: Option<&'a mut Selection>,
+    pub selection: &'a mut Selection,
     pub row_base: usize,
 }
 
@@ -31,11 +31,9 @@ pub fn consume_plain_ints<const W: usize>(
     pass: impl Fn([u8; W]) -> bool,
     counters: &mut Counters,
 ) -> Result<usize, Malformed> {
-    let (mut selection, row_base) = (mask.selection, mask.row_base);
+    let (selection, row_base) = (mask.selection, mask.row_base);
     let read = page.consume_plain_ints(bytes, present, pass, |row, passed, rows| {
-        if let Some(selection) = selection.as_mut() {
-            mask::and_bits(&mut selection.words, row_base + row, passed, rows);
-        }
+        mask::and_bits(&mut selection.words, row_base + row, passed, rows);
     })?;
     counters.plain_simd_rows += read as u64;
     Ok(read)
@@ -51,32 +49,26 @@ pub fn consume_dict(
     accept: &[u8],
     counters: &mut Counters,
 ) -> Result<usize, Malformed> {
-    let (mut selection, row_base) = (mask.selection, mask.row_base);
+    let (selection, row_base) = (mask.selection, mask.row_base);
     let mut scratch = [0u32; 32];
     page.consume_dict(bytes, present, &mut scratch, |op| match op {
         crate::page::DictEmit::Run { row, id, count } => {
             let pass = accept.get(id as usize).copied().unwrap_or(0) != 0;
-            if let Some(selection) = selection.as_mut() {
-                predicate::and_dict_run(selection, row_base + row, count, pass);
-            }
+            predicate::and_dict_run(selection, row_base + row, count, pass);
             if let Some(out) = ids.as_mut() {
                 out[row..row + count as usize].fill(id);
             }
             counters.rle_run_rows += u64::from(count);
         }
         crate::page::DictEmit::Block { row, ids: block } => {
-            if let Some(selection) = selection.as_mut() {
-                predicate::and_dict_ids(selection, row_base + row, block, accept);
-            }
+            predicate::and_dict_ids(selection, row_base + row, block, accept);
             if let Some(out) = ids.as_mut() {
                 out[row..row + block.len()].copy_from_slice(block);
             }
             counters.dict_id_rows += block.len() as u64;
         }
         crate::page::DictEmit::Null { row } => {
-            if let Some(selection) = selection.as_mut() {
-                selection.retain(row_base + row, false);
-            }
+            selection.retain(row_base + row, false);
         }
     })
 }
@@ -126,7 +118,7 @@ fn retain_texts(
     passes: impl Fn(&[u8]) -> bool,
 ) -> Result<usize, Malformed> {
     let row_base = mask.row_base;
-    let words = mask.selection.map_or(&mut [][..], |s| &mut s.words[..]);
+    let words = &mut mask.selection.words[..];
     // Counted in a local and added once: a store through `counters` for each value cost the
     // LIKE filter an instruction a row (Q20, +0.3%).
     let mut searched = 0;
@@ -157,7 +149,7 @@ mod tests {
                 &bytes,
                 &mut present,
                 Mask {
-                    selection: Some(&mut mask),
+                    selection: &mut mask,
                     row_base: start,
                 },
                 |v| (30..=64).contains(&i32::from_le_bytes(v)),

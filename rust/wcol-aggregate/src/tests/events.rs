@@ -93,10 +93,8 @@ fn rest(r: &Reducer) -> Rest {
         }
         Phase::Folding { growth, .. } => Rest::Folding(of(growth)),
         Phase::Sending { .. } => Rest::Sending,
-        Phase::Closing => match r.common.input.passed_rows {
-            Some(_) => Rest::ClosingUnsent,
-            None => Rest::Closing,
-        },
+        Phase::Closing(Last::PassedRows) => Rest::ClosingUnsent,
+        Phase::Closing(Last::End) => Rest::Closing,
         Phase::Finished => Rest::Finished,
         Phase::Failed(_) => Rest::Failed,
     }

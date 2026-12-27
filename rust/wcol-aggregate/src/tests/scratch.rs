@@ -46,7 +46,13 @@ fn scribble(r: &mut Reducer) {
         words.fill(0xA5A5_A5A5_A5A5_A5A5);
     }
     if !decoded.waiting() {
-        decoded.staging().fill(0xA5A5_A5A5_A5A5_A5A5);
+        // A slice of garbage, every row of it applied.
+        decoded.begin();
+        let (rows, out) = decoded.take(usize::MAX);
+        out.key_offsets.fill(u32::MAX);
+        out.hashes.fill(0xA5A5_A5A5_A5A5_A5A5);
+        out.states.fill(0xA5A5_A5A5_A5A5_A5A5);
+        decoded.applied(rows.len());
     }
     let (writes, reads) = match &r.phase {
         Phase::Spilling { then, .. } => (true, matches!(then, Then::Rebuild { .. })),

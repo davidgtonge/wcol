@@ -2,7 +2,9 @@
 //! test, and by no release build.
 
 use crate::spill::{self, Parts};
-use crate::{At, Common, Event, Phase, RebuildWait, Receiving, Reducer, Source, SpillWait, Then};
+use crate::{
+    At, Common, Event, Last, Phase, RebuildWait, Receiving, Reducer, Source, SpillWait, Then,
+};
 
 /// What the event of a step grants: read before it.
 pub(crate) struct Before {
@@ -66,13 +68,13 @@ pub(crate) fn after(r: &Reducer, before: Before) {
         Phase::Folding { source, .. } => {
             assert!(unsent || !matches!(source, Source::Streams), "{over}");
         }
-        Phase::Closing | Phase::Finished => {
+        Phase::Closing(_) | Phase::Finished => {
             assert!(c.resident.table.is_empty(), "groups left unsent");
             assert!(c.folded.key_len.is_none(), "a folded group left unsent");
             let read = c.owed == 0 || !spill::unread(&c.spills);
             assert!(read, "partitions left unread");
-            let closing = matches!(r.phase, Phase::Closing);
-            assert!(closing || !unsent, "passed rows left unsent");
+            let sends = matches!(r.phase, Phase::Closing(Last::PassedRows));
+            assert_eq!(sends, unsent, "passed rows sent twice, or not at all");
         }
         Phase::Rebuilding { .. } | Phase::Sending { .. } => {}
     }
@@ -94,7 +96,7 @@ fn rows_wait(phase: &Phase) -> bool {
         Phase::Spilling { then, .. } => matches!(then, Then::Receive { .. } | Then::Rebuild { .. }),
         Phase::Folding { .. }
         | Phase::Sending { .. }
-        | Phase::Closing
+        | Phase::Closing(_)
         | Phase::Finished
         | Phase::Failed(_) => false,
     }

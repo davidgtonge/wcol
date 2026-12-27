@@ -12,7 +12,7 @@
 //! | `Spilling` | a write, a seal, room for blocks | as its [`Then`] says: `Receiving`, `Rebuilding` or *N* |
 //! | `Folding` | a growth | `Folding`, for what else it is short of; `Sending`; `Spilling`, when it is refused |
 //! | `Sending` | an output | `Sending`, the next frame; *N* after the last |
-//! | `Closing` | an output: the empty partial, or the End frame | `Closing`, `Finished` |
+//! | `Closing` | an output: the [`Last`] frames, an empty partial or End | `Closing`, `Finished` |
 //! | `Finished`, `Failed` | nothing | nothing |
 //!
 //! - *E*, a source's end ([`end_fill`]). If it spilled: `Spilling` the groups left, or *N* with
@@ -35,9 +35,9 @@ use crate::spill::{Fold, Parts, Rebuild, Rebuilt, Split, Target};
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES};
 use crate::table::{upsert, Batch, Consumed, Find, GroupTable, Short, TableRows};
 use crate::{
-    bypass, frame, pack, schema, spill, Action, At, Charge, Common, Error, Event, Input, Meter, Op,
-    OutputFrame, Partial, PendingFrame, Phase, RebuildWait, Receiving, ReduceStats, Reducer, Room,
-    Scratch, Setup, Source, Spill, SpillWait, Then,
+    bypass, frame, pack, schema, spill, Action, At, Charge, Common, Error, Event, Input, Last,
+    Meter, Op, OutputFrame, Partial, PendingFrame, Phase, RebuildWait, Receiving, ReduceStats,
+    Reducer, Room, Scratch, Setup, Source, Spill, SpillWait, Then,
 };
 
 /// Lend `stream` the host's next `len` bytes, from `origin`, at the start of `buf`, then step
@@ -166,7 +166,7 @@ fn run(r: &mut Reducer) -> Result<Option<Phase>, Error> {
         Phase::Spilling { .. }
         | Phase::Folding { .. }
         | Phase::Sending { .. }
-        | Phase::Closing
+        | Phase::Closing(_)
         | Phase::Finished
         | Phase::Failed(_) => Ok(None),
     }
@@ -234,11 +234,12 @@ fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error>
             c.input.passed_rows = None;
             send(c, *next + sent.groups).map(Some)
         }
-        (Phase::Closing, Answer::Done) => Ok(Some(match c.input.passed_rows.take() {
-            Some(_) => close(c),
-            None => Phase::Finished,
-        })),
-        (Phase::Sending { .. } | Phase::Closing, Answer::Refused) => Err(Error::Io(op)),
+        (Phase::Closing(Last::PassedRows), Answer::Done) => {
+            c.input.passed_rows = None;
+            Ok(Some(close(c)))
+        }
+        (Phase::Closing(Last::End), Answer::Done) => Ok(Some(Phase::Finished)),
+        (Phase::Sending { .. } | Phase::Closing(_), Answer::Refused) => Err(Error::Io(op)),
         (Phase::Finished | Phase::Failed(_), _) => Ok(None),
     }
 }
@@ -282,13 +283,11 @@ fn action(r: &mut Reducer) -> Action<'_> {
         }
         Phase::Folding { growth, .. } => return grow(op, growth),
         &Phase::Sending { next, sent } => (sent.bytes, Some(partial(c, next..next + sent.groups))),
-        Phase::Closing => match c.input.passed_rows {
-            Some(_) => {
-                let empty = frame::bytes(c.setup.config.written(), 0, 0, 0);
-                (HEADER_BYTES + empty, Some(partial(c, 0..0)))
-            }
-            None => (HEADER_BYTES, None),
-        },
+        Phase::Closing(Last::PassedRows) => {
+            let empty = frame::bytes(c.setup.config.written(), 0, 0, 0);
+            (HEADER_BYTES + empty, Some(partial(c, 0..0)))
+        }
+        Phase::Closing(Last::End) => (HEADER_BYTES, None),
         Phase::Finished => return Action::Finished,
         Phase::Failed(error) => return Action::Failed(*error),
     };
@@ -526,10 +525,13 @@ fn send(c: &mut Common, next: usize) -> Result<Phase, Error> {
     }
 }
 
-/// Send the End frame, or the empty partial before it.
+/// Send the End frame, after an empty partial if no frame has carried the passed rows.
 fn close(c: &mut Common) -> Phase {
     c.meter.charge(Charge::Output);
-    Phase::Closing
+    Phase::Closing(match c.input.passed_rows {
+        Some(_) => Last::PassedRows,
+        None => Last::End,
+    })
 }
 
 /// Why receiving stopped taking the streams' rows.

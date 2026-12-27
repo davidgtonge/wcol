@@ -422,11 +422,18 @@ enum Phase {
         next: usize,
         sent: Sent,
     },
-    /// Sending the End frame, after an empty partial if no frame has carried the passed rows
-    /// ([`Input::passed_rows`]).
-    Closing,
+    /// Sending a last frame, every group being sent.
+    Closing(Last),
     Finished,
     Failed(Error),
+}
+
+/// A frame of no groups that ends the output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// An empty partial, to carry the passed rows ([`Input::passed_rows`]): no frame has.
+    PassedRows,
+    End,
 }
 
 #[derive(Clone, Copy)]

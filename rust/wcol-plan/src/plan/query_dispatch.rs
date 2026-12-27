@@ -26,8 +26,9 @@ use crate::plan::result::{
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
-    arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Dialect,
-    Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql, TableShape, Written,
+    arrange, break_ties_at_limit, check_names, inline, parse_query, plan_lowered, unnest, Column,
+    Dialect, Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql, TableShape,
+    Written,
 };
 use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::PhysicalType;
@@ -291,6 +292,7 @@ pub(crate) fn parse_arranged<'s>(
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
     let mut written = parse_query(sql.text)?;
+    check_names(sql.text)?;
     match sql.dialect {
         Dialect::DuckDb => {}
         #[cfg(feature = "trino")]
@@ -583,6 +585,35 @@ fn footer_rows(values: &[i64], computed: &[GroupValue], rows: usize) -> WcolResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It would read what a rewrite holds under that name. Another of `#` is a query's to write.
+    #[test]
+    fn a_name_the_rewrites_make_up_is_refused_in_a_query() {
+        let parsed = |sql: &str| {
+            let sql = Sql {
+                text: sql,
+                dialect: Dialect::DuckDb,
+            };
+            parse_arranged(sql, &[], &Names::default()).map(drop)
+        };
+        for name in [
+            "#0", "#k0", "#K12", "#s1.2", "#side", "#between", "#high", "#v",
+        ] {
+            for sql in [
+                format!("SELECT a AS \"{name}\" FROM t"),
+                format!("SELECT a FROM t \"{name}\""),
+                format!("WITH \"{name}\" AS (SELECT a FROM t) SELECT 1 FROM t"),
+                format!("SELECT MAX(a) FROM t HAVING \"{name}\"(MAX(a), 1, 2) > 0"),
+            ] {
+                let refused = parsed(&sql).expect_err(&sql).to_string();
+                assert!(refused.contains("which WCOL gives a column"), "{refused}");
+            }
+        }
+        for name in ["#", "# of rows", "#chrom", "#id 1", "a#1", "k0"] {
+            let sql = format!("SELECT a AS \"{name}\" FROM t");
+            assert!(parsed(&sql).is_ok(), "{sql}");
+        }
+    }
 
     /// As a finaliser classes it: the query's own arithmetic on its table's values.
     #[test]

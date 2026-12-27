@@ -37,8 +37,8 @@ use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
 use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{
-    CrossSlot, FixedReducers, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, Sink,
-    Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH, NATIVE_READS_AHEAD,
+    CrossSlot, FixedReducers, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig,
+    ReadWindow, Sink, Tables, WcolPhysicalPlan,
 };
 #[cfg(feature = "native")]
 use crate::plan::query_dispatch::parse_arranged;
@@ -333,7 +333,7 @@ impl Planned<'_> {
         match self {
             Self::Table(planned, read, _) => {
                 let planned = PlannedQuery::clone(planned);
-                plan_logical_job(planned, read, config.max_nodes, batch_rows, config)
+                plan_logical_job(planned, read, batch_rows, config)
             }
             Self::Join(join) => {
                 let (exec, plan, columns) = join.place(batch_rows, config)?;
@@ -434,7 +434,7 @@ fn next_graph<'s>(
                     ..config.clone()
                 };
                 let (exec, plan, columns) =
-                    plan_logical_job(query.pick, &read, config.max_nodes, batch_rows, config)?;
+                    plan_logical_job(query.pick, &read, batch_rows, config)?;
                 Ok(Next::Groups(exec, columns, plan.estimated_group_bytes()))
             }
             (Some(query), [picked]) => {
@@ -462,6 +462,25 @@ fn next_graph<'s>(
         }
         (None, []) => Ok(whole(derive()?, planned)),
         _ => Err("more step results than the job has steps".into()),
+    }
+}
+
+/// The one graph of `sql` over `file`, the only one of table `table`, with its physical plan and
+/// result columns: planned as a job's is, but by a `config` that no job's body gives, for a test
+/// of what the planner does under it. A query whose nested queries run first has no one graph.
+#[cfg(feature = "test-support")]
+pub fn plan_with(
+    sql: &str,
+    (table, file): (&str, &wcol_parquet::Plan),
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+    let mut sources = Sources::default();
+    let file = TableFile::Parquet(Arc::new(file.clone()));
+    sources.add_own(table, vec![(table.to_string(), file)], None);
+    match next_graph(sql.into(), &mut sources, &[], batch_rows, config, None)? {
+        Next::Query(planned) => planned.place(batch_rows, config),
+        _ => Err("the query has no one graph over the table".into()),
     }
 }
 
@@ -576,8 +595,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
     // refuse the plan (the coordinator does not know the transport), so nothing runs it there.
     if hints.host == Host::Native {
         config.cross_slot = CrossSlot::Thread;
-        config.fetch_depth = NATIVE_FETCH_DEPTH;
-        config.reads_ahead = Some(NATIVE_READS_AHEAD);
+        config.read_window = ReadWindow::NATIVE;
         // It sizes its reducers' tables when it opens the graph, unless the job fixes their target.
         if hints.target_group_bytes.is_none() {
             config.hash_aggregate.tables = Tables::HostShare;

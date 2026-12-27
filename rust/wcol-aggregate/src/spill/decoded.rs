@@ -5,8 +5,9 @@ use core::ops::Range;
 
 use crate::checked::{filled, mul};
 use crate::frame::RowsOut;
+use crate::state::Dims;
 use crate::table::Batch;
-use crate::{ConfigError, Dims, Error};
+use crate::{ConfigError, Error};
 
 /// A slice of a frame's or a spilled block's rows, copied out of it a slice at a time, their keys
 /// and held states left where they lie. The rows wait here while the table grows or spills to

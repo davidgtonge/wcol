@@ -2,10 +2,9 @@
 //! test, and by no release build.
 
 use crate::spill::{self, Parts};
+use crate::state::{At, Common, Last, Phase, RebuildWait, Receiving, Source, SpillWait, Then};
 use crate::table::Part;
-use crate::{
-    At, Common, Event, Last, Phase, RebuildWait, Receiving, Reducer, Source, SpillWait, Then,
-};
+use crate::{Event, Reducer};
 
 /// What the event of a step grants: read before it.
 pub(crate) struct Before {

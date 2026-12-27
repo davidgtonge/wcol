@@ -45,7 +45,6 @@ pub use physical_plan::{
     ParquetMetadataCatalog, Partitioning, PhysicalPlannerConfig, ScanPlan, Shape, Sink, Tables,
     WcolPhysicalPlan,
 };
-pub use query_dispatch::{plan_query_graph, plan_query_job, plan_sql, PlannedQuery};
 #[cfg(feature = "native")]
 pub use sql_parser::ResultType;
 pub use table_files::TableFile;

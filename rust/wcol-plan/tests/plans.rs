@@ -6,16 +6,20 @@
 mod plans;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use plans::{
-    export_plan, fixture, full_hits_footer, is_reducer, job, request, scan_programs_in, scan_tasks,
-    ten_picks, BATCH_ROWS,
+    export_plan, fixture, full_hits_footer, is_reducer, job, picks, request, scan_programs_in,
+    scan_tasks, ten_picks, BATCH_ROWS,
 };
 use wcol_data::error::ErrorClass;
-use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage};
+use wcol_exec::program::result_columns::ResultColumn;
+use wcol_plan::plan::job_plan::{
+    plan_next, plan_with, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage,
+};
 #[cfg(feature = "kmeans")]
 use wcol_plan::plan::RootOutputKind;
-use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TaskProgram};
+use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TableFile};
 
 /// An export without SQL reads its table by the name its job gives it, whatever the name.
 #[test]
@@ -100,14 +104,14 @@ fn create_model_plans_its_select_as_a_row_graph() {
 /// Exchange keys of the one hash exchange in `sql`'s plan on the 500k hits subset.
 fn hits_exchange_keys(sql: &str) -> wcol_plan::plan::HashKeys {
     use wcol_plan::plan::{
-        plan_query_job, FixedReducers, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
+        FixedReducers, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
     };
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
-    let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
+    let (_, plan, _) = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
     match plan {
         WcolPhysicalPlan::Scans(ScanPlan {
             shape: Shape::Hash { keys, .. },
@@ -138,13 +142,13 @@ fn distinct_keeps_many_groups_whole_and_spreads_few() {
 /// a scan over the limit is a plan error.
 #[test]
 fn scans_are_sized_at_dispatch_or_refused() {
-    use wcol_plan::plan::{plan_query_job, PhysicalPlannerConfig};
+    use wcol_plan::plan::PhysicalPlannerConfig;
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let scans = |sql: &str| {
-        let (exec, _, _) = plan_query_job(sql, &[("hits", &footer)], 32, 32_768, &config).unwrap();
+        let (exec, _, _) = plan_with(sql, ("hits", &footer), 32_768, &config).unwrap();
         let scans = scan_tasks(&exec);
         scans
             .into_iter()
@@ -182,6 +186,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
                     .iter()
                     .find(|c| c.row_group == group.row_group && c.leaf as usize == leaf)
                     .unwrap();
+                assert_eq!(read.page_ranges, chunk.pages.page_ranges);
                 let fields = (read.uncompressed, read.encodings, read.dictionary_bytes);
                 assert_eq!(
                     fields,
@@ -198,8 +203,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
     assert!(dictionaries > 0, "SearchPhrase's chunks have dictionaries");
     // A scan whose reads and batch outputs alone reach the limit is refused: every column, in
     // batches of 65,536 rows.
-    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let refused = plan_query_job(q23, &[("hits", &footer)], 32, 65_536, &config).unwrap_err();
+    let refused = plan_with(Q23, ("hits", &footer), 65_536, &config).unwrap_err();
     // The scanner's own message and class, led by the node it was sized for.
     let (needs, limit) = (
         "node 0: resource limit: the scanner needs ",
@@ -212,83 +216,73 @@ fn scans_are_sized_at_dispatch_or_refused() {
     assert_eq!(refused.class(), ErrorClass::Refused);
 }
 
+/// `sql`, of `hits`, over `footer`, for the native host on at most 32 scans.
+fn hits_request(sql: &str, footer: &wcol_parquet::Plan) -> PlanRequest {
+    let body = serde_json::json!({
+        "sources": { "hits": { "key": "http://x/hits.parquet" } },
+        "sql": sql,
+        "output": { "format": "json" },
+    });
+    PlanRequest {
+        files: vec![TableFile::Parquet(Arc::new(footer.clone()))],
+        ..request(&body.to_string(), &[&fixture()], 32, 32_768).unwrap()
+    }
+}
+
+const Q23: &str = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+
+/// The graph that picks `request`'s rows by their ids, and the columns it prints; `None` if the
+/// query reads its rows in one pass.
+fn pick_of(request: &PlanRequest) -> Option<(ExecutionPlan, Vec<ResultColumn>)> {
+    match plan_next(request, &[]).unwrap() {
+        JobPlan::Json(Stage::Step, JsonGraph { exec, columns, .. }) => Some((exec, columns)),
+        JobPlan::Json(Stage::Last, _) => None,
+        _ => panic!("a JSON job"),
+    }
+}
+
+/// The graph that reads the rows `picked` of `request`'s pick back, and its columns.
+fn read_back(request: &PlanRequest, picked: &[u8]) -> (ExecutionGraph, Vec<ResultColumn>) {
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec: ExecutionPlan::Graph(graph),
+            columns,
+            ..
+        },
+    ) = plan_next(request, &[picked]).unwrap()
+    else {
+        panic!("a read-back is the job's last graph");
+    };
+    (graph, columns)
+}
+
 /// A wide row top-k is read late when one pass does not fit the scanner whole, and its rows are
 /// read back in small batches.
 #[test]
 fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
-    use wcol_data::RowBatchWcsEgress;
-    use wcol_exec::program::row_id::{row_id, RowPosition};
-    use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read, READ_BACK_BATCH_ROWS};
-    use wcol_plan::plan::{plan_sql, ExecutionPlan, PhysicalPlannerConfig};
+    use wcol_plan::plan::late_rows::READ_BACK_BATCH_ROWS;
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
-    let objects = [("hits", &footer)];
-    let config = PhysicalPlannerConfig::for_coordinator(32);
-    let late = |sql| {
-        let planned = plan_sql(sql, &footer).unwrap();
-        plan_late_pick(&planned, &objects, 0, 32_768, &config).unwrap()
-    };
-    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let row_groups = footer.chunks.iter().map(|chunk| chunk.row_group).max();
+    let row_groups = row_groups.expect("row groups") + 1;
+    assert!(row_groups <= 10, "a pick for each");
     let narrow = "SELECT WatchID, EventTime FROM hits ORDER BY EventTime LIMIT 10";
-    // The scanner cannot hold every column's pages and dictionaries at once.
-    let (_, _, pick) = late(q23).expect("Q23 is read late");
-    assert!(late(narrow).is_none(), "a narrow top-k is one pass");
+    let one_pass = pick_of(&hits_request(narrow, &footer)).is_none();
+    assert!(one_pass, "a narrow top-k is one pass");
 
+    // The scanner cannot hold every column's pages and dictionaries at once.
+    let request = hits_request(Q23, &footer);
+    let (_, columns) = pick_of(&request).expect("Q23 is read late");
     // A pick of a row in every row group: each read-back scan is in small batches.
-    let mut row_groups: Vec<u32> = footer.chunks.iter().map(|c| c.row_group).collect();
-    row_groups.dedup();
-    let ids: Vec<i64> = row_groups
-        .iter()
-        .map(|&row_group| {
-            row_id(RowPosition {
-                source: 0,
-                row_group,
-                row: 0,
-            })
-            .unwrap()
-        })
-        .collect();
-    let rows = ids.len();
-    let ids = wcol_data::OwnedColumn::i64(pick[0].column, ids, vec![1; rows]);
-    let batch = wcol_data::OwnedWcolBatch::of_columns(vec![ids]).unwrap();
-    let mut egress = RowBatchWcsEgress::new();
-    egress.push_batch(batch).unwrap();
-    egress.push_end().unwrap();
-    let picked = egress.drain_to_vec().unwrap();
-    let planned = plan_sql(q23, &footer).unwrap();
-    let (
-        ExecutionPlan::Graph(ExecutionGraph {
-            tasks,
-            root_task_id,
-            ..
-        }),
-        _,
-    ) = plan_late_read(
-        &planned,
-        &objects,
-        0,
-        &picked,
-        32_768,
-        &config,
-        wcol_plan::plan::Sink::ROWS,
-    )
-    .unwrap()
-    else {
-        panic!("a read-back graph");
-    };
-    let scans: Vec<_> = tasks
-        .iter()
-        .filter(|task| task.id != root_task_id)
-        .map(|task| match &task.program {
-            TaskProgram::Scan(scan) => scan,
-            other => panic!("a read-back scan: {other:?}"),
-        })
-        .collect();
+    let picked = picks(&columns, |index| index % row_groups);
+    let exec = ExecutionPlan::Graph(read_back(&request, &picked).0);
+    let scans = scan_tasks(&exec);
     assert!(scans.len() > 1, "column groups");
     assert!(scans
         .iter()
-        .all(|scan| scan.batch_rows == READ_BACK_BATCH_ROWS));
+        .all(|(_, scan)| scan.batch_rows == READ_BACK_BATCH_ROWS));
 }
 
 /// Distinct exchange keys on the full hits footer at the hosted shape (32 scans, 64 reducers).
@@ -296,14 +290,13 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_distinct_exchange_keys() {
     use wcol_plan::plan::{
-        plan_query_job, FixedReducers, HashKeys, PhysicalPlannerConfig, ScanPlan, Shape,
-        WcolPhysicalPlan,
+        FixedReducers, HashKeys, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
     };
     let footer = full_hits_footer();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(FixedReducers::new(64).unwrap());
     let keys = |sql: &str| {
-        let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
+        let (_, plan, _) = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
         match plan {
             WcolPhysicalPlan::Scans(ScanPlan {
                 shape: Shape::Hash { keys, .. },
@@ -344,51 +337,28 @@ fn full_hits_distinct_exchange_keys() {
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_wide_topk_reads_rows_late() {
-    use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read};
-    use wcol_plan::plan::{plan_sql, PhysicalPlannerConfig};
     let footer = full_hits_footer();
-    let objects = [("hits", &footer)];
-    let config = PhysicalPlannerConfig::for_coordinator(32);
-    let q24 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let planned = plan_sql(q24, &footer).unwrap();
-    let (_, plan, columns) = plan_late_pick(&planned, &objects, 0, 1024, &config)
-        .unwrap()
-        .expect("Q23 reads its rows late");
-    let row_id_column = columns[0].column;
-    let names: Vec<&str> = plan
-        .columns
-        .iter()
-        .filter(|&&column| column != row_id_column)
-        .map(|&column| footer.leaves[column as usize].name.as_str())
-        .collect();
-    assert_eq!(names, ["EventTime", "URL"]);
+    let request = hits_request(Q23, &footer);
+    let (exec, columns) = pick_of(&request).expect("Q23 reads its rows late");
+    assert!(scan_programs_in(&exec) > 0);
+    for (_, scan) in scan_tasks(&exec) {
+        for group in scan.source.input.row_groups() {
+            let read = group.chunks.iter().map(|chunk| chunk.column as usize);
+            let names: Vec<&str> = read.map(|at| scan.catalog[at].name.as_str()).collect();
+            assert_eq!(names, ["EventTime", "URL"]);
+        }
+    }
     for sql in [
         "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 10",
         "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10",
         "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' \
           ORDER BY EventTime, SearchPhrase LIMIT 10",
     ] {
-        assert!(
-            plan_late_pick(&plan_sql(sql, &footer).unwrap(), &objects, 0, 1024, &config)
-                .unwrap()
-                .is_none(),
-            "{sql}"
-        );
+        let one_pass = pick_of(&hits_request(sql, &footer)).is_none();
+        assert!(one_pass, "{sql}");
     }
     // Ten winners in the largest row groups: each read-back scan stays near its budget.
-    let picked = ten_picks(&columns);
-    let (ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }), columns) = plan_late_read(
-        &planned,
-        &objects,
-        0,
-        &picked,
-        1024,
-        &config,
-        wcol_plan::plan::Sink::ROWS,
-    )
-    .unwrap() else {
-        panic!("Q23 reads its rows back in a graph");
-    };
+    let (ExecutionGraph { tasks, edges, .. }, columns) = read_back(&request, &ten_picks(&columns));
     assert_eq!(columns.len(), footer.leaves.len());
     let scans = edges.len();
     assert!((8..=32).contains(&scans), "{scans} read-back scans");
@@ -408,13 +378,11 @@ fn full_hits_wide_topk_reads_rows_late() {
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_grouped_sketches_partition_by_size() {
-    use wcol_plan::plan::{
-        plan_query_job, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
-    };
+    use wcol_plan::plan::{PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan};
     let footer = full_hits_footer();
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let reducers = |sql: &str| {
-        let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
+        let (_, plan, _) = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
         match plan {
             WcolPhysicalPlan::Scans(ScanPlan {
                 shape: Shape::Hash { partitions, .. },

@@ -8,9 +8,9 @@
 
 use std::time::Instant;
 
-use wcol_aggregate::agg::{write, Agg, Input, IntRows, Runs, State};
+use wcol_aggregate::agg::{write, Agg, Input, IntRows, State};
 use wcol_aggregate::combine::{
-    CombineMode, Combiner, CombinerConfig, Forwarded, Route, Taking, Wrote,
+    CombineMode, Combiner, CombinerConfig, Forwarded, KeyRows, Route, Taking, Wrote,
 };
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
@@ -157,9 +157,10 @@ fn combiner(
                 let Taking::Local(mut local) = c.taking() else {
                     panic!("a combiner forwards mid-batch");
                 };
-                let given = local
+                let groups = local
                     .group_ids(&offsets[at..=n], &key_buf, &hashes[at..n], &mut ids[at..n])
                     .unwrap();
+                let given = groups.count();
                 if given == 0 {
                     drain(&mut c, &mut slots, &mut sink);
                     continue;
@@ -182,14 +183,13 @@ fn combiner(
                         0,
                     ),
                 ];
-                let runs = Runs {
-                    groups: &ids[at..at + given],
+                let rows = KeyRows {
                     heads: &refs[..given],
-                    kept: Some(&kept),
+                    kept: &kept,
                     start: 0,
                     end: given,
                 };
-                local.update(runs, &inputs).unwrap();
+                groups.update(rows, &inputs).unwrap();
                 at += given;
                 if at < n {
                     drain(&mut c, &mut slots, &mut sink);

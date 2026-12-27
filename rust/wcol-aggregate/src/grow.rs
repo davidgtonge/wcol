@@ -8,11 +8,9 @@ use crate::columns::Widen;
 use crate::machine::Answer;
 use crate::schema::Schema;
 use crate::spill::{Blocks, Spills};
+use crate::state::{Common, Grown, Growth, Resident, Room, Setup, Source, TakeScratch};
 use crate::table::{self, GroupTable, Part, Short, TableSize};
-use crate::{
-    pack, spill, Common, Config, ConfigError, Error, Grown, Growth, ReduceStats, Resident, Room,
-    Scratch, Setup, Source,
-};
+use crate::{pack, spill, Config, ConfigError, Error, ReduceStats};
 
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
 /// config's key and sketch bytes, still holding a longest key and sketches, so that an empty
@@ -93,7 +91,7 @@ fn ask_to_grow(r: &mut Common, source: Source, part: Part) -> Result<Room, Error
     }
     *r.stats.spill.at_size.of(part) += 1;
     let aggs = r.setup.config.schema.aggs();
-    without_growth(aggs, &mut r.resident.table, &mut r.scratch, part)
+    without_growth(aggs, &mut r.resident.table, &mut r.scratch.take, part)
 }
 
 /// What to ask the host for to grow the table's `part`; none when it cannot grow
@@ -142,7 +140,7 @@ pub(crate) fn growth(r: &Common, source: Source, part: Part) -> Result<Option<Gr
 
 /// The most bytes the table and its order may hold while a growth holds `temporary` bytes of
 /// old buffer beside them: while receiving, [`receiving_room`]. A rebuild may take the table
-/// past [`crate::Dims::most_held`], rather than split its partition, into what the blocks kept
+/// past [`crate::state::Dims::most_held`], rather than split its partition, into what the blocks kept
 /// in memory leave ([`spill::block_budget`]): the blocks it reads free theirs. A growth's old
 /// buffer past [`growth_bytes`] comes out of that room too, so the table, its move and the
 /// blocks stay within [`Reducer::bytes_for`]; a split is left for when they do not fit.
@@ -164,7 +162,7 @@ fn table_room(
     Ok(room.saturating_sub(temporary.saturating_sub(growth)))
 }
 
-/// The most bytes a receiving table and its order may hold: [`crate::Dims::most_held`], the
+/// The most bytes a receiving table and its order may hold: [`crate::state::Dims::most_held`], the
 /// config's size, which favours a table near the cache; but before the first spill, half of
 /// what the table and the blocks share, when that is more. So a query whose groups fit them
 /// never spills, and one whose groups do not still keeps its first spill in memory, as a spill
@@ -290,7 +288,7 @@ pub(crate) fn refit(
 }
 
 /// The receiving reducer's first spill has emptied its table: what the table held past
-/// [`crate::Dims::most_held`] ([`receiving_room`]) goes to the blocks, which hold that spill and
+/// [`crate::state::Dims::most_held`] ([`receiving_room`]) goes to the blocks, which hold that spill and
 /// those after it, and the table reopens at the config's size, as many of its groups as that
 /// holds at its columns' widths, or at its opening size when none do. Its later fillings spill
 /// as a table that never grew past the config's size does.
@@ -378,7 +376,7 @@ pub(crate) fn answered(r: &mut Common, growth: Growth, answer: Answer) -> Result
         (Answer::Refused, Grown::Table { part, .. }) => {
             *refused.of(part) += 1;
             let aggs = r.setup.config.schema.aggs();
-            without_growth(aggs, &mut r.resident.table, &mut r.scratch, part)
+            without_growth(aggs, &mut r.resident.table, &mut r.scratch.take, part)
         }
         (Answer::Refused, Grown::Widen(w)) => {
             refused.widen += 1;
@@ -391,7 +389,7 @@ pub(crate) fn answered(r: &mut Common, growth: Growth, answer: Answer) -> Result
 fn without_growth(
     aggs: &[Agg],
     table: &mut GroupTable,
-    scratch: &mut Scratch,
+    scratch: &mut TakeScratch,
     part: Part,
 ) -> Result<Room, Error> {
     Ok(match spill::repacked(aggs, table, part, scratch)? {

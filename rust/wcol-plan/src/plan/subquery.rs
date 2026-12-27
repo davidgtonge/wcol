@@ -482,8 +482,7 @@ fn plan_nested(
             let planned = plan_inlined(query, &written, leaves, table.numbers())?;
             let output = planned.1.clone();
             let table = table.planned()?;
-            let (exec, plan, results) =
-                plan_logical_job(planned, &table, config.max_nodes, batch_rows, &config)?;
+            let (exec, plan, results) = plan_logical_job(planned, &table, batch_rows, &config)?;
             (exec, plan, StepColumns::new(results, &output))
         }
     };

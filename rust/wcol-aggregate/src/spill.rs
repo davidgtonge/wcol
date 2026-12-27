@@ -66,13 +66,14 @@
 use core::mem::take;
 use core::ops::Range;
 
-use crate::agg::Agg;
+use crate::agg::{self, Agg};
 use crate::key;
 use crate::pack::MAX_FIXED;
 use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
+use crate::state::{Folded, Resident, Run, Spill, SpillScratch, TakeScratch};
 use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
-use crate::{filled, oom, Config, ConfigError, Error, Folded, Resident, Run, Scratch, Spill};
+use crate::{filled, oom, Config, ConfigError, Error};
 
 pub(crate) mod blocks;
 mod decoded;
@@ -83,7 +84,6 @@ mod write;
 
 pub(crate) use blocks::{block_budget, blocks_bytes, unused_grant, Blocks};
 pub(crate) use decoded::Decoded;
-use output::hold;
 pub(crate) use output::{cut_groups, fold, fold_one, output_done, send, unfold};
 pub(crate) use rebuild::{projected, read_done, rebuild, Read, Rebuilt};
 pub use stats::{SpillStats, Volume};
@@ -135,7 +135,7 @@ pub(crate) fn repacked(
     aggs: &[Agg],
     table: &mut GroupTable,
     part: Part,
-    scratch: &mut Scratch,
+    scratch: &mut TakeScratch,
 ) -> Result<bool, Error> {
     match (part, table.len()) {
         (Part::Sketches, 1) => repack(aggs, table, scratch),
@@ -145,16 +145,16 @@ pub(crate) fn repacked(
 
 /// Put `table`'s one group, of `aggs`, in again, its sketches end to end from the arena's
 /// start: whether that freed any bytes.
-fn repack(aggs: &[Agg], table: &mut GroupTable, scratch: &mut Scratch) -> Result<bool, Error> {
+fn repack(aggs: &[Agg], table: &mut GroupTable, scratch: &mut TakeScratch) -> Result<bool, Error> {
     let (used, find) = (table.sketches().len(), table.find());
     let (key, hash) = (table.key(0), table.hash(0));
-    let Scratch {
-        ids, held, record, ..
-    } = scratch;
+    let TakeScratch { ids, held } = scratch;
     let len = key.len();
     held.key[..len].copy_from_slice(key);
-    table.row(0, record);
-    hold(aggs, held, hash, record, table.sketches())?;
+    table.row(0, &mut held.row);
+    held.sketches.clear();
+    agg::copy_held(aggs, &mut held.row, table.sketches(), &mut held.sketches)
+        .map_err(|_| Error::Internal("a row's sketches do not fit an empty group"))?;
     clear(table, find);
     let batch = Batch {
         key_offsets: &[0, len as u32],
@@ -429,7 +429,7 @@ pub(crate) fn start(
 pub(crate) fn provision(
     config: &Config,
     spills: &mut Spills,
-    scratch: &mut Scratch,
+    scratch: &mut SpillScratch,
 ) -> Result<(), Error> {
     if !spills.spilled() {
         let room = room(config);

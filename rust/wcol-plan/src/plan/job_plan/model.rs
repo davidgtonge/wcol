@@ -28,8 +28,7 @@ pub(super) fn plan_model(
     let leaves = table.files().leaves()?;
     let planned = plan_inlined(query, &items, leaves, &[]).map_err(|err| err.context("sql"))?;
     let table = table.planned()?;
-    let (mut exec, plan, columns) =
-        plan_logical_job(planned, &table, config.max_nodes, host.batch_rows, config)?;
+    let (mut exec, plan, columns) = plan_logical_job(planned, &table, host.batch_rows, config)?;
     let WcolPhysicalPlan::Scans(plan) = &plan else {
         return Err(refused("CREATE MODEL query must produce rows"));
     };

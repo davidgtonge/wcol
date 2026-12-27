@@ -11,8 +11,9 @@ use crate::frame::RowsOut;
 use crate::receive::take;
 use crate::run::{self, Next};
 use crate::schema::Schema;
+use crate::state::{Setup, Source};
 use crate::table::{GroupTable, Short};
-use crate::{filled, oom, Error, ReduceStats, Setup, Source};
+use crate::{filled, oom, Error, ReduceStats};
 
 /// Why a rebuild stopped taking its partition's rows.
 pub(crate) enum Rebuilt {

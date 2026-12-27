@@ -3,7 +3,6 @@
 
 pub use wcol_data::float_key::{canonical_f64, float_key, key_to_f64, CANON_NAN_BITS};
 
-#[inline]
 /// The float a text literal names (`'NaN'`, `'inf'`, `'-Infinity'`), as DuckDB reads them.
 pub fn float_text_literal(text: &str) -> Option<f64> {
     match text.trim().to_ascii_lowercase().as_str() {

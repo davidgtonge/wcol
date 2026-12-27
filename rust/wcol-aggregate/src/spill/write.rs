@@ -5,8 +5,9 @@ use super::blocks::{keep, place, Place};
 use super::{room, Form, Spills, Writing, PARTS};
 use crate::agg;
 use crate::run::{self, Segment};
+use crate::state::{Resident, Setup, Spill, SpillScratch, SpillWait};
 use crate::table::GroupTable;
-use crate::{Error, Resident, Scratch, Setup, Spill, SpillWait};
+use crate::Error;
 
 /// The partition of the group at `written` in the resident groups' order.
 fn partition_at(bounds: &[usize; PARTS + 1], written: usize) -> usize {
@@ -21,7 +22,7 @@ pub(crate) fn spill(
     resident: &Resident,
     spills: &mut Spills,
     spill: &mut Spill,
-    scratch: &mut Scratch,
+    scratch: &mut SpillScratch,
 ) -> Result<Option<SpillWait>, Error> {
     while spill.written < resident.table.len() {
         let goes = place(setup, resident.held, &spills.blocks, spill.run);
@@ -49,7 +50,7 @@ fn put_block(
     resident: &Resident,
     spills: &mut Spills,
     spill: &Spill,
-    scratch: &mut Scratch,
+    scratch: &mut SpillScratch,
 ) -> Result<(usize, usize), Error> {
     let Writing {
         bytes,
@@ -75,7 +76,7 @@ fn put_block(
     };
     let left = &order[written..segments.bounds[p + 1]];
     let room = room(&setup.config);
-    let groups = first(form, &resident.table, left, room, &mut scratch.record);
+    let groups = first(form, &resident.table, left, room, &mut scratch.row);
     // A block holds a longest group, so every write takes at least one.
     if groups.ids.is_empty() {
         return Err(Error::Internal("a group does not fit an empty block"));
@@ -144,7 +145,13 @@ fn first<'a>(
 }
 
 /// Write `groups`, which fit `out`, as the block `place` bytes into its segment: its length.
-fn encode(form: Form, groups: Groups, place: u64, out: &mut [u8], scratch: &mut Scratch) -> usize {
+fn encode(
+    form: Form,
+    groups: Groups,
+    place: u64,
+    out: &mut [u8],
+    scratch: &mut SpillScratch,
+) -> usize {
     let (Form { schema, shape, .. }, Groups { table, ids, .. }) = (form, groups);
     let mut fill = run::Fill::new(ids.len(), groups.key_bytes);
     let keys = run::keys_mut(out, shape, fill);
@@ -152,8 +159,8 @@ fn encode(form: Form, groups: Groups, place: u64, out: &mut [u8], scratch: &mut 
     debug_assert_eq!(key_len, keys.bytes.len());
     if shape.sketches > 0 {
         for &id in ids {
-            table.row(id as usize, &mut scratch.record);
-            let held = agg::row_held(schema.aggs(), &scratch.record, table.sketches());
+            table.row(id as usize, &mut scratch.row);
+            let held = agg::row_held(schema.aggs(), &scratch.row, table.sketches());
             run::put_sketches(out, shape, &mut fill, held);
         }
     }

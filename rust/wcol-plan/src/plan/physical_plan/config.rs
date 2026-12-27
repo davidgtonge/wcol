@@ -14,11 +14,7 @@ pub(crate) const MAX_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhysicalPlannerConfig {
-    /// A scan's read window, in reads of [`MAX_REQUEST_BYTES`]: what its buffers hold together.
-    pub fetch_depth: usize,
-    /// Where set, a scan's window is split into a buffer for each column it reads and this many
-    /// more, its reads ahead, at most [`WINDOW_BUFFERS`] in all; else `fetch_depth` buffers.
-    pub reads_ahead: Option<usize>,
+    pub read_window: ReadWindow,
     /// The memory its host runs each graph within ([`Self::within`]), if it has a budget.
     pub memory: Option<GraphMemory>,
     /// How edges between different slots move.
@@ -138,11 +134,7 @@ impl FixedReducers {
 impl Default for PhysicalPlannerConfig {
     fn default() -> Self {
         Self {
-            // Scans are bound by R2 request latency, not bytes: eight 2 MiB fetches in
-            // flight, and in flight plus resident at most sixteen, cap a node's read
-            // buffering at 32 MiB.
-            fetch_depth: 8,
-            reads_ahead: None,
+            read_window: ReadWindow::R2,
             memory: None,
             cross_slot: CrossSlot::DoRpcWcs,
             sink: Sink::ROWS,
@@ -184,16 +176,34 @@ impl PhysicalPlannerConfig {
     }
 }
 
-/// The native host's read window, in 2 MiB reads: it `pread`s a local file, whose reads take
-/// tens of microseconds where R2's take 170 ms, so two reads' worth keeps a scan fed
-/// (`fetch_depth` 8 is for R2). Each read less leaves a scan's floor 2 MiB smaller, for the
-/// reducers.
-pub const NATIVE_FETCH_DEPTH: usize = 2;
+/// How much a scan reads before it decodes it, and in how many buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadWindow {
+    /// What the window's buffers hold together, in reads of [`MAX_REQUEST_BYTES`].
+    pub reads: u32,
+    /// Where set, the window is split into a buffer for each column the scan reads and this many
+    /// more, its reads ahead, at most [`WINDOW_BUFFERS`] in all; else into its `reads`.
+    pub ahead: Option<usize>,
+}
 
-/// The native host's reads ahead: its window is split into a buffer for each column a scan
-/// reads and one more. With two buffers in all, a scan of several columns drops buffers it has read to
-/// make room for the column it waits on, and reads them again: Q22 read 8.6 GiB, 6.0 at eight.
-pub const NATIVE_READS_AHEAD: usize = 1;
+impl ReadWindow {
+    /// Scans are bound by R2 request latency, not bytes: eight 2 MiB fetches in flight, and in
+    /// flight plus resident at most sixteen, cap a node's read buffering at 32 MiB.
+    pub const R2: Self = Self {
+        reads: 8,
+        ahead: None,
+    };
+
+    /// The native host `pread`s a local file, whose reads take tens of microseconds where R2's
+    /// take 170 ms, so two reads' worth keeps a scan fed. Each read less leaves a scan's floor
+    /// 2 MiB smaller, for the reducers. With two buffers in all, a scan of several columns drops
+    /// buffers it has read to make room for the column it waits on, and reads them again: Q22
+    /// read 8.6 GiB, 6.0 at eight.
+    pub const NATIVE: Self = Self {
+        reads: 2,
+        ahead: Some(1),
+    };
+}
 
 /// The most buffers a scan's window is split into: R2's eight 2 MiB reads. A wide scan's
 /// columns share them, as smaller buffers would make reads too small.
@@ -246,7 +256,7 @@ impl PhysicalPlannerConfig {
         let hash = &self.hash_aggregate;
         let row_group_rows = (self.sink.format()).map(|format| format.row_group_rows);
         let zero = [
-            (self.fetch_depth == 0, "fetch_depth"),
+            (self.read_window.reads == 0, "read_window.reads"),
             (row_group_rows == Some(0), "parquet.row_group_rows"),
             (self.min_bytes_per_node == 0, "min_bytes_per_node"),
             (self.max_nodes == 0, "max_nodes"),

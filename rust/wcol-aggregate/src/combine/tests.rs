@@ -10,7 +10,7 @@ use crate::schema::{canonical_key_hash, put_key, Part, APPROX_DISTINCT, COUNT_DI
 use crate::sketch;
 use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::{Batch, Consumed};
-use crate::testutil::{self, row_of, runs_of, spec, upsert, Groups, Rng};
+use crate::testutil::{self, row_of, spec, upsert, EachRow, Groups, Rng};
 
 /// GROUP BY (int, string) with COUNT(*), SUM of an int, MIN of a float and approx distinct.
 fn schema() -> Schema {
@@ -330,6 +330,19 @@ fn forward_rows(c: &mut Combiner, rows: &Forwarded, kept: &[u32], sent: &mut Sen
     }
 }
 
+/// How many leading keys of a batch `c` gives groups, into `ids`.
+fn given(
+    c: &mut Combiner,
+    key_offsets: &[u32],
+    keys: &[u8],
+    hashes: &[u64],
+    ids: &mut [u32],
+) -> Result<usize, CombineError> {
+    let mut local = locally(c);
+    let groups = local.group_ids(key_offsets, keys, hashes, ids)?;
+    Ok(groups.count())
+}
+
 /// Give `rows` of `input`, one-row partials, to `c` as the scan does: their keys' ids, then
 /// their raw values, each its SUM's (0 without one), which `rows_of` took. Returns how many
 /// leading rows were applied: fewer than all when the table or its sketch arena is full.
@@ -351,7 +364,9 @@ fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, Co
     let stored = input.stored(s.packing());
     let batch = stored.batch(rows.clone());
     let mut ids = vec![0; rows.len()];
-    let n = locally(c).group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut ids)?;
+    let mut local = locally(c);
+    let groups = local.group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut ids)?;
+    let n = groups.count();
     let inputs: Vec<(Input, i8)> = s
         .aggs()
         .iter()
@@ -379,7 +394,7 @@ fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, Co
             }
         })
         .collect();
-    locally(c).update(runs_of(&ids[..n]).runs(), &inputs)
+    groups.update(EachRow::new(n).rows(n), &inputs)
 }
 
 /// Feed `input` in slices of `slice` rows, flushing whenever the table or its sketch arena
@@ -632,26 +647,32 @@ fn a_batch_with_too_few_ids_or_offsets_out_of_order_is_refused() {
     let stored = input.stored(c.schema().packing());
     let batch = stored.batch(0..10);
     assert_eq!(
-        locally(&mut c).group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut [0; 9]),
+        given(
+            &mut c,
+            batch.key_offsets,
+            batch.keys,
+            batch.hashes,
+            &mut [0; 9]
+        ),
         Err(CombineError::Internal("an id for each key"))
     );
     let mut backwards = batch.key_offsets.to_vec();
     backwards.swap(3, 4);
     assert_eq!(
-        locally(&mut c).group_ids(&backwards, batch.keys, batch.hashes, &mut [0; 10]),
+        given(&mut c, &backwards, batch.keys, batch.hashes, &mut [0; 10]),
         Err(CombineError::Internal("key offsets out of order"))
     );
     // Each key as long as it was, so only the bytes they end past tell them from keys.
     let past: Vec<u32> = batch.key_offsets.iter().map(|at| at + 1).collect();
     assert_eq!(
-        locally(&mut c).group_ids(&past, batch.keys, batch.hashes, &mut [0; 10]),
+        given(&mut c, &past, batch.keys, batch.hashes, &mut [0; 10]),
         Err(CombineError::Internal("key offsets past the keys' bytes"))
     );
     // Offsets that pass `u32::MAX` and start again: each step a key's length in 32 bits, and
     // the last within the bytes.
     let around = [u32::MAX - 3, 4];
     assert_eq!(
-        locally(&mut c).group_ids(&around, batch.keys, batch.hashes, &mut [0; 1]),
+        given(&mut c, &around, batch.keys, batch.hashes, &mut [0; 1]),
         Err(CombineError::Internal("key offsets out of order"))
     );
     assert!(c.is_empty());
@@ -680,7 +701,8 @@ fn packed_key_offsets_that_start_again_are_refused() {
     .unwrap();
     let start = u32::MAX - 3;
     assert_eq!(
-        locally(&mut c).group_ids(
+        given(
+            &mut c,
             &[start, start.wrapping_add(len as u32)],
             &vec![0; len],
             &[0],
@@ -889,9 +911,11 @@ fn combine_raw(c: &mut Combiner, input: &Groups, values: &[i64], slice: usize) -
         c.pass((end - at) as u64);
         while at < end {
             let keys = input.batch(at..end);
-            let n = locally(c)
+            let mut local = locally(c);
+            let groups = local
                 .group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids)
                 .unwrap();
+            let n = groups.count();
             let ints = Input::Int {
                 values: IntRows::I64(&values[at..at + n]),
                 present: &present[at..at + n],
@@ -901,9 +925,7 @@ fn combine_raw(c: &mut Combiner, input: &Groups, values: &[i64], slice: usize) -
                 present: &present[at..at + n],
             };
             let inputs = [(Input::Rows, 0), (ints, 0), (floats, 0), (ints, 0)];
-            at += locally(c)
-                .update(runs_of(&ids[..n]).runs(), &inputs)
-                .unwrap();
+            at += groups.update(EachRow::new(n).rows(n), &inputs).unwrap();
             if at < end {
                 drain(c, &mut sent);
             }
@@ -941,7 +963,7 @@ fn updating_with_raw_values_sends_what_adding_their_partials_does() {
 }
 
 #[test]
-fn ids_and_updates_wait_while_a_flush_is_being_sent() {
+fn ids_wait_while_a_flush_is_being_sent() {
     let input = rows(3, 10, 10);
     let mut c = Combiner::new(config(4, 1)).unwrap();
     let keys = input.all();
@@ -957,16 +979,12 @@ fn ids_and_updates_wait_while_a_flush_is_being_sent() {
     let mut ids = [0; 10];
     let fifth = fifth.unwrap();
     assert_eq!(
-        locally(&mut c).group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
+        given(&mut c, keys.key_offsets, keys.keys, keys.hashes, &mut ids),
         Ok(fifth)
     );
     c.flush();
     assert_eq!(
-        locally(&mut c).group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
-        Err(CombineError::Flushing)
-    );
-    assert_eq!(
-        locally(&mut c).update(runs_of(&ids[..fifth]).runs(), &[(Input::Rows, 0); 4]),
+        given(&mut c, keys.key_offsets, keys.keys, keys.hashes, &mut ids),
         Err(CombineError::Flushing)
     );
 }
@@ -979,7 +997,7 @@ fn ids_of_a_batch_resumed_part_way_match_ids_of_the_whole() {
     let mut whole = [0; 40];
     let mut c = Combiner::new(config(64, 1)).unwrap();
     assert_eq!(
-        locally(&mut c).group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut whole),
+        given(&mut c, keys.key_offsets, keys.keys, keys.hashes, &mut whole),
         Ok(40)
     );
     let mut parts = [0; 40];
@@ -987,7 +1005,8 @@ fn ids_of_a_batch_resumed_part_way_match_ids_of_the_whole() {
     for (from, to) in [(0, 17), (17, 40)] {
         let offsets = &keys.key_offsets[from..=to];
         assert_eq!(
-            locally(&mut c).group_ids(
+            given(
+                &mut c,
                 offsets,
                 keys.keys,
                 &keys.hashes[from..to],
@@ -997,10 +1016,7 @@ fn ids_of_a_batch_resumed_part_way_match_ids_of_the_whole() {
         );
     }
     assert_eq!(parts, whole);
-    assert_eq!(
-        locally(&mut c).group_ids(&[], keys.keys, &[], &mut []),
-        Ok(0)
-    );
+    assert_eq!(given(&mut c, &[], keys.keys, &[], &mut []), Ok(0));
 }
 
 #[test]
@@ -1382,15 +1398,12 @@ fn forwarded_nulls_match_local_update() {
     let keys = input.all();
     let mut ids = [0u32; 3];
     let mut local = Combiner::new(number_config(8, 3)).unwrap();
-    assert_eq!(
-        locally(&mut local).group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
-        Ok(3)
-    );
     local.pass(3);
-    assert_eq!(
-        locally(&mut local).update(runs_of(&ids).runs(), &raw),
-        Ok(3)
-    );
+    let mut combining = locally(&mut local);
+    let groups = combining
+        .group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids)
+        .unwrap();
+    assert_eq!(groups.update(EachRow::new(3).rows(3), &raw), Ok(3));
     let mut local_sent = Sent::default();
     drain(&mut local, &mut local_sent);
     let mut forward = Combiner::new(CombinerConfig {
@@ -1456,15 +1469,17 @@ fn adapt_nulls(s: &Schema, keys: &[Vec<Part>], null: impl Fn(usize) -> bool) -> 
     while at < keys.len() && !c.forwarding() {
         let end = (at + 50).min(keys.len());
         let batch = stored.batch(at..end);
-        let n = locally(&mut c)
+        let mut local = locally(&mut c);
+        let groups = local
             .group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut ids)
             .unwrap();
+        let n = groups.count();
         let sum = Input::Int {
             values: IntRows::I32(&ones[..n]),
             present: &present[at..at + n],
         };
-        locally(&mut c)
-            .update(runs_of(&ids[..n]).runs(), &[(Input::Rows, 0), (sum, 0)])
+        groups
+            .update(EachRow::new(n).rows(n), &[(Input::Rows, 0), (sum, 0)])
             .unwrap();
         at += n;
         if at < end {

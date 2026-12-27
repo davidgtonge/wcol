@@ -14,6 +14,7 @@ use wcol_exec::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
 use wcol_exec::tasks::scan::program::{lent_columns, RowGroups, ScanInput, ScanSource, TopK};
+use wcol_parquet::footer::PageRanges;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn sample_meta() -> ParquetMetadataCatalog {
@@ -27,6 +28,7 @@ fn sample_meta() -> ParquetMetadataCatalog {
         codec: 1,
         uncompressed: NonZeroU64::new(64),
         encodings: None,
+        page_ranges: PageRanges::Believed,
         dictionary_bytes: None,
         int_range: None,
     };
@@ -140,6 +142,7 @@ fn scan_of(source: u16, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Sca
         dict_encoded: false,
         uncompressed: NonZeroU64::new(10),
         encodings: None,
+        page_ranges: PageRanges::Believed,
         dictionary_bytes: None,
         int_range: None,
     };
@@ -482,6 +485,7 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
         dict_encoded: false,
         uncompressed: NonZeroU64::new(64),
         encodings: None,
+        page_ranges: PageRanges::Believed,
         dictionary_bytes: None,
         int_range: None,
     };
@@ -531,6 +535,7 @@ fn bounded_objects() -> Vec<ParquetObject> {
         codec: 1,
         uncompressed: NonZeroU64::new(64),
         encodings: None,
+        page_ranges: PageRanges::Believed,
         dictionary_bytes: None,
         int_range,
     };

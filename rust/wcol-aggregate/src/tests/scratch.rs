@@ -5,6 +5,7 @@ use super::events::{answer, cases, end_frame, frame_of, Case, Host};
 use super::*;
 use crate::schema::COUNT_DISTINCT;
 use crate::spill::{Segments, Writing};
+use crate::state::Then;
 
 /// Fill with garbage all that no step may read of the ones before it: the scratch buffers, and
 /// what the buffers with an owner hold while it has nothing in them. Each struct is taken apart
@@ -18,14 +19,15 @@ fn scribble(r: &mut Reducer) {
         ..
     } = &mut r.common;
     let Scratch {
-        ids,
-        sink,
-        held,
-        record,
-        state,
-        zipped,
-        written,
-        top,
+        take: TakeScratch { ids, held },
+        fold: FoldScratch { row: pair, sink },
+        output: OutputScratch { row: written, top },
+        spill:
+            SpillScratch {
+                row: record,
+                state,
+                zipped,
+            },
     } = scratch;
     let Group {
         key,
@@ -44,7 +46,7 @@ fn scribble(r: &mut Reducer) {
         bytes.fill(0xA5);
     }
     *hash = u64::MAX;
-    for words in [record, row, written, top] {
+    for words in [pair, record, row, written, top] {
         words.fill(0xA5A5_A5A5_A5A5_A5A5);
     }
     if !decoded.waiting() {

@@ -57,6 +57,7 @@ fn sized(sizes: [u64; 4]) -> Footer {
         dictionary: None,
         codec: codec::Codec::Uncompressed.code(),
         encodings,
+        page_ranges: footer::PageRanges::Believed,
     };
     let groups = [sizes, [u64::MAX; 4], [1; 4]];
     let chunks = groups.iter().flat_map(|g| g.iter().copied().zip(encodings));
@@ -121,6 +122,7 @@ fn a_chunk_of_no_size_bounds_its_pages_by_its_bytes_on_disk() {
             dictionary: Some(30),
             codec: codec.code(),
             encodings: Some(encoding.codes()),
+            page_ranges: footer::PageRanges::Believed,
         };
         let column = footer::Leaf::flat("c", Physical::ByteArray, true);
         let footer = Footer::new(vec![column], vec![1], vec![chunk]).unwrap();
@@ -153,6 +155,7 @@ fn placed(rows: &[u64], spans: &[(u64, u64)]) -> Footer {
         dictionary: None,
         codec: codec::Codec::Uncompressed.code(),
         encodings: Some(Encoding::Plain.codes()),
+        page_ranges: footer::PageRanges::Believed,
     };
     Footer::new(
         (0..2).map(column).collect(),
@@ -210,6 +213,7 @@ fn string_room_is_claimed_only_where_values_are_packed() {
             dictionary: None,
             codec: codec::Codec::Uncompressed.code(),
             encodings: codes,
+            page_ranges: footer::PageRanges::Believed,
         };
         let footer = Footer::new(vec![column], vec![1], vec![chunk]).unwrap();
         string_share(&footer, 0, 0).is_some()
@@ -238,6 +242,7 @@ fn a_dictionary_is_bound_by_its_page_on_disk() {
         dictionary,
         codec,
         encodings: Some(Encoding::Plain.codes()),
+        page_ranges: footer::PageRanges::Believed,
     };
     let bound = |codec, dictionary| dictionary_bound(&chunk(codec, dictionary), 1000);
     let (plain, snappy) = (

@@ -14,7 +14,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::export::{Options, Target};
-use crate::query::is_elsewhere;
+use crate::open_file::is_elsewhere;
 use wcol_host::usable_memory::{budget_of, usable_memory};
 
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.

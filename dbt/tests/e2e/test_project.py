@@ -123,6 +123,20 @@ def test_build_makes_the_tables_and_passes_their_tests(project, session):
     assert by_name == [[1667, 50]]
 
 
+def test_a_seed_is_a_table_on_this_machine(target, project, session):
+    for _ in range(2):
+        code, printed, nodes = dbt(project, "seed", "--show", seeds=True)
+        if "path" not in target[0]:
+            assert code == 1 and "does not support seeds on Cloudflare" in nodes["regions"][1], printed
+            return
+        assert code == 0 and "Nord" in printed, printed
+        assert rows(session, f"select * from {table('regions')}") == [
+            ["007", "Nord", date(2026, 1, 1), 1.5],
+            ["12", "Süd, 1.", date(2026, 1, 2), 2.0],
+            ["3", None, date(2026, 1, 3), None],
+        ]
+
+
 def test_a_model_reads_an_iceberg_source_on_cloudflare(target, project, session):
     code, printed, nodes = dbt(project, "run", "--select", "events_by_country", iceberg=True)
     if "path" in target[0]:
@@ -171,7 +185,6 @@ def test_the_unsupported_fails_and_says_why(project, session):
         "an_iceberg_table": "cannot write them",
         "from_undeclared": "has no meta.wcol",
         "with_a_hook": "post",
-        "a_seed": "does not support seeds",
         "a_snapshot": "snapshots",
     }.items():
         status, message = nodes[name]

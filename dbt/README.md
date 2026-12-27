@@ -94,6 +94,12 @@ A model can filter, compute, join, `GROUP BY`, `ORDER BY`, use window functions 
 
 Each table's name in a query is its schema and name, as one word: `"analytics.orders"`. So give a table an alias to name its columns by it, as in `from {{ ref('orders') }} as orders`.
 
+## Seeds
+
+`dbt seed` and `dbt build` make each CSV file in `seeds/` a table, on this machine only. WCOL reads the file as it does [any CSV file](../docs/csv.md), so WCOL tells the types and the delimiter, not dbt: `007` makes a column text. In `column_types`, a column can be `varchar`, or what WCOL can [cast](../docs/sql.md) its values to, such as `double`.
+
+The first row must be the columns' names. If WCOL would take it for a row, as one of years above numbers, the seed fails.
+
 ## How a table is kept
 
 ```text
@@ -141,7 +147,8 @@ A test may not select a comparison as a column: write `CASE WHEN`. `dbt show` wo
 
 Each of these fails with its reason:
 
-- `view`, `materialized_view` and `incremental` models, snapshots, seeds and `dbt clone`.
+- `view`, `materialized_view` and `incremental` models, snapshots and `dbt clone`.
+- Seeds [on Cloudflare](#on-cloudflare).
 - Writing a model as an Iceberg table, and reading one with a `path`.
 - Unit tests, `store_failures`, source freshness and functions.
 - `pre_hook`, `post_hook`, `grants`, `sql_header`, `persist_docs`, `partition_by` and enforced contracts.

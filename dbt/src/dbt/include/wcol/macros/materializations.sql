@@ -42,8 +42,15 @@
   {% do wcol__unsupported("snapshots", "they change rows of a table, which WCOL cannot") %}
 {% endmaterialization %}
 
+{#- WCOL reads the file itself. dbt reads it for `dbt seed --show`, and for the header. -#}
 {% materialization seed, adapter='wcol' %}
-  {% do wcol__unsupported("seeds", "the adapter does not copy files. Declare the data as a source: Parquet, or on this machine a CSV file too") %}
+  {%- set target_relation = this.incorporate(type='table') -%}
+  {% do wcol__check_table_config() %}
+  {% set seed = load_agate_table() %}
+  {% do store_result('agate_table', response='OK', agate_table=seed) %}
+  {% set response = adapter.build_seed(target_relation, seed, config.get('column_types') or {}) %}
+  {% do store_result('main', response=response) %}
+  {{ return({'relations': [target_relation]}) }}
 {% endmaterialization %}
 
 {% materialization clone, adapter='wcol' %}

@@ -239,31 +239,38 @@ fn integers(stream: &[u8]) -> Vec<i64> {
     integers
 }
 
-/// A window's task refused room for its rows spills them, reads them back and answers as it does
-/// with room for all: on one thread, where each op lands as it is submitted, and on several,
-/// where the task goes on while one is out.
-#[test]
-fn a_task_refused_room_spills_and_answers_alike() {
+/// A task that holds 4000 rows, each its own value, until its input has ended, as it has, and
+/// then takes `step` over them. It has a floor for their slot alone, so it asks for room.
+pub(super) fn holding(id: u32, step: CoordinatorStep) -> Task<Vec<u8>> {
     const WIDE: usize = 64 << 10;
     let column = OwnedColumn::i64(0, (0..4000).collect(), vec![1; 4000]);
     let mut egress = RowBatchWcsEgress::with_frame_bytes(WIDE);
     let batch = OwnedWcolBatch::of_columns(vec![column]).unwrap();
     egress.push_batch(batch).unwrap();
     egress.push_end().unwrap();
-    let rows = egress.drain_to_vec().unwrap();
-    let numbered = || {
-        let window = Window {
-            column: 1,
-            function: WindowFunction::RowNumber,
-            partition: vec![0],
-            order: Vec::new(),
-            at_most: None,
-        };
-        let mut task = passing(1, true);
-        task.session = rows_session(vec![CoordinatorStep::Window(vec![window])], 1, WIDE);
-        feed_last(&mut task.session, &rows);
-        vec![parked(task)]
-    };
+    let mut task = passing(id, true);
+    task.session = rows_session(vec![step], 1, WIDE);
+    feed_last(&mut task.session, &egress.drain_to_vec().unwrap());
+    task
+}
+
+/// A window that numbers the rows of each value: refused room, its task spills them.
+pub(super) fn numbering() -> CoordinatorStep {
+    CoordinatorStep::Window(vec![Window {
+        column: 1,
+        function: WindowFunction::RowNumber,
+        partition: vec![0],
+        order: Vec::new(),
+        at_most: None,
+    }])
+}
+
+/// A window's task refused room for its rows spills them, reads them back and answers as it does
+/// with room for all: on one thread, where each op lands as it is submitted, and on several,
+/// where the task goes on while one is out.
+#[test]
+fn a_task_refused_room_spills_and_answers_alike() {
+    let numbered = || vec![parked(holding(1, numbering()))];
     let pool = |room| Pool::new(room, 0, vec![Floor::default()]).unwrap();
     let going = AtomicBool::new(false);
     let on_one = |room| {

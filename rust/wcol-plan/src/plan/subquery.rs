@@ -22,6 +22,7 @@ use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
+use crate::plan::physical_plan::ParquetMetadataCatalog;
 use crate::plan::physical_plan::{
     GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan, ESTIMATED_GROUP_BYTES,
 };
@@ -78,6 +79,8 @@ pub struct SourceTable {
     /// Where its objects are among those of all the tables, in their order: the ReadAt sources
     /// its scans read. A host lists the objects it keeps so, after the job's sources.
     places: Range<usize>,
+    /// [`TableFiles::statistics`] of its files, if the host keeps them.
+    statistics: Option<Arc<ParquetMetadataCatalog>>,
     /// Of a step's table, what DuckDB computes the numbers of each of its columns as.
     numbers: Option<Vec<NumberKind>>,
 }
@@ -118,7 +121,11 @@ impl SourceTable {
     /// What planning reads of it: its scans read its objects where they are among all the
     /// tables'.
     pub(crate) fn planned(&self) -> WcolResult<Table<'_>> {
-        Table::new(self.files(), self.places.start)
+        let (files, start) = (self.files(), self.places.start);
+        match &self.statistics {
+            Some(known) => Table::known(files, Cow::Borrowed(known), start),
+            None => Table::new(files, start),
+        }
     }
 }
 
@@ -136,14 +143,24 @@ impl Sources {
             name: name.to_string(),
             files,
             places: start..start + hosted,
+            statistics: None,
             numbers,
         });
     }
 
-    /// The job's next table, `table`, its files `files` by id: each before any step's.
-    pub fn add_own(&mut self, table: &str, files: Vec<(String, TableFile)>) {
+    /// The job's next table, `table`, its files `files` by id, and their `statistics` if the host
+    /// keeps them: each before any step's.
+    pub fn add_own(
+        &mut self,
+        table: &str,
+        files: Vec<(String, TableFile)>,
+        statistics: Option<Arc<ParquetMetadataCatalog>>,
+    ) {
         let hosted = files.len();
         self.push(table, files, hosted, None);
+        if let Some(table) = self.tables.last_mut() {
+            table.statistics = statistics;
+        }
     }
 
     /// The job's next table, `table`, which has no data files, and `columns`' schema: a footer of

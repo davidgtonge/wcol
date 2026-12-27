@@ -269,6 +269,7 @@ fn answer(file: &[u8], footer: &Arc<ParquetPlan>, sql: &str, set_up: SetUp) -> W
         files: vec![TableFile::Parquet(footer.clone())],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

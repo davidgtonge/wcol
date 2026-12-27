@@ -26,6 +26,7 @@ fn request(job: Job, footers: Vec<Arc<Plan>>, max_nodes: u32) -> PlanRequest {
         files: footers.into_iter().map(TableFile::Parquet).collect(),
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     }
@@ -364,5 +365,48 @@ fn a_damaged_footer_is_named_once() {
         let why = why.to_string();
         assert!(why.starts_with("Parquet footer: its Thrift"), "{why}");
         assert_eq!(why.matches("ooter: ").count(), 1, "{why}");
+    }
+}
+
+/// A host that keeps a table's statistics gets the plan of one that does not, whatever types the
+/// job gives its columns, and is refused where they are of other files than the job's.
+#[test]
+fn kept_statistics_plan_as_derived_ones_do() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/features/tiny.parquet");
+    let footer = Arc::new(wcol_parquet::open_plan(&path).unwrap().1);
+    let files = vec![TableFile::Parquet(footer.clone()); 2];
+    for types in ["{}", r#"{"id":"DATE"}"#] {
+        for sql in [
+            "SELECT COUNT(*), MIN(n), MAX(n) FROM t",
+            "SELECT g, COUNT(*) AS c, SUM(n + 1) FROM t GROUP BY g ORDER BY c DESC LIMIT 2",
+            "SELECT * FROM t WHERE n > 1 ORDER BY n LIMIT 2",
+        ] {
+            let body = format!(
+                r#"{{"sources":{{"t":{{"keys":["http://x/1.parquet","http://x/2.parquet"],"types":{types}}}}},"sql":{sql:?},"output":{{"format":"json"}}}}"#
+            );
+            let plan = |statistics| {
+                let job = job_sources(&body).unwrap().0;
+                let request = request(job, vec![footer.clone(); 2], 2);
+                plan_next(
+                    &PlanRequest {
+                        statistics,
+                        ..request
+                    },
+                    &[],
+                )
+            };
+            let derived = plan(Vec::new()).unwrap();
+            let kept = plan(vec![table_statistics("t", &files)]).unwrap();
+            assert!(
+                encode_job_plan(&kept).unwrap() == encode_job_plan(&derived).unwrap(),
+                "{sql}"
+            );
+            let other = plan(vec![table_statistics("t", &files[..1])]);
+            assert_eq!(
+                other.map(drop).unwrap_err().as_str(),
+                "statistics of other files than table t has"
+            );
+        }
     }
 }

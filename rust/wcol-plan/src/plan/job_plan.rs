@@ -22,6 +22,7 @@ use export::plan_export;
 #[cfg(feature = "kmeans")]
 use model::plan_model;
 use tables::job_tables;
+pub use tables::table_statistics;
 
 #[cfg(feature = "native")]
 use crate::plan::column_types::stored_type;
@@ -37,8 +38,8 @@ use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
 use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{
-    CrossSlot, FixedReducers, GroupBytes, PhysicalPlannerConfig, Sink, Tables, WcolPhysicalPlan,
-    NATIVE_FETCH_DEPTH, NATIVE_READS_AHEAD,
+    CrossSlot, FixedReducers, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, Sink,
+    Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH, NATIVE_READS_AHEAD,
 };
 #[cfg(feature = "native")]
 use crate::plan::query_dispatch::parse_arranged;
@@ -51,6 +52,7 @@ use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, R
 use crate::plan::sql_parser::{result_types, ResultType};
 use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
+use std::sync::Arc;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::MAX_SOURCES;
@@ -164,7 +166,7 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
     let JobRequest::Json { sql, .. } = &host.job.request else {
         return Err("only a JSON job's answer has typed columns".into());
     };
-    let sources = job_tables(&host.job.request, &host.files, &host.iceberg)?;
+    let sources = job_tables(host)?;
     let mut tables = Vec::new();
     for source in host.job.request.sources() {
         let table = &source.table;
@@ -207,7 +209,7 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
     };
     let batch_rows = host.batch_rows;
     let config = job_config(host)?;
-    let mut sources = job_tables(&job.request, &host.files, &host.iceberg)?;
+    let mut sources = job_tables(host)?;
     let sql = job.written(sql);
     match next_graph(sql, &mut sources, &[], batch_rows, &config, None)? {
         Next::Subquery(..) => Ok(None),
@@ -257,7 +259,7 @@ fn plan_json(
     row_cap: u32,
 ) -> WcolResult<JobPlan> {
     let batch_rows = host.batch_rows;
-    let mut sources = job_tables(&host.job.request, &host.files, &host.iceberg)?;
+    let mut sources = job_tables(host)?;
     // Each graph that sends its root's rows on to the answer fetches no more than it takes.
     let cap = NonZeroU32::new(row_cap);
     let config = PhysicalPlannerConfig {
@@ -549,6 +551,9 @@ pub struct PlanRequest {
     pub job: Job,
     /// One file per object of the job's tables, in their order.
     pub files: Vec<TableFile>,
+    /// [`table_statistics`] of each of the job's tables, in their order, as far as the host keeps
+    /// them. Planning derives the rest.
+    pub statistics: Vec<Option<Arc<ParquetMetadataCatalog>>>,
     /// The job's Iceberg tables, in the order it names them: their data files are among those
     /// objects, where the job names the table.
     pub iceberg: Vec<IcebergTable>,

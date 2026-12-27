@@ -31,6 +31,7 @@ use crate::plan::sql_parser::{
     Written,
 };
 use crate::plan::table_files::TableFiles;
+use std::borrow::Cow;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -63,7 +64,7 @@ pub struct NodeProgram {
 /// plans did.
 pub(crate) struct Table<'a> {
     pub files: TableFiles<'a>,
-    pub metadata: ParquetMetadataCatalog,
+    pub metadata: Cow<'a, ParquetMetadataCatalog>,
     pub catalog: Vec<CatalogColumn>,
     /// Where its first object stands among the sources of the job that reads it, which its
     /// scans read it from: planning numbers its objects from 0.
@@ -74,9 +75,19 @@ impl<'a> Table<'a> {
     /// The table of `files`, which share one schema, the first of them `first_source` among its
     /// job's sources.
     pub fn new(files: TableFiles<'a>, first_source: usize) -> WcolResult<Self> {
+        let metadata = Cow::Owned(files.statistics());
+        Self::known(files, metadata, first_source)
+    }
+
+    /// [`Self::new`], where `metadata` is [`TableFiles::statistics`] of `files`.
+    pub fn known(
+        files: TableFiles<'a>,
+        metadata: Cow<'a, ParquetMetadataCatalog>,
+        first_source: usize,
+    ) -> WcolResult<Self> {
         Ok(Self {
             catalog: files.catalog()?,
-            metadata: files.statistics(),
+            metadata,
             files,
             first_source,
         })

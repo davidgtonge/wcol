@@ -186,6 +186,7 @@ pub fn staged_tables_answer<'a>(
         files: read,
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: run.hash_reducers,
     };

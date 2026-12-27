@@ -45,7 +45,7 @@ faster" is against the better of DataFusion with its filters pushed down and wit
 
 | Kind | WCOL does it | ClickBench's | Times faster |
 | --- | --- | --- | --- |
-| The first groups, with `COUNT`, `MIN`, `MAX` or no aggregate | yes | 16 queries | 0.9 to 8.8 |
+| The first groups, with `COUNT`, `MIN`, `MAX` or no aggregate | yes | 16 queries | 1.0 to 8.8 |
 | The first rows by an order, with a filter | yes | Q23 to Q26 | 1.3 to 2.4 |
 | The first rows by an order of a whole table | no | none | not measured |
 | The first groups with `SUM`, `AVG`, `COUNT(DISTINCT)`, or `MIN` or `MAX` of text | no | Q9, Q21, Q22, Q27, Q28, Q30 to Q32 | |
@@ -54,8 +54,10 @@ faster" is against the better of DataFusion with its filters pushed down and wit
 | Groups without a `LIMIT` | no | none | not measured |
 | One group of all rows | no | Q0 to Q3, Q6, Q20, Q29 | |
 
-- **The one slower is Q41,** by a tenth: 24 ms for 22. It and the other short queries, Q36 to Q42,
-  take up to twice the CPU time of DataFusion, which reads their few row groups on fewer threads.
+- **Q41 is level.** It and the other short queries, Q36 to Q42, take up to twice the CPU time of
+  DataFusion, which reads their few row groups on fewer threads.
+- **Planning takes about a millisecond more** for a short query, and up to four for one that reads
+  every row group of a large file: WCOL plans its part, and DataFusion the same one to stand by.
 - **What WCOL may answer otherwise stays with DataFusion,** as [below](#ordinary-sql-over-a-wcol-table),
   and so does a table with partition columns, encrypted files, files not on this machine's disk, or
   files whose columns differ from each other's. So does a column whose name has capitals where the

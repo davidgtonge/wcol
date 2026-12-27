@@ -11,7 +11,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_catalog::{Session, TableProvider};
 use datafusion_common::display::{PlanType, StringifiedPlan};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{internal_err, Result};
+use datafusion_common::{internal_err, DataFusionError, Result};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::MemoryLimit;
 use datafusion_expr::{Explain, Expr, LogicalPlan, TableType};
@@ -89,6 +89,9 @@ fn parts(plan: &LogicalPlan) -> Result<std::result::Result<Vec<(usize, Part)>, L
     })
 }
 
+/// A query that WCOL has planned, and the columns of its answer.
+type Planning = (Asked, Arc<Planned>, SchemaRef);
+
 impl Accelerator {
     /// One that leaves to `rest` what WCOL does not do.
     pub fn around(rest: Arc<dyn QueryPlanner + Send + Sync>) -> Self {
@@ -111,20 +114,13 @@ impl Accelerator {
         };
         let mut left = None;
         for (place, part) in parts {
-            let own = part.plan.clone();
-            let (asked, planned, schema) = match self.planned(part, session).await {
-                Ok(planned) => planned,
+            let answer = match self.answered(part, session).await? {
+                Ok(answer) => Arc::new(answer),
                 Err(why) => {
                     left = left.or(Some(why));
                     continue;
                 }
             };
-            let answer = Arc::new(Answer {
-                asked,
-                planned,
-                instead: self.rest.create_physical_plan(&own, session).await?,
-                schema,
-            });
             let mut at = 0;
             let divided = plan.clone().transform_down(|node| {
                 at += 1;
@@ -140,12 +136,35 @@ impl Accelerator {
         Ok(Err(left.unwrap_or(Left::Over("nothing"))))
     }
 
-    /// `part` planned by WCOL, and the columns of its answer.
-    async fn planned(
+    /// `part` planned by WCOL and by DataFusion, at the same time: a short query would feel one after
+    /// the other.
+    async fn answered(
         &self,
         part: Part,
         session: &dyn Session,
-    ) -> Result<(Asked, Arc<Planned>, SchemaRef), Left> {
+    ) -> Result<std::result::Result<Answer, Left>> {
+        let own = part.plan.clone();
+        let planning = match self.planning(part, session).await {
+            Ok(planning) => planning,
+            Err(why) => return Ok(Err(why)),
+        };
+        let instead = self.rest.create_physical_plan(&own, session).await?;
+        let planned = planning.join_unwind().await;
+        let planned = planned.map_err(|why| DataFusionError::ExecutionJoin(Box::new(why)))?;
+        Ok(planned.map(|(asked, planned, schema)| Answer {
+            asked,
+            planned,
+            instead,
+            schema,
+        }))
+    }
+
+    /// The planning of `part` by WCOL, which has begun on a thread of its own.
+    async fn planning(
+        &self,
+        part: Part,
+        session: &dyn Session,
+    ) -> Result<SpawnedTask<Result<Planning, Left>>, Left> {
         let runtime = session.runtime_env();
         if !runtime.disk_manager.tmp_files_enabled() {
             return Err(Left::Session("the session allows no temporary files"));
@@ -161,14 +180,15 @@ impl Accelerator {
         let workers = session.config().target_partitions();
         let files = Arc::clone(&self.files);
         // It reads files that are not open yet.
-        let planned = SpawnedTask::spawn_blocking(move || {
-            let tables = files.open(paths).map_err(refused)?;
+        Ok(SpawnedTask::spawn_blocking(move || {
+            let open = files.open(paths).map_err(refused)?;
+            let tables = Arc::clone(&open.tables);
             files::decoded(&tables)?;
             let limits = Limits {
                 scans: tables.scans(workers, memory),
                 memory,
             };
-            files::same_columns(&part.scan, &tables, limits)?;
+            files::same_columns(&part.scan, &open, limits)?;
             let schema = part.select.fields(&part.scan.source.schema());
             let names = schema.fields().iter().map(|field| field.name().as_str());
             let asked = Asked {
@@ -179,9 +199,7 @@ impl Accelerator {
             };
             let planned = asked.query().planned().map_err(refused)?;
             Ok((asked, Arc::new(planned), Arc::new(schema)))
-        });
-        let stopped = |_| Left::Refused("its planning stopped".into());
-        planned.join_unwind().await.map_err(stopped)?
+        }))
     }
 }
 

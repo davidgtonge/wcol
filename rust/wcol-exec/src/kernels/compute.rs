@@ -10,11 +10,10 @@ use std::mem;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::emptied_views;
 use wcol_data::error::WcolResult;
-use wcol_data::mask::words_for;
 
 use wcol_data::{DictEntries, DictRef, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
 
-use crate::kernels::filter::BatchFilter;
+use crate::kernels::filter::mask_bytes;
 use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value};
 use crate::program::row_id::{row_id, RowPosition};
 use wcol_predicate::Predicate;
@@ -441,11 +440,8 @@ impl Computing {
             |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
         let tests = |branches: &[_]| {
             (branches.iter())
-                .map(|branch: &Branch| BatchFilter::bytes_for(&branch.when, batch_rows, entries))
-                .fold(
-                    words_for(batch_rows) * size_of::<u32>(),
-                    usize::saturating_add,
-                )
+                .map(|branch: &Branch| Case::when_bytes(&branch.when, batch_rows, entries))
+                .fold(mask_bytes(batch_rows), usize::saturating_add)
         };
         (computed.iter().zip(bounds(computed, limits)))
             .map(|(column, bound)| match &column.expr {
@@ -488,9 +484,9 @@ impl Computing {
                     of: Type::Int | Type::Float,
                     ..
                 } => ints.saturating_add(tests(branches)),
-                ColumnExpr::Concat { .. } | ColumnExpr::Strftime { .. } => (texts
-                    + words_for(batch_rows) * size_of::<u32>())
-                .saturating_add(bound.rows.max(1)),
+                ColumnExpr::Concat { .. } | ColumnExpr::Strftime { .. } => {
+                    (texts + mask_bytes(batch_rows)).saturating_add(bound.rows.max(1))
+                }
                 ColumnExpr::Case {
                     branches,
                     of: Type::Text,

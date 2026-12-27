@@ -1,4 +1,5 @@
 use super::*;
+use crate::testutil::heap::heap_of;
 use wcol_data::catalog::{ColumnKind, PhysicalType};
 use wcol_data::{DictEntries, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -7,6 +8,18 @@ fn selected_rows(mask: &[u32]) -> Vec<usize> {
     let mut rows = Vec::new();
     wcol_data::mask::for_each_set(mask, |row| rows.push(row));
     rows
+}
+
+/// The rows of `batch` that `selected` keeps (all without) and `filter` does.
+fn select(
+    filter: &mut BatchFilter,
+    batch: &WcolBatch<'_>,
+    selected: Option<&[u32]>,
+) -> WcolResult<Vec<usize>> {
+    let mut mask = Vec::new();
+    mark_selected(&mut mask, selected, batch.row_count);
+    filter.retain(batch, &mut mask)?;
+    Ok(selected_rows(&mask))
 }
 
 fn text_col(name: &str) -> CatalogColumn {
@@ -82,9 +95,8 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
     batch.set_row_count(5).unwrap();
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
-    let hits = selected_rows(filter.select(&view, None).unwrap());
+    let hits = select(&mut filter, &view, None).unwrap();
     assert_eq!(hits, vec![0, 4]);
-    assert_eq!(selected_rows(filter.mask()), vec![0, 4]);
 }
 
 #[test]
@@ -108,7 +120,7 @@ fn select_keeps_already_cleared_bits() {
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
     let fused = vec![0b001u32];
-    let hits = selected_rows(filter.select(&view, Some(&fused)).unwrap());
+    let hits = select(&mut filter, &view, Some(&fused)).unwrap();
     assert_eq!(hits, vec![0]);
 }
 
@@ -146,7 +158,7 @@ fn each_row_groups_dictionary_is_tested_afresh() {
         batch.push_dict_id_column(0, vec![0, 1, 2, 3], vec![1; 4], entries);
         batch.set_row_count(4).unwrap();
         let mut columns = Vec::new();
-        let hits = selected_rows(filter.select(&batch.view_with(&mut columns), None).unwrap());
+        let hits = select(&mut filter, &batch.view_with(&mut columns), None).unwrap();
         let want: Vec<usize> = if base == 0 { vec![0, 1, 2] } else { vec![] };
         assert_eq!(hits, want, "row group {scope}");
     }
@@ -208,7 +220,7 @@ fn number_filters_keep_the_same_rows_at_every_width() {
                 columns: &columns,
             };
             assert_eq!(
-                selected_rows(filter.select(&batch, None).unwrap()),
+                select(&mut filter, &batch, None).unwrap(),
                 kept,
                 "{predicate:?} on {values:?}"
             );
@@ -241,11 +253,7 @@ fn kept(
     batch.push_utf8_column(1, offsets, bytes, present);
     batch.set_row_count(numbers.len()).unwrap();
     let mut columns = Vec::new();
-    selected_rows(
-        filter
-            .select(&batch.view_with(&mut columns), selected)
-            .unwrap(),
-    )
+    select(filter, &batch.view_with(&mut columns), selected).unwrap()
 }
 
 fn or_filter(branches: Vec<Vec<Predicate>>) -> BatchFilter {
@@ -285,6 +293,48 @@ fn an_or_keeps_the_rows_a_branch_holds_on() {
         vec![text(CmpOp::NotEq, "x")],
     ]);
     assert_eq!(kept(&mut neither, &numbers, &texts, None), [0, 2, 3, 5]);
+}
+
+/// An OR's floor holds what the OR takes, whatever its branches: they test one after another, so
+/// two masks serve them all, and the floor has no third to spare.
+#[test]
+fn an_or_takes_two_masks_within_its_floor() {
+    const ROWS: usize = 4096;
+    let (values, nulls): (Vec<i64>, _) = ((0..ROWS as i64).collect(), vec![1; ROWS]);
+    let columns = [WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I64(&values),
+        nulls: &nulls,
+    }];
+    let batch = WcolBatch {
+        row_count: ROWS,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    for branches in [2, 3, 5] {
+        let or: Vec<_> = (0..branches)
+            .map(|value| vec![number(CmpOp::Eq, value)])
+            .collect();
+        let predicates = [Predicate::Or(or)];
+        let mut mask = Vec::new();
+        mark_selected(&mut mask, None, ROWS);
+        let (mut filter, opened) = heap_of(|| {
+            BatchFilter::from_predicates(&predicates, &[number_col("n")], ROWS)
+                .unwrap()
+                .unwrap()
+        });
+        let ((), grown) = heap_of(|| filter.retain(&batch, &mut mask).unwrap());
+        assert_eq!(selected_rows(&mask).len(), branches as usize);
+        assert_eq!(grown.peak, 0, "{branches} branches allocate as they run");
+        // Its numbers have no dictionary.
+        let floor = BatchFilter::bytes_for(&predicates, ROWS, 0);
+        let held = size_of::<BatchFilter>() + opened.live;
+        assert!(held <= floor, "{branches} branches hold {held} of {floor}");
+        assert!(
+            floor - held < mask_bytes(ROWS),
+            "{branches} branches hold {held} of {floor}"
+        );
+    }
 }
 
 /// A branch is a conjunction and may hold an OR of its own; an OR beside other predicates
@@ -413,7 +463,7 @@ fn a_regex_tests_a_dictionarys_entries() {
         batch.set_row_count(5).unwrap();
         batch.renumber(scope, |_| Some(0)).unwrap();
         let mut columns = Vec::new();
-        let hits = selected_rows(filter.select(&batch.view_with(&mut columns), None).unwrap());
+        let hits = select(&mut filter, &batch.view_with(&mut columns), None).unwrap();
         assert_eq!(hits, want, "dictionary {scope}");
     }
 }

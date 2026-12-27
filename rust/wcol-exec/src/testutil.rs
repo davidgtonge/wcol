@@ -1,6 +1,8 @@
 //! What the crate's tests share: a catalog and queries over it, scans' streams of partial frames,
 //! their groups read back, and a stream pool driven as the TypeScript host drives it.
 
+pub(crate) mod heap;
+
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::frame::Origin;

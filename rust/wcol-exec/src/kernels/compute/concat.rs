@@ -4,11 +4,12 @@
 //! passes, each row's length and then its bytes, into a buffer grown at most once a batch.
 
 use wcol_data::error::WcolResult;
-use wcol_data::mask::{for_each_set, words_for};
+use wcol_data::mask::for_each_set;
 use wcol_data::{WcolBatch, WcolColumn};
 
-use super::case::{each_float, each_int, each_text, kept_rows, summed};
+use super::case::{each_float, each_int, each_text, summed};
 use super::{is_float, is_text, read_column};
+use crate::kernels::filter::{mark_selected, mask_room};
 
 /// The most bytes an integer's digits take: `-9223372036854775808`.
 pub(crate) const DIGITS: usize = 20;
@@ -28,7 +29,7 @@ impl Concat {
     pub fn new(parts: &[u32], batch_rows: usize, most: usize) -> Self {
         Self {
             parts: parts.to_vec(),
-            kept: Vec::with_capacity(words_for(batch_rows)),
+            kept: mask_room(batch_rows),
             offsets: vec![0; batch_rows + 1],
             bytes: Vec::new(),
             most,
@@ -53,7 +54,7 @@ impl Concat {
             bytes,
             most,
         } = self;
-        kept_rows(kept, selected, rows);
+        mark_selected(kept, selected, rows);
         let (offsets, nulls) = (&mut offsets[..rows + 1], &mut nulls[..rows]);
         offsets.fill(0);
         nulls.fill(0);

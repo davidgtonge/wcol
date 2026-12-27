@@ -4,12 +4,12 @@
 //! [`ColumnExpr::Compare`]: crate::program::compute::ColumnExpr::Compare
 
 use wcol_data::error::WcolResult;
-use wcol_data::mask::{for_each_set, words_for};
+use wcol_data::mask::for_each_set;
 use wcol_data::{IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::CmpOp;
 
-use super::case::kept_rows;
 use super::{is_text, read_column};
+use crate::kernels::filter::{mark_selected, mask_room};
 
 pub(crate) struct TextCompare {
     op: CmpOp,
@@ -26,7 +26,7 @@ impl TextCompare {
             op,
             left,
             right,
-            kept: Vec::with_capacity(words_for(batch_rows)),
+            kept: mask_room(batch_rows),
             values: vec![0; batch_rows],
         }
     }
@@ -46,7 +46,7 @@ impl TextCompare {
         if !is_text(left) || !is_text(right) {
             return Err(format!("computed column {id} needs two texts").into());
         }
-        kept_rows(&mut self.kept, selected, rows);
+        mark_selected(&mut self.kept, selected, rows);
         let (kept, out, nulls) = (&self.kept, &mut self.values[..rows], &mut nulls[..rows]);
         nulls.fill(0);
         // Equality alone reads no text of another length.

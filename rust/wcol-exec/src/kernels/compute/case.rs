@@ -12,26 +12,32 @@ use std::sync::Arc;
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
-use wcol_data::mask::{clear_tail, for_each_set, words_for};
+use wcol_data::mask::for_each_set;
 use wcol_data::{
     utf8_span, DictEntries, DictRef, DictionaryId, Entries, EntryKind, FloatValues, IntValues,
     WcolBatch, WcolColumn,
 };
+use wcol_predicate::Predicate;
 
 use super::read_column;
 use super::text::make_room;
-use crate::kernels::filter::BatchFilter;
+use crate::kernels::filter::{mark_selected, mask_bytes, mask_room, BatchFilter};
 use crate::kernels::sort::text_end;
 use crate::program::compute::{Branch, Type};
 
 pub struct Case {
-    /// Each branch's predicates, whose mask after a batch marks the rows the branch took.
-    whens: Vec<BatchFilter>,
+    whens: Vec<When>,
     /// Each branch's value, then the `ELSE`'s if there is one.
     values: Vec<u32>,
     /// The selected rows of the last batch no branch took: the `ELSE`'s.
     rest: Vec<u32>,
     rows: Rows,
+}
+
+/// A branch's predicates, and the rows of the last batch it took.
+struct When {
+    filter: BatchFilter,
+    took: Vec<u32>,
 }
 
 /// Where a `CASE` holds the last batch's rows, of its type.
@@ -69,6 +75,13 @@ impl Case {
         size_of::<Self>() + size_of::<Text>() + values * listed
     }
 
+    /// What a branch's predicates `when` hold ([`BatchFilter::bytes_for`]), with the mask of
+    /// the rows it took.
+    pub fn when_bytes(when: &[Predicate], batch_rows: usize, entries: usize) -> usize {
+        let own = size_of::<When>() - size_of::<BatchFilter>() + mask_bytes(batch_rows);
+        BatchFilter::bytes_for(when, batch_rows, entries).saturating_add(own)
+    }
+
     /// `branches` and `otherwise` of type `of`, predicates on `catalog`'s columns, over
     /// batches of up to `batch_rows` rows whose plain text rows take at most `most` bytes.
     pub fn new(
@@ -82,8 +95,11 @@ impl Case {
         // Exact, as a floor counts them.
         let mut whens = Vec::with_capacity(branches.len());
         for branch in branches {
-            let when = BatchFilter::from_predicates(&branch.when, catalog, batch_rows)?;
-            whens.push(when.ok_or("a CASE predicate the batch kernel does not run")?);
+            let filter = BatchFilter::from_predicates(&branch.when, catalog, batch_rows)?;
+            whens.push(When {
+                filter: filter.ok_or("a CASE predicate the batch kernel does not run")?,
+                took: mask_room(batch_rows),
+            });
         }
         let values: Vec<u32> = branches.iter().map(|b| b.then).chain(otherwise).collect();
         let rows = match of {
@@ -102,7 +118,7 @@ impl Case {
         Ok(Self {
             whens,
             values,
-            rest: Vec::with_capacity(words_for(batch_rows)),
+            rest: mask_room(batch_rows),
             rows,
         })
     }
@@ -124,16 +140,13 @@ impl Case {
             rest,
             rows: out,
         } = self;
-        kept_rows(rest, selected, rows);
-        for when in whens.iter_mut() {
-            let took = when.select(batch, Some(rest))?;
-            rest.iter_mut()
-                .zip(took)
-                .for_each(|(rest, took)| *rest &= !took);
+        mark_selected(rest, selected, rows);
+        for When { filter, took } in whens.iter_mut() {
+            filter.take(batch, rest, took)?;
         }
         let nulls = &mut nulls[..rows];
         nulls.fill(0);
-        let taken = |at: usize| whens.get(at).map_or(&rest[..], BatchFilter::mask);
+        let taken = |at: usize| whens.get(at).map_or(&rest[..], |when| &when.took);
         let value = |at: usize| read_column(batch, values[at]);
         let needs = |what: &str| format!("CASE column {column} needs {what}");
         match out {
@@ -314,20 +327,6 @@ impl Text {
         });
         Ok(())
     }
-}
-
-/// The words of the rows of `rows` that `selected` keeps (all without) into `mask`.
-pub(super) fn kept_rows(mask: &mut Vec<u32>, selected: Option<&[u32]>, rows: usize) {
-    let words = words_for(rows);
-    mask.clear();
-    match selected {
-        Some(selected) => {
-            mask.extend_from_slice(&selected[..selected.len().min(words)]);
-            mask.resize(words, 0);
-        }
-        None => mask.resize(words, u32::MAX),
-    }
-    clear_tail(mask, rows);
 }
 
 /// Each row's length in `offsets`, after its leading 0, summed into its end, and `bytes` the

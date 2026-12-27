@@ -1,5 +1,5 @@
 use super::*;
-use crate::kernels::filter::BatchFilter;
+use crate::kernels::filter::{mark_selected, BatchFilter};
 use crate::kernels::sort::sort_rows;
 use crate::program::types::KeyOrder;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
@@ -161,7 +161,10 @@ fn rows_the_bound_drops_are_never_kept() {
                 let mut filter = BatchFilter::from_predicates(&[bound], &catalog, view.row_count)
                     .unwrap()
                     .unwrap();
-                filter.select(&view, None).unwrap().to_vec()
+                let mut mask = Vec::new();
+                mark_selected(&mut mask, None, view.row_count);
+                filter.retain(&view, &mut mask).unwrap();
+                mask
             });
             let words = passed.as_deref();
             let kept = words.map_or(view.row_count, |w| {

@@ -265,8 +265,8 @@ fn a_list_of_row_ids_is_the_rows_the_scanner_keeps() {
     assert_eq!((without.row_ids, without.remaining.len()), (None, 4));
 }
 
-/// A predicate the scanner does not fuse runs on the batch filter, which holds the mask of the
-/// batch it filters, a byte for each entry of the dictionary it last tested, and an IN's
+/// A predicate the scanner does not fuse runs on a filter of the task's, which holds the mask of
+/// the batch it filters, a byte for each entry of the dictionary it last tested, and an IN's
 /// compiled list: the scan's floor counts them, a quarter of the scanner's dictionary room for
 /// each such predicate, and the copy of the predicates the filter is built from. A fused one
 /// is the scanner's, its acceptance in that room.
@@ -288,7 +288,8 @@ fn a_scans_floor_holds_its_residual_filter() {
     let two = [listed.clone(), listed.clone()];
     let held = 2 * residual - filter + predicates_bytes(&two);
     assert_eq!(floor(two.to_vec()), held);
-    // An OR's branches are filters of their own, each with its mask, in a list of them.
+    // An OR's branches are filters of their own in a list of them. It has two masks, which come
+    // to one a branch here.
     let or = [Predicate::Or(vec![vec![gt_zero()], vec![listed]])];
     let own = filter + TEST_BYTES + size_of::<Vec<BatchFilter>>();
     let held = own + (test + filter) + residual + predicates_bytes(&or);
@@ -340,9 +341,9 @@ fn a_scans_floor_holds_a_mask_for_each_of_its_filters() {
 /// What a batch filter holds of each predicate besides its dictionary's entries and its list.
 const TEST_BYTES: usize = size_of::<Filter>() + size_of::<DictScratch>();
 
-/// A batch filter of no predicates, with the mask of the fixture's batches.
+/// A task's filter of no predicates, with the mask of the fixture's batches.
 fn filter_bytes() -> usize {
-    size_of::<BatchFilter>() + words_for(512) * size_of::<u32>()
+    size_of::<TaskFilter>() + words_for(512) * size_of::<u32>()
 }
 
 /// The scanner's dictionary room in [`program`].

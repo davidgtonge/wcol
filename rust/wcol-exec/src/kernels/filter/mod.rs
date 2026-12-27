@@ -9,40 +9,67 @@ use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate};
 
 use crate::kernels::compute::{Regex, REGEX_BYTES};
 
-/// `WHERE` predicates as packed masks.
+/// `WHERE` predicates, which clear the rows they do not hold on in their caller's mask.
 pub(crate) struct BatchFilter {
     filters: Vec<Filter>,
     scratch: Vec<DictScratch>,
-    /// Each OR among the predicates: a filter for each of its branches, run after `filters`.
-    any: Vec<Vec<BatchFilter>>,
+    /// Each OR among the predicates, run after `filters`.
+    any: Vec<Or>,
     /// Each regular expression among them, run last: they cost the most a row.
     matching: Vec<Matching>,
-    /// The rows of the last batch [`Self::select`] marked, mask words over its rows: room for
-    /// one batch, kept from batch to batch, so marking one allocates nothing.
-    mask: Vec<u32>,
+}
+
+/// The mask words of `batch_rows` rows, which a filter's caller has room for: kept from batch
+/// to batch, so filtering one allocates nothing.
+pub(crate) fn mask_room(batch_rows: usize) -> Vec<u32> {
+    Vec::with_capacity(words_for(batch_rows))
+}
+
+/// Mark in `mask` the rows of `rows` that `selected` keeps (mask words; all without): a word
+/// `selected` lacks keeps none.
+pub(crate) fn mark_selected(mask: &mut Vec<u32>, selected: Option<&[u32]>, rows: usize) {
+    let words = words_for(rows);
+    mask.clear();
+    // Exact, as a floor counts one batch's words: none for a batch that fits.
+    mask.reserve_exact(words);
+    match selected {
+        Some(selected) => {
+            mask.extend_from_slice(&selected[..selected.len().min(words)]);
+            mask.resize(words, 0);
+        }
+        None => mask.resize(words, u32::MAX),
+    }
+    clear_tail(mask, rows);
 }
 
 impl BatchFilter {
-    /// `Ok(None)` means the predicates are valid but use a shape these kernels do not run. Its
-    /// mask has room for a batch of `batch_rows`, what its owner's floor counts for it
-    /// ([`Self::bytes_for`]).
+    /// For batches of up to `batch_rows` rows. `Ok(None)` means the predicates are valid but
+    /// use a shape these kernels do not run.
     pub(crate) fn from_predicates(
         predicates: &[Predicate],
         catalog: &[CatalogColumn],
         batch_rows: usize,
     ) -> WcolResult<Option<Self>> {
         reject_unsupported_predicates(predicates, catalog)?;
-        let (mut any, mut matching) = (Vec::new(), Vec::new());
+        // Exact, as a floor counts them.
+        let count = |of: fn(&Predicate) -> bool| predicates.iter().filter(|p| of(p)).count();
+        let mut any = Vec::with_capacity(count(|p| matches!(p, Predicate::Or(_))));
+        let mut matching = Vec::with_capacity(count(|p| matches!(p, Predicate::Regex { .. })));
         for predicate in predicates {
             match predicate {
                 Predicate::Or(branches) => {
-                    let branches = (branches.iter())
-                        .map(|branch| Self::from_predicates(branch, catalog, batch_rows))
-                        .collect::<WcolResult<Option<_>>>()?;
-                    let Some(branches) = branches else {
-                        return Ok(None);
-                    };
-                    any.push(branches);
+                    let mut tests = Vec::with_capacity(branches.len());
+                    for branch in branches {
+                        let Some(test) = Self::from_predicates(branch, catalog, batch_rows)? else {
+                            return Ok(None);
+                        };
+                        tests.push(test);
+                    }
+                    any.push(Or {
+                        branches: tests,
+                        rest: mask_room(batch_rows),
+                        took: mask_room(batch_rows),
+                    });
                 }
                 Predicate::Regex {
                     column,
@@ -66,77 +93,102 @@ impl BatchFilter {
                 filters,
                 any,
                 matching,
-                mask: Vec::with_capacity(words_for(batch_rows)),
             }),
         )
     }
 
     /// What a filter of `predicates` holds over batches of `batch_rows` rows: itself, and each
-    /// predicate compiled; its mask, room for a batch's words; a byte for each of `entries`
-    /// entries of the dictionary each predicate last tested; each regular expression's
-    /// [`REGEX_BYTES`]; each IN's compiled list ([`wcol_predicate::in_bytes`]); and each OR's
-    /// branches' own.
+    /// predicate compiled; a byte for each of `entries` entries of the dictionary each
+    /// predicate last tested; each regular expression's [`REGEX_BYTES`]; each IN's compiled
+    /// list ([`wcol_predicate::in_bytes`]); and each OR's two masks and its branches' own.
     pub(crate) fn bytes_for(predicates: &[Predicate], batch_rows: usize, entries: usize) -> usize {
-        let own = size_of::<Self>() + words_for(batch_rows) * size_of::<u32>();
-        predicates.iter().fold(own, |bytes, predicate| {
-            let held = match predicate {
-                Predicate::Or(branches) => (branches.iter())
-                    .map(|branch| Self::bytes_for(branch, batch_rows, entries))
-                    .fold(size_of::<Vec<Self>>(), usize::saturating_add),
-                Predicate::Regex { .. } => {
-                    entries.saturating_add(REGEX_BYTES + size_of::<Matching>())
-                }
-                Predicate::In { values, .. } => {
-                    entries.saturating_add(wcol_predicate::in_bytes(values))
-                }
-                _ => entries,
-            };
-            bytes
-                .saturating_add(held)
-                .saturating_add(size_of::<Filter>() + size_of::<DictScratch>())
-        })
+        predicates
+            .iter()
+            .fold(size_of::<Self>(), |bytes, predicate| {
+                let held = match predicate {
+                    Predicate::Or(branches) => (branches.iter())
+                        .map(|branch| Self::bytes_for(branch, batch_rows, entries))
+                        .fold(
+                            size_of::<Or>() + 2 * mask_bytes(batch_rows),
+                            usize::saturating_add,
+                        ),
+                    Predicate::Regex { .. } => {
+                        entries.saturating_add(REGEX_BYTES + size_of::<Matching>())
+                    }
+                    Predicate::In { values, .. } => {
+                        entries.saturating_add(wcol_predicate::in_bytes(values))
+                    }
+                    _ => entries,
+                };
+                bytes
+                    .saturating_add(held)
+                    .saturating_add(size_of::<Filter>() + size_of::<DictScratch>())
+            })
     }
 
-    /// Mark the rows of `batch` that `selected` keeps (mask words over its rows; all without)
-    /// and every predicate holds on: its mask, which [`Self::mask`] gives until the next
-    /// batch. A word `selected` lacks keeps no row.
-    pub(crate) fn select(
-        &mut self,
-        batch: &WcolBatch<'_>,
-        selected: Option<&[u32]>,
-    ) -> WcolResult<&[u32]> {
-        let rows = batch.row_count;
-        let words = words_for(rows);
-        self.mask.clear();
-        // Exact, as a floor counts one batch's words: none for a batch that fits.
-        self.mask.reserve_exact(words);
-        match selected {
-            Some(selected) => {
-                self.mask
-                    .extend_from_slice(&selected[..selected.len().min(words)]);
-                self.mask.resize(words, 0);
-            }
-            None => self.mask.resize(words, u32::MAX),
-        }
-        clear_tail(&mut self.mask, rows);
-        wcol_predicate::evaluate_conjunction(
-            &self.filters,
-            &mut self.scratch,
-            batch,
-            &mut self.mask,
-        )?;
-        for branches in &mut self.any {
-            keep_any(branches, batch, &mut self.mask)?;
+    /// Clear the rows of `mask`, words over `batch`'s rows, that not every predicate holds on.
+    pub(crate) fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> WcolResult<()> {
+        wcol_predicate::evaluate_conjunction(&self.filters, &mut self.scratch, batch, mask)?;
+        for or in &mut self.any {
+            or.retain(batch, mask)?;
         }
         for matching in &mut self.matching {
-            matching.retain(batch, &mut self.mask)?;
+            matching.retain(batch, mask)?;
         }
-        Ok(&self.mask)
+        Ok(())
     }
 
-    /// The rows of the last batch [`Self::select`] marked.
-    pub(crate) fn mask(&self) -> &[u32] {
-        &self.mask
+    /// Move the rows of `rest` that every predicate holds on into `took`, a branch's of an OR
+    /// or a `CASE`: `took`'s last rows go.
+    pub(crate) fn take(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        rest: &mut [u32],
+        took: &mut Vec<u32>,
+    ) -> WcolResult<()> {
+        took.clear();
+        took.extend_from_slice(rest);
+        self.retain(batch, took)?;
+        (rest.iter_mut().zip(took)).for_each(|(rest, took)| *rest &= !*took);
+        Ok(())
+    }
+}
+
+/// What the mask of [`mask_room`] holds.
+pub(crate) fn mask_bytes(batch_rows: usize) -> usize {
+    words_for(batch_rows) * size_of::<u32>()
+}
+
+/// An OR: a filter for each of its branches.
+struct Or {
+    branches: Vec<BatchFilter>,
+    /// The rows no branch has kept, and those the last one did, while it runs.
+    rest: Vec<u32>,
+    took: Vec<u32>,
+}
+
+impl Or {
+    /// Clear the rows of `mask` that no branch keeps: a row its branches are all FALSE or NULL
+    /// on is dropped, as SQL's OR is NULL there. Each branch tests only the rows no branch
+    /// before it kept.
+    fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> WcolResult<()> {
+        let Self {
+            branches,
+            rest,
+            took,
+        } = self;
+        rest.clear();
+        rest.extend_from_slice(mask);
+        for branch in branches {
+            if is_zero(rest) {
+                break;
+            }
+            branch.take(batch, rest, took)?;
+        }
+        mask.iter_mut()
+            .zip(rest)
+            .for_each(|(row, rest)| *row &= !*rest);
+        Ok(())
     }
 }
 
@@ -157,30 +209,6 @@ impl Matching {
             regex.is_match(text) != negated
         })
     }
-}
-
-/// Clear the rows of `mask` that no filter of `branches` keeps, an OR's: a row its branches
-/// are all FALSE or NULL on is dropped, as SQL's OR is NULL there. Each branch tests only the
-/// rows no branch before it kept, which `mask` holds as they go.
-fn keep_any(
-    branches: &mut [BatchFilter],
-    batch: &WcolBatch<'_>,
-    mask: &mut [u32],
-) -> WcolResult<()> {
-    let mut tested = 0;
-    while tested < branches.len() && !is_zero(mask) {
-        let kept = branches[tested].select(batch, Some(mask))?;
-        mask.iter_mut()
-            .zip(kept)
-            .for_each(|(row, kept)| *row &= !kept);
-        tested += 1;
-    }
-    // The branches' masks hold the rows kept, each once; any not tested hold an older batch's.
-    mask.fill(0);
-    for branch in &branches[..tested] {
-        (mask.iter_mut().zip(branch.mask())).for_each(|(row, kept)| *row |= kept);
-    }
-    Ok(())
 }
 
 /// `LIKE` and a regular expression test strings; on a numeric column each is an error when the

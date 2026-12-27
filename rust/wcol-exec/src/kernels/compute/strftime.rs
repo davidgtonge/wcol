@@ -3,11 +3,11 @@
 
 use wcol_data::date::{civil_from_days, days_from_civil};
 use wcol_data::error::WcolResult;
-use wcol_data::mask::words_for;
 use wcol_data::WcolColumn;
 
-use super::case::{each_int, kept_rows};
+use super::case::each_int;
 use super::concat::{decimal, DIGITS};
+use crate::kernels::filter::{mark_selected, mask_room};
 
 /// The most bytes a format writes of one time.
 pub const FORMAT_BYTES: usize = 256;
@@ -201,7 +201,7 @@ impl Strftime {
     pub fn new(format: Format, per_day: i64, batch_rows: usize) -> Self {
         Self {
             per_day,
-            kept: Vec::with_capacity(words_for(batch_rows)),
+            kept: mask_room(batch_rows),
             offsets: vec![0; batch_rows + 1],
             bytes: Vec::with_capacity(batch_rows * format.width()),
             format,
@@ -225,7 +225,7 @@ impl Strftime {
             offsets,
             bytes,
         } = self;
-        kept_rows(kept, selected, rows);
+        mark_selected(kept, selected, rows);
         let (offsets, nulls) = (&mut offsets[..rows + 1], &mut nulls[..rows]);
         offsets.fill(0);
         nulls.fill(0);

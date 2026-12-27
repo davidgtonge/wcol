@@ -4,13 +4,7 @@ use crate::{DictEntries, DictRef, Entries};
 
 /// `body`'s batch, its dictionary columns' dictionaries of `entries` entries.
 fn decode_with(body: &[u8], entries: usize) -> WcolResult<OwnedWcolBatch> {
-    decode_projection(body, |column| {
-        Ok(DictionaryValues {
-            scope: 0,
-            column,
-            entries: DictEntries::int64(&vec![0; entries]),
-        })
-    })
+    decode_projection(body, |_| Ok(DictEntries::int64(&vec![0; entries])))
 }
 
 /// `body`'s first column, decoded: dictionary columns get an entry for every id of these tests.
@@ -38,11 +32,7 @@ fn dict_ids<'a>(column: u32, ids: &'a [u32], nulls: &'a [u8]) -> WcolColumn<'a> 
         column,
         ids,
         nulls,
-        dictionary: DictRef::Lent {
-            scope: 0,
-            column,
-            entries: Entries::Int64(&[]),
-        },
+        dictionary: DictRef::Lent(Entries::Int64(&[])),
     }
 }
 

@@ -84,26 +84,12 @@ fn keep_from_moves_ids_from_a_middle_row() {
     out.keep_from(1, &mut []);
     let dictionary = Entries::Int32(&[]);
     assert_eq!(
-        out.view(
-            0,
-            out.rows(),
-            &[],
-            None,
-            Some(DictRef::Lent {
-                scope: 0,
-                column: 0,
-                entries: dictionary,
-            })
-        ),
+        out.view(0, out.rows(), &[], None, Some(DictRef::Lent(dictionary))),
         WcolColumn::DictId {
             column: 0,
             ids: &[2, 0, 3],
             nulls: &[1, 0, 1],
-            dictionary: DictRef::Lent {
-                scope: 0,
-                column: 0,
-                entries: dictionary,
-            },
+            dictionary: DictRef::Lent(dictionary),
         }
     );
 }

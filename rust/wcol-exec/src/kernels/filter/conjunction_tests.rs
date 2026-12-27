@@ -1,6 +1,6 @@
 use super::*;
 use wcol_data::catalog::{ColumnKind, PhysicalType};
-use wcol_data::{IntValues, OwnedWcolBatch, WcolColumn};
+use wcol_data::{DictEntries, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn selected_rows(mask: &[u32]) -> Vec<usize> {
@@ -116,7 +116,6 @@ fn select_keeps_already_cleared_bits() {
 /// a table cached for another row group's.
 #[test]
 fn each_row_groups_dictionary_is_tested_afresh() {
-    use wcol_data::{DictEntries, DictionaryValues};
     let number = CatalogColumn {
         name: "d".into(),
         kind: ColumnKind::Number,
@@ -143,16 +142,8 @@ fn each_row_groups_dictionary_is_tested_afresh() {
         let base = if scope % 2 == 0 { 0 } else { 46 };
         let entries = DictEntries::int64(&(base..base + 4).collect::<Vec<i64>>());
         let mut batch = OwnedWcolBatch::empty();
-        batch.push_dict_id_column(
-            0,
-            vec![0, 1, 2, 3],
-            vec![1; 4],
-            DictionaryValues {
-                scope,
-                column: 0,
-                entries,
-            },
-        );
+        batch.set_scope(scope);
+        batch.push_dict_id_column(0, vec![0, 1, 2, 3], vec![1; 4], entries);
         batch.set_row_count(4).unwrap();
         let mut columns = Vec::new();
         let hits = selected_rows(filter.select(&batch.view_with(&mut columns), None).unwrap());
@@ -392,10 +383,10 @@ fn a_regex_keeps_the_rows_it_matches_and_no_null() {
 }
 
 /// A dictionary's entries are each tested once for the rows that have them, NULL rows kept
-/// by none, and a new dictionary tested afresh.
+/// by none, and another dictionary tested afresh: one of another scope at the same column number,
+/// one renumbered onto that number, or the first again, each of as many entries.
 #[test]
 fn a_regex_tests_a_dictionarys_entries() {
-    use wcol_data::DictionaryValues;
     let catalog = [text_col("t")];
     let predicate = Predicate::Regex {
         column: 0,
@@ -405,22 +396,22 @@ fn a_regex_tests_a_dictionarys_entries() {
     let mut filter = BatchFilter::from_predicates(&[predicate], &catalog, 8)
         .unwrap()
         .unwrap();
-    for (scope, entries, want) in [
-        (0, ["apple", "banana"], vec![1, 3]),
-        (1, ["cherry", "avocado"], vec![0, 2]),
+    for (scope, column, entries, want) in [
+        (0, 0, ["apple", "banana"], vec![1, 3]),
+        (1, 0, ["cherry", "avocado"], vec![0, 2]),
+        (2, 4, ["apricot", "date"], vec![1, 3]),
+        (3, 4, ["elder", "almond"], vec![0, 2]),
+        (0, 0, ["apple", "banana"], vec![1, 3]),
     ] {
         let mut batch = OwnedWcolBatch::empty();
         batch.push_dict_id_column(
-            0,
+            column,
             vec![0, 1, 0, 1, 1],
             vec![1, 1, 1, 1, 0],
-            DictionaryValues {
-                scope,
-                column: 0,
-                entries: wcol_data::DictEntries::byte_arrays(&entries),
-            },
+            DictEntries::byte_arrays(&entries),
         );
         batch.set_row_count(5).unwrap();
+        batch.renumber(scope, |_| Some(0)).unwrap();
         let mut columns = Vec::new();
         let hits = selected_rows(filter.select(&batch.view_with(&mut columns), None).unwrap());
         assert_eq!(hits, want, "dictionary {scope}");

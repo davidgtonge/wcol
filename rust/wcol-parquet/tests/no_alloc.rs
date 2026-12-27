@@ -303,7 +303,7 @@ fn scan(
             Action::Batch(batch) => {
                 seen.batches += 1;
                 for k in 0..columns {
-                    if let WcolColumn::DictId { dictionary, .. } = batch.column(k, k as u32, 0) {
+                    if let WcolColumn::DictId { dictionary, .. } = batch.column(k, k as u32) {
                         match dictionary.as_entries() {
                             Entries::Bytes(..) => seen.ids += 1,
                             _ => seen.number_ids += 1,

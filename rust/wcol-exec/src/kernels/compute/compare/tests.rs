@@ -1,5 +1,5 @@
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
-use wcol_data::{DictEntries, DictRef, DictionaryValues};
+use wcol_data::{DictEntries, DictRef};
 use wcol_predicate::CmpOp;
 
 use super::*;
@@ -22,11 +22,7 @@ fn texts_compare_by_their_bytes() {
         null_free: false,
     };
     let catalog = [text.clone(), text];
-    let words = DictionaryValues {
-        scope: 0,
-        column: 1,
-        entries: DictEntries::byte_arrays(&[&b"ab"[..], b"", b"\xc3\xa9"]),
-    };
+    let words = DictEntries::byte_arrays(&[&b"ab"[..], b"", b"\xc3\xa9"]);
     // 'ab', '', 'abc', 'z', NULL and a row whose span runs backwards.
     let columns = [
         text_column(0, &[0, 2, 2, 5, 6, 90, 3], b"ababcz", &[1, 1, 1, 1, 0, 1]),

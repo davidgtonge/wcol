@@ -8,7 +8,9 @@ use crate::batch::emptied_views;
 use crate::error::{ErrorClass, WcolError, WcolResult};
 
 use super::wcs_projection::owned_batch_from_projection_body_with_dicts;
-use crate::dictionary_frame::{apply_dictionary_payload, dictionary_chunk, write_dictionary_chunk};
+use crate::dictionary_frame::{
+    apply_dictionary_payload, dictionary_chunk, write_dictionary_chunk, Dictionaries, ScopedColumn,
+};
 use crate::projection::{
     max_rows_for_body_budget, projection_body_byte_len, write_projection, FrameSizes,
 };
@@ -18,7 +20,7 @@ use crate::wcs::{
     WCS_HEADER_BYTES, WCS_MAX_PAYLOAD,
 };
 use crate::wcs_frame::{self, Carry, Header};
-use crate::{DictRef, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn};
+use crate::{DictEntries, DictRef, OwnedWcolBatch, WcolBatch, WcolColumn};
 
 mod forward;
 pub use forward::RowFrameForward;
@@ -26,7 +28,8 @@ pub use forward::RowFrameForward;
 /// Work that has not been written yet, in frame order.
 enum Staged {
     Dictionary {
-        dictionary: DictionaryValues,
+        of: ScopedColumn,
+        dictionary: DictEntries,
         next_entry: usize,
         /// Index of `dictionary`'s first entry on the wire: non-zero for a sparse chunk.
         base: usize,
@@ -155,7 +158,11 @@ impl RowBatchWcsEgress {
                 column, dictionary, ..
             } = col
             {
-                self.enqueue_dictionary(view.dict_scope, *dictionary, *column, partition)?;
+                let of = ScopedColumn {
+                    scope: view.dict_scope,
+                    column: *column,
+                };
+                self.enqueue_dictionary(of, *dictionary, partition)?;
             }
         }
         self.views = emptied_views(columns);
@@ -237,11 +244,6 @@ impl RowBatchWcsEgress {
         // Frames carry only ids, so the staged batch keeps the scan's dictionary handle.
         let mut chunks = Vec::new();
         batch.remap_dict_ids(|column, ids, nulls, dict| -> WcolResult<()> {
-            if dict.scope != scope || dict.column != column {
-                return Err(WcolError::from(
-                    "dictionary scope does not match the batch column",
-                ));
-            }
             // The receiver decodes ids against the column's dictionary, so its first rows of
             // the scope bring one, even with no entries.
             let first = !self.sparse_ids.contains_key(&column);
@@ -264,15 +266,16 @@ impl RowBatchWcsEgress {
                 }
             }
             if first || !added.is_empty() {
-                let chunk = dict.subset(&added)?;
-                chunks.push((chunk, base));
+                let of = ScopedColumn { scope, column };
+                chunks.push((of, dict.as_entries().subset(&added)?, base));
             }
             Ok(())
         })?;
-        for (dictionary, base) in chunks {
+        for (of, dictionary, base) in chunks {
             // Fail before queueing if the next entry cannot fit in one frame.
-            dictionary_chunk(&dictionary, 0, self.payload)?;
+            dictionary_chunk(of, &dictionary, 0, self.payload)?;
             self.staged.push_back(Staged::Dictionary {
+                of,
                 dictionary,
                 next_entry: 0,
                 base,
@@ -293,34 +296,29 @@ impl RowBatchWcsEgress {
 
     fn enqueue_dictionary(
         &mut self,
-        view_scope: u32,
+        of: ScopedColumn,
         dictionary: DictRef<'_>,
-        column: u32,
         partition: u32,
     ) -> WcolResult<()> {
-        let id = dictionary.id();
-        if id.scope != view_scope || id.column != column {
-            return Err(WcolError::from(
-                "dictionary scope does not match the batch column",
-            ));
-        }
+        let count = dictionary.entry_count();
         // A dictionary not yet sent goes even with no entries: the receiver decodes ids
         // against it.
-        let sent = match self.sent_dict_entries.get(&column) {
-            Some(&sent) if sent >= id.entries => return Ok(()),
+        let sent = match self.sent_dict_entries.get(&of.column) {
+            Some(&sent) if sent >= count => return Ok(()),
             Some(&sent) => sent,
             None => 0,
         };
         let dictionary = dictionary.keep();
         // Fail before queueing if the next entry cannot fit in one frame.
-        dictionary_chunk(&dictionary, sent, self.payload)?;
+        dictionary_chunk(of, &dictionary, sent, self.payload)?;
         self.staged.push_back(Staged::Dictionary {
+            of,
             dictionary,
             next_entry: sent,
             base: 0,
             partition,
         });
-        self.sent_dict_entries.insert(column, id.entries);
+        self.sent_dict_entries.insert(of.column, count);
         Ok(())
     }
 
@@ -362,11 +360,12 @@ impl RowBatchWcsEgress {
                     }
                 }
                 Staged::Dictionary {
+                    of,
                     dictionary,
                     next_entry,
                     ..
                 } => {
-                    let chunk = dictionary_chunk(dictionary, *next_entry, self.payload)?;
+                    let chunk = dictionary_chunk(*of, dictionary, *next_entry, self.payload)?;
                     Next {
                         payload: chunk.bytes,
                         end: chunk.entries.end,
@@ -400,14 +399,15 @@ impl RowBatchWcsEgress {
                 (passed.frame_type, passed.partition, next.end == wire.len())
             }
             Some(Staged::Dictionary {
+                of,
                 dictionary,
                 next_entry,
                 base,
                 partition,
             }) => {
-                write_dictionary_chunk(dictionary, *next_entry..next.end, *base, payload)?;
+                write_dictionary_chunk(*of, dictionary, *next_entry..next.end, *base, payload)?;
                 *next_entry = next.end;
-                let done = next.end == dictionary.entry_count();
+                let done = next.end == dictionary.as_entries().len();
                 (FRAME_DICTIONARY, *partition, done)
             }
             Some(Staged::Rows {
@@ -560,7 +560,7 @@ pub struct RowBatchWcsIngress {
     /// frames come before its rows. A source's rows in another scope forget its last one's, as
     /// the sender does (`RowBatchWcsEgress::scope`): a decoded batch holds its own, so none is
     /// needed again.
-    dicts: HashMap<(u32, u32), DictionaryValues>,
+    dicts: Dictionaries,
     /// The scope of the last rows of each source, by its frames' partition: one, unless a task
     /// passed on several producers' frames ([`RowFrameForward`]), no two of a scope.
     scopes: HashMap<u32, u32>,
@@ -601,10 +601,7 @@ impl RowBatchWcsIngress {
     /// for twice them before the next frames arrive needs at most twice those frames' entries
     /// more as they join.
     pub fn dictionary_bytes(&self) -> usize {
-        self.dicts
-            .values()
-            .map(|dictionary| dictionary.entries.byte_len())
-            .sum()
+        self.dicts.values().map(DictEntries::byte_len).sum()
     }
 
     /// Decode the frames `input` completes, each read where it lies in `input`.
@@ -627,13 +624,13 @@ impl RowBatchWcsIngress {
                     let scope = batch.dict_scope();
                     let last = scopes.insert(header.partition, scope);
                     if let Some(last) = last.filter(|last| *last != scope) {
-                        dicts.retain(|&(scope, _), _| scope != last);
+                        dicts.retain(|of, _| of.scope != last);
                     }
                     batches.push(batch);
                 }
                 FRAME_SOURCE_END => {
                     if let Some(last) = scopes.remove(&header.partition) {
-                        dicts.retain(|&(scope, _), _| scope != last);
+                        dicts.retain(|of, _| of.scope != last);
                     }
                 }
                 FRAME_END => *stream_complete = true,

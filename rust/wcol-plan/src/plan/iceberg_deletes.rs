@@ -128,8 +128,8 @@ fn add_rows(
     paths: &HashMap<&[u8], usize>,
     deleted: &mut [Vec<u64>],
 ) -> WcolResult<()> {
-    let files = batch.column(path, 0, 0);
-    let positions = batch.column(position, 1, 0);
+    let files = batch.column(path, 0);
+    let positions = batch.column(position, 1);
     // Rows are sorted by path, so most are of the file before's.
     let mut last: (&[u8], Option<usize>) = (&[], None);
     for row in 0..batch.rows {

@@ -430,7 +430,7 @@ fn has_value(nulls: &[u8], row: usize) -> bool {
 /// The dictionary `column`'s ids index, shared rather than copied; none if it is plain.
 fn shared_entries(column: &WcolColumn<'_>) -> Option<DictEntries> {
     match column {
-        WcolColumn::DictId { dictionary, .. } => Some(dictionary.keep().entries),
+        WcolColumn::DictId { dictionary, .. } => Some(dictionary.keep()),
         _ => None,
     }
 }

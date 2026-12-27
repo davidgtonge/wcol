@@ -3,9 +3,7 @@
 use std::sync::Arc;
 
 use wcol_data::error::WcolResult;
-use wcol_data::{
-    DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, IntValues, WcolColumn,
-};
+use wcol_data::{DictEntries, DictRef, DictionaryId, Entries, IntValues, WcolBatch, WcolColumn};
 
 use crate::program::compute::ColumnExpr;
 
@@ -24,7 +22,7 @@ pub(super) enum Held {
     /// dictionary `from`, and kept while the input's batches have it.
     Derived {
         from: DictionaryId,
-        dictionary: DictionaryValues,
+        dictionary: DictEntries,
     },
 }
 
@@ -41,7 +39,7 @@ impl Ints {
         &mut self,
         id: u32,
         input: Option<WcolColumn<'_>>,
-        rows: usize,
+        batch: &WcolBatch<'_>,
         nulls: &mut [u8],
     ) -> WcolResult<()> {
         let column = Out { id, nulls };
@@ -49,10 +47,12 @@ impl Ints {
             (ColumnExpr::Constant(_), _) => Ok(()),
             (ColumnExpr::RowId, _) => Err(format!("row id {id} is the source's to fill").into()),
             (ColumnExpr::MinuteOfHour { .. }, Some(input)) => {
-                self.map_int(column, input, rows, |seconds| seconds.rem_euclid(3600) / 60)
+                self.map_int(column, input, batch, |seconds| {
+                    seconds.rem_euclid(3600) / 60
+                })
             }
-            (ColumnExpr::ByteLength { .. }, Some(input)) => self.byte_length(column, input, rows),
-            (ColumnExpr::CharLength { .. }, Some(input)) => self.char_length(column, input, rows),
+            (ColumnExpr::ByteLength { .. }, Some(input)) => self.byte_length(column, input, batch),
+            (ColumnExpr::CharLength { .. }, Some(input)) => self.char_length(column, input, batch),
             (
                 ColumnExpr::MapText { .. }
                 | ColumnExpr::Case { .. }
@@ -81,9 +81,10 @@ impl Ints {
         &mut self,
         Out { id, nulls }: Out<'_>,
         input: WcolColumn<'_>,
-        rows: usize,
+        batch: &WcolBatch<'_>,
         f: impl Fn(i64) -> i64,
     ) -> WcolResult<()> {
+        let rows = batch.row_count;
         match input {
             WcolColumn::I64 {
                 values,
@@ -108,9 +109,14 @@ impl Ints {
                 self.held = Held::Plain;
                 Ok(())
             }
-            WcolColumn::DictId { dictionary, .. } => self.derive(id, dictionary, |entries, at| {
-                entries.int(at).map(&f).ok_or("an integer dictionary entry")
-            }),
+            WcolColumn::DictId {
+                column, dictionary, ..
+            } => self.derive(
+                id,
+                batch.dictionary_id(column, dictionary),
+                dictionary,
+                |entries, at| entries.int(at).map(&f).ok_or("an integer dictionary entry"),
+            ),
             WcolColumn::F64 { .. } | WcolColumn::Utf8 { .. } => {
                 Err(format!("computed column {id} needs integers").into())
             }
@@ -121,8 +127,9 @@ impl Ints {
         &mut self,
         Out { id, nulls }: Out<'_>,
         input: WcolColumn<'_>,
-        rows: usize,
+        batch: &WcolBatch<'_>,
     ) -> WcolResult<()> {
+        let rows = batch.row_count;
         match input {
             WcolColumn::Utf8 {
                 offsets,
@@ -146,10 +153,17 @@ impl Ints {
                 self.held = Held::Plain;
                 Ok(())
             }
-            WcolColumn::DictId { dictionary, .. } => self.derive(id, dictionary, |entries, at| {
-                let bytes = entries.bytes(at).ok_or("a text dictionary entry")?;
-                Ok(bytes.len() as i64)
-            }),
+            WcolColumn::DictId {
+                column, dictionary, ..
+            } => self.derive(
+                id,
+                batch.dictionary_id(column, dictionary),
+                dictionary,
+                |entries, at| {
+                    let bytes = entries.bytes(at).ok_or("a text dictionary entry")?;
+                    Ok(bytes.len() as i64)
+                },
+            ),
             WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
                 Err(format!("computed column {id} needs text").into())
             }
@@ -162,8 +176,9 @@ impl Ints {
         &mut self,
         Out { id, nulls }: Out<'_>,
         input: WcolColumn<'_>,
-        rows: usize,
+        batch: &WcolBatch<'_>,
     ) -> WcolResult<()> {
+        let rows = batch.row_count;
         match input {
             WcolColumn::Utf8 {
                 offsets,
@@ -192,12 +207,19 @@ impl Ints {
                 self.held = Held::Plain;
                 Ok(())
             }
-            WcolColumn::DictId { dictionary, .. } => self.derive(id, dictionary, |entries, at| {
-                entries
-                    .bytes(at)
-                    .map(char_count)
-                    .ok_or("a text dictionary entry")
-            }),
+            WcolColumn::DictId {
+                column, dictionary, ..
+            } => self.derive(
+                id,
+                batch.dictionary_id(column, dictionary),
+                dictionary,
+                |entries, at| {
+                    entries
+                        .bytes(at)
+                        .map(char_count)
+                        .ok_or("a text dictionary entry")
+                },
+            ),
             WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
                 Err(format!("computed column {id} needs text").into())
             }
@@ -205,15 +227,15 @@ impl Ints {
     }
 
     /// Hold the rows as `dictionary`'s ids over its entries mapped by `entry`, computed once
-    /// for each dictionary. The last one's goes first, so at most one is held.
+    /// for each dictionary, by its id `from`. The last one's goes first, so at most one is held.
     fn derive(
         &mut self,
         column: u32,
+        from: DictionaryId,
         dictionary: DictRef<'_>,
         entry: impl Fn(Entries<'_>, usize) -> Result<i64, &'static str>,
     ) -> WcolResult<()> {
-        let id = dictionary.id();
-        if !matches!(self.held, Held::Derived { from, .. } if from == id) {
+        if !matches!(self.held, Held::Derived { from: had, .. } if had == from) {
             self.held = Held::Plain;
             let entries = dictionary.as_entries();
             let mut bytes = Vec::with_capacity(entries.len() * size_of::<i64>());
@@ -222,15 +244,8 @@ impl Ints {
                     .map_err(|what| format!("computed column {column} needs {what}"))?;
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
-            let dictionary = DictionaryValues {
-                scope: id.scope,
-                column,
-                entries: DictEntries::Int64(Arc::new(bytes)),
-            };
-            self.held = Held::Derived {
-                from: id,
-                dictionary,
-            };
+            let dictionary = DictEntries::Int64(Arc::new(bytes));
+            self.held = Held::Derived { from, dictionary };
         }
         Ok(())
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{utf8_span, DictEntries, DictionaryValues, Entry, WcolColumn};
+use crate::{utf8_span, DictEntries, Entry, WcolColumn};
 
 mod codec;
 mod frames;
@@ -53,20 +53,8 @@ pub(super) fn round_trip(batches: &[OwnedWcolBatch]) -> Vec<OwnedWcolBatch> {
     ingress.take_batches()
 }
 
-pub(super) fn dict_int(scope: u32, column: u32, values: &[i64]) -> DictionaryValues {
-    DictionaryValues {
-        scope,
-        column,
-        entries: DictEntries::int64(values),
-    }
-}
-
-pub(super) fn dict_bytes(scope: u32, column: u32, values: &[&[u8]]) -> DictionaryValues {
-    DictionaryValues {
-        scope,
-        column,
-        entries: DictEntries::byte_arrays(values),
-    }
+pub(super) fn dict_bytes(values: &[&[u8]]) -> DictEntries {
+    DictEntries::byte_arrays(values)
 }
 
 /// Each column's cells as bytes (`None` for null): a dictionary column and its plain

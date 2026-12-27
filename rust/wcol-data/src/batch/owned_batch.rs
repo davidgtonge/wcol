@@ -1,6 +1,6 @@
 use super::values::{gather, FloatVec, IntVec};
 use super::wcol_batch::{
-    pack_utf8, text_end, utf8_span, DictionaryValues, Entries, WcolBatch, WcolColumn,
+    pack_utf8, text_end, utf8_span, DictEntries, Entries, WcolBatch, WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
 use crate::mask::{for_each_set, SelectionMask};
@@ -25,6 +25,7 @@ enum Ids {
 #[derive(Clone, Default)]
 pub struct OwnedWcolBatch {
     row_count: usize,
+    /// The scope of its columns' dictionaries, all of them.
     dict_scope: u32,
     columns: Vec<OwnedColumn>,
     /// Set by filter; aggregate reads via [`Self::effective_selection_mask`].
@@ -86,7 +87,7 @@ impl OwnedWcolBatch {
     /// Rewrite each dictionary-id column in place: `remap(column, ids, nulls, dictionary)`.
     pub(crate) fn remap_dict_ids<E>(
         &mut self,
-        mut remap: impl FnMut(u32, &mut [u32], &[u8], &mut DictionaryValues) -> Result<(), E>,
+        mut remap: impl FnMut(u32, &mut [u32], &[u8], &DictEntries) -> Result<(), E>,
     ) -> Result<(), E> {
         for col in &mut self.columns {
             if let OwnedData::DictId { ids, dict } = &mut col.data {
@@ -96,32 +97,22 @@ impl OwnedWcolBatch {
         Ok(())
     }
 
-    /// Each column, and a dictionary column's dictionary, numbered as `to` numbers it: a
-    /// column it does not number is an error.
-    pub fn renumber(&mut self, to: impl Fn(u32) -> Option<u32>) -> WcolResult<()> {
+    /// Each column numbered as `to` numbers it, in `scope`: a column it does not number is an
+    /// error. A scope numbers its dictionaries one way, so the new numbers need a scope of
+    /// their own.
+    pub fn renumber(&mut self, scope: u32, to: impl Fn(u32) -> Option<u32>) -> WcolResult<()> {
+        self.dict_scope = scope;
         for col in &mut self.columns {
             let column = col.column;
             col.column = to(column).ok_or_else(|| format!("no number for column {column}"))?;
-            if let OwnedData::DictId { dict, .. } = &mut col.data {
-                dict.column = col.column;
-            }
         }
         Ok(())
     }
 
+    /// Say which scope its dictionaries are of. A task that reads several producers' streams
+    /// keeps their scopes apart: each numbers its own from its row groups.
     pub fn set_scope(&mut self, scope: u32) {
         self.dict_scope = scope;
-    }
-
-    /// Move this batch and its dictionaries to `scope`. A task that reads several producers'
-    /// streams keeps their scopes apart: each numbers its own from its row groups.
-    pub fn rescope(&mut self, scope: u32) {
-        self.dict_scope = scope;
-        for col in &mut self.columns {
-            if let OwnedData::DictId { dict, .. } = &mut col.data {
-                dict.scope = scope;
-            }
-        }
     }
 
     pub fn push_i64_column(&mut self, column: u32, values: Vec<i64>, nulls: Vec<u8>) {
@@ -145,7 +136,7 @@ impl OwnedWcolBatch {
         column: u32,
         ids: Vec<u32>,
         nulls: Vec<u8>,
-        dict: DictionaryValues,
+        dict: DictEntries,
     ) {
         self.columns.push(OwnedColumn {
             column,
@@ -413,7 +404,7 @@ impl OwnedWcolBatch {
 
     /// [`Self::heap_bytes`] with only the dictionaries `new` says are not counted yet: what
     /// holding it adds to holding batches that may share them.
-    pub fn heap_bytes_counting(&self, mut new: impl FnMut(&DictionaryValues) -> bool) -> usize {
+    pub fn heap_bytes_counting(&self, mut new: impl FnMut(&DictEntries) -> bool) -> usize {
         self.heap_bytes_besides_columns()
             + self
                 .columns
@@ -500,7 +491,7 @@ impl OwnedWcolBatch {
     /// column as it is or as its plain copy, whichever is more, and the widest one's copy
     /// besides. `new` says which dictionaries are not counted yet
     /// ([`Self::heap_bytes_counting`]).
-    pub fn gather_bytes(&self, mut new: impl FnMut(&DictionaryValues) -> bool) -> usize {
+    pub fn gather_bytes(&self, mut new: impl FnMut(&DictEntries) -> bool) -> usize {
         let (mut held, mut widest) = (self.heap_bytes_besides_columns(), 0);
         for col in &self.columns {
             let plain = col.plain_bytes(self.row_count);

@@ -406,7 +406,6 @@ pub(crate) fn start(
     let writing = &mut spills.writing;
     writing.segments = order_by_partition(resident, s, target);
     resident.table.states().widths(&mut writing.widths);
-    stats.spilled.runs += 1;
     Ok(Spill {
         run: new_run(spills),
         written: 0,
@@ -590,6 +589,12 @@ pub(crate) fn commit(
     stats: &mut SpillStats,
 ) {
     let (run, target, segments) = (spill.run, spill.target, &spills.writing.segments);
+    stats.spilled.absorb(Volume {
+        runs: 1,
+        records: table.len() as u64,
+        bytes: run.bytes,
+    });
+    stats.in_memory += run.memory;
     stats.peak_run_bytes += run.bytes - run.memory;
     let (bounds, mut end) = (&segments.bounds, run.bytes);
     for p in (0..target.partitions())

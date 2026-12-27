@@ -6,7 +6,7 @@ use super::{room, Form, Spills, Writing, PARTS};
 use crate::agg;
 use crate::run::{self, Segment};
 use crate::table::GroupTable;
-use crate::{Charge, Error, Meter, Resident, Scratch, Setup, Spill, SpillWait};
+use crate::{Error, Resident, Scratch, Setup, Spill, SpillWait};
 
 /// The partition of the group at `written` in the resident groups' order.
 fn partition_at(bounds: &[usize; PARTS + 1], written: usize) -> usize {
@@ -22,25 +22,19 @@ pub(crate) fn spill(
     spills: &mut Spills,
     spill: &mut Spill,
     scratch: &mut Scratch,
-    meter: &mut Meter,
 ) -> Result<Option<SpillWait>, Error> {
-    meter.charge(Charge::Other);
-    let stats = &mut meter.stats.spill;
     while spill.written < resident.table.len() {
         let goes = place(setup, resident.held, &spills.blocks, spill.run);
         if let Place::Ask(extra) = goes {
             return Ok(Some(SpillWait::KeepBlocks { extra }));
         }
         let (len, groups) = put_block(setup, resident, spills, spill, scratch)?;
-        stats.spilled.records += groups as u64;
-        stats.spilled.bytes += len as u64;
         if let Place::Host = goes {
             return Ok(Some(SpillWait::Write { len, groups }));
         }
         let block = &spills.writing.bytes[..len];
         spill.run = keep(&mut spills.blocks, spill.run, block)?;
         spill.written += groups;
-        stats.in_memory += len as u64;
     }
     Ok((spill.run.memory < spill.run.bytes).then_some(SpillWait::Seal))
 }

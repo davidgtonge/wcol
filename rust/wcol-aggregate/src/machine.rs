@@ -439,8 +439,8 @@ fn start_spill(c: &mut Common, parts: Parts, then: Then) -> Result<Phase, Error>
 
 /// Write `spill`'s blocks as far as the host need do nothing ([`spill::spill`]).
 fn write(c: &mut Common, spill: &mut Spill) -> Result<Option<SpillWait>, Error> {
-    let (scratch, meter) = (&mut c.scratch, &mut c.meter);
-    spill::spill(&c.setup, &c.resident, &mut c.spills, spill, scratch, meter)
+    c.meter.charge(Charge::Other);
+    spill::spill(&c.setup, &c.resident, &mut c.spills, spill, &mut c.scratch)
 }
 
 /// `spill`'s run is sealed, so its groups are the partitions': go on as `then`.

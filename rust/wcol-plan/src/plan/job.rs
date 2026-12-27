@@ -118,7 +118,7 @@ pub enum Host {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlannerHints {
     pub host: Host,
-    /// Spill is the default; `false` keeps reducers in memory and fails on budget.
+    /// `false` writes no group to R2: a plan that groups on reducers, which may need to, is refused.
     pub group_spill: Option<bool>,
     pub target_group_bytes: Option<u64>,
     pub hash_reducers: Option<u32>,

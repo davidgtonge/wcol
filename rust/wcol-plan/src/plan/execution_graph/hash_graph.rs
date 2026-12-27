@@ -2,7 +2,7 @@
 //! reads, and which of its groups each reducer keeps.
 
 use super::*;
-use crate::plan::physical_plan::{reducer_target, HashKeys, Merge, Writers};
+use crate::plan::physical_plan::{HashKeys, Merge, Writers};
 use crate::plan::query_dispatch::computed_catalog_column;
 use crate::plan::refusal::Refusal;
 use core::ops::Range;
@@ -272,7 +272,7 @@ impl HashGraph<'_> {
             cut: kept.cut,
             ties: kept.ties,
             having: kept.having,
-            spill: (reducer_target(hash), unplaced),
+            spill: (hash.spill_target, unplaced),
             emit_aggregates,
         })
     }
@@ -343,7 +343,7 @@ impl HashGraph<'_> {
         // Its table is sized as a reducer's, and its spill runs follow the reducers' sessions.
         let input = FinaliseInput::Merge(MergeInput {
             groups: self.groups()?,
-            spill_target: reducer_target(&self.config.hash_aggregate),
+            spill_target: self.config.hash_aggregate.spill_target,
             partition: self.layout.reducers(),
             having: (self.merge.aggregate.having.bound()).filter(|_| !self.layout.whole),
         });

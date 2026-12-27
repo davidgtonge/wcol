@@ -38,7 +38,7 @@ use crate::plan::late_rows::{plan_late_pick, plan_late_read};
 use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{
     CrossSlot, FixedReducers, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig,
-    ReadWindow, Sink, Tables, WcolPhysicalPlan,
+    ReadWindow, Sink, WcolPhysicalPlan,
 };
 #[cfg(feature = "native")]
 use crate::plan::query_dispatch::parse_arranged;
@@ -55,6 +55,7 @@ use std::sync::Arc;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::MAX_SOURCES;
+use wcol_exec::tasks::reduce::program::SpillTarget;
 
 pub enum JobPlan {
     /// Iterative training over a row-producing query graph. The host retains each worker's
@@ -588,18 +589,16 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
     if let Some(enabled) = hints.group_spill {
         config.hash_aggregate.group_spill_enabled = enabled;
     }
-    if let Some(bytes) = hints.target_group_bytes {
-        config.hash_aggregate.target_group_bytes = bytes;
-    }
     // A job planned for the native host moves its cross-slot edges between threads. Workers
     // refuse the plan (the coordinator does not know the transport), so nothing runs it there.
     if hints.host == Host::Native {
         config.cross_slot = CrossSlot::Thread;
         config.read_window = ReadWindow::NATIVE;
         // It sizes its reducers' tables when it opens the graph, unless the job fixes their target.
-        if hints.target_group_bytes.is_none() {
-            config.hash_aggregate.tables = Tables::HostShare;
-        }
+        config.hash_aggregate.spill_target = SpillTarget::HostShare;
+    }
+    if let Some(bytes) = hints.target_group_bytes {
+        config.hash_aggregate.spill_target = SpillTarget::Bytes(bytes);
     }
     if let Some(reducers) = hints.hash_reducers {
         config.hash_aggregate.reducers = Some(FixedReducers::new(reducers)?);

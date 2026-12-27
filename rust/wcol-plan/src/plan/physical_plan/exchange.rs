@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::plan::{range_sample, range_sort};
+use wcol_exec::tasks::reduce::program::SpillTarget;
 use wcol_exec::tasks::scan::program::{distinct_columns, scan_computations, RowSend};
 
 /// How a hash exchange lays rows out over the tasks after it: each key of columns `keys` in
@@ -188,9 +189,9 @@ pub fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) 
         return 1;
     }
     let largest = largest_reducer_count(hash.max_reducers);
-    let memory = match hash.tables {
-        Tables::Planned => bytes.div_ceil(hash.target_group_bytes.max(1)),
-        Tables::HostShare => 1,
+    let memory = match hash.spill_target {
+        SpillTarget::Bytes(target) => bytes.div_ceil(target.max(1)),
+        SpillTarget::HostShare => 1,
     };
     let input = rows.div_ceil(ROWS_PER_REDUCER);
     let need = memory.max(input).next_power_of_two();

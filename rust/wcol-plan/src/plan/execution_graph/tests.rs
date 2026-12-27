@@ -4,7 +4,7 @@ use crate::plan::output_plan::{OutputDestination, OutputLayout};
 use crate::plan::refusal::Refusal;
 use crate::plan::table_files::TableFiles;
 use crate::plan::{
-    CrossSlot, FixedReducers, Merge, PhysicalPlannerConfig, Shape, Sink, Tables, WcolPhysicalPlan,
+    CrossSlot, FixedReducers, Merge, PhysicalPlannerConfig, Shape, Sink, WcolPhysicalPlan,
 };
 use std::path::PathBuf;
 use wcol_aggregate::Cut;
@@ -743,10 +743,8 @@ fn a_gather_finaliser_reads_the_scans_partials() {
     assert_eq!(finaliser.tail, TailProgram::rows(steps));
     let merge = merge_input(finaliser);
     assert_eq!(merge.groups.group_by, vec![0]);
-    let spill_target = PhysicalPlannerConfig::default()
-        .hash_aggregate
-        .target_group_bytes;
-    assert_eq!(merge.spill_target, SpillTarget::Bytes(spill_target));
+    let spill_target = PhysicalPlannerConfig::default().hash_aggregate.spill_target;
+    assert_eq!(merge.spill_target, spill_target);
     assert_eq!((merge.partition, merge.having), (0, None));
     // No reducer folds a gather's pairs: the finaliser reads them as the scans send them.
     let kinds: Vec<AggKind> = merge.groups.aggregates.iter().map(|agg| agg.kind).collect();
@@ -765,11 +763,9 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
     let finaliser = root_program(&exec);
     assert_eq!(finaliser.producer_count, 2);
     // Its spill session follows its reducers' (partitions 0 and 1).
-    let spill_target = PhysicalPlannerConfig::default()
-        .hash_aggregate
-        .target_group_bytes;
+    let spill_target = PhysicalPlannerConfig::default().hash_aggregate.spill_target;
     let merge = merge_input(finaliser);
-    assert_eq!(merge.spill_target, SpillTarget::Bytes(spill_target));
+    assert_eq!(merge.spill_target, spill_target);
     assert_eq!((merge.partition, merge.having), (2, None));
     assert_eq!(finaliser.tail, TailProgram::rows(steps));
     // The reducers fold COUNT(DISTINCT)'s pairs: their output counts each group's values.
@@ -782,7 +778,7 @@ fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
-    config.hash_aggregate.tables = Tables::HostShare;
+    config.hash_aggregate.spill_target = SpillTarget::HostShare;
     let (exec, _, _) = plan_with(sql, ("flat", &flat_footer()), 8, &config).unwrap();
     // No target of the plan's own: the host sizes each table to its share.
     let share = SpillTarget::HostShare;

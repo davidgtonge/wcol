@@ -25,7 +25,6 @@ fn answer_on(lake: &Engine, tables: &[Table], sql: Sql, workers: usize) -> WcolR
         row_cap: 0,
         answer: u64::MAX,
         ahead: 32 << 20,
-        time: None,
     };
     let tables = (tables
         .iter()

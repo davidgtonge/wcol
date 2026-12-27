@@ -65,6 +65,8 @@ pub struct Settings {
     pub at_once: usize,
     /// Each one's.
     pub limits: Limits,
+    /// How long each may work, `None` for as long as it takes.
+    pub time: Option<Duration>,
     /// Bytes scanned past which a query is a heavy one, of which half as many run at once.
     pub heavy: u64,
     /// How long a query waits for its turn.
@@ -178,7 +180,7 @@ impl Server {
                 };
                 let times = Times {
                     hold: settings.hold,
-                    work: settings.limits.time,
+                    work: settings.time,
                     room: settings.wait,
                 };
                 let beside = Beside::new(*athena, s3, Arc::clone(&room), times)?;
@@ -256,7 +258,7 @@ impl Server {
 
     fn query(&self, sql: &str, is_gone: &(dyn Fn() -> bool + Sync)) -> Reply {
         let stop = Stop::default();
-        let mut watch = Watch::new(&stop, self.settings.limits.time, is_gone);
+        let mut watch = Watch::new(&stop, self.settings.time, is_gone);
         let why = match self.answer(sql, &mut watch) {
             Ok(answered) => {
                 let mut headers = vec![("server-timing", server_timing(&answered))];
@@ -486,8 +488,8 @@ mod tests {
             row_cap: 0,
             answer: 1 << 20,
             ahead: 0,
-            time: None,
         },
+        time: None,
         // Any that reads a column.
         heavy: 0,
         wait: Duration::from_secs(3600),

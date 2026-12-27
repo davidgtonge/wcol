@@ -12,7 +12,6 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_exec::transport::spill::Grant;
 
-use super::memory::Growth;
 use super::spill::SpillIo;
 use crate::file_at::{read_exact_at, storage_failed};
 
@@ -113,15 +112,6 @@ pub(super) enum Completion {
     Grown(Grant),
     /// The I/O operation failed.
     Failed(WcolError),
-}
-
-/// What the pool's answer to a growth gives its task now: nothing while it waits.
-pub(super) fn grown(growth: Growth) -> Option<Completion> {
-    match growth {
-        Growth::Granted => Some(Completion::Grown(Grant::Granted)),
-        Growth::Refused => Some(Completion::Grown(Grant::Refused)),
-        Growth::Waits => None,
-    }
 }
 
 /// Run `io`, reading `sources`: the I/O itself, on whichever thread runs it.

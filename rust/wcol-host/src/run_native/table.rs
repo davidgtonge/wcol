@@ -30,6 +30,8 @@ pub(super) struct Table<U, T, E> {
     /// theirs may be out, and use their memory until the run's I/O threads have stopped.
     refused: Vec<Taken<U, T>>,
     ready: Vec<usize>,
+    /// The scans the pool had no room for since a task last ended.
+    turned_away: Vec<usize>,
     completions: Vec<VecDeque<Completion>>,
     /// Whether any of a task's `completions` wait, set and cleared with them.
     pending: Arc<[AtomicBool]>,
@@ -61,6 +63,7 @@ impl<U, T, E> Table<U, T, E> {
             unfinished: slots.len(),
             slots,
             refused: Vec::new(),
+            turned_away: Vec::new(),
             claims,
             pool,
         }
@@ -105,6 +108,7 @@ impl<U, T, E> Table<U, T, E> {
     pub fn start(&mut self, index: usize) -> Result<Option<Started<U, T>>, BadTransition> {
         let at = self.ready.swap_remove(index);
         if !self.pool.open(at) {
+            self.turned_away.push(at);
             return Ok(None);
         }
         Ok(Some((at, self.slots[at].start()?)))
@@ -154,9 +158,9 @@ impl<U, T, E> Table<U, T, E> {
         let pool = &mut self.pool;
         self.slots[at].ended(|| end(pool.ended(at)))?;
         self.unfinished -= 1;
-        let woken = self.pool.woken();
-        self.ready.extend(&woken);
-        Ok(woken.len() + self.grant_growths()?)
+        let woken = self.turned_away.len();
+        self.ready.append(&mut self.turned_away);
+        Ok(woken + self.grant_growths()?)
     }
 
     /// The completions that wait for task `at`, oldest first.
@@ -194,11 +198,11 @@ impl<U, T, E> Table<U, T, E> {
         self.answer_growths(granted, Grant::Granted)
     }
 
-    /// Refuse the waiting growths, as no task runs that could give memory back: how many tasks
-    /// that put on the ready queue.
-    pub fn refuse_growths(&mut self) -> Result<usize, BadTransition> {
+    /// Refuse the waiting growths, as no task runs that could give memory back: their scans are
+    /// ready, each to fail.
+    pub fn refuse_growths(&mut self) -> Result<(), BadTransition> {
         let refused = self.pool.refuse_waiting();
-        self.answer_growths(refused, Grant::Refused)
+        self.answer_growths(refused, Grant::Refused).map(drop)
     }
 
     fn answer_growths(&mut self, tasks: Vec<usize>, grant: Grant) -> Result<usize, BadTransition> {

@@ -47,7 +47,7 @@ use crate::alloc_track;
 use super::claims::Claims;
 use super::error::task_error;
 use super::events::{Event, Message, Outside};
-use super::io::{grown, run_io, Completion, Io};
+use super::io::{run_io, Completion, Io};
 use super::measure::{Ended, Waited};
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
@@ -363,10 +363,13 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             match state.table.idle(out, state.held) {
                 // The worker that ended the last task has stopped the run.
                 Idle::Done => return,
-                Idle::RefuseGrowths => match state.table.refuse_growths() {
-                    Ok(queued) => shared.notify(queued),
-                    Err(bad) => shared.fail(&mut state, bad.into()),
-                },
+                // This worker takes the first scan refused, which fails the run and so wakes the
+                // others: only a scan's growth waits, and it has nowhere to spill.
+                Idle::RefuseGrowths => {
+                    if let Err(bad) = state.table.refuse_growths() {
+                        shared.fail(&mut state, bad.into());
+                    }
+                }
                 // Some task is parked, or waits its turn for room that no scan holds any more:
                 // a pool bug.
                 Idle::Stalled => {
@@ -638,7 +641,8 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
-        grown(self.shared.lock().table.pool.grow(at, plan))
+        let grant = self.shared.lock().table.pool.grow(at, plan);
+        grant.map(Completion::Grown)
     }
 
     fn grown(&mut self, at: usize) -> Result<(), BadTransition> {

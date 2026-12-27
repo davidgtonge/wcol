@@ -682,8 +682,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   once. Where their floors would leave less than an eighth of the budget free beside those of its
   other tasks and the host's structures (`ROW_SCAN_EIGHTHS`), the host reserves the room and not
   the floors: a scan's floor is reserved when a worker first runs it, and a scan there is no
-  room for is queued again when a task ends. Each task's `Turn` in the pool says which it is:
-  open, waiting, or waiting and found no room since a task last ended. The eighth holds the rows the root asks for. The
+  room for is queued again when a task ends. The eighth holds the rows the root asks for. The
   other tasks' floors once came out of it: at 256 MiB two window queries over full hits, with
   100 and 117 MiB of those, had nothing free and failed at their first growth
   (`room_to_grow_is_kept_beside_large_roots`). Such a graph is refused only if its largest scan

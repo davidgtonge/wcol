@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use wcol_exec::transport::spill::GrowPlan;
 
 use super::super::memory::tests::{PoolKey, Standing};
-use super::super::memory::{Floor, Growth as Answer, ScanFloor, Turns};
+use super::super::memory::{Floor, ScanFloor, Turns};
 use super::super::run::{Idle, State};
 use super::*;
 
@@ -121,6 +121,7 @@ impl Clone for Table<(), (), ()> {
             slots: self.slots.clone(),
             refused: self.refused.clone(),
             ready: self.ready.clone(),
+            turned_away: self.turned_away.clone(),
             completions: self.completions.clone(),
             pending: self.pending.iter().map(flag).collect(),
             claims: self.claims.clone(),
@@ -270,17 +271,17 @@ impl Model {
                     or_spill_rows: !self.shape.scans(at),
                     ..GROWTH
                 };
-                match table.pool.grow(at, plan) {
-                    Answer::Granted => self.answer(at, Grant::Granted),
-                    Answer::Refused => self.answer(at, Grant::Refused),
-                    Answer::Waits => {}
+                if let Some(grant) = table.pool.grow(at, plan) {
+                    self.answer(at, grant);
                 }
             }
             Event::Grown(at) => {
                 self.tasks[at].growth = Growth::None;
                 self.tasks[at].grown -= GROWTH.temporary_bytes;
                 table.pool.grown(at);
-                table.grant_growths().unwrap();
+                let before = table.ready.len();
+                let queued = table.grant_growths().unwrap();
+                assert_eq!(table.ready.len(), before + queued, "{:?}", self.trace);
             }
             Event::Read(at) => self.tasks[at].read_out = true,
             Event::Land(at) => {
@@ -299,7 +300,9 @@ impl Model {
                 assert_eq!(table.passed(at, (), true).unwrap().0, Passed::End(()));
             }
             Event::Freed(at) => {
-                table.ended(at, drop).unwrap();
+                let before = table.ready.len();
+                let queued = table.ended(at, drop).unwrap();
+                assert_eq!(table.ready.len(), before + queued, "{:?}", self.trace);
                 self.tasks[at].grown = 0;
                 (self.tasks.iter_mut()).for_each(|asked| asked.waits_its_turn = false);
             }
@@ -310,7 +313,8 @@ impl Model {
                 match idle {
                     Idle::Wait => {}
                     Idle::RefuseGrowths => {
-                        assert!(table.refuse_growths().unwrap() > 0);
+                        table.refuse_growths().unwrap();
+                        assert!(!table.ready.is_empty(), "{:?}", self.trace);
                     }
                     Idle::Done => self.over = Some(Idle::Done),
                     Idle::Stalled => {
@@ -349,8 +353,8 @@ impl Model {
             assert!(ready <= 1, "{at} is queued twice: {trace:?}");
             let turned_away = life == Life::Unopened(()) && ready == 0;
             assert_eq!(turned_away, asked.waits_its_turn, "{at}'s turn: {trace:?}");
-            let no_room = table.pool.found_no_room(at);
-            assert_eq!(turned_away, no_room, "{at}'s turn in the pool: {trace:?}");
+            let listed = table.turned_away.iter().filter(|&&away| away == at);
+            assert_eq!(listed.count(), usize::from(turned_away), "{at}: {trace:?}");
             let lost = life == BLOCKED && asked.unseen;
             assert!(!lost, "{at} lost a wake: {trace:?}");
 

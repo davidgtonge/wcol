@@ -186,7 +186,7 @@ mod tests {
     use wcol_plan::plan::job_plan::{JobPlan, ParquetGraph, PlanRequest};
     use wcol_plan::plan::TableFile;
 
-    use super::super::{parquet_job, Options, Target, BATCH_ROWS};
+    use super::super::{parquet_job, Target, BATCH_ROWS};
     use super::*;
     use crate::native_job::{plan, NativeTable};
 
@@ -204,7 +204,7 @@ mod tests {
             &[NativeTable::one("t")],
             "SELECT n, s FROM t",
             &Target::File("part.parquet".into()),
-            &Options::default(),
+            None,
             PlannerHints::native(None),
         );
         let source = open();

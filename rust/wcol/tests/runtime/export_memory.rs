@@ -12,7 +12,7 @@ mod jobs;
 use std::num::NonZeroU32;
 
 use jobs::footer;
-use wcol::export::{parquet_job, run_export, Options, Progress, Target, Unfinished};
+use wcol::export::{parquet_job, run_export, Progress, Target, Unfinished};
 use wcol::native_job::{plan, NativeTable, Runner};
 use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
@@ -154,16 +154,13 @@ fn a_wide_single_file_export_stays_within_its_floors() {
 fn exported(file: &[u8], rows: u32, scans: u32) -> WcolResult<(usize, usize)> {
     let path = std::env::temp_dir().join(format!("wcol-end-{}.parquet", std::process::id()));
     let target = Target::File(path.clone());
-    let options = Options {
-        target_row_group_rows: NonZeroU32::new(rows),
-        ..Options::default()
-    };
+    let rows = NonZeroU32::new(rows);
     let hints = PlannerHints::native(None);
     let tables = [NativeTable::one("t")];
     let request = PlanRequest {
         max_nodes: scans,
         batch_rows: 1024,
-        job: parquet_job(&tables, "SELECT * FROM t", &target, &options, hints),
+        job: parquet_job(&tables, "SELECT * FROM t", &target, rows, hints),
         files: vec![TableFile::Parquet(footer(file))],
         iceberg: Vec::new(),
         append: None,

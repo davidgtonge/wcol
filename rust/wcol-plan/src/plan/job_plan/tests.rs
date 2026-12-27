@@ -264,7 +264,7 @@ fn root_fetches(plan: &JobPlan) -> Vec<Option<u64>> {
         CoordinatorStep::Limit { fetch, .. } => Some(*fetch),
         _ => None,
     };
-    root.steps.iter().filter_map(fetch).collect()
+    root.tail.steps.iter().filter_map(fetch).collect()
 }
 
 /// A capped answer's root fetches one row past the cap; a subquery's step, whose rows are not

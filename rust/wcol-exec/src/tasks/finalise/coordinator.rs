@@ -121,6 +121,44 @@ pub(crate) fn read_export_columns(cur: &mut Cursor<'_>) -> Result<Vec<ExportColu
     })
 }
 
+/// What a finaliser does with its rows: `steps` in order, then their one sink.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TailProgram {
+    pub steps: Vec<CoordinatorStep>,
+    pub sink: FinaliseSink,
+}
+
+impl TailProgram {
+    /// `steps`, their rows sent on as row frames.
+    pub fn rows(steps: Vec<CoordinatorStep>) -> Self {
+        Self {
+            steps,
+            sink: FinaliseSink::Rows,
+        }
+    }
+}
+
+/// Where a finaliser's rows go.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FinaliseSink {
+    /// Row frames.
+    #[default]
+    Rows,
+    /// One Parquet file of `columns`.
+    Parquet {
+        format: ExportFormat,
+        columns: Vec<ExportColumn>,
+    },
+    /// Client JSON of `columns`, at most `row_cap` rows (0: no cap), from a root on the
+    /// coordinator's slot (`finalise::json`). Only the coordinator build links the writer, so a
+    /// node refuses it as an unknown tag.
+    #[cfg(feature = "coordinator")]
+    Json {
+        columns: Vec<ResultColumn>,
+        row_cap: u32,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoordinatorStep {
     Project(Vec<u32>),
@@ -138,10 +176,6 @@ pub enum CoordinatorStep {
         skip: u64,
         fetch: Option<u64>,
     },
-    Parquet {
-        format: ExportFormat,
-        columns: Vec<ExportColumn>,
-    },
     /// The rows `ids` names, in that order, put back together from a late read's column
     /// groups by their `row_id` column (`ops::sort::rows_by_id`). `beside` is one more column
     /// group, which the planner holds already: row frames of those rows, with their row ids,
@@ -151,20 +185,14 @@ pub enum CoordinatorStep {
         ids: Vec<i64>,
         beside: Vec<u8>,
     },
-    /// Client JSON of `columns`, at most `row_cap` rows (0: no cap), from a root on the
-    /// coordinator's slot (`finalise::json`). Only the coordinator build links the writer, so a
-    /// node refuses the step as an unknown tag.
-    #[cfg(feature = "coordinator")]
-    Json {
-        columns: Vec<ResultColumn>,
-        row_cap: u32,
-    },
 }
 
-pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
+/// `tail` as one list: its steps, then its sink, unless that is row frames.
+pub(crate) fn encode_tail(TailProgram { steps, sink }: &TailProgram) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(COORDINATOR_WIRE_VERSION);
-    push_u32(&mut out, steps.len() as u32);
+    let listed = steps.len() + usize::from(*sink != FinaliseSink::Rows);
+    push_u32(&mut out, listed as u32);
     for step in steps {
         match step {
             CoordinatorStep::Project(columns) => {
@@ -199,11 +227,6 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
                     None => out.push(0),
                 }
             }
-            CoordinatorStep::Parquet { format, columns } => {
-                out.push(4);
-                push_export_format(&mut out, *format);
-                push_export_columns(&mut out, columns);
-            }
             CoordinatorStep::RowsById {
                 row_id,
                 ids,
@@ -229,27 +252,51 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
                     push_u32(&mut out, *column);
                 }
             }
-            #[cfg(feature = "coordinator")]
-            CoordinatorStep::Json { columns, row_cap } => {
-                out.push(6);
-                push_result_columns(&mut out, columns);
-                push_u32(&mut out, *row_cap);
-            }
+        }
+    }
+    match sink {
+        FinaliseSink::Rows => {}
+        FinaliseSink::Parquet { format, columns } => {
+            out.push(4);
+            push_export_format(&mut out, *format);
+            push_export_columns(&mut out, columns);
+        }
+        #[cfg(feature = "coordinator")]
+        FinaliseSink::Json { columns, row_cap } => {
+            out.push(6);
+            push_result_columns(&mut out, columns);
+            push_u32(&mut out, *row_cap);
         }
     }
     out
 }
 
-pub fn decode_coordinator_steps(bytes: &[u8]) -> Result<Vec<CoordinatorStep>, Malformed> {
-    let mut cur = Cursor::new(bytes);
-    cur.version(COORDINATOR_WIRE_VERSION)?;
-    let steps = cur.list(decode_coordinator_step)?;
-    cur.end()?;
-    Ok(steps)
+/// One of the list [`encode_tail`] writes.
+enum Listed {
+    Step(CoordinatorStep),
+    Sink(FinaliseSink),
 }
 
-fn decode_coordinator_step(cur: &mut Cursor<'_>) -> Result<CoordinatorStep, Malformed> {
-    Ok(match cur.u8()? {
+pub(crate) fn decode_tail(bytes: &[u8]) -> Result<TailProgram, Malformed> {
+    let mut cur = Cursor::new(bytes);
+    cur.version(COORDINATOR_WIRE_VERSION)?;
+    let listed = cur.list(decode_listed)?;
+    cur.end()?;
+    let mut tail = TailProgram::default();
+    for item in listed {
+        if tail.sink != FinaliseSink::Rows {
+            return Err(Malformed::Invalid("a finaliser's sink is not its last"));
+        }
+        match item {
+            Listed::Step(step) => tail.steps.push(step),
+            Listed::Sink(sink) => tail.sink = sink,
+        }
+    }
+    Ok(tail)
+}
+
+fn decode_listed(cur: &mut Cursor<'_>) -> Result<Listed, Malformed> {
+    Ok(Listed::Step(match cur.u8()? {
         1 => CoordinatorStep::Project(cur.list(Cursor::u32)?),
         2 => CoordinatorStep::Sort(cur.list(decode_sort_key)?),
         3 => {
@@ -260,10 +307,12 @@ fn decode_coordinator_step(cur: &mut Cursor<'_>) -> Result<CoordinatorStep, Malf
             };
             CoordinatorStep::Limit { skip, fetch }
         }
-        4 => CoordinatorStep::Parquet {
-            format: read_export_format(cur)?,
-            columns: read_export_columns(cur)?,
-        },
+        4 => {
+            return Ok(Listed::Sink(FinaliseSink::Parquet {
+                format: read_export_format(cur)?,
+                columns: read_export_columns(cur)?,
+            }))
+        }
         5 => CoordinatorStep::RowsById {
             row_id: cur.u32()?,
             ids: cur.list(Cursor::i64)?,
@@ -273,12 +322,14 @@ fn decode_coordinator_step(cur: &mut Cursor<'_>) -> Result<CoordinatorStep, Malf
         8 => CoordinatorStep::Window(cur.list(decode_window)?),
         9 => CoordinatorStep::IntegerSums(cur.list(Cursor::u32)?),
         #[cfg(feature = "coordinator")]
-        6 => CoordinatorStep::Json {
-            columns: read_result_columns(cur)?,
-            row_cap: cur.u32()?,
-        },
+        6 => {
+            return Ok(Listed::Sink(FinaliseSink::Json {
+                columns: read_result_columns(cur)?,
+                row_cap: cur.u32()?,
+            }))
+        }
         tag => return unknown("finaliser step", tag),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -289,7 +340,7 @@ mod tests {
     fn a_step_count_beyond_the_input_is_rejected_before_allocating() {
         let mut steps = vec![COORDINATOR_WIRE_VERSION];
         steps.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(decode_coordinator_steps(&steps), Err(Malformed::CutShort));
+        assert_eq!(decode_tail(&steps), Err(Malformed::CutShort));
     }
 
     /// A column's logical type cut short is the program's end, and a flag that is neither of
@@ -337,7 +388,7 @@ mod tests {
             }],
             at_most: None,
         };
-        let steps = vec![CoordinatorStep::Window(vec![
+        let tail = TailProgram::rows(vec![CoordinatorStep::Window(vec![
             Window {
                 at_most: Some(3),
                 ..window(6, WindowFunction::Rank)
@@ -388,34 +439,54 @@ mod tests {
                     buckets: std::num::NonZeroU64::MAX,
                 },
             ),
-        ])];
-        assert_eq!(
-            decode_coordinator_steps(&encode_coordinator_steps(&steps)).unwrap(),
-            steps
-        );
+        ])]);
+        assert_eq!(decode_tail(&encode_tail(&tail)), Ok(tail));
     }
 
     #[cfg(feature = "coordinator")]
     #[test]
-    fn a_json_step_round_trips() {
+    fn a_json_sink_round_trips() {
         let columns = vec![ResultColumn {
             name: "count_star()".into(),
             column: 3,
             print: crate::program::result_columns::Print::Plain,
         }];
-        let steps = vec![
-            CoordinatorStep::Limit {
+        let tail = TailProgram {
+            steps: vec![CoordinatorStep::Limit {
                 skip: 0,
                 fetch: Some(11),
-            },
-            CoordinatorStep::Json {
+            }],
+            sink: FinaliseSink::Json {
                 columns,
                 row_cap: 10,
             },
-        ];
-        assert_eq!(
-            decode_coordinator_steps(&encode_coordinator_steps(&steps)).unwrap(),
-            steps
-        );
+        };
+        assert_eq!(decode_tail(&encode_tail(&tail)), Ok(tail));
+    }
+
+    /// A list with anything after a sink, a step or another sink, is no tail.
+    #[test]
+    fn nothing_follows_a_sink() {
+        let file = TailProgram {
+            steps: vec![CoordinatorStep::Project(vec![1])],
+            sink: FinaliseSink::Parquet {
+                format: ExportFormat::plain(8),
+                columns: Vec::new(),
+            },
+        };
+        let wire = encode_tail(&file);
+        assert_eq!(decode_tail(&wire).as_ref(), Ok(&file));
+        // Past the version and the count.
+        let (head, listed) = wire.split_at(5);
+        let step = encode_tail(&TailProgram::rows(file.steps.clone()));
+        let sink = &listed[step.len() - head.len()..];
+        for after in [&step[head.len()..], sink] {
+            let mut wire = [head, listed, after].concat();
+            wire[1] += 1;
+            assert_eq!(
+                decode_tail(&wire),
+                Err(Malformed::Invalid("a finaliser's sink is not its last"))
+            );
+        }
     }
 }

@@ -76,6 +76,19 @@ fn finalisers(exec: &ExecutionPlan) -> Vec<&FinaliseProgram> {
         .collect()
 }
 
+/// What `finaliser`, which merges partials, reads.
+fn merge_input(finaliser: &FinaliseProgram) -> &MergeInput {
+    match &finaliser.input {
+        FinaliseInput::Merge(merge) => merge,
+        input => panic!("{input:?}"),
+    }
+}
+
+/// Whether `finaliser` streams one reducer's groups.
+fn streams(finaliser: &FinaliseProgram) -> bool {
+    matches!(finaliser.input, FinaliseInput::Stream(_))
+}
+
 fn root_program(exec: &ExecutionPlan) -> &FinaliseProgram {
     let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
@@ -160,7 +173,7 @@ fn several_nodes_use_do_rpc() {
         .collect();
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
     let ExecutionGraph { tasks, edges, .. } =
-        build_aggregate_graph(programs, merge(&plan), &config, steps).unwrap();
+        build_aggregate_graph(programs, merge(&plan), &config, TailProgram::rows(steps)).unwrap();
     assert_eq!(edges.len(), 2);
     assert!(edges
         .iter()
@@ -279,7 +292,9 @@ fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
         .collect();
     let finalisers = |steps: &dyn Fn(&[CoordinatorStep]) -> bool| {
         (tasks.iter())
-            .filter(|task| matches!(&task.program, TaskProgram::Finaliser(f) if steps(&f.steps)))
+            .filter(
+                |task| matches!(&task.program, TaskProgram::Finaliser(f) if steps(&f.tail.steps)),
+            )
             .count()
     };
     let windowed =
@@ -293,6 +308,7 @@ fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
     };
     assert_eq!(root.producer_count, 4);
     assert!(!root
+        .tail
         .steps
         .iter()
         .any(|step| matches!(step, CoordinatorStep::Window(_))));
@@ -652,7 +668,8 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
         .count();
     assert_eq!(scan_to_reducer, scans * 4);
     assert_eq!(finaliser.producer_count, 4);
-    let kinds: Vec<AggKind> = finaliser.aggregates.iter().map(|agg| agg.kind).collect();
+    let merge = merge_input(finaliser);
+    let kinds: Vec<AggKind> = merge.groups.aggregates.iter().map(|agg| agg.kind).collect();
     assert_eq!(kinds, vec![AggKind::CountStar, AggKind::Count]);
 }
 
@@ -739,19 +756,16 @@ fn a_gather_finaliser_reads_the_scans_partials() {
     assert_eq!(opcodes(&exec), [OP_SCAN, OP_FINALISE]);
     let finaliser = root_program(&exec);
     assert_eq!(finaliser.producer_count, 1);
-    assert_eq!(finaliser.steps, steps);
-    assert_eq!(finaliser.group_by, vec![0]);
+    assert_eq!(finaliser.tail, TailProgram::rows(steps));
+    let merge = merge_input(finaliser);
+    assert_eq!(merge.groups.group_by, vec![0]);
     let spill_target = PhysicalPlannerConfig::default()
         .hash_aggregate
         .target_group_bytes;
-    let merge = FinaliseInput::Merge {
-        spill_target: SpillTarget::Bytes(spill_target),
-        partition: 0,
-        having: None,
-    };
-    assert_eq!(finaliser.input, merge);
+    assert_eq!(merge.spill_target, SpillTarget::Bytes(spill_target));
+    assert_eq!((merge.partition, merge.having), (0, None));
     // No reducer folds a gather's pairs: the finaliser reads them as the scans send them.
-    let kinds: Vec<AggKind> = finaliser.aggregates.iter().map(|agg| agg.kind).collect();
+    let kinds: Vec<AggKind> = merge.groups.aggregates.iter().map(|agg| agg.kind).collect();
     assert_eq!(kinds, vec![AggKind::CountDistinct]);
 }
 
@@ -770,15 +784,12 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
     let spill_target = PhysicalPlannerConfig::default()
         .hash_aggregate
         .target_group_bytes;
-    let merge = FinaliseInput::Merge {
-        spill_target: SpillTarget::Bytes(spill_target),
-        partition: 2,
-        having: None,
-    };
-    assert_eq!(finaliser.input, merge);
-    assert_eq!(finaliser.steps, steps);
+    let merge = merge_input(finaliser);
+    assert_eq!(merge.spill_target, SpillTarget::Bytes(spill_target));
+    assert_eq!((merge.partition, merge.having), (2, None));
+    assert_eq!(finaliser.tail, TailProgram::rows(steps));
     // The reducers fold COUNT(DISTINCT)'s pairs: their output counts each group's values.
-    let kinds: Vec<AggKind> = finaliser.aggregates.iter().map(|agg| agg.kind).collect();
+    let kinds: Vec<AggKind> = merge.groups.aggregates.iter().map(|agg| agg.kind).collect();
     assert_eq!(kinds, vec![AggKind::Count]);
 }
 
@@ -802,17 +813,13 @@ fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     for (partition, reducer) in (0u32..).zip(&reducers) {
         assert_eq!(reducer.spill, (share, partition));
     }
-    let merge = FinaliseInput::Merge {
-        spill_target: share,
-        partition: 2,
-        having: None,
-    };
-    assert_eq!(root_program(&exec).input, merge);
+    let merge = merge_input(root_program(&exec));
+    assert_eq!(merge.spill_target, share);
+    assert_eq!((merge.partition, merge.having), (2, None));
 }
 
 #[test]
 fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
-    use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
     let sql = "SELECT a, COUNT(*) FROM flat GROUP BY a";
     let (exec, _) = built(sql, 2, Some(4096));
     assert_eq!(
@@ -829,25 +836,21 @@ fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
     assert_eq!(exports.len(), 2);
     for export in exports {
         assert_eq!(export.producer_count, 1);
-        assert_eq!(export.input, FinaliseInput::Stream);
+        assert!(streams(export));
         assert!(matches!(
-            export.steps.last(),
-            Some(CoordinatorStep::Parquet { format, .. }) if *format == ExportFormat::plain(4096)
+            &export.tail.sink,
+            FinaliseSink::Parquet { format, .. } if *format == ExportFormat::plain(4096)
         ));
     }
 }
 
 #[test]
 fn a_finaliser_v2_cannot_read_is_refused() {
-    let err = finaliser_program(
-        1,
-        FinaliseInput::Stream,
-        catalog_from_footers(&[("", &flat_footer())]),
-        vec![9],
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    )
+    let err = readable(Groups {
+        catalog: catalog_from_footers(&[("", &flat_footer())]),
+        group_by: vec![9],
+        ..Groups::default()
+    })
     .unwrap_err();
     assert_eq!(
         err,
@@ -866,10 +869,7 @@ fn having_goes_where_groups_are_whole() {
             })
             .collect()
     };
-    let merging = |exec: &ExecutionPlan| match root_program(exec).input {
-        FinaliseInput::Merge { having, .. } => having,
-        input => panic!("{input:?}"),
-    };
+    let merging = |exec: &ExecutionPlan| merge_input(root_program(exec)).having;
     let bound = Some(wcol_aggregate::CountBound {
         aggregate: 0,
         min: 3,
@@ -997,7 +997,7 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
     assert_eq!(finalisers(&exec).len(), 2);
     assert!(graph_tasks(&exec).iter().all(|task| match &task.program {
         TaskProgram::Reducer(reducer) => reducer.having.is_some(),
-        TaskProgram::Finaliser(finaliser) => finaliser.input == FinaliseInput::Stream,
+        TaskProgram::Finaliser(finaliser) => streams(finaliser),
         _ => true,
     }));
     // Beside a COUNT(DISTINCT), one finaliser merges the groups, keeps those HAVING does by
@@ -1005,14 +1005,20 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
     let (exec, _) = built(sql, 2, Some(4096));
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
-    assert_eq!(exports[0].steps.first(), Some(&CoordinatorStep::Keep(3)));
+    assert_eq!(
+        exports[0].tail.steps.first(),
+        Some(&CoordinatorStep::Keep(3))
+    );
     // A HAVING no count bounds, over few groups: one finaliser merges the groups, keeps them by
     // its truth, the value after the key and both aggregates, and writes them.
     let kept = "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2";
     let (exec, _) = built(kept, 2, Some(4096));
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
-    assert_eq!(exports[0].steps.first(), Some(&CoordinatorStep::Keep(3)));
+    assert_eq!(
+        exports[0].tail.steps.first(),
+        Some(&CoordinatorStep::Keep(3))
+    );
 }
 
 #[test]
@@ -1045,8 +1051,8 @@ fn a_having_of_no_one_count_is_written_in_shards_of_many_groups() {
     let (_, shards): (_, Vec<FinaliseProgram>) = planned(&by("UserID", two), 8 << 30);
     assert!(shards.len() > 1);
     for shard in shards {
-        assert_eq!(shard.input, FinaliseInput::Stream);
-        assert_eq!(shard.steps.first(), Some(&CoordinatorStep::Keep(5)));
+        assert!(streams(&shard));
+        assert_eq!(shard.tail.steps.first(), Some(&CoordinatorStep::Keep(5)));
     }
     // One merge writes the users where memory holds one shard, from no fewer reducers for it;
     // the regions, whose users are spread over the partitions; and the least of the users.
@@ -1059,8 +1065,11 @@ fn a_having_of_no_one_count_is_written_in_shards_of_many_groups() {
         let (reducers, merges): (_, Vec<FinaliseProgram>) = planned(&sql, memory);
         assert!(reducers > 1, "{sql}");
         assert_eq!(merges.len(), 1, "{sql}");
-        assert!(matches!(merges[0].input, FinaliseInput::Merge { .. }));
-        assert_eq!(merges[0].steps.first(), Some(&CoordinatorStep::Keep(5)));
+        assert!(matches!(merges[0].input, FinaliseInput::Merge(_)));
+        assert_eq!(
+            merges[0].tail.steps.first(),
+            Some(&CoordinatorStep::Keep(5))
+        );
     }
 }
 
@@ -1071,7 +1080,7 @@ fn a_parquet_export_of_complementary_families_is_written_by_one_merge() {
     let (exec, _) = built(sql, 2, Some(4096));
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
-    assert!(matches!(exports[0].input, FinaliseInput::Merge { .. }));
+    assert!(matches!(exports[0].input, FinaliseInput::Merge(_)));
 }
 
 /// Each task's inputs, in the order of its ports.
@@ -1134,11 +1143,9 @@ fn a_native_host_joins_complementary_families_a_partition_at_a_time() {
         reads.last(),
         Some(&(first..first + 4).collect::<Vec<u32>>())
     );
-    let merged = |exec: &ExecutionPlan| match root_program(exec).input {
-        FinaliseInput::Merge {
-            partition, having, ..
-        } => (partition, having),
-        input => panic!("{input:?}"),
+    let merged = |exec: &ExecutionPlan| {
+        let merge = merge_input(root_program(exec));
+        (merge.partition, merge.having)
     };
     // Its runs follow the reducers'.
     assert_eq!(merged(&exec), (8, None));
@@ -1195,7 +1202,7 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_grou
     let exec = planned("UserID");
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 2);
-    assert!(exports.iter().all(|e| e.input == FinaliseInput::Stream));
+    assert!(exports.iter().all(|export| streams(export)));
     // One scan, two reducers that join its groups with the distinct count's, and their shards.
     let read: Vec<Vec<u32>> = vec![vec![0, 3], vec![0, 4], vec![0], vec![0], vec![1], vec![2]];
     assert_eq!(inputs(&exec)[1..], read);
@@ -1203,7 +1210,7 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_grou
     let exec = planned("RegionID");
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
-    assert!(matches!(exports[0].input, FinaliseInput::Merge { .. }));
+    assert!(matches!(exports[0].input, FinaliseInput::Merge(_)));
 }
 
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.
@@ -1333,7 +1340,8 @@ fn a_root_writes_the_json_on_the_coordinators_slot_and_anywhere_natively() {
         })
         .collect();
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
-    let on_node = build_aggregate_graph(programs, merge(&plan), &config, steps).unwrap();
+    let on_node =
+        build_aggregate_graph(programs, merge(&plan), &config, TailProgram::rows(steps)).unwrap();
     let mut on_node = ExecutionPlan::Graph(on_node);
     let node_wire = encode_execution_plan_wire(&on_node).unwrap();
     write_json_at_root(&mut on_node, &columns, 5, Host::Wasm).unwrap();
@@ -1351,11 +1359,11 @@ fn a_root_writes_the_json_on_the_coordinators_slot_and_anywhere_natively() {
         };
         assert_eq!(*root_output, RootOutputKind::Json);
         assert_eq!(
-            root_program(exec).steps.last(),
-            Some(&CoordinatorStep::Json {
+            root_program(exec).tail.sink,
+            FinaliseSink::Json {
                 columns: columns.clone(),
                 row_cap: 5
-            })
+            }
         );
     }
     let text = r#"{"columns":["s"],"rows":[[1]]}"#;

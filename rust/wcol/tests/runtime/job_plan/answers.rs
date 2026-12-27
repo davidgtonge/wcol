@@ -62,7 +62,7 @@ fn root_steps(exec: &ExecutionPlan) -> Vec<CoordinatorStep> {
     let TaskProgram::Finaliser(finaliser) = root.program.clone() else {
         panic!("the root is a finaliser");
     };
-    finaliser.steps
+    finaliser.tail.steps
 }
 
 fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {

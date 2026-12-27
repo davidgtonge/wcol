@@ -11,7 +11,7 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `answers` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
 | `low-memory` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a query or export killed at a memory limit, a wrong answer, a refusal |
 | `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older CPU or C library |
-| `wheel` | `pypi.yml` | PRs that change the Python package, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older CPU or C library |
+| `wheel` | `pypi.yml` | PRs that change the Python package or the dbt adapter, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older CPU or C library |
 | `datafusion` | `datafusion.yml` | PRs that change its crate or what that is built on, a push to main that does | x86-64 | lint, a Rust test |
 | `ClickBench beside DataFusion` | `datafusion-bench.yml` | by hand, PRs labelled `datafusion-bench` | x86-64, arm64 | a query that fails, or answers of different numbers of rows; never speed |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
@@ -150,6 +150,10 @@ artifact and installed into two new environments, where the tests run:
   and the randomized ClickBench list against DuckDB's cached answers, in rows and as Arrow; what each
   library makes of each type; and what a query holds when it is unread, left early or interrupted;
 - on Python 3.10 with pytest alone: the same but for Arrow.
+
+A third has the [dbt adapter](../dbt/README.md), on x86-64 Linux and Windows. Its tests build two
+small projects with dbt, on files of the machine. `check` in `ci.yml` builds one of them on the
+coordinator and nodes, and both hold it to the same answers.
 
 As for npm, it also runs on glibc 2.28, and under an emulated CPU without AVX2 where it must say so.
 On a PR, `python/tests/cost.py` measures what an answer of a million rows costs each way.

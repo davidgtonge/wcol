@@ -5,7 +5,7 @@
 //! ([`Query::rows`]).
 
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
@@ -417,13 +417,11 @@ impl OpenFile {
             let why = "only the `wcol` command reads files in S3 and at URLs";
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
-        let bad = |err: io::Error| {
-            WcolError::new(ErrorClass::BadInput, err.to_string()).context(path.display())
-        };
-        let file = File::open(path).map_err(bad)?;
+        let failed = |err| path_failed(path, err);
+        let file = File::open(path).map_err(failed)?;
         // Before it is read: a file written to in between is then not current.
         let version = file.metadata().and_then(|file| FileVersion::of(&file));
-        let version = version.map_err(bad)?;
+        let version = version.map_err(failed)?;
         let read = table_file(path, &file).map_err(|why| why.context(path.display()))?;
         Ok(Self {
             read: if uncut { read.uncut() } else { read },
@@ -434,6 +432,25 @@ impl OpenFile {
             },
         })
     }
+}
+
+/// Why nothing was opened or made at `path`, which the user named: their mistake if `err` is of
+/// that name or of what they may do there, and otherwise the system's, as where too many files are
+/// open, which may pass.
+pub(crate) fn path_failed(path: &Path, err: io::Error) -> WcolError {
+    let class = match err.kind() {
+        ErrorKind::NotFound
+        | ErrorKind::PermissionDenied
+        | ErrorKind::ReadOnlyFilesystem
+        | ErrorKind::IsADirectory
+        | ErrorKind::NotADirectory
+        | ErrorKind::InvalidFilename
+        | ErrorKind::InvalidInput => ErrorClass::BadInput,
+        // A name in bytes that a file system of text, as macOS's is, does not take.
+        _ if cfg!(unix) && err.raw_os_error() == Some(libc::EILSEQ) => ErrorClass::BadInput,
+        _ => ErrorClass::Retryable,
+    };
+    WcolError::new(class, err.to_string()).context(path.display())
 }
 
 /// The name of a file that is not on this machine, by what its scheme says reads it.

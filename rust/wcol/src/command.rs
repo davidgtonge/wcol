@@ -46,6 +46,7 @@
 //! requests and bytes that files elsewhere took.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 #[cfg(unix)]
 use std::io::{PipeReader, Read};
@@ -55,6 +56,7 @@ use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol_data::catalog::Logical;
@@ -84,7 +86,7 @@ const VERSION: &str = match option_env!("WCOL_VERSION") {
 
 struct Args {
     /// Each table's files, by its name.
-    tables: BTreeMap<String, Vec<String>>,
+    tables: BTreeMap<String, Vec<PathBuf>>,
     sql: String,
     table: String,
     /// None is this process's share of the cores.
@@ -122,7 +124,7 @@ struct Takes {
 /// What `args` take of the machine: what they ask for, or else their share of its cores and of
 /// `budget_of` the memory this process may use. The machine is asked only what they do not say.
 fn takes(args: &Args) -> WcolResult<Takes> {
-    let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
+    let cores = || thread::available_parallelism().map_or(1, |n| n.get());
     let budget = match args.memory {
         Some(bytes) => bytes,
         None => {
@@ -138,15 +140,19 @@ fn takes(args: &Args) -> WcolResult<Takes> {
 }
 
 /// The answer when `args` ask of the command itself.
-fn about(args: &[String]) -> Option<String> {
-    match args {
-        [flag] if flag == "--help" || flag == "-h" => Some(USAGE.into()),
-        [flag] if flag == "--version" => Some(format!("wcol {VERSION}")),
+fn about(args: &[OsString]) -> Option<String> {
+    let [flag] = args else {
+        return None;
+    };
+    match flag.to_str() {
+        Some("--help" | "-h") => Some(USAGE.into()),
+        Some("--version") => Some(format!("wcol {VERSION}")),
         _ => None,
     }
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+/// The arguments, of which the name of a file may be any bytes, as on Unix it may, and no other.
+fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut table = "hits".to_string();
     let mut tables = BTreeMap::new();
@@ -159,20 +165,20 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut types = BTreeMap::new();
     let mut output = None;
     let mut options = Options::default();
-    let number = |value: Option<String>, flag: &str| {
+    let number = |value: Option<OsString>, flag: &str| {
         value
-            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|v| v.to_str()?.parse::<usize>().ok())
             .ok_or(format!("{flag} needs a number"))
     };
-    let small = |value: Option<String>, flag: &str| {
+    let small = |value: Option<OsString>, flag: &str| {
         u32::try_from(number(value, flag)?).map_err(|_| format!("{flag} is at most {}", u32::MAX))
     };
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        match arg.to_str().unwrap_or_default() {
             "--threads" => threads = Some(number(args.next(), "--threads")?),
             "--share" => share = number(args.next(), "--share")?.max(1),
             "--nodes" => nodes = Some(small(args.next(), "--nodes")?),
-            "--table" => table = args.next().ok_or("--table needs a name")?,
+            "--table" => table = text(args.next().ok_or("--table needs a name")?)?,
             "--memory" => memory = Some(number(args.next(), "--memory")? as u64),
             "--row-cap" => row_cap = small(args.next(), "--row-cap")?,
             "--timeout" => {
@@ -189,10 +195,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     return Err(format!("--source: table {name} is given twice"));
                 }
             }
-            "--types" => types = parse_types(&args.next().ok_or("--types needs a list")?)?,
+            "--types" => {
+                types = parse_types(&text(args.next().ok_or("--types needs a list")?)?)?;
+            }
             "--output" => output = Some(args.next().ok_or("--output needs a file or folder")?),
             "--partition-by" => {
-                let list = args.next().ok_or("--partition-by needs a list")?;
+                let list = text(args.next().ok_or("--partition-by needs a list")?)?;
                 options.partition_by = list.split(',').map(str::to_string).collect();
             }
             "--target-file-bytes" => {
@@ -206,14 +214,16 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             _ => positional.push(arg),
         }
     }
-    let sql = match (<[String; 2]>::try_from(positional), tables.is_empty()) {
-        (Ok([path, sql]), true) => {
-            tables.insert(table.clone(), vec![path]);
+    let mut positional = positional.into_iter();
+    let given = [positional.next(), positional.next(), positional.next()];
+    let sql = text(match (given, tables.is_empty()) {
+        ([Some(path), Some(sql), None], true) => {
+            tables.insert(table.clone(), vec![path.into()]);
             sql
         }
-        (Err(positional), false) if positional.len() == 1 => positional.concat(),
+        ([Some(sql), None, None], false) => sql,
         _ => return Err(USAGE.to_string()),
-    };
+    })?;
     if !types.is_empty() && !tables.contains_key(&table) {
         return Err(format!(
             "--types types table {table}, which no --source names"
@@ -240,21 +250,44 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     })
 }
 
+/// An argument that is no file's name.
+fn text(arg: OsString) -> Result<String, String> {
+    arg.into_string()
+        .map_err(|arg| format!("not UTF-8: {}", arg.display()))
+}
+
+/// `text` cut at each `at` into at most `most` parts, as [`str::splitn`] cuts one.
+#[expect(unsafe_code, reason = "std cuts no `OsStr`")]
+fn cut(text: &OsStr, most: usize, at: char) -> impl Iterator<Item = &OsStr> {
+    assert!(at.is_ascii());
+    let parts = text
+        .as_encoded_bytes()
+        .splitn(most, move |byte| char::from(*byte) == at);
+    // SAFETY: an `OsStr`'s encoding may be cut before and after a character of ASCII, whose byte
+    // is no part of another.
+    parts.map(|part| unsafe { OsStr::from_encoded_bytes_unchecked(part) })
+}
+
 /// `orders=a.parquet,b.parquet` as a table's name and its files. A failure does not say what was
 /// given, which may be a signed URL.
-fn parse_source(source: &str) -> Result<(String, Vec<String>), String> {
-    let (name, files) = source
-        .split_once('=')
-        .filter(|(name, files)| !name.is_empty() && !files.split(',').any(str::is_empty))
-        .filter(|(name, _)| !name.contains("://"))
-        .ok_or("--source takes NAME=FILE,...: a table's name, then its files")?;
-    Ok((name.into(), files.split(',').map(str::to_string).collect()))
+fn parse_source(source: &OsStr) -> Result<(String, Vec<PathBuf>), String> {
+    let mut parts = cut(source, 2, '=');
+    let name = parts.next().and_then(OsStr::to_str);
+    let name = name.filter(|name| !name.is_empty() && !name.contains("://"));
+    let files = parts.next().map(|files| cut(files, usize::MAX, ','));
+    let files: Vec<PathBuf> = files.into_iter().flatten().map(PathBuf::from).collect();
+    match name {
+        Some(name) if !files.is_empty() && files.iter().all(|file| *file != *"") => {
+            Ok((name.into(), files))
+        }
+        _ => Err("--source takes NAME=FILE,...: a table's name, then its files".into()),
+    }
 }
 
 /// Where `--output` sends the answer: a folder if its name ends in a separator or its files are
 /// split by `--partition-by`, else one file.
 fn parse_output(
-    output: Option<String>,
+    output: Option<OsString>,
     options: Options,
 ) -> Result<Option<(Target, Options)>, String> {
     let Some(name) = output else {
@@ -273,7 +306,9 @@ fn parse_output(
     if options.target_file_bytes == Some(0) || options.target_row_group_rows == Some(0) {
         return Err("--target-file-bytes and --target-row-group-rows must be positive".into());
     }
-    let folder = name.ends_with(['/', MAIN_SEPARATOR]) || !options.partition_by.is_empty();
+    let end = name.as_encoded_bytes().last().copied().map(char::from);
+    let ends_a_folder = end.is_some_and(|end| end == '/' || end == MAIN_SEPARATOR);
+    let folder = ends_a_folder || !options.partition_by.is_empty();
     if !folder && options.target_file_bytes.is_some() {
         return Err(
             "--target-file-bytes is for a folder of files: end --output's name in /".into(),
@@ -304,9 +339,9 @@ fn parse_types(list: &str) -> Result<BTreeMap<String, Logical>, String> {
 /// it is there.
 fn answer(args: &Args, takes: &Takes, out: &mut impl Write, export: &Progress) -> WcolResult<()> {
     let started = Instant::now();
-    let table = |(name, files): (&String, &Vec<String>)| Table {
+    let table = |(name, files): (&String, &Vec<PathBuf>)| Table {
         name: name.clone(),
-        files: files.iter().map(PathBuf::from).collect(),
+        files: files.clone(),
         types: match *name == args.table {
             true => args.types.clone().into_iter().collect(),
             false => Vec::new(),
@@ -387,7 +422,7 @@ fn open(tables: Vec<Table>) -> WcolResult<(Tables, impl Fn() -> String)> {
 /// there is one: what the command then lacks is no failure of its own to tell of.
 fn unless_ending(export: &Progress) {
     while export.is_ending() {
-        std::thread::park();
+        thread::park();
     }
 }
 
@@ -398,7 +433,7 @@ fn begin(target: &Target, export: &Progress) -> WcolResult<Unfinished> {
     let stopped = hold_signals().map_err(|err| storage_failed("handling signals", err))?;
     let to = Unfinished::begin(target.clone(), export)?;
     #[cfg(unix)]
-    remove_if_stopped(stopped, export.clone());
+    remove_if_stopped(stopped, export.clone())?;
     Ok(to)
 }
 
@@ -412,7 +447,7 @@ fn begin(target: &Target, export: &Progress) -> WcolResult<Unfinished> {
 )]
 fn end_after(limit: Duration, export: Progress) -> WcolResult<()> {
     let end = move || {
-        std::thread::sleep(limit);
+        thread::sleep(limit);
         remove_unfinished(&export);
         eprintln!("the query took longer than --timeout {}", limit.as_secs());
         // The limit is one that a query within it would not meet: refused, as one over its
@@ -427,12 +462,14 @@ fn end_after(limit: Duration, export: Progress) -> WcolResult<()> {
         #[cfg(not(unix))]
         std::process::exit(code);
     };
-    (std::thread::Builder::new().spawn(end))
-        .map(drop)
-        .map_err(|why| {
-            let why = format!("the thread that keeps --timeout did not start: {why}");
-            WcolError::new(ErrorClass::Retryable, why)
-        })
+    start("keeps --timeout", end)
+}
+
+/// Start a thread, which `does` what its failure to start says, and which nothing waits for.
+fn start(does: &str, run: impl FnOnce() + Send + 'static) -> WcolResult<()> {
+    let started = thread::Builder::new().spawn(run);
+    let failed = |why| storage_failed(format!("the thread that {does} did not start"), why);
+    started.map(drop).map_err(failed)
 }
 
 /// Have the process be ending, and remove the folder of an `export` that is unfinished, whose
@@ -462,7 +499,7 @@ fn remove_unfinished(export: &Progress) {
 fn retried(tries: usize, pause: Duration, mut done: impl FnMut() -> bool) -> bool {
     (0..tries).any(|tried| {
         if tried > 0 {
-            std::thread::sleep(pause);
+            thread::sleep(pause);
         }
         done()
     })
@@ -510,8 +547,8 @@ fn hold_signals() -> std::io::Result<PipeReader> {
     reason = "the OS calls that restore a signal and raise it"
 )]
 #[cfg(unix)]
-fn remove_if_stopped(mut stopped: PipeReader, export: Progress) {
-    std::thread::spawn(move || {
+fn remove_if_stopped(mut stopped: PipeReader, export: Progress) -> WcolResult<()> {
+    start("waits for a signal", move || {
         let mut signal = [0];
         if stopped.read_exact(&mut signal).is_err() {
             return;
@@ -525,7 +562,7 @@ fn remove_if_stopped(mut stopped: PipeReader, export: Progress) {
             libc::raise(signal[0].into());
             libc::_exit(128 + i32::from(signal[0]));
         }
-    });
+    })
 }
 
 /// The exit code of a command that failed with an error of `class` (`docs/command.md`, "Errors"),
@@ -545,8 +582,8 @@ fn exit_code(class: ErrorClass) -> u8 {
 /// Run the command with `args`, what follows its name: the process's exit code, 0 for an answer
 /// or else its failure's ([`exit_code`]). It has the process to itself, whose standard output and
 /// error it writes to.
-pub fn run(args: impl Iterator<Item = String>) -> u8 {
-    let args: Vec<_> = args.collect();
+pub fn run(args: impl Iterator<Item = impl Into<OsString>>) -> u8 {
+    let args: Vec<OsString> = args.map(Into::into).collect();
     let export = Progress::default();
     let ran = match about(&args) {
         Some(told) => say(&mut std::io::stdout().lock(), &told),
@@ -569,7 +606,7 @@ fn say(out: &mut impl Write, told: &str) -> WcolResult<()> {
 }
 
 /// Parse `args` and print the query's answer, or write its export, whose progress is `export`'s.
-fn query(args: Vec<String>, export: &Progress) -> WcolResult<()> {
+fn query(args: Vec<OsString>, export: &Progress) -> WcolResult<()> {
     // Arguments that do not parse are the user's to put right.
     let parsed = parse_args(args.into_iter());
     let args = parsed.map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
@@ -635,7 +672,7 @@ mod tests {
             "/../../tests/fixtures/rows/billions_of_rows.parquet"
         );
         let args = [rows, "SELECT COUNT(*) FROM hits", "--memory", "268435456"];
-        let args = parse_args(args.map(String::from).into_iter()).unwrap();
+        let args = parse_args(args.map(OsString::from).into_iter()).unwrap();
         let takes = takes(&args).unwrap();
         let why = answer(&args, &takes, &mut Closed, &Progress::default()).unwrap_err();
         assert_eq!(why.class(), ErrorClass::Retryable);
@@ -646,7 +683,7 @@ mod tests {
     fn parsing_asks_the_machine_nothing_and_what_is_asked_for_is_taken() {
         let parse = |more: &[&str]| {
             let args = [&["a.parquet", "SELECT 1"], more].concat();
-            parse_args(args.into_iter().map(String::from)).unwrap()
+            parse_args(args.into_iter().map(OsString::from)).unwrap()
         };
         let unsaid = parse(&["--share", "4"]);
         assert_eq!(
@@ -691,7 +728,7 @@ mod tests {
     #[test]
     fn a_count_past_32_bits_is_refused() {
         for flag in ["--nodes", "--row-cap", "--target-row-group-rows"] {
-            let args = ["a.parquet", "SELECT 1", flag, "4294967297"].map(String::from);
+            let args = ["a.parquet", "SELECT 1", flag, "4294967297"].map(OsString::from);
             let why = parse_args(args.into_iter()).err();
             assert_eq!(why, Some(format!("{flag} is at most 4294967295")));
         }
@@ -699,11 +736,11 @@ mod tests {
 
     #[test]
     fn a_source_is_a_table_and_its_files() {
-        let files = vec!["a.parquet".to_string(), "b=1/c.parquet".to_string()];
-        let source = parse_source("orders=a.parquet,b=1/c.parquet");
+        let files = ["a.parquet", "b=1/c.parquet"].map(PathBuf::from).to_vec();
+        let source = parse_source(OsStr::new("orders=a.parquet,b=1/c.parquet"));
         assert_eq!(source, Ok(("orders".to_string(), files)));
         for wrong in ["orders", "=a.parquet", "orders=", "orders=a.parquet,"] {
-            assert!(parse_source(wrong).is_err(), "{wrong}");
+            assert!(parse_source(OsStr::new(wrong)).is_err(), "{wrong}");
         }
     }
 

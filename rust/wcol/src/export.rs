@@ -24,6 +24,7 @@ use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
 use crate::native_job::{footer_counts, run_graph, run_steps, sinks, NativeTable};
+use crate::query::path_failed;
 use split::SplitFiles;
 use wcol_host::file_at::{storage_failed, write_next};
 use wcol_host::run_native::{run_native, Executor, Source};
@@ -157,7 +158,7 @@ impl Unfinished {
         let folder = to.with_file_name(hidden);
         fs::create_dir(&folder).map_err(|err| match err.kind() {
             ErrorKind::NotFound => bad("the folder it goes in does not exist"),
-            _ => storage_failed(folder.display(), err),
+            _ => path_failed(to, err),
         })?;
         *stage = Stage::Unfinished(folder.clone());
         drop(stage);

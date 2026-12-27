@@ -172,10 +172,10 @@ export function createRunUploads(
   let open: { runKey: string; upload: ReturnType<SpillBucket["createMultipartUpload"]>; parts: Promise<R2UploadedPart>[] } | undefined;
   let failure: { error: unknown } | undefined;
 
-  const options = (recordCount: number) => ({
+  const options = {
     httpMetadata: { contentType: "application/octet-stream" },
-    customMetadata: { "wcol-spill-run": "1", "wcol-spill-records": String(recordCount) },
-  });
+    customMetadata: { "wcol-spill-run": "1" },
+  };
   const track = <T>(upload: Promise<T>): Promise<T> => {
     // Awaited later by the run's read; record the first failure now so the next op fails fast.
     upload.catch((error) => {
@@ -221,14 +221,14 @@ export function createRunUploads(
       throwIfFailed();
       const key = objectKeyOf(plan.objectKey);
       if (plan.part === 1 && plan.last) {
-        const { done } = await inSlot(copy, (body) => bucket.put(key, body, options(plan.recordCount)));
+        const { done } = await inSlot(copy, (body) => bucket.put(key, body, options));
         runs.set(plan.objectKey, track(done.then(() => undefined)));
         return;
       }
       if (plan.part === 1) {
         open = {
           runKey: plan.objectKey,
-          upload: track(bucket.createMultipartUpload(key, options(plan.recordCount))),
+          upload: track(bucket.createMultipartUpload(key, options)),
           parts: [],
         };
       }

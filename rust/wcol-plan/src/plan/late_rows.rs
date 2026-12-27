@@ -173,7 +173,7 @@ fn late_query<'a>(
     let Some(mut query) = limited_rows(logical, row_id) else {
         return Ok(None);
     };
-    let table = Table::among(&logical.table, files, start)?;
+    let table = Table::new(files, start)?;
     if !worth_reading_late(&query, logical, &table, batch_rows, config)? {
         return Ok(None);
     }
@@ -278,7 +278,7 @@ pub fn plan_late_pick(
         print: Print::Plain,
     }];
     let exec = scan_graph(&plan, &table, batch_rows, config, &columns)?;
-    Ok(Some((exec, plan, columns)))
+    Ok(Some((ExecutionPlan::Graph(exec), plan, columns)))
 }
 
 /// The second graph of a late row query, under its result columns, `items`: scans that read
@@ -330,7 +330,7 @@ pub(crate) fn read_back_graph(
     };
     let steps = std::iter::once(join).chain(then).collect();
     let root = row_root_program(nodes.len() as u32, steps);
-    build_row_graph(nodes, root, config)
+    build_row_graph(nodes, root, config).map(ExecutionPlan::Graph)
 }
 
 /// The scans that read `query`'s `SELECT` list back for the rows `ids` names: one per column
@@ -383,11 +383,8 @@ fn read_back_scans(
             .unwrap_or(0)
     };
     let ids_of = objects.iter().map(|(id, _)| *id);
-    let table = Table::among(
-        &query.table,
-        TableFiles::Parquet(ids_of.zip(&narrowed).collect()),
-        start,
-    )?;
+    let narrowed = TableFiles::Parquet(ids_of.zip(&narrowed).collect());
+    let table = Table::new(narrowed, start)?;
     let groups = column_groups(&query.projection, width, SCAN_GROUP_BYTES, |group| {
         let logical = query.read_back(group, ids);
         scans_whole(&logical, &table, read_back_rows, config)

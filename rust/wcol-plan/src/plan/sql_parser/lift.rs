@@ -52,7 +52,7 @@ fn lift_reads<'a>(
         Expr::Ident(name) | Expr::Qualified { column: name, .. } => *name,
         Expr::Window(_) => {
             let lifted = inner.iter().filter(|item| has_window(&item.expr)).count();
-            names.add(format!("#w{lifted}"))
+            names.made_up(format!("#w{lifted}"))
         }
         _ => {
             return (children_mut(expr).into_iter())

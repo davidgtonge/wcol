@@ -1,5 +1,5 @@
 use super::super::{parse_query, Names};
-use super::{groups_by_all, read, Alike, SPACES};
+use super::{by_all, read, Alike, SPACES};
 
 const COLUMNS: [(&str, Alike); 6] = [
     ("id", Alike::Yes),
@@ -19,13 +19,14 @@ fn means(sql: &str, expected: &str) {
 }
 
 #[test]
-fn a_group_by_all_is_told_from_a_column_in_quotes() {
-    assert!(groups_by_all("SELECT id FROM t GROUP BY All"));
+fn a_group_or_order_by_all_is_told_from_a_column_in_quotes() {
+    assert!(by_all("SELECT id FROM t GROUP BY All"));
+    assert!(by_all("SELECT id FROM t ORDER BY All DESC"));
     for sql in [
         r#"SELECT "all" FROM t GROUP BY "all""#,
         "SELECT id FROM t GROUP BY id UNION ALL SELECT 'group by all'",
     ] {
-        assert!(!groups_by_all(sql), "{sql}");
+        assert!(!by_all(sql), "{sql}");
     }
 }
 

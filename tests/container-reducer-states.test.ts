@@ -5,7 +5,7 @@
  */
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { reducerOf, startStep, WcolReducer, type Reducer } from "../cloudflare/src/node/reducer-container.ts";
+import { placedOf, reducerOf, startStep, WcolReducer, type Reducer } from "../cloudflare/src/node/reducer-container.ts";
 import { deferred } from "../src/runtime/concurrency.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
 
@@ -112,28 +112,45 @@ async function endStepZero({ reducer, runs }: ReturnType<typeof containerReducer
 }
 
 describe("a container reducer's state", () => {
-  const running: Reducer = { kind: "running", step: 0, inputs: 1, taken: new Set(), stopBeating: () => undefined };
+  const placed = { instance: "basic", readyMs: 5 } as const;
+  const running: Reducer = { kind: "running", step: 0, slot: 1, placed, inputs: 1, taken: new Set(), stopBeating: () => undefined };
   const aborted = new WcolError("retryable", "attempt aborted: superseded");
 
   it("starts a graph's reducer only when no container runs here, and never once the attempt ended", () => {
-    assert.deepEqual(startStep({ kind: "idle" }, 0), { kind: "starting", step: 0 });
-    assert.deepEqual(startStep({ kind: "done", step: 0 }, undefined), { kind: "starting", step: undefined });
-    assert.throws(() => startStep({ kind: "starting", step: 0 }, 1), /busy with step 0; asked to prepare step 1/);
-    assert.throws(() => startStep(running, undefined), /busy with step 0; asked to prepare the last graph/);
-    assert.throws(() => startStep({ kind: "ended", cause: aborted }, 1), (error: unknown) => error === aborted);
+    assert.deepEqual(startStep({ kind: "idle" }, { step: 0, slot: 1 }), { kind: "starting", step: 0, slot: 1 });
+    assert.deepEqual(startStep({ kind: "done", step: 0, placed }, { step: undefined, slot: 1 }), { kind: "starting", step: undefined, slot: 1 });
+    assert.throws(() => startStep({ kind: "starting", step: 0, slot: 1 }, { step: 1, slot: 1 }), /busy with step 0; asked to prepare step 1/);
+    assert.throws(() => startStep(running, { step: undefined, slot: 1 }), /busy with step 0; asked to prepare the last graph/);
+    assert.throws(() => startStep({ kind: "ended", cause: aborted }, { step: 1, slot: 1 }), (error: unknown) => error === aborted);
+  });
+
+  it("knows where its reducer is once the container is up, and not before one is", async (test) => {
+    for (const placeless of [{ kind: "idle" }, { kind: "starting", step: 0, slot: 1 }, { kind: "ended", cause: aborted }] as const) {
+      assert.throws(() => placedOf(placeless), /it has no container to place/, placeless.kind);
+    }
+    assert.equal(placedOf(running), placed);
+    const held = containerReducer();
+    await assert.rejects(held.reducer.placement(), /container reducer is idle/);
+    await endStepZero(held);
+    // The data centre is asked of Cloudflare.
+    test.mock.method(globalThis, "fetch", async () => new Response("colo=TST\n"));
+    // Asked off the job's path, so a short reducer may be done by then.
+    const { readyMs, ...where } = { readyMs: -1, ...(await held.reducer.placement()) };
+    assert.deepEqual(where, { colo: "TST", runtime: "container", instance: "basic" });
+    assert.ok(readyMs >= 0);
   });
 
   it("gives a call its own graph's reducer, has it wait for one to come, and tells it once the attempt ended", () => {
     assert.equal(reducerOf(running, 0), running);
-    for (const earlier of [{ kind: "idle" }, { kind: "starting", step: 1 }, running, { kind: "done", step: 0 }] as const) {
+    for (const earlier of [{ kind: "idle" }, { kind: "starting", step: 1, slot: 1 }, running, { kind: "done", step: 0, placed }] as const) {
       assert.equal(reducerOf(earlier, 1), "wait", earlier.kind);
     }
-    assert.equal(reducerOf({ kind: "done", step: 1 }, 1), "over");
+    assert.equal(reducerOf({ kind: "done", step: 1, placed }, 1), "over");
     // A graph this object has gone past: the steps run in order, the last graph after them.
-    for (const later of [{ kind: "starting", step: 1 }, { ...running, step: 1 }, { kind: "done", step: undefined }] as const) {
+    for (const later of [{ kind: "starting", step: 1, slot: 1 }, { ...running, step: 1 }, { kind: "done", step: undefined, placed }] as const) {
       assert.equal(reducerOf(later, 0), "over", later.kind);
     }
-    assert.equal(reducerOf({ kind: "done", step: 1 }, undefined), "wait");
+    assert.equal(reducerOf({ kind: "done", step: 1, placed }, undefined), "wait");
     assert.throws(() => reducerOf({ kind: "ended", cause: aborted }, 1), (error: unknown) => error === aborted);
   });
 });

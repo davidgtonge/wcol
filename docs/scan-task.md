@@ -999,9 +999,10 @@ exchanges as for any column. Scan wire version 3.
   time into buffers opened once, and lent with the batch's columns as ordinary `WcolColumn`
   views. A scan that computes none checks one `is_empty` a batch and lends its batch as before.
 - A `WHERE` predicate of a computed column runs after the scan's filter, on the batch with
-  its computed columns (`ScanTask`'s `late` filter, a `BatchFilter` as the first is), so the
-  columns are computed, and checked, on the rows the first filter keeps, before it drops
-  some: like a `CASE` value, an overflow there can fail where DuckDB's would not.
+  the columns it tests (`ScanTask`'s `late` filter, a `BatchFilter` as the first is), which are
+  computed for the rows the first filter keeps. The other columns are computed after it, for the
+  rows it keeps too (`Computing::staged`), so none fails for a row that `WHERE` drops. A join
+  computes its columns the same way: what its residual tests, what its filter does, the rest.
 - Arithmetic (`+`, `-`, `*`, `/`, `%`), `CAST` (or `::`) to INTEGER, BIGINT or DOUBLE,
   `FLOOR`, `ROUND(x, places)` of a float (half away from zero of the value it holds, as
   DuckDB's: 42.525, held as a little less, gives 42.52; of an integer it is the integer) and a
@@ -1075,9 +1076,8 @@ exchanges as for any column. Scan wire version 3.
   division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
   start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as
   one (`Columns::print`). `CAST(x AS DATE)` of a TIMESTAMP (`CastTo::Date`) is the days
-  before its day, which print as a DATE. A minute of plain integers is still `TruncMinute` and
-  `MinuteOfHour`, so ClickBench's plans are unchanged; `TruncMinute` shares `DateTrunc`'s
-  loop. `MOD(a, b)` is `a % b`.
+  before its day, which print as a DATE. Plain integers have a minute too, read as seconds:
+  `DateTrunc` of seconds, or `MinuteOfHour`. `MOD(a, b)` is `a % b`.
 - A DATE or TIMESTAMP moved by a constant INTERVAL (`ColumnExpr::AddInterval`) is one more
   such loop: months by the civil calendar, then a count of microseconds or nanoseconds, by
   `wcol_data::date::shift`, which also folds a literal one as it is planned. `STRFTIME`

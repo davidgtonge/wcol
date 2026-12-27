@@ -1,11 +1,12 @@
 //! `GROUP BY ALL`, as DuckDB reads it: the SELECT items that hold no aggregate and read a column
 //! are the keys. A constant is none, so beside no key and no aggregate the query keeps every row.
-//! A pure rewrite of the items into the keys `GROUP BY` would list.
+//! `ORDER BY ALL` is every item, in order. Pure rewrites of the items into what `GROUP BY` or
+//! `ORDER BY` would list.
 
 use super::super::inline::has_window;
 use super::super::unnest::{nests, reads};
 use super::super::walk::children;
-use super::{Expr, SelectItem};
+use super::{Expr, OrderItem, SelectItem, Source, Written};
 
 pub(super) struct All<'a> {
     pub keys: Vec<Expr<'a>>,
@@ -44,6 +45,27 @@ pub(super) fn keys<'a>(select: &[SelectItem<'a>]) -> Result<All<'a>, &'static st
         return Err("GROUP BY ALL of subqueries and constants alone");
     }
     Ok(All { keys, grouped })
+}
+
+/// Each item `query` selects, by its place; a set operation's are its first operand's.
+pub(super) fn order<'a>(
+    query: &Written<'_>,
+    desc: bool,
+    nulls_first: bool,
+) -> Result<Vec<OrderItem<'a>>, &'static str> {
+    let mut first = query;
+    while let Source::SetOp(op) = &first.from.source {
+        first = &op.operands[0].query;
+    }
+    let place = |(at, item): (i64, &SelectItem<'_>)| match item.expr {
+        Expr::Star | Expr::StarOf(_) => Err("ORDER BY ALL of a *: name its columns"),
+        _ => Ok(OrderItem {
+            expr: Expr::Int(at),
+            desc,
+            nulls_first,
+        }),
+    };
+    (1i64..).zip(&first.select).map(place).collect()
 }
 
 /// What an expression holds: an aggregate, and a column outside every aggregate. A window's own

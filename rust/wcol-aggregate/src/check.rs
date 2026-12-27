@@ -2,7 +2,9 @@
 //! test, and by no release build.
 
 use crate::spill::{self, Parts};
-use crate::{At, Common, Event, Phase, RebuildWait, Receiving, Reducer, Source, SpillWait, Then};
+use crate::{
+    At, Common, Event, Last, Phase, RebuildWait, Receiving, Reducer, Source, SpillWait, Then,
+};
 
 /// What the event of a step grants: read before it.
 pub(crate) struct Before {
@@ -66,19 +68,38 @@ pub(crate) fn after(r: &Reducer, before: Before) {
         Phase::Folding { source, .. } => {
             assert!(unsent || !matches!(source, Source::Streams), "{over}");
         }
-        Phase::Closing | Phase::Finished => {
+        Phase::Closing(_) | Phase::Finished => {
             assert!(c.resident.table.is_empty(), "groups left unsent");
+            assert!(c.folded.key_len.is_none(), "a folded group left unsent");
             let read = c.owed == 0 || !spill::unread(&c.spills);
             assert!(read, "partitions left unread");
-            let closing = matches!(r.phase, Phase::Closing);
-            assert!(closing || !unsent, "passed rows left unsent");
+            let sends = matches!(r.phase, Phase::Closing(Last::PassedRows));
+            assert_eq!(sends, unsent, "passed rows sent twice, or not at all");
         }
         Phase::Rebuilding { .. } | Phase::Sending { .. } => {}
     }
+    assert!(
+        rows_wait(&r.phase) || !c.decoded.waiting(),
+        "decoded rows left unapplied"
+    );
     assert_eq!(counted(c), before.counted, "bytes counted, not granted");
     let table = r.stats().table.total().allocated;
     assert!(table <= c.resident.held as u64, "the table past its bytes");
     spill::blocks::check(&c.spills.blocks);
+}
+
+/// Whether rows of a frame or a block may wait for `phase` to end what it does.
+fn rows_wait(phase: &Phase) -> bool {
+    match phase {
+        Phase::Receiving(from) => matches!(from.at, At::Growing(..)),
+        Phase::Rebuilding { wait, .. } => matches!(wait, Some(RebuildWait::Grow(_))),
+        Phase::Spilling { then, .. } => matches!(then, Then::Receive { .. } | Then::Rebuild { .. }),
+        Phase::Folding { .. }
+        | Phase::Sending { .. }
+        | Phase::Closing(_)
+        | Phase::Finished
+        | Phase::Failed(_) => false,
+    }
 }
 
 /// The bytes the host granted that the reducer counts: the table's, and the blocks'.

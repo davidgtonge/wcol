@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import fs from "node:fs";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { recordFailure } from "../cloudflare/src/coordinator/ledger.ts";
 import { finishPublication, publishModel, publishParquet } from "../cloudflare/src/coordinator/publish.ts";
 import type { GraphJobContext } from "../cloudflare/src/coordinator/context.ts";
@@ -15,15 +15,18 @@ import {
   outputsKey,
   RENEW_MS,
 } from "../cloudflare/src/coordinator/record.ts";
-import { noteBeat, startRenewal, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
+import { noteBeat, startRenewal, type StallWatch, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
 import { attemptKey } from "../src/runtime/coordinator/unit-claims.ts";
+import { writeAttemptTiming } from "../cloudflare/src/coordinator/attempt-timing.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
-import { loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
+import { graphOf, loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
-import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
+import { nodesReached, rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
 import { graphJobStatus, inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
 import { timedRecord } from "../scripts/harness.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
+import { createStageTimeline } from "../src/runtime/coordinator/stage-timeline.ts";
 import { sinkTaskIds } from "../src/runtime/coordinator/job-replay.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
@@ -76,6 +79,7 @@ function coordinator(initial: OpenJob) {
       if (io.gone) throw new Error("this object is gone");
       rows.set(key, structuredClone(value));
     },
+    async setAlarm() {},
   };
   const metadata = new Map<string, Record<string, string>>();
   const io = {
@@ -161,10 +165,18 @@ function coordinator(initial: OpenJob) {
 const part = { objectKey: "out/part.parquet", bytes: 3, taskId: 1, parts: 1, partitionValues: [] as [] };
 const output = { kind: "parquet", bucket: "output", prefix: "out/" } as const;
 
+describe("the nodes an attempt uses", () => {
+  it("are counted through the highest, so that none is left out, and never the coordinator", () => {
+    assert.equal(nodesReached([]), 0);
+    assert.equal(nodesReached([COORDINATOR_SLOT]), 0);
+    assert.equal(nodesReached([COORDINATOR_SLOT, 0, 3, 3, 1]), 4);
+  });
+});
+
 describe("an attempt's writes to its job", () => {
   it("change nothing once a later attempt holds the job", async () => {
     const { ctx, job } = coordinator(record({ executionAttempt: 2, nodeCount: 4 }));
-    await rememberSlots(ctx, "job", 1, [0, 1]);
+    assert.equal(await rememberSlots(ctx, "job", 1, [0, 1]), false);
     assert.equal(job().nodeCount, 4);
     assert.deepEqual(await recordFailure(ctx, "job", 1, new Error("late")), { kind: "superseded" });
     assert.equal(job().failedAttempts, 0);
@@ -307,7 +319,7 @@ describe("Parquet publication", () => {
 
 describe("model publication", () => {
   const model = { kind: "model", name: "segments" } as const;
-  const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options: { numClusters: 1 } };
+  const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options: { numClusters: 1, maxIterations: 10, seed: 42, tolerance: 1e-4 } };
   const summary = { iterations: 2, converged: true, inertia: 0.5 };
 
   it("completes after the model's write landed but its answer was lost", async () => {
@@ -336,16 +348,16 @@ describe("model publication", () => {
 describe("an attempt's commit", () => {
   it("stores the rows it does not answer under its own attempt, so a superseded one cannot replace them", async () => {
     const { ctx, job, objects } = coordinator(record({ kind: "json", executionAttempt: 2 }));
-    const prepared = { plan: { kind: "json" }, graph: null } as unknown as Prepared;
-    assert.deepEqual(await finishPrepared(ctx, job(), prepared, { outputs: [], jsonText: "[1]" }, 2, false), { kind: "json", text: "[1]" });
+    const prepared = { plan: { kind: "json" } } as unknown as Prepared;
+    assert.deepEqual(await finishPrepared(ctx, job(), prepared, { kind: "json", text: "[1]" }, 2, false), { kind: "json", text: "[1]" });
     assert.equal(job().resultKey, "_jobs/job/a2/result.json");
     assert.equal(objects.get("_jobs/job/a2/result.json"), "[1]");
   });
 
   it("answers superseded, not published, when a newer attempt holds the job", async () => {
     const { ctx, job, objects } = coordinator(record({ executionAttempt: 2 }));
-    const prepared = { plan: { kind: "parquet", bucket: "output", prefix: "out/" }, graph: null } as unknown as Prepared;
-    assert.deepEqual(await finishPrepared(ctx, job(), prepared, { outputs: [part] }, 1, false), { kind: "superseded" });
+    const prepared = { plan: { kind: "parquet", bucket: "output", prefix: "out/" } } as unknown as Prepared;
+    assert.deepEqual(await finishPrepared(ctx, job(), prepared, { kind: "objects", outputs: [part], graph: {} as GraphPlan }, 1, false), { kind: "superseded" });
     assert.equal(job().state, "running");
     assert.ok(!objects.has("out/_manifest.json"));
   });
@@ -437,21 +449,36 @@ describe("a stall", () => {
 
 describe("a stall watch", () => {
   const ctx = { settings: { stallMs: 30 }, liveness: new Map() } as unknown as GraphJobContext;
-  const sleep = (ms: number) => new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), ms));
+  const STALLED = "stalled: no task progress for 30ms";
 
-  it("watches one graph run from its start, so the attempt's work before or between runs is no stall", async () => {
-    // Before the run: what survived is verified, or a late read-back is planned.
-    await sleep(60);
-    const watch = watchStall(ctx, "job", 1);
-    try {
-      assert.equal(await Promise.race([watch.stalled, sleep(10)]), "waiting");
-      noteBeat(ctx.liveness, attemptKey("job", 1));
-      assert.equal(await Promise.race([watch.stalled, sleep(25)]), "waiting");
-      assert.match((await watch.stalled).message, /^stalled: no task progress for 30ms/);
-    } finally {
+  /** What `watch` says once `ms` more of the test's own time have passed. */
+  async function after(t: TestContext, watch: StallWatch, ms: number): Promise<string> {
+    t.mock.timers.tick(ms);
+    const stall = await Promise.race([watch.stalled, Promise.resolve(undefined)]);
+    return stall?.message ?? "waiting";
+  }
+
+  it("watches one graph run from its start, so the attempt's work before or between runs is no stall", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    for (const run of ["first", "second"]) {
+      // Before each run: what survived is verified, or a late read-back is planned.
+      t.mock.timers.tick(60);
+      const watch = watchStall(ctx, "job", 1);
+      assert.equal(await after(t, watch, 29), "waiting", run);
+      assert.equal(await after(t, watch, 1), STALLED, run);
       watch.stop();
+      assert.equal(ctx.liveness.size, 0);
     }
-    assert.equal(ctx.liveness.size, 0);
+  });
+
+  it("gives a run a whole window from its last beat, and no more", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const watch = watchStall(ctx, "job", 1);
+    assert.equal(await after(t, watch, 10), "waiting");
+    noteBeat(ctx.liveness, attemptKey("job", 1));
+    assert.equal(await after(t, watch, 29), "waiting");
+    assert.equal(await after(t, watch, 1), STALLED);
+    watch.stop();
   });
 });
 
@@ -463,6 +490,15 @@ describe("a job's status", () => {
     objects.set("_jobs/job/timing.json", JSON.stringify({ attempt: 1, outcome: "failed", stages }));
     const status = await graphJobStatus(ctx, "job");
     assert.deepEqual([status.executionAttempt, status.timingAttempt, status.stages], [2, 1, stages]);
+  });
+
+  it("keeps the later attempt's timing when an earlier one ends after it", async () => {
+    const { ctx, job } = coordinator(record({ executionAttempt: 2 }));
+    const timingAfter = async (attempt: number) => {
+      await writeAttemptTiming(ctx, job(), attempt, null, { timeline: createStageTimeline(), facts: new Map() }, undefined);
+      return (await graphJobStatus(ctx, "job")).timingAttempt;
+    };
+    assert.deepEqual([await timingAfter(1), await timingAfter(2), await timingAfter(1)], [1, 2, 2]);
   });
 
   it("leaves out what only recovery reads: a publication's tries, and which attempt's outputs are written", async () => {
@@ -493,9 +529,7 @@ describe("alarm recovery", () => {
   const MAY_BE_OUT = "; its result may be published all the same";
   const flat = new Uint8Array(fs.readFileSync(new URL("./fixtures/flat.parquet", import.meta.url)));
   const descriptor: JobDescriptor = {
-    fingerprint: "f",
     sources: [{ location: { bucket: "output", key: "flat.parquet" }, etag: "v1", size: flat.byteLength }],
-    rowCap: 10,
     byteCap: 1 << 20,
     bucket: "output",
     prefix: "out/",
@@ -513,6 +547,17 @@ describe("alarm recovery", () => {
     await Promise.all(pending);
     assert.equal(job().state, "completed");
     assert.equal(job().manifestKey, "_jobs/job/a1/manifest.json");
+  });
+
+  it("fails a job whose descriptor is not what WCOL wrote, and tries no more", async () => {
+    const { bucket: _bucket, ...unplaced } = descriptor;
+    for (const stored of ["{", JSON.stringify(unplaced)]) {
+      const { ctx, job, objects, pending } = coordinator(record({ graphDigest: "d", leaseUntil: 0 }));
+      objects.set(descriptorKey("job", "d"), stored);
+      await recoverGraphJob(ctx);
+      await Promise.all(pending);
+      assert.deepEqual([job().state, job().errorClass, job().error, job().executionAttempt], ["failed", "bug", "job descriptor is invalid", 1]);
+    }
   });
 
   it("fails a publication that never lands once its tries run out, keeping what its manifest names", async () => {
@@ -578,11 +623,12 @@ describe("alarm recovery", () => {
   });
 
   it("completes a model whose last try wrote it and was lost before it completed the job", async () => {
+    const options = { numClusters: 1, maxIterations: 10, seed: 42, tolerance: 1e-4 };
     const held = coordinator(record({ kind: "model", graphDigest: "d", leaseUntil: 0 }));
     const { ctx, job, objects, pending } = held;
-    objects.set(descriptorKey("job", "d"), JSON.stringify({ ...descriptor, kind: "model", modelName: "segments" }));
+    objects.set(descriptorKey("job", "d"), JSON.stringify({ sources: descriptor.sources, byteCap: descriptor.byteCap, kind: "model", modelName: "segments", modelOptions: options }));
     const summary = { iterations: 2, converged: true, inertia: 0.5 };
-    const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options: { numClusters: 1 } };
+    const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options };
     await lostOnItsLastTry(held, "_models/segments/model.json", () => publishModel(ctx, job(), 1, { kind: "model", name: "segments" }, artifact, summary));
     await recoverGraphJob(ctx);
     await Promise.all(pending);
@@ -705,9 +751,11 @@ describe("alarm recovery", () => {
     for (const taskId of sinks) objects.set(`out/${taskId}.parquet`, "abc");
     const outputs = sinks.map((taskId) => ({ taskId, objectKey: `out/${taskId}.parquet`, bytes: 3, parts: 1, partitionValues: [] }));
     const prepared = await loadPrepared(ctx, "job", descriptor, "d");
+    const graph = graphOf(prepared.plan);
+    assert.ok(graph);
     // Attempt 1 ran, and went away as it staged its manifest: before its publication began.
     io.refusePut = (key) => key === "_jobs/job/a1/manifest.json";
-    await assert.rejects(finishPrepared(ctx, job(), prepared, { outputs }, 1, false), /R2 refused/);
+    await assert.rejects(finishPrepared(ctx, job(), prepared, { kind: "objects", outputs, graph }, 1, false), /R2 refused/);
     assert.deepEqual([job().durableOutputs, job().publishing], [{ attempt: 1 }, undefined]);
     io.refusePut = () => false;
     await recoverGraphJob(ctx);

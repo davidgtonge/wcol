@@ -1,5 +1,5 @@
 import type { ContainerInstance } from "./containers.ts";
-import type { AttemptGraph, NodeWasm, ReducerRuntime } from "./session.ts";
+import type { AttemptGraph, JobAttempt, NodeWasm, ReducerRuntime } from "./session.ts";
 import { WcolError, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import type { OutputLayout } from "../../../src/runtime/execution-graph.ts";
 import type { HostBytes } from "../../../src/runtime/host/host-bytes.ts";
@@ -69,7 +69,7 @@ export type ResidentKMeansReleaseParams = {
 
 export type RunParquetShardParams = TaskParams & {
   objectKey: string;
-  /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
+  /** The bucket it writes to, as the coordinator names it (`sinkTarget`): `output`, or that of a table appended to. */
   outputBucket: string;
   /** The plan's output layout: `hive` splits the task's rows by `partitionBy` values. */
   layout: OutputLayout;
@@ -107,7 +107,7 @@ export type PreparedOutput =
   | {
       kind: "parquet";
       objectKey: string;
-      /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
+      /** The bucket it writes to, as the coordinator names it (`sinkTarget`): `output`, or that of a table appended to. */
       outputBucket: string;
       layout: OutputLayout;
       exportProgram?: Uint8Array;
@@ -120,14 +120,8 @@ export type AcceptEdgeParams = AttemptGraph & {
   stream: ReadableStream<Uint8Array>;
 };
 
-export type HashAttemptParams = {
-  jobId: string;
-  executionAttempt: number;
-  scanIndex?: number;
-};
-
-/** A call for the session of one graph's task, not for whatever its attempt runs on the node. */
-export type HashSessionParams = HashAttemptParams & AttemptGraph;
+/** Input `scanIndex` of the graph's task has had every edge it will get. */
+export type CompleteScanParams = AttemptGraph & { scanIndex: number };
 
 export type RunTaskHandle = {
   invokedSlots: number[];
@@ -145,7 +139,21 @@ export type ReducerPlacementFacts =
   | { colo: string; runtime: "node" }
   | { colo: string; runtime: "container"; instance: ContainerInstance; readyMs: number };
 
-export type GraphTaskNode = {
+/** What the object of a task that takes edges answers, a node (`node.ts`) or a container (`reducer-container.ts`). */
+export type ReducerNode = {
+  prepareTask(params: PrepareTaskParams): Promise<PrepareTaskHandle>;
+  acceptEdge(params: AcceptEdgeParams): Promise<{ accepted: true }>;
+  completeScan(params: CompleteScanParams): Promise<void>;
+  /** For the session of one graph's task, not for whatever its attempt runs on the node. */
+  sealInputs(params: AttemptGraph): Promise<void>;
+  /** Stop the attempt here. Answers with the first failure its tasks had here before this. */
+  abortAttempt(params: JobAttempt & { error?: string }): Promise<ErrorReceipt | undefined>;
+  /** Asked after `prepareTask`, off the job's critical path. */
+  placement(): Promise<ReducerPlacementFacts>;
+};
+
+/** What a node object answers: it runs every kind of task. */
+export type GraphTaskNode = ReducerNode & {
   runTask(params: RunTaskParams): Promise<RunTaskHandle>;
   loadResidentKMeans(params: ResidentKMeansLoadParams): Promise<{ moments: Uint8Array }>;
   normalizeResidentKMeans(params: ResidentKMeansNormalizeParams): Promise<{ ready: true }>;
@@ -153,24 +161,14 @@ export type GraphTaskNode = {
   releaseResidentKMeans(params: ResidentKMeansReleaseParams): Promise<void>;
   runParquetShardTask(params: RunParquetShardParams): Promise<{ objects: ExportObject[] }>;
   runConcatTask(params: RunConcatTaskParams): Promise<{ bytes: number }>;
-  prepareTask(params: PrepareTaskParams): Promise<PrepareTaskHandle>;
-  acceptEdge(params: AcceptEdgeParams): Promise<{ accepted: true }>;
-  completeScan(params: HashSessionParams): Promise<void>;
-  sealInputs(params: HashSessionParams): Promise<void>;
-  /** Stop the attempt here. Answers with the first failure its tasks had here before this. */
-  abortAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined>;
-  /** Asked after `prepareTask`, off the job's critical path. */
-  placement(): Promise<ReducerPlacementFacts>;
 };
 
 export type GraphTaskEnv = R2Env & {
   WCOL_NODE: DurableObjectNamespace;
   /** Container-backed hash reducers (`reducer-container.ts`), for jobs that ask for them. */
   WCOL_REDUCER_CONTAINER?: DurableObjectNamespace;
-  WCOL_COORDINATOR?: DurableObjectNamespace;
+  WCOL_COORDINATOR: DurableObjectNamespace;
   WCOL_DISPATCH_TRACE?: string;
-  /** Must match on node after deploy; invalidates cached Wasm in a long-lived isolate. */
-  WCOL_NODE_WASM_BUILD?: string;
   /** Maximum peak bytes for resident feature storage; default 40 MiB. */
   WCOL_RESIDENT_MEMORY_BYTES?: string;
   /** Set per deploy on both workers (scripts/deploy-worker.ts). */
@@ -241,8 +239,6 @@ export type NodeRunHooks = {
   onActivity?: () => void;
   /** Told the task's failure when it happens, before the clean-up and records that wait on R2. */
   onFailure?: (error: unknown) => void;
-  /** False once a newer execution owns the node. Its Wasm stays with that owner. */
-  ownsSession?: () => boolean;
   /** Fires when the node releases this execution (abort, lease expiry, failure). */
   signal?: AbortSignal;
 };

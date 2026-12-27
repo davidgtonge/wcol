@@ -34,6 +34,16 @@ pub fn record_batches(
     })
 }
 
+/// The schema of `query`'s answer. It runs none of the query, but for a subquery that has to run
+/// before the rest is planned: that on `threads`.
+pub fn answer_schema(query: Query, threads: Threads) -> WcolResult<SchemaRef> {
+    match query.columns()? {
+        Some(columns) => Ok(Arc::new(schema(&columns)?)),
+        // Its columns are known before its rows are made, and dropped it makes no more.
+        None => Ok(record_batches(query, threads, Arc::default())?.schema()),
+    }
+}
+
 /// `batches` as a table that queries read where it lies
 /// ([`Tables::with_arrow`](wcol::query::Tables::with_arrow)).
 pub fn table(batches: impl RecordBatchReader) -> WcolResult<ArrowTable> {

@@ -125,7 +125,7 @@ pub(crate) fn build_aggregate_graph(
     merge: &Merge,
     config: &PhysicalPlannerConfig,
     steps: Vec<CoordinatorStep>,
-) -> WcolResult<ExecutionPlan> {
+) -> WcolResult<ExecutionGraph> {
     let Some(first) = programs.first() else {
         return Err("aggregate graph has no worker programs".into());
     };
@@ -142,7 +142,7 @@ pub(crate) fn build_aggregate_graph(
     let input = FinaliseInput::Merge {
         spill_target: SpillTarget::Bytes(config.hash_aggregate.target_group_bytes),
         partition: 0,
-        having: aggregate.bound(),
+        having: aggregate.having.bound(),
     };
     let program = finaliser_program(
         producer_count,
@@ -158,7 +158,7 @@ pub(crate) fn build_aggregate_graph(
     let edges = edges_to_root(&tasks, &root, config);
     let root_id = root.id;
     tasks.push(root);
-    Ok(execution_graph(
+    Ok(ExecutionGraph::new(
         tasks,
         edges,
         root_id,
@@ -211,7 +211,7 @@ pub(crate) fn build_row_graph(
     nodes: Vec<NodeProgram>,
     root: FinaliseProgram,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<ExecutionPlan> {
+) -> WcolResult<ExecutionGraph> {
     let producer_count = nodes.len() as u32;
     check_stream_pool_layout(0, 1, "row scan")?;
     check_stream_pool_layout(producer_count, 1, "row coordinator")?;
@@ -223,15 +223,15 @@ pub(crate) fn build_row_graph(
     let edges = edges_to_root(&tasks, &root, config);
     let root_id = root.id;
     tasks.push(root);
-    Ok(execution_graph(tasks, edges, root_id, root_output))
+    Ok(ExecutionGraph::new(tasks, edges, root_id, root_output))
 }
 
-pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> WcolResult<ExecutionPlan> {
+pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> WcolResult<ExecutionGraph> {
     if nodes.is_empty() {
         return Err("parquet export has no parts".into());
     }
     let slots = ScanSlots::of(nodes.len() as u32);
-    Ok(execution_graph(
+    Ok(ExecutionGraph::new(
         scan_tasks(nodes, slots),
         Vec::new(),
         0,
@@ -249,7 +249,7 @@ pub(crate) fn build_hash_window_graph(
     window: Vec<CoordinatorStep>,
     root: Vec<CoordinatorStep>,
     (partitions, roots): (u32, u32),
-) -> WcolResult<ExecutionPlan> {
+) -> WcolResult<ExecutionGraph> {
     if programs.is_empty() || partitions < 2 || roots == 0 || partitions % roots != 0 {
         return Err(
             "a window exchange needs scans, window tasks, and as many for each root".into(),
@@ -286,7 +286,7 @@ pub(crate) fn build_hash_window_graph(
         writers.push(root);
     }
     tasks.extend(writers);
-    Ok(execution_graph(tasks, edges, first_root, root_output))
+    Ok(ExecutionGraph::new(tasks, edges, first_root, root_output))
 }
 
 /// Range-partitioned global sort export (scan → range tasks, each running `steps`).
@@ -295,7 +295,7 @@ pub(crate) fn build_range_sort_graph(
     config: &PhysicalPlannerConfig,
     steps: Vec<CoordinatorStep>,
     partitions: u32,
-) -> WcolResult<ExecutionPlan> {
+) -> WcolResult<ExecutionGraph> {
     if programs.is_empty() || partitions < 2 {
         return Err("range sort graph requires scans and at least two partitions".into());
     }
@@ -314,7 +314,7 @@ pub(crate) fn build_range_sort_graph(
     }
     let (scans, workers) = tasks.split_at(scan_count as usize);
     let edges = partition_edges(scans, workers.iter(), config);
-    Ok(execution_graph(
+    Ok(ExecutionGraph::new(
         tasks,
         edges,
         scan_count,

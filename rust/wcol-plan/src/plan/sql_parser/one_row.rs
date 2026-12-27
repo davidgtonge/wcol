@@ -29,7 +29,7 @@ pub(super) fn one_row<'a>(
         let others = self::columns(&other.source, query, outer);
         let source = match row.source {
             Source::Nested { query: nested, .. } => {
-                let name = names.add(format!("#r{}", query.from.with.len()));
+                let name = names.made_up(format!("#r{}", query.from.with.len()));
                 query.from.with.push(Cte {
                     id: 0,
                     name,
@@ -55,10 +55,7 @@ pub(super) fn one_row<'a>(
                 _ => return true,
             };
             let query = Written::plain(vec![Expr::Ident(column)], source.clone());
-            *expr = Expr::Subquery(Subquery {
-                id: 0,
-                query: Box::new(query),
-            });
+            *expr = Expr::Subquery(Subquery::made(query));
             false
         };
         // An ORDER BY key that names a SELECT item is that item, whatever else has its name.

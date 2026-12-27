@@ -171,7 +171,7 @@ fn the_cap_is_the_largest_power_of_two_within_the_stream_limit() {
 fn a_table_without_a_row_group_is_scanned_as_one_of_no_rows() {
     let config = PhysicalPlannerConfig::default();
     let table = catalog(Vec::new());
-    let plan = placed(lower_to_physical(&scan(vec![0, 1]), &table, &nodes(4), &config).unwrap());
+    let plan = placed(lower_to_physical(&scan(vec![0, 1]), &table, 4, &config).unwrap());
     let scans: Vec<_> = plan.scans.values().collect();
     let [scan] = scans.as_slice() else {
         panic!("{} scans", scans.len());

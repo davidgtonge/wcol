@@ -36,9 +36,9 @@ use crate::codec::Decompressor;
 use crate::dispatch::{consume_dict, consume_plain_bytes, consume_plain_ints, Mask};
 use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Out};
-use crate::predicate::{and_preds_bytes, and_preds_floats, and_preds_ints, ByteValues};
+use crate::predicate::{and_int_tests, and_text_preds, ByteValues};
 use crate::selection::Selection;
-use crate::state::{ColumnPlan, PageKernel};
+use crate::state::{ColumnPlan, ColumnPreds, PageKernel};
 use crate::Malformed;
 use wcol_data::{Entries, FloatVec, IntVec};
 use wcol_predicate::integer::in_range;
@@ -306,6 +306,9 @@ impl ChunkReader {
     /// ([`Selection::run`]), and needs no page for rows past those. Rows of pages taken unread
     /// because every one fails the column's predicates ([`Unread::Drop`]) are dropped from the
     /// selection and passed over as they are reached.
+    // Never part of the scanner's step, which calls it once a column and batch: the loops over
+    // rows inlined here took more instructions there (Q2, 0.1%).
+    #[inline(never)]
     pub fn fill(
         &mut self,
         rows: usize,
@@ -563,7 +566,7 @@ impl ChunkReader {
         if mode == Mode::Values {
             cx.counters.value_bytes += number_bytes(values, read);
         }
-        if !cx.plan.preds.is_empty() {
+        if !cx.plan.preds.is_none() {
             self.test_values(read, out, cx);
         }
         Ok(read)
@@ -658,7 +661,9 @@ impl ChunkReader {
                 counters,
             )?,
             PageKernel::PlainBytes => {
-                let preds = &cx.plan.preds;
+                let ColumnPreds::Texts(preds) = &cx.plan.preds else {
+                    unreachable!("a kernel of text predicates without them")
+                };
                 let read = consume_plain_bytes(reader, bytes, present, mask, preds, counters)?;
                 // The rows' values are not kept, but they are rows of a packed output: they
                 // get empty values, so that every row has its offsets for packing, filtering
@@ -693,23 +698,23 @@ impl ChunkReader {
     /// `read` rows just read to the end of `out`: a page that no fused kernel filters is tested
     /// in the values read from it.
     fn test_values(&self, read: usize, out: &Output, cx: &mut Context<'_>) {
-        let (filled, preds) = (out.rows, cx.plan.preds.as_slice());
+        let filled = out.rows;
         if let Some(mask) = cx.selection.as_mut() {
             let present = &out.present[filled..filled + read];
-            match &out.values {
-                Values::Ints(v) => {
+            match (&cx.plan.preds, &out.values) {
+                (ColumnPreds::None, _) => {}
+                (ColumnPreds::Ints(tests), Values::Ints(v)) => {
                     let values = v.view().slice(filled..filled + read);
-                    and_preds_ints(mask, filled, values, present, preds)
+                    and_int_tests(mask, filled, values, present, tests)
                 }
-                Values::Floats(v) => {
-                    let values = v.view().slice(filled..filled + read);
-                    and_preds_floats(mask, filled, values, present, preds)
-                }
-                Values::Bytes {
-                    offsets,
-                    lengths,
-                    layout,
-                } => {
+                (
+                    ColumnPreds::Texts(preds),
+                    Values::Bytes {
+                        offsets,
+                        lengths,
+                        layout,
+                    },
+                ) => {
                     // Lent values are where the page holds them; packed ones in the column's
                     // string region.
                     let values = match layout {
@@ -724,7 +729,10 @@ impl ChunkReader {
                             bytes: cx.strings,
                         },
                     };
-                    and_preds_bytes(mask, filled, values, present, preds)
+                    and_text_preds(mask, filled, values, present, preds)
+                }
+                (ColumnPreds::Ints(_) | ColumnPreds::Texts(_), _) => {
+                    unreachable!("a column's predicates are compiled for its type")
                 }
             }
         }

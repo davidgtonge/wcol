@@ -1,7 +1,8 @@
 use super::*;
-use crate::program::compute::{ArithOp, MathFn};
+use crate::program::compute::{ArithOp, DateField, MathFn, Ticks};
+use wcol_data::catalog::TimeUnit;
 use wcol_data::error::ErrorClass;
-use wcol_data::{utf8_span, DictionaryValues, Entry};
+use wcol_data::{utf8_span, DictionaryId, DictionaryValues, Entry};
 
 /// Batches of up to `batch_rows` rows, of text and dictionaries far within their room.
 pub(super) fn limits(batch_rows: usize) -> Limits {
@@ -9,6 +10,15 @@ pub(super) fn limits(batch_rows: usize) -> Limits {
         batch_rows,
         dictionary_bytes: 1 << 20,
         text_bytes: 1 << 20,
+    }
+}
+
+/// The minute of `column`'s seconds since the epoch.
+pub(super) fn minute_of(column: u32) -> ColumnExpr {
+    ColumnExpr::DateTrunc {
+        column,
+        field: DateField::Minute,
+        ticks: Ticks::Of(TimeUnit::Seconds),
     }
 }
 
@@ -63,6 +73,17 @@ pub(super) fn strings(column: &WcolColumn<'_>) -> Vec<Option<String>> {
             })
             .collect(),
         ref other => panic!("{other:?}"),
+    }
+}
+
+impl Computing {
+    /// [`Self::fill_stage`] of every stage, for the same rows.
+    pub(super) fn fill(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<()> {
+        (0..self.ends.len()).try_for_each(|stage| self.fill_stage(stage, batch, selected))
     }
 }
 
@@ -159,7 +180,7 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
     let exprs = [
         computed(10, ColumnExpr::Constant(Value::Int(1))),
         computed(11, arith(ArithOp::Sub, 0, 10)),
-        computed(12, ColumnExpr::TruncMinute { seconds: 1 }),
+        computed(12, minute_of(1)),
         computed(13, ColumnExpr::MinuteOfHour { seconds: 1 }),
         computed(14, ColumnExpr::ByteLength { text: 2 }),
         // One computed column read by another: the start of the minute, plus a second.
@@ -188,7 +209,14 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
         WcolColumn::DictId { dictionary, .. } => Ok(dictionary.id()),
         _ => Err("a text column's length keeps its dictionary's ids".into()),
     });
-    assert_eq!(derived.unwrap(), (7, 14, 4));
+    assert_eq!(
+        derived.unwrap(),
+        DictionaryId {
+            scope: 7,
+            column: 14,
+            entries: 4
+        }
+    );
 }
 
 /// An integer sum is checked at its column's width on the rows a filter keeps, not on the
@@ -292,7 +320,7 @@ fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
     };
     let wide = 3_000_000_000;
     let exprs = [
-        computed(9, ColumnExpr::TruncMinute { seconds: 1 }),
+        computed(9, minute_of(1)),
         computed(10, ColumnExpr::Constant(Value::Int(wide))),
         computed(11, arith(ArithOp::Add, 0, 10)),
     ];
@@ -517,4 +545,54 @@ fn row_ids_go_on_through_a_row_group_from_its_first_row() {
         row_ids(&mut ids, last).is_err(),
         "a row past a row group's ids"
     );
+}
+
+/// Each filter's stage holds what it tests, and what that reads, that no stage before it does; the
+/// last holds the rest. A row the filter drops fails no column of a later stage.
+#[test]
+fn a_column_is_computed_after_the_filters_that_do_not_test_it() {
+    let constant = |id, value| computed(id, ColumnExpr::Constant(Value::Int(value)));
+    let exprs = [
+        constant(9, 1),
+        computed(10, arith(ArithOp::Sub, 0, 9)),
+        constant(11, 2),
+        computed(12, arith(ArithOp::Mul, 1, 11)),
+        computed(13, arith(ArithOp::Add, 12, 9)),
+    ];
+    let tests = |column| {
+        [Predicate::Compare {
+            column,
+            op: wcol_predicate::CmpOp::Eq,
+            value: wcol_predicate::Literal::Int(4),
+        }]
+    };
+    let ids = |filters: &[&[Predicate]]| {
+        let (columns, ends) = staged(&exprs, filters);
+        (columns.iter().map(|c| c.id).collect::<Vec<_>>(), ends)
+    };
+    assert_eq!(ids(&[&[]]), (vec![9, 10, 11, 12, 13], vec![0, 5]));
+    let (first, second) = (tests(12), tests(13));
+    let both = (vec![11, 12, 9, 13, 10], vec![2, 4, 5]);
+    assert_eq!(ids(&[&first, &second]), both);
+
+    let words = DictionaryValues {
+        scope: 0,
+        column: 2,
+        entries: DictEntries::byte_arrays(&[&b"a"[..]]),
+    };
+    // Column 10 overflows on row 0, which column 12 says to drop.
+    let columns = columns(&[i32::MIN, 5], &[1, 2], &[0; 2], &[1; 2], &words);
+    let batch = WcolBatch {
+        row_count: 2,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let mut computing = Computing::staged(&exprs, &[&first], &[], |id| id < 3, limits(2)).unwrap();
+    computing.fill_stage(0, &batch, None).unwrap();
+    let tested = computing.with_stage(0, &batch, |lent| Ok(ints(&lent.columns[4])));
+    assert_eq!(tested.unwrap(), [Some(2), Some(4)]);
+    assert!(computing.fill_stage(1, &batch, None).is_err());
+    computing.fill_stage(1, &batch, Some(&[0b10])).unwrap();
+    let rest = computing.with(&batch, |lent| Ok(ints(&lent.columns[6])));
+    assert_eq!(rest.unwrap()[1], Some(4));
 }

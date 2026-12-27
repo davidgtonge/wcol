@@ -37,7 +37,9 @@ mod subquery;
 mod table_files;
 mod union_table;
 
-pub use execution_graph::{ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram};
+pub use execution_graph::{
+    ExecutionGraph, ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram,
+};
 pub use parquet_concat::{chunk_stats, concat_program, concat_program_from_footers};
 pub use physical_plan::{
     lower_to_physical, CrossSlot, FixedReducers, HashKeys, LeafStats, Merge,

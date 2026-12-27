@@ -1,6 +1,5 @@
 //! A query over tables of files and of a lake: its plan and its run.
 
-use std::iter::repeat_with;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -8,8 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol::native_job::{
-    default_scans, plan, remote_scans, run_graph_until_stopped, run_job_on, too_large, GraphRun,
-    StepTables,
+    default_scans, plan, remote_scans, run_job_on, too_large, GraphRun, Runner, StepTables,
 };
 use wcol::query;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -17,7 +15,7 @@ use wcol_host::run_native::{Source, Threads};
 use wcol_plan::plan::job::{
     check_table_names, Dialect, Job, JobRequest, NamedObject, PlannerHints, Sql, TableLocation,
 };
-use wcol_plan::plan::job_plan::{answer_types, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{answer_types, JobPlan, JsonGraph, ParquetGraph, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 use wcol_remote::stop::Until;
 
@@ -40,13 +38,11 @@ enum Open<'a> {
 }
 
 impl Open<'_> {
-    /// Each as a run's source, with the data file it is of a lake.
-    fn sources(&self) -> Vec<(Source<'_>, Option<&DataFile<'_>>)> {
+    /// How many files it has.
+    fn count(&self) -> usize {
         match self {
-            Self::Files(tables) => tables.sources().zip(repeat_with(|| None)).collect(),
-            Self::Lake(files) => (files.iter())
-                .map(|file| (Source::Remote(file), Some(file)))
-                .collect(),
+            Self::Files(tables) => tables.files().count(),
+            Self::Lake(files) => files.len(),
         }
     }
 }
@@ -251,32 +247,48 @@ impl Planned<'_> {
     /// The bytes of the tables' files that its first graph may scan: a rough measure of what it
     /// costs, known before it runs. What a step's rows let a later graph skip or read is not.
     pub fn scanned(&self) -> u64 {
-        let (JobPlan::Json { exec, .. }
-        | JobPlan::StepJson { exec, .. }
-        | JobPlan::Parquet { exec, .. }
-        | JobPlan::StepParquet { exec, .. }
+        let (JobPlan::Json(_, JsonGraph { exec, .. })
+        | JobPlan::Parquet(_, ParquetGraph { exec, .. })
         | JobPlan::CreateModel { exec, .. }) = &self.job;
-        let own = self.tables.iter().map(|open| open.sources().len()).sum();
+        let own = self.tables.iter().map(|open| open.count()).sum();
         prefetch::scanned(exec, own)
     }
 
     /// Run it on `workers`.
     pub fn run(&self, workers: usize) -> WcolResult<Answer> {
         let started = Instant::now();
-        let ran = run_job_on(&self.request, &self.job, |exec, tables| {
-            self.run_graph(exec, tables, workers)
+        let threads = match any_remote(&self.tables) {
+            true => Threads {
+                io: REQUESTS,
+                io_places: REQUESTS,
+                ..Threads::new(workers)
+            },
+            false => Threads::new(workers),
+        };
+        let files: Vec<&query::Tables> = (self.tables.iter())
+            .filter_map(|open| match open {
+                Open::Files(files) => Some(&**files),
+                Open::Lake(_) => None,
+            })
+            .collect();
+        let ran = query::read(&files, |files| {
+            let (sources, files) = self.sources(files);
+            let on = Runner {
+                sources: &sources,
+                executor: threads.into(),
+                memory: self.limits.memory,
+                answer: self.limits.answer,
+                stop: self.until.flag(),
+            };
+            run_job_on(&self.request, &self.job, |exec, tables| {
+                self.run_graph(&on, &files, exec, tables)
+            })
         });
-        // First, as it is why what was read of such a file made no sense.
-        for open in &self.tables {
-            if let Open::Files(files) = open {
-                // Without the file's path, as those who ask may not know it.
-                files.check_unwritten().map_err(|why| {
-                    let what = "a table's file was written to while a query read it";
-                    WcolError::new(why.class(), what)
-                })?;
-            }
-        }
-        let ran = ran?;
+        let ran = ran.map_err(|why| match why.source() {
+            // Without its path, as those who ask may not know it.
+            Some(_) => why.context("a table's file"),
+            None => why,
+        })?;
         if ran.json.len() as u64 > self.limits.answer {
             return Err(too_large(self.limits.answer));
         }
@@ -296,34 +308,42 @@ impl Planned<'_> {
         })
     }
 
-    /// Run `exec`, a graph over its files and then `tables`, on `workers`, fetching ahead what its
-    /// scans may read of a lake.
+    /// The files of its tables as a run's sources, `files` being those that are of no lake, and the
+    /// data file that each is of one.
+    fn sources<'a>(
+        &'a self,
+        files: &[Source<'a>],
+    ) -> (Vec<Source<'a>>, Vec<Option<&'a DataFile<'a>>>) {
+        let mut files = files.iter().copied();
+        let of = |open: &'a Open| match open {
+            Open::Files(_) => (files.by_ref().take(open.count()))
+                .map(|file| (file, None))
+                .collect::<Vec<_>>(),
+            Open::Lake(files) => (files.iter())
+                .map(|file| (Source::Remote(file), Some(file)))
+                .collect(),
+        };
+        self.tables.iter().flat_map(of).unzip()
+    }
+
+    /// Run `exec`, a graph over `files` and then `tables`, fetching ahead what its scans may read of
+    /// a lake.
     fn run_graph(
         &self,
+        on: &Runner,
+        files: &[Option<&DataFile>],
         exec: &ExecutionPlan,
         tables: &mut StepTables,
-        workers: usize,
     ) -> WcolResult<GraphRun> {
-        let (limits, stop) = (self.limits, self.until.flag());
-        let (sources, files): (Vec<Source>, Vec<Option<&DataFile>>) =
-            self.tables.iter().flat_map(Open::sources).unzip();
-        let threads = match any_remote(&self.tables) {
-            true => Threads {
-                io: REQUESTS,
-                io_places: REQUESTS,
-                ..Threads::new(workers)
-            },
-            false => Threads::new(workers),
-        };
         let file = |source: usize| files.get(source).copied().flatten();
-        let ahead = prefetch::requests(exec, |source| file(source).is_some(), limits.ahead);
+        let ahead = prefetch::requests(exec, |source| file(source).is_some(), self.limits.ahead);
         let requests: Vec<(&DataFile, Range<u64>)> = (ahead.into_iter())
             .filter_map(|request| Some((file(request.source)?, request.blocks)))
             .filter(|(file, blocks)| !file.has(blocks.clone()))
             .collect();
         let (next, done) = (AtomicUsize::new(0), AtomicBool::new(false));
         let prefetch = || {
-            while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+            while !done.load(Ordering::Relaxed) && !on.stop.load(Ordering::Relaxed) {
                 let Some((file, blocks)) = requests.get(next.fetch_add(1, Ordering::Relaxed))
                 else {
                     break;
@@ -336,15 +356,7 @@ impl Planned<'_> {
             for _ in 0..PREFETCHES.min(requests.len()) {
                 scope.spawn(prefetch);
             }
-            let ran = run_graph_until_stopped(
-                &sources,
-                exec,
-                threads,
-                limits.memory,
-                tables,
-                stop,
-                limits.answer,
-            );
+            let ran = on.run_graph(exec, tables);
             done.store(true, Ordering::Relaxed);
             ran
         })

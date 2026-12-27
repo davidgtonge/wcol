@@ -2,15 +2,18 @@
 use std::alloc::{GlobalAlloc, Layout};
 #[cfg(feature = "native")]
 use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::channel;
 
 #[cfg(feature = "native")]
 use mimalloc::MiMalloc;
 use wcol_data::error::{ErrorClass, WcolError};
 
+use super::super::claims::Claims;
 use super::super::io::{RangeRead, Read};
+use super::super::memory::{Floor, Pool, ScanFloor, Turns};
 use super::super::run::Life;
-use super::super::tests::{parked, passing, unbounded, unopenable};
+use super::super::tests::{feed_last, one_row, parked, passing, passing_to, unbounded, unopenable};
 use super::super::Wait;
 use super::*;
 
@@ -46,13 +49,24 @@ fn an_io_thread_starts_only_for_an_op_no_idle_one_takes() {
     assert!(pool(0, 0).grows(1, 0), "a pool of none runs its ops on one");
 }
 
-/// The state of a run of `tasks`, two workers', before any thread of it starts.
+/// The state of a run of `tasks`, two workers' and with a growth always granted, before any
+/// thread of it starts.
 fn shared<'a>(
     tasks: Vec<Slot<Vec<u8>>>,
     sources: &'a [Source<'a>],
     stop: &'a AtomicBool,
 ) -> Shared<'a, Vec<u8>> {
     let pool = unbounded(tasks.len());
+    shared_within(pool, tasks, sources, stop)
+}
+
+/// [`shared`], growths granted from `pool`.
+fn shared_within<'a>(
+    pool: Pool,
+    tasks: Vec<Slot<Vec<u8>>>,
+    sources: &'a [Source<'a>],
+    stop: &'a AtomicBool,
+) -> Shared<'a, Vec<u8>> {
     let table = Table::new(tasks, Claims::new(&[]), pool);
     Shared::new(table, 0, sources, Threads::new(2), stop)
 }
@@ -67,6 +81,7 @@ fn a_task_that_failed_is_kept_in_the_table() {
     std::thread::scope(|scope| work(scope, &unopened));
     let state = unopened.lock();
     assert!(matches!(state.failed, Some(NativeError::Open { .. })));
+    assert!(state.over() && unopened.over.load(Ordering::Relaxed));
     assert!(matches!(state.table.slots()[0], Life::Unopened(_)));
 
     let stopped = AtomicBool::new(true);
@@ -111,14 +126,19 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
         );
         {
             let mut state = shared.lock();
-            let Ok(Some((0, Taken::Open(task)))) = state.table.start(0) else {
+            let Ok(Some(Started {
+                at: 0,
+                task: Taken::Open(task),
+                ..
+            })) = state.table.start(0)
+            else {
                 panic!("the first task, which is open, starts");
             };
             let Ok((Passed::End(task), _)) = state.table.passed(0, task, true) else {
                 panic!("a finished task is its worker's to end");
             };
             let end = task.end().unwrap();
-            assert_eq!(state.table.ended(0, |_| end), Ok(0));
+            assert_eq!(state.table.ended(0, end), Ok(0));
             state.free_places -= 1;
             let read = Read {
                 ticket: 0,
@@ -139,7 +159,7 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
             scope.spawn(|| io(shared, None));
             let ended = ended.recv_timeout(Duration::from_secs(10));
             // Else a worker nothing wakes would hold the test for ever.
-            shared.end(&mut shared.lock());
+            shared.fail(&mut shared.lock(), NativeError::Cancelled);
             ended
         });
         let state = shared.lock();
@@ -148,4 +168,152 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
         assert_eq!(state.failed, Some(NativeError::Stalled { waiting }));
         assert_eq!(state.free_places, shared.places);
     }
+}
+
+/// What lets a task run while another is in its pass, whose own worker may be long in it, has a
+/// waiting worker take it at once: a wake, the room a growth has given back, or an event from
+/// outside.
+#[test]
+fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
+    let plan = GrowPlan {
+        extra_bytes: 1,
+        temporary_bytes: 8,
+        or_spill_rows: false,
+    };
+    let scan = Floor {
+        scan: Some(ScanFloor::default()),
+        ..Floor::default()
+    };
+    type Does = fn(&mut Worker<'_, '_, '_, Vec<u8>>);
+    let lets_it_run: [(&str, Does); 3] = [
+        ("a wake", |worker| worker.wake(&[1])),
+        ("a growth done", |worker| worker.grown(0).unwrap()),
+        ("an event from outside", |worker| {
+            let (events, from) = channel();
+            events.send(Message::Event(Event::Wake(1))).unwrap();
+            drop(events);
+            from_outside(worker.shared, from);
+        }),
+    ];
+    for (name, let_it_run) in lets_it_run {
+        let going = AtomicBool::new(false);
+        let tasks = [1, 2].map(|id| parked(passing(id, true))).into();
+        let pool = Pool::new(10, 0, vec![scan; 2]).unwrap();
+        let shared = shared_within(pool, tasks, &[], &going);
+        {
+            let table = &mut shared.lock().table;
+            // The second is blocked, on a growth there is room for once the first has grown.
+            let Ok(Some(Started {
+                at: 1,
+                task: Taken::Open(task),
+                ..
+            })) = table.start(1)
+            else {
+                panic!("the second task, which is open, starts");
+            };
+            assert!(matches!(
+                table.passed(1, task, false),
+                Ok((Passed::Parked, _))
+            ));
+            // The first runs, on this thread.
+            assert!(matches!(table.start(0), Ok(Some(Started { at: 0, .. }))));
+        }
+        let taken = std::thread::scope(|scope| {
+            let shared = &shared;
+            let mut worker = Worker { scope, shared };
+            assert!(worker.grow(0, plan).is_some());
+            assert!(worker.grow(1, plan).is_none(), "it waits");
+            scope.spawn(move || work(scope, shared));
+            // Long enough that the worker waits by then: sooner, the test sees less.
+            std::thread::sleep(Duration::from_millis(50));
+            let_it_run(&mut worker);
+            let taken = within(TEN_SECONDS, || shared.lock().table.ready().is_empty());
+            // Else a worker nothing wakes would hold the test for ever.
+            shared.fail(&mut shared.lock(), NativeError::Cancelled);
+            taken
+        });
+        assert!(taken, "{name}");
+    }
+}
+
+const TEN_SECONDS: Duration = Duration::from_secs(10);
+
+/// Whether `done` is so before `limit` is up.
+fn within(limit: Duration, done: impl Fn() -> bool) -> bool {
+    let began = Instant::now();
+    while !done() {
+        if began.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// A sink whose first write waits for that of each of `writers` sinks.
+struct Together {
+    writers: usize,
+    writing: Arc<AtomicUsize>,
+    wrote: bool,
+}
+
+impl Write for Together {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !std::mem::replace(&mut self.wrote, true) {
+            // Long enough that a worker with no task waits by then: sooner, the test sees less.
+            std::thread::sleep(Duration::from_millis(50));
+            self.writing.fetch_add(1, Ordering::Relaxed);
+            let all = || self.writing.load(Ordering::Relaxed) >= self.writers;
+            if !within(TEN_SECONDS, all) {
+                return Err(io::Error::other("the others never ran"));
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Two scans that found no room beside a third run at once when it ends, each on its worker.
+/// Each writes only once the other does too, so that one after the other they would fail.
+#[test]
+fn scans_a_tasks_end_makes_room_for_run_side_by_side() {
+    let scan = |bytes| Floor {
+        bytes,
+        scan: Some(ScanFloor {
+            asks: 0,
+            turns: Turns::Allowed,
+        }),
+        ..Floor::default()
+    };
+    // 140 for turns: the first leaves too little for either other, which fit together.
+    let floors = vec![scan(100), scan(50), scan(50)];
+    let pool = Pool::new(160, 0, floors).unwrap();
+    let pair = Arc::default();
+    let writes = |id, writers, writing: &Arc<AtomicUsize>| {
+        let sink = Together {
+            writers,
+            writing: Arc::clone(writing),
+            wrote: false,
+        };
+        let mut task = passing_to(id, Some(sink));
+        feed_last(&mut task.session, &one_row());
+        parked(task)
+    };
+    let tasks = vec![
+        writes(1, 1, &Arc::default()),
+        writes(2, 2, &pair),
+        writes(3, 2, &pair),
+    ];
+    let going = AtomicBool::new(false);
+    let prepared = Prepared {
+        tasks,
+        claims: Claims::new(&[]),
+        pool,
+        executor: Threads::new(2),
+    };
+    let ran = run(prepared, &[], None, &going);
+    assert_eq!(ran.err(), None);
 }

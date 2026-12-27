@@ -6,17 +6,19 @@
 //! an expression is a column of a query the parser nested for it ([`super::super::lift`]),
 //! and is refused where that cannot name its columns.
 
-use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
+use super::super::{AggFn, Expr, FrameBound, FrameUnit, Function, Window, WindowFrame};
 use super::columns::column_id;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::output::output_name;
-use super::{sort_key, Columns, Miss, PlanError};
+use super::{sort_key, Columns, Miss, NumberKind, PlanError};
 use std::num::NonZeroU64;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortTarget, WindowFunction};
 use wcol_predicate::Literal;
+
+use NumberKind::{Decimal, Integer, Near, Nearest};
 
 const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), \
      PERCENT_RANK(), CUME_DIST(), NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX";
@@ -43,21 +45,21 @@ pub(super) fn plan_window(
     }
     let function = match &window.function {
         // A rank, a LAG or a LEAD takes no frame, as SQL ignores one.
-        Expr::Call { name, args } => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
-            ("row_number", []) => WindowFunction::RowNumber,
-            ("rank", []) => WindowFunction::Rank,
-            ("dense_rank", []) => WindowFunction::DenseRank,
-            ("percent_rank", []) => WindowFunction::PercentRank,
-            ("cume_dist", []) => WindowFunction::CumeDist,
-            ("ntile", [buckets]) => WindowFunction::Ntile {
+        Expr::Call { function, args, .. } => match (*function, &args[..]) {
+            (Some(Function::RowNumber), []) => WindowFunction::RowNumber,
+            (Some(Function::Rank), []) => WindowFunction::Rank,
+            (Some(Function::DenseRank), []) => WindowFunction::DenseRank,
+            (Some(Function::PercentRank), []) => WindowFunction::PercentRank,
+            (Some(Function::CumeDist), []) => WindowFunction::CumeDist,
+            (Some(Function::Ntile), [buckets]) => WindowFunction::Ntile {
                 buckets: (whole(buckets))
                     .and_then(|buckets| NonZeroU64::new(u64::try_from(buckets).ok()?))
                     .ok_or(PlanError::Unsupported(BUCKETS))?,
             },
-            ("lag", [arg, rest @ ..]) => shift(arg, -1, rest, cols)?,
-            ("lead", [arg, rest @ ..]) => shift(arg, 1, rest, cols)?,
-            ("first_value", [arg]) => pick(arg, Pick::First, window, cols)?,
-            ("last_value", [arg]) => pick(arg, Pick::Last, window, cols)?,
+            (Some(Function::Lag), [arg, rest @ ..]) => shift(arg, -1, rest, cols)?,
+            (Some(Function::Lead), [arg, rest @ ..]) => shift(arg, 1, rest, cols)?,
+            (Some(Function::FirstValue), [arg]) => pick(arg, Pick::First, window, cols)?,
+            (Some(Function::LastValue), [arg]) => pick(arg, Pick::Last, window, cols)?,
             _ => return Err(PlanError::Unsupported(FUNCTIONS)),
         },
         Expr::Agg {
@@ -132,7 +134,17 @@ fn shift(
     let (rows, default) = match rest {
         [] => (Some(1), None),
         [rows] => (whole(rows), None),
-        [rows, default] => (whole(rows), Some(default_for(column, default, cols)?)),
+        [rows, default] => {
+            // DuckDB rounds it to the DECIMAL's places, which a double does not say.
+            let decimal = matches!(cols.number_kind(arg), Decimal | Nearest | Near);
+            if decimal && cols.number_kind(default) != Integer {
+                return Err(PlanError::Unsupported(
+                    "a fraction as the default of a LAG or LEAD of a computed DECIMAL, such as \
+                     x * 0.5: write CAST(x AS DOUBLE) * 0.5",
+                ));
+            }
+            (whole(rows), Some(default_for(column, default, cols)?))
+        }
         _ => return Err(PlanError::Unsupported(FUNCTIONS)),
     };
     let by = (rows.and_then(|rows| rows.checked_mul(by))).ok_or(PlanError::Unsupported(
@@ -216,7 +228,7 @@ fn frame(frame: Option<WindowFrame>, ordered: bool) -> Result<Frame, PlanError> 
     match frame {
         None => Ok(peers),
         Some(WindowFrame {
-            rows: true,
+            unit: FrameUnit::Rows,
             start,
             end,
         }) => Ok(Frame::Rows {

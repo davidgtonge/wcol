@@ -1,9 +1,7 @@
 /** The coordinator Worker's bindings and `WCOL_*` variables. Types only. */
 import type { GraphTaskEnv } from "../node/node.ts";
-import type { R2OutputBucket } from "../r2.ts";
 
 export type GraphJobEnv = GraphTaskEnv & {
-  OUTPUT?: R2OutputBucket;
   /** Sync budget for `json` jobs, in ms (default 10 000). */
   WCOL_JOB_SYNC_MS?: string;
   /** Upper bound on scan nodes per job (default 32); a request's `maxNodes` is clamped to it. */
@@ -16,10 +14,6 @@ export type GraphJobEnv = GraphTaskEnv & {
   WCOL_URL_SOURCE_HOSTS?: string;
   /** Iceberg catalogs by name, as JSON (`iceberg.ts`); each one's token is the secret `WCOL_ICEBERG_TOKEN_<NAME>`. */
   WCOL_ICEBERG_CATALOGS?: string;
-  /** This worker's own coordinator namespace. */
-  WCOL_COORDINATOR?: { idFromName(name: string): unknown; get(id: unknown, options?: { locationHint: string }): unknown };
-  /** Node Worker deploy id; must match `wcol-node` for Wasm invalidation. */
-  WCOL_NODE_WASM_BUILD?: string;
   /** This deploy; node calls carry it so stale node instances reset (scripts/deploy-worker.ts). */
   WCOL_DEPLOY_ID?: string;
   /**

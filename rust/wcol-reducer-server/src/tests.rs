@@ -43,7 +43,7 @@ fn program(inputs: u32) -> Vec<u8> {
         cut: wcol_aggregate::Cut::None,
         ties: Vec::new(),
         having: None,
-        spill: Some((SpillTarget::Bytes(64 << 20), 0)),
+        spill: (SpillTarget::Bytes(64 << 20), 0),
         emit_aggregates: None,
     })
 }

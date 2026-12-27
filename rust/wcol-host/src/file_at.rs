@@ -63,24 +63,27 @@ pub(crate) fn keep_pace(file: &File) -> io::Result<()> {
     let Some((limit, counts)) = counts else {
         return Ok(());
     };
-    // The first lines hold both counts. Without them, the disk is taken to keep up.
-    let mut stat = [0; 1024];
-    match read_exact_at(counts, &mut stat, 0) {
-        Ok(()) if unwritten(&stat) > limit / 8 => file.sync_data(),
-        _ => Ok(()),
+    match unwritten(counts) {
+        Ok(bytes) if bytes > limit / 8 => file.sync_data(),
+        // Counts that cannot be read fail no write: the disk is taken to keep up.
+        Ok(_) | Err(_) => Ok(()),
     }
 }
 
-/// The bytes of file pages the disk has yet to take, by the start of a `memory.stat`.
-fn unwritten(stat: &[u8]) -> u64 {
+/// The bytes of file pages the disk has yet to take, by the cgroup's `memory.stat`, open as
+/// `counts`: its first lines hold both counts. All of it may be less than is read here, 877 to 951
+/// bytes in a small container.
+fn unwritten(counts: &File) -> io::Result<u64> {
+    let mut start = [0; 1024];
+    let read = read_at(counts, &mut start, 0)?;
     let bytes = |line: &str| match line.split_once(' ')? {
         ("file_dirty" | "file_writeback", bytes) => bytes.parse::<u64>().ok(),
         _ => None,
     };
-    String::from_utf8_lossy(stat)
+    Ok(String::from_utf8_lossy(&start[..read])
         .lines()
         .filter_map(bytes)
-        .sum()
+        .sum())
 }
 
 /// Write all of `bytes` at `file`'s cursor.
@@ -98,6 +101,17 @@ pub fn storage_failed(what: impl Display, err: io::Error) -> WcolError {
     }
 }
 
+/// Read `file`'s bytes from `offset` into `buf`, as many as one call gives: how many.
+#[cfg(unix)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+}
+
 /// Fill `buf` with `file`'s bytes from `offset`; past its end is `UnexpectedEof`.
 #[cfg(unix)]
 pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
@@ -113,10 +127,9 @@ pub fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
 
 #[cfg(windows)]
 pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
     let mut done = 0;
     while done < buf.len() {
-        match file.seek_read(&mut buf[done..], offset + done as u64)? {
+        match read_at(file, &mut buf[done..], offset + done as u64)? {
             0 => return Err(io::ErrorKind::UnexpectedEof.into()),
             read => done += read,
         }
@@ -141,12 +154,22 @@ pub fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// A small container's `memory.stat` is shorter than what is read of it, a busy one's longer.
     #[test]
     fn the_pages_the_disk_has_yet_to_take_are_the_dirty_and_those_being_written() {
-        let stat = b"anon 365690880\nfile 163385344\nfile_mapped 7\nfile_dirty 163373056\n\
-            file_writeback 4096\nswapcached 0\nworkingset_restore_f";
-        assert_eq!(unwritten(stat), 163_373_056 + 4096);
-        assert_eq!(unwritten(b""), 0);
+        let counts = |stat: &str| {
+            let mut file = temp_file().unwrap();
+            file.write_all(stat.as_bytes()).unwrap();
+            unwritten(&file).unwrap()
+        };
+        let start = "anon 365690880\nfile 163385344\nfile_mapped 7\nfile_dirty 163373056\n\
+            file_writeback 4096\nswapcached 0\n";
+        assert_eq!(counts(start), 163_373_056 + 4096);
+        assert_eq!(
+            counts(&format!("{start}{}", "pgscan 0\n".repeat(200))),
+            163_373_056 + 4096
+        );
+        assert_eq!(counts(""), 0);
     }
 
     /// A run killed at any moment runs no clean-up, so the file must have no name already.

@@ -36,7 +36,12 @@ const USES: readonly Use[] = [
   {
     what: "Signals such as Ctrl-C",
     why: "If you stop the command while it writes a file, it first removes the unfinished part",
-    files: ["wcol/src/command.rs"],
+    files: ["wcol/src/command/ending.rs"],
+  },
+  {
+    what: "File names that are not text",
+    why: "Cuts a list of names at its commas, whatever bytes the names have. Only the command has this",
+    files: ["wcol/src/command/args.rs"],
   },
   {
     what: "A server's background queries",

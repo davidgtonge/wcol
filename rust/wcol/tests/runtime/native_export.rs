@@ -18,7 +18,7 @@ use jobs::{
 use wcol::export::{
     parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Written,
 };
-use wcol::native_job::{footer, plan, table_file, NativeTable};
+use wcol::native_job::{footer, plan, table_file, NativeTable, Runner};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::run_native::{Executor, Order, Source, Threads};
@@ -26,7 +26,7 @@ use wcol_parquet::footer::Leaf;
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
-use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{JobPlan, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::TableFile;
 
 const RANGES: &str = "ranges/duckdb_ranges.parquet";
@@ -116,7 +116,11 @@ fn export(
     let job = plan(&request)?;
     let to = Unfinished::begin(target, &Progress::default())?;
     let sources = [Source::File(&file)];
-    run_export(&sources, &request, &job, executor, Some(budget), to)
+    let on = Runner {
+        memory: budget,
+        ..Runner::new(&sources, executor)
+    };
+    run_export(&on, &request, &job, to)
 }
 
 /// The rows of `sql` over the export at `path`, one file after another, as JSON arrays.
@@ -279,15 +283,12 @@ fn window_rows_have_several_writers() {
         };
         let job = plan(&request).unwrap();
         let to = Unfinished::begin(target, &Progress::default()).unwrap();
-        run_export(
-            &[Source::File(&file)],
-            &request,
-            &job,
-            threads(),
-            Some(BUDGET),
-            to,
-        )
-        .unwrap();
+        let sources = [Source::File(&file)];
+        let on = Runner {
+            memory: BUDGET,
+            ..Runner::new(&sources, threads())
+        };
+        run_export(&on, &request, &job, to).unwrap();
         let mut rows = read_back(path, "SELECT * FROM t");
         rows.sort_unstable();
         (rows, files(path).len())
@@ -560,7 +561,8 @@ fn export_after(name: &str, meanwhile: impl FnOnce(&Path, &Progress)) -> (Folder
     let to = Unfinished::begin(target, &progress).unwrap();
     meanwhile(&path, &progress);
     let sources = [Source::File(&source)];
-    let why = run_export(&sources, &request, &job, threads(), None, to).unwrap_err();
+    let on = Runner::new(&sources, threads());
+    let why = run_export(&on, &request, &job, to).unwrap_err();
     (folder, why)
 }
 
@@ -975,12 +977,15 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
         plan(&export_request(&source, &opened, sql, &target, &options, BUDGET).unwrap()).unwrap()
     };
     // The late read's pick is a step that prints row ids; one pass has no step.
-    let JobPlan::StepParquet { columns, .. } = planned(&late) else {
+    let JobPlan::Parquet(Stage::Step, ParquetGraph { columns, .. }) = planned(&late) else {
         panic!("{late} is read late");
     };
     assert_eq!(columns[0].name, "__row_id");
     let one_pass = format!("SELECT {LIST}");
-    assert!(matches!(planned(&one_pass), JobPlan::Parquet { .. }));
+    assert!(matches!(
+        planned(&one_pass),
+        JobPlan::Parquet(Stage::Last, _)
+    ));
 
     let executor = Executor::Single(Order::Tiers);
     export(
@@ -1012,7 +1017,10 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
     assert_eq!(written, file_columns(&whole));
     // A computed column is never read late: one root types it, as it prints.
     let computed = format!("SELECT EventTime + 1 AS next, {LIST} ORDER BY EventTime LIMIT 10");
-    assert!(matches!(planned(&computed), JobPlan::Parquet { .. }));
+    assert!(matches!(
+        planned(&computed),
+        JobPlan::Parquet(Stage::Last, _)
+    ));
 
     let run = FileRun {
         table: "t",
@@ -1143,7 +1151,11 @@ fn export_tables(
     let job = plan(&request)?;
     let to = Unfinished::begin(target, &Progress::default())?;
     let sources: Vec<_> = files.iter().map(Source::File).collect();
-    run_export(&sources, &request, &job, threads(), Some(BUDGET), to)
+    let on = Runner {
+        memory: BUDGET,
+        ..Runner::new(&sources, threads())
+    };
+    run_export(&on, &request, &job, to)
 }
 
 /// A window SUM is typed by its column in the scans' catalog, whatever the scans read: a file

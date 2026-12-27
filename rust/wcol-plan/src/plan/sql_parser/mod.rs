@@ -17,6 +17,7 @@ mod constants;
 mod cut;
 mod exists;
 mod fold;
+mod functions;
 mod fuse;
 mod grouping_sets;
 mod inline;
@@ -49,6 +50,7 @@ use std::borrow::Cow;
 
 pub use ast::*;
 pub use beside::{excluded, set_joined};
+pub use functions::Function;
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
@@ -156,9 +158,26 @@ pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> PResult<Cow<'a, str>> 
     Ok(alone)
 }
 
+/// Refuses `sql`, which parses, where it writes a name that only the rewrites make up
+/// ([`is_made_up`]): it would read what they hold under it. Only a name in quotes can be one.
+pub fn check_names(sql: &str) -> PResult<()> {
+    let mut lexer = Lexer::new(sql);
+    loop {
+        let token = lexer.next()?;
+        match token.kind {
+            TokKind::Eof => return Ok(()),
+            TokKind::Quoted if is_made_up(token.lex) => {
+                let what = "a name such as \"#k0\", which WCOL gives a column of its own";
+                return Err(ParseError::unsupported(what, token.start));
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {
     let mut parser = Parser::new(input)?;
-    if parser.cur.kind == TokKind::Ident && parser.cur.lex.eq_ignore_ascii_case("CREATE") {
+    if parser.cur.is("CREATE") {
         parser.parse_create_model()
     } else {
         parser

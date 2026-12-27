@@ -55,11 +55,11 @@ export type R2OutputBucket = {
     customMetadata?: Record<string, string>;
   } | null>;
   get(key: string, options?: R2GetOptions): Promise<R2ObjectBody | null>;
-  head?(key: string): Promise<R2ObjectBody | null>;
-  list?(options: { prefix?: string; cursor?: string; limit?: number }): Promise<{
+  head(key: string): Promise<R2ObjectBody | null>;
+  list(options: { prefix?: string; cursor?: string; limit?: number }): Promise<{
     objects: { key: string; uploaded?: Date }[];
     truncated?: boolean;
     cursor?: string;
   }>;
-  delete?(keys: string | string[]): Promise<void>;
+  delete(keys: string | string[]): Promise<void>;
 };

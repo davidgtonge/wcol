@@ -1,6 +1,6 @@
 /**
- * A K-means job's resident session on a node: the graph one load leaves in the node's Wasm,
- * which the job's rounds then ask in turn. The node (`node.ts`) decides when a session may be
+ * A K-means job's resident session on a node: the graph one load leaves in its Wasm, which the
+ * session keeps and the job's rounds then ask in turn. The node (`node.ts`) decides when a session may be
  * used and when it ends; this file is what is done with one.
  */
 
@@ -110,7 +110,7 @@ export async function runResidentRound(session: ResidentKMeansSession, params: R
 export async function endResidentSession(session: ResidentKMeansSession, output: GraphTaskEnv["OUTPUT"]): Promise<void> {
   await session.graph.release();
   await output
-    ?.put(`_jobs/${session.jobId}/a${session.attempt}/t${session.taskId}-resident-memory.json`, JSON.stringify(session.memory))
+    .put(`_jobs/${session.jobId}/a${session.attempt}/t${session.taskId}-resident-memory.json`, JSON.stringify(session.memory))
     .catch((error: unknown) => {
       console.warn(JSON.stringify({ event: "resident_memory_report_failed", error: String(error) }));
     });

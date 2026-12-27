@@ -47,6 +47,7 @@
 #![warn(clippy::unwrap_used)]
 
 use std::env;
+use std::ffi::OsStr;
 use std::net::TcpListener;
 use std::process::ExitCode;
 use std::thread::available_parallelism;
@@ -441,10 +442,10 @@ fn parse_dialect(name: &str) -> Result<Dialect, String> {
 
 /// `orders=a.parquet,b.parquet`: table `orders` of these files.
 fn parse_files(source: &str) -> Result<Table, String> {
-    let (name, files) = parse_source(source)?;
+    let (name, files) = parse_source(OsStr::new(source))?;
     Ok(Table::Files(query::Table {
         name,
-        files: files.into_iter().map(Into::into).collect(),
+        files,
         types: Vec::new(),
         uncut: false,
     }))

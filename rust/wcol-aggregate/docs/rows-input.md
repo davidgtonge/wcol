@@ -53,7 +53,7 @@ nested layers. No `docs/` file describes them.
 ### A. v2 decodes projection rows
 
 A new decoder in v2 (`rows.rs`, beside `pwcl.rs`) turns each row into a one-row partial in the
-decode workspace: `ws.key_offsets`, `ws.keys`, `ws.rows`. From there, `apply_slice`, the table,
+decode buffers (`Decoded`). From there, `apply_slice`, the table,
 spills, merges and output stay as they are.
 
 The rule for turning a row into a partial:

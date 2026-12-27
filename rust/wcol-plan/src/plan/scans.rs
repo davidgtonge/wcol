@@ -9,6 +9,7 @@ use wcol_exec::tasks::scan::program::{
     scan_computations, Combine, Keep, RowSend, Rows, ScanOutput, ScanProgram,
 };
 
+use crate::plan::logical::Having;
 use crate::plan::physical_plan::{
     rows_kept, smallest_groups, HashKeys, Merge, ParquetObject, Scan, Shape,
 };
@@ -441,12 +442,12 @@ fn smallest(merge: &Merge, catalog: &[CatalogColumn], computed: &[Computed]) -> 
     let first = merge.sort.first()?;
     let (key, aggregate) = (*merge.aggregate.group_by.first()?, &merge.aggregate);
     let ascending = first.order == KeyOrder::ASCENDING;
-    let having = aggregate.having.is_some() || aggregate.keep.is_some();
+    let every = aggregate.having == Having::Every;
     let read = !computed.iter().any(|column| column.id == key);
     let int = catalog
         .get(key as usize)
         .is_some_and(|column| matches!(column.physical, PhysicalType::Int32 | PhysicalType::Int64));
-    (ascending && first.target == SortTarget::Column(key) && !having && read && int).then_some(n)
+    (ascending && first.target == SortTarget::Column(key) && every && read && int).then_some(n)
 }
 
 /// A combine of each of `parts` into `partitions`, sharing `table_bytes`.

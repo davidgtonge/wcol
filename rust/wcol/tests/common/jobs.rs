@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use std::time::Duration;
 
-use wcol::native_job::{self, run_job, NativeTable};
+use wcol::native_job::{self, run_job, NativeTable, Runner};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::stream_pool::{
     PoolPorts, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_SPILL_EXEC,
@@ -24,7 +24,7 @@ use wcol_host::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job::{source_type, PlannerHints};
-use wcol_plan::plan::job_plan::{job_sources, plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{job_sources, plan_next, JobPlan, JsonGraph, PlanRequest, Stage};
 use wcol_plan::plan::{ExecutionPlan, TableFile};
 
 /// The rows of a scan's batch, as jobs read them unless a test says otherwise.
@@ -60,7 +60,12 @@ pub fn for_native(body: &str) -> String {
 
 /// `body`'s request over `files` for the native host, one file per source, on at most `nodes`
 /// scans of `batch_rows` rows.
-fn request(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolResult<PlanRequest> {
+pub fn request(
+    body: &str,
+    files: &[&[u8]],
+    nodes: u32,
+    batch_rows: u32,
+) -> WcolResult<PlanRequest> {
     let (job, sources) = job_sources(&for_native(body))?;
     assert_eq!(sources.len(), files.len());
     let files = files.iter().map(|file| TableFile::Parquet(footer(file)));
@@ -120,7 +125,9 @@ pub fn last_json_job(
     loop {
         let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
         match plan_next(&request, &ran).unwrap_or_else(|err| panic!("{sql}: {err}")) {
-            JobPlan::StepJson { exec, .. } => steps.push(native(file, &exec, executor).remove(0)),
+            JobPlan::Json(Stage::Step, JsonGraph { exec, .. }) => {
+                steps.push(native(file, &exec, executor).remove(0))
+            }
             last => return last,
         }
     }
@@ -141,12 +148,15 @@ pub fn native(file: &[u8], exec: &ExecutionPlan, executor: impl Into<Executor>) 
 
 /// A JSON job's answer over `file`, its tasks run natively on `executor`.
 pub fn native_answer(file: &[u8], plan: &JobPlan, executor: impl Into<Executor>) -> String {
-    let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = plan
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec,
+            columns,
+            row_cap,
+            ..
+        },
+    ) = plan
     else {
         panic!("expected a json plan");
     };
@@ -258,7 +268,11 @@ pub fn staged_tables_answer<'a>(
     };
     let job = native_job::plan(&request).map_err(planning)?;
     let sources: Vec<_> = files.iter().map(Source::File).collect();
-    let ran = run_job(&sources, &request, &job, run.executor, run.budget);
+    let on = Runner {
+        memory: run.budget.unwrap_or(u64::MAX),
+        ..Runner::new(&sources, run.executor)
+    };
+    let ran = run_job(&on, &request, &job);
     Ok(ran.map_err(|err| (Failed::Running, err))?.json)
 }
 

@@ -61,7 +61,6 @@ const part = (objectKey: string, n: number, last: boolean, byteLength: number): 
   part: n,
   last,
   byteLength,
-  recordCount: 1,
 });
 
 const settled = (promise: Promise<unknown>) =>

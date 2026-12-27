@@ -13,7 +13,7 @@ const FIELD: PlanError = PlanError::Unsupported(
 );
 
 /// The field DuckDB's date functions name `name`, in lower case.
-pub(super) fn field(name: &str) -> Option<DateField> {
+pub(in crate::plan::sql_parser) fn field(name: &str) -> Option<DateField> {
     Some(match name {
         "year" => DateField::Year,
         "quarter" => DateField::Quarter,
@@ -114,18 +114,27 @@ impl Columns<'_, '_> {
         if field == "epoch" && !trunc {
             return self.epoch(value);
         }
-        let field = self::field(&field).ok_or(FIELD)?;
+        self.date_part(self::field(&field).ok_or(FIELD)?, value, trunc)
+    }
+
+    /// [`Self::date`] of a `field`.
+    pub(super) fn date_part(
+        &mut self,
+        field: DateField,
+        value: &Expr<'_>,
+        trunc: bool,
+    ) -> Result<ColumnExpr, PlanError> {
         let column = self.resolve(value)?;
-        if field == DateField::Minute
+        let of_seconds = field == DateField::Minute
             && self.print(column) == Print::Plain
-            && self.ty(column) == Some(Type::Int)
-        {
-            return Ok(match trunc {
-                true => ColumnExpr::TruncMinute { seconds: column },
-                false => ColumnExpr::MinuteOfHour { seconds: column },
-            });
+            && self.ty(column) == Some(Type::Int);
+        if of_seconds && !trunc {
+            return Ok(ColumnExpr::MinuteOfHour { seconds: column });
         }
-        let ticks = self.ticks(column)?;
+        let ticks = match of_seconds {
+            true => Ticks::Of(TimeUnit::Seconds),
+            false => self.ticks(column)?,
+        };
         Ok(match trunc {
             true => ColumnExpr::DateTrunc {
                 column,

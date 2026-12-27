@@ -11,6 +11,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::panic;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +26,9 @@ use partials::{
     PartialKeyPart, PartialSnapshot, PartialStat, INT_FLAGS,
 };
 use wcol_aggregate::agg::{Agg, AggError, IntRows, Runs};
+use wcol_aggregate::combine::{
+    CombineMode, Combiner, CombinerConfig, Combining, Route, Taking, Wrote,
+};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
 use wcol_aggregate::pack::CANONICAL;
@@ -797,6 +802,14 @@ impl Host {
     }
 }
 
+/// `c`'s way of taking rows while it combines locally.
+fn locally(c: &mut Combiner) -> Combining<'_> {
+    match c.taking() {
+        Taking::Local(local) => local,
+        Taking::Forward(_) => panic!("the combiner forwards"),
+    }
+}
+
 /// The length of the whole frames that start `bytes`, as many as `max` bytes hold, and at least
 /// one; or all of `bytes` from a frame it cuts or a bad header, which the reducer refuses.
 fn whole_frames(bytes: &[u8], max: usize) -> usize {
@@ -838,8 +851,9 @@ fn run_tampered(
     tamper: Tamper,
     read_at: ReadAt,
 ) -> Result<(Vec<u8>, Stats), Error> {
-    on_host_thread(move || {
+    on_host_thread(WATCHDOG, move |steps| {
         host_run(
+            steps,
             c,
             inputs,
             seed,
@@ -860,22 +874,75 @@ fn run_granting(
     pool: isize,
 ) -> (Vec<u8>, Stats) {
     let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::Pool(pool));
-    on_host_thread(move || host_run(c, inputs, seed, max_chunk, store, grants)).unwrap()
+    on_host_thread(WATCHDOG, move |steps| {
+        host_run(steps, c, inputs, seed, max_chunk, store, grants)
+    })
+    .unwrap()
 }
 
-/// Run `host` on its own thread with a deadline: a reducer that loops inside one `step` never
-/// returns to the host, so [`MAX_STEPS`] cannot catch it. A panic on the host's thread is
-/// raised again here.
-fn on_host_thread(
-    host: impl FnOnce() -> Result<(Vec<u8>, Stats), Error> + Send + 'static,
-) -> Result<(Vec<u8>, Stats), Error> {
-    let host = thread::spawn(host);
-    let deadline = Instant::now() + WATCHDOG;
+/// The steps a host was last seen to have taken, and when it was first seen at them.
+struct Watch {
+    steps: usize,
+    since: Instant,
+}
+
+impl Watch {
+    fn start(now: Instant) -> Self {
+        Self {
+            steps: 0,
+            since: now,
+        }
+    }
+
+    /// How long the host, seen at `steps` `now`, has been there.
+    fn still(&mut self, steps: usize, now: Instant) -> Duration {
+        if steps != self.steps {
+            (self.steps, self.since) = (steps, now);
+        }
+        now - self.since
+    }
+}
+
+/// A run of any length goes on while it steps, one step however late; one that stops stepping
+/// has been still since its last.
+#[test]
+fn a_watched_run_is_still_only_since_its_last_step() {
+    let (start, minute) = (Instant::now(), Duration::from_secs(60));
+    let mut watch = Watch::start(start);
+    for step in 1..100 {
+        let now = start + minute * step;
+        assert_eq!(watch.still(step as usize, now), Duration::ZERO);
+    }
+    assert_eq!(watch.still(99, start + minute * 101), 2 * minute);
+}
+
+/// A run that takes a step and hangs in the next fails.
+#[test]
+#[should_panic(expected = "the reducer made no progress for 100ms")]
+fn a_run_that_hangs_inside_a_step_fails() {
+    on_host_thread(Duration::from_millis(100), |steps| {
+        steps.fetch_add(1, Ordering::Relaxed);
+        loop {
+            thread::park();
+        }
+    })
+}
+
+/// Run `host` on its own thread, watched for `limit` without progress: a reducer that loops
+/// inside one `step` never returns to the host, so [`MAX_STEPS`] cannot catch it. `host` counts
+/// its steps in what it is given. However long the run takes, on however busy a machine, it goes
+/// on while they do. A panic on the host's thread is raised again here.
+fn on_host_thread<T: Send + 'static>(
+    limit: Duration,
+    host: impl FnOnce(&AtomicUsize) -> T + Send + 'static,
+) -> T {
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&steps);
+    let host = thread::spawn(move || host(&counted));
+    let mut watch = Watch::start(Instant::now());
     while !host.is_finished() {
-        assert!(
-            Instant::now() < deadline,
-            "the reducer made no progress for {WATCHDOG:?}"
-        );
+        let still = watch.still(steps.load(Ordering::Relaxed), Instant::now());
+        assert!(still < limit, "the reducer made no progress for {limit:?}");
         thread::sleep(Duration::from_millis(1));
     }
     host.join()
@@ -921,7 +988,7 @@ fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (V
     grown
 }
 
-/// Far longer than any simulated run takes, even unoptimised.
+/// Far longer than any step takes, even unoptimised on a busy machine.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
 /// The host's store: which requests it fails, what it does to a run it seals, and where it
@@ -958,7 +1025,9 @@ fn check_step(s: StepBytes, most: isize) {
 /// Asserts, beside what [`run`] says, that the reducer holds at most its floor, the growths
 /// granted by `grants`, and a carry an input when the host cuts frames; and, within the step a
 /// growth is granted to, its temporary bytes too, which are free again once that step returns.
+/// Counts the steps that return in `steps`, for [`on_host_thread`].
 fn host_run(
+    steps: &AtomicUsize,
     c: Config,
     inputs: Vec<Vec<u8>>,
     seed: u64,
@@ -1014,6 +1083,7 @@ fn host_run(
         reset_peak();
         let mut action = step(&mut r, event);
         let peak = held + peak_bytes() - before;
+        steps.fetch_add(1, Ordering::Relaxed);
         let budget = floor + granted + std::mem::take(&mut lent);
         held += live_bytes() - before;
         let kept = floor + granted;
@@ -2811,7 +2881,6 @@ fn a_fold_with_no_room_to_widen_spills_its_pairs_once() {
 #[test]
 fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_values() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route, Wrote};
     const ROWS: usize = 3000;
     for (seed, pairs) in [Pairs::Ungrouped, Pairs::Numeric].into_iter().enumerate() {
         let schema = pairs.schema_of(ALONE);
@@ -2888,11 +2957,11 @@ fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_val
         c.pass(ROWS as u64);
         let mut at = 0;
         while at < ROWS {
-            let n = c
+            let n = locally(&mut c)
                 .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
                 .unwrap();
             let runs = row_runs(&ids[..n], &each);
-            at += c
+            at += locally(&mut c)
                 .update(runs, &[(Input::Present(&present[at..at + n]), 0)])
                 .unwrap();
             if at < ROWS {
@@ -3722,7 +3791,6 @@ fn an_oversized_config_fails_before_allocating() {
 #[test]
 fn a_combiner_allocates_its_bytes_once_and_never_after() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
     use wcol_aggregate::schema::{Part, APPROX_DISTINCT};
     let aggs = vec![
         AggSpec {
@@ -3778,7 +3846,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     };
     c.pass(3000);
     while at < 3000 {
-        let n = c
+        let n = locally(&mut c)
             .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
             .unwrap();
         let sketched = Input::Int {
@@ -3786,7 +3854,9 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
             present: &present[at..at + n],
         };
         let runs = row_runs(&ids[..n], &each);
-        at += c.update(runs, &[(Input::Rows, 0), (sketched, 0)]).unwrap();
+        at += locally(&mut c)
+            .update(runs, &[(Input::Rows, 0), (sketched, 0)])
+            .unwrap();
         // Short of the end, the table or its sketches are full.
         if at < 3000 {
             send(&mut c);
@@ -3803,7 +3873,6 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
 #[test]
 fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
     use wcol_aggregate::schema::Part;
     const WINDOW: usize = 1 << 18;
     const BATCH: usize = 1 << 12;
@@ -3850,7 +3919,7 @@ fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
         c.pass(BATCH as u64);
         let mut at = 0;
         while at < BATCH {
-            let n = c
+            let n = locally(&mut c)
                 .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
                 .unwrap();
             let summed = Input::Int {
@@ -3858,7 +3927,9 @@ fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
                 present: &present[..n],
             };
             let runs = row_runs(&ids[..n], &each);
-            at += c.update(runs, &[(Input::Rows, 0), (summed, 0)]).unwrap();
+            at += locally(&mut c)
+                .update(runs, &[(Input::Rows, 0), (summed, 0)])
+                .unwrap();
             // Short of the batch's end, the table is full.
             if at < BATCH {
                 send(&mut c);
@@ -4485,7 +4556,9 @@ fn any_one_growth_refused_changes_no_group() {
             // Another seed a run: other stale answers, and other cuts of the input.
             let seed = nth as u64;
             let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::AllBut(nth));
-            let ran = on_host_thread(move || host_run(c, inputs, seed, 2_000, store, grants));
+            let ran = on_host_thread(WATCHDOG, move |steps| {
+                host_run(steps, c, inputs, seed, 2_000, store, grants)
+            });
             let (out, stats) = ran.unwrap();
             let case = format!("case {i}, growth {nth} refused: {stats:?}");
             assert_same(&read_output(&schema, &out).0, &expect, &case);

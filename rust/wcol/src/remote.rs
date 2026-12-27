@@ -16,7 +16,7 @@ use wcol_remote::stop::Until;
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
-use crate::native_job::{footer_range, is_csv, not_parquet};
+use crate::footer::{footer_range, is_csv, not_parquet};
 use crate::query::{elsewhere, Elsewhere, OpenFile, Place, Table, Tables, ToOpen, REMOTE_READS};
 use wcol_host::run_native::RangeRead;
 

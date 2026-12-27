@@ -8,6 +8,7 @@ use crate::plan::{
 use std::path::PathBuf;
 use wcol_aggregate::Cut;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::ErrorClass;
 use wcol_exec::program::stream_program::{
     OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_SCAN, PROGRAM_TAG,
 };
@@ -35,7 +36,7 @@ fn merge(plan: &WcolPhysicalPlan) -> &Merge {
 }
 
 fn graph_tasks(exec: &ExecutionPlan) -> &[ExecutionTask] {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
         panic!("expected a graph");
     };
     tasks
@@ -75,11 +76,11 @@ fn finalisers(exec: &ExecutionPlan) -> Vec<&FinaliseProgram> {
 }
 
 fn root_program(exec: &ExecutionPlan) -> &FinaliseProgram {
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         root_task_id,
         ..
-    } = exec
+    }) = exec
     else {
         panic!("expected a graph");
     };
@@ -114,13 +115,13 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         edges,
         root_task_id,
         root_output,
         ..
-    } = exec
+    }) = exec
     else {
         panic!("expected graph");
     };
@@ -157,10 +158,8 @@ fn several_nodes_use_do_rpc() {
         })
         .collect();
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
-    let exec = build_aggregate_graph(programs, merge(&plan), &config, steps).unwrap();
-    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
-        panic!("expected graph");
-    };
+    let ExecutionGraph { tasks, edges, .. } =
+        build_aggregate_graph(programs, merge(&plan), &config, steps).unwrap();
     assert_eq!(edges.len(), 2);
     assert!(edges
         .iter()
@@ -182,7 +181,7 @@ fn one_node_aggregate_is_colocated_on_the_coordinator() {
         &config,
     )
     .unwrap();
-    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
         panic!("expected a scan graph");
     };
     assert!(tasks.len() >= 2);
@@ -214,13 +213,10 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         panic!("{plan:?}");
     };
     let partitions = splits.len() + 1;
-    let ExecutionPlan::Graph {
-        tasks, mut edges, ..
-    } = exec
-    else {
+    let ExecutionPlan::Graph(mut graph) = exec else {
         panic!("expected graph");
     };
-    let shards = parquet_export_shard_task_ids(&tasks, &edges);
+    let shards = parquet_export_shard_task_ids(&graph);
     assert_eq!(
         shards.len(),
         partitions,
@@ -228,14 +224,14 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
     );
     // A writer that sends on is not a sink, so not a shard: no planned graph has one today.
     let sends_on = shards[0];
-    edges.push(ExecutionEdge {
+    graph.edges.push(ExecutionEdge {
         from: sends_on,
         to: u32::MAX - 1,
         transport: EdgeTransport::Colocated,
         stream: EdgeStream::Whole,
     });
     assert_eq!(
-        parquet_export_shard_task_ids(&tasks, &edges),
+        parquet_export_shard_task_ids(&graph),
         shards[1..],
         "a writer that sends on is not a shard"
     );
@@ -268,12 +264,12 @@ fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
         panic!("{plan:?}");
     };
     assert_eq!(partitioning.partitions, 4);
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         edges,
         root_task_id,
         ..
-    } = exec
+    }) = exec
     else {
         panic!("expected graph");
     };
@@ -326,14 +322,14 @@ fn a_partitioned_window_in_no_order_has_several_writers() {
         config.hash_aggregate.max_shards = room;
         let (exec, ..) =
             crate::plan::plan_query_job(sql, &[("t", &footer)], 2, 1024, &config).unwrap();
-        let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+        let ExecutionPlan::Graph(graph) = exec else {
             panic!("expected graph");
         };
         let windows = |id: u32| {
-            let into = edges.iter().filter(move |edge| edge.to == id);
+            let into = graph.edges.iter().filter(move |edge| edge.to == id);
             into.map(|edge| edge.from).collect::<Vec<_>>()
         };
-        parquet_export_shard_task_ids(&tasks, &edges)
+        parquet_export_shard_task_ids(&graph)
             .into_iter()
             .map(windows)
             .collect::<Vec<_>>()
@@ -426,7 +422,7 @@ fn clickbench_reducers() -> Option<Vec<(String, HashReducerProgram)>> {
     let reducers = clickbench_plans(CrossSlot::DoRpcWcs)?
         .into_iter()
         .filter_map(|(label, exec)| {
-            let ExecutionPlan::Graph { tasks, .. } = exec else {
+            let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
                 return None;
             };
             tasks.into_iter().find_map(|task| match task.program {
@@ -464,7 +460,7 @@ fn the_reducer_accepts_every_clickbench_reducer() {
 }
 
 /// A reducer can run: COUNT(*) by column 0 of `flat.parquet`.
-fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
+fn count_by_a() -> HashReducerProgram {
     HashReducerProgram {
         producer_count: 2,
         catalog: catalog_from_footers(&[("", &flat_footer())]),
@@ -478,7 +474,7 @@ fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
         fetch: Some(10),
         cut: Cut::Rank(0),
         ties: vec![0],
-        spill: spill.map(|(target, partition)| (SpillTarget::Bytes(target), partition)),
+        spill: (SpillTarget::Bytes(1 << 20), 0),
         emit_aggregates: None,
         having: None,
     }
@@ -486,37 +482,55 @@ fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
 
 #[test]
 fn a_reducer_v2_cannot_run_is_refused() {
-    let spill_on = count_by_a(Some((1 << 20, 0)));
-    assert!(hash_reducer(spill_on).is_ok());
+    assert!(hash_reducer(count_by_a()).is_ok());
+    let no_column = HashReducerProgram {
+        group_by: vec![99],
+        ..count_by_a()
+    };
     assert_eq!(
-        hash_reducer(count_by_a(None)).unwrap_err(),
-        Refusal::Reducer(wcol_exec::tasks::reduce::Unsupported::SpillOff)
+        hash_reducer(no_column).unwrap_err(),
+        Refusal::Reducer(wcol_exec::tasks::reduce::Unsupported::NoSuchColumn(99))
     );
+}
+
+#[test]
+fn a_job_whose_reducers_may_not_spill_is_refused_as_it_is_planned() {
+    let mut config = PhysicalPlannerConfig::default();
+    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
+    let mut plan = |spills| {
+        config.hash_aggregate.group_spill_enabled = spills;
+        let sql = "SELECT a, COUNT(*) FROM flat GROUP BY a";
+        plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).map(|_| ())
+    };
+    plan(true).unwrap();
+    let error = plan(false).unwrap_err();
+    assert_eq!(error.class(), ErrorClass::Refused);
+    assert!(error.as_str().contains("groupSpill"), "{error}");
 }
 
 #[test]
 fn a_reducer_ranks_only_what_fits() {
     let big = HashReducerProgram {
         fetch: Some(1 << 20),
-        ..count_by_a(Some((1 << 20, 0)))
+        ..count_by_a()
     };
     let big = hash_reducer(big).unwrap();
     assert_eq!((big.cut, big.ties), (Cut::None, vec![]));
-    let small = hash_reducer(count_by_a(Some((1 << 20, 0)))).unwrap();
+    let small = hash_reducer(count_by_a()).unwrap();
     assert_eq!((small.cut, small.ties), (Cut::Rank(0), vec![0]));
 }
 
 #[test]
 fn each_partitions_reducer_spills_to_its_own_session() {
     use wcol_exec::program::Cursor;
-    let reducer = count_by_a(Some((1 << 20, 0)));
+    let reducer = count_by_a();
     let program = hash_reducer_program(&reducer, 3).encode();
     assert_eq!(program[..6], [PROGRAM_TAG, 1, 0, 0, 0, OP_HASH_REDUCER]);
     let decoded = wcol_exec::tasks::reduce::program::decode_hash_reducer_program(&mut Cursor::new(
         &program[6..],
     ))
     .unwrap();
-    assert_eq!(decoded.spill, Some((SpillTarget::Bytes(1 << 20), 3)));
+    assert_eq!(decoded.spill, (SpillTarget::Bytes(1 << 20), 3));
     assert_eq!(decoded.group_by, reducer.group_by);
     assert_eq!(decoded.cut, reducer.cut);
     assert_eq!(decoded.ties, reducer.ties);
@@ -623,7 +637,7 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
         assert_eq!(combines[1].route, wcol_aggregate::combine::Route::Key);
     }
     let finaliser = root_program(&exec);
-    let ExecutionPlan::Graph { edges, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { edges, .. }) = &exec else {
         panic!("expected graph");
     };
     let opcodes = opcodes(&exec);
@@ -646,7 +660,7 @@ fn ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
     let config = |fetch| {
         let reducer = HashReducerProgram {
             fetch,
-            ..count_by_a(Some((1 << 20, 0)))
+            ..count_by_a()
         };
         wcol_exec::tasks::reduce::config(&reducer, 1, wcol_aggregate::stream::MAX_FRAME).unwrap()
     };
@@ -785,7 +799,7 @@ fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
         .collect();
     assert_eq!(reducers.len(), 2);
     for (partition, reducer) in (0u32..).zip(&reducers) {
-        assert_eq!(reducer.spill, Some((share, partition)));
+        assert_eq!(reducer.spill, (share, partition));
     }
     let merge = FinaliseInput::Merge {
         spill_target: share,
@@ -1061,7 +1075,7 @@ fn a_parquet_export_of_complementary_families_is_written_by_one_merge() {
 
 /// Each task's inputs, in the order of its ports.
 fn inputs(exec: &ExecutionPlan) -> Vec<Vec<u32>> {
-    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
         panic!("expected a graph");
     };
     let into = |id: u32| edges.iter().filter(move |edge| edge.to == id);
@@ -1113,7 +1127,7 @@ fn a_native_host_joins_complementary_families_a_partition_at_a_time() {
         let joined = reducer(&exec, joining);
         assert_eq!((joined.cut, joined.having), (Cut::Rank(0), bound));
         assert_eq!((joined.producer_count, joined.fetch), (first + 1, Some(10)));
-        assert_eq!(joined.spill.unwrap().1, partition);
+        assert_eq!(joined.spill.1, partition);
     }
     assert_eq!(
         reads.last(),
@@ -1318,7 +1332,8 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
         })
         .collect();
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
-    let mut on_node = build_aggregate_graph(programs, merge(&plan), &config, steps).unwrap();
+    let on_node = build_aggregate_graph(programs, merge(&plan), &config, steps).unwrap();
+    let mut on_node = ExecutionPlan::Graph(on_node);
     let node_wire = encode_execution_plan_wire(&on_node);
     write_json_at_root(&mut on_node, &columns, 5).unwrap();
     assert_eq!(
@@ -1328,7 +1343,7 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
     );
 
     write_json_at_root(&mut colocated, &columns, 5).unwrap();
-    let ExecutionPlan::Graph { root_output, .. } = &colocated else {
+    let ExecutionPlan::Graph(ExecutionGraph { root_output, .. }) = &colocated else {
         panic!("expected a graph");
     };
     assert_eq!(*root_output, RootOutputKind::Json);
@@ -1361,7 +1376,7 @@ fn every_clickbench_task_program_decodes_to_itself() {
         let tasks: Vec<_> = plans
             .iter()
             .filter_map(|(label, exec)| match exec {
-                ExecutionPlan::Graph { tasks, .. } => Some((label, tasks)),
+                ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) => Some((label, tasks)),
                 ExecutionPlan::Footer(_) => None,
             })
             .flat_map(|(label, tasks)| tasks.iter().map(move |task| (label, &task.program)))

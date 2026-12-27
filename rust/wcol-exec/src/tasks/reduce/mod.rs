@@ -47,14 +47,7 @@ pub fn encode_program(program: &HashReducerProgram) -> Vec<u8> {
 pub(crate) struct ReduceTask {
     pub(crate) reducer: Reducer,
     pub(crate) spill: Spill,
-    /// The next `step`'s event: the answer to the last action, or `Poll` to see the pending
-    /// action again.
-    next: Event,
-    /// The reducer operation the spill's host operation answers.
-    waiting: Option<Op>,
-    /// Bytes of the pending `Write` already moved.
-    moved: usize,
-    finished: bool,
+    at: At,
     /// `NeedInput` polls that found no full slot: the reducer was scheduled without work.
     pub(crate) wait_polls: u64,
     /// Nanoseconds of those empty polls.
@@ -63,6 +56,21 @@ pub(crate) struct ReduceTask {
     pub(crate) input_ns: u64,
     /// Nanoseconds encoding an output frame into the slot.
     pub(crate) output_ns: u64,
+}
+
+/// Where a reducer task is between two steps.
+#[derive(Clone, Copy)]
+enum At {
+    /// The next step tells the reducer this: the answer to its last action, an input's end, or
+    /// `Poll`, to see the pending action again.
+    Tell(Event),
+    /// The spill has taken `moved` bytes of the reducer's write `op`. The rest follows once no
+    /// part waits for the host.
+    Writing { op: Op, moved: usize },
+    /// The host runs the spill's operation that answers the reducer's: a seal, read or growth.
+    Waiting(Op),
+    /// The last frame has gone.
+    Finished,
 }
 
 /// A threaded native host moves a task between threads (`docs/native-host.md`, section 7), so
@@ -76,7 +84,7 @@ impl ReduceTask {
     /// Whether its last frame has gone ([`ReduceAction::Finished`]).
     #[inline]
     pub(crate) fn finished(&self) -> bool {
-        self.finished
+        matches!(self.at, At::Finished)
     }
 
     /// The part its spill's waiting put uploads ([`Spill::part`]): the pending write where it
@@ -102,17 +110,16 @@ impl ReduceTask {
     /// The host has run the spill's operation: answer the reducer operation waiting on it.
     pub(crate) fn complete_spill(&mut self, answer: HostAnswer) -> WcolResult<()> {
         let next = self.spill.complete(answer)?;
-        let op = || {
-            self.waiting
-                .ok_or_else(|| WcolError::from("spill complete with no reducer operation waiting"))
+        let (At::Writing { op, .. } | At::Waiting(op)) = self.at else {
+            return Err("spill complete with no reducer operation waiting".into());
         };
-        self.next = match next {
-            Next::Failed => Event::IoFailed(op()?),
-            Next::Continue => Event::Poll,
-            Next::Done => Event::Done(op()?),
-            Next::Refused => Event::Refused(op()?),
-            Next::Host => return Ok(()),
-        };
+        self.at = At::Tell(match next {
+            Next::Failed => Event::IoFailed(op),
+            Next::Done => Event::Done(op),
+            Next::Refused => Event::Refused(op),
+            // The rest of its write, or its run's commit, comes before the answer.
+            Next::Continue | Next::Host => return Ok(()),
+        });
         Ok(())
     }
 
@@ -134,7 +141,7 @@ impl ReduceTask {
         }
         let unsupported =
             |e: Unsupported| WcolError::from(e).context("the reducer cannot run this program");
-        let (target, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
+        let (target, partition) = program.spill;
         if target == SpillTarget::HostShare {
             return Err(unsupported(Unsupported::Unsized));
         }
@@ -150,10 +157,7 @@ impl ReduceTask {
         Ok(Self {
             reducer: Reducer::new(config).map_err(failed)?,
             spill: Spill::new(reducer_spill_session(partition), parts),
-            next: Event::Poll,
-            waiting: None,
-            moved: 0,
-            finished: false,
+            at: At::Tell(Event::Poll),
             wait_polls: 0,
             wait_ns: 0,
             input_ns: 0,
@@ -262,7 +266,6 @@ impl Unsupported {
             Self::Config(ConfigError::Invalid(_))
             | Self::NoSuchColumn(_)
             | Self::NotANumber(_)
-            | Self::SpillOff
             | Self::Unsized
             | Self::Invalid(_)
             | Self::Budget(_) => ErrorClass::Bug,
@@ -294,7 +297,6 @@ impl fmt::Display for Unsupported {
             Self::Config(ConfigError::Invalid(_))
             | Self::NoSuchColumn(_)
             | Self::NotANumber(_)
-            | Self::SpillOff
             | Self::Unsized => write!(f, "{self:?}"),
         }
     }

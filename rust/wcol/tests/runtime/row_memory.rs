@@ -11,12 +11,14 @@
 mod jobs;
 
 use std::fs::File;
+use std::sync::Arc;
 
 use jobs::{fixture_path, hits_subset_path, table_answer, FileRun};
 use serde_json::Value;
-use wcol::native_job::{footer, json_job, plan, run_job, JobRun, NativeTable};
+use wcol::native_job::{footer, json_job, plan, run_job, JobRun, NativeTable, Runner};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_host::run_native::{Executor, Order, Source, Threads};
+use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::TableFile;
@@ -76,9 +78,52 @@ fn run_batches(
         hash_reducers: None,
     };
     let job = plan(&request).map_err(|e| e.to_string())?;
-    let ran = run_job(&[Source::File(&file)], &request, &job, executor, None)
-        .map_err(|err| err.as_str().to_owned())?;
+    let ran = run_job(
+        &Runner::new(&[Source::File(&file)], executor),
+        &request,
+        &job,
+    )
+    .map_err(|err| err.as_str().to_owned())?;
     Ok(ran.json)
+}
+
+/// A scan holds its row groups' deleted rows once: decoding its program held the last row group's
+/// twice, 4 bytes for each. One that reads no column has little else in its floor to hide them,
+/// and needs only the footer, so its row groups may be as long as a test likes.
+#[test]
+fn a_scan_holds_deleted_rows_within_its_floor() {
+    const ROWS: u32 = 1 << 20;
+    let bytes = std::fs::read(hits_subset_path()).unwrap();
+    let footer = jobs::footer(&bytes);
+    let groups = footer.row_groups.len();
+    let file = Plan {
+        rows: u64::from(ROWS) * groups as u64,
+        row_groups: vec![u64::from(ROWS); groups],
+        deleted: vec![(1..ROWS).collect(); groups],
+        ..(*footer).clone()
+    };
+    let sql = "SELECT COUNT(*) FROM (SELECT 7 AS seven FROM hits LIMIT 5000)";
+    let request = PlanRequest {
+        max_nodes: 1,
+        batch_rows: BATCH_ROWS,
+        job: json_job(
+            &[NativeTable::one("hits")],
+            sql,
+            ROW_CAP,
+            PlannerHints::native(None),
+        ),
+        files: vec![TableFile::Parquet(Arc::new(file))],
+        iceberg: Vec::new(),
+        append: None,
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let job = plan(&request).unwrap();
+    let sources = [Source::Memory(&bytes)];
+    let on = Runner::new(&sources, Order::Tiers.into());
+    let ran = run_job(&on, &request, &job).unwrap();
+    let answer: Value = serde_json::from_str(&ran.json).unwrap();
+    assert_eq!(answer["rows"], serde_json::json!([[groups]]));
 }
 
 /// A scan holds the list an IN subquery gives it within its floor: the list compiled, beside
@@ -187,11 +232,9 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
         };
         let job = plan(&request).map_err(|e| e.to_string())?;
         let ran = run_job(
-            &[Source::File(&file)],
+            &Runner::new(&[Source::File(&file)], Order::Tiers.into()),
             &request,
             &job,
-            Order::Tiers.into(),
-            None,
         )
         .map_err(|e| e.to_string())?;
         let answer: Value = serde_json::from_str(&ran.json).map_err(|e| e.to_string())?;
@@ -235,13 +278,12 @@ fn answer_of(
         min_bytes_per_node: None,
         hash_reducers: tasks,
     };
-    run_job(
-        &[Source::File(&file)],
-        &request,
-        &plan(&request)?,
-        executor,
-        budget,
-    )
+    let sources = [Source::File(&file)];
+    let on = Runner {
+        memory: budget.unwrap_or(u64::MAX),
+        ..Runner::new(&sources, executor)
+    };
+    run_job(&on, &request, &plan(&request)?)
 }
 
 /// The rows of [`answer`], and what its tasks spilled.
@@ -516,9 +558,12 @@ fn many_tiny_files_are_read_in_little_memory() {
         };
         let sources = vec![Source::Memory(&bytes); files];
         let job = plan(&request).unwrap();
-        let on = Executor::Threads(Threads::new(4));
-        let ran = run_job(&sources, &request, &job, on, Some(BUDGET))
-            .unwrap_or_else(|why| panic!("{files} files: {why:?}"));
+        let on = Runner {
+            memory: BUDGET,
+            ..Runner::new(&sources, Threads::new(4).into())
+        };
+        let ran =
+            run_job(&on, &request, &job).unwrap_or_else(|why| panic!("{files} files: {why:?}"));
         let answer: Value = serde_json::from_str(&ran.json).unwrap();
         let expected = serde_json::json!([["apple", 2 * files, 70 * files], ["", files, null]]);
         assert_eq!(answer["rows"], expected);

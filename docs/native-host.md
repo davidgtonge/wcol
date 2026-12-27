@@ -31,7 +31,7 @@ unchanged.
 | --- | --- | --- |
 | 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol-host/src/run_native/task.rs`); every job test runs whole tasks |
 | 2. One runner, two executors | Implemented, tested | `run_native(exec, sources, Executor, budget, sink)`: `Executor::Single(Order)` (`single.rs`) and `Executor::Threads(Threads)` (`threads.rs`) drive the same `Task::run_until_blocked` through the `Host` trait; `executors()` in `wcol/tests/common/jobs.rs` |
-| 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes `Box<Task>` out of `State::tasks`; the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
+| 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes a `Task` out of its slot in the table (`table.rs`, `Table::start`); the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_run_fails_with_reads_in_flight` |
@@ -217,8 +217,9 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   - a completion was applied.
 
   So a task is never parked while it could go on without another event.
-- **A parked task records why it waits:** input, output, read, spill, or room for I/O. Workers'
-  idle profile does the same (`idleInputMs`, `idleOutputMs`, `idleReadMs`).
+- **A stall says what each parked task waits on** (`Wait`): an output, an input, or nothing the
+  graph gives it. With no I/O out, none waits on a read, a spill op or room for one. Nothing is
+  recorded as a task parks: `Task::wait` reads it from the task's ports and edge ends.
 - **A stalled graph is an error, not a hang.** If every unfinished task is idle, the ready queue
   is empty, and no I/O or completion is outstanding, nothing can wake anything. The host fails
   the job with a typed `Stalled` error naming each task's wait reason. Both executors check this.
@@ -277,7 +278,7 @@ or I/O is out; with neither, refuse the growths that wait, as no memory comes ba
 and with none of those, stalled, unless a crossing end is held that may still wake a task.
 
 There is no `Failed` state: a failed task ends the whole run. The threaded executor records the
-first error (`State::failed`), sets `Shared::cancelled` so a running task stops at its next
+first error (`State::failed`), sets `Shared::over` so a running task stops at its next
 pass, and joins every thread, with the I/O in flight, before any task or lent buffer drops. A
 task that fails, opening or running, goes back in its slot with its edge ends until then
 (`failed`), so the first error is its own: a neighbour cannot fail first at an end gone
@@ -300,7 +301,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **A worker owns the session it runs.** Each task, its session and its edge ends, sits in the
   scheduler's table, in its slot (`table.rs`).
   - Dispatch takes it out under the lock (`start`: the slot is `Running`).
-  - Parking puts it back (`park`: the slot is `Parked`).
+  - The end of its pass puts it back (`passed`: the slot is `Parked`), or runs it again if an
+    event came meanwhile.
   - While it is out, no other thread can reach it, so no lock guards a session during a step.
 - **Invariants**, from proposal §5:
   - a task never runs on two workers;
@@ -450,8 +452,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - the task parks.
 
   A place freed later wakes every waiting task. If the place frees between the failed
-  reservation and the park, the wake finds the task Running and makes it Notified, so `park`
-  runs it again. No wakeup is lost.
+  reservation and the park, the wake finds the task `Running` and marks it `woken`, so the end
+  of its pass (`passed`) runs it again. No wakeup is lost.
 - **Completions go to a per-task queue and wake the task.** The worker that next runs the task
   applies them before stepping: `complete_read_at`, `complete_spill`. An I/O thread never
   touches a session.
@@ -783,8 +785,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     pages in the 6.3 GiB it held; with huge pages off the kernel took 7 s. On a good hour,
     with 4 to 6 GiB free in blocks the size of a huge page, going without them costs a little:
     on six threads nine queries took 6% longer from start to exit on three cores, and 13% on
-    six. On twelve threads the difference was within the noise of three runs. The cost is
-    mostly after the answer. A group-by without huge pages takes 0.1 to 0.5 s longer to exit,
+    six. Twelve threads, over more rounds: five group-bys that do not stall took 1.12 times
+    as long (1.09 to 1.18, the range that holds 90% of resampled rounds), and four smaller
+    queries 1.13 times (1.09 to 1.18), which is 10 to 25 ms on the three that take about
+    0.1 s. With 58 MiB free the same four took 0.43 of the time (0.30 to 0.53) for going
+    without. A group-by pays mostly after its answer: it takes 0.1 to 0.5 s longer to exit,
     the kernel freeing its memory by the small page, and the time `wcol` prints leaves that
     out.
   - **CI's runners**, fresh virtual machines with 16 GB, 12 of it file cache. Early in a
@@ -807,8 +812,12 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   its good hours to be spared the bad ones. A process that answers one query and exits pays
   the longer exit each time; one that stays up does not. And where the kernel hands out huge
   pages unasked (THP `always`), the process gives up those too, which it would have had
-  without a stall while they lasted; keeping them means telling mimalloc not to ask rather
-  than turning them off, and un-asking for the first GiB it reserved before `main`.
+  without a stall while they lasted. Keeping them was tried and not adopted
+  (`docs/diary/experiments/not-asking-for-huge-pages.md`). Telling mimalloc not to ask once
+  the arguments are read is too late: it has asked for its first GiB before `main`, all that a
+  small query uses, and on a bad hour four of them took 2.33 times as long as with huge pages
+  off. Telling it before `main` took 0.9 of the time with pages free and lost nothing on a bad
+  hour, but it rests on the order in which mimalloc starts, and nothing would show it broken.
 - **An export under a budget below 256 MiB gives freed pages back at once** (2026-12-23,
   `alloc_track::free_at_once`). It frees batches and encoded pages all the time, so mimalloc's
   second of kept pages holds 50 to 130 MB of them however small the budget. Converting 105
@@ -1815,7 +1824,7 @@ Status as of 2026-12-10, after each item:
   them; there are no grants.
 - **Races at park:** room in the submission queue frees, a buffer arrives, or a completion
   lands just before a task parks. Each must leave the task Queued, never Idle. **In place** as
-  the run-state model (a wake while Running makes it Notified, and `park` runs it again), and
+  the run-state model (a wake while `Running` marks it `woken`, and `passed` runs it again), and
   exercised by the threaded runs with a one-place queue and read jitter; no test forces each
   race's timing.
 - **Stall:** a graph built to deadlock (a consumer waiting on an input no producer feeds)
@@ -1833,7 +1842,7 @@ Status as of 2026-12-10, after each item:
 - **Deliberate breaks** each of these tests must catch. **Not run as a set:** only the edge
   floor was broken on purpose (removing it makes 128 reducers fail with `Invalid(FrameBytes)`).
   The breaks that touch grants, credits and `Grow` wait for stage 6:
-  - a lost `Notified`, so a task parks with work waiting;
+  - a lost `woken`, so a task parks with work waiting;
   - a task queued twice;
   - a run state changed outside the lock;
   - a completion applied while another worker steps the task;

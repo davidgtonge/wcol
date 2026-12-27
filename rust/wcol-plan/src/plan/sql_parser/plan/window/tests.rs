@@ -68,7 +68,7 @@ fn over_parses_partition_order_and_frame() {
     assert_eq!(window.partition.len(), 2);
     assert!(window.order[0].desc);
     let frame = window.frame.unwrap();
-    assert!(frame.rows);
+    assert_eq!(frame.unit, FrameUnit::Rows);
     assert_eq!(
         (frame.start, frame.end),
         (FrameBound::Preceding(6), FrameBound::UnboundedFollowing)
@@ -81,9 +81,9 @@ fn over_parses_partition_order_and_frame() {
     };
     let frame = window.frame.unwrap();
     assert_eq!(
-        (frame.rows, frame.start, frame.end),
+        (frame.unit, frame.start, frame.end),
         (
-            false,
+            FrameUnit::Range,
             FrameBound::UnboundedPreceding,
             FrameBound::CurrentRow
         )
@@ -369,4 +369,11 @@ fn a_shift_s_default_is_of_its_column_s_type() {
         );
     }
     assert!(plan("SELECT lag(d, 1, 5) OVER () FROM x").is_err());
+    // A computed DECIMAL is held in a double, which does not say its places.
+    for default in ["lag(a * 0.5, 1, 0.35)", "lead(a + 0.1, 2, a * 0.35)"] {
+        let refused = refusal(&format!("SELECT {default} OVER () FROM x"));
+        assert!(refused.contains("a computed DECIMAL"), "{refused}");
+    }
+    planned("lag(a * 0.5, 1, 0)");
+    planned("lag(a * 5e-1, 1, 0.35)");
 }

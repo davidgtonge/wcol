@@ -8,16 +8,16 @@ use std::io::Write;
 
 use wcol_exec::transport::spill::GrowPlan;
 
-use super::claims::Claims;
-use super::io::{grown, run_io, Completion, Io};
+use super::io::{run_io, Completion, Io};
 use super::measure::Ended;
-use super::memory::{Memory, Pool};
+use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
 use super::run::{BadTransition, Idle, Passed, Taken};
+use super::table::Started;
 use super::task::{ended, waiting, Host, Slot, Table};
 use wcol_data::error::WcolResult;
 
-use super::{NativeError, Source};
+use super::{NativeError, Prepared, Source};
 
 /// The most steps a seeded run delays a read or spill op.
 const MAX_IO_DELAY: u64 = 8;
@@ -30,18 +30,21 @@ pub enum Order {
     Seeded(u64),
 }
 
-/// Run the tasks in `slots`, each unopened or parked, to their end, each ended as it finishes,
-/// and its memory credited to `pool` then: the tasks, and what the pool did.
+/// Run the tasks of `prepared`, each unopened or parked, to their end, each ended as it finishes,
+/// and its memory credited to the pool then: the tasks, and what the pool did.
 pub(super) fn run<W: Write>(
-    slots: Vec<Slot<W>>,
-    claims: Claims,
-    pool: Pool,
+    prepared: Prepared<W, Order>,
     sources: &[Source],
-    order: Order,
 ) -> Result<(Vec<Ended<W>>, Memory), NativeError> {
+    let Prepared {
+        tasks,
+        claims,
+        pool,
+        executor: order,
+    } = prepared;
     let mut sched = Sched {
-        tiers: slots.iter().map(Slot::tier).collect(),
-        table: Table::new(slots, claims, pool),
+        tiers: tasks.iter().map(Slot::tier).collect(),
+        table: Table::new(tasks, claims, pool),
         sources,
         pending: Vec::new(),
         clock: 0,
@@ -64,9 +67,7 @@ pub(super) fn run<W: Write>(
                     let due = sched.pending.iter().map(|io| io.due).min();
                     sched.clock = due.unwrap_or(sched.clock);
                 }
-                Idle::RefuseGrowths => {
-                    table.refuse_growths()?;
-                }
+                Idle::RefuseGrowths => table.refuse_growths()?,
                 Idle::Stalled => {
                     let waiting = waiting(table.slots());
                     return Err(NativeError::Stalled { waiting });
@@ -75,13 +76,13 @@ pub(super) fn run<W: Write>(
             continue;
         };
         sched.clock += 1;
-        let Some((at, task)) = sched.table.start(index)? else {
+        let Some(Started { at, task, room }) = sched.table.start(index)? else {
             continue;
         };
         let mut task = match task {
             Taken::Open(task) => task,
             Taken::Unopened(unopened) => {
-                let session = unopened.session()?;
+                let session = unopened.session(room)?;
                 unopened.opened(session)
             }
         };
@@ -92,7 +93,7 @@ pub(super) fn run<W: Write>(
                 Passed::Parked => break,
                 Passed::End(task) => {
                     let end = task.end()?;
-                    sched.table.ended(at, |held| Ended { held, ..end })?;
+                    sched.table.ended(at, end)?;
                     break;
                 }
             }
@@ -173,7 +174,7 @@ impl<W> Host for Sched<'_, W> {
     }
 
     fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
-        self.table.claims.next(task)
+        self.table.claim(task)
     }
 
     // Nothing outside a run on one thread reads how far it has got.
@@ -190,13 +191,12 @@ impl<W> Host for Sched<'_, W> {
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
-        let granted = self.table.pool.grow(at, plan)?;
-        self.complete(at, grown(granted))
+        let grant = self.table.grow(at, plan)?;
+        self.complete(at, Completion::Grown(grant))
     }
 
     fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
-        self.table.pool.grown(at);
-        self.table.grant_growths().map(drop)
+        self.table.grown(at).map(drop)
     }
 
     fn cancelled(&self) -> bool {
@@ -206,7 +206,8 @@ impl<W> Host for Sched<'_, W> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::memory::{Floor, ScanFloor};
+    use super::super::claims::Claims;
+    use super::super::memory::{Floor, Pool, ScanFloor};
     use super::super::tests::{parked, passing};
     use super::*;
 

@@ -61,15 +61,20 @@ const ui = {
 
 // --- state ------------------------------------------------------------------------------------
 
+/** The moment of a job that is shown. Times are epoch ms. */
+type Shown =
+  /** The job's present, or its end once it has ended. */
+  | { readonly kind: "live" }
+  | { readonly kind: "at"; readonly at: number }
+  /** A replay at the speed the job ran, from the job's moment `from`, begun at `startedAt`. */
+  | { readonly kind: "playing"; readonly from: number; readonly startedAt: number };
+
 /** What is shown: the latest snapshot, and which moment of it. */
 const view = {
   snapshot: null as LiveSnapshot | null,
   fetchedAt: 0,
-  /** Follow the job's present; otherwise show `at` (epoch ms). */
-  follow: true,
-  at: 0,
-  playing: false,
-  playedFrom: { wall: 0, at: 0 },
+  /** Every change of it goes through `show`. */
+  shown: { kind: "live" } as Shown,
   selected: null as number | null,
   matrixMode: "bytes" as MatrixMode,
   /** A synchronous job's rows come back on its `POST /jobs`; a later one's in its snapshot. */
@@ -85,9 +90,15 @@ const ended = (snapshot: LiveSnapshot) => snapshot.state === "completed" || snap
 
 /** The moment to draw, epoch ms. A live job runs on between polls. */
 function moment(snapshot: LiveSnapshot): number {
-  if (view.playing) return Math.min(snapshot.now, view.playedFrom.at + (Date.now() - view.playedFrom.wall));
-  if (!view.follow) return view.at;
-  return ended(snapshot) ? snapshot.now : snapshot.now + (Date.now() - view.fetchedAt);
+  const { shown } = view;
+  switch (shown.kind) {
+    case "live":
+      return ended(snapshot) ? snapshot.now : snapshot.now + (Date.now() - view.fetchedAt);
+    case "at":
+      return shown.at;
+    case "playing":
+      return Math.min(snapshot.now, shown.from + (Date.now() - shown.startedAt));
+  }
 }
 
 // --- token, kept per browser ------------------------------------------------------------------
@@ -126,16 +137,12 @@ function frame(time: number): void {
   const snapshot = view.snapshot;
   if (!snapshot || time - lastFrame < FRAME_MS) return;
   // A running or playing job moves on between polls; anything else waits for a change.
-  const moving = view.playing || (view.follow && !ended(snapshot));
+  const moving = view.shown.kind === "playing" || (view.shown.kind === "live" && !ended(snapshot));
   if (!moving && !stale) return;
   stale = false;
   lastFrame = time;
   const at = moment(snapshot);
-  if (view.playing && at >= snapshot.now) {
-    // Rest on the end; otherwise the view would fall back to the moment shown before playing.
-    view.at = snapshot.now;
-    setPlaying(false);
-  }
+  if (view.shown.kind === "playing" && at >= snapshot.now) show({ kind: "at", at: snapshot.now });
   if (view.recording && !view.recording.revealed && at >= snapshot.now) {
     view.recording.revealed = true;
     onSnapshot(snapshot);
@@ -143,7 +150,7 @@ function frame(time: number): void {
   const current = liveJobView(inputAt(snapshot, at));
   // A live job runs on between polls: the clock keeps time, the view waits for the next poll.
   const shownMs = Math.max(current.elapsedMs, at - snapshot.startedAt);
-  const replaying = !view.follow || view.playing;
+  const replaying = view.shown.kind !== "live";
   const durationMs = Math.max(snapshot.now - snapshot.startedAt, shownMs, 1);
   const colors = palette();
   const hasTasks = current.tasks.length > 1;
@@ -151,8 +158,8 @@ function frame(time: number): void {
   ui.elapsed.textContent = seconds(ended(snapshot) && !replaying ? snapshot.now - snapshot.startedAt : shownMs);
   ui.clock.textContent = `${seconds(Math.min(at, snapshot.now) - snapshot.startedAt)} / ${seconds(snapshot.now - snapshot.startedAt)}`;
   ui.slider.max = String(snapshot.now - snapshot.startedAt);
-  if (!replaying || view.playing) ui.slider.value = String(Math.min(at, snapshot.now) - snapshot.startedAt);
-  ui.follow.classList.toggle("active", view.follow && !view.playing);
+  if (view.shown.kind !== "at") ui.slider.value = String(Math.min(at, snapshot.now) - snapshot.startedAt);
+  ui.follow.classList.toggle("active", !replaying);
 
   if (hasTasks) {
     timelineHit = drawTimeline(ui.timeline, current, replaying ? finalView : null, durationMs, view.selected, colors);
@@ -203,37 +210,28 @@ function onSnapshot(snapshot: LiveSnapshot): void {
 
 // --- replay controls ----------------------------------------------------------------------------
 
-function setPlaying(playing: boolean): void {
+function show(shown: Shown): void {
   redraw();
-  view.playing = playing;
-  ui.play.textContent = playing ? "Pause" : "Replay";
+  view.shown = shown;
+  ui.play.textContent = shown.kind === "playing" ? "Pause" : "Replay";
 }
 
 ui.play.addEventListener("click", () => {
   const snapshot = view.snapshot;
   if (!snapshot) return;
-  if (view.playing) {
-    view.at = moment(snapshot);
-    view.follow = false;
-    setPlaying(false);
+  const { shown } = view;
+  if (shown.kind === "playing") {
+    show({ kind: "at", at: moment(snapshot) });
     return;
   }
-  const from = !view.follow && view.at < snapshot.now ? view.at : snapshot.startedAt;
-  view.playedFrom = { wall: Date.now(), at: from };
-  view.follow = false;
-  setPlaying(true);
+  const from = shown.kind === "at" && shown.at < snapshot.now ? shown.at : snapshot.startedAt;
+  show({ kind: "playing", from, startedAt: Date.now() });
 });
 ui.slider.addEventListener("input", () => {
   if (!view.snapshot) return;
-  setPlaying(false);
-  view.follow = false;
-  view.at = view.snapshot.startedAt + Number(ui.slider.value);
-  redraw();
+  show({ kind: "at", at: view.snapshot.startedAt + Number(ui.slider.value) });
 });
-ui.follow.addEventListener("click", () => {
-  setPlaying(false);
-  view.follow = true;
-});
+ui.follow.addEventListener("click", () => show({ kind: "live" }));
 
 // --- hovering and selecting -------------------------------------------------------------------
 
@@ -294,13 +292,12 @@ async function poll(jobId: string, posted: { done: boolean }): Promise<void> {
 
 function reset(): void {
   view.snapshot = null;
-  view.follow = true;
   view.selected = null;
   view.postedResult = null;
   view.submitted = { sql: "", label: "" };
   view.recording = null;
   finalView = null;
-  setPlaying(false);
+  show({ kind: "live" });
   ui.error.classList.add("hidden");
   ui.resultSection.classList.add("hidden");
   ui.findings.classList.add("hidden");
@@ -345,9 +342,7 @@ async function replayRecording(name: string): Promise<void> {
     const recording = (await response.json()) as { recordedAt: string; snapshot: LiveSnapshot; result: Result | null };
     view.recording = { recordedAt: recording.recordedAt, revealed: false };
     view.postedResult = recording.result;
-    view.playedFrom = { wall: Date.now(), at: recording.snapshot.startedAt };
-    view.follow = false;
-    setPlaying(true);
+    show({ kind: "playing", from: recording.snapshot.startedAt, startedAt: Date.now() });
     onSnapshot(recording.snapshot);
   } catch (error) {
     showError(error);

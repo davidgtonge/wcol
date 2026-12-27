@@ -11,7 +11,6 @@ import { EDGE_READ_AHEAD, portBytes } from "../../../src/runtime/host/port-budge
 import {
   releaseHashIngress,
   type AcceptEdgeParams,
-  type HashAttemptParams,
   type HashIngressHolder,
   type HashSession,
   type PreparedOutput,
@@ -21,6 +20,7 @@ import {
   type GraphTaskEnv,
   type RunProgramOptions,
 } from "./types.ts";
+import type { JobAttempt } from "./session.ts";
 import type { UploadReceipt } from "./receipts.ts";
 import { traceObjectKey } from "./records.ts";
 import { runProgram, streamed, type StreamedTask } from "./program.ts";
@@ -29,7 +29,7 @@ import { acceptHashPartition, destinationForPort } from "./scan.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** The session of the attempt `params` names; a stale attempt is refused. */
-function requireSession(holder: HashIngressHolder, { jobId, executionAttempt }: HashAttemptParams): HashSession {
+function requireSession(holder: HashIngressHolder, { jobId, executionAttempt }: JobAttempt): HashSession {
   const session = holder.session;
   if (!session) throw new WcolError("retryable", "reducer ingress session is missing");
   if (jobId !== session.jobId || executionAttempt !== session.executionAttempt) {
@@ -89,13 +89,11 @@ export async function prepareTaskOnNode(options: PrepareTaskOnNodeOptions): Prom
   holder.session = { jobId: params.jobId, executionAttempt: params.executionAttempt, latch, hostBytes };
   const task: StreamedTask = {
     env,
-    wasm: options.wasm,
     jobId: params.jobId,
     attempt: params.executionAttempt,
     taskId: params.taskId,
     slot: params.slot,
     waitUntil,
-    ownsSession: hooks?.ownsSession ?? (() => true),
     onFailure: "abort",
   };
   if (params.program.byteLength === 0) {
@@ -107,7 +105,6 @@ export async function prepareTaskOnNode(options: PrepareTaskOnNodeOptions): Prom
   }
   const body = streamed(task, async (write, chunks) => {
     if (params.trace) {
-      if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing for a dispatch trace");
       await env.OUTPUT.put(
         traceObjectKey(params.jobId, params.taskId),
         JSON.stringify({ durableObjectId, slot: params.slot, taskId: params.taskId, hashReducer: true }),
@@ -200,16 +197,15 @@ export function refuseScanEdge(stream: ReadableStream<Uint8Array>): void {
   void drainReadable(stream).catch(() => undefined);
 }
 
-export function completeScanOnNode(holder: HashIngressHolder, params: HashAttemptParams): void {
-  if (params.scanIndex == null) throw new WcolError("bug", "completeScan needs scanIndex");
+export function completeScanOnNode(holder: HashIngressHolder, params: JobAttempt & { scanIndex: number }): void {
   requireSession(holder, params).latch.complete(params.scanIndex);
 }
 
-export function sealInputsOnNode(holder: HashIngressHolder, params: HashAttemptParams): void {
+export function sealInputsOnNode(holder: HashIngressHolder, params: JobAttempt): void {
   requireSession(holder, params).latch.seal();
 }
 
-export function abortAttemptOnNode(holder: HashIngressHolder, params: HashAttemptParams & { error?: string }): void {
+export function abortAttemptOnNode(holder: HashIngressHolder, params: JobAttempt & { error?: string }): void {
   const session = holder.session;
   if (session && (session.jobId !== params.jobId || session.executionAttempt !== params.executionAttempt)) return;
   releaseHashIngress(holder, new WcolError("retryable", params.error ?? "hash attempt aborted"));

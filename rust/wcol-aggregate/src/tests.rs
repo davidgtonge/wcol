@@ -1,4 +1,5 @@
 mod events;
+mod scratch;
 
 use super::*;
 use crate::agg::Agg;

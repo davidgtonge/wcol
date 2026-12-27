@@ -1,9 +1,11 @@
 //! A Parquet export's graphs: where its files go, how they are laid out and written.
 
 use super::tables::job_tables;
-use super::{next_graph, JobPlan, Next, PlanRequest, Planned};
+use super::{next_graph, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
 use crate::plan::distributed::workers_for_target_file;
-use crate::plan::execution_graph::{attach_output_plan, ExecutionPlan, RootOutputKind};
+use crate::plan::execution_graph::{
+    attach_output_plan, parquet_export_shard_task_ids, ExecutionPlan, RootOutputKind,
+};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::job::{ExportTo, JobRequest};
 use crate::plan::output_plan::{
@@ -57,15 +59,18 @@ pub(super) fn plan_export(
         late,
     )? {
         Next::Subquery(exec, columns, group_bytes) => {
-            return Ok(destination.step(exec, columns, group_bytes))
+            let step = destination.graph(exec, columns, group_bytes);
+            return Ok(JobPlan::Parquet(Stage::Step, step));
         }
         // The pick carries the export's output plan, as the read-back does.
         Next::Pick(exec, columns, group_bytes) => {
-            return Ok(destination.step(destination.late(exec)?, columns, group_bytes))
+            let step = destination.graph(destination.late(exec)?, columns, group_bytes);
+            return Ok(JobPlan::Parquet(Stage::Step, step));
         }
         Next::ReadBack(mut exec, columns) => {
             destination.written_as(&mut exec)?;
-            return Ok(destination.export(destination.late(exec)?, columns, GroupBytes::NONE));
+            let last = destination.graph(destination.late(exec)?, columns, GroupBytes::NONE);
+            return Ok(JobPlan::Parquet(Stage::Last, last));
         }
         Next::OneRow(..) => return Err(refused("a SELECT without FROM has no Parquet export")),
         Next::Groups(..) => return Err("a fingerprint query's groups for an export".into()),
@@ -106,7 +111,8 @@ pub(super) fn plan_export(
     let finalizer = finalizer_for_single_file_layout(&exec, &layout);
     let mut exec = attach_output_plan(exec, destination.output(layout), finalizer)?;
     destination.written_as(&mut exec)?;
-    Ok(destination.export(exec, columns, plan.estimated_group_bytes))
+    let last = destination.graph(exec, columns, plan.estimated_group_bytes);
+    Ok(JobPlan::Parquet(Stage::Last, last))
 }
 
 /// Where a Parquet export's files go.
@@ -164,30 +170,14 @@ impl<'h> Destination<'h> {
         }
     }
 
-    /// A step of the export: a graph whose result a later one reads.
-    fn step(
+    /// The export's graph `exec`.
+    fn graph(
         &self,
         exec: ExecutionPlan,
         columns: Vec<ResultColumn>,
         group_bytes: GroupBytes,
-    ) -> JobPlan {
-        JobPlan::StepParquet {
-            exec,
-            columns,
-            bucket: self.bucket.clone(),
-            prefix: self.prefix.clone(),
-            group_bytes,
-        }
-    }
-
-    /// The export's last graph, which writes its files.
-    fn export(
-        &self,
-        exec: ExecutionPlan,
-        columns: Vec<ResultColumn>,
-        group_bytes: GroupBytes,
-    ) -> JobPlan {
-        JobPlan::Parquet {
+    ) -> ParquetGraph {
+        ParquetGraph {
             exec,
             columns,
             bucket: self.bucket.clone(),
@@ -229,19 +219,13 @@ fn finalizer_for_single_file_layout(
     if !matches!(layout, OutputLayout::SingleFile) {
         return OutputFinalizer::None;
     }
-    let ExecutionPlan::Graph {
-        tasks,
-        edges,
-        root_output,
-        ..
-    } = exec
-    else {
+    let ExecutionPlan::Graph(graph) = exec else {
         return OutputFinalizer::None;
     };
-    if !matches!(root_output, RootOutputKind::Parquet) {
+    if graph.root_output != RootOutputKind::Parquet {
         return OutputFinalizer::None;
     }
-    let shard_ids = crate::plan::execution_graph::parquet_export_shard_task_ids(tasks, edges);
+    let shard_ids = parquet_export_shard_task_ids(graph);
     if shard_ids.len() > 1 {
         return concat_finalizer_for_graph_tasks(&shard_ids);
     }

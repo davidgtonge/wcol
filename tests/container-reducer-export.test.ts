@@ -84,7 +84,7 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, co
         output: {
           kind: "parquet",
           objectKey: `_jobs/job/a1/t${out.taskId}.parquet`,
-          outputBucket: "",
+          outputBucket: "output",
           layout: graph.output?.layout ?? "single_file",
           exportProgram: out.program,
         },

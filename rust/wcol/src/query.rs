@@ -283,28 +283,28 @@ impl Query {
     }
 
     /// Run it on `executor` until `stop` is set, writing its rows as Parquet to `target`, as
-    /// `options` say. Once it is planned `begin` gives the place to write them, one
-    /// [`Unfinished::begin`] of `target`: a caller may have to see that nothing is left of it
-    /// should the process stop.
+    /// `options` say. Once it is planned `begin` is given `target`, and gives the place to write
+    /// them ([`Unfinished::begin`]): a caller may have to see that nothing is left of it should the
+    /// process stop.
     pub fn export(
         &self,
-        target: &Target,
+        target: Target,
         options: &Options,
         executor: Executor,
         stop: &AtomicBool,
-        begin: impl FnOnce() -> WcolResult<Unfinished>,
+        begin: impl FnOnce(Target) -> WcolResult<Unfinished>,
     ) -> WcolResult<Exported> {
         let job = parquet_job(
             &self.tables.named(),
             &self.sql,
-            target,
+            &target,
             options,
             self.hints(),
         );
         let request = self.request(job, export::BATCH_ROWS);
         let whole = self.run(executor, stop, |on| {
             let job = plan(&request)?;
-            write_export(on, &request, &job, begin()?)
+            write_export(on, &request, &job, begin(target)?)
         })?;
         // Not before the files it read are known not to have changed.
         whole.name()

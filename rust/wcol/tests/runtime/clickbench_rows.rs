@@ -22,9 +22,10 @@ use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, Finalis
 use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_host::run_native::Order;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+use wcol_plan::plan::job_plan::plan_with;
 use wcol_plan::plan::{
-    plan_query_graph, CrossSlot, ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, ScanPlan,
-    Shape, Sink, TaskProgram, WcolPhysicalPlan,
+    CrossSlot, ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
+    TaskProgram, WcolPhysicalPlan,
 };
 
 const BATCH_ROWS: u32 = 8_192;
@@ -158,17 +159,10 @@ fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
     let (_file, footer) = open_plan(path).unwrap();
     let config = PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
+        max_nodes: nodes,
         ..PhysicalPlannerConfig::default()
     };
-    let (exec, plan) = plan_query_graph(
-        sql,
-        "hits_subset_500k.parquet",
-        &footer,
-        nodes,
-        BATCH_ROWS,
-        &config,
-    )
-    .unwrap();
+    let (exec, plan, _) = plan_with(sql, ("hits", &footer), BATCH_ROWS, &config).unwrap();
     assert!(
         matches!(
             &plan,
@@ -437,7 +431,12 @@ fn order_by_a_non_output_column_keeps_the_key_through_topk() {
     let bytes = sample_two_column_file();
     let path = TempPath::new("row-order.parquet");
     std::fs::write(&path, &bytes).unwrap();
-    let got = execute(&path, "SELECT a FROM t ORDER BY b LIMIT 3", 2, Order::Tiers);
+    let got = execute(
+        &path,
+        "SELECT a FROM hits ORDER BY b LIMIT 3",
+        2,
+        Order::Tiers,
+    );
     assert_eq!(got.rows.len(), 3);
     let mut values: Vec<i64> = got
         .rows

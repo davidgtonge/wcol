@@ -1443,6 +1443,7 @@ dependencies = [
  "wcol-exec",
  "wcol-iceberg",
  "wcol-parquet",
+ "wcol-plan",
  "wcol-predicate",
 ]
 

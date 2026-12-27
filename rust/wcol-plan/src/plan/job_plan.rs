@@ -333,7 +333,7 @@ impl Planned<'_> {
         match self {
             Self::Table(planned, read, _) => {
                 let planned = PlannedQuery::clone(planned);
-                plan_logical_job(planned, read, config.max_nodes, batch_rows, config)
+                plan_logical_job(planned, read, batch_rows, config)
             }
             Self::Join(join) => {
                 let (exec, plan, columns) = join.place(batch_rows, config)?;
@@ -434,7 +434,7 @@ fn next_graph<'s>(
                     ..config.clone()
                 };
                 let (exec, plan, columns) =
-                    plan_logical_job(query.pick, &read, config.max_nodes, batch_rows, config)?;
+                    plan_logical_job(query.pick, &read, batch_rows, config)?;
                 Ok(Next::Groups(exec, columns, plan.estimated_group_bytes()))
             }
             (Some(query), [picked]) => {
@@ -462,6 +462,25 @@ fn next_graph<'s>(
         }
         (None, []) => Ok(whole(derive()?, planned)),
         _ => Err("more step results than the job has steps".into()),
+    }
+}
+
+/// The one graph of `sql` over `file`, the only one of table `table`, with its physical plan and
+/// result columns: planned as a job's is, but by a `config` that no job's body gives, for a test
+/// of what the planner does under it. A query whose nested queries run first has no one graph.
+#[cfg(feature = "test-support")]
+pub fn plan_with(
+    sql: &str,
+    (table, file): (&str, &wcol_parquet::Plan),
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+    let mut sources = Sources::default();
+    let file = TableFile::Parquet(Arc::new(file.clone()));
+    sources.add_own(table, vec![(table.to_string(), file)], None);
+    match next_graph(sql.into(), &mut sources, &[], batch_rows, config, None)? {
+        Next::Query(planned) => planned.place(batch_rows, config),
+        _ => Err("the query has no one graph over the table".into()),
     }
 }
 

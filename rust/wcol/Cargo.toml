@@ -55,8 +55,9 @@ kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
 # Iceberg tables in a job: `wcol-server` reads them, the `wcol` command does not; the tests turn it on.
 iceberg = ["wcol-plan/iceberg"]
 # What tests run a graph with and no program does: a source held in memory (`Source::Memory`), I/O
-# that answers late (`Threads::io_jitter`) and an export of a plan of their own (`run_export`).
-test-support = ["wcol-host/test-support"]
+# that answers late (`Threads::io_jitter`), an export of a plan of their own (`run_export`) and a
+# query planned by a config of their own (`plan_with`).
+test-support = ["wcol-host/test-support", "wcol-plan/test-support"]
 
 [[test]]
 name = "clickbench_exec_group"

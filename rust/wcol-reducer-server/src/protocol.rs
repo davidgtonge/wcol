@@ -190,7 +190,8 @@ pub struct Report {
     pub spilled_bytes: u64,
     pub input_bytes: u64,
     pub input_copied: u64,
-    pub step_ms: u128,
+    /// In the reducer's passes, its steps and its edges' buffer moves.
+    pub run_ms: u128,
     pub cpu_ms: u128,
     pub peak_rss_kib: u64,
 }
@@ -199,11 +200,11 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "spilledBytes={} inputBytes={} inputCopied={} stepMs={} cpuMs={} peakRssKiB={}",
+            "spilledBytes={} inputBytes={} inputCopied={} runMs={} cpuMs={} peakRssKiB={}",
             self.spilled_bytes,
             self.input_bytes,
             self.input_copied,
-            self.step_ms,
+            self.run_ms,
             self.cpu_ms,
             self.peak_rss_kib,
         )
@@ -497,13 +498,13 @@ mod tests {
             spilled_bytes: 1,
             input_bytes: 2,
             input_copied: 3,
-            step_ms: 4,
+            run_ms: 4,
             cpu_ms: 5,
             peak_rss_kib: 6,
         };
         assert_eq!(
             status_line(&Status::Done(report), &[]),
-            "ok spilledBytes=1 inputBytes=2 inputCopied=3 stepMs=4 cpuMs=5 peakRssKiB=6"
+            "ok spilledBytes=1 inputBytes=2 inputCopied=3 runMs=4 cpuMs=5 peakRssKiB=6"
         );
         let failed = Status::Failed(NativeError::Closed("scan edge 0 closed".into()).into());
         assert_eq!(

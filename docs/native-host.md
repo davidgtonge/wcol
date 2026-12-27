@@ -243,7 +243,7 @@ from its session. Each case holds what only it knows:
 
 ```rust
 enum Life<U, T, E> {
-    Unopened(U),                     // not run yet: queued, or a scan that waits its turn
+    Unopened { task: U, queued: bool }, // not run yet: queued, or a scan that waits its turn
     Parked { task: T, queued: bool }, // no thread runs it: blocked, or on the ready queue once
     Running { woken: bool },         // a worker holds it; woken, it runs again before it parks
     Ending,                          // finished: its worker frees it
@@ -251,7 +251,8 @@ enum Life<U, T, E> {
 }
 ```
 
-The transitions are pure functions on a slot: `wake`, `start`, `passed`, `failed` and `ended`.
+The transitions are pure functions on a slot: `wake`, `start`, `turned_away`, `try_again`, `passed`,
+`failed` and `ended`.
 What each makes of each state is one table, at the top of `wcol-host/src/run_native/run.rs`,
 which `every_state_takes_the_events_the_table_allows_and_refuses_the_rest` checks whole. A pair
 it leaves empty is a `BadTransition`, a scheduler bug reported as `NativeError::Scheduler`,
@@ -543,7 +544,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
   same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
-  size, so the host opens each session with `RunParts::Any` (`run_native::RUN_PARTS`): each of
+  size, so the host opens each session with `RunParts::Any` (`wiring::Sizes`, which its floor is counted from too): each of
   the reducer's writes is a part, and there is no 5 MiB part buffer, which R2's equal parts
   need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers pass). Tested
   by `run_native_runs_a_hash_job_to_its_gathers_rows`, `run_native_reads_long_spill_runs_back`

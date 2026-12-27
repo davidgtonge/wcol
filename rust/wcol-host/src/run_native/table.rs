@@ -4,8 +4,8 @@
 //! its own: the threaded one its lock, its workers and its I/O queue, the one on a thread its
 //! clock.
 //!
-//! - **A task is on the ready queue exactly while its slot says so:** unopened and not waiting
-//!   its turn, or parked and queued.
+//! - **A task is on the ready queue exactly while its slot says so:** unopened or parked, and
+//!   queued.
 //! - **A completion waits only for a task that will apply it:** one that lands wakes its task in
 //!   the same call, and a read that lands for a task finished already comes back to the caller
 //!   to drop. A task finishes with no other op out, so any other completion for one is a
@@ -34,8 +34,6 @@ pub(super) struct Table<U, T, E> {
     ready: Vec<usize>,
     /// Tasks ever put on `ready` since the run began, with it ([`Self::queue`]).
     queued: usize,
-    /// The scans the pool had no room for since a task last ended.
-    turned_away: Vec<usize>,
     completions: Vec<VecDeque<Completion>>,
     /// Whether any of a task's `completions` wait, set and cleared with them.
     pending: Arc<[AtomicBool]>,
@@ -74,7 +72,6 @@ impl<U, T, E> Table<U, T, E> {
             unfinished: slots.len(),
             slots,
             refused: Vec::new(),
-            turned_away: Vec::new(),
             claims,
             pool,
         }
@@ -130,7 +127,7 @@ impl<U, T, E> Table<U, T, E> {
     pub fn start(&mut self, index: usize) -> Result<Option<Started<U, T>>, BadTransition> {
         let at = self.ready.swap_remove(index);
         let Some(room) = self.pool.open(at) else {
-            self.turned_away.push(at);
+            self.slots[at].turned_away()?;
             return Ok(None);
         };
         let task = self.slots[at].start()?;
@@ -186,8 +183,10 @@ impl<U, T, E> Table<U, T, E> {
         let pool = &mut self.pool;
         self.slots[at].ended(|| end(pool.ended(at, freed)))?;
         self.unfinished -= 1;
-        for scan in std::mem::take(&mut self.turned_away) {
-            self.queue(scan);
+        for at in 0..self.slots.len() {
+            if self.slots[at].try_again() == Enqueue::Yes {
+                self.queue(at);
+            }
         }
         self.grant_growths()
     }
@@ -205,7 +204,7 @@ impl<U, T, E> Table<U, T, E> {
     /// which is woken to apply it, unless the task has finished.
     pub fn landed(&mut self, at: usize, completion: Completion) -> Result<Landed, BadTransition> {
         match (&self.slots[at], &completion) {
-            (Life::Unopened(_), _) => Err(self.slots[at].bad(Asked::Land)),
+            (Life::Unopened { .. }, _) => Err(self.slots[at].bad(Asked::Land)),
             (Life::Parked { .. } | Life::Running { .. }, _) => {
                 self.completions[at].push_back(completion);
                 self.pending[at].store(true, Ordering::Release);

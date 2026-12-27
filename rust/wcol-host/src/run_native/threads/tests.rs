@@ -20,7 +20,7 @@ use super::super::spill::tests::grown;
 use super::super::spill::SpillOp;
 use super::super::table::Landed;
 use super::super::tests::{
-    feed_last, holding, numbering, one_row, parked, passing, passing_to, unbounded, unopenable,
+    holding, numbering, parked, passing, scanning, unbounded, unopenable, unopened,
 };
 use super::super::Wait;
 use super::state::IoThreads;
@@ -91,7 +91,7 @@ fn a_task_that_failed_is_kept_in_the_table() {
     let state = unopened.lock();
     assert!(matches!(state.failed, Some(NativeError::Open { .. })));
     assert!(state.over() && unopened.signals.over());
-    assert!(matches!(state.table.slots()[0], Life::Unopened(_)));
+    assert!(matches!(state.table.slots()[0], Life::Unopened { .. }));
 
     let stopped = AtomicBool::new(true);
     let open = shared(vec![parked(passing(1, true))], &[], &stopped);
@@ -155,42 +155,68 @@ fn a_run_that_ends_with_a_spill_op_out_says_why_it_ended() {
     }
 }
 
-/// A task that finds no place free leaves its spill op with its session, not taken, and parks: a
-/// place that comes free wakes it, and it goes on to its end.
+/// A task that finds no place free leaves its op with its session, not taken, and parks: a place
+/// that comes free wakes it, and its op goes out. A spill op, and the run then goes to its end.
 #[test]
-fn a_task_takes_no_op_until_it_has_a_place() {
+fn a_task_takes_no_spill_op_until_it_has_a_place() {
+    let task = parked(holding(1, numbering()));
+    let untaken = |task: &Task<_>| task.spill.op == SpillOp::None;
+    assert_eq!(with_no_place(task, &[], untaken), (Some(true), None));
+}
+
+/// And a read, which fails, and the run with it.
+#[test]
+fn a_task_takes_no_read_until_it_has_a_place() {
+    let gone = Late {
+        fails: true,
+        answered: AtomicBool::new(false),
+    };
+    let untaken = |task: &Task<_>| task.session.read_at().is_some();
+    let ran = with_no_place(scanning(1), &[Source::Remote(&gone)], untaken);
+    assert!(
+        matches!(&ran, (Some(true), Some(NativeError::Task { task: 1, error })) if error.as_str() == "gone"),
+        "{ran:?}"
+    );
+}
+
+/// A run of `task` with every place of its I/O held until it parks: what `untaken` says of it
+/// then, if it does, and what the run failed with.
+fn with_no_place(
+    task: Slot<Vec<u8>>,
+    sources: &[Source<'_>],
+    untaken: impl Fn(&Task<Vec<u8>>) -> bool,
+) -> (Option<bool>, Option<NativeError>) {
     let pool = Pool::new(0, 0, vec![Floor::default()]).unwrap();
     let going = AtomicBool::new(false);
-    let tasks = vec![parked(holding(1, numbering()))];
-    let shared = shared_within(pool, tasks, &[], &going);
+    let shared = shared_within(pool, vec![task], sources, &going);
     let places = shared.threads.places();
     // Held as by I/O in flight.
     shared.change(&mut shared.lock(), |state| {
         assert!((0..places).all(|_| state.reserve(0)));
     });
-    std::thread::scope(|scope| {
+    let left = std::thread::scope(|scope| {
         let shared = &shared;
         scope.spawn(move || work(scope, shared));
-        let op = || match shared.lock().table.slots() {
+        let left = || match shared.lock().table.slots() {
             [Life::Parked {
                 task,
                 queued: false,
-            }] => Some(task.spill.op),
+            }] => Some(untaken(task)),
             _ => None,
         };
-        let parks = within(TEN_SECONDS, || op().is_some());
-        let op = op();
+        within(TEN_SECONDS, || left().is_some());
+        let left = left();
         shared.change(&mut shared.lock(), |state| {
             (0..places).for_each(|_| state.free_place());
         });
-        let ends = within(TEN_SECONDS, || shared.signals.over());
-        if !ends {
+        if !within(TEN_SECONDS, || shared.signals.over()) {
             // Else a worker nothing wakes would hold the test for ever.
             shared.fail(&mut shared.lock(), NativeError::Cancelled);
         }
-        assert_eq!((parks, op, ends), (true, Some(SpillOp::None), true));
+        left
     });
-    assert_eq!(shared.lock().failed, None);
+    let failed = shared.lock().failed.clone();
+    (left, failed)
 }
 
 /// An answer to a spill op that its task does not wait for is a bug, and fails the run: the
@@ -470,20 +496,18 @@ fn scans_a_tasks_end_makes_room_for_run_side_by_side() {
     let floors = vec![scan(100), scan(50), scan(50)];
     let pool = Pool::new(160, 0, floors).unwrap();
     let pair = Arc::default();
-    let writes = |id, writers, writing: &Arc<AtomicUsize>| {
+    let writes = |at: usize, writers, writing: &Arc<AtomicUsize>| {
         let sink = Together {
             writers,
             writing: Arc::clone(writing),
             wrote: false,
         };
-        let mut task = passing_to(id, Some(sink));
-        feed_last(&mut task.session, &one_row());
-        parked(task)
+        unopened(at as u32, at, sink)
     };
     let tasks = vec![
-        writes(1, 1, &Arc::default()),
+        writes(0, 1, &Arc::default()),
+        writes(1, 2, &pair),
         writes(2, 2, &pair),
-        writes(3, 2, &pair),
     ];
     let going = AtomicBool::new(false);
     let prepared = Prepared {

@@ -12,7 +12,8 @@
 //!
 //! | state             | `wake` | `start`   | `passed`, blocked | `passed`, finished | `failed` | `ended` |
 //! |-------------------|--------|-----------|-------------------|--------------------|----------|---------|
-//! | `Unopened`        | stays  | `Running` |                   |                    |          |         |
+//! | `Unopened`, queued | stays | `Running` |                   |                    |          |         |
+//! | `Unopened`, waiting its turn | stays | |                    |                    |          |         |
 //! | `Parked`, queued  | stays  | `Running` |                   |                    |          |         |
 //! | `Parked`, blocked | queued |           |                   |                    |          |         |
 //! | `Running`         | woken  |           | `Parked`, blocked | `Ending`           | put back |         |
@@ -29,11 +30,11 @@
 /// is a task not opened yet, `T` one open, and `E` one's end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Life<U, T, E> {
-    /// Not run yet: on the ready queue, or waiting its turn to open. Its session opens where
-    /// it first runs.
-    Unopened(U),
+    /// Not run yet: `queued`, on the ready queue once, or, a scan there was no room for, waiting
+    /// its turn to open. Its session opens where it first runs.
+    Unopened { task: U, queued: bool },
     /// Unfinished, and no thread runs it: blocked, or, `queued`, on the ready queue once.
-    /// `queued` repeats what the queue holds, as asking the queue took up to 0.17% more
+    /// `queued`, here and above, repeats what the queue holds, as asking the queue took up to 0.17% more
     /// instructions on one thread: only [`Table`](super::table::Table) changes them, together.
     Parked { task: T, queued: bool },
     /// A worker holds it. `woken` since its pass began, it runs again before it parks.
@@ -58,6 +59,8 @@ pub struct BadTransition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asked {
     Start,
+    /// To wait its turn to open.
+    TurnAway,
     /// To end a pass.
     Pass,
     Fail,
@@ -99,7 +102,7 @@ pub(super) enum Passed<T> {
 impl<U, T, E> Life<U, T, E> {
     pub(super) fn state(&self) -> State {
         match *self {
-            Life::Unopened(_) => Life::Unopened(()),
+            Life::Unopened { queued, .. } => Life::Unopened { task: (), queued },
             Life::Parked { queued, .. } => Life::Parked { task: (), queued },
             Life::Running { woken } => Life::Running { woken },
             Life::Ending => Life::Ending,
@@ -125,8 +128,8 @@ impl<U, T, E> Life<U, T, E> {
                 return Enqueue::Yes;
             }
             Life::Running { woken } => *woken = true,
-            // Queued already, or never to run again.
-            Life::Unopened(_)
+            // Queued already, waiting for room and not for an event, or never to run again.
+            Life::Unopened { .. }
             | Life::Parked { queued: true, .. }
             | Life::Ending
             | Life::Ended(_) => {}
@@ -134,12 +137,50 @@ impl<U, T, E> Life<U, T, E> {
         Enqueue::No
     }
 
+    /// An executor took the task, not opened yet, from the ready queue, and there is no room to
+    /// open it: it waits its turn.
+    pub(super) fn turned_away(&mut self) -> Result<(), BadTransition> {
+        match self {
+            Life::Unopened {
+                queued: queued @ true,
+                ..
+            } => {
+                *queued = false;
+                Ok(())
+            }
+            Life::Unopened { queued: false, .. }
+            | Life::Parked { .. }
+            | Life::Running { .. }
+            | Life::Ending
+            | Life::Ended(_) => Err(self.bad(Asked::TurnAway)),
+        }
+    }
+
+    /// Memory came back: a task that waits its turn to open is to be tried again.
+    pub(super) fn try_again(&mut self) -> Enqueue {
+        match self {
+            Life::Unopened {
+                queued: queued @ false,
+                ..
+            } => {
+                *queued = true;
+                Enqueue::Yes
+            }
+            Life::Unopened { queued: true, .. }
+            | Life::Parked { .. }
+            | Life::Running { .. }
+            | Life::Ending
+            | Life::Ended(_) => Enqueue::No,
+        }
+    }
+
     /// An executor took the task from the ready queue: the task, its slot left running.
     pub(super) fn start(&mut self) -> Result<Taken<U, T>, BadTransition> {
         match std::mem::replace(self, Life::Running { woken: false }) {
-            Life::Unopened(task) => Ok(Taken::Unopened(task)),
+            Life::Unopened { task, queued: true } => Ok(Taken::Unopened(task)),
             Life::Parked { task, queued: true } => Ok(Taken::Open(task)),
-            other @ (Life::Parked { queued: false, .. }
+            other @ (Life::Unopened { queued: false, .. }
+            | Life::Parked { queued: false, .. }
             | Life::Running { .. }
             | Life::Ending
             | Life::Ended(_)) => {
@@ -166,7 +207,7 @@ impl<U, T, E> Life<U, T, E> {
                 *self = Life::Parked { task, queued };
                 Ok(Passed::Parked)
             }
-            (Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_), _) => {
+            (Life::Unopened { .. } | Life::Parked { .. } | Life::Ending | Life::Ended(_), _) => {
                 Err((self.bad(Asked::Pass), task))
             }
         }
@@ -179,12 +220,12 @@ impl<U, T, E> Life<U, T, E> {
             Life::Running { .. } => {
                 let queued = false;
                 *self = match task {
-                    Taken::Unopened(task) => Life::Unopened(task),
+                    Taken::Unopened(task) => Life::Unopened { task, queued },
                     Taken::Open(task) => Life::Parked { task, queued },
                 };
                 Ok(())
             }
-            Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_) => {
+            Life::Unopened { .. } | Life::Parked { .. } | Life::Ending | Life::Ended(_) => {
                 Err((self.bad(Asked::Fail), task))
             }
         }
@@ -197,7 +238,7 @@ impl<U, T, E> Life<U, T, E> {
                 *self = Life::Ended(end());
                 Ok(())
             }
-            Life::Unopened(_) | Life::Parked { .. } | Life::Running { .. } | Life::Ended(_) => {
+            Life::Unopened { .. } | Life::Parked { .. } | Life::Running { .. } | Life::Ended(_) => {
                 Err(self.bad(Asked::End))
             }
         }

@@ -1075,9 +1075,8 @@ exchanges as for any column. Scan wire version 3.
   division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
   start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as
   one (`Columns::print`). `CAST(x AS DATE)` of a TIMESTAMP (`CastTo::Date`) is the days
-  before its day, which print as a DATE. A minute of plain integers is still `TruncMinute` and
-  `MinuteOfHour`, so ClickBench's plans are unchanged; `TruncMinute` shares `DateTrunc`'s
-  loop. `MOD(a, b)` is `a % b`.
+  before its day, which print as a DATE. Plain integers have a minute too, read as seconds:
+  `DateTrunc` of seconds, or `MinuteOfHour`. `MOD(a, b)` is `a % b`.
 - A DATE or TIMESTAMP moved by a constant INTERVAL (`ColumnExpr::AddInterval`) is one more
   such loop: months by the civil calendar, then a count of microseconds or nanoseconds, by
   `wcol_data::date::shift`, which also folds a literal one as it is planned. `STRFTIME`

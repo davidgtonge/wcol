@@ -33,7 +33,7 @@ pub const MAX_OPEN_FILES: usize = 8;
 pub const MAX_FILES: u32 = 4096;
 
 /// One value in a partition path, read from a final output column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PartitionValue<'a> {
     Null,
     Int(i64),
@@ -82,8 +82,6 @@ pub struct PartitionedParquetEncode {
     next_slot: u32,
     clock: u64,
     frames: Vec<u8>,
-    sent: usize,
-    finished: bool,
 }
 
 impl PartitionedParquetEncode {
@@ -127,36 +125,21 @@ impl PartitionedParquetEncode {
             next_slot: 0,
             clock: 0,
             frames: Vec::new(),
-            sent: 0,
-            finished: false,
         })
     }
 
     /// Append the batch's selected rows to their partitions' files, opening and closing
     /// files as needed. Their frames wait for [`Self::take_output`].
     pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
-        let rows = batch.row_count();
-        if rows == 0 {
+        if batch.row_count() == 0 {
             return Ok(());
         }
-        let paths = self.row_paths(batch)?;
+        let partitions = self.partitions(batch)?;
         let mut col_view = Vec::new();
         let mut file_rows = self
             .project
             .project(&batch.view_with(&mut col_view), batch.selection_mask())?;
-        let mut masks: Vec<(String, SelectionMask)> = Vec::new();
-        for (row, path) in paths.into_iter().enumerate() {
-            let Some(path) = path else { continue };
-            let at = match masks.iter().position(|(seen, _)| *seen == path) {
-                Some(at) => at,
-                None => {
-                    masks.push((path, SelectionMask::with_rows(rows)));
-                    masks.len() - 1
-                }
-            };
-            masks[at].1.set_selected(row, true);
-        }
-        for (path, mask) in masks {
+        for (path, mask) in partitions {
             let selected = mask.selected_count();
             file_rows.set_selection_mask(mask);
             let file = self.file_for(&path)?;
@@ -168,9 +151,10 @@ impl PartitionedParquetEncode {
         self.release_held()
     }
 
-    /// Each selected row's partition path; `None` for a row the batch does not select.
-    fn row_paths(&self, batch: &OwnedWcolBatch) -> WcolResult<Vec<Option<String>>> {
-        let mask = batch.effective_selection_mask();
+    /// The batch's selected rows by partition, in the order their first rows come: each one's
+    /// path, formatted once, and which rows are its.
+    fn partitions(&self, batch: &OwnedWcolBatch) -> WcolResult<Vec<(String, SelectionMask)>> {
+        let selected = batch.effective_selection_mask();
         let mut col_view = Vec::new();
         let view = batch.view_with(&mut col_view);
         let columns = self
@@ -183,23 +167,34 @@ impl PartitionedParquetEncode {
                     .ok_or_else(|| format!("partition column {id} is not in the batch"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        (0..view.row_count)
-            .map(|row| {
-                if !mask.is_selected(row) {
-                    return Ok(None);
+        let mut partitions = Vec::new();
+        let mut at_key: HashMap<Vec<PartitionValue<'_>>, usize> = HashMap::new();
+        let mut key = Vec::with_capacity(columns.len());
+        for row in (0..view.row_count).filter(|&row| selected.is_selected(row)) {
+            key.clear();
+            for col in &columns {
+                key.push(cell(col, row)?);
+            }
+            let at = match at_key.get(key.as_slice()) {
+                Some(&at) => at,
+                None => {
+                    partitions.push((self.path(&key), SelectionMask::with_rows(view.row_count)));
+                    at_key.insert(key.clone(), partitions.len() - 1);
+                    partitions.len() - 1
                 }
-                let mut path = String::new();
-                for (name, col) in self.partition_names.iter().zip(&columns) {
-                    if !path.is_empty() {
-                        path.push('/');
-                    }
-                    path.push_str(name);
-                    path.push('=');
-                    path.push_str(&partition_path_value(cell(col, row)?));
-                }
-                Ok(Some(path))
-            })
-            .collect()
+            };
+            partitions[at].1.set_selected(row, true);
+        }
+        Ok(partitions)
+    }
+
+    /// The Hive path of the partition whose values are `key`.
+    fn path(&self, key: &[PartitionValue<'_>]) -> String {
+        let segment = |(name, &value): (&String, &PartitionValue<'_>)| {
+            format!("{name}={}", partition_path_value(value))
+        };
+        let segments: Vec<_> = self.partition_names.iter().zip(key).map(segment).collect();
+        segments.join("/")
     }
 
     /// The open file for `path`, opening one (and closing the least recently used) if needed.
@@ -283,19 +278,6 @@ impl PartitionedParquetEncode {
 
     /// Close every open file, in slot order. Nothing may be pushed after.
     pub fn finish(&mut self) -> WcolResult<()> {
-        self.close_all()?;
-        self.finished = true;
-        Ok(())
-    }
-
-    /// Move the frames not yet sent onto the end of `out`.
-    pub fn take_output(&mut self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.frames[self.sent..]);
-        self.frames.clear();
-        self.sent = 0;
-    }
-
-    fn close_all(&mut self) -> WcolResult<()> {
         let mut paths: Vec<(u32, String)> = self
             .open
             .iter()
@@ -306,6 +288,11 @@ impl PartitionedParquetEncode {
             self.close(&path)?;
         }
         Ok(())
+    }
+
+    /// Move the frames not yet taken onto the end of `out`.
+    pub fn take_output(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.frames);
     }
 
     fn take_data(&mut self, path: &str, slot: u32) {
@@ -382,5 +369,48 @@ mod tests {
             partition_path_value(PartitionValue::Bytes("é".as_bytes())),
             "%C3%A9"
         );
+    }
+
+    /// Rows go to a partition by all its values, NULL one of them, in the order the partitions'
+    /// first rows come; rows the batch does not select go to none.
+    #[test]
+    fn rows_are_grouped_by_every_partition_value() {
+        use wcol_data::catalog::{Logical, PhysicalType};
+        let column = |name: &str, physical| ParquetSinkColumn {
+            name: name.into(),
+            optional: true,
+            physical,
+            type_length: 0,
+            logical: Logical::None,
+            field_id: None,
+        };
+        let columns = vec![
+            column("day", PhysicalType::Int64),
+            column("v", PhysicalType::Int64),
+            column("kind", PhysicalType::ByteArray),
+        ];
+        let config = ParquetEncodeConfig::default();
+        let sink = PartitionedParquetEncode::open(columns, &[0, 1, 2], &[0, 2], config).unwrap();
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_i64_column(0, vec![1, 0, 1, 1, 9, 0], vec![1, 0, 1, 1, 1, 0]);
+        batch.push_i64_column(1, (0..6).collect(), vec![1; 6]);
+        let kinds = b"abbaab".to_vec();
+        batch.push_utf8_column(2, (0..=6).collect(), kinds, vec![1; 6]);
+        batch.set_row_count(6).unwrap();
+        let mut selected = SelectionMask::all(6);
+        selected.set_selected(4, false);
+        batch.set_selection_mask(selected);
+        let found = sink.partitions(&batch).unwrap();
+        let rows = |mask: &SelectionMask| (0..6).filter(|&r| mask.is_selected(r)).collect();
+        let found: Vec<(&str, Vec<usize>)> = found
+            .iter()
+            .map(|(path, mask)| (path.as_str(), rows(mask)))
+            .collect();
+        let expected = [
+            ("day=1/kind=a", vec![0, 3]),
+            ("day=__HIVE_DEFAULT_PARTITION__/kind=b", vec![1, 5]),
+            ("day=1/kind=b", vec![2]),
+        ];
+        assert_eq!(found, expected);
     }
 }

@@ -9,8 +9,10 @@ use wcol_plan::plan::execution_graph::{EdgeStream, ExecutionPlan, RootOutputKind
 use wcol_plan::plan::job::{
     Dialect, ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
-use wcol_plan::plan::job_plan::{plan_job, JobPlan};
-use wcol_plan::plan::{PhysicalPlannerConfig, ScanPlan, Shape, TaskProgram, WcolPhysicalPlan};
+use wcol_plan::plan::job_plan::{plan_next, JobPlan, ParquetGraph, PlanRequest, Stage};
+use wcol_plan::plan::{
+    PhysicalPlannerConfig, ScanPlan, Shape, TableFile, TaskProgram, WcolPhysicalPlan,
+};
 
 fn duckdb_footer() -> Arc<Plan> {
     let path =
@@ -51,8 +53,18 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         dialect: Dialect::default(),
         hints,
     };
-    let planned = plan_job(&job, &[duckdb_footer()], 2, 1024, None, Some(2)).unwrap();
-    let JobPlan::Parquet { exec, .. } = planned else {
+    let host = PlanRequest {
+        max_nodes: 2,
+        batch_rows: 1024,
+        job,
+        files: vec![TableFile::Parquet(duckdb_footer())],
+        iceberg: Vec::new(),
+        append: None,
+        min_bytes_per_node: None,
+        hash_reducers: Some(2),
+    };
+    let planned = plan_next(&host, &[]).unwrap();
+    let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = planned else {
         panic!("expected parquet job plan");
     };
     exec

@@ -1,8 +1,9 @@
 name: DataFusion bench
 
-# ClickBench on 10 million rows of hits, and the queries that WCOL is given only from 30 million on
-# that many, in DataFusion alone and accelerated by WCOL (docs/ci.md). By hand, and on pull requests labelled `datafusion-bench`. It fails if a query does,
-# or its answers have different numbers of rows, never on speed.
+# ClickBench on 10 million rows of hits, and on 30 million the queries that WCOL is given only from
+# that many, in DataFusion alone and accelerated by WCOL (docs/ci.md). By hand, and on pull requests
+# labelled `datafusion-bench`. It fails if a query does, or its answers have different numbers of
+# rows, never on speed.
 on:
   workflow_dispatch:
     inputs:

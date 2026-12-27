@@ -30,6 +30,42 @@ enum Supply {
     Ended,
 }
 
+/// The row group being decoded, the first of those given; empty and idle when there is none. Its
+/// buffers are the scan's, each row group's in turn.
+struct Decoding {
+    /// Its planned columns.
+    columns: Vec<ChunkReader>,
+    /// Each one's region of [`Scanner::strings`].
+    regions: Vec<Range<usize>>,
+    /// Its rows given in batches.
+    done: u64,
+    /// Columns waiting for a page, the head loading.
+    queue: Vec<usize>,
+    progress: Progress,
+}
+
+impl Decoding {
+    fn new(columns: usize) -> Result<Self, Error> {
+        Ok(Self {
+            columns: room(columns)?,
+            regions: room(columns)?,
+            done: 0,
+            queue: room(columns)?,
+            progress: Progress::Idle,
+        })
+    }
+
+    /// Nothing is being decoded. A column can end a row group still queued for a page: one that
+    /// took pages unread as every row failed, and then only dropped rows and passed over them.
+    fn clear(&mut self) {
+        self.columns.clear();
+        self.regions.clear();
+        self.done = 0;
+        self.queue.clear();
+        self.progress = Progress::Idle;
+    }
+}
+
 /// Where the batch being built is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Progress {
@@ -67,18 +103,12 @@ pub struct Scanner {
     /// Their planned columns' chunks, row group by row group, each in planned order. A row
     /// group of no rows has empty chunks: none of its bytes are read.
     chunks: Vec<Chunk>,
-    /// The first row group's columns, and its rows given in batches.
-    columns: Vec<ChunkReader>,
-    done: u64,
+    current: Decoding,
     /// The order the batch rule fills columns in ([`fill_rank`]).
     order: Vec<usize>,
     outputs: Vec<Output>,
-    /// `string_bytes`, and each planned column's region of it in the row group being decoded.
+    /// `string_bytes`, split among the columns of the row group being decoded.
     strings: Vec<u8>,
-    regions: Vec<Range<usize>>,
-    progress: Progress,
-    /// Columns waiting for a page, the head loading.
-    queue: Vec<usize>,
     arena: Arena,
     dictionaries: Dictionaries,
     decompressor: Decompressor,
@@ -115,14 +145,10 @@ impl Scanner {
             supply: Supply::Open,
             row_groups: room(config.queued_row_groups)?,
             chunks: room(n.saturating_mul(config.queued_row_groups))?,
-            columns: room(n)?,
-            done: 0,
+            current: Decoding::new(n)?,
             order: room(n)?,
             outputs,
             strings: zeroed(config.string_bytes)?,
-            regions: room(n)?,
-            progress: Progress::Idle,
-            queue: room(n)?,
             arena: Arena::new(config.page_bytes, n)?,
             dictionaries: Dictionaries::new(config.dictionary_bytes)?,
             decompressor: Decompressor::new(codecs(&footer, &config.columns))?,
@@ -346,7 +372,7 @@ impl Scanner {
     /// batch whole in one step takes the rest of it here, with no copy. `None` when the last
     /// step lent no batch.
     pub fn lent(&self) -> Option<Batch<'_>> {
-        match (self.failed, self.progress) {
+        match (self.failed, self.current.progress) {
             (None, Progress::Lent { rows }) => Some(self.batch(rows)),
             _ => None,
         }
@@ -357,10 +383,10 @@ impl Scanner {
             row_group: self.row_groups[0],
             rows,
             outputs: &self.outputs,
-            columns: &self.columns,
+            columns: &self.current.columns,
             dictionaries: &self.dictionaries,
             strings: &self.strings,
-            regions: &self.regions,
+            regions: &self.current.regions,
             arena: &self.arena,
             selection: self.filters().then_some(&self.selection.words[..]),
         }
@@ -369,7 +395,7 @@ impl Scanner {
     /// In order: keep the window full, ask for row groups, load what has arrived, decode.
     fn run(&mut self, event: Event<'_>) -> Result<Step, Error> {
         self.take(event)?;
-        if let Progress::Lent { rows } = self.progress {
+        if let Progress::Lent { rows } = self.current.progress {
             self.keep(rows)?;
         }
         loop {
@@ -437,7 +463,7 @@ impl Scanner {
     /// string buffer for it. The outputs are empty, since batches end with row groups.
     fn begin(&mut self) -> Result<(), Error> {
         let n = self.config.columns.len();
-        self.progress = Progress::Idle;
+        self.current.clear();
         while let Some(&g) = self.row_groups.first() {
             let rows = self.footer.row_groups[g];
             if rows == 0 {
@@ -446,7 +472,6 @@ impl Scanner {
                 continue;
             }
             self.compile_bound()?;
-            self.columns.clear();
             for (slot, &index) in self.config.columns.iter().enumerate() {
                 let column = self.footer.column_type(g, index).expect("checked");
                 let chunk = self.footer.chunk(g, index);
@@ -455,7 +480,8 @@ impl Scanner {
                     row_group: g,
                     slot,
                 };
-                self.columns
+                self.current
+                    .columns
                     .push(ChunkReader::new(place, column, chunk, rows));
             }
             debug_assert!(self.outputs.iter().all(|o| o.rows() == 0), "rows kept");
@@ -464,10 +490,9 @@ impl Scanner {
                 .columns
                 .iter()
                 .map(|&c| string_share(&self.footer, g, c));
-            split(self.config.string_bytes, shares, &mut self.regions);
+            split(self.config.string_bytes, shares, &mut self.current.regions);
             // Each column asks for its first page when the batch rule reaches it, after the
             // filters: one whose rows they drop is never decompressed.
-            self.done = 0;
             self.fill(rows);
             return Ok(());
         }
@@ -478,36 +503,39 @@ impl Scanner {
     /// rows to keep leave out. Only here: a batch's first column may stop at a page and go on
     /// when it arrives, and its rows read before then are already filtered.
     fn fill(&mut self, rows: u64) {
-        let left = rows - self.done;
+        let current = &mut self.current;
+        let left = rows - current.done;
         let rows = left.min(self.config.batch_rows as u64) as usize;
         self.selection.reset(rows);
         let group = self.row_groups[0];
         match &self.rows {
             state::Listed::All => {}
-            state::Listed::Only(kept) => self.selection.keep_only(&kept[group], self.done),
-            state::Listed::AllBut(dropped) => self.selection.drop_all(&dropped[group], self.done),
+            state::Listed::Only(kept) => self.selection.keep_only(&kept[group], current.done),
+            state::Listed::AllBut(dropped) => {
+                self.selection.drop_all(&dropped[group], current.done)
+            }
         }
-        self.progress = Progress::Filling { at: 0, rows };
+        current.progress = Progress::Filling { at: 0, rows };
     }
 
     /// Keep the rows read past the lent batch of `rows` rows, and end the row group if the
     /// batch was its last.
     fn keep(&mut self, rows: usize) -> Result<(), Error> {
-        for (output, region) in self.outputs.iter_mut().zip(&self.regions) {
+        for (output, region) in self.outputs.iter_mut().zip(&self.current.regions) {
             output.keep_from(rows, &mut self.strings[region.clone()]);
         }
-        self.done += rows as u64;
+        self.current.done += rows as u64;
         let total = self.footer.row_groups[self.row_groups[0]];
-        if self.done < total {
+        if self.current.done < total {
             self.fill(total);
             return Ok(());
         }
         // Every column has read or passed over each of its rows, and dropped each it took unread.
         debug_assert!(
-            self.columns.iter().all(|c| c.rows_left() == 0),
+            self.current.columns.iter().all(|c| c.rows_left() == 0),
             "rows left in a finished row group"
         );
-        for column in &mut self.columns {
+        for column in &mut self.current.columns {
             column.end_row_group(&mut self.arena)?;
         }
         self.dictionaries.clear();
@@ -515,16 +543,19 @@ impl Scanner {
         (0..self.config.columns.len()).for_each(|slot| self.arena.free(slot));
         self.row_groups.remove(0);
         self.chunks.drain(..self.config.columns.len());
-        // A column can reach the row group's last rows still queued for a page: one that took
-        // pages unread as every row failed, and then only dropped rows and passed over them.
-        self.queue.clear();
         self.begin()
     }
 
     /// The next read to issue.
     fn read(&mut self) -> Option<Step> {
-        let taken = taken(&self.columns, &self.footer, &self.row_groups, &self.config);
-        let read = self.window.read(&mut self.chunks, &self.queue, taken)?;
+        let current = &self.current;
+        let taken = taken(
+            &current.columns,
+            &self.footer,
+            &self.row_groups,
+            &self.config,
+        );
+        let read = self.window.read(&mut self.chunks, &current.queue, taken)?;
         self.counters.read_peak = self.counters.read_peak.max(self.window.held());
         Some(Step::Read(read))
     }
@@ -533,8 +564,9 @@ impl Scanner {
     /// next bytes are in one. Whether any were taken.
     fn load(&mut self) -> Result<bool, Error> {
         let mut took = false;
-        while let Some(&k) = self.queue.first() {
-            let at = self.columns[k].at();
+        let current = &mut self.current;
+        while let Some(&k) = current.queue.first() {
+            let at = current.columns[k].at();
             let (input, input_at) = match self.window.filled(at) {
                 Some(filled) => filled,
                 // A column at its chunk's end that waits for a page has rows its pages do not
@@ -554,13 +586,13 @@ impl Scanner {
                 source_ns: &mut self.source_ns,
             };
             took = true;
-            let load = self.columns[k].load(input, input_at, &mut cx)?;
+            let load = current.columns[k].load(input, input_at, &mut cx)?;
             // A page passed over is taken unread, and its bytes need no read.
             let chunk = &mut self.chunks[k];
-            chunk.cursor = chunk.cursor.max(self.columns[k].at());
+            chunk.cursor = chunk.cursor.max(current.columns[k].at());
             match load {
                 Load::Ready => {
-                    self.queue.remove(0);
+                    current.queue.remove(0);
                 }
                 // A column takes all it can of the bytes it is given, and given none at its
                 // chunk's end, it fails.
@@ -576,7 +608,8 @@ impl Scanner {
     /// Go on with the batch rule, in the fill order: byte-array columns each to at most the rows
     /// the one before reached, the others to at least them.
     fn decode(&mut self) -> Result<Decode, Error> {
-        let Progress::Filling { mut at, mut rows } = self.progress else {
+        let current = &mut self.current;
+        let Progress::Filling { mut at, mut rows } = current.progress else {
             return Ok(Decode::Waiting);
         };
         while let Some(&k) = self.order.get(at) {
@@ -585,20 +618,20 @@ impl Scanner {
                 dictionaries: &mut self.dictionaries,
                 decompressor: &mut self.decompressor,
                 header: &mut self.header,
-                strings: &mut self.strings[self.regions[k].clone()],
+                strings: &mut self.strings[current.regions[k].clone()],
                 plan: &self.plans[k],
                 selection: Some(&mut self.selection),
                 counters: &mut self.counters,
                 source_ns: &mut self.source_ns,
             };
             let out = &mut self.outputs[k];
-            match self.columns[k].fill(rows, out, &mut cx)? {
+            match current.columns[k].fill(rows, out, &mut cx)? {
                 Fill::NeedPage => {
-                    self.progress = Progress::Filling { at, rows };
-                    if self.queue.contains(&k) {
+                    current.progress = Progress::Filling { at, rows };
+                    if current.queue.contains(&k) {
                         return Ok(Decode::Waiting);
                     }
-                    self.queue.push(k);
+                    current.queue.push(k);
                     return Ok(Decode::Queued);
                 }
                 Fill::Reached => {
@@ -609,7 +642,7 @@ impl Scanner {
                     match out.holds_bytes() {
                         true => rows = reached,
                         false if reached < rows => {
-                            return Err(self.columns[k].error(Problem::Rows).into())
+                            return Err(current.columns[k].error(Problem::Rows).into())
                         }
                         false => {}
                     }
@@ -627,7 +660,7 @@ impl Scanner {
             .max(Dictionaries::bytes_for(self.dictionaries.used()) as u64);
         let packed: usize = self.outputs.iter().map(Output::packed_bytes).sum();
         counters.string_peak = counters.string_peak.max(packed as u64);
-        self.progress = Progress::Lent { rows };
+        current.progress = Progress::Lent { rows };
         Ok(Decode::Batch(rows))
     }
 }

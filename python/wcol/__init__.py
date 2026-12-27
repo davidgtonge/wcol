@@ -10,9 +10,37 @@ An answer is read once: by any library that takes Arrow, or in a loop, a `dict` 
 
 from __future__ import annotations
 
+import importlib
 import os
+import threading
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from typing import Any, Literal, TypedDict, Union
+
+
+def _load() -> None:
+    """Load the engine in a thread that never ends, if this is not the main one, which does not.
+
+    Its allocator, mimalloc 3.3, takes the thread that loads it for the process's main thread. Once
+    that has ended, the system may give its number to a new thread, whose queries would then crash.
+    """
+    if threading.current_thread() is threading.main_thread():
+        return
+    loaded = threading.Event()
+
+    def load() -> None:
+        try:
+            importlib.import_module("._native", __package__)
+        except ImportError:
+            pass  # The import below says why.
+        finally:
+            loaded.set()
+        threading.Event().wait()
+
+    threading.Thread(target=load, name="wcol", daemon=True).start()
+    loaded.wait()
+
+
+_load()
 
 from . import _native
 from ._native import WcolError

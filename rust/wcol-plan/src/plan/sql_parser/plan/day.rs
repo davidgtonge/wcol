@@ -7,7 +7,7 @@ use wcol_exec::kernels::compute::Format;
 use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type, Value};
 use wcol_exec::program::result_columns::Print;
 
-const FIELD: PlanError = PlanError::Unsupported(
+pub(super) const FIELD: PlanError = PlanError::Unsupported(
     "a date field but year, quarter, month, week, day, a day's number, hour, minute, second, \
      millisecond and epoch",
 );
@@ -98,52 +98,48 @@ impl Columns<'_, '_> {
         })
     }
 
-    /// DuckDB's `EXTRACT(field FROM value)`, or its `DATE_TRUNC('field', value)` (`trunc`), of
-    /// a DATE or TIMESTAMP; or the minute of an integer of seconds since the epoch, UTC, as
-    /// ClickBench's `toDateTime` reads one.
-    pub(super) fn date(
-        &mut self,
-        field: &str,
-        value: &Expr<'_>,
-        trunc: bool,
-    ) -> Result<ColumnExpr, PlanError> {
-        let field = field.to_ascii_lowercase();
-        if field == "epoch" && !trunc {
-            return self.epoch(value);
-        }
-        self.date_part(self::field(&field).ok_or(FIELD)?, value, trunc)
-    }
-
-    /// [`Self::date`] of a `field`.
+    /// DuckDB's `EXTRACT(field FROM time)` of a DATE or TIMESTAMP, or the minute of an integer of
+    /// seconds ([`Self::counts_seconds`]).
     pub(super) fn date_part(
         &mut self,
         field: DateField,
-        value: &Expr<'_>,
-        trunc: bool,
+        time: &Expr<'_>,
     ) -> Result<ColumnExpr, PlanError> {
-        let column = self.resolve(value)?;
-        let of_seconds = field == DateField::Minute
-            && self.print(column) == Print::Plain
-            && self.ty(column) == Some(Type::Int);
-        if of_seconds && !trunc {
+        let column = self.resolve(time)?;
+        if field == DateField::Minute && self.counts_seconds(column) {
             return Ok(ColumnExpr::MinuteOfHour { seconds: column });
         }
-        let ticks = match of_seconds {
+        Ok(ColumnExpr::DatePart {
+            column,
+            field,
+            ticks: self.ticks(column)?,
+        })
+    }
+
+    /// DuckDB's `DATE_TRUNC('field', time)` of a DATE or TIMESTAMP, or the start of the minute of
+    /// an integer of seconds ([`Self::counts_seconds`]).
+    pub(super) fn date_trunc(
+        &mut self,
+        field: &str,
+        time: &Expr<'_>,
+    ) -> Result<ColumnExpr, PlanError> {
+        let field = self::field(&field.to_ascii_lowercase()).ok_or(FIELD)?;
+        let column = self.resolve(time)?;
+        let ticks = match field == DateField::Minute && self.counts_seconds(column) {
             true => Ticks::Of(TimeUnit::Seconds),
             false => self.ticks(column)?,
         };
-        Ok(match trunc {
-            true => ColumnExpr::DateTrunc {
-                column,
-                field,
-                ticks,
-            },
-            false => ColumnExpr::DatePart {
-                column,
-                field,
-                ticks,
-            },
+        Ok(ColumnExpr::DateTrunc {
+            column,
+            field,
+            ticks,
         })
+    }
+
+    /// Whether `column` is a plain integer, whose minute is of the seconds it counts since the
+    /// epoch, UTC, as ClickBench's `toDateTime` reads one.
+    fn counts_seconds(&self, column: u32) -> bool {
+        self.print(column) == Print::Plain && self.ty(column) == Some(Type::Int)
     }
 
     /// DuckDB's `DATE_SUB('field', from, to)`, of two DATEs or TIMESTAMPs.
@@ -206,7 +202,7 @@ impl Columns<'_, '_> {
     }
 
     /// The seconds from 1970-01-01 to the DATE or TIMESTAMP `time`, a DOUBLE.
-    fn epoch(&mut self, time: &Expr<'_>) -> Result<ColumnExpr, PlanError> {
+    pub(super) fn epoch(&mut self, time: &Expr<'_>) -> Result<ColumnExpr, PlanError> {
         let left = self.resolve(time)?;
         let (op, by) = match self.ticks(left)? {
             Ticks::Days => (ArithOp::Mul, 86_400.0),

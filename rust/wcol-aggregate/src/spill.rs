@@ -72,9 +72,7 @@ use crate::pack::MAX_FIXED;
 use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
 use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
-use crate::{
-    filled, oom, Config, ConfigError, Error, Folded, Resident, Run, Scratch, Spill, ORDER_OUT,
-};
+use crate::{filled, oom, Config, ConfigError, Error, Folded, Resident, Run, Scratch, Spill};
 
 pub(crate) mod blocks;
 mod decoded;
@@ -415,7 +413,7 @@ pub(crate) fn start(
         }
     };
     let writing = &mut spills.writing;
-    writing.order = resident.order.take().ok_or(ORDER_OUT)?;
+    writing.order = take(&mut resident.order);
     writing.segments = order_by_partition(&resident.table, &mut writing.order, s, target);
     resident.table.states().widths(&mut writing.widths);
     Ok(Spill {
@@ -630,7 +628,7 @@ pub(crate) fn commit(
         partition.bytes += end - offset;
         end = offset;
     }
-    *order = Some(take(&mut spills.writing.order));
+    *order = take(&mut spills.writing.order);
     clear(table, find);
     Ok(())
 }

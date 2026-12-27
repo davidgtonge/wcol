@@ -489,7 +489,7 @@ fn fold(c: &mut Common, source: Source, level: u8, mut room: Room) -> Result<Pha
 fn output(c: &mut Common) -> Result<Phase, Error> {
     let ids = &mut c.scratch.ids;
     spill::unfold(&c.setup, &mut c.resident, &mut c.folded, ids, &mut c.stats)?;
-    spill::cut_groups(&c.setup, &mut c.resident, &mut c.owed, &mut c.scratch)?;
+    spill::cut_groups(&c.setup, &mut c.resident, &mut c.owed, &mut c.scratch);
     send(c, 0)
 }
 

@@ -254,9 +254,6 @@ pub enum Error {
     Internal(&'static str),
 }
 
-/// The room of the groups' order was asked for while a spill had it ([`Resident::order`]).
-const ORDER_OUT: Error = Error::Internal("the groups' order used while a spill has it");
-
 /// [`Error::OutOfMemory`] for an allocation `step` was refused, whatever refused it.
 fn oom<E>(_: E) -> Error {
     Error::OutOfMemory
@@ -309,8 +306,11 @@ struct Resident {
     table: GroupTable,
     /// [`spill::ORDER_WORDS`] words a group the table has room for, for one call's work: the ids of
     /// the groups an output keeps, or each pair's group, then each group's sizes, as pairs fold
-    /// ([`table::group_pairs`]). `None` while a spill has it ([`spill::Writing::order`]).
-    order: Option<Box<[u32]>>,
+    /// ([`table::group_pairs`]). [`spill::start`] takes it, [`spill::commit`] gives it back, and in
+    /// between it is empty and the spill has it ([`spill::Writing::order`]), so that nothing else
+    /// can write what the spill reads. Asked for with [`Resident::parts`]. Not an `Option`: with
+    /// one, ClickBench's Q8 ran about 0.3% more instructions on x86-64.
+    order: Box<[u32]>,
     /// Bytes the table and `order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth, granted by the host or,
     /// in a rebuild, moved from the blocks' grant; less what the first spill gave the blocks
@@ -537,9 +537,13 @@ enum Then {
 
 impl Resident {
     /// The table, and the room of its groups' order.
-    fn parts(&mut self) -> Result<(&mut GroupTable, &mut [u32]), Error> {
-        let order = self.order.as_deref_mut().ok_or(ORDER_OUT)?;
-        Ok((&mut self.table, order))
+    fn parts(&mut self) -> (&mut GroupTable, &mut [u32]) {
+        let (table, order) = (&mut self.table, &mut self.order);
+        debug_assert!(
+            table.is_empty() || !order.is_empty(),
+            "a spill has the order"
+        );
+        (table, order)
     }
 }
 
@@ -653,7 +657,7 @@ impl Reducer {
         let opening = opening(&config, s);
         let resident = Resident {
             table: GroupTable::new(opening, states, s.packing())?,
-            order: Some(filled(mul(opening.groups, spill::ORDER_WORDS)?, 0)?),
+            order: filled(mul(opening.groups, spill::ORDER_WORDS)?, 0)?,
             held: floor_held(&config)?,
         };
         let scratch = Scratch {

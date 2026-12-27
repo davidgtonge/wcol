@@ -40,26 +40,39 @@ async fn most_seen() -> Result<DataFrame> {
 A program with a query planner of its own puts `Accelerator::around` it.
 
 At most one part of a query is WCOL's: the first from the top that is of a kind it is faster at.
-ClickBench has these, over 10 million rows, with 4 threads on an AMD Ryzen 5 3600, and "times
-faster" is against the better of DataFusion with its filters pushed down and without:
+ClickBench has these, over 10 million rows with 4 threads. "Times faster" is against the better of
+DataFusion with its filters pushed down and without, from the slowest query to the fastest, on an
+Intel Xeon 6975P-C and an Arm Neoverse-N2. For the kinds that WCOL does not do, it is what they would be:
 
-| Kind | WCOL does it | ClickBench's | Times faster |
-| --- | --- | --- | --- |
-| The first groups, with `COUNT`, `MIN`, `MAX` or no aggregate | yes | 16 queries | 1.0 to 8.8 |
-| The first rows by an order, with a filter | yes | Q23 to Q26 | 1.3 to 2.4 |
-| The first rows by an order of a whole table | no | none | not measured |
-| The first groups with `SUM`, `AVG`, `COUNT(DISTINCT)`, or `MIN` or `MAX` of text | no | Q9, Q21, Q22, Q27, Q28, Q30 to Q32 | |
-| `COUNT(DISTINCT)` alone | no | Q4, Q5, Q8, Q10, Q11, Q13 | |
-| Groups by one key of 16 bits or fewer | no | Q7 | |
-| Groups without a `LIMIT` | no | none | not measured |
-| One group of all rows | no | Q0 to Q3, Q6, Q20, Q29 | |
+| Kind | WCOL does it | ClickBench's | Xeon | Neoverse |
+| --- | --- | --- | --- | --- |
+| The first groups, with `COUNT`, `MIN`, `MAX` or no aggregate | yes | Q12, Q14 to Q18, Q21, Q33 to Q42 | 1.0 to 8.7 | 1.1 to 9.2 |
+| The first groups, with `SUM` or `AVG` of a text's `length` too | yes | Q27, Q28 | 1.6 to 1.7 | 1.2 to 1.7 |
+| The first rows by an order, with a filter | yes | Q23 to Q26 | 1.3 to 3.0 | 1.6 to 3.2 |
+| `COUNT(DISTINCT)` of a whole table or what a filter keeps | yes | Q4, Q5 | 1.1 to 1.3 | 1.2 to 1.3 |
+| `COUNT`, `MIN` or `MAX` of what a filter keeps | yes | Q1, Q20 | 1.1 to 1.8 | 1.7 to 1.9 |
+| The first groups, with `COUNT(DISTINCT)` | no | Q8 to Q11, Q13, Q22 | 0.8 to 1.7 | 1.0 to 1.6 |
+| The first groups, with any other `SUM` or `AVG` | no | Q30 to Q32 | 0.8 to 1.1 | 0.9 to 1.2 |
+| The first groups by one key of 16 bits or fewer | no | Q7 | 0.9 | 1.5 |
+| `SUM` or `AVG` of a whole table or what a filter keeps | no | Q2, Q3, Q29 | 0.9 to 1.0 | 1.1 to 1.2 |
+| `COUNT`, `MIN` or `MAX` of a whole table | no | Q0, Q6 | 0.6 | 0.6 |
+| The first rows by an order of a whole table | no | none | not measured | not measured |
+| Groups without a `LIMIT` | no | none | not measured | not measured |
 
-- **Q41 is level.** It and the other short queries, Q36 to Q42, take up to twice the CPU time of
-  DataFusion, which reads their few row groups on fewer threads.
+- **Q18 is level on the Xeon,** and Q41 nearly so. The short queries, Q37 to Q42, take up to 2.1 times
+  the CPU time of DataFusion there, which reads their few row groups on fewer threads.
 - **Planning takes about a millisecond more** for a short query, and up to four for one that reads
   every row group of a large file: WCOL plans its part, and DataFusion the same one to stand by.
-- **What WCOL may answer otherwise stays with DataFusion,** as [below](#ordinary-sql-over-a-wcol-table),
-  and so does a table with partition columns, encrypted files, files not on this machine's disk, or
+- **What WCOL can do:** `GROUP BY`, `HAVING`, and `ORDER BY` with a `LIMIT`, with `COUNT`,
+  `COUNT(DISTINCT)`, `MIN`, `MAX`, `SUM` of `INTEGER` and `AVG` of `INTEGER` and `BIGINT`. Keys and
+  arguments may be columns, constants, `length`, `date_trunc` and `extract` from a year to a minute, `CASE`, small
+  integers added or taken away, and `regexp_replace` with a constant pattern and no flags.
+- **What it may answer otherwise stays with DataFusion:** joins, windows, `ROLLUP`, other functions,
+  keys, `MIN`, `MAX` and orders of floats, and a `COUNT(DISTINCT)` beside only `COUNT`, `SUM`, `MIN` or `MAX`. A `SUM` of `BIGINT` does too: past `BIGINT`, DataFusion's
+  wraps around and WCOL's does not. So does a grouping whose filter is one that
+  [a scan does not take](#a-wcol-query-as-a-table). Patterns with `\w`, `\d`, `\s` or `\b` stay too:
+  they match all of Unicode there, and ASCII in WCOL.
+- **Tables that stay:** a table with partition columns, encrypted files, files not on this machine's disk, or
   files whose columns differ from each other's. So does a column whose name has capitals where the
   file's does not, or the other way round. So do columns of unsigned integers, decimals, lists, bytes, and
   timestamps but those of microseconds without a time zone.
@@ -70,18 +83,22 @@ faster" is against the better of DataFusion with its filters pushed down and wit
   and `EXPLAIN VERBOSE` says why there is none.
 - **What WCOL refuses as it runs, DataFusion does.** No plan can tell how long a text is, or how much
   memory is left. WCOL refuses a query if the keys of a group are together longer than 64 KiB, if a row
-  of the first rows by an order is, with what it is ordered by, or if it needs more memory than it is
-  given. Then DataFusion's own plan of the part runs, from the start, and `EXPLAIN ANALYZE` says so
+  of the first rows by an order is, with what it is ordered by, if a `MIN` or `MAX` of text is longer than
+  16 KiB, or if it needs more memory than it is given. Then DataFusion's own plan of the part runs, from the start, and `EXPLAIN ANALYZE` says so
   with WCOL's reason, as `wcol_refused`. The query takes the time of both, so leave a `GROUP BY` of
   whole documents to a session without WCOL. Any other error of WCOL's is the query's, and so is any
   after its first rows.
 - **A table of more than 100 files stays too.** WCOL has each file open for as long as it reads the
   table, and up to 100 between queries, out of those that your program may have open. macOS lets a
   program have 256 unless told otherwise.
-- **Which rows are given may differ** from DataFusion's among those that tie at a `LIMIT`.
+- **Which rows are given may differ** from DataFusion's among those that tie at a `LIMIT`. An `AVG` of
+  large `BIGINT`s may differ in its last digits: WCOL adds them up exactly, and DataFusion as doubles.
 - **Memory is the session's pool's:** half of it at most, taken when the query starts. If the pool has
   less left, WCOL asks for half as much until it is given it, and plans the query again for that. With
-  less than 64 MiB left it refuses the query, and a pool under 128 MiB is DataFusion's alone. Without a limit on the
+  less than 64 MiB left it refuses the query, and a pool under 128 MiB is DataFusion's alone. A small
+  pool costs time: with 64 MiB for WCOL, it refuses 16 of the 27 queries above as they run or are
+  planned (Q5, Q12, Q14, Q16 to Q18, Q20, Q21, Q23, Q27, Q28, Q33, Q34, Q36, Q38 and Q39), and with
+  128 MiB seven (Q21, Q23, Q27, Q28, Q33, Q34 and Q39), which DataFusion then does. Without a limit on the
   pool, it is up to half of the machine's.
 - **It writes to temporary files** past that, in the system's folder for them (`TMPDIR`). The folders
   and the limit of the session's disk manager are not WCOL's, so set `TMPDIR` too if you chose a
@@ -89,6 +106,29 @@ faster" is against the better of DataFusion with its filters pushed down and wit
 - **Its threads are its own,** as many as `target_partitions`, beside DataFusion's.
 - **A file may be replaced between queries.** WCOL keeps the metadata of files it has read, up to
   50 MiB, and reads it again once a file is another.
+
+### How fast it is
+
+`rust/wcol-datafusion/bench` times each ClickBench query in DataFusion alone, without and with its
+filters pushed down, and accelerated. Each has 4 threads, and the same allocator. DuckDB's CLI
+makes the file, of 10 million rows, which it downloads:
+
+```text
+cd rust/wcol-datafusion/bench
+duckdb < hits.sql
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits_10m.parquet ../../../clickbench/wcol/queries.sql
+```
+
+- **A time is the median** of 5 runs, planning included, that the three take in turns, and of 50 for
+  a query under 20 ms. A number after the files is another count than 5, and a list such as
+  `0,10,11` after that is of some queries.
+- **WCOL has half of the machine's memory** at most, and DataFusion no limit.
+- **Each keeps the file's metadata** from one query to the next: WCOL in the
+  accelerator, DataFusion in its cache.
+- **"Times faster" is against the better of DataFusion's two,** query by query. Below 1, DataFusion
+  alone is faster.
+- **CPU time is beside it,** as a query may be faster only for keeping more threads busy.
+- **It checks the number of rows of each answer,** not the rows: the tests of the crate do that.
 
 ## A WCOL query as a table
 
@@ -118,7 +158,8 @@ file itself. DataFusion lowers the case of names it is given without quotes, and
 theirs. Two columns may not have the same name.
 
 - **WCOL does what the SQL you gave it says.** The rest of a query is DataFusion's: over `SELECT *
-  FROM hits`, a `GROUP BY` runs in DataFusion, unless you add [the rule below](#ordinary-sql-over-a-wcol-table).
+  FROM hits`, a `GROUP BY` runs in DataFusion. For DataFusion's SQL over a Parquet file, use
+  [`accelerated`](#datafusions-own-tables-made-faster).
 - **A scan asks for no more than it needs.** The columns, a `LIMIT` and most filters go to WCOL, as
   SQL around yours. These filters do: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN` and `IN` between a
   column of `INTEGER`, `BIGINT`, text or `DATE` and constants, `LIKE` with no backslash in it,
@@ -139,69 +180,6 @@ theirs. Two columns may not have the same name.
   returns.
 - **`WcolTable::new` may block** while it plans the query, and runs a subquery that has to come
   first. In async code, call it by `tokio::task::spawn_blocking`.
-
-## Ordinary SQL over a WCOL table
-
-With `optimizer_rules`, DataFusion hands WCOL a whole grouping, or the first rows by an order, of a
-query over one `WcolTable`. So the table can be `SELECT * FROM hits`, and the query plain DataFusion
-SQL:
-
-```rust,no_run
-use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::SessionContext;
-
-fn context() -> SessionContext {
-    let rules = wcol_datafusion::optimizer_rules();
-    let state = SessionStateBuilder::new().with_default_features().with_optimizer_rules(rules);
-    SessionContext::new_with_state(state.build())
-}
-```
-
-These are DataFusion's own rules and one more. If you have rules of your own, add them to this list.
-
-WCOL is asked only where its answer is DataFusion's:
-
-- **What goes to WCOL:** `GROUP BY`, `HAVING`, and `ORDER BY` with a `LIMIT`, with `COUNT`,
-  `COUNT(DISTINCT)`, `MIN`, `MAX`, and `SUM` and `AVG` of `INTEGER` and `BIGINT`. Keys and arguments
-  may be columns, constants, `length`, `date_trunc` and `extract` from a year to a minute, `CASE`, small
-  integers added or taken away, and `regexp_replace` with a constant pattern and no flags.
-- **What stays with DataFusion:** joins, windows, `ROLLUP`, other functions, `MIN` and `MAX` of text, and keys, `MIN`, `MAX`
-  and orders of floats. So does a grouping whose filter is one that a scan does not take. Patterns
-  with `\w`, `\d`, `\s` or `\b` stay too: they match all of Unicode there, and ASCII in WCOL.
-- **A table of SQL that is itself grouped, or has a subquery,** is as without the rule. WCOL would
-  have to run it to plan a query over it.
-- **Text past 64 KiB** may be an error, as a group's key or in the first rows by an order, where
-  DataFusion answers.
-- **An `AVG` of large `BIGINT`s may differ in its last digits.** WCOL adds them up exactly, and
-  DataFusion as doubles.
-- **Between rows that tie at a `LIMIT`,** either may be given, as with DataFusion alone.
-- **A `SUM` past `BIGINT` that is read is an error,** where DataFusion's wraps around. In a `HAVING`
-  or an `ORDER BY` alone it is the exact sum.
-- **`EXPLAIN` shows it.** What WCOL was asked for is one `TableScan` there, with no `Aggregate` or
-  `Sort` of its own beneath it.
-
-### How fast it is
-
-`rust/wcol-datafusion/bench` times each ClickBench query in DataFusion alone, without and with its
-filters pushed down, and over a WCOL table. Each has 4 threads, and the same allocator. DuckDB's CLI
-makes the file, of 10 million rows, which it downloads:
-
-```text
-cd rust/wcol-datafusion/bench
-duckdb < hits.sql
-RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits_10m.parquet ../../../clickbench/wcol/queries.sql
-```
-
-- **A time is the median** of 5 runs, planning included, that the three take in turns, and of 50 for
-  a query under 20 ms. A number after the files is another count than 5, and a list such as
-  `0,10,11` after that is of some queries.
-- **WCOL has 8 GiB of memory** at most, and DataFusion no limit.
-- **Each keeps the file's metadata** from one query to the next: WCOL in its `Tables`, DataFusion in
-  its cache.
-- **"Times faster" is against the better of DataFusion's two,** query by query. Below 1, DataFusion
-  alone is faster.
-- **CPU time is beside it,** as a query may be faster only for keeping more threads busy.
-- **It checks the number of rows of each answer,** not the rows: the tests of the crate do that.
 
 ## What DataFusion gives as a table of WCOL's
 

@@ -1,29 +1,21 @@
-//! Each ClickBench query in DataFusion alone, without and with its filters pushed down, and over a
-//! table of WCOL's: `wcol-datafusion-bench <parquet> <queries> [runs] [query,query..]`.
+//! Each ClickBench query in DataFusion alone, without and with its filters pushed down, and
+//! accelerated by WCOL: `wcol-datafusion-bench <parquet> <queries> [runs] [query,query..]`.
 //! docs/datafusion.md says how to make the file and read the table.
 
 #![warn(clippy::unwrap_used)]
 
 use std::error::Error;
-use std::sync::Arc;
 use std::time::Instant;
 
 use cpu_time::ProcessTime;
-use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use wcol::query::{Limits, Table, Tables};
-use wcol::Threads;
-use wcol_datafusion::{optimizer_rules, WcolTable};
+use wcol_datafusion::accelerated;
 
 /// DataFusion's authors measure with it, and it is faster for both than the system's.
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const THREADS: usize = 4;
-const LIMITS: Limits = Limits {
-    scans: THREADS as u32,
-    memory: 8 << 30,
-};
 
 /// Milliseconds under which a query's time swings by much of itself from run to run.
 const SHORT: f64 = 20.0;
@@ -49,9 +41,9 @@ async fn main() -> Result<(), Failed> {
     let contexts = [
         alone(file, false).await?,
         alone(file, true).await?,
-        over_wcol(file)?,
+        accelerated(alone(file, false).await?),
     ];
-    println!("| Query | DataFusion ms | with pushdown ms | over WCOL ms | times faster | CPU ms, the better DataFusion | CPU ms, over WCOL |");
+    println!("| Query | DataFusion ms | with pushdown ms | accelerated ms | times faster | CPU ms, the better DataFusion | CPU ms, accelerated |");
     println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
     let mut compared = Vec::new();
     for (at, sql) in std::fs::read_to_string(queries)?.lines().enumerate() {
@@ -101,22 +93,6 @@ async fn alone(file: &str, pushdown: bool) -> Result<SessionContext, Failed> {
     let context = SessionContext::new_with_config(config);
     let options = Default::default();
     context.register_parquet("hits", file, options).await?;
-    Ok(context)
-}
-
-fn over_wcol(file: &str) -> Result<SessionContext, Failed> {
-    let state = SessionStateBuilder::new_with_default_features().with_config(config());
-    let state = state.with_optimizer_rules(optimizer_rules()).build();
-    let context = SessionContext::new_with_state(state);
-    let hits = Table {
-        name: "hits".into(),
-        files: vec![file.into()],
-        types: Vec::new(),
-        uncut: false,
-    };
-    let tables = Arc::new(Tables::open(vec![hits])?);
-    let table = WcolTable::new(tables, "SELECT * FROM hits", LIMITS, Threads::new(THREADS))?;
-    context.register_table("hits", Arc::new(table))?;
     Ok(context)
 }
 
@@ -172,7 +148,7 @@ fn summary(compared: &[(Took, Took)]) -> String {
     let faster = compared.iter().filter(|(best, wcol)| wcol.wall < best.wall);
     let mean = sum(|(best, wcol)| (best.wall / wcol.wall).ln()) / compared.len().max(1) as f64;
     format!(
-        "Over WCOL {} of {} are faster than the better DataFusion, {:.2} times by geometric mean: \
+        "Accelerated, {} of {} are faster than the better DataFusion, {:.2} times by geometric mean: \
          {:.0} ms in all against {:.0}, and {:.0} ms of CPU against {:.0}.",
         faster.count(),
         compared.len(),

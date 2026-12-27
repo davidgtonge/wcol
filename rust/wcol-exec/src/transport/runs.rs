@@ -36,12 +36,10 @@ pub(crate) struct Spill {
 struct Writing {
     run: u64,
     parts_sent: u32,
-    bytes: u64,
 }
 
 /// A host operation for the host to run.
 struct Exposed {
-    code: u8,
     plan: Vec<u8>,
     then: Then,
 }
@@ -61,7 +59,7 @@ pub(crate) enum Next {
     Host,
 }
 
-/// What follows a host operation that succeeded.
+/// A host operation, by what follows it when it succeeds.
 #[derive(Clone, Copy, Debug)]
 enum Then {
     /// A full part is sent: the task's write continues.
@@ -78,6 +76,18 @@ enum Then {
     Grown,
 }
 
+impl Then {
+    /// The operation the host runs, a `SPILL_OP_*`.
+    fn code(self) -> u8 {
+        match self {
+            Self::Write | Self::Put | Self::Commit => SPILL_OP_RUN_PUT,
+            Self::Sealed => SPILL_OP_RUN_COMMIT,
+            Self::Filled => SPILL_OP_RUN_READ,
+            Self::Grown => SPILL_OP_GROW,
+        }
+    }
+}
+
 impl Spill {
     pub(crate) fn new(session: u64, parts: RunParts) -> Self {
         Self {
@@ -91,7 +101,7 @@ impl Spill {
 
     /// The host operation waiting for the host, a `SPILL_OP_RUN_*`; 0 when none is.
     pub(crate) fn op_code(&self) -> u8 {
-        self.exposed.as_ref().map_or(0, |e| e.code)
+        self.exposed.as_ref().map_or(0, |e| e.then.code())
     }
 
     /// Whether an operation waits for the host.
@@ -128,19 +138,12 @@ impl Spill {
                     w.run
                 )))
             }
-            None => Writing {
-                run,
-                parts_sent: 0,
-                bytes: 0,
-            },
+            None => Writing { run, parts_sent: 0 },
         };
         let size = match self.parts {
             RunParts::Equal(size) => size,
             RunParts::Any => {
-                self.writing = Some(Writing {
-                    bytes: writing.bytes + bytes.len() as u64,
-                    ..writing
-                });
+                self.writing = Some(writing);
                 self.put(writing, bytes.len(), Then::Put)?;
                 return Ok(0);
             }
@@ -157,10 +160,7 @@ impl Spill {
         }
         let n = bytes.len().min(size - self.part.len());
         self.part.extend_from_slice(&bytes[..n]);
-        self.writing = Some(Writing {
-            bytes: writing.bytes + n as u64,
-            ..writing
-        });
+        self.writing = Some(writing);
         Ok(n)
     }
 
@@ -171,7 +171,7 @@ impl Spill {
                 self.put(w, self.part.len(), Then::Commit)
             }
             (Some(w), RunParts::Any) if w.run == run => {
-                self.expose(SPILL_OP_RUN_COMMIT, Vec::new(), Then::Sealed);
+                self.expose(Vec::new(), Then::Sealed);
                 Ok(())
             }
             _ => Err(WcolError::from(format!(
@@ -194,13 +194,13 @@ impl Spill {
             offset,
             length: u32::try_from(len).map_err(|_| WcolError::from("run read over 4 GiB"))?,
         })?;
-        self.expose(SPILL_OP_RUN_READ, plan, Then::Filled);
+        self.expose(plan, Then::Filled);
         Ok(())
     }
 
     /// Ask the host for `plan`'s bytes, for the task's table to grow.
     pub(crate) fn grow(&mut self, plan: GrowPlan) {
-        self.expose(SPILL_OP_GROW, encode_grow(plan), Then::Grown);
+        self.expose(encode_grow(plan), Then::Grown);
     }
 
     /// The host has run the waiting operation.
@@ -229,7 +229,7 @@ impl Spill {
                     Then::Write => Ok(Next::Continue),
                     Then::Put => Ok(Next::Done),
                     _ => {
-                        self.expose(SPILL_OP_RUN_COMMIT, Vec::new(), Then::Sealed);
+                        self.expose(Vec::new(), Then::Sealed);
                         Ok(Next::Host)
                     }
                 }
@@ -255,16 +255,14 @@ impl Spill {
             part: w.parts_sent + 1,
             last: matches!(then, Then::Commit),
             byte_length: len as u64,
-            // Only R2 metadata, and the task does not count a run's records.
-            record_count: 0,
         })?;
-        self.expose(SPILL_OP_RUN_PUT, plan, then);
+        self.expose(plan, then);
         Ok(())
     }
 
     #[inline]
-    fn expose(&mut self, code: u8, plan: Vec<u8>, then: Then) {
-        self.exposed = Some(Exposed { code, plan, then });
+    fn expose(&mut self, plan: Vec<u8>, then: Then) {
+        self.exposed = Some(Exposed { plan, then });
     }
 }
 

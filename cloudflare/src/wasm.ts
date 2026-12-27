@@ -24,7 +24,7 @@ export function installCoordinatorWasm(loader: WasmLoader): void {
 
 /**
  * A new node Wasm instance. Module scope is shared by every Durable Object the runtime puts
- * in one isolate, so the instance is cached per object (`NodeSessionLease`), never here:
+ * in one isolate, so each execution on a node holds its own (`HeldNode`), never here:
  * two objects sharing one instance would share its linear memory and engine globals.
  */
 export function createNodeWasm(): Promise<WcolStreamWasm> {

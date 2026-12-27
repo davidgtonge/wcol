@@ -259,8 +259,8 @@ fn said(error: WcolError) -> (ErrorClass, String) {
     (error.class(), error.to_string())
 }
 
-/// A task keeps its ends until its run is over, so an end gone between two tasks is a bug of
-/// the host's. Across processes it is what a peer that died looks like, or a task that stopped.
+/// A task keeps its ends until the stream's end has crossed, so an end gone sooner between two
+/// tasks is a bug of the host's. Across processes it is what a peer that died looks like, or a task that stopped.
 #[test]
 fn an_end_gone_is_a_bug_between_tasks_and_retryable_across_processes() {
     let gone = |class| (class, "an edge's other end is gone".to_string());

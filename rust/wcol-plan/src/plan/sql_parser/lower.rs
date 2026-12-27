@@ -497,11 +497,9 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             func: AggFn::Count,
             distinct: false,
             arg,
-        } if matches!(**arg, Expr::Int(_) | Expr::Number(_) | Expr::Str(_)) => Expr::Agg {
-            func: AggFn::Count,
-            distinct: false,
-            arg: Box::new(Expr::Star),
-        },
+        } if matches!(**arg, Expr::Int(_) | Expr::Number(_) | Expr::Str(_)) => {
+            Expr::aggregate(AggFn::Count, Expr::Star)
+        }
         Expr::Agg {
             func,
             distinct,
@@ -523,11 +521,9 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             left: boxed(left)?,
             right: boxed(right)?,
         },
-        Expr::Compare { op, left, right } => Expr::Compare {
-            op: *op,
-            left: Box::new(operand(lower(left)?)),
-            right: Box::new(operand(lower(right)?)),
-        },
+        Expr::Compare { op, left, right } => {
+            Expr::compare(*op, operand(lower(left)?), operand(lower(right)?))
+        }
         Expr::Like {
             left,
             pattern,
@@ -553,8 +549,13 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             negated: *negated,
         },
         Expr::Not(negated) => negate(lower(negated)?),
-        Expr::Call { name, args } => Expr::Call {
+        Expr::Call {
+            name,
+            function,
+            args,
+        } => Expr::Call {
             name: *name,
+            function: *function,
             args: all(args)?,
         },
         Expr::In {
@@ -602,23 +603,18 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
 /// `condition`, each BETWEEN that is a term of it as its two comparisons, which a join may test
 /// on either side. One in a value stays whole: its value copied for each comparison would double
 /// at each level of nesting, so the planner resolves it once.
-fn compared(mut condition: Expr<'_>) -> Expr<'_> {
-    visit_mut(&mut condition, &mut |term| {
-        *term = match std::mem::replace(term, Expr::Null) {
-            Expr::Between {
-                left,
-                low,
-                high,
-                negated,
-            } => {
-                *term = between(*left, *low, *high, negated);
-                return false;
-            }
-            other => other,
-        };
-        matches!(term, Expr::And(..) | Expr::Or(..))
-    });
-    condition
+fn compared(condition: Expr<'_>) -> Expr<'_> {
+    match condition {
+        Expr::And(left, right) => Expr::And(Box::new(compared(*left)), Box::new(compared(*right))),
+        Expr::Or(left, right) => Expr::Or(Box::new(compared(*left)), Box::new(compared(*right))),
+        Expr::Between {
+            left,
+            low,
+            high,
+            negated,
+        } => between(*left, *low, *high, negated),
+        other => other,
+    }
 }
 
 /// `left BETWEEN low AND high`, its two bounds, negated by [`negate`] for `NOT BETWEEN`.
@@ -628,11 +624,7 @@ pub(super) fn between<'a>(
     high: Expr<'a>,
     negated: bool,
 ) -> Expr<'a> {
-    let bound = |op, right| Expr::Compare {
-        op,
-        left: Box::new(left.clone()),
-        right: Box::new(right),
-    };
+    let bound = |op, right| Expr::compare(op, left.clone(), right);
     let between = Expr::And(
         Box::new(bound(CmpOp::GtEq, low)),
         Box::new(bound(CmpOp::LtEq, high)),

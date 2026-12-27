@@ -755,7 +755,7 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
             takes += 1;
             tiny_write(&mut combines, Some(&batch), &mut frames, &mut slot);
         }
-        combines.end();
+        combines.end().unwrap();
         tiny_write(&mut combines, None, &mut frames, &mut slot);
         (frames, takes)
     };

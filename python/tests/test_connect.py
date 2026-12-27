@@ -136,7 +136,7 @@ def test_a_file_written_to_while_a_query_reads_it_fails_the_query(tmp_path):
             next(rows)
             # The bytes it had, which no query can know.
             path.write_bytes(HITS.read_bytes())
-            with pytest.raises(wcol.WcolError, match="written to while") as raised:
+            with pytest.raises(wcol.WcolError, match="it changed while a query read it") as raised:
                 list(rows)
             assert raised.value.code == "WCOL_RETRYABLE"
 

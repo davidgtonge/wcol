@@ -512,7 +512,7 @@ fn headers_are_checked_against_their_column() {
         f(h.data_v2.as_mut().unwrap());
         h
     };
-    let cases: [(PageHeader, ColumnType, Result<(), Malformed>); 19] = [
+    let cases: [(PageHeader, ColumnType, Result<(), Malformed>); 22] = [
         (v1(10, 0), int32, Ok(())),
         (v2(10, 2, 4), int32, Ok(())),
         (dictionary(Some(0)), int32, Ok(())),
@@ -550,6 +550,10 @@ fn headers_are_checked_against_their_column() {
         (v1(10, 3), int32, Err(Enc(3))),
         (v1(10, 9), int32, Err(Enc(9))),
         (v1(10, 6), int32, Err(Enc(6))),
+        // Codes of no encoding.
+        (v1(10, 1), int32, Err(Bad)),
+        (v1(10, -9), int32, Err(Bad)),
+        (dictionary(Some(77)), int32, Err(Bad)),
         // V2: flat, and a required column has no NULLs or levels.
         (
             v2_edit(|v| v.repetition_levels_bytes = Some(1)),

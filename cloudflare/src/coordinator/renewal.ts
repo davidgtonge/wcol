@@ -39,7 +39,7 @@ export function untilStall(lastBeat: number, now: number, stallMs: number): numb
 }
 
 /**
- * A watch over one graph run of an attempt: `stalled` resolves when none of its tasks has
+ * A watch over one graph run, or model, of an attempt: `stalled` resolves when none of its tasks has
  * beaten for a stall window. A stall is a bug, never retried: an attempt whose infrastructure
  * failed fails that RPC instead of going quiet. Only a running graph's tasks beat, so the
  * attempt's other work (verifying what survived, planning a late read-back, its commit) is
@@ -86,7 +86,7 @@ export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: numbe
     const renewed = updateAttempt(ctx, jobId, attempt, async (record, txn) => {
       // Stopped meanwhile: the attempt's failure may have released the lease for recovery.
       if (stopped) return record;
-      await txn.setAlarm?.(Date.now() + ALARM_MS);
+      await txn.setAlarm(Date.now() + ALARM_MS);
       return { ...record, leaseUntil: Date.now() + LEASE_MS };
     });
     // A missed renewal is retried on the next tick; the lease outlasts several of them.

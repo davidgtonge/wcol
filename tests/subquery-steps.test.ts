@@ -10,7 +10,10 @@ import path from "node:path";
 import { strict as assert } from "node:assert";
 import { after, before, describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { inProcessCluster, installWorkerWasm, jobBucket, parquetOf, SOURCE } from "./helpers/in-process-cluster.ts";
+import { type JobRecord, jobRows } from "../scripts/harness.ts";
+import { deferred } from "../src/runtime/concurrency.ts";
+import { WcolError } from "../src/runtime/error-class.ts";
+import { inProcessCluster, installWorkerWasm, jobBucket, mortalCoordinator, nativeContainers, parquetOf, SOURCE } from "./helpers/in-process-cluster.ts";
 
 installWorkerWasm();
 
@@ -145,5 +148,125 @@ describe("CTEs and derived tables on the coordinator", () => {
     assert.deepEqual((answer.body.rows as unknown[][]).map((row) => row.map(Number)), await duckRows(sql, [path.join(dir, SOURCE)]));
     assert.equal((await jobs.status("cte-retry")).executionAttempt, 2);
     assert.ok(stepKeys(bucket, "cte-retry", 1, 2).length > 0);
+  });
+});
+
+describe("the nodes of a job's later graphs", () => {
+  // The step reads one row group, on the coordinator; the next graph reads them all, on nodes 0
+  // and 1, and reduces on 2 and 3.
+  const wider = "SELECT k, COUNT(*) AS c FROM t WHERE v > (SELECT AVG(v) FROM t WHERE i < 10) GROUP BY k ORDER BY k";
+
+  const until = async (done: () => boolean | Promise<boolean>) => {
+    for (let looks = 0; !(await done()); looks++) {
+      assert.ok(looks < 2_000, `not within 20 s: ${done}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  for (const reducers of ["node", "container"] as const) {
+    it(`stop before the next attempt begins, when the coordinator is lost with ${reducers} reducers open`, { timeout: 60_000 }, async () => {
+      const jobId = `later-${reducers}`;
+      const { life, Mortal, record, expire } = mortalCoordinator(jobId);
+      const containers = nativeContainers(dir);
+      let loseCalls: (error: Error) => void = () => undefined;
+      const lost = new Promise<never>((_, reject) => (loseCalls = reject));
+      lost.catch(() => undefined);
+      const held = () => jobs.holding().filter((name) => name.startsWith(`graph:${jobId}:a1:`));
+      let atNext: string[] | undefined;
+      const jobs = inProcessCluster(jobBucket(source), {
+        Coordinator: Mortal,
+        containers,
+        env: { WCOL_JOB_SYNC_MS: "0" },
+        // The first attempt's scans never start, so its reducers wait for them; nothing of it is heard again.
+        before: ({ method, params }) => {
+          const { executionAttempt } = params as { executionAttempt: number };
+          if (executionAttempt === 1 && method === "runTask") return lost;
+          if (executionAttempt === 2) atNext ??= held();
+        },
+      });
+      try {
+        const accepted = await jobs.submit({ ...job(jobId, wider, { format: "json" }), hashReducers: 2, reducers });
+        assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
+        await until(() => held().length === 2);
+        assert.deepEqual(held(), [`graph:${jobId}:a1:s2`, `graph:${jobId}:a1:s3`]);
+        life.gone = true;
+        await expire();
+        life.gone = false;
+        await jobs.alarm(jobId);
+        await until(async () => (await record()).state !== "running");
+        assert.deepEqual(atNext, []);
+        const { state, executionAttempt, nodeCount } = await record();
+        assert.deepEqual([state, executionAttempt, nodeCount], ["completed", 2, 4]);
+      } finally {
+        loseCalls(new WcolError("retryable", "the coordinator is lost"));
+        await jobs.idle();
+        containers.stop();
+      }
+    });
+  }
+
+  it("are not opened by an attempt that lost the job in its first graph, and the next attempt's answer and timing stand", { timeout: 60_000 }, async () => {
+    const jobId = "later-lost";
+    const { Mortal, record, expire } = mortalCoordinator(jobId);
+    const bucket = jobBucket(source);
+    const get = bucket.get.bind(bucket);
+    const [reading, reread] = [deferred(), deferred()];
+    let held = false;
+    // The first read of the table's rows, in the first attempt's step; its footer is at its end.
+    bucket.get = async (key, options) => {
+      if (!held && key === SOURCE && (options?.range?.offset ?? Infinity) < 1024) {
+        held = true;
+        reading.resolve();
+        await reread.promise;
+      }
+      return get(key, options);
+    };
+    const called = new Set<number>();
+    const jobs = inProcessCluster(bucket, {
+      Coordinator: Mortal,
+      env: { WCOL_JOB_SYNC_MS: "0" },
+      before: ({ method, params }) => {
+        if (method === "runTask") called.add((params as { executionAttempt: number }).executionAttempt);
+      },
+    });
+    const timing = () => {
+      const file = bucket.objects.get(`_jobs/${jobId}/timing.json`);
+      return file && (JSON.parse(new TextDecoder().decode(file)) as { attempt: number; outcome: string });
+    };
+    try {
+      const accepted = await jobs.submit({ ...job(jobId, wider, { format: "json" }), hashReducers: 2 });
+      assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
+      await reading.promise;
+      // Recovery reads the job's graph and descriptor, written beside the first attempt.
+      await until(() => ["graph", "descriptor"].every((kind) => [...bucket.objects.keys()].some((key) => key.startsWith(`_jobs/${jobId}/${kind}-`))));
+      await expire();
+      await jobs.alarm(jobId);
+      await until(async () => (await record()).state !== "running" && timing() !== undefined);
+      const won = await record();
+      assert.deepEqual([won.state, won.executionAttempt, won.failedAttempts], ["completed", 2, 0]);
+      reread.resolve();
+      await jobs.idle();
+      assert.deepEqual([...called], [2]);
+      assert.deepEqual(await record(), won);
+      assert.deepEqual([timing()?.attempt, timing()?.outcome], [2, "ok"]);
+      const rows = jobRows((await jobs.status(jobId)) as JobRecord).map((row) => row.map(Number));
+      assert.deepEqual(rows, await duckRows(wider, [path.join(dir, SOURCE)]));
+    } finally {
+      reread.resolve();
+      await jobs.idle();
+    }
+  });
+
+  it("cost one write of the job's record, and only where a graph uses more of them than the first", { timeout: 60_000 }, async () => {
+    const writes = async (jobId: string, sql: string) => {
+      const { life, Mortal } = mortalCoordinator(jobId);
+      const answer = await inProcessCluster(jobBucket(source), { Coordinator: Mortal }).submit({ ...job(jobId, sql, { format: "json" }), hashReducers: 2 });
+      assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
+      return life.transactions;
+    };
+    // Accepted, running, its nodes, completed.
+    assert.equal(await writes("one-graph", "SELECT k, COUNT(*) AS c FROM t GROUP BY k"), 4);
+    assert.equal(await writes("as-wide", "SELECT COUNT(*) AS c FROM t WHERE v > (SELECT MAX(c) FROM (SELECT k, COUNT(*) AS c FROM t GROUP BY k))"), 4);
+    assert.equal(await writes("wider", wider), 5);
   });
 });

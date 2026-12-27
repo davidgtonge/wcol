@@ -584,7 +584,7 @@ fn numbers_a_unions_operands_in_a_row() {
     assert_eq!(ids, [2, 3, 4]);
 }
 
-/// A constant beside a query's keys is one more key, by its place, unless it is one already.
+/// A constant beside a query's keys is one more key, by its place, unless that is one already.
 #[test]
 fn a_constant_beside_keys_is_a_key() {
     rewrites(
@@ -596,9 +596,13 @@ fn a_constant_beside_keys_is_a_key() {
         "SELECT (SELECT MAX(a) FROM t) AS top, a FROM t GROUP BY 2",
         "SELECT (SELECT MAX(a) FROM t) AS top, a FROM t GROUP BY 2, 1",
     );
+    // Of the table's column `a`, if it has one, else of the constant.
+    rewrites(
+        "SELECT 1 AS a, COUNT(*) AS c FROM t GROUP BY a",
+        "SELECT 1 AS a, COUNT(*) AS c FROM t GROUP BY a, 1",
+    );
     for sql in [
         "SELECT 1, a, COUNT(*) AS c FROM t GROUP BY 1, a ORDER BY c DESC LIMIT 10",
-        "SELECT 'x' AS label, COUNT(*) FROM t GROUP BY label",
         "SELECT 'x' AS label, a FROM t",
     ] {
         rewrites(sql, sql);

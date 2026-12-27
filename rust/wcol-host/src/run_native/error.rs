@@ -9,8 +9,7 @@ use super::run::BadTransition;
 pub enum NativeError {
     /// Not a graph, or one whose edges the ports cannot carry.
     Graph(String),
-    /// The host could not do what the run needs of it: open a source, start a thread,
-    /// remove its spill directory.
+    /// The host could not do what the run needs of it: start a thread.
     Host(String),
     /// A task did not open: its own error, or its host's (a host's is unclassed, a [`ErrorClass::Bug`]).
     Open {
@@ -99,7 +98,13 @@ impl NativeError {
 
 impl From<NativeError> for WcolError {
     fn from(error: NativeError) -> Self {
-        WcolError::new(error.class(), error.to_string())
+        let (class, message) = (error.class(), error.to_string());
+        match error {
+            NativeError::Open { error, .. } | NativeError::Task { error, .. } => {
+                error.saying(message)
+            }
+            _ => WcolError::new(class, message),
+        }
     }
 }
 

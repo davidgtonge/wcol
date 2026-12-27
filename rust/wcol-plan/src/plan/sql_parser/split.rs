@@ -6,8 +6,9 @@
 
 use super::inline::{grouped, has_window};
 use super::lower::same_name;
+use super::unnest::derived;
 use super::walk::children_mut;
-use super::{Expr, Ident, Names, OrderItem, Query, Scope, SelectItem, Source, Written};
+use super::{Expr, Ident, Names, OrderItem, Query, Scope, SelectItem, Written};
 
 /// `query`'s groups, each item without a window and each value a window reads, nested in the row
 /// query that computes its windows, which read them by name: `#g0`, `#g1`... in `names` for each
@@ -65,11 +66,7 @@ pub(super) fn nest<'a>(
         offset: None,
         limit: None,
     };
-    let source = Source::Nested {
-        id: 0,
-        query: Box::new(inner),
-        columns: Vec::new(),
-    };
+    let source = derived(inner);
     Query {
         distinct: query.distinct,
         select: outer,

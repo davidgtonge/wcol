@@ -275,9 +275,7 @@ struct Common {
     /// The groups the output may still take: what a cut to any keeps ([`Cut::Any`]), less those
     /// sent; else no bound.
     owed: usize,
-    /// The group the partitions of one group's pairs fold into, one after another
-    /// ([`spill::Folds`]). Empty unless rows are pairs.
-    folded: Group,
+    folded: Folded,
     ws: Workspace,
     meter: Meter,
 }
@@ -562,6 +560,15 @@ impl Group {
     }
 }
 
+/// The group the partitions of one group's pairs fold into, one after another ([`spill::Fold`]).
+struct Folded {
+    /// Room for it: none unless rows are pairs.
+    group: Group,
+    /// Its key's length, from its first partition until its last ends it; `None` while there is
+    /// no such group.
+    key_len: Option<usize>,
+}
+
 /// A [`Group`]'s key bytes, row words and bytes of each of its arenas.
 fn group_sizes(key: Option<usize>, schema: &Schema) -> (usize, usize, usize) {
     match key {
@@ -654,7 +661,10 @@ impl Reducer {
             resident,
             spills: spill::Spills::default(),
             owed: dims.any.unwrap_or(usize::MAX),
-            folded: Group::new(dims.folded_key, s)?,
+            folded: Folded {
+                group: Group::new(dims.folded_key, s)?,
+                key_len: None,
+            },
             ws,
             meter: Meter::new(),
             setup: Setup {

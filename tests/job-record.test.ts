@@ -5,13 +5,16 @@ import {
   decideRetry,
   failedAttempt,
   publicationTry,
+  readDescriptor,
   type JobResult,
   MAX_ATTEMPTS,
   readJobRecord,
   requireJobRecord,
+  shouldArmAlarm,
 } from "../cloudflare/src/coordinator/record.ts";
 import type { GraphJobContext } from "../cloudflare/src/coordinator/context.ts";
 import { liveSnapshot } from "../cloudflare/src/coordinator/live-status.ts";
+import { publicationOf } from "../cloudflare/src/coordinator/publish.ts";
 import { graphJobStatus } from "../cloudflare/src/coordinator/submit.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
 import { openJob } from "./helpers/job-record.ts";
@@ -213,5 +216,86 @@ describe("a job's transitions", () => {
     assert.deepEqual(decideRetry(publicationTry(openJob()), "retryable"), { kind: "publish" });
     assert.deepEqual(decideRetry(tries, "retryable"), { kind: "exhausted", of: "publication" });
     assert.deepEqual(failedAttempt(tries, "retryable", "R2 unavailable").step, { kind: "exhausted", of: "publication" });
+  });
+});
+
+/** What descriptors held whatever the job's kind, as they were stored before their kinds were types: with a `fingerprint` nothing read. */
+const facts = {
+  fingerprint: "10767100cebf859a59e59e4a10908c3a6b9dff0dbf02da4ed2ae390874ba6151",
+  sources: [{ location: { bucket: "output", key: "t.parquet" }, etag: "v1", size: 6283 }],
+  icebergTables: [],
+  byteCap: 1048576,
+};
+const stepBody = '{"jobId":"steps","sql":"SELECT k FROM t WHERE k IN (SELECT k FROM t WHERE v > 990)"}';
+/** One descriptor of each kind of job, as they were stored then: `rowCap` was 0 where a job had none. */
+const descriptors = {
+  json: { ...facts, rowCap: 1000, kind: "json" },
+  unpinned: { ...facts, sources: [{ location: { url: "https://example.com/t.parquet" }, etag: "", size: 6283 }], rowCap: 1000, kind: "json" },
+  jsonSteps: { ...facts, rowCap: 1000, kind: "json", stepBody },
+  parquet: { ...facts, rowCap: 0, kind: "parquet", bucket: "output", prefix: "out/" },
+  parquetSteps: { ...facts, rowCap: 0, kind: "parquet", bucket: "output", prefix: "out/", stepBody },
+  append: {
+    ...facts,
+    append: {
+      name: { catalog: "main", namespace: ["db"], table: "events" },
+      target: '{"data-path":"s3://warehouse/db/events/data","format-version":2,"location":"s3://warehouse/db/events"}',
+      snapshotId: "2614006462644298421",
+    },
+    rowCap: 0,
+    kind: "parquet",
+    bucket: "output",
+    prefix: "",
+  },
+  icebergTable: { ...facts, icebergTables: ['{"files":3,"schema":{"fields":[],"schema-id":1,"type":"struct"}}'], rowCap: 1000, kind: "json" },
+  model: { ...facts, rowCap: 0, kind: "model", modelName: "m", modelOptions: { numClusters: 2, maxIterations: 3, seed: 42, tolerance: 0.0001 } },
+};
+
+describe("reading a stored job descriptor", () => {
+  it("reads one of each kind as it was written", () => {
+    for (const stored of Object.values(descriptors)) assert.deepEqual(readDescriptor(JSON.stringify(stored)), stored);
+  });
+
+  it("says where each kind of job publishes", () => {
+    const publication = (stored: object) => publicationOf(readDescriptor(JSON.stringify(stored)));
+    assert.deepEqual(publication(descriptors.parquet), { kind: "parquet", bucket: "output", prefix: "out/" });
+    assert.deepEqual(publication(descriptors.append), { kind: "iceberg", append: descriptors.append.append });
+    assert.deepEqual(publication(descriptors.model), { kind: "model", name: "m" });
+    assert.throws(() => publication(descriptors.json), { errorClass: "bug" });
+  });
+
+  it("is a bug where it lacks what its kind promises, or holds it wrong", () => {
+    const wrong: [object, string[]][] = [
+      [descriptors.json, ["sources", "byteCap", "kind", "rowCap"]],
+      [descriptors.parquet, ["bucket", "prefix"]],
+      [descriptors.model, ["modelName", "modelOptions"]],
+    ];
+    const texts = [
+      "",
+      "{",
+      "[]",
+      "null",
+      ...wrong.flatMap(([stored, fields]) => fields.map((field) => JSON.stringify(without(stored, field)))),
+      ...[
+        { ...descriptors.parquet, bucket: "" },
+        { ...descriptors.append, append: without(descriptors.append.append, "snapshotId") },
+        { ...descriptors.append, append: { ...descriptors.append.append, name: { catalog: "lake", table: "t" } } },
+        { ...descriptors.model, modelOptions: { numClusters: 2 } },
+        { ...descriptors.jsonSteps, stepBody: 1 },
+        { ...descriptors.json, sources: [{ location: { bucket: "output" }, etag: "v1", size: 1 }] },
+        { ...descriptors.json, sources: [{ location: { bucket: "output", key: "t.parquet" }, size: 1 }] },
+      ].map((stored) => JSON.stringify(stored)),
+    ];
+    for (const text of texts) assert.throws(() => readDescriptor(text), { errorClass: "bug", message: "job descriptor is invalid" }, text);
+  });
+});
+
+describe("a job without an alarm", () => {
+  it("is stranded only while it goes on and no attempt holds it", () => {
+    const now = 1_000_000;
+    assert.equal(shouldArmAlarm(openJob({ leaseUntil: now + 1 }), null, now), false);
+    assert.equal(shouldArmAlarm(openJob({ state: "accepted", leaseUntil: now - 1 }), null, now), true);
+    assert.equal(shouldArmAlarm(openJob({ leaseUntil: now - 1 }), now + 10, now), false);
+    assert.equal(shouldArmAlarm(completedJob(openJob({ kind: "json" }), results[0]!), null, now), false);
+    assert.equal(shouldArmAlarm(failedAttempt(openJob(), "bug", "broken").record, null, now), false);
   });
 });

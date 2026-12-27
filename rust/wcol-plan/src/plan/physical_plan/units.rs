@@ -27,8 +27,7 @@ pub(super) fn resolve(
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Vec<Unit>, PlaceError> {
-    let table = find_table(metadata, &plan.table)?;
-    let objects = &table.objects;
+    let objects = &metadata.objects;
     let mut ids = BTreeSet::new();
     if let Some(twice) = objects.iter().find(|object| !ids.insert(&object.object_id)) {
         return Err(PlaceError::DuplicateObject(twice.object_id.clone()));
@@ -236,22 +235,6 @@ pub(super) fn row_group_unit(
     })
 }
 
-pub(super) fn find_table<'a>(
-    metadata: &'a ParquetMetadataCatalog,
-    name: &str,
-) -> Result<&'a TableMeta, PlaceError> {
-    let mut found = None;
-    for table in &metadata.tables {
-        if table.table.eq_ignore_ascii_case(name) {
-            if found.is_some() {
-                return Err(PlaceError::DuplicateTable(name.to_string()));
-            }
-            found = Some(table);
-        }
-    }
-    found.ok_or_else(|| PlaceError::UnknownTable(name.to_string()))
-}
-
 pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlaceError> {
     offset.checked_add(length).ok_or(PlaceError::Overflow)
 }
@@ -313,7 +296,7 @@ pub(super) fn object_count(units: &[Unit]) -> usize {
 
 /// Each object gets its own nodes, and its units are split across them ([`object_shares`]); or the
 /// table is split as if it were one object, and a node's units may then be of several.
-pub(super) fn place(units: &mut [Unit], nodes: &[NodeId]) {
+pub(super) fn place(units: &mut [Unit], nodes: usize) {
     units.sort_by(|left, right| {
         left.source
             .cmp(&right.source)
@@ -328,15 +311,15 @@ pub(super) fn place(units: &mut [Unit], nodes: &[NodeId]) {
         }
     }
     let weights: Vec<u64> = units.iter().map(|unit| unit.weight).collect();
-    let runs = match object_shares(&weights, &objects, nodes.len()) {
+    let runs = match object_shares(&weights, &objects, nodes) {
         Some(shares) => objects.into_iter().zip(shares).collect(),
-        None => vec![(0..units.len(), nodes.len())],
+        None => vec![(0..units.len(), nodes)],
     };
     let mut base = 0;
     for (run, share) in runs {
         let slots = assign(&weights[run.clone()], share);
         for (unit, slot) in units[run].iter_mut().zip(slots) {
-            unit.node = nodes[base + slot];
+            unit.node = NodeId((base + slot) as u32);
         }
         base += share;
     }

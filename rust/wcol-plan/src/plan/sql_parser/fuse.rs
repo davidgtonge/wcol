@@ -8,7 +8,7 @@ use super::lower::same_name;
 use super::plan::has_aggregate;
 use super::quantiles::{has_quantile, has_spread};
 use super::walk::{children, visit_mut};
-use super::{AggFn, Expr, Ident, OrderItem, Query, SelectItem, Source, Written};
+use super::{AggFn, Expr, Function, Ident, OrderItem, Query, SelectItem, Source, Written};
 use wcol_predicate::CmpOp;
 
 /// A grouped query of one source, its names unqualified: what fusion combines.
@@ -161,10 +161,7 @@ pub(super) fn fuse<'a>(
     let not_null: Vec<_> = match nulls {
         Nulls::Equal => Vec::new(),
         Nulls::Unmatched => (keys.iter())
-            .map(|key| Expr::IsNull {
-                left: Box::new(key.clone()),
-                negated: true,
-            })
+            .map(|key| Expr::not_null(key.clone()))
             .collect(),
     };
     // A NULL key matches nothing: no group of one holds a row of a part that must match it,
@@ -254,19 +251,14 @@ pub(super) fn conjunction(predicates: Vec<Expr<'_>>) -> Option<Expr<'_>> {
 
 /// `COUNT(CASE WHEN filter THEN 1 END) > 0`: whether a group holds a row `filter` keeps.
 fn present(filter: Expr<'_>) -> Expr<'_> {
-    let count = Expr::Agg {
-        func: AggFn::Count,
-        distinct: false,
-        arg: Box::new(Expr::Case {
+    let count = Expr::aggregate(
+        AggFn::Count,
+        Expr::Case {
             branches: vec![(filter, Expr::Int(1))],
             otherwise: None,
-        }),
-    };
-    Expr::Compare {
-        op: CmpOp::Gt,
-        left: Box::new(count),
-        right: Box::new(Expr::Int(0)),
-    }
+        },
+    );
+    Expr::compare(CmpOp::Gt, count, Expr::Int(0))
 }
 
 /// Each aggregate of `expr` of the rows `filter` keeps: its argument NULL elsewhere, which no
@@ -312,10 +304,11 @@ pub(super) fn null_where_absent(expr: &mut Expr<'_>) -> bool {
         Expr::Agg { func, .. } => !matches!(func, AggFn::Count | AggFn::ApproxDistinct),
         Expr::Binary { left, right, .. } => null_where_absent(left) | null_where_absent(right),
         Expr::Cast { expr, .. } => null_where_absent(expr),
-        Expr::Call { name, args } => {
-            let keeps_null = matches!(&*name.0.to_ascii_lowercase(), "round" | "nullif");
-            keeps_null && args.first_mut().is_some_and(null_where_absent)
-        }
+        Expr::Call {
+            function: Some(Function::Round | Function::NullIf),
+            args,
+            ..
+        } => args.first_mut().is_some_and(null_where_absent),
         _ => false,
     }
 }

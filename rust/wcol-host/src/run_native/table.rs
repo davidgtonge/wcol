@@ -16,7 +16,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use wcol_exec::transport::spill::Grant;
+use wcol_data::error::WcolResult;
+use wcol_exec::transport::spill::{Grant, GrowPlan};
 
 use super::claims::Claims;
 use super::io::Completion;
@@ -30,11 +31,13 @@ pub(super) struct Table<U, T, E> {
     /// theirs may be out, and use their memory until the run's I/O threads have stopped.
     refused: Vec<Taken<U, T>>,
     ready: Vec<usize>,
+    /// The scans the pool had no room for since a task last ended.
+    turned_away: Vec<usize>,
     completions: Vec<VecDeque<Completion>>,
     /// Whether any of a task's `completions` wait, set and cleared with them.
     pending: Arc<[AtomicBool]>,
-    pub claims: Claims,
-    pub pool: Pool,
+    claims: Claims,
+    pool: Pool,
     /// Tasks not ended yet.
     unfinished: usize,
 }
@@ -61,6 +64,7 @@ impl<U, T, E> Table<U, T, E> {
             unfinished: slots.len(),
             slots,
             refused: Vec::new(),
+            turned_away: Vec::new(),
             claims,
             pool,
         }
@@ -105,6 +109,7 @@ impl<U, T, E> Table<U, T, E> {
     pub fn start(&mut self, index: usize) -> Result<Option<Started<U, T>>, BadTransition> {
         let at = self.ready.swap_remove(index);
         if !self.pool.open(at) {
+            self.turned_away.push(at);
             return Ok(None);
         }
         Ok(Some((at, self.slots[at].start()?)))
@@ -154,9 +159,9 @@ impl<U, T, E> Table<U, T, E> {
         let pool = &mut self.pool;
         self.slots[at].ended(|| end(pool.ended(at)))?;
         self.unfinished -= 1;
-        let woken = self.pool.woken();
-        self.ready.extend(&woken);
-        Ok(woken.len() + self.grant_growths()?)
+        let woken = self.turned_away.len();
+        self.ready.append(&mut self.turned_away);
+        Ok(woken + self.grant_growths()?)
     }
 
     /// The completions that wait for task `at`, oldest first.
@@ -187,18 +192,36 @@ impl<U, T, E> Table<U, T, E> {
         }
     }
 
+    /// The next unit for scan `task`, `None` when its group has none left.
+    pub fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
+        self.claims.next(task)
+    }
+
+    /// The pool's answer to task `at`'s growth: `None` for one that waits, and lands for the task
+    /// once memory comes back ([`Pool::grow`]).
+    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Grant> {
+        self.pool.grow(at, plan)
+    }
+
+    /// Task `at` has grown: its temporary bytes go back, and the growths there is then room for
+    /// are granted. How many tasks that put on the ready queue.
+    pub fn grown(&mut self, at: usize) -> Result<usize, BadTransition> {
+        self.pool.grown(at);
+        self.grant_growths()
+    }
+
     /// Grant the waiting growths that memory given back has room for: how many tasks that put
     /// on the ready queue.
-    pub fn grant_growths(&mut self) -> Result<usize, BadTransition> {
+    fn grant_growths(&mut self) -> Result<usize, BadTransition> {
         let granted = self.pool.granted();
         self.answer_growths(granted, Grant::Granted)
     }
 
-    /// Refuse the waiting growths, as no task runs that could give memory back: how many tasks
-    /// that put on the ready queue.
-    pub fn refuse_growths(&mut self) -> Result<usize, BadTransition> {
+    /// Refuse the waiting growths, as no task runs that could give memory back: their scans are
+    /// ready, each to fail.
+    pub fn refuse_growths(&mut self) -> Result<(), BadTransition> {
         let refused = self.pool.refuse_waiting();
-        self.answer_growths(refused, Grant::Refused)
+        self.answer_growths(refused, Grant::Refused).map(drop)
     }
 
     fn answer_growths(&mut self, tasks: Vec<usize>, grant: Grant) -> Result<usize, BadTransition> {

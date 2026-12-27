@@ -85,10 +85,15 @@ pub(super) fn feed_last(session: &mut StreamPoolSession, bytes: &[u8]) {
 
 /// A task that passes its rows on.
 pub(super) fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
+    passing_to(id, sink.then(Vec::new))
+}
+
+/// A task that passes its rows on, to `sink` if it has one.
+pub(super) fn passing_to<W>(id: u32, sink: Option<W>) -> Task<W> {
     let ports = TaskPorts {
         inputs: 1,
         outputs: 1,
-        sink,
+        sink: sink.is_some(),
         tier: 0,
     };
     Task {
@@ -98,7 +103,7 @@ pub(super) fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
         outs: Vec::new(),
         ins: Vec::new(),
         spill: Spill::default(),
-        sink: sink.then(Vec::new),
+        sink,
         measured: Measured::default(),
     }
 }
@@ -112,7 +117,7 @@ fn fed(id: u32, bytes: &[u8]) -> Task<Vec<u8>> {
 }
 
 /// A stream of one row, whole.
-fn one_row() -> Vec<u8> {
+pub(super) fn one_row() -> Vec<u8> {
     row_stream(7..8).concat()
 }
 
@@ -125,7 +130,7 @@ fn chain(mut producer: Task<Vec<u8>>, mut consumer: Task<Vec<u8>>) -> Vec<Slot<V
 }
 
 /// An open task in its slot, as an executor starts with it: queued.
-pub(super) fn parked(task: Task<Vec<u8>>) -> Slot<Vec<u8>> {
+pub(super) fn parked<W>(task: Task<W>) -> Slot<W> {
     Slot::Parked { task, queued: true }
 }
 
@@ -136,23 +141,23 @@ type Executes = fn(Vec<Slot<Vec<u8>>>) -> Result<(), NativeError>;
 fn executors() -> [(&'static str, Executes); 2] {
     [
         ("one thread", |tasks| {
-            let pool = unbounded(tasks.len());
-            single::run(tasks, Claims::new(&[]), pool, &[], Order::Tiers).map(drop)
+            single::run(prepared(tasks, Order::Tiers), &[]).map(drop)
         }),
         ("threads", |tasks| {
-            let pool = unbounded(tasks.len());
-            threads::run(
-                tasks,
-                Claims::new(&[]),
-                pool,
-                &[],
-                Threads::new(3),
-                None,
-                &AtomicBool::new(false),
-            )
-            .map(drop)
+            let going = AtomicBool::new(false);
+            threads::run(prepared(tasks, Threads::new(3)), &[], None, &going).map(drop)
         }),
     ]
+}
+
+/// `tasks` with no claims, whose growths are all granted, to run on `executor`.
+fn prepared<W, E>(tasks: Vec<Slot<W>>, executor: E) -> Prepared<W, E> {
+    Prepared {
+        claims: Claims::new(&[]),
+        pool: unbounded(tasks.len()),
+        tasks,
+        executor,
+    }
 }
 
 /// A pool for `tasks` tasks that grants every growth.
@@ -278,7 +283,7 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
     assert_eq!(late.len(), 1);
     assert!(is_late(table.landed(0, read(3))), "kept while it ends");
     let end = task.end().unwrap();
-    assert!(table.ended(0, |_| end).is_ok());
+    assert!(table.ended(0, end).is_ok());
     assert!(is_late(table.landed(0, read(4))), "kept once ended");
     assert!(table.completions(0).is_empty());
     assert_eq!((table.unfinished(), table.wake(0)), (0, run::Enqueue::No));
@@ -374,16 +379,8 @@ fn a_crossing_edge_carries_its_stream_through_a_transport_outside_the_executor()
     let (events, outside) = outside(2, 8);
     let ended = std::thread::scope(|scope| {
         scope.spawn(move || relay(bell_rx, sending, receiving, events));
-        let pool = unbounded(tasks.len());
-        threads::run(
-            tasks,
-            Claims::new(&[]),
-            pool,
-            &[],
-            Threads::new(2),
-            Some(outside),
-            &AtomicBool::new(false),
-        )
+        let going = AtomicBool::new(false);
+        threads::run(prepared(tasks, Threads::new(2)), &[], Some(outside), &going)
     })
     .unwrap();
     let ended: Vec<_> = ended.0.into_iter().map(|end| (end.id, end.sink)).collect();
@@ -411,16 +408,8 @@ fn a_run_stalls_only_once_its_crossing_ends_are_released() {
                     events.send(Event::Release);
                 }
             });
-            let pool = unbounded(tasks.len());
-            threads::run(
-                tasks,
-                Claims::new(&[]),
-                pool,
-                &[],
-                Threads::new(2),
-                Some(outside),
-                &AtomicBool::new(false),
-            )
+            let going = AtomicBool::new(false);
+            threads::run(prepared(tasks, Threads::new(2)), &[], Some(outside), &going)
         });
         let expected = if fail {
             NativeError::Closed("closed".into())

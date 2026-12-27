@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use wcol_data::catalog::PhysicalType;
 use wcol_predicate::integer::IntPred;
-use wcol_predicate::CompiledPredicate;
-use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
+use wcol_predicate::{CmpOp, ColumnMeta, CompiledPredicate, Literal, Predicate, TextPred};
 
 use crate::encoding::{Encoding, Physical};
 
@@ -72,13 +71,55 @@ impl Listed {
     }
 }
 
+/// An integer predicate, or, `negated`, what it does not pass: a NULL passes neither.
+#[derive(Clone, Debug)]
+pub struct IntTest {
+    pub pred: IntPred,
+    pub negated: bool,
+}
+
+/// The predicates on one column, a conjunction that every page of it evaluates whole, of the type
+/// its values have. Several on one column are its one predicate, as compiling merged them.
+#[derive(Clone, Debug, Default)]
+pub enum ColumnPreds {
+    #[default]
+    None,
+    Ints(Vec<IntTest>),
+    Texts(Vec<TextPred>),
+}
+
+impl ColumnPreds {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Those of `compiled`, all on one column; `None` if one is of another type than the rest, or
+    /// is one no page evaluates ([`evaluates`]).
+    pub fn of(compiled: impl IntoIterator<Item = CompiledPredicate>) -> Option<Self> {
+        let mut preds = Self::None;
+        for pred in compiled {
+            match (&mut preds, pred) {
+                (Self::None, CompiledPredicate::Int { pred, negated }) => {
+                    preds = Self::Ints(vec![IntTest { pred, negated }]);
+                }
+                (Self::Ints(tests), CompiledPredicate::Int { pred, negated }) => {
+                    tests.push(IntTest { pred, negated });
+                }
+                (Self::None, CompiledPredicate::Text(pred)) => preds = Self::Texts(vec![pred]),
+                (Self::Texts(preds), CompiledPredicate::Text(pred)) => preds.push(pred),
+                _ => return None,
+            }
+        }
+        Some(preds)
+    }
+}
+
 /// What a scan does with one planned column, decided once when its filters are compiled: whether
-/// its values are kept for the caller, and the predicates, a conjunction, that every page of it
-/// evaluates whole. Several on one column are its one predicate, as compiling merged them.
+/// its values are kept for the caller, and its predicates.
 #[derive(Clone, Debug)]
 pub struct ColumnPlan {
     pub materialize: bool,
-    pub preds: Vec<CompiledPredicate>,
+    pub preds: ColumnPreds,
 }
 
 impl ColumnPlan {
@@ -86,7 +127,7 @@ impl ColumnPlan {
     pub fn keep() -> Self {
         Self {
             materialize: true,
-            preds: Vec::new(),
+            preds: ColumnPreds::None,
         }
     }
 }
@@ -173,42 +214,36 @@ impl PageKernel {
     /// column's whole predicate; any other page is decoded into the column's values and
     /// evaluated there ([`Self::Materialize`]), so no page leaves a predicate unevaluated.
     pub fn select(physical: Physical, encoding: Encoding, plan: &ColumnPlan) -> Self {
-        let preds = plan.preds.as_slice();
-        let int = |p: &CompiledPredicate| matches!(p, CompiledPredicate::Int { .. });
-        let text = |p: &CompiledPredicate| matches!(p, CompiledPredicate::Text(_));
-        if preds.is_empty() {
-            return Self::Materialize;
-        }
-        match (encoding, physical) {
+        match (encoding, physical, &plan.preds) {
             // Each entry's acceptance is filled from every predicate, then ids update the mask.
-            (Encoding::Dictionary, Physical::Int32 | Physical::Int64 | Physical::Boolean)
-                if preds.iter().all(int) =>
-            {
+            (
+                Encoding::Dictionary,
+                Physical::Int32 | Physical::Int64 | Physical::Boolean,
+                ColumnPreds::Ints(_),
+            )
+            | (Encoding::Dictionary, Physical::ByteArray, ColumnPreds::Texts(_)) => {
                 Self::DictFilter
             }
-            (Encoding::Dictionary, Physical::ByteArray) if preds.iter().all(text) => {
-                Self::DictFilter
-            }
-            (Encoding::Plain, Physical::ByteArray)
-                if !plan.materialize && preds.iter().all(text) =>
-            {
+            (Encoding::Plain, Physical::ByteArray, ColumnPreds::Texts(_)) if !plan.materialize => {
                 Self::PlainBytes
             }
-            (Encoding::Plain, Physical::Int32 | Physical::Int64) if !plan.materialize => {
-                plain_range(preds, physical).unwrap_or(Self::Materialize)
+            (Encoding::Plain, Physical::Int32 | Physical::Int64, ColumnPreds::Ints(tests))
+                if !plan.materialize =>
+            {
+                plain_range(tests, physical).unwrap_or(Self::Materialize)
             }
             _ => Self::Materialize,
         }
     }
 }
 
-/// The PLAIN kernel that evaluates `preds` whole, if one does: a single range, as `=`, `<`, `>=`
+/// The PLAIN kernel that evaluates `tests` whole, if one does: a single range, as `=`, `<`, `>=`
 /// and BETWEEN compile to, and two comparisons of a column merge into.
-fn plain_range(preds: &[CompiledPredicate], physical: Physical) -> Option<PageKernel> {
-    let [CompiledPredicate::Int {
+fn plain_range(tests: &[IntTest], physical: Physical) -> Option<PageKernel> {
+    let [IntTest {
         pred: IntPred::Range { lo, hi },
         negated: false,
-    }] = *preds
+    }] = *tests
     else {
         return None;
     };

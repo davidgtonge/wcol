@@ -172,7 +172,10 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
             }
             check_aggregates(&agg.aggregates).map_err(PlaceError::Aggregates)?;
             let (keys, aggregates) = (agg.group_by.len(), agg.aggregates.len());
-            let kept = agg.keep.is_none_or(|at| (at as usize) < agg.computed.len());
+            let kept = agg
+                .having
+                .truth()
+                .is_none_or(|at| (at as usize) < agg.computed.len());
             if !check_values(&agg.computed, keys, aggregates) || !kept {
                 return Err(PlaceError::Invariant(
                     "a computed value reads no aggregate or key",
@@ -217,7 +220,7 @@ pub(super) fn metadata_answer(
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
     };
-    let kept = !plan.filter.is_empty() || agg.having.is_some();
+    let kept = !plan.filter.is_empty() || agg.having != Having::Every;
     if !agg.group_by.is_empty() || agg.aggregates.is_empty() || kept {
         return Ok(None);
     }
@@ -229,9 +232,8 @@ pub(super) fn metadata_answer(
     }) {
         return Ok(None);
     }
-    let table = find_table(metadata, &plan.table)?;
     let mut rows = 0u64;
-    for object in &table.objects {
+    for object in &metadata.objects {
         let mut seen = BTreeMap::<u32, u64>::new();
         for chunk in &object.chunks {
             seen.entry(chunk.row_group).or_insert(chunk.rows);
@@ -242,10 +244,7 @@ pub(super) fn metadata_answer(
         }
     }
     // A footer's bounds may be a deleted row's.
-    let deletes = table
-        .objects
-        .iter()
-        .any(|object| !object.deleted.is_empty());
+    let deletes = (metadata.objects.iter()).any(|object| !object.deleted.is_empty());
     let rows = i64::try_from(rows).map_err(|_| PlaceError::Overflow)?;
     let mut values = Vec::with_capacity(agg.aggregates.len());
     for aggregate in &agg.aggregates {
@@ -257,7 +256,7 @@ pub(super) fn metadata_answer(
                         .leaf(column)
                         .is_some_and(|leaf| integer(&leaf.physical)) =>
             {
-                match (kind, table_int_range(table, column)) {
+                match (kind, table_int_range(&metadata.objects, column)) {
                     (_, None) => return Ok(None),
                     (AggKind::Min, Some((min, _))) => min,
                     (_, Some((_, max))) => max,
@@ -271,9 +270,8 @@ pub(super) fn metadata_answer(
 }
 
 /// `column`'s integer `(min, max)` over the whole table, when every chunk of it has bounds.
-fn table_int_range(table: &TableMeta, column: u32) -> Option<(i64, i64)> {
-    let mut chunks = table
-        .objects
+fn table_int_range(objects: &[ParquetObject], column: u32) -> Option<(i64, i64)> {
+    let mut chunks = objects
         .iter()
         .flat_map(|object| &object.chunks)
         .filter(|chunk| chunk.column == column)
@@ -327,16 +325,12 @@ fn smallest_groups_first(
     metadata: &ParquetMetadataCatalog,
 ) -> Vec<SortKey> {
     let fetched = limit.and_then(smallest_groups).is_some();
-    let distinct = aggregate
-        .aggregates
-        .iter()
-        .any(|agg| agg.kind == AggKind::CountDistinct);
     let first_int = aggregate
         .group_by
         .first()
         .is_some_and(|&key| (metadata.leaf(key)).is_some_and(|leaf| integer(&leaf.physical)));
-    let having = aggregate.having.is_some() || aggregate.keep.is_some();
-    if !fetched || distinct || having || !first_int {
+    let having = aggregate.having != Having::Every;
+    if !fetched || aggregate.has_distinct() || having || !first_int {
         return Vec::new();
     }
     let ascending = |&key| SortKey {
@@ -407,7 +401,7 @@ fn aggregate_shape(
     let whole = |(keys, _): (HashKeys, u32)| keys == HashKeys::Groups;
     let many =
         |(_, partitions): (HashKeys, u32)| many_groups(group_by, partitions, metadata, rows.source);
-    let writers = match aggregate.keep {
+    let writers = match aggregate.having.truth() {
         _ if config.sink.format().is_none() || ordered(plan) => Writers::One,
         None if exchange(Writers::EachPartition)?.is_none_or(whole) => Writers::EachPartition,
         Some(_) if hash.max_shards > 1 && exchange(Writers::One)?.is_some_and(many) => {

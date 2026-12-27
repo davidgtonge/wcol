@@ -71,12 +71,10 @@ fn scans_of_rows_that_do_not_fit_together_take_turns() {
     assert!(!pool.grant(0, plan(111, 0)));
     // What a scan frees goes to those waiting, the second once both others end.
     pool.ended(1);
-    assert_eq!(pool.woken(), [2, 3]);
     assert!(pool.open(3));
     assert!(!pool.open(2));
     assert!(!pool.grant(0, plan(111, 0)));
     pool.ended(3);
-    assert_eq!(pool.woken(), [2]);
     assert!(pool.open(2));
     // None waits now, so the room left over is for growths: 110 and 210.
     assert!(!pool.grant(0, plan(321, 0)));
@@ -116,15 +114,13 @@ fn a_scan_opens_beside_another_where_one_could_still_grow() {
     assert!((0..3).all(|at| pool.open(at)));
     assert!(!pool.open(3));
     pool.ended(1);
-    assert_eq!(pool.grow(0, plan(60, 50)), Some(true));
+    assert_eq!(pool.grow(0, plan(60, 50)), Some(Grant::Granted));
     pool.grown(0);
     pool.ended(0);
     // One asked for 110, which the fourth leaves room for and the fifth, with 100, does not.
-    assert_eq!(pool.woken(), [3]);
     assert!(pool.open(3));
     assert!(!pool.open(4));
     pool.ended(2);
-    assert_eq!(pool.woken(), [4]);
     assert!(pool.open(4));
 }
 
@@ -134,10 +130,10 @@ fn a_scan_opens_beside_another_where_one_could_still_grow() {
 fn a_growth_of_a_scan_of_rows_waits_for_room() {
     // The least that holds every scan at once, and 166 to grow in.
     let mut pool = Pool::new(1_326, 0, rows_graph()).unwrap();
-    assert_eq!(pool.grow(1, plan(92, 50)), Some(true));
+    assert_eq!(pool.grow(1, plan(92, 50)), Some(Grant::Granted));
     assert_eq!(pool.grow(2, plan(40, 20)), None);
     assert_eq!(pool.grow(3, plan(90, 0)), None);
-    assert_eq!(pool.grow(0, plan(40, 0)), Some(false));
+    assert_eq!(pool.grow(0, plan(40, 0)), Some(Grant::Refused));
     assert!(pool.granted().is_empty());
     // The first has moved what it held, which leaves 74, and then ends.
     pool.grown(1);
@@ -168,8 +164,8 @@ fn a_growth_of_a_scan_beside_a_join_waits_for_another_scan_to_end() {
     };
     let mut pool = Pool::new(160, 0, vec![floor(20, 0), scan, scan, scan]).unwrap();
     // The join asks for more than the 20 free.
-    assert_eq!(pool.grow(0, rows), Some(false));
-    assert_eq!(pool.grow(1, plan(15, 0)), Some(true));
+    assert_eq!(pool.grow(0, rows), Some(Grant::Refused));
+    assert_eq!(pool.grow(1, plan(15, 0)), Some(Grant::Granted));
     assert_eq!(pool.grow(2, plan(15, 0)), None);
     assert_eq!(pool.grow(3, plan(200, 0)), None);
     assert!(pool.granted().is_empty());
@@ -187,15 +183,14 @@ fn a_growth_of_a_scan_beside_a_join_waits_for_another_scan_to_end() {
 fn a_scan_grows_into_the_room_no_other_opened_in() {
     let mut pool = Pool::new(880, 0, rows_graph()).unwrap();
     assert!(pool.open(1));
-    assert_eq!(pool.grow(0, plan(111, 0)), Some(false));
+    assert_eq!(pool.grow(0, plan(111, 0)), Some(Grant::Refused));
     // 110 are free, and of the 310 left for turns it has 60.
-    assert_eq!(pool.grow(1, plan(50, 120)), Some(true));
+    assert_eq!(pool.grow(1, plan(50, 120)), Some(Grant::Granted));
     assert!(!pool.open(3));
     pool.grown(1);
     pool.ended(1);
-    assert_eq!(pool.woken(), [3]);
     assert!(pool.open(3));
-    assert_eq!(pool.grow(3, plan(390, 0)), Some(true));
+    assert_eq!(pool.grow(3, plan(390, 0)), Some(Grant::Granted));
     assert_eq!(pool.ended(3), 690);
     assert!(pool.open(2));
     assert_eq!(pool.memory().peak, 880);
@@ -206,6 +201,23 @@ fn a_scan_grows_into_the_room_no_other_opened_in() {
     assert_eq!(pool.grow(1, plan(641, 0)), None);
     assert!(!pool.open(3));
     assert_eq!(pool.refuse_waiting(), [1]);
+}
+
+/// Once the last scan has opened, no scan needs the room for turns: what a growth had of it goes
+/// back to what any task may grow into.
+#[test]
+fn what_a_growth_borrowed_is_any_tasks_once_every_scan_has_opened() {
+    // 903 for turns and 137 free, and then 103 for turns.
+    let mut pool = Pool::new(1_100, 0, rows_graph()).unwrap();
+    assert!(pool.open(1) && pool.open(2));
+    // The first scan has 3 of the room for turns. The second leaves 350 there, 300 of which
+    // the last takes.
+    assert_eq!(pool.grow(1, plan(0, 140)), Some(Grant::Granted));
+    pool.ended(2);
+    assert!(pool.open(3));
+    pool.grown(1);
+    assert_eq!(pool.grow(0, plan(291, 0)), Some(Grant::Refused));
+    assert_eq!(pool.grow(0, plan(290, 0)), Some(Grant::Granted));
 }
 
 /// Rows that would spill leave what the scans may ask for, up to half of what was free, until
@@ -293,9 +305,9 @@ fn scans_of_rows_are_refused_only_if_one_does_not_fit_alone() {
 #[test]
 fn a_growth_is_granted_whole_or_refused() {
     let mut pool = Pool::new(100, 0, vec![floor(70, 0)]).unwrap();
-    assert_eq!(pool.grow(0, plan(20, 11)), Some(false));
-    assert_eq!(pool.grow(0, plan(20, 10)), Some(true));
-    assert_eq!(pool.grow(0, plan(1, 0)), Some(false));
+    assert_eq!(pool.grow(0, plan(20, 11)), Some(Grant::Refused));
+    assert_eq!(pool.grow(0, plan(20, 10)), Some(Grant::Granted));
+    assert_eq!(pool.grow(0, plan(1, 0)), Some(Grant::Refused));
     let memory = pool.memory();
     assert_eq!((memory.grants, memory.refusals), (1, 2));
     assert_eq!((memory.granted_bytes, memory.peak), (20, 100));
@@ -323,10 +335,9 @@ fn temporary_bytes_go_back_once_grown_and_extra_ones_when_the_task_ends() {
 
 /// What the pool holds for a task between its calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in super::super) struct Turn {
-    /// Its floor is not reserved yet, and it has found no room.
+pub(in super::super) struct Standing {
+    /// Its floor is not reserved yet.
     waits: bool,
-    refused: bool,
     /// Its growth waits for room, or is granted and its temporary bytes held.
     growth: bool,
     temporary: bool,
@@ -334,27 +345,25 @@ pub(in super::super) struct Turn {
     extra: bool,
 }
 
-impl Turn {
-    /// Every one the pool may hold for a task, of the 32 that can be written: one that has no
-    /// floor cannot grow, only one waiting to open is refused, and a growth waits or is granted,
-    /// its temporary bytes with its extra ones.
-    pub(in super::super) fn legal() -> HashSet<Turn> {
-        let of = |[waits, refused, growth, temporary, extra]: [bool; 5]| Turn {
+impl Standing {
+    /// Every one the pool may hold for a task, of the 16 that can be written: one that has no
+    /// floor cannot grow, and a growth waits or is granted, its temporary bytes with its extra
+    /// ones.
+    pub(in super::super) fn legal() -> HashSet<Standing> {
+        let of = |[waits, growth, temporary, extra]: [bool; 4]| Standing {
             waits,
-            refused,
             growth,
             temporary,
             extra,
         };
         let (no, yes) = (false, true);
         HashSet::from([
-            of([no, no, no, no, no]),
-            of([yes, no, no, no, no]),
-            of([yes, yes, no, no, no]),
-            of([no, no, yes, no, no]),
-            of([no, no, no, yes, yes]),
-            of([no, no, no, no, yes]),
-            of([no, no, yes, no, yes]),
+            of([yes, no, no, no]),
+            of([no, no, no, no]),
+            of([no, yes, no, no]),
+            of([no, no, yes, yes]),
+            of([no, no, no, yes]),
+            of([no, yes, no, yes]),
         ])
     }
 }
@@ -364,7 +373,6 @@ impl Turn {
 pub(in super::super) struct PoolKey {
     /// `free`, `turns`, `lent` and `scan_asked`.
     bytes: [u64; 4],
-    refused: Vec<usize>,
     growths: Vec<usize>,
     tasks: Vec<(bool, u64, u64)>,
 }
@@ -373,7 +381,6 @@ impl Pool {
     pub(in super::super) fn key(&self) -> PoolKey {
         PoolKey {
             bytes: [self.free, self.turns, self.lent, self.scan_asked],
-            refused: self.refused.clone(),
             growths: self.growths.iter().map(|&(at, _)| at).collect(),
             tasks: (self.tasks.iter())
                 .map(|held| (held.waits, held.extra, held.temporary))
@@ -381,10 +388,9 @@ impl Pool {
         }
     }
 
-    pub(in super::super) fn turn(&self, at: usize) -> Turn {
-        Turn {
+    pub(in super::super) fn standing(&self, at: usize) -> Standing {
+        Standing {
             waits: self.tasks[at].waits,
-            refused: self.refused.contains(&at),
             growth: self.growths.iter().any(|&(of, _)| of == at),
             temporary: self.tasks[at].temporary > 0,
             extra: self.tasks[at].extra > 0,
@@ -425,7 +431,7 @@ fn reducer(group_by: u32, target: SpillTarget) -> HashReducerProgram {
         cut: wcol_aggregate::Cut::None,
         ties: Vec::new(),
         having: None,
-        spill: Some((target, 0)),
+        spill: (target, 0),
         emit_aggregates: None,
     }
 }

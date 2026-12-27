@@ -174,7 +174,7 @@ test('a file written to while a query reads it fails the query', async () => {
         first = false;
       }
     };
-    await assert.rejects(read(), { code: 'WCOL_RETRYABLE', message: /written to while/ });
+    await assert.rejects(read(), { code: 'WCOL_RETRYABLE', message: /it changed while a query read it/ });
   }
   await db.close();
 });

@@ -45,7 +45,7 @@ pub(super) fn hash_reducer(reducer: HashReducerProgram) -> Result<HashReducerPro
 /// The program of the reducer of `partition`.
 pub(super) fn hash_reducer_program(reducer: &HashReducerProgram, partition: u32) -> TaskProgram {
     TaskProgram::Reducer(HashReducerProgram {
-        spill: reducer.spill.map(|(target, _)| (target, partition)),
+        spill: (reducer.spill.0, partition),
         ..reducer.clone()
     })
 }
@@ -86,7 +86,7 @@ impl Kept {
     /// the top by count, the least by key when group keys alone order them, or any when nothing
     /// orders them. No reducer may rank what HAVING has yet to drop.
     fn of(keys: HashKeys, merge: &Merge, whole: bool) -> Self {
-        let having = merge.aggregate.bound();
+        let having = merge.aggregate.having.bound();
         let (cut, ties) = match rank_count_aggregate(keys, merge) {
             Some((aggregate, ties)) if whole || having.is_none() => {
                 (Cut::Rank(aggregate as usize), ties)
@@ -259,6 +259,9 @@ impl HashGraph<'_> {
         emit_aggregates: Option<Vec<AggExpr>>,
     ) -> Result<HashReducerProgram, Refusal> {
         let hash = &self.config.hash_aggregate;
+        if !hash.group_spill_enabled {
+            return Err(Refusal::GroupsMayNotSpill);
+        }
         let limit = self.merge.limit;
         let (skip, fetch) = limit.map_or((0, None), |limit| (limit.skip, limit.fetch));
         // Each task's program takes its own partition ([`hash_reducer_program`]).
@@ -273,7 +276,7 @@ impl HashGraph<'_> {
             cut: kept.cut,
             ties: kept.ties,
             having: kept.having,
-            spill: (hash.group_spill_enabled).then(|| (reducer_target(hash), unplaced)),
+            spill: (reducer_target(hash), unplaced),
             emit_aggregates,
         })
     }
@@ -350,7 +353,7 @@ impl HashGraph<'_> {
         let input = FinaliseInput::Merge {
             spill_target: reducer_target(&self.config.hash_aggregate),
             partition: self.layout.reducers(),
-            having: (self.merge.aggregate.bound()).filter(|_| !self.layout.whole),
+            having: (self.merge.aggregate.having.bound()).filter(|_| !self.layout.whole),
         };
         let program = self.finaliser(outputs, input, steps)?;
         let root = ExecutionTask::fed_by_edges(tasks.len() as u32, SlotId::Coordinator, program);
@@ -367,26 +370,20 @@ impl HashGraph<'_> {
 /// aggregate nothing that orders or keeps them. Not of a COUNT(DISTINCT), whose groups a reducer
 /// folds from pairs only as it outputs them.
 pub(super) fn unordered_limit(merge: &Merge) -> bool {
-    let distinct = merge
-        .aggregate
-        .aggregates
-        .iter()
-        .any(|agg| agg.kind == AggKind::CountDistinct);
+    let truth = merge.aggregate.having.truth();
+    let distinct = merge.aggregate.has_distinct();
     let limit = merge.limit.is_some_and(|limit| limit.fetch.is_some());
-    merge.sort.is_empty() && merge.aggregate.keep.is_none() && !distinct && limit
+    merge.sort.is_empty() && truth.is_none() && !distinct && limit
 }
 
 /// The group-by positions a LIMIT orders groups by when its ORDER BY names group keys alone,
 /// each ascending with NULLs last ([`tie_parts`]): a reducer of whole groups keeps the least by
 /// them. None with a COUNT(DISTINCT), whose pairs no cut takes, or a HAVING no reducer runs.
 pub(super) fn key_order(merge: &Merge) -> Option<Vec<u32>> {
-    let distinct = merge
-        .aggregate
-        .aggregates
-        .iter()
-        .any(|agg| agg.kind == AggKind::CountDistinct);
+    let truth = merge.aggregate.having.truth();
+    let distinct = merge.aggregate.has_distinct();
     let limit = merge.limit.is_some_and(|limit| limit.fetch.is_some());
-    if merge.sort.is_empty() || merge.aggregate.keep.is_some() || distinct || !limit {
+    if merge.sort.is_empty() || truth.is_some() || distinct || !limit {
         return None;
     }
     tie_parts(&merge.sort, &merge.aggregate.group_by)
@@ -399,7 +396,7 @@ pub(super) fn key_order(merge: &Merge) -> Option<Vec<u32>> {
 /// keys, no `COUNT(DISTINCT)` hiding in the same aggregate, and no HAVING but a count's bound,
 /// which a reducer runs before it ranks. Anything else still emits every group.
 pub(super) fn rank_count_aggregate(keys: HashKeys, merge: &Merge) -> Option<(u32, Vec<u32>)> {
-    if merge.aggregate.keep.is_some() {
+    if merge.aggregate.having.truth().is_some() {
         return None;
     }
     let group_by = merge.aggregate.group_by.as_slice();
@@ -414,11 +411,8 @@ pub(super) fn rank_count_aggregate(keys: HashKeys, merge: &Merge) -> Option<(u32
         return None;
     };
     let aggregates = &merge.aggregate.aggregates;
-    let distinct = aggregates
-        .iter()
-        .any(|agg| agg.kind == AggKind::CountDistinct);
     let agg = aggregates.get(index as usize)?;
-    let rankable = if distinct {
+    let rankable = if merge.aggregate.has_distinct() {
         groups_whole && agg.kind == AggKind::CountDistinct
     } else {
         matches!(agg.kind, AggKind::Count | AggKind::CountStar)

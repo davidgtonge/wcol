@@ -45,7 +45,7 @@ impl Need {
 /// for another input, which is only counted ([`count`]). The input is matched once for all the
 /// runs, as [`by_width!`] matches a width once for all the rows.
 // Not inlined: inlined into `Columns::update`, the folds ran about 10% slower on Apple silicon
-// (Q2's scan update on full hits), though they executed fewer instructions.
+// (Q2's scan update on full hits, 2026-12-17), though they executed fewer instructions.
 #[inline(never)]
 pub(crate) fn fold(
     input: Input,
@@ -92,6 +92,8 @@ fn fold_runs(runs: Runs, folds: &mut [(usize, Ints)], fold: impl Fn(Range<usize>
 /// Add each of `runs`' count of kept rows, those `input` has a value for, to its group's of
 /// `counts`, in one pass: an input only COUNTs read folds nothing else. `Overflow` past
 /// [`MAX_COUNT`], that run's group unchanged and the runs before it counted.
+// Not inlined, as [`fold`]: inlined, a GROUP BY that counts took up to 0.62% more instructions
+// (Q32 with shared streams, and Q31 0.55%, on arm64, 2026-12-27).
 #[inline(never)]
 pub(crate) fn count(input: Input, runs: Runs, counts: &mut [u64]) -> Result<(), AggError> {
     let present = input.present();

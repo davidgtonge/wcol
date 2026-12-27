@@ -9,8 +9,8 @@ use compact_parquet_thrift::parquet::scan_footer;
 use wcol_parquet::encoding::Encoding;
 use wcol_parquet::footer::{self, PageRanges};
 use wcol_parquet::footer_plan::{self, leaf_byte_bounds, plan_footer, LeafByteBounds};
-use wcol_parquet::page;
-use wcol_parquet::page::Kind;
+use wcol_parquet::internals::page;
+use wcol_parquet::internals::page::Kind;
 
 fn files() -> Vec<PathBuf> {
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

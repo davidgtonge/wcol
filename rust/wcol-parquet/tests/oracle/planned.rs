@@ -8,7 +8,7 @@ use wcol_parquet::codec::Codec;
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer::metadata_range;
 use wcol_parquet::footer_plan::{plan_footer, Chunk, Plan};
-use wcol_parquet::page::ColumnType;
+use wcol_parquet::internals::page::ColumnType;
 
 /// A Parquet file in memory with its footer plan.
 pub struct File {

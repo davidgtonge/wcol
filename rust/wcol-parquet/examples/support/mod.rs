@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use wcol_parquet::encoding::Encoding;
 use wcol_parquet::footer;
 use wcol_parquet::footer::Footer;
-use wcol_parquet::page;
-use wcol_parquet::page::Kind;
+use wcol_parquet::internals::page;
+use wcol_parquet::internals::page::Kind;
 use wcol_parquet::{footer_budgets, Action, Batch, Config, Error, Event};
 
 /// Rows per batch, as the baseline reads them.

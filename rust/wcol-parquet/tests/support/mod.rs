@@ -33,7 +33,7 @@ use std::time::Duration;
 use compact_parquet_thrift::{SliceSink, Writer};
 use wcol_parquet::codec::Codec;
 use wcol_parquet::encoding::Physical;
-use wcol_parquet::page::ColumnType;
+use wcol_parquet::internals::page::ColumnType;
 
 pub struct Rng(pub u64);
 

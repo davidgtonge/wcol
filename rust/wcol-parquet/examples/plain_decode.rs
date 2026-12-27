@@ -17,8 +17,8 @@ use std::time::Instant;
 use wcol_parquet::codec::Decompressor;
 use wcol_parquet::encoding;
 use wcol_parquet::encoding::Physical;
-use wcol_parquet::page;
-use wcol_parquet::page::Kind;
+use wcol_parquet::internals::page;
+use wcol_parquet::internals::page::Kind;
 
 fn main() {
     let path = std::env::args()

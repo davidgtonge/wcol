@@ -20,9 +20,9 @@ use oracle::{planned, Column, Values};
 use support::{compress, uleb, v1_header, v1_header_with, v2_header, v2_header_with, Rng};
 use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::encoding::{Encoding, Physical};
-use wcol_parquet::levels::Hybrid;
-use wcol_parquet::page;
-use wcol_parquet::page::{ColumnType, DataPage, Kind, Out};
+use wcol_parquet::internals::levels::Hybrid;
+use wcol_parquet::internals::page;
+use wcol_parquet::internals::page::{ColumnType, DataPage, Kind, Out};
 
 /// A column's decoded values, in the oracle's form: integers widened to `i64`, floats to
 /// `f64`, byte arrays as offsets and bytes. A NULL row is zero, or empty.

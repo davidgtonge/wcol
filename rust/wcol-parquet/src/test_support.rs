@@ -1,6 +1,6 @@
-//! For the tests of the crates that plan and scan files: a file's footer plan, read from disk.
-//! Behind the `test-support` feature, as this crate is sans-I/O and a host reads its own
-//! footers.
+//! For tests, behind the `test-support` feature: a file's footer plan, read from disk, for the
+//! crates that plan and scan files, as this one is sans-I/O and a host reads its own footers; and
+//! this crate's inner modules, for its own.
 
 use std::error::Error;
 use std::fs::File;
@@ -9,6 +9,25 @@ use std::path::Path;
 
 use crate::footer::metadata_range;
 use crate::footer_plan::{plan_footer, Plan};
+
+/// Modules this crate keeps to itself, which its own tests and examples read by themselves.
+pub mod internals {
+    pub mod delta {
+        pub use crate::delta::*;
+    }
+    pub mod levels {
+        pub use crate::levels::*;
+    }
+    pub mod page {
+        pub use crate::page::*;
+    }
+    pub mod predicate {
+        pub use crate::predicate::*;
+    }
+    pub mod selection {
+        pub use crate::selection::*;
+    }
+}
 
 /// A file's footer plan, and the file.
 pub fn open_plan(path: &Path) -> Result<(File, Plan), Box<dyn Error>> {

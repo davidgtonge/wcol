@@ -19,8 +19,8 @@ use wcol_data::catalog::PhysicalType;
 
 use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::encoding::{Encoding, Physical};
-use wcol_parquet::page;
-use wcol_parquet::page::{ColumnType, DataPage, Kind, Out};
+use wcol_parquet::internals::page;
+use wcol_parquet::internals::page::{ColumnType, DataPage, Kind, Out};
 
 const ROWS: usize = 32_768;
 const RUNS: usize = 3;

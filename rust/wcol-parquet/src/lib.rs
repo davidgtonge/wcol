@@ -20,7 +20,7 @@ pub mod clock;
 pub mod codec;
 pub mod column;
 mod counters;
-pub mod delta;
+mod delta;
 // Public for the inliner, not for callers: private, its kernels are inlined into
 // `ChunkReader::fill` before their own loops are, and a PLAIN byte-array LIKE runs 8 more
 // instructions a row (Q20 and Q23, +1.3% and +0.3%).
@@ -29,12 +29,12 @@ pub mod encoding;
 pub mod footer;
 pub mod footer_plan;
 mod fusion;
-pub mod levels;
-pub mod page;
-pub mod predicate;
+mod levels;
+mod page;
+mod predicate;
 mod scanner;
 pub mod schedule;
-pub mod selection;
+mod selection;
 #[cfg(feature = "test-support")]
 mod test_support;
 #[cfg(test)]
@@ -66,7 +66,7 @@ pub use fusion::{
 };
 pub use scanner::Scanner;
 #[cfg(feature = "test-support")]
-pub use test_support::open_plan;
+pub use test_support::{internals, open_plan};
 pub use writer::{sink_columns, FileFooter, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 /// What a scan decodes, and the memory it may use. [`bytes_for`] is the sum.

@@ -52,7 +52,7 @@ native = ["csv", "zstd", "dep:mimalloc", "wcol-host/native"]
 remote = ["native", "dep:wcol-remote"]
 # `CREATE MODEL`'s k-means, which the native binaries leave out; the tests turn it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
-# Iceberg tables in a job, which no native host reads yet; the tests turn it on.
+# Iceberg tables in a job: `wcol-server` reads them, the `wcol` command does not; the tests turn it on.
 iceberg = ["wcol-plan/iceberg"]
 # What tests run a graph with and no program does: a source held in memory (`Source::Memory`) and
 # I/O that answers late (`Threads::io_jitter`).

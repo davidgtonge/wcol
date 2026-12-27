@@ -35,7 +35,7 @@ use crate::grow::{answered, ask, give_back, refit};
 use crate::receive::{input_stream, receive, Received};
 use crate::spill::{Fold, Parts, Rebuild, Rebuilt, Spills, Split, Target};
 use crate::stream::{self, HEADER_BYTES};
-use crate::table::{Find, GroupTable, TableRows};
+use crate::table::{GroupTable, TableRows};
 use crate::{
     bypass, frame, spill, Action, At, Charge, Common, Error, Event, Folded, Input, Last, Meter, Op,
     OutputFrame, Partial, Phase, RebuildWait, Receiving, Reducer, Room, Source, Spill, SpillWait,
@@ -282,7 +282,7 @@ fn receiving(c: &mut Common, from: &mut Receiving, mut room: Room) -> Result<Opt
                 return Ok(None);
             }
             (Room::Spill(widen), &At::Applying(frame)) => {
-                let intake = from.intake;
+                let intake = bypass::next(from.intake, bypass::RECEIVING);
                 let then = Then::Receive {
                     frame,
                     intake,
@@ -387,7 +387,6 @@ fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error
             }
         },
         Parts::Unwritten(_) => output(c),
-        Parts::Written(target) if c.resident.table.is_empty() => split(c, target),
         Parts::Written(_) => start_spill(c, parts, Then::Finish),
     }
 }
@@ -413,7 +412,7 @@ fn write(c: &mut Common, spill: &mut Spill) -> Result<Option<SpillWait>, Error> 
 /// `spill`'s run is sealed, so its groups are the partitions': go on as `then`.
 fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
     let (table, stats) = (&mut c.resident.table, &mut c.meter.stats.spill);
-    spill::commit(spill, &mut c.spills, table, stats);
+    spill::commit(spill, &mut c.spills, table, then.find(), stats)?;
     // Only the receiving reducer's first spill gives anything back: from it on, a receiving
     // table grows no further than `most_held` (`receiving_room`).
     if let Then::Receive { .. } = then {
@@ -422,23 +421,17 @@ fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
     if let Some(w) = then.widen() {
         refit(&c.setup, &mut c.resident, &mut c.meter, w)?;
     }
-    let (table, target) = (&mut c.resident.table, spill.target);
-    let parts = Parts::Written(target);
     match *then {
         Then::Receive { frame, intake, .. } => {
-            let (at, intake) = (At::Applying(frame), bypass::next(intake, bypass::RECEIVING));
-            table.set_find(intake.find());
+            let at = At::Applying(frame);
             Ok(Phase::Receiving(Receiving { at, intake }))
         }
         Then::Rebuild { of, .. } => Ok(Phase::Rebuilding {
             of,
-            parts,
+            parts: Parts::Written(spill.target),
             wait: None,
         }),
-        Then::Refold { .. } | Then::Finish => {
-            table.set_find(Find::ByKey);
-            split(c, target)
-        }
+        Then::Refold { .. } | Then::Finish => split(c, spill.target),
     }
 }
 

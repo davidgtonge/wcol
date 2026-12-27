@@ -21,6 +21,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use crate::export::Progress;
 use crate::query::{Limits, Query, Table, Tables};
 use args::{about, parse_args, takes, Args, Takes};
+pub use args::{parse_source, parse_types};
 use ending::{begin, within};
 use wcol_host::alloc_track;
 use wcol_host::file_at::storage_failed;

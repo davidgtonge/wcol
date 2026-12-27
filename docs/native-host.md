@@ -1219,11 +1219,11 @@ implemented and tested (6 without local files); 7 is the floor check without gra
    - **The harness** (built 2026-12-06): `npm run bench:native -- <file>`.
      - `native_bench`, beside `query_bench`, plans each query on the v2 host, holds the
        file in memory, and runs `run_native` in tier order. It reports each run's time,
-       spilled bytes, and the split: opening the sessions, steps by task kind, the host's
-       copies on edges, and the rest. Peak engine memory (live heap above the run's start, by
-       `alloc_track`) and allocations come from one run of the query before the timed ones;
-       the timed runs count nothing, since counting costs each allocation about a microsecond
-       on ten threads at once.
+       spilled bytes, and the split: opening the sessions, the tasks' passes by kind, the
+       host's copies on their edges included, and the rest. Peak engine memory (live heap above
+       the run's start, by `alloc_track`) and allocations come from one run of the query before
+       the timed ones; the timed runs count nothing, since counting costs each allocation about
+       a microsecond on ten threads at once.
      - `scripts/native-bench.ts` checks each answer against DuckDB by the ladder's oracle rules
        (`clickbench-oracle.ts`), and times only answers that match. DuckDB (node API) runs the
        query with `SET threads = 1` and a `memory_limit`, reading the same file.

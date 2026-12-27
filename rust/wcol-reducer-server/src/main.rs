@@ -22,16 +22,15 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::unwrap_used)]
 
-mod http;
 mod protocol;
 
 use std::io::{self, Read, Write};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use http::{Reply, Request};
 use protocol::{
     failure_code, route, status_line, take_port, PortState, Refused, Report, Route, StartError,
     Status, MAX_PROGRAM_BYTES,
@@ -42,6 +41,7 @@ use wcol_host::run_native::{
     alone, outside, run_threads, Crossing, Event, Events, Here, Item, NativeError, NativeRun,
     Receiving, Ring, Sending, Threads,
 };
+use wcol_http::{Connections, Reply, Request};
 
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
@@ -54,10 +54,16 @@ const THREADS: Threads = Threads {
     ..Threads::new(1)
 };
 
-/// The most connections served at once, each on a thread: one for each input port a reducer may
-/// have and one for its output, and as many again for the host's `/status` and `/progress`
-/// polls and for an edge sent again while its first connection is still closing.
-const MAX_CONNECTIONS: usize = 2 * (MAX_STREAM_INPUT_PORTS + 1);
+/// One for each input port a reducer may have and one for its output, and as many again for the
+/// host's `/status` and `/progress` polls and for an edge sent again while its first connection
+/// is still closing. An edge may give nothing for as long as its scan takes.
+const CONNECTIONS: Connections = Connections {
+    most: 2 * (MAX_STREAM_INPUT_PORTS + 1),
+    idle: None,
+    request: None,
+    reply: None,
+    left: u64::MAX,
+};
 
 /// The reducer's task, alone in the process: the index the executor knows it by.
 const TASK: usize = 0;
@@ -157,12 +163,10 @@ impl State {
 fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let state = Arc::new(State::new());
-    http::serve(
-        &format!("0.0.0.0:{port}"),
-        MAX_CONNECTIONS,
-        move |request| handle(&state, request),
-    )
-    .expect("serve reducer port");
+    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).expect("bind reducer port");
+    wcol_http::serve(&listener, CONNECTIONS, move |request| {
+        handle(&state, request)
+    });
 }
 
 fn handle(state: &Arc<State>, request: Request<'_>) -> Reply {
@@ -272,11 +276,7 @@ fn report(run: &NativeRun<io::Sink>) -> Report {
         spilled_bytes: run.spilled_bytes,
         input_bytes: run.task_input_bytes.iter().sum(),
         input_copied: run.pipeline.input_copy_bytes,
-        step_ms: run
-            .step_time
-            .iter()
-            .sum::<std::time::Duration>()
-            .as_millis(),
+        run_ms: run.run_time.iter().sum::<std::time::Duration>().as_millis(),
         cpu_ms: usage.cpu.as_millis(),
         peak_rss_kib: usage.resident_peak / 1024,
     }

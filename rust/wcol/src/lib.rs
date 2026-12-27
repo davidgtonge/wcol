@@ -24,7 +24,7 @@ pub mod native_job;
 pub mod package;
 pub mod query;
 #[cfg(feature = "remote")]
-mod remote;
+pub mod remote;
 
 // Other crates' types that this crate's own functions take and give, so that their caller can name
 // them, and make or read their values. Everything else is for its own crate to name.

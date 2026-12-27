@@ -19,7 +19,7 @@ pub struct PipelineStats {
     pub reduce: ReduceStats,
     /// Reducer `NeedInput` polls that found no full slot.
     pub reduce_wait_polls: u64,
-    /// Nanoseconds of those empty polls, included in the reducer's `step_time`.
+    /// Nanoseconds of those empty polls, included in the reducer's `run_time`.
     pub reduce_wait_ns: u64,
     /// Nanoseconds lending full input slots to the reducer, and taking them back.
     pub reduce_input_ns: u64,

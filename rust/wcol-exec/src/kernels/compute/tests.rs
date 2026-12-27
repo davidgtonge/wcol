@@ -84,7 +84,16 @@ impl Computing {
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
     ) -> WcolResult<()> {
-        (0..self.ends.len()).try_for_each(|stage| self.fill_stage(stage, batch, selected))
+        (0..self.ends.len()).try_for_each(|stage| self.fill_stage(stage, batch, selected).map(drop))
+    }
+
+    /// `f` of `batch` with the columns last filled.
+    pub(super) fn with<T>(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
+    ) -> WcolResult<T> {
+        self.again(batch)?.with(f)
     }
 }
 
@@ -644,11 +653,21 @@ fn a_column_is_computed_after_the_filters_that_do_not_test_it() {
         columns: &columns,
     };
     let mut computing = Computing::staged(&exprs, &[&first], &[], |id| id < 3, limits(2)).unwrap();
-    computing.fill_stage(0, &batch, None).unwrap();
-    let tested = computing.with_stage(0, &batch, |lent| Ok(ints(&lent.columns[4])));
+    assert!(computing.again(&batch).is_err(), "none is filled");
+    let tested = computing.fill_stage(0, &batch, None).unwrap();
+    let tested = tested.with(|lent| Ok(ints(&lent.columns[4])));
     assert_eq!(tested.unwrap(), [Some(2), Some(4)]);
+    assert!(computing.again(&batch).is_err(), "the last stage is not");
     assert!(computing.fill_stage(1, &batch, None).is_err());
-    computing.fill_stage(1, &batch, Some(&[0b10])).unwrap();
-    let rest = computing.with(&batch, |lent| Ok(ints(&lent.columns[6])));
+    assert!(computing.again(&batch).is_err(), "it failed");
+    let rest = computing.fill_last(&batch, Some(&[0b10])).unwrap();
+    let rest = rest.with(|lent| Ok(ints(&lent.columns[6])));
     assert_eq!(rest.unwrap()[1], Some(4));
+    let again = computing.with(&batch, |lent| Ok(ints(&lent.columns[6])));
+    assert_eq!(again.unwrap()[1], Some(4));
+    let one = WcolBatch {
+        row_count: 1,
+        ..batch
+    };
+    assert!(computing.again(&one).is_err(), "another batch's rows");
 }

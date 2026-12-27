@@ -504,11 +504,13 @@ pub(super) fn reads<'a>(expr: &Expr<'a>, found: &impl Fn(&Expr<'a>) -> bool) -> 
 }
 
 /// The names of the tables and WITH queries `query`, and each query in it, reads.
-fn names_read<'a>(query: &mut Written<'a>, names: &mut Vec<Ident<'a>>) {
-    names.extend(source_name(&query.from.source));
-    if let Source::Join(join) = &query.from.source {
-        names.extend(source_name(&join.left.source));
-        names.extend(source_name(&join.right.source));
+pub(super) fn names_read<'a>(query: &mut Written<'a>, names: &mut Vec<Ident<'a>>) {
+    let mut sources = vec![&query.from.source];
+    while let Some(source) = sources.pop() {
+        names.extend(source_name(source));
+        if let Source::Join(join) = source {
+            sources.extend([&join.left.source, &join.right.source]);
+        }
     }
     for (_, nested) in nested_mut(query) {
         names_read(nested, names);

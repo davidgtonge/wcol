@@ -312,6 +312,33 @@ fn an_unordered_limit_sends_the_root_only_as_many_whole_groups() {
     }
 }
 
+/// HAVING drops groups before a LIMIT with no ORDER BY takes any: as many come back as the LIMIT
+/// lets, though few of the fixture's thousands pass, resident or spilled.
+#[test]
+fn an_unordered_limit_takes_only_groups_that_pass_having() {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    let passing = "SELECT v, COUNT(*) AS c FROM t GROUP BY v HAVING COUNT(*) > 1";
+    let whole = job(&capped_json_body(passing, 100_000), &[&file], 3);
+    let all = json_rows(&native_answer(&file, &whole, Order::Tiers), false);
+    assert!((4..20).contains(&all.len()), "{all:?}");
+    let sql = format!("{passing} LIMIT 3");
+    for (hints, spills) in [(r#","hashReducers":2"#, false), (SPILLED, true)] {
+        let plan = json_job(&file, &sql, 3, hints);
+        let cuts = tasks(
+            &plan,
+            |p| matches!(p, TaskProgram::Reducer(r) if r.cut == Cut::Any && r.having.is_some()),
+        );
+        assert_eq!(cuts, 2, "{hints}");
+        for executor in executors() {
+            let case = format!("{hints}, {executor:?}");
+            let rows = json_rows(&native_answer(&file, &plan, executor), false);
+            assert_eq!(rows.len(), 3, "{case}");
+            assert!(rows.iter().all(|row| all.contains(row)), "{case}: {rows:?}");
+            assert_eq!(root_bytes(&file, &plan, executor).1, spills, "{case}");
+        }
+    }
+}
+
 /// The bytes `plan`'s root reads, run on `file`, and whether a reducer spilled.
 fn root_bytes(file: &[u8], plan: &JobPlan, executor: Executor) -> (u64, bool) {
     let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = plan else {

@@ -26,10 +26,11 @@ import type { PreparedOutput } from "../node/types.ts";
 import { raceTimeout } from "../timeout.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import type { TaskFacts } from "./live.ts";
-import { nodeTasks, type Prepared } from "./plan.ts";
+import type { Prepared } from "./plan.ts";
 import type { GraphJobContext } from "./context.ts";
 import { taskSources, type GraphJobRecord } from "./record.ts";
 import { heartbeatMs } from "./renewal.ts";
+import { knownNodes } from "./slots.ts";
 
 type NodeRemoteContext = {
   ctx: GraphJobContext;
@@ -57,23 +58,23 @@ const ABORT_CONCURRENCY = 16;
 const ABORT_TIMEOUT_MS = 5_000;
 
 /**
- * Abort every task object of an attempt of `plan`, so its scans, reducers, residents and containers stop
- * before the next attempt starts beside them. Attempt objects are named by attempt, so this
- * frees resources rather than fencing results (the attempt fence does that): an abort that
- * fails or times out is logged and the next attempt goes ahead.
+ * Abort every task object that `attempt` of `job` may have opened (`knownNodes`), so its scans,
+ * reducers, residents and containers stop before the next attempt starts beside them. A slot's
+ * reducer may be a container rather than the node: both are told. Attempt objects are named by
+ * attempt, so this frees resources rather than fencing results (the attempt fence does that): an
+ * abort that fails or times out is logged and the next attempt goes ahead.
  */
 export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, plan: JobPlan, attempt: number, reason: string): Promise<void> {
   const limit = createLimiter(ABORT_CONCURRENCY);
-  const tasks = nodeTasks(plan);
+  const runtimes: readonly ReducerRuntime[] = job.reducerRuntime === "container" ? ["node", "container"] : ["node"];
+  const objects = Array.from({ length: knownNodes(job, plan) }, (_, slot) => runtimes.map((runtime) => reducerStub(env, job.jobId, attempt, slot, runtime))).flat();
   const outcomes = await Promise.all(
-    tasks.map((task) =>
-      limit(() =>
-        raceTimeout(taskStub(env, job, attempt, task).abortAttempt({ jobId: job.jobId, executionAttempt: attempt, error: reason }), ABORT_TIMEOUT_MS),
-      ),
+    objects.map((object) =>
+      limit(() => raceTimeout(object.abortAttempt({ jobId: job.jobId, executionAttempt: attempt, error: reason }), ABORT_TIMEOUT_MS)),
     ),
   );
   const missed = outcomes.filter((outcome) => outcome.kind !== "ok").length;
-  if (missed > 0) console.warn(JSON.stringify({ event: "abort_attempt_incomplete", jobId: job.jobId, attempt, missed, tasks: tasks.length }));
+  if (missed > 0) console.warn(JSON.stringify({ event: "abort_attempt_incomplete", jobId: job.jobId, attempt, missed, objects: objects.length }));
 }
 
 type RpcTarget = { taskId: number; slot: number };

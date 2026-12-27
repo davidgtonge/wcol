@@ -2,8 +2,8 @@
 #![warn(clippy::unwrap_used)]
 //! Typed predicates, packed selection masks, and batch filter evaluation.
 //!
-//! The planner writes [`Predicate`]s and task programs carry them; callers describe their
-//! columns as [`ColumnMeta`].
+//! The planner writes [`Predicate`]s and task programs carry them; callers compile
+//! them for the physical types of their columns.
 
 mod batch;
 mod compile;
@@ -20,5 +20,5 @@ pub use compile::{compile, in_bytes, in_value_bytes};
 pub use float::FloatPred;
 pub use integer::IntPred;
 pub use list::List;
-pub use spec::{CmpOp, ColumnMeta, Literal, Predicate};
+pub use spec::{CmpOp, Literal, Predicate};
 pub use text::TextPred;

@@ -2,6 +2,7 @@
 //! `deletion-vector-v1` blob holds them. Its bitmap is a 64-bit Roaring bitmap in the portable
 //! format, between a length and a magic before it and a CRC-32 after.
 
+use crate::crc32::crc32;
 use crate::Error::{self, Malformed};
 
 const MAGIC: [u8; 4] = [0xd1, 0xd3, 0x39, 0x64];
@@ -127,28 +128,6 @@ fn take<const N: usize>(cur: &mut &[u8]) -> Result<[u8; N], Error> {
     let (taken, rest) = cur.split_first_chunk().ok_or(CUT_SHORT)?;
     *cur = rest;
     Ok(*taken)
-}
-
-/// The CRC-32 of gzip and Puffin.
-pub(crate) fn crc32(bytes: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0; 256];
-        let mut byte = 0;
-        while byte < 256 {
-            let mut crc = byte as u32;
-            let mut bit = 0;
-            while bit < 8 {
-                crc = (crc >> 1) ^ ((crc & 1) * 0xedb8_8320);
-                bit += 1;
-            }
-            table[byte] = crc;
-            byte += 1;
-        }
-        table
-    };
-    !bytes.iter().fold(u32::MAX, |crc, &byte| {
-        (crc >> 8) ^ TABLE[(crc as u8 ^ byte) as usize]
-    })
 }
 
 #[cfg(test)]

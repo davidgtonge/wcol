@@ -1,6 +1,6 @@
 use super::*;
+use crate::plan::job_plan::plan_with;
 use crate::plan::physical_plan::PhysicalPlannerConfig;
-use crate::plan::query_dispatch::plan_query_job;
 use crate::plan::union_table::written_columns;
 use std::path::PathBuf;
 use wcol_data::catalog::ColumnKind;
@@ -147,10 +147,11 @@ fn exported_as(sql: &str) -> String {
     let footer = wcol_parquet::open_plan(&path).unwrap().1;
     let config = PhysicalPlannerConfig {
         sink: Sink::Parquet(ExportFormat::plain(1024)),
+        max_nodes: 2,
         ..PhysicalPlannerConfig::default()
     };
-    let (mut exec, ..) = plan_query_job(sql, &[("t", &footer)], 2, 1024, &config)
-        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    let (mut exec, ..) =
+        plan_with(sql, ("t", &footer), 1024, &config).unwrap_or_else(|err| panic!("{sql}: {err}"));
     let written = written_columns(&mut exec);
     let [column] = written[0].as_slice() else {
         panic!("{sql}: {written:?}");

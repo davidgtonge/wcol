@@ -262,7 +262,7 @@ impl LateQuery {
 /// The first graph of a late row query: its winners' row ids, under one result column
 /// that names the row-id column. `None` when the query reads its rows in one pass. It reads
 /// `objects` as the job's sources from `start` on, which its row ids name.
-pub fn plan_late_pick(
+pub(crate) fn plan_late_pick(
     (logical, _): &PlannedQuery,
     objects: &[(&str, &Plan)],
     start: usize,
@@ -288,7 +288,7 @@ pub fn plan_late_pick(
 /// together in the pick's order and sends them to `sink`, a file of them as any row root's is
 /// ([`row_sink`]). With no rows picked the root runs alone and sends an empty answer. The pick
 /// read `objects` as the job's sources from `start` on, which its row ids name.
-pub fn plan_late_read(
+pub(crate) fn plan_late_read(
     (logical, items): &PlannedQuery,
     objects: &[(&str, &Plan)],
     start: usize,

@@ -11,8 +11,9 @@ use jobs::{native, run_finaliser};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_host::run_native::Order;
 use wcol_parquet::open_plan;
+use wcol_plan::plan::job_plan::plan_with;
 use wcol_plan::plan::{
-    plan_query_job, CrossSlot, ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, RootOutputKind,
+    CrossSlot, ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, RootOutputKind,
 };
 
 fn fixture() -> PathBuf {
@@ -34,7 +35,7 @@ fn job_json(sql: &str, nodes: u32) -> String {
         cross_slot: CrossSlot::Thread,
         ..PhysicalPlannerConfig::for_coordinator(nodes)
     };
-    let (exec, _, columns) = plan_query_job(sql, &[("t", &footer)], nodes, 1024, &config).unwrap();
+    let (exec, _, columns) = plan_with(sql, ("t", &footer), 1024, &config).unwrap();
     if let ExecutionPlan::Footer(rows) = &exec {
         return rows_json(&columns, rows, 0).unwrap();
     }
@@ -138,7 +139,7 @@ fn finaliser_fails_when_a_producer_never_finishes() {
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
     let sql = "SELECT d, COUNT(*) FROM t GROUP BY d";
-    let (mut exec, _, _) = plan_query_job(sql, &[("t", &footer)], 4, 1024, &config).unwrap();
+    let (mut exec, _, _) = plan_with(sql, ("t", &footer), 1024, &config).unwrap();
     let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         edges,

@@ -1,6 +1,7 @@
 use super::*;
 use std::num::NonZeroU64;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
+use wcol_parquet::footer::PageRanges;
 use wcol_predicate::CmpOp;
 
 mod exchange;
@@ -26,6 +27,7 @@ pub(super) fn read_at(offset: u64, length: u32) -> IngestGroupChunk {
         dict_encoded: false,
         uncompressed: NonZeroU64::new(u64::from(length)),
         encodings: None,
+        page_ranges: PageRanges::Believed,
         dictionary_bytes: None,
         int_range: None,
     }
@@ -42,6 +44,7 @@ pub(super) fn chunk(column: u32, row_group: u32, offset: u64, length: u64) -> Ch
         codec: 0,
         uncompressed: NonZeroU64::new(length),
         encodings: None,
+        page_ranges: PageRanges::Believed,
         dictionary_bytes: None,
         int_range: None,
     }

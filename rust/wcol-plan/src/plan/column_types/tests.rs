@@ -222,6 +222,7 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
         dictionary: None,
         codec: 0,
         encodings: None,
+        page_ranges: footer::PageRanges::Believed,
     };
     let chunks = chunks
         .iter()

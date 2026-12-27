@@ -121,7 +121,6 @@ const KNOWN_WRONG: &[(&str, &[&str], Why)] = &[
     ),
     ("bug10747.parquet", &["s"], Utf8),
     ("byte_stream_split.parquet", &["ints", "longs"], Footer),
-    ("corrupt_stats.parquet", &["A", "B"], Statistics),
     ("invalid.parquet", &["", "X1"], Utf8),
     ("invalid_decimal/dec4_stats.parquet", &[""], Footer),
     ("invalid_decimal/dec4_stats.parquet", &["d"], OutOfType),

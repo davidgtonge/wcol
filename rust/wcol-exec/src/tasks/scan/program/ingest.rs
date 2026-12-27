@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use wcol_parquet::footer::Chunk;
+use wcol_parquet::footer::{Chunk, PageRanges};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestGroupChunk {
@@ -22,6 +22,8 @@ pub struct IngestGroupChunk {
     /// Its chunk's dictionary page's bytes on disk, header included: from the chunk's start to
     /// its first data page; `None` without one. The same on every read of the chunk.
     pub dictionary_bytes: Option<u64>,
+    /// As its footer's reader decided ([`Chunk::page_ranges`]).
+    pub page_ranges: PageRanges,
     /// The footer's integer `(min, max)` of the chunk's values, where its scan may skip the
     /// row group by them: a top-k's first key's, which its bound tests
     /// (`ParquetScan::bound`). `None` elsewhere.
@@ -42,6 +44,7 @@ impl IngestGroupChunk {
             uncompressed: pages.uncompressed,
             encodings: pages.encodings,
             dictionary_bytes: pages.dictionary,
+            page_ranges: pages.page_ranges,
             int_range: None,
         }
     }

@@ -4,8 +4,8 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use crate::footer;
 pub use crate::footer::Leaf;
+use crate::footer::{self, PageRanges};
 use compact_parquet_thrift::parquet::ColumnChunkInfo;
 use wcol_data::catalog::PhysicalType;
 
@@ -18,9 +18,10 @@ pub struct Chunk {
     /// Footer points at a column index, offset index or bloom filter. Readers ignore them;
     /// page-copy compaction rejects them because copied pages would make them stale.
     pub has_page_index: bool,
-    /// Integer min from column chunk statistics, when the physical type is BOOLEAN/INT32/INT64.
+    /// Integer min from column chunk statistics, when the physical type is BOOLEAN/INT32/INT64
+    /// and the file's writer is to be believed ([`PageRanges`]).
     pub min_i64: Option<i64>,
-    /// Integer max from column chunk statistics, when the physical type is BOOLEAN/INT32/INT64.
+    /// Integer max from column chunk statistics, as its min.
     pub max_i64: Option<i64>,
     /// Footer `distinct_count` for this chunk, when present and non-negative.
     pub distinct_count: Option<u64>,
@@ -56,7 +57,7 @@ pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, FooterPlanEr
         .and_then(|end| end.checked_sub(metadata.len() as u64))
         .ok_or(footer::FooterError::Trailer)?;
     let (mut min_bytes, mut max_bytes) = (Vec::new(), Vec::new());
-    let footer = footer::map_chunks(metadata, data_end, |info, pages| {
+    let mut footer = footer::map_chunks(metadata, data_end, |info, pages| {
         let leaf = info.index as usize;
         if leaf >= min_bytes.len() {
             min_bytes.resize(leaf + 1, None);
@@ -73,6 +74,13 @@ pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, FooterPlanEr
     })?;
     min_bytes.resize(footer.leaves.len(), None);
     max_bytes.resize(footer.leaves.len(), None);
+    for leaf in footer.misstated_leaves() {
+        (min_bytes[leaf], max_bytes[leaf]) = (None, None);
+        for chunk in footer.chunks_of(leaf) {
+            (chunk.min_i64, chunk.max_i64) = (None, None);
+            chunk.pages.page_ranges = PageRanges::Ignored;
+        }
+    }
     Ok(Plan {
         rows: footer.rows,
         leaves: footer.leaves,

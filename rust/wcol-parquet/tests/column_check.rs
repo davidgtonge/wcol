@@ -21,7 +21,7 @@ use wcol_parquet::column::{
     Shortage,
 };
 use wcol_parquet::encoding::{Encoding, Physical};
-use wcol_parquet::footer::Chunk;
+use wcol_parquet::footer::{Chunk, PageRanges};
 use wcol_parquet::page::ColumnType;
 use wcol_parquet::selection::Selection;
 use wcol_parquet::{ColumnPlan, Counters, SourceNs};
@@ -133,6 +133,7 @@ fn bad_chunk_case(dictionary: bool) -> (ColumnType, Vec<Value>, support::Chunk, 
         dictionary: None,
         codec: column.codec.code(),
         encodings: None,
+        page_ranges: PageRanges::Believed,
     };
     (column, values, chunk, file, at)
 }
@@ -397,6 +398,7 @@ fn a_read_page_gives_its_room_back_at_once() {
         dictionary: None,
         codec: Codec::Uncompressed.code(),
         encodings: None,
+        page_ranges: PageRanges::Believed,
     };
     let mut arena = Arena::new(800, 2).unwrap();
     let mut dictionaries = Dictionaries::new(0).unwrap();
@@ -450,6 +452,7 @@ fn dictionary_chunk(
         dictionary: None,
         codec: column.codec.code(),
         encodings: None,
+        page_ranges: PageRanges::Believed,
     };
     (chunk, file, at, truth)
 }

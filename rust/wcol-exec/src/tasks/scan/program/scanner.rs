@@ -343,6 +343,7 @@ pub fn groups_footer(
                 dictionary: chunk.dictionary_bytes,
                 codec: chunk.codec,
                 encodings: chunk.encodings,
+                page_ranges: chunk.page_ranges,
             });
         }
     }

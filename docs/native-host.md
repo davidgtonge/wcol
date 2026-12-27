@@ -518,9 +518,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   `parquet`, planned as Workers plan it, each of its sinks writing to a file.
   - **Whole or not there.** Each task that writes has its own file, in a hidden folder beside
     the target (`.<name>.wcol-<pid>`, `Unfinished`). Only a whole export gets its target's name:
-    a folder by a rename, a file by a hard link, which fails on a name taken. A failure removes
-    the hidden folder, and so do `--timeout`, Ctrl-C, SIGTERM and SIGHUP in the command, but for one that it
-    was started to ignore, as SIGHUP under `nohup`. SIGKILL and a power cut leave the folder. A
+    a file by a hard link, which fails on a name taken, and a folder by a rename once nothing has
+    the name. An empty folder, or on Windows a file, that takes it in the instant between is
+    replaced. A failure removes the hidden folder, and so do `--timeout`, Ctrl-C, SIGTERM and
+    SIGHUP in the command, but for one that it was started to ignore, as SIGHUP under `nohup`.
+    SIGKILL and a power cut leave the folder. A
     later run with the same process id, as in a container, keeps it and adds a number to its own
     (`-1`), up to ten: past that the export is refused, so that they do not fill the disk unsaid.
     Nothing is synced, so a power cut soon after may still lose a finished export.

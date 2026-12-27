@@ -14,6 +14,7 @@ mod split;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -57,13 +58,13 @@ impl Target {
 /// file a row group to a thread.
 const ROW_GROUP_ROWS: u32 = 122_880;
 
-/// The options of a job's `parquet` output, by its names for them. No size is 0.
+/// The options of a job's `parquet` output, by its names for them.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub partition_by: Vec<String>,
     /// The bytes a folder's files are planned to have. Without it every scan writes one.
-    pub target_file_bytes: Option<u64>,
-    pub target_row_group_rows: Option<u32>,
+    pub target_file_bytes: Option<NonZeroU64>,
+    pub target_row_group_rows: Option<NonZeroU32>,
 }
 
 /// The job that exports `sql` over `tables` to `target`: as [`json_job`](crate::native_job::json_job)
@@ -88,8 +89,9 @@ pub fn parquet_job(
             partition_by: options.partition_by.clone(),
             layout: Some(layout),
             // The planner takes as many scans as files of this size need. One byte needs them all.
-            target_file_bytes: options.target_file_bytes.unwrap_or(1),
-            target_row_group_rows: options.target_row_group_rows.unwrap_or(ROW_GROUP_ROWS),
+            target_file_bytes: options.target_file_bytes.map_or(1, NonZeroU64::get),
+            target_row_group_rows: (options.target_row_group_rows)
+                .map_or(ROW_GROUP_ROWS, NonZeroU32::get),
         },
         dialect: Dialect::default(),
         hints,
@@ -146,6 +148,19 @@ impl Progress {
     }
 }
 
+/// Why `to`, which the user named, is no target.
+fn bad(to: &Path, why: &str) -> WcolError {
+    WcolError::new(ErrorClass::BadInput, format!("{}: {why}", to.display()))
+}
+
+/// Why nothing gets the name of `to`, if anything has it. It is looked for without the separator
+/// that a folder's name may end in, which hides a file that has it.
+fn taken(to: &Path) -> Option<WcolError> {
+    let there = to.with_file_name(to.file_name()?).symlink_metadata();
+    let why = || bad(to, "exists, and an export replaces nothing");
+    there.is_ok().then(why)
+}
+
 fn ending() -> WcolError {
     WcolError::new(ErrorClass::Retryable, "the process is ending")
 }
@@ -167,14 +182,10 @@ impl Unfinished {
             return Err(ending());
         }
         let (Target::File(to) | Target::Folder(to)) = &target;
-        let bad = |why: &str| {
-            let message = format!("{}: {why}", to.display());
-            WcolError::new(ErrorClass::BadInput, message)
-        };
+        let bad = |why: &str| bad(to, why);
         let name = to.file_name().ok_or_else(|| bad("names no file"))?;
-        // Without the separator a folder's name may end in, which hides a file that has it.
-        if to.with_file_name(name).symlink_metadata().is_ok() {
-            return Err(bad("exists, and an export replaces nothing"));
+        if let Some(why) = taken(to) {
+            return Err(why);
         }
         let folder = hidden_folder(to, name).map_err(|err| match err.kind() {
             ErrorKind::NotFound => bad("the folder it goes in does not exist"),
@@ -229,11 +240,16 @@ impl Unfinished {
                 })
                 // Before it is done, as a process that ends then leaves what is there.
                 .inspect(|()| remove(&self.folder)),
-            // A folder replaces no file, and no folder that holds any.
-            Target::Folder(to) => fs::rename(&self.folder, to),
+            // A rename replaces an empty folder, and on Windows a file: std has none that never
+            // does. So the name is looked for first, which leaves the instant between.
+            Target::Folder(to) => match taken(to) {
+                Some(_) => Err(ErrorKind::AlreadyExists.into()),
+                None => fs::rename(&self.folder, to),
+            },
         };
         let (Target::File(to) | Target::Folder(to)) = &self.target;
-        named.map_err(|err| storage_failed(to.display(), err))?;
+        // The system has many errors for a name taken: what counts is whether it is.
+        named.map_err(|err| taken(to).unwrap_or_else(|| storage_failed(to.display(), err)))?;
         *work = Work::Done;
         Ok(())
     }

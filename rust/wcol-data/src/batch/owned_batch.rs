@@ -347,18 +347,8 @@ impl OwnedWcolBatch {
     /// Bytes its buffers take on the heap, and the dictionaries its columns hold, each in full
     /// whoever shares it: what holding it keeps alive, at most.
     pub fn heap_bytes(&self) -> usize {
-        self.heap_bytes_counting(|_| true)
-    }
-
-    /// [`Self::heap_bytes`] with only the dictionaries `new` says are not counted yet: what
-    /// holding it adds to holding batches that may share them.
-    pub fn heap_bytes_counting(&self, mut new: impl FnMut(&DictEntries) -> bool) -> usize {
-        self.heap_bytes_besides_columns()
-            + self
-                .columns
-                .iter()
-                .map(|col| col.heap_bytes(&mut new))
-                .sum::<usize>()
+        let columns = self.columns.iter().map(|col| col.heap_bytes(|_| true));
+        self.heap_bytes_besides_columns() + columns.sum::<usize>()
     }
 
     /// Its list of columns and its selection mask.
@@ -370,75 +360,17 @@ impl OwnedWcolBatch {
     /// The most refilling a batch with row `row` of `view` ([`Self::refill_resolved`]) adds
     /// to its heap: in each column, the column itself, its vectors' least room and the row's
     /// string.
-    pub fn row_heap_bound(view: &WcolBatch<'_>, row: usize) -> usize {
-        view.columns
-            .iter()
-            .map(|col| {
-                let string = match *col {
-                    WcolColumn::Utf8 {
-                        offsets,
-                        lengths,
-                        bytes,
-                        ..
-                    } => utf8_span(offsets, lengths, bytes, row).len(),
-                    WcolColumn::DictId {
-                        ids, dictionary, ..
-                    } => dictionary
-                        .as_entries()
-                        .bytes(ids[row] as usize)
-                        .map_or(0, <[u8]>::len),
-                    WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => 0,
-                };
-                size_of::<OwnedColumn>() + LEAST_ROOM_BYTES + string
-            })
-            .sum()
-    }
-
-    /// The text of the rows of `view` that `selected` selects (mask words of its rows; all
-    /// without): each string column's values, and each byte dictionary column's entries. What
-    /// a copy of them ([`Self::from_view`]) holds past their offsets, ids and nulls, or holds
-    /// once a row stream sends their ids as plain values ([`Self::expand_dicts`]). Computed
-    /// before the copy, so its room can be asked for first. Summed as a `u64`: rows may share
-    /// a dictionary entry, so where `usize` is 32 bits their sum may pass it, and is then the
-    /// most a `usize` holds, more than any room, not a sum that wrapped to less.
-    pub fn text_bytes(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> usize {
-        let rows = view.row_count;
-        let text = |col: &WcolColumn<'_>| -> u64 {
-            match selected {
-                None => (0..rows).map(|row| col.text(row).len() as u64).sum(),
-                Some(words) => {
-                    let mut sum = 0;
-                    for_each_set(words, |row| {
-                        sum += if row < rows {
-                            col.text(row).len() as u64
-                        } else {
-                            0
-                        }
-                    });
-                    sum
-                }
-            }
-        };
-        let text: u64 = view
-            .columns
-            .iter()
-            .filter(|col| match col {
-                WcolColumn::Utf8 { .. } => true,
-                WcolColumn::DictId { dictionary, .. } => {
-                    matches!(dictionary.as_entries(), Entries::Bytes(..))
-                }
-                WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => false,
-            })
-            .map(text)
-            .sum();
-        usize::try_from(text).unwrap_or(usize::MAX)
+    pub fn refill_bytes(view: &WcolBatch<'_>, row: usize) -> usize {
+        let column = size_of::<OwnedColumn>() + LEAST_ROOM_BYTES;
+        let text = view.columns.iter().map(|col| col.inlined_text(row).len());
+        view.columns.len() * column + text.sum::<usize>()
     }
 
     /// What holding it takes until its rows are gathered into plain columns with other batches',
     /// a column at a time, each let go once it is copied ([`Self::drop_last_column`]): each
     /// column as it is or as its plain copy, whichever is more, and the widest one's copy
-    /// besides. `new` says which dictionaries are not counted yet
-    /// ([`Self::heap_bytes_counting`]).
+    /// besides. `new` says which dictionaries are not counted yet, as batches held together may
+    /// share them.
     pub fn gather_bytes(&self, mut new: impl FnMut(&DictEntries) -> bool) -> usize {
         let (mut held, mut widest) = (self.heap_bytes_besides_columns(), 0);
         for col in &self.columns {

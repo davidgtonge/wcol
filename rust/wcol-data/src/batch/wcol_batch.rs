@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::values::{FloatValues, IntValues};
 use crate::error::{ErrorClass, WcolError, WcolResult};
+use crate::mask::for_each_set;
 
 /// A dictionary's entries as their Parquet page holds them, which dictionary ids index:
 /// numbers little-endian at their type's width, booleans a byte each (0 or 1), and byte
@@ -436,6 +437,17 @@ impl<'a> WcolColumn<'a> {
     /// Row `row`'s text: a string's bytes, or its byte dictionary entry's. Empty for a NULL, a
     /// number, or an id past its dictionary's entries.
     pub fn text(&self, row: usize) -> &'a [u8] {
+        self.inlined_text(row)
+    }
+
+    /// [`Self::text`] in the caller's own loop, for the two that ask it of every row: a join's
+    /// sizes ([`Self::text_len`]) and a top-k's ([`OwnedWcolBatch::refill_bytes`]). A call there
+    /// took 0.6% and 0.5% more of a query's instructions. Not for every caller: that added 3 KB
+    /// to the Node module, gzipped (2026-12-27).
+    ///
+    /// [`OwnedWcolBatch::refill_bytes`]: crate::OwnedWcolBatch::refill_bytes
+    #[inline(always)]
+    pub(crate) fn inlined_text(&self, row: usize) -> &'a [u8] {
         match *self {
             Self::Utf8 {
                 offsets,
@@ -472,7 +484,7 @@ impl<'a> WcolColumn<'a> {
                 ..
             } => rows.iter().map(|&row| lengths[row] as usize).sum(),
             Self::DictId { dictionary, .. } => match dictionary.as_entries() {
-                Entries::Bytes(..) => rows.iter().map(|&row| self.text(row).len()).sum(),
+                Entries::Bytes(..) => (rows.iter()).map(|&row| self.inlined_text(row).len()).sum(),
                 _ => 0,
             },
             Self::I64 { .. } | Self::F64 { .. } => 0,
@@ -490,6 +502,49 @@ pub struct WcolBatch<'a> {
 }
 
 impl WcolBatch<'_> {
+    /// The text of its rows that `selected` selects (mask words of its rows; all without):
+    /// each string column's values, and each byte dictionary column's entries. What a copy of
+    /// them ([`OwnedWcolBatch::from_view`]) holds past their offsets, ids and nulls, or holds
+    /// once a row stream sends their ids as plain values ([`OwnedWcolBatch::expand_dicts`]).
+    /// Computed before the copy, so its room can be asked for first. Summed as a `u64`: rows
+    /// may share a dictionary entry, so where `usize` is 32 bits their sum may pass it, and is
+    /// then the most a `usize` holds, more than any room, not a sum that wrapped to less.
+    ///
+    /// [`OwnedWcolBatch::from_view`]: crate::OwnedWcolBatch::from_view
+    /// [`OwnedWcolBatch::expand_dicts`]: crate::OwnedWcolBatch::expand_dicts
+    pub fn text_bytes(&self, selected: Option<&[u32]>) -> usize {
+        let rows = self.row_count;
+        let text = |col: &WcolColumn<'_>| -> u64 {
+            match selected {
+                None => (0..rows).map(|row| col.text(row).len() as u64).sum(),
+                Some(words) => {
+                    let mut sum = 0;
+                    for_each_set(words, |row| {
+                        sum += if row < rows {
+                            col.text(row).len() as u64
+                        } else {
+                            0
+                        }
+                    });
+                    sum
+                }
+            }
+        };
+        let text: u64 = self
+            .columns
+            .iter()
+            .filter(|col| match col {
+                WcolColumn::Utf8 { .. } => true,
+                WcolColumn::DictId { dictionary, .. } => {
+                    matches!(dictionary.as_entries(), Entries::Bytes(..))
+                }
+                WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => false,
+            })
+            .map(text)
+            .sum();
+        usize::try_from(text).unwrap_or(usize::MAX)
+    }
+
     /// Which dictionary `dictionary` is, that of its column `column`.
     pub fn dictionary_id(&self, column: u32, dictionary: DictRef<'_>) -> DictionaryId {
         DictionaryId {

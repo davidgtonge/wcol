@@ -572,7 +572,7 @@ impl RowOutput {
 
     /// Take `batch`'s rows that `selected` keeps from row `from`, or stop there, asking its
     /// host for room: a top-k where a row it keeps needs more than it has, and a copy before
-    /// it copies text its room cannot hold ([`OwnedWcolBatch::text_bytes`], as many times
+    /// it copies text its room cannot hold ([`WcolBatch::text_bytes`], as many times
     /// over as its sink holds it, [`RowSink::text_copies`]).
     fn offer_from(
         &mut self,
@@ -596,7 +596,7 @@ impl RowOutput {
                         .push_batch(&view, selected, room, from)
                         .map(|offered| (offered, None)),
                     Kept::All | Kept::Any(_) => {
-                        match OwnedWcolBatch::text_bytes(&view, selected).saturating_mul(copies) {
+                        match view.text_bytes(selected).saturating_mul(copies) {
                             bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
                             _ => Ok((
                                 Offered::All,

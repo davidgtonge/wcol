@@ -163,7 +163,7 @@ impl TopKOp {
                 return Ok(None);
             }
         }
-        let grows = OwnedWcolBatch::row_heap_bound(view, row) + key_bytes(key_columns, row)?;
+        let grows = OwnedWcolBatch::refill_bytes(view, row) + key_bytes(key_columns, row)?;
         let needs = HELD_COPIES * (self.held + grows);
         if needs > room {
             return Ok(Some(needs));

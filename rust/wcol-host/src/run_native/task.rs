@@ -25,10 +25,12 @@ use wcol_data::error::{WcolError, WcolResult};
 use super::error::task_error;
 use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
+use super::memory::Room;
 use super::run::{Asked, BadTransition, Life};
 use super::spill::{Lent, Spill, SpillOp};
 use super::wiring::TaskPorts;
 use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
+use crate::alloc_track;
 use crate::file_at::storage_failed;
 
 /// What the host does with a spill op a task offers.
@@ -165,8 +167,13 @@ pub(super) enum Opening {
 impl<W> Unopened<W> {
     /// Open the task's session, on the thread that first runs it, and what opening measured:
     /// tasks open in parallel, and a worker starts on its first task as soon as that one is
-    /// open. Every floor was reserved before any task opened ([`prepare`](super::prepare)).
-    pub(super) fn session(&self) -> Result<(StreamPoolSession, Measured), NativeError> {
+    /// open. Its floor is reserved, in `room`: where that is memory other tasks freed, the OS has
+    /// it back first, with no lock held.
+    pub(super) fn session(&self, room: Room) -> Result<(StreamPoolSession, Measured), NativeError> {
+        match room {
+            Room::Freed => alloc_track::give_back_freed(),
+            Room::Reserved => {}
+        }
         let opening = Instant::now();
         let mut measured = Measured::default();
         let session = measured

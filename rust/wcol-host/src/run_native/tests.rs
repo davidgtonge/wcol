@@ -227,7 +227,7 @@ fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
         panic!("the producer is not open yet");
     };
     // Its open fails and takes nothing of it: an executor puts it back.
-    let open = producer.session().map(drop);
+    let open = producer.session(memory::Room::Reserved).map(drop);
     assert!(matches!(open, Err(NativeError::Open { task: 0, .. })));
     for (name, run) in executors() {
         // The consumer races the failed open on threads: run it often.
@@ -270,7 +270,12 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
         Claims::new(&[]),
         unbounded(1),
     );
-    let Ok(Some((0, run::Taken::Open(task)))) = table.start(0) else {
+    let Ok(Some(table::Started {
+        at: 0,
+        task: run::Taken::Open(task),
+        ..
+    })) = table.start(0)
+    else {
         panic!("the one ready task, which is open, starts");
     };
     let is_late = |landed| matches!(landed, Ok(table::Landed::Late(_)));

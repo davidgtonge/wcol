@@ -3,6 +3,7 @@
 import multiprocessing
 import pickle
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -197,6 +198,25 @@ def test_queries_of_many_threads_run_at_once():
 
     with ThreadPoolExecutor(8) as pool:
         assert list(pool.map(count, range(200))) == [8 - n % 8 for n in range(200)]
+
+
+def test_a_thread_that_ends_may_be_the_first_to_import():
+    # A new thread often gets the number of the one that ended last.
+    program = f"""
+import threading
+
+def ask():
+    import wcol
+    [row] = wcol.query({{"t": {str(TINY)!r}}}, "SELECT COUNT(*) AS n FROM t")
+    print(row["n"])
+
+for _ in range(5):
+    thread = threading.Thread(target=ask)
+    thread.start()
+    thread.join()
+"""
+    ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=60)
+    assert (ran.returncode, ran.stdout.split()) == (0, ["8"] * 5), ran.stderr
 
 
 def test_a_process_at_rest_gives_back_what_queries_freed():

@@ -5,7 +5,7 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
-import { claimNode, lastEndOf, releaseNode, type NodeHold } from "../cloudflare/src/node/session.ts";
+import { claimNode, lastEndOf, releaseNode, type EndReason, type NodeHold } from "../cloudflare/src/node/session.ts";
 
 type FenceEnv = {
   FENCE: {
@@ -35,7 +35,7 @@ export class SessionFence extends DurableObject<FenceEnv> {
     const first = claimNode({ kind: "unclaimed" }, 1, { jobId: "j", executionAttempt: 1 });
     let current: NodeHold = first;
     const oldId = first.execution.id;
-    const release = (executionId: number, reason: string): boolean => {
+    const release = (executionId: number, reason: EndReason): boolean => {
       const { hold, released } = releaseNode(current, executionId, reason);
       current = hold;
       return released !== null;

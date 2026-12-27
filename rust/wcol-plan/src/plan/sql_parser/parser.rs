@@ -1,7 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
+mod by_all;
 mod expr;
-mod group_all;
 mod predicate;
 mod query;
 
@@ -21,6 +21,8 @@ const MAX_NESTED: usize = 16;
 /// own, and one in another's is a level of nesting.
 const MAX_OPERANDS: usize = 32;
 
+/// Where the parser is and all it has counted, so that a clone is what to go back to.
+#[derive(Clone)]
 pub(super) struct Parser<'a> {
     pub(super) lx: Lexer<'a>,
     pub(super) cur: Tok<'a>,
@@ -121,16 +123,15 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether the token is a name that may alias what precedes it: not a word that goes on
-    /// with a join, a set operation or the rows to fetch, unless it is quoted.
+    /// with a join, a set operation or the rows to fetch.
     fn alias_follows(&self) -> bool {
         let words = "join inner left right full cross natural semi anti asof positional on using \
                      union intersect except qualify fetch";
-        self.is_name() && (self.is_quoted() || !words.split(' ').any(|word| self.cur_is(word)))
+        self.is_name() && !words.split(' ').any(|word| self.cur_is(word))
     }
 
-    /// Whether the token is `word`, an identifier in any case.
     fn cur_is(&self, word: &str) -> bool {
-        self.cur.kind == TokKind::Ident && self.cur.lex.eq_ignore_ascii_case(word)
+        self.cur.is(word)
     }
 
     pub(super) fn parse_create_model(&mut self) -> PResult<Statement<'a>> {
@@ -220,17 +221,19 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Whether the token is a name in quotes, so no keyword.
-    fn is_quoted(&self) -> bool {
-        self.lx.s[self.cur.start..].starts_with('"')
+    /// Whether the token is DISTINCT, which is then consumed, as is an ALL: it says what is so
+    /// without it. One that nothing follows for it to be of is left, a column's name.
+    fn eat_distinct(&mut self) -> PResult<bool> {
+        use TokKind::{Comma, Eof, KwAs, KwFrom, RParen, Semi};
+        let ends = |next: Tok<'_>| matches!(next.kind, Comma | Eof | KwAs | KwFrom | RParen | Semi);
+        if self.cur_is("all") && !self.peek().is_some_and(ends) {
+            self.bump()?;
+            return Ok(false);
+        }
+        self.eat(TokKind::KwDistinct)
     }
 
-    /// Whether the token is the keyword `word`, which is then consumed.
-    fn eat_keyword(&mut self, word: &str) -> PResult<bool> {
-        Ok(!self.is_quoted() && self.eat_ident_word(word)?)
-    }
-
-    /// Whether the token is `word`, an identifier in any case, which is then consumed.
+    /// Whether the token is `word`, in any case and no quotes, which is then consumed.
     fn eat_ident_word(&mut self, word: &str) -> PResult<bool> {
         let found = self.cur_is(word);
         if found {
@@ -269,12 +272,12 @@ impl<'a> Parser<'a> {
     /// What follows `trim(`, up to its `)`: `[BOTH | LEADING | TRAILING] [[found] FROM] text`, or
     /// `text, found`.
     fn parse_trim(&mut self, both: Ident<'a>) -> PResult<Expr<'a>> {
-        let name = if self.eat_keyword("leading")? {
+        let name = if self.eat_ident_word("leading")? {
             Ident("ltrim")
-        } else if self.eat_keyword("trailing")? {
+        } else if self.eat_ident_word("trailing")? {
             Ident("rtrim")
         } else {
-            self.eat_keyword("both")?;
+            self.eat_ident_word("both")?;
             both
         };
         let mut args = match self.cur.kind {
@@ -294,14 +297,14 @@ impl<'a> Parser<'a> {
 
     /// The token after this one, if one lexes.
     fn peek(&self) -> Option<Tok<'a>> {
-        let mut rest = Lexer::new(self.lx.s);
-        rest.i = self.lx.i;
-        rest.next().ok()
+        self.lx.clone().next().ok()
     }
 
     /// Whether the token is a name: an aggregate's too, which SQL keeps for no other use.
     fn is_name(&self) -> bool {
-        let aggregates = [
+        let names = [
+            TokKind::Ident,
+            TokKind::Quoted,
             TokKind::KwCount,
             TokKind::KwSum,
             TokKind::KwAvg,
@@ -309,7 +312,7 @@ impl<'a> Parser<'a> {
             TokKind::KwMax,
             TokKind::KwApproxCountDistinct,
         ];
-        self.cur.kind == TokKind::Ident || aggregates.contains(&self.cur.kind)
+        names.contains(&self.cur.kind)
     }
 
     /// A name after a SELECT item's `AS`, where any word is one.

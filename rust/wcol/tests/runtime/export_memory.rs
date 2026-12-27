@@ -19,7 +19,7 @@ use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
 use wcol_host::run_native::{check_budget, run_native, Executor, Order, Source};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::job::PlannerHints;
-use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{JobPlan, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::TableFile;
 
 /// Columns of the wide table: ClickBench's hits has 105.
@@ -133,10 +133,8 @@ fn a_wide_single_file_export_stays_within_its_floors() {
         let body = format!(
             r#"{{"host":"native","memoryBytes":{memory},"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
         );
-        let (job, _) = job_sources(&body).unwrap();
-        let footers = [footer(file)];
-        let plan = plan_job(&job, &footers, 1, batch_rows, None, None).unwrap();
-        let JobPlan::Parquet { exec, .. } = plan else {
+        let plan = jobs::plan(&body, &[file], 1, batch_rows).unwrap();
+        let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = plan else {
             panic!("{sql}: not a parquet plan");
         };
         let (peak, floors) = peak_and_floors(&exec, file);
@@ -170,7 +168,7 @@ fn exported(file: &[u8], rows: u32, scans: u32) -> WcolResult<(usize, usize)> {
         hash_reducers: None,
     };
     let job = plan(&request)?;
-    let JobPlan::Parquet { exec, .. } = &job else {
+    let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = &job else {
         panic!("not a parquet plan");
     };
     let (writing, _) = peak_and_floors(exec, file);

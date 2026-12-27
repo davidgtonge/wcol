@@ -1,5 +1,6 @@
 use super::*;
-use crate::program::compute::{ArithOp, MathFn};
+use crate::program::compute::{ArithOp, DateField, MathFn, Ticks};
+use wcol_data::catalog::TimeUnit;
 use wcol_data::error::ErrorClass;
 use wcol_data::{utf8_span, DictionaryId, DictionaryValues, Entry};
 
@@ -9,6 +10,15 @@ pub(super) fn limits(batch_rows: usize) -> Limits {
         batch_rows,
         dictionary_bytes: 1 << 20,
         text_bytes: 1 << 20,
+    }
+}
+
+/// The minute of `column`'s seconds since the epoch.
+pub(super) fn minute_of(column: u32) -> ColumnExpr {
+    ColumnExpr::DateTrunc {
+        column,
+        field: DateField::Minute,
+        ticks: Ticks::Of(TimeUnit::Seconds),
     }
 }
 
@@ -159,7 +169,7 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
     let exprs = [
         computed(10, ColumnExpr::Constant(Value::Int(1))),
         computed(11, arith(ArithOp::Sub, 0, 10)),
-        computed(12, ColumnExpr::TruncMinute { seconds: 1 }),
+        computed(12, minute_of(1)),
         computed(13, ColumnExpr::MinuteOfHour { seconds: 1 }),
         computed(14, ColumnExpr::ByteLength { text: 2 }),
         // One computed column read by another: the start of the minute, plus a second.
@@ -299,7 +309,7 @@ fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
     };
     let wide = 3_000_000_000;
     let exprs = [
-        computed(9, ColumnExpr::TruncMinute { seconds: 1 }),
+        computed(9, minute_of(1)),
         computed(10, ColumnExpr::Constant(Value::Int(wide))),
         computed(11, arith(ArithOp::Add, 0, 10)),
     ];

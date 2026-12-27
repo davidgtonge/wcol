@@ -39,8 +39,10 @@ pub fn from_trino<'a>(
     tables: &[TableShape<'_>],
     made_up: &'a MadeUp,
 ) -> Result<(), PlanError> {
-    if groups_by_all(text) {
-        return Err(PlanError::Unsupported("GROUP BY ALL, there a column"));
+    if by_all(text) {
+        return Err(PlanError::Unsupported(
+            "GROUP BY ALL or ORDER BY ALL, there a column",
+        ));
     }
     let columns: Vec<(&str, Alike)> = (tables.iter())
         .flat_map(|table| {
@@ -54,19 +56,16 @@ pub fn from_trino<'a>(
     read(query, &columns, made_up).map_err(PlanError::Unsupported)
 }
 
-/// Whether `text`, which parses, has a `GROUP BY ALL`: in Trino a column `all`, or the opposite of
-/// `GROUP BY DISTINCT`, and here every column.
-fn groups_by_all(text: &str) -> bool {
+/// Whether `text`, which parses, has a `GROUP BY ALL` or `ORDER BY ALL`: in Trino a column `all`,
+/// or the opposite of `GROUP BY DISTINCT`, and here every column.
+fn by_all(text: &str) -> bool {
     let mut tokens = Lexer::new(text);
     let mut before = [TokKind::Eof; 2];
     while let Ok(token) = tokens.next() {
         if token.kind == TokKind::Eof {
             break;
         }
-        let quoted = text[token.start..].starts_with('"');
-        if before == [TokKind::KwGroup, TokKind::KwBy]
-            && !quoted
-            && token.lex.eq_ignore_ascii_case("all")
+        if matches!(before, [TokKind::KwGroup | TokKind::KwOrder, TokKind::KwBy]) && token.is("all")
         {
             return true;
         }

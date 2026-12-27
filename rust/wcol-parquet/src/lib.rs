@@ -269,7 +269,8 @@ pub enum Malformed {
     Checksum,
     /// A page header that does not parse, lacks a field, or contradicts itself or its column.
     Header,
-    /// An encoding, by its Thrift code, that the page's column cannot be decoded from.
+    /// An encoding, by its Thrift code, that Parquet has and the page's column is not decoded
+    /// from: WCOL's limit, and no fault of the page.
     Encoding(i32),
     /// A dictionary-encoded page in a column chunk without a dictionary.
     NoDictionary,
@@ -303,12 +304,12 @@ impl std::fmt::Display for Malformed {
             Self::Zstd => "its ZSTD data is damaged",
             Self::Checksum => "its data does not match its checksum",
             Self::Header => "its header is damaged, or does not fit the column",
-            Self::Encoding(9) => "it is encoded as BYTE_STREAM_SPLIT, which WCOL does not read",
             Self::Encoding(code) => {
+                let name = encoding::name(*code).unwrap_or("?");
                 return write!(
                     f,
-                    "it has encoding {code}, which WCOL does not read for this column's type"
-                )
+                    "it is encoded as {name}, which WCOL does not read for this column's type"
+                );
             }
             Self::NoDictionary => "it uses a dictionary, and the column has none here",
             Self::NullCount => "it holds a different number of NULLs than its header says",

@@ -119,7 +119,7 @@ function wireEnum<T>(table: readonly T[], byte: number, what: string): T {
  * The wire, read in order. A field past its end is a broken plan, which every attempt would
  * read again: a bug, where `DataView`'s own `RangeError` has no class and would be retried.
  */
-function wireReader(out: Uint8Array) {
+export function wireReader(out: Uint8Array) {
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   let at = 0;
   const take = (bytes: number): number => {
@@ -131,14 +131,20 @@ function wireReader(out: Uint8Array) {
     return start;
   };
   const u32 = () => view.getUint32(take(4), true);
+  const bytes = (length: number) => out.subarray(take(length), at);
   return {
     u8: () => view.getUint8(take(1)),
     u32,
     u64: () => Number(view.getBigUint64(take(8), true)),
+    f64: () => view.getFloat64(take(8), true),
     /** The next `u32` of `u32`s, each after its count. */
     u32s: (): number[] => Array.from({ length: u32() }, u32),
-    /** A view of the next `bytes` bytes. */
-    bytes: (bytes: number) => out.subarray(take(bytes), at),
+    /** A view of the next `length` bytes. */
+    bytes,
+    /** A view of the next bytes, after their count. */
+    counted: () => bytes(u32()),
+    /** The next text, after its length in bytes. */
+    text: () => new TextDecoder().decode(bytes(u32())),
     ended: () => at === out.byteLength,
   };
 }
@@ -147,7 +153,7 @@ type WireReader = ReturnType<typeof wireReader>;
 /** Optional trailer: `u32` length + result columns. */
 function resultColumns(wire: WireReader): Uint8Array {
   if (wire.ended()) return new Uint8Array();
-  const columns = wire.bytes(wire.u32());
+  const columns = wire.counted();
   if (!wire.ended()) throw new WcolError("bug", "trailing bytes after execution graph");
   return columns;
 }
@@ -159,7 +165,7 @@ function taskOf(wire: WireReader): ExecutionTask {
   const requestCount = wire.u32();
   const fetchedBytes = wire.u64();
   // Its own bytes, not a view of the wire: a view is sent, and then held, with all of its buffer.
-  const program = wire.bytes(wire.u32()).slice();
+  const program = wire.counted().slice();
   const group = wire.u32();
   const task = { id, slot, kind, requestCount, fetchedBytes, program };
   return group === NO_WORK_GROUP ? task : { ...task, work: { group, ownUnits: wire.u32s() } };
@@ -175,10 +181,22 @@ function edgeOf(wire: WireReader): ExecutionEdge {
 
 function outputPlanOf(wire: WireReader): OutputPlan {
   const layout = wireEnum(OUTPUT_LAYOUTS, wire.u8(), "output layout");
-  const text = () => new TextDecoder().decode(wire.bytes(wire.u32()));
-  const bucket = text();
-  const prefix = text();
+  const bucket = wire.text();
+  const prefix = wire.text();
   return { destination: { bucket, prefix }, layout };
+}
+
+/** The names of a plan's result columns (Rust `encode_result_columns`), in order. */
+export function resultColumnNames(columns: Uint8Array): string[] {
+  const wire = wireReader(columns);
+  const names = Array.from({ length: wire.u32() }, () => {
+    const name = wire.text();
+    // The root's column that holds it, then how it prints (two bytes).
+    wire.bytes(4 + 2);
+    return name;
+  });
+  if (!wire.ended()) throw new WcolError("bug", "trailing bytes after the result columns");
+  return names;
 }
 
 /** Decode an execution graph wire: a job plan's graph, or a late read-back. */
@@ -187,7 +205,7 @@ export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
   const wire = wireReader(out);
   const tag = wire.u8();
   if (tag === WIRE_TAG_FOOTER_ROWS) {
-    const rows = wire.bytes(wire.u32());
+    const rows = wire.counted();
     return { kind: "footer", rows, resultColumns: resultColumns(wire) };
   }
   if (tag !== WIRE_TAG_EXECUTION_GRAPH) throw new WcolError("bug", `unsupported plan wire tag ${tag}`);

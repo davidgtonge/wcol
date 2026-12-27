@@ -77,7 +77,15 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Star)
             }
-            TokKind::Ident
+            TokKind::Ident if self.cur_is("all") && self.calls() => Err(ParseError::unsupported(
+                "a comparison with ALL (...)",
+                self.cur.start,
+            )),
+            TokKind::Ident if self.cur_is("all") => Err(ParseError::unsupported(
+                "ALL is a keyword here: a column of that name is written \"all\"",
+                self.cur.start,
+            )),
+            TokKind::Ident | TokKind::Quoted
                 if (quantile_named(self.cur.lex).is_some()
                     || Spread::named(self.cur.lex).is_some())
                     && self.calls() =>
@@ -85,7 +93,7 @@ impl<'a> Parser<'a> {
                 let aggregate = self.parse_aggregate()?;
                 self.parse_over(aggregate)
             }
-            TokKind::Ident => {
+            TokKind::Ident | TokKind::Quoted => {
                 let id = self.parse_ident()?;
                 if id.0.eq_ignore_ascii_case("interval")
                     && matches!(self.cur.kind, TokKind::Str | TokKind::Int)
@@ -211,10 +219,7 @@ impl<'a> Parser<'a> {
             _ => count.lex.into(),
         };
         // `INTERVAL '1' "day"` is of no unit, and named day.
-        if self.cur.kind == TokKind::Ident
-            && !self.is_quoted()
-            && interval_unit(self.cur.lex).is_some()
-        {
+        if self.cur.kind == TokKind::Ident && interval_unit(self.cur.lex).is_some() {
             // Before a unit, one number alone: `'1 year 2' MONTH` is no interval of DuckDB's.
             if text.trim().parse::<i64>().is_err() {
                 return Err(ParseError::unsupported(
@@ -250,7 +255,7 @@ impl<'a> Parser<'a> {
         self.bump()?;
         self.expect(TokKind::LParen)?;
 
-        let distinct = self.eat(TokKind::KwDistinct)?;
+        let distinct = self.eat_distinct()?;
 
         let arg = if self.cur.kind == TokKind::Star {
             self.bump()?;
@@ -324,8 +329,9 @@ impl<'a> Parser<'a> {
         self.bump()?;
         self.expect(TokKind::LParen)?;
         let refused = |at, msg| Err(ParseError::unsupported(msg, at));
-        if self.cur.kind == TokKind::KwDistinct {
-            return refused(self.cur.start, "DISTINCT only allowed with COUNT");
+        let at = self.cur.start;
+        if self.eat_distinct()? {
+            return refused(at, "DISTINCT only allowed with COUNT");
         }
         let half = Fraction { units: 5, scale: 1 };
         let (arg, fraction, written) = match written {
@@ -559,7 +565,7 @@ impl<'a> Parser<'a> {
                 otherwise: Some(Box::new(self.parse_expr_bp(0)?)),
             });
         }
-        if is("extract") && self.cur.kind == TokKind::Ident {
+        if is("extract") && matches!(self.cur.kind, TokKind::Ident | TokKind::Quoted) {
             let unit = Expr::Str(self.parse_ident()?.0.into());
             self.expect(TokKind::KwFrom)?;
             let args = vec![unit, self.parse_expr_bp(0)?];

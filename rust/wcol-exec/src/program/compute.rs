@@ -203,8 +203,6 @@ pub enum ColumnExpr {
     /// Two numbers' or two texts' comparison as a value: 1 where it holds, 0 where not, NULL
     /// where either is.
     Compare { op: CmpOp, left: u32, right: u32 },
-    /// Seconds since the epoch, UTC, down to their minute.
-    TruncMinute { seconds: u32 },
     /// The minute of the hour, 0 to 59, of seconds since the epoch, UTC.
     MinuteOfHour { seconds: u32 },
     /// A field of a date or time: DuckDB's `EXTRACT`, an integer.
@@ -293,7 +291,7 @@ impl ColumnExpr {
             Self::Cast { column, .. } | Self::Math { column, .. } | Self::Round { column, .. } => {
                 Some(column)
             }
-            Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
+            Self::MinuteOfHour { seconds } => Some(seconds),
             Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
             | Self::AddInterval { column, .. }
@@ -328,7 +326,6 @@ impl ColumnExpr {
             | Self::DateTrunc { column, .. }
             | Self::AddInterval { column, .. }
             | Self::Strftime { column, .. }
-            | Self::TruncMinute { seconds: column }
             | Self::MinuteOfHour { seconds: column }
             | Self::ByteLength { text: column }
             | Self::CharLength { text: column }
@@ -407,7 +404,6 @@ impl ColumnExpr {
             | Self::Constant(Value::Int(_))
             | Self::Cast { .. }
             | Self::Compare { .. }
-            | Self::TruncMinute { .. }
             | Self::MinuteOfHour { .. }
             | Self::DatePart { .. }
             | Self::DateTrunc { .. }

@@ -4,15 +4,17 @@
 //! aggregates alone, a constant is selected apart from their one group ([`super::over_groups`]).
 
 use super::fuse::names_key;
+use super::plan::expr_to_literal;
 use super::walk::nested_mut;
 use super::{fold, Expr, SelectItem, Written};
 
-/// Whether `expr` is a literal, a DATE's too, or a value subquery.
+/// Whether `expr` is a literal, a negative number's and a DATE's too, or a value subquery.
 pub(super) fn constant(expr: &Expr<'_>) -> bool {
     matches!(
         expr,
         Expr::Int(_) | Expr::Number(_) | Expr::Str(_) | Expr::Subquery(_)
-    ) || fold::date(expr).is_some()
+    ) || expr_to_literal(expr).is_some()
+        || fold::date(expr).is_some()
 }
 
 /// `query`, and each query in it, with each constant beside its keys one key more, by its place in

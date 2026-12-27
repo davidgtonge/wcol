@@ -309,6 +309,26 @@ fn a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part() {
     assert_eq!(file.commits, r2.commits);
 }
 
+/// A write that a full part cuts goes on where the part ended, however many parts cut it: the
+/// runs and the output are those of a host that takes each write whole.
+#[test]
+fn a_write_cut_by_full_parts_goes_on_where_each_ended() {
+    let inputs = scans(GROUPS, 2, 6000);
+    let run_in = |parts| {
+        let mut host = SpillHost::default();
+        let serve = |s: &mut StreamPoolSession| host.serve(s);
+        let (out, _) = testutil::run_pool_in(parts, &program(SPILLED), &inputs, serve).unwrap();
+        (out, host.runs, host.puts)
+    };
+    let (out, runs, writes) = run_in(RunParts::Any);
+    let longest = writes.iter().map(|put| put.3).max().unwrap();
+    for part in [longest / 7 + 1, longest - 1, longest, longest + 1] {
+        let (cut, cut_runs, puts) = run_in(RunParts::Equal(part));
+        assert!(puts.iter().any(|put| !put.2), "no part of {part} filled");
+        assert!(cut == out && cut_runs == runs, "parts of {part}");
+    }
+}
+
 /// Workers opens its pools through the FFI, which takes runs in R2's equal parts: a spilling
 /// reducer's parts are R2-shaped, as with a part buffer.
 #[test]
@@ -543,6 +563,8 @@ fn a_reducer_failure_takes_its_class_from_where_it_started() {
         class(Error::Aggregate(AggError::Overflow)),
         ErrorClass::BadInput
     );
+    // A column that is REQUIRED has no NULL in any file, so one that lacks a value is WCOL's.
+    assert_eq!(class(Error::Aggregate(AggError::Unproven)), ErrorClass::Bug);
     assert_eq!(class(Error::Internal("broken")), ErrorClass::Bug);
 }
 
@@ -568,14 +590,13 @@ fn an_input_the_reducer_refuses_is_a_reducer_failure() {
 /// allocator refuses may fit another time; any other config the planner should not have made.
 #[test]
 fn a_config_s_failure_takes_its_class_from_what_refused_it() {
-    use crate::tasks::reduce::{config_class, ConfigError, Unsupported};
+    use crate::tasks::reduce::{ConfigError, Unsupported};
     use wcol_aggregate::Invalid;
-    let class = |error| (config_class(error), Unsupported::Config(error).class());
-    let both = |class| (class, class);
-    assert_eq!(class(ConfigError::TooLarge), both(ErrorClass::Refused));
-    assert_eq!(class(ConfigError::OutOfMemory), both(ErrorClass::Retryable));
+    let class = |error| Unsupported::Config(error).class();
+    assert_eq!(class(ConfigError::TooLarge), ErrorClass::Refused);
+    assert_eq!(class(ConfigError::OutOfMemory), ErrorClass::Retryable);
     let invalid = ConfigError::Invalid(Invalid::KeyParts);
-    assert_eq!(class(invalid), both(ErrorClass::Bug));
+    assert_eq!(class(invalid), ErrorClass::Bug);
 }
 
 /// What a query's writer can act on is said in words; a bug keeps its name in the code.

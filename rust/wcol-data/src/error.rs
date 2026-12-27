@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::num::NonZeroU16;
 
 pub type WcolResult<T> = Result<T, WcolError>;
 
@@ -41,8 +42,14 @@ impl ErrorClass {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WcolError {
     class: ErrorClass,
+    /// Which of the job's sources it is about, where that is known: a task has no names of
+    /// files, so whoever has them names this one. Kept as the number after it, so that an error
+    /// is four words with it: a fifth would be copied wherever one is returned.
+    after_source: Option<NonZeroU16>,
     message: Cow<'static, str>,
 }
+
+const _: () = assert!(size_of::<WcolError>() == 4 * size_of::<usize>());
 
 impl fmt::Display for WcolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -56,8 +63,21 @@ impl WcolError {
     pub fn new(class: ErrorClass, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             class,
+            after_source: None,
             message: message.into(),
         }
+    }
+
+    /// The same failure, of the job's source `source`.
+    pub fn of_source(self, source: u16) -> Self {
+        Self {
+            after_source: NonZeroU16::new(source.wrapping_add(1)),
+            ..self
+        }
+    }
+
+    pub fn source(&self) -> Option<u16> {
+        self.after_source.map(|after| after.get() - 1)
     }
 
     pub fn class(&self) -> ErrorClass {
@@ -70,7 +90,16 @@ impl WcolError {
 
     /// The same failure, its message led by `what`.
     pub fn context(self, what: impl fmt::Display) -> Self {
-        Self::new(self.class, format!("{what}: {}", self.message))
+        let message = format!("{what}: {}", self.message);
+        self.saying(message)
+    }
+
+    /// The same failure, told as `message`.
+    pub fn saying(self, message: String) -> Self {
+        Self {
+            message: message.into(),
+            ..self
+        }
     }
 }
 
@@ -91,10 +120,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_class_survives_context_and_a_bare_message_is_a_bug() {
+    fn a_class_and_a_source_survive_context_and_a_bare_message_is_a_bug() {
         let err = WcolError::new(ErrorClass::BadInput, "row too large").context("wcs");
         assert_eq!(err.class(), ErrorClass::BadInput);
         assert_eq!(err.as_str(), "wcs: row too large");
+        assert_eq!(err.source(), None);
+        for source in [0, 3] {
+            let err = err.clone().of_source(source).context("task");
+            assert_eq!(err.source(), Some(source));
+        }
         assert_eq!(WcolError::from("slot busy").class(), ErrorClass::Bug);
         let codes = [
             ErrorClass::Refused,

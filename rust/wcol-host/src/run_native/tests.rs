@@ -85,10 +85,15 @@ pub(super) fn feed_last(session: &mut StreamPoolSession, bytes: &[u8]) {
 
 /// A task that passes its rows on.
 pub(super) fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
+    passing_to(id, sink.then(Vec::new))
+}
+
+/// A task that passes its rows on, to `sink` if it has one.
+pub(super) fn passing_to<W>(id: u32, sink: Option<W>) -> Task<W> {
     let ports = TaskPorts {
         inputs: 1,
         outputs: 1,
-        sink,
+        sink: sink.is_some(),
         tier: 0,
     };
     Task {
@@ -98,7 +103,7 @@ pub(super) fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
         outs: Vec::new(),
         ins: Vec::new(),
         spill: Spill::default(),
-        sink: sink.then(Vec::new),
+        sink,
         measured: Measured::default(),
     }
 }
@@ -112,7 +117,7 @@ fn fed(id: u32, bytes: &[u8]) -> Task<Vec<u8>> {
 }
 
 /// A stream of one row, whole.
-fn one_row() -> Vec<u8> {
+pub(super) fn one_row() -> Vec<u8> {
     row_stream(7..8).concat()
 }
 
@@ -125,7 +130,7 @@ fn chain(mut producer: Task<Vec<u8>>, mut consumer: Task<Vec<u8>>) -> Vec<Slot<V
 }
 
 /// An open task in its slot, as an executor starts with it: queued.
-pub(super) fn parked(task: Task<Vec<u8>>) -> Slot<Vec<u8>> {
+pub(super) fn parked<W>(task: Task<W>) -> Slot<W> {
     Slot::Parked { task, queued: true }
 }
 

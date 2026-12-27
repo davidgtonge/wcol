@@ -396,8 +396,35 @@ fn a_scan_that_fails_ends_the_ones_that_wait() {
             Ok(())
         })
     });
+    let error = ran.unwrap_err();
+    assert_eq!(error.class(), ErrorClass::BadInput);
+    // Of the four files, the one it is about.
+    let named = format!("{}: task ", damaged.display());
+    assert!(error.as_str().starts_with(&named), "{error}");
     std::fs::remove_file(damaged).unwrap();
-    assert_eq!(ran.unwrap_err().class(), ErrorClass::BadInput);
+}
+
+/// A read that fails, of a file cut short once it was open, names the file too.
+#[test]
+fn a_read_that_fails_names_its_file() {
+    let name = format!("wcol-cut-{}.parquet", std::process::id());
+    let cut = std::env::temp_dir().join(name);
+    std::fs::copy(root().join(HITS), &cut).unwrap();
+    let mut hits = table("hits", &[HITS]);
+    hits.files.push(cut.clone());
+    let query = query(vec![hits], "SELECT MAX(URL) FROM hits").unwrap();
+    File::options()
+        .write(true)
+        .open(&cut)
+        .unwrap()
+        .set_len(4)
+        .unwrap();
+    for executor in [Executor::Single(Order::Tiers), Threads::new(4).into()] {
+        let error = query.json(0, executor).map(|ran| ran.json).unwrap_err();
+        let named = format!("{}: task ", cut.display());
+        assert!(error.as_str().starts_with(&named), "{error}");
+    }
+    std::fs::remove_file(cut).unwrap();
 }
 
 /// A dictionary id past its dictionary's entries is the file's fault, and the scan finds it as
@@ -431,6 +458,8 @@ fn a_dictionary_id_past_its_dictionary_ends_the_query_naming_the_column() {
             assert_eq!(error.class(), ErrorClass::BadInput, "{error}");
             assert!(error.as_str().contains(&said), "{error}");
             assert!(error.as_str().contains("it uses entry "), "{error}");
+            let named = format!("{}: task ", damaged.display());
+            assert!(error.as_str().starts_with(&named), "{error}");
         }
     }
     std::fs::remove_file(damaged).unwrap();

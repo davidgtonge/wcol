@@ -54,7 +54,11 @@ pub fn position_rows(
             row_group,
         })
         .collect();
-    let unreadable = |error| describe(error, &names, &places);
+    // Of no source: a delete file is not one of the job's.
+    let unreadable = |error| {
+        let why = describe(error, &names, &places);
+        WcolError::new(why.class(), why.to_string())
+    };
     let budgets = footer_budgets(&footer, &columns).map_err(&unreadable)?;
     let config = Config {
         columns,

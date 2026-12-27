@@ -127,6 +127,57 @@ describe("a resident K-means load on a node", () => {
   });
 });
 
+describe("a node's alarm", () => {
+  /** The writes that a release does not wait for have landed. */
+  const landed = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+  it("is the resident session's between its rounds, and is set again if it goes off before the session ends", async (test) => {
+    const held = await nodeOverTable();
+    await held.node.loadResidentKMeans(residentLoad(held));
+    await landed();
+    const due = held.io.alarm;
+    assert.ok(due !== null && due > Date.now());
+    held.io.alarm = null;
+    await held.node.alarm();
+    assert.equal(held.io.alarm, due);
+    test.mock.timers.enable({ apis: ["Date"], now: due });
+    await held.node.alarm();
+    assert.equal(held.io.alarm, null);
+    const session = { ...attempt, sessionId: "session", normalization: new Uint8Array() };
+    await assert.rejects(held.node.normalizeResidentKMeans(session), /resident K-means session is missing or fenced/);
+  });
+
+  it("ends a task whose lease ran out, and is set again if it goes off before that", async (test) => {
+    const held = await nodeOverTable();
+    const [reading, reread] = [deferred(), deferred()];
+    during(held.io, "onRead", async () => {
+      reading.resolve();
+      await reread.promise;
+    });
+    const ran = assert.rejects(held.node.runParquetShardTask(shard(held)), /node execution released: lease expired/);
+    await reading.promise;
+    const due = held.io.alarm;
+    assert.ok(due !== null);
+    held.io.alarm = null;
+    await held.node.alarm();
+    assert.ok(held.io.alarm !== null && held.io.alarm >= due);
+    // The task may have renewed its lease once more before its read stopped it.
+    test.mock.timers.enable({ apis: ["Date"], now: held.io.alarm + 60_000 });
+    await held.node.alarm();
+    reread.resolve();
+    await ran;
+    await landed();
+    assert.equal(held.io.alarm, null);
+  });
+
+  it("is gone once the attempt is aborted, with its resident session", async () => {
+    const held = await nodeOverTable();
+    await held.node.loadResidentKMeans(residentLoad(held));
+    await held.node.abortAttempt({ ...attempt, error: "superseded" });
+    assert.equal(held.io.alarm, null);
+  });
+});
+
 describe("a Parquet shard task on a node", () => {
   it("writes its object", async () => {
     const held = await nodeOverTable();
@@ -211,6 +262,29 @@ describe("a node whose storage is purged while a K-means load holds it", () => {
 });
 
 describe("a node's Wasm", () => {
+  it("is each task's own: none is left for the next, and a task cut off late leaves the next one its own", async () => {
+    const held = await nodeOverTable();
+    const before = instances;
+    await held.node.runParquetShardTask(shard(held));
+    assert.equal(instances - before, 1);
+    const [reading, reread] = [deferred(), deferred()];
+    during(held.io, "onRead", async () => {
+      reading.resolve();
+      await reread.promise;
+    });
+    const cutOff = assert.rejects(held.node.runParquetShardTask(shard(held)), /node execution released: abortAttempt/);
+    await reading.promise;
+    await held.node.abortAttempt({ ...attempt, error: "superseded" });
+    // The next attempt's task reads while the last of the one before it ends.
+    during(held.io, "onRead", async () => {
+      reread.resolve();
+      await cutOff;
+    });
+    await held.node.runParquetShardTask({ ...shard(held), executionAttempt: 2, objectKey: "out/next.parquet" });
+    assert.equal(instances - before, 3);
+    assert.ok(held.bucket.objects.has("out/next.parquet"));
+  });
+
   it("is not made for a task whose attempt was aborted while the node's alarm was being set", async () => {
     const held = await nodeOverTable();
     const before = instances;

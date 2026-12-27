@@ -35,6 +35,8 @@ pub(super) enum TokKind {
 
     // literals / id
     Ident,
+    /// A name in quotes, never a keyword; its text is between them.
+    Quoted,
     Int,
     /// `1.5` or `1e308`. Integers stay [`TokKind::Int`] so values above 2^53 stay exact.
     Num,
@@ -86,6 +88,14 @@ pub(super) struct Tok<'a> {
     pub(super) lex: &'a str,
 }
 
+impl Tok<'_> {
+    /// Whether it is `word` in any case, one of SQL's words that no [`TokKind`] is kept for.
+    pub(super) fn is(&self, word: &str) -> bool {
+        self.kind == TokKind::Ident && self.lex.eq_ignore_ascii_case(word)
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Lexer<'a> {
     pub(super) s: &'a str,
     pub(super) b: &'a [u8],
@@ -312,8 +322,8 @@ impl<'a> Lexer<'a> {
         Ok(Tok { kind, start, lex })
     }
 
-    /// `"name"`, from just past its opening quote: an identifier, never a keyword, whose name
-    /// is between the quotes. Names borrow the SQL text, so one with a `""` in it is refused.
+    /// `"name"`, from just past its opening quote. Names borrow the SQL text, so one with a `""`
+    /// in it is refused.
     fn quoted_ident(&mut self, start: usize) -> PResult<Tok<'a>> {
         let close = self.s[self.i..]
             .find('"')
@@ -328,7 +338,7 @@ impl<'a> Lexer<'a> {
             return Err(self.not_sql("empty quoted identifier", start, start));
         }
         Ok(Tok {
-            kind: TokKind::Ident,
+            kind: TokKind::Quoted,
             start,
             lex: name,
         })

@@ -65,10 +65,7 @@ fn by_all(text: &str) -> bool {
         if token.kind == TokKind::Eof {
             break;
         }
-        let quoted = text[token.start..].starts_with('"');
-        if matches!(before, [TokKind::KwGroup | TokKind::KwOrder, TokKind::KwBy])
-            && !quoted
-            && token.lex.eq_ignore_ascii_case("all")
+        if matches!(before, [TokKind::KwGroup | TokKind::KwOrder, TokKind::KwBy]) && token.is("all")
         {
             return true;
         }

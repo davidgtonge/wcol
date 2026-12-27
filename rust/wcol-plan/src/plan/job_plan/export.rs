@@ -255,7 +255,7 @@ fn export_format(rows: u32, partitioned: bool, config: &PhysicalPlannerConfig) -
             ..plain
         },
         CrossSlot::Thread => {
-            let share = config.memory.unwrap_or(usize::MAX) / 8;
+            let share = config.memory.map_or(usize::MAX, |memory| memory.graph) / 8;
             let row_group_bytes = share.clamp(2 << 20, 16 << 20) as u32;
             ExportFormat {
                 row_group_rows: rows,

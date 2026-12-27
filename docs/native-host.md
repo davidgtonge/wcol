@@ -654,7 +654,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as
   Parquet shards (a CTE's table, a grouped export) than the three eighths the scans leave hold
   the shards' sinks, about 85 MiB each (`max_shards`), and the scans' floors within five eighths
-  of it, evenly between a graph's scans (`scans_memory`), or each of a read-back's scans
+  of it, evenly between a graph's scans (`GraphMemory::scans`), or each of a read-back's scans
   within what its scans may take together (below). A scan whose
   floor at its scanner's own limit (60 MiB) passes its share gets the largest limit, in whole
   MiB, at which it fits, its read window shrinking with it (`fit_scan`). Natively the read
@@ -692,7 +692,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   100 and 117 MiB of those, had nothing free and failed at their first growth
   (`room_to_grow_is_kept_beside_large_roots`). Such a graph is refused only if its largest scan
   does not fit beside its root and every other scan's output slots. A row top-k's read-back is this graph, a scan or more for each of its column
-  groups, so each is planned as if alone in the seven eighths (`row_scan_memory`), as is a scan that
+  groups, so each is planned as if alone in the seven eighths (`GraphMemory::row_scan`), as is a scan that
   writes its own Parquet file. Sharing them
   out instead gave each scan less than its pages: Q23's nine groups on ten row groups of hits
   had 0.7 MB for WatchID's 1 MiB pages at a 128 MB budget, and it failed when one came

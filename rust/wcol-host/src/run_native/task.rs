@@ -19,7 +19,7 @@ use wcol_exec::transport::spill::{
     SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 
-use super::edge::{In, Out};
+use super::edge::{In, Out, Port, Stream};
 use wcol_data::error::{WcolError, WcolResult};
 
 use super::error::task_error;
@@ -530,14 +530,14 @@ impl<W: Write> Task<W> {
     /// its port is done.
     fn outputs_done(&self) -> bool {
         let sunk = self.sink.is_none() || self.session.output_done(0) == 1;
-        sunk && self.outs.iter().all(|out| out.ended)
+        sunk && self.outs.iter().all(|out| out.stream == Stream::Ended)
     }
 
     pub(super) fn wait(&self) -> Wait {
         let filled = (0..self.ports.outputs).any(|port| self.session.output_len(port) > 0);
         if filled || self.outs.iter().any(|out| out.empty) {
             Wait::Output
-        } else if self.ins.iter().any(|into| !into.closed) {
+        } else if self.ins.iter().any(|into| into.state != Port::Closed) {
             Wait::Input
         } else {
             Wait::Nothing

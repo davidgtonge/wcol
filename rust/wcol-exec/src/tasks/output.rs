@@ -100,28 +100,43 @@ pub(crate) fn compute_and_filter<'s>(
     filter: Option<&'s mut BatchFilter>,
     selected: Option<&'s [u32]>,
 ) -> WcolResult<Option<&'s [u32]>> {
-    if let Some(computing) = computing {
-        computing.fill_stage(stage, batch, selected)?;
-    }
-    match (filter, computing) {
+    let filled = match computing {
+        Some(computing) => Some(computing.fill_stage(stage, batch, selected)?),
+        None => None,
+    };
+    match (filter, filled) {
         (None, _) => Ok(selected),
         (Some(filter), None) => filter.select(batch, selected).map(Some),
-        (Some(filter), Some(computing)) => computing.with_stage(stage, batch, |batch| {
-            filter.select(batch, selected).map(Some)
-        }),
+        (Some(filter), Some(filled)) => {
+            filled.with(|batch| filter.select(batch, selected).map(Some))
+        }
     }
 }
 
-/// `f` of `batch` with the columns `computing` last filled for it: of `batch` itself when the
-/// task computes none, so it pays one check a batch.
+/// `f` of `batch` with every column `computing` computes, the last stage's filled now for the
+/// rows `selected` keeps: of `batch` itself when the task computes none, so it pays one check a
+/// batch.
 pub(crate) fn with_computed<T>(
+    batch: &WcolBatch<'_>,
+    computing: &mut Option<Box<Computing>>,
+    selected: Option<&[u32]>,
+    f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
+) -> WcolResult<T> {
+    match computing {
+        None => f(batch),
+        Some(computing) => computing.fill_last(batch, selected)?.with(f),
+    }
+}
+
+/// [`with_computed`] of a batch an output still holds, whose columns are filled.
+pub(crate) fn with_computed_again<T>(
     batch: &WcolBatch<'_>,
     computing: &mut Option<Box<Computing>>,
     f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
 ) -> WcolResult<T> {
     match computing {
         None => f(batch),
-        Some(computing) => computing.with(batch, f),
+        Some(computing) => computing.again(batch)?.with(f),
     }
 }
 

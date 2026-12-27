@@ -61,6 +61,7 @@ impl Ints {
                 | ColumnExpr::Math { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
+                | ColumnExpr::Day { .. }
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
                 | ColumnExpr::DateSub { .. }

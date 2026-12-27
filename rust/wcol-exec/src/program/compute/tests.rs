@@ -118,9 +118,9 @@ fn expressions_round_trip() {
             column: 4,
             to: CastTo::Float,
         },
-        ColumnExpr::Cast {
+        ColumnExpr::Day {
             column: 4,
-            to: CastTo::Date(TimeUnit::Micros),
+            unit: TimeUnit::Micros,
         },
         ColumnExpr::Math {
             column: 5,
@@ -167,5 +167,33 @@ fn expressions_round_trip() {
         assert_eq!(decode_computed(&mut cur).unwrap(), computed);
         assert!(cur.exhausted());
         assert!(decode_computed(&mut Cursor::new(&wire[..wire.len() - 1])).is_err());
+    }
+}
+
+/// A day is written as a cast to a DATE, as it was when it was one.
+#[test]
+fn a_day_is_a_cast_on_the_wire() {
+    let wire = |expr| {
+        let mut wire = Vec::new();
+        encode_computed(&Computed { id: 7, expr }, &mut wire);
+        wire
+    };
+    let units = [
+        TimeUnit::Seconds,
+        TimeUnit::Millis,
+        TimeUnit::Micros,
+        TimeUnit::Nanos,
+    ];
+    for (tag, unit) in (3..).zip(units) {
+        assert_eq!(wire(ColumnExpr::Day { column: 4, unit }), [7, 9, 4, tag]);
+    }
+    let casts = [
+        (CastTo::Int32, 0),
+        (CastTo::Float, 2),
+        (CastTo::TryInt32, 7),
+        (CastTo::TryFloat, 9),
+    ];
+    for (to, tag) in casts {
+        assert_eq!(wire(ColumnExpr::Cast { column: 4, to }), [7, 9, 4, tag]);
     }
 }

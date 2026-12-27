@@ -212,7 +212,7 @@ impl OwnedColumn {
 
     /// Bytes its buffers take on the heap, and its dictionary's entries, whoever else shares
     /// them, if `new` says they are not counted yet.
-    pub(super) fn heap_bytes(&self, new: &mut impl FnMut(&DictEntries) -> bool) -> usize {
+    pub(super) fn heap_bytes(&self, mut new: impl FnMut(&DictEntries) -> bool) -> usize {
         let data = match &self.data {
             OwnedData::I64(values) => values.heap_bytes(),
             OwnedData::F64(values) => values.heap_bytes(),

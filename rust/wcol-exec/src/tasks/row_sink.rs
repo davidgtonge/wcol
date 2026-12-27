@@ -223,7 +223,7 @@ impl RowSink {
     }
 
     /// How many times over a batch pushed may hold its text at once
-    /// ([`OwnedWcolBatch::text_bytes`]): the batch, its dictionary ids sent as plain values
+    /// ([`wcol_data::WcolBatch::text_bytes`]): the batch, its dictionary ids sent as plain values
     /// or not; the batch and its ranges' parts as it splits; and the batch and its rows held
     /// for Parquet, five times over as they are written ([`parquet_sink_bytes`]).
     pub(crate) fn text_copies(&self) -> usize {

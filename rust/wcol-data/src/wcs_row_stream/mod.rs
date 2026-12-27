@@ -35,7 +35,7 @@ enum Staged {
         base: usize,
     },
     Rows {
-        batch: OwnedWcolBatch,
+        rows: StreamRows,
         next_row: usize,
     },
     /// Whole frames another stream's reader passed on ([`RowFrameForward`]).
@@ -46,6 +46,10 @@ enum Staged {
     },
     End,
 }
+
+/// Rows to write into frames, and nothing else: their dictionary ids are the ones their stream
+/// gave the entries it sends, which need not be their places in the batch's own dictionaries.
+struct StreamRows(OwnedWcolBatch);
 
 /// How a row stream sends its dictionaries, fixed when it opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,7 +187,7 @@ impl RowBatchWcsEgress {
     /// it over, forgetting the last one's. A scan's row groups come once each, in order, so a
     /// scope it leaves is finished. Rows a finaliser forwards interleave their producers'
     /// scopes, so one can return: its dictionary is sent again once it pays.
-    pub fn push_batch(&mut self, mut batch: OwnedWcolBatch) -> WcolResult<()> {
+    pub fn push_batch(&mut self, batch: OwnedWcolBatch) -> WcolResult<()> {
         if self.stream_ended {
             return Err(WcolError::from("WCS stream already ended"));
         }
@@ -204,13 +208,11 @@ impl RowBatchWcsEgress {
             });
             Ok(())
         };
-        match &mut self.dictionaries {
-            SentDictionaries::Whole(columns) => {
-                send_whole(columns, &mut batch, &mut self.views, stage)?;
-            }
-            SentDictionaries::Referenced(columns) => send_referenced(columns, &mut batch, stage)?,
-        }
-        self.staged.push_back(Staged::Rows { batch, next_row: 0 });
+        let rows = match &mut self.dictionaries {
+            SentDictionaries::Whole(columns) => send_whole(columns, batch, &mut self.views, stage)?,
+            SentDictionaries::Referenced(columns) => send_referenced(columns, batch, stage)?,
+        };
+        self.staged.push_back(Staged::Rows { rows, next_row: 0 });
         self.lay_out_next()
     }
 
@@ -270,13 +272,9 @@ impl RowBatchWcsEgress {
                         end: chunk.entries.end,
                     }
                 }
-                Staged::Rows { batch, next_row } => lay_out_rows(
-                    batch,
-                    *next_row,
-                    self.payload,
-                    &mut self.views,
-                    &mut self.sizes,
-                )?,
+                Staged::Rows { rows, next_row } => {
+                    rows.lay_out(*next_row, self.payload, &mut self.views, &mut self.sizes)?
+                }
             });
         }
         Ok(self.next)
@@ -306,14 +304,11 @@ impl RowBatchWcsEgress {
                 let done = next.end == dictionary.as_entries().len();
                 (FRAME_DICTIONARY, self.partition, done)
             }
-            Some(Staged::Rows { batch, next_row }) => {
-                write_rows(batch, *next_row..next.end, payload, &mut self.views)?;
+            Some(Staged::Rows { rows, next_row }) => {
+                rows.write(*next_row..next.end, payload, &mut self.views)?;
                 *next_row = next.end;
-                (
-                    FRAME_DATA_BATCH,
-                    self.partition,
-                    next.end >= batch.row_count(),
-                )
+                let done = next.end >= rows.0.row_count();
+                (FRAME_DATA_BATCH, self.partition, done)
             }
         };
         wcs::write_header(
@@ -355,14 +350,15 @@ impl RowBatchWcsEgress {
     }
 }
 
-/// `stage` each of `batch`'s dictionaries that pays, from its first entry not sent, and expand
-/// the columns of the others.
+/// `batch`'s rows to write once `stage` has each of its dictionaries that pays, from its first
+/// entry not sent: the columns of the others as plain values, and those as they are, since a
+/// dictionary sent whole has the scan's numbers.
 fn send_whole(
     columns: &mut HashMap<u32, Sent>,
-    batch: &mut OwnedWcolBatch,
+    mut batch: OwnedWcolBatch,
     views: &mut Vec<WcolColumn<'static>>,
     mut stage: impl FnMut(u32, DictEntries, usize, usize) -> WcolResult<()>,
-) -> WcolResult<()> {
+) -> WcolResult<StreamRows> {
     let mut plain = Vec::new();
     let mut held = mem::take(views);
     let view = batch.view_with(&mut held);
@@ -393,15 +389,16 @@ fn send_whole(
     if !plain.is_empty() {
         batch.expand_dicts(&plain)?;
     }
-    Ok(())
+    Ok(StreamRows(batch))
 }
 
-/// Number `batch`'s dictionary ids as the stream does, and `stage` the entries new to it.
+/// `batch`'s rows to write, numbered as the stream numbers them, once `stage` has the entries
+/// new to it.
 fn send_referenced(
     columns: &mut HashMap<u32, HashMap<u32, u32>>,
-    batch: &mut OwnedWcolBatch,
+    mut batch: OwnedWcolBatch,
     mut stage: impl FnMut(u32, DictEntries, usize, usize) -> WcolResult<()>,
-) -> WcolResult<()> {
+) -> WcolResult<StreamRows> {
     batch.remap_dict_ids(|column, ids, nulls, dictionary| {
         // The receiver decodes ids against the column's dictionary, so its first rows of the
         // scope bring one, even with no entries.
@@ -423,7 +420,8 @@ fn send_referenced(
             true => stage(column, dictionary.as_entries().subset(&added)?, 0, base),
             false => Ok(()),
         }
-    })
+    })?;
+    Ok(StreamRows(batch))
 }
 
 /// The header of the frame that starts `wire`.
@@ -435,49 +433,51 @@ fn passed_on(wire: &[u8]) -> WcolResult<Header> {
     }
 }
 
-/// The `DATA_BATCH` frame of `batch`'s rows from `start`: as many as fit `max_payload`. An
-/// empty batch is one frame of no rows, which still carries its columns.
-fn lay_out_rows(
-    batch: &OwnedWcolBatch,
-    start: usize,
-    max_payload: usize,
-    views: &mut Vec<WcolColumn<'static>>,
-    sizes: &mut FrameSizes,
-) -> WcolResult<Next> {
-    let mut columns = mem::take(views);
-    let view = batch.view_with(&mut columns);
-    let (rows, body) = match view.row_count {
-        0 => (0, projection_body_byte_len(view, 0..0)?),
-        _ => row_span(view, start, max_payload, sizes)?,
-    };
-    *views = emptied_views(columns);
-    let payload = DATA_BATCH_PREFIX + body;
-    if payload > max_payload {
-        return Err(WcolError::from(format!(
-            "wcs: row_frame_exceeds_payload (rows={rows} encoded={payload} max={max_payload})"
-        )));
+impl StreamRows {
+    /// The `DATA_BATCH` frame of its rows from `start`: as many as fit `max_payload`. An
+    /// empty batch is one frame of no rows, which still carries its columns.
+    fn lay_out(
+        &self,
+        start: usize,
+        max_payload: usize,
+        views: &mut Vec<WcolColumn<'static>>,
+        sizes: &mut FrameSizes,
+    ) -> WcolResult<Next> {
+        let mut columns = mem::take(views);
+        let view = self.0.view_with(&mut columns);
+        let (rows, body) = match view.row_count {
+            0 => (0, projection_body_byte_len(view, 0..0)?),
+            _ => row_span(view, start, max_payload, sizes)?,
+        };
+        *views = emptied_views(columns);
+        let payload = DATA_BATCH_PREFIX + body;
+        if payload > max_payload {
+            return Err(WcolError::from(format!(
+                "wcs: row_frame_exceeds_payload (rows={rows} encoded={payload} max={max_payload})"
+            )));
+        }
+        Ok(Next {
+            payload,
+            end: start + rows,
+        })
     }
-    Ok(Next {
-        payload,
-        end: start + rows,
-    })
-}
 
-/// Write `batch`'s `rows` as the `DATA_BATCH` payload `lay_out_rows` sized, filling `payload`.
-fn write_rows(
-    batch: &OwnedWcolBatch,
-    rows: Range<usize>,
-    payload: &mut [u8],
-    views: &mut Vec<WcolColumn<'static>>,
-) -> WcolResult<()> {
-    let mut columns = mem::take(views);
-    let view = batch.view_with(&mut columns);
-    let (prefix, body) = payload.split_at_mut(DATA_BATCH_PREFIX);
-    wcs::write_data_batch_prefix(prefix, view.dict_scope, body.len());
-    let written = write_projection(view, rows, body)?;
-    debug_assert_eq!(written, body.len());
-    *views = emptied_views(columns);
-    Ok(())
+    /// Write its `rows` as the `DATA_BATCH` payload [`Self::lay_out`] sized, filling `payload`.
+    fn write(
+        &self,
+        rows: Range<usize>,
+        payload: &mut [u8],
+        views: &mut Vec<WcolColumn<'static>>,
+    ) -> WcolResult<()> {
+        let mut columns = mem::take(views);
+        let view = self.0.view_with(&mut columns);
+        let (prefix, body) = payload.split_at_mut(DATA_BATCH_PREFIX);
+        wcs::write_data_batch_prefix(prefix, view.dict_scope, body.len());
+        let written = write_projection(view, rows, body)?;
+        debug_assert_eq!(written, body.len());
+        *views = emptied_views(columns);
+        Ok(())
+    }
 }
 
 /// The most rows from `start` whose frame fits `max_payload`, and their projection body's length.

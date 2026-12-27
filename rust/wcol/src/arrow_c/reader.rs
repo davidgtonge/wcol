@@ -79,18 +79,6 @@ unsafe fn c_text<'a>(at: *const c_char) -> Option<&'a CStr> {
 }
 
 impl ArrowSchema {
-    pub(super) const NONE: Self = Self {
-        format: std::ptr::null(),
-        name: std::ptr::null(),
-        metadata: std::ptr::null(),
-        flags: 0,
-        n_children: 0,
-        children: std::ptr::null_mut(),
-        dictionary: std::ptr::null_mut(),
-        release: None,
-        private_data: std::ptr::null_mut(),
-    };
-
     /// One of this schema's own C strings, which the interface has in UTF-8: empty if it is null,
     /// as a name may be.
     pub(super) fn text(&self, own: *const c_char) -> WcolResult<&str> {

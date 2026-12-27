@@ -751,10 +751,7 @@ fn rows_and_text(bytes: &[u8]) -> (usize, usize) {
     batches.iter().fold((0, 0), |(rows, text), batch| {
         let mut views = Vec::new();
         let view = batch.view_with(&mut views);
-        (
-            rows + view.row_count,
-            text + OwnedWcolBatch::text_bytes(&view, None),
-        )
+        (rows + view.row_count, text + view.text_bytes(None))
     })
 }
 

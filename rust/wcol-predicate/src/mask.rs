@@ -43,12 +43,13 @@ pub fn and_bits(mask: &mut [u32], start: usize, bits: u32, n: u32) {
     }
 }
 
-/// AND `pred` over `values` onto bits starting at `start` (`values` is at most 32).
+/// The mask word of at most 32 dictionary `ids`: a row's bit is whether `accepted` holds its
+/// entry. An id past the entries, as a NULL row's may be, is not accepted.
 #[inline]
-pub fn and_values<T: Copy>(mask: &mut [u32], start: usize, values: &[T], pred: impl Fn(T) -> bool) {
-    let n = values.len() as u32;
-    debug_assert!(n <= 32);
-    and_bits(mask, start, filter_word(values, pred), n);
+pub fn accepted_word(ids: &[u32], accepted: &[bool]) -> u32 {
+    filter_word(ids, |id| {
+        accepted.get(id as usize).copied().unwrap_or_default()
+    })
 }
 
 #[inline]

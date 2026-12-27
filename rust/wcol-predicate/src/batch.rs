@@ -1,13 +1,11 @@
 //! Evaluate compiled filters on a batch's columns.
 
 use wcol_data::error::WcolResult;
-use wcol_data::mask::is_zero;
-use wcol_data::{
-    utf8_span, DictionaryId, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn,
-};
+use wcol_data::mask::{count, is_zero};
+use wcol_data::{utf8_span, DictionaryId, EntryKind, FloatValues, WcolBatch, WcolColumn};
 
 use crate::float::FloatPred;
-use crate::integer::IntPred;
+use crate::integer::{retain_few_ints, retain_ints, IntPred};
 use crate::mask;
 use crate::text::{retain_slices, test_bytes, TextPred};
 
@@ -137,24 +135,40 @@ fn column_of<'a>(batch: &WcolBatch<'a>, column: u32) -> Result<WcolColumn<'a>, &
         .ok_or("filter column was not decoded")
 }
 
-/// Clear the rows of `mask` whose value of `values`, widened to `W`, fails `test`, or that
-/// `nulls` says are NULL. Generic over the width, so each width's loop is its own.
-fn retain_values<T: Copy + Into<W>, W>(
+/// Clear the rows of `mask` whose value of `values` fails `pred`, or that `nulls` says are NULL.
+/// Generic over the width, so each width's loop is its own.
+fn retain_floats<T: Copy + Into<f64>>(
     mask: &mut [u32],
     values: &[T],
     nulls: &[u8],
-    test: impl Fn(W) -> bool,
+    pred: &FloatPred,
 ) {
     mask::retain(mask, |row| {
-        let pass = test(values[row].into());
+        let pass = pred.test(values[row].into());
         nulls[row] != 0 && pass
     });
+}
+
+/// Whether under a quarter of the `rows` are selected, so that testing those alone beats testing
+/// all of them 32 at a time. On an M-series Mac (2026-12-27), of 32 rows a range broke even at 4
+/// selected by time and 9 by instructions, dictionary ids at 10 and 16: with 2 selected, 32 at a
+/// time took 1.8 and 4 times as long, and with all, a quarter as long for a range. The scanner
+/// does not ask: its rows are mostly all selected, and counting them costs its `=` on an id 0.1%.
+fn few_left(mask: &[u32], rows: usize) -> bool {
+    count(mask) < rows as u64 / 4
 }
 
 /// Clear the rows of `mask` whose dictionary entry `accepted` does not hold, or that `nulls`
 /// says are NULL: a NULL row's id may be any the scanner left.
 fn retain_ids(mask: &mut [u32], ids: &[u32], nulls: &[u8], accepted: &[bool]) {
-    mask::retain(mask, |row| nulls[row] != 0 && accepted[ids[row] as usize]);
+    if few_left(mask, ids.len()) {
+        return mask::retain(mask, |row| nulls[row] != 0 && accepted[ids[row] as usize]);
+    }
+    for (block, (ids, nulls)) in ids.chunks(32).zip(nulls.chunks(32)).enumerate() {
+        let valued = mask::filter_word(nulls, |n| n != 0);
+        let passed = mask::accepted_word(ids, accepted) & valued;
+        mask::and_bits(mask, block * 32, passed, ids.len() as u32);
+    }
 }
 
 /// Not inlined, nor is [`retain_float`]: their loops over the rows are to have the registers to
@@ -168,17 +182,10 @@ fn retain_int(
     mask: &mut [u32],
 ) -> WcolResult<()> {
     match column_of(batch, column)? {
-        WcolColumn::I64 { values, nulls, .. } => {
-            let test = |v: i64| pred.test(v);
-            match values {
-                IntValues::I64(v) => retain_values(mask, v, nulls, test),
-                IntValues::I32(v) => retain_values(mask, v, nulls, test),
-                IntValues::Bools(v) => {
-                    let passes = [test(0), test(1)];
-                    retain_values(mask, v, nulls, |b: u8| passes[usize::from(b != 0)])
-                }
-            }
-        }
+        WcolColumn::I64 { values, nulls, .. } => match few_left(mask, values.len()) {
+            true => retain_few_ints(mask, values, nulls, pred),
+            false => retain_ints(mask, 0, values, nulls, pred),
+        },
         WcolColumn::DictId {
             ids,
             nulls,
@@ -208,13 +215,10 @@ fn retain_float(
     mask: &mut [u32],
 ) -> WcolResult<()> {
     match column_of(batch, column)? {
-        WcolColumn::F64 { values, nulls, .. } => {
-            let test = |v: f64| pred.test(v);
-            match values {
-                FloatValues::F64(v) => retain_values(mask, v, nulls, test),
-                FloatValues::F32(v) => retain_values(mask, v, nulls, test),
-            }
-        }
+        WcolColumn::F64 { values, nulls, .. } => match values {
+            FloatValues::F64(v) => retain_floats(mask, v, nulls, pred),
+            FloatValues::F32(v) => retain_floats(mask, v, nulls, pred),
+        },
         WcolColumn::DictId {
             ids,
             nulls,
@@ -320,6 +324,19 @@ fn first_tested(text: Option<&[u8]>, test: &mut impl FnMut(&[u8]) -> bool) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::mask::full_mask;
+
+    /// The edge is a quarter of the rows, those of a last word that is not whole among them.
+    #[test]
+    fn few_are_left_below_a_quarter_of_the_rows() {
+        for n in [32, 40, 100, 8192] {
+            for (selected, few) in [(0, true), (n / 4 - 1, true), (n / 4, false), (n, false)] {
+                let mut mask = full_mask(n);
+                mask::retain(&mut mask, |row| row < selected);
+                assert_eq!(few_left(&mask, n), few, "{selected} of {n}");
+            }
+        }
+    }
 
     /// A table filled for a larger dictionary than the last holds its entries, not twice the
     /// last's: a floor counts a byte for each entry of the largest dictionary.

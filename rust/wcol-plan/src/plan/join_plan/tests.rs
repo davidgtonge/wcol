@@ -3,7 +3,9 @@ use std::sync::Arc;
 use wcol_data::error::ErrorClass;
 
 use super::*;
-use crate::plan::execution_graph::{EdgeStream, EdgeTransport, ExecutionTask, SlotId, TaskProgram};
+use crate::plan::execution_graph::{
+    EdgeStream, EdgeTransport, ExecutionGraph, ExecutionTask, SlotId, TaskProgram,
+};
 use crate::plan::physical_plan::{CrossSlot, HashAggregateConfig, ROWS_PER_REDUCER};
 use crate::plan::query_dispatch::parse_sql;
 use crate::plan::sql_parser::{inline, Names};
@@ -53,7 +55,7 @@ fn plan_on(
 }
 
 fn joins(exec: &ExecutionPlan) -> Vec<(&ExecutionTask, &JoinProgram)> {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
         panic!("a join plans a graph");
     };
     (tasks.iter())
@@ -70,7 +72,7 @@ const SELF_JOIN: &str =
 #[test]
 fn each_side_scan_sends_each_join_task_its_partition() {
     let exec = plan(SELF_JOIN, tiny(), CrossSlot::Thread).unwrap();
-    let ExecutionPlan::Graph { tasks, edges, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = &exec else {
         panic!("a join plans a graph");
     };
     let joins = joins(&exec);
@@ -125,7 +127,7 @@ fn each_sides_scans_read_their_tables_objects_and_claim_apart() {
     };
     let join = plan_join(query, &written, &sources).unwrap();
     let (exec, _, _) = join.place(8192, &config).unwrap();
-    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
         panic!("a join plans a graph");
     };
     let mut groups = Vec::new();
@@ -182,7 +184,7 @@ fn a_step_writes_no_more_files_than_a_side_has_scans() {
     };
     let written = parse_sql(sql.into(), &[], &names).unwrap();
     let step = answer_subqueries(written, &mut sources, &[], 8192, &config).unwrap();
-    let Answered::Next(ExecutionPlan::Graph { tasks, .. }, ..) = step else {
+    let Answered::Next(ExecutionPlan::Graph(ExecutionGraph { tasks, .. }), ..) = step else {
         panic!("the derived table is a step");
     };
     let writes = |task: &&ExecutionTask| matches!(task.program, TaskProgram::Finaliser(_));
@@ -265,7 +267,7 @@ fn the_join_task_count_is_a_power_of_two_within_the_reducer_cap() {
 #[test]
 fn workers_run_a_join_on_the_coordinator_or_on_nodes_of_its_own() {
     let slots = |exec: &ExecutionPlan| {
-        let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
             panic!("a join plans a graph");
         };
         let slot_of = |id: u32| tasks.iter().find(|task| task.id == id).unwrap().slot;
@@ -321,7 +323,7 @@ fn a_join_that_keeps_left_rows_builds_its_right_side() {
              AND a.d > 1"
         );
         let exec = plan(&sql, tiny(), CrossSlot::Thread).unwrap();
-        let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
             panic!("a join plans a graph");
         };
         let (_, program) = joins(&exec)[0];
@@ -365,7 +367,7 @@ fn a_full_join_drops_no_row_of_a_side() {
              AND a.id < b.id WHERE a.f > 0 AND b.f > 0"
         );
         let exec = plan(&sql, tiny(), CrossSlot::Thread).unwrap();
-        let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
             panic!("a join plans a graph");
         };
         let (_, program) = joins(&exec)[0];
@@ -402,7 +404,7 @@ fn each_equality_of_each_side_is_a_key_part() {
     let sql = "SELECT a.id FROM hits a LEFT JOIN hits b ON a.s = b.s \
                AND b.g IS NOT DISTINCT FROM a.g AND a.n = b.n AND a.id < b.id";
     let exec = plan(sql, tiny(), CrossSlot::Thread).unwrap();
-    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
         panic!("a join plans a graph");
     };
     let (_, program) = joins(&exec)[0];

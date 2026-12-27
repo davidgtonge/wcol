@@ -154,7 +154,7 @@ pub(crate) fn build_hash_graph(
     merge: &Merge,
     config: &PhysicalPlannerConfig,
     steps: Vec<CoordinatorStep>,
-) -> WcolResult<ExecutionPlan> {
+) -> WcolResult<ExecutionGraph> {
     let Some(first) = programs.first() else {
         return Err("hash graph has no scans or reducers".into());
     };
@@ -321,7 +321,7 @@ impl HashGraph<'_> {
         mut edges: Vec<ExecutionEdge>,
         slot: u32,
         steps: Vec<CoordinatorStep>,
-    ) -> WcolResult<ExecutionPlan> {
+    ) -> WcolResult<ExecutionGraph> {
         let export_base = tasks.len() as u32;
         for partition in 0..self.layout.outputs() {
             let program = self.finaliser(1, FinaliseInput::Stream, steps.clone())?;
@@ -335,7 +335,7 @@ impl HashGraph<'_> {
             });
         }
         let root_output = sink_output(self.merge.sink);
-        Ok(execution_graph(tasks, edges, export_base, root_output))
+        Ok(ExecutionGraph::new(tasks, edges, export_base, root_output))
     }
 
     /// One finaliser on the coordinator's slot, which merges the reducers it reads.
@@ -344,7 +344,7 @@ impl HashGraph<'_> {
         mut tasks: Vec<ExecutionTask>,
         mut edges: Vec<ExecutionEdge>,
         steps: Vec<CoordinatorStep>,
-    ) -> WcolResult<ExecutionPlan> {
+    ) -> WcolResult<ExecutionGraph> {
         let outputs = self.layout.outputs();
         // Its table is sized as a reducer's, and its spill runs follow the reducers' sessions.
         let input = FinaliseInput::Merge {
@@ -359,7 +359,7 @@ impl HashGraph<'_> {
         let root_id = root.id;
         tasks.push(root);
         let root_output = sink_output(self.merge.sink);
-        Ok(execution_graph(tasks, edges, root_id, root_output))
+        Ok(ExecutionGraph::new(tasks, edges, root_id, root_output))
     }
 }
 

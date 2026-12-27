@@ -23,7 +23,7 @@ use wcol_plan::plan::job_plan::{self, plan_next, JobPlan, ParquetGraph, PlanRequ
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
-use crate::native_job::{footer_counts, run_graph, run_steps, sinks, NativeTable};
+use crate::native_job::{footer_counts, run_graph, run_steps, NativeTable};
 use split::SplitFiles;
 use wcol_host::file_at::{storage_failed, write_next};
 use wcol_host::run_native::{run_native, Executor, Source};
@@ -312,17 +312,12 @@ pub fn run_export(
     else {
         return Err("not a job that exports Parquet".into());
     };
-    let ExecutionPlan::Graph {
-        tasks,
-        edges,
-        output: Some(output),
-        ..
-    } = exec
-    else {
-        return Err("an export with no graph, or no output plan".into());
+    let ExecutionPlan::Graph(graph) = exec else {
+        return Err("an export with no graph".into());
     };
+    let output = (graph.output.as_ref()).ok_or("an export with no output plan")?;
     // By id: the order their rows have where the export is sorted.
-    let mut writers: Vec<u32> = sinks(tasks, edges).collect();
+    let mut writers: Vec<u32> = graph.sinks().map(|task| task.id).collect();
     writers.sort_unstable();
     let failed = |err| storage_failed(to.folder.display(), err);
     let outs =
@@ -361,6 +356,6 @@ pub fn run_export(
     let ran: usize = steps.graphs.iter().map(|graph| graph.kinds.len()).sum();
     Ok(Exported {
         written,
-        tasks: ran + tasks.len(),
+        tasks: ran + graph.tasks.len(),
     })
 }

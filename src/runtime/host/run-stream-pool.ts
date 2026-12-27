@@ -14,8 +14,9 @@ import { untilAborted } from "../concurrency.ts";
 export type { RunStreamPoolOptions, WcolHost } from "./host-types.ts";
 
 /**
- * The rows the tasks sharing an isolate hold before they spill, in a join or a sort: a quarter
- * of its 128 MB, whose rest holds their tables, ports and pipes, and the module itself.
+ * The rows the tasks sharing an isolate hold before they spill, in a join or a window whose rows
+ * part by a key: a quarter of its 128 MB, whose rest holds their tables, ports and pipes, and the
+ * module itself. A sort does not spill, so it holds all its rows, whatever this says.
  */
 const ROW_MEMORY_BYTES = 32 * 1024 * 1024;
 

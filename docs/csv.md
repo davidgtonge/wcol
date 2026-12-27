@@ -186,7 +186,8 @@ not compared. The CSV lay on a compressed disk, so there was less than that to r
 80 MB, the footer is most of what 8 million rows did not need.
 
 A command that is killed cannot clean up. It leaves a hidden folder beside its output,
-`.<name>.wcol-<pid>`, which may be as large as the file. Delete it before you try again.
+`.<name>.wcol-<pid>`, which may be as large as the file. Delete it: a later run takes another name,
+and leaves it there.
 
 **Before v0.2.1 the kernel could kill a conversion at any of these limits.** In one early run, on an
 arm64 Neoverse-N2, it stopped conversions at limits up to 96 MB that worked on other machines, and

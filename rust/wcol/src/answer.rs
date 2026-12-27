@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
-use crate::query::{Batch, Column, Query};
+use crate::query::{Batch, Column, Planned, Query};
 use wcol_host::alloc_track;
 use wcol_host::run_native::Threads;
 
@@ -28,13 +28,46 @@ impl Query {
         stop: Arc<AtomicBool>,
         make: impl Fn(&[Column], Batch) -> WcolResult<T> + Send + Sync + 'static,
     ) -> WcolResult<Answer<T>> {
+        Asked::Query(self).answer(threads, stop, make)
+    }
+}
+
+impl Planned {
+    /// As [`Query::answer`], from its plan. It may run more than once.
+    pub fn answer<T: Send + 'static>(
+        self: Arc<Self>,
+        threads: Threads,
+        stop: Arc<AtomicBool>,
+        make: impl Fn(&[Column], Batch) -> WcolResult<T> + Send + Sync + 'static,
+    ) -> WcolResult<Answer<T>> {
+        Asked::Planned(self).answer(threads, stop, make)
+    }
+}
+
+/// What an answer's thread runs.
+enum Asked {
+    Query(Query),
+    Planned(Arc<Planned>),
+}
+
+impl Asked {
+    fn answer<T: Send + 'static>(
+        self,
+        threads: Threads,
+        stop: Arc<AtomicBool>,
+        make: impl Fn(&[Column], Batch) -> WcolResult<T> + Send + Sync + 'static,
+    ) -> WcolResult<Answer<T>> {
         // Each worker may have one batch wait for the reader, and another in its hands.
         let (to, batches) = sync_channel(threads.workers.max(1));
         let (tell, told) = sync_channel(1);
         let stopped = Arc::clone(&stop);
         let run = move || {
             alloc_track::init_thread();
-            self.rows(threads, &stopped, |columns| {
+            let (query, first) = match &self {
+                Self::Query(query) => (query, None),
+                Self::Planned(planned) => (&planned.query, Some(&planned.first)),
+            };
+            query.rows_from(first, threads, &stopped, |columns| {
                 let gone = || WcolError::from("an answer's reader is gone");
                 tell.send(columns.clone()).map_err(|_| gone())?;
                 Ok(move |batch| to.send(make(&columns, batch)?).map_err(|_| gone()))

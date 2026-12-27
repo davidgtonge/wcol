@@ -17,14 +17,14 @@ use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{GrowPlan, HostAnswer, RunOutcome};
 
 use super::edge::{In, Out, Port, Stream};
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use super::error::task_error;
 use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
-use super::memory::Room;
+use super::memory::{Freed, Room};
 use super::run::{Asked, BadTransition, Life};
-use super::spill::{spill_step, Spill, SpillOp, SpillStep};
+use super::spill::{spill_step, Grown, Spill, SpillOp, SpillStep};
 use super::wiring::TaskPorts;
 use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
 use crate::alloc_track;
@@ -106,7 +106,7 @@ pub(super) trait Host {
     /// that waits until memory comes back, and lands for the task then.
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion>;
     /// Task `at` has grown: its growth's temporary bytes go back to the pool.
-    fn grown(&mut self, at: usize) -> Result<(), BadTransition>;
+    fn grown(&mut self, at: usize, grown: Grown) -> Result<(), BadTransition>;
     /// Another task failed, and the run stops.
     fn cancelled(&self) -> bool;
 }
@@ -216,8 +216,9 @@ impl<W: Write> Task<W> {
     /// still be out: a scan that has the rows its limit takes ends with those it made ahead in
     /// flight. Each one's buffer is freed where it lands, not here, and no budget counts it: the
     /// run holds each ended scan's read window, at most sixty-four reads in all, until they land.
-    /// What is kept comes once the pool has said the most the task held of the budget.
-    pub(super) fn end(self) -> Result<impl FnOnce(u64) -> Ended<W>, NativeError> {
+    /// What is kept comes once the pool, told that the rest is free, has said the most the task held
+    /// of the budget.
+    pub(super) fn end(self) -> Result<(Freed, impl FnOnce(u64) -> Ended<W>), NativeError> {
         let Task {
             id,
             session,
@@ -227,7 +228,7 @@ impl<W: Write> Task<W> {
             ..
         } = self;
         let pipeline = session.pipeline_stats();
-        drop(session);
+        let freed = Freed::by_dropping(session);
         let sink = match sink {
             Some(mut out) => {
                 out.flush()
@@ -237,18 +238,19 @@ impl<W: Write> Task<W> {
             None => None,
         };
         let spilled_bytes = spill.bytes;
-        Ok(move |held| Ended {
+        let end = move |held| Ended {
             id,
             measured,
             held,
             pipeline,
             spilled_bytes,
             sink,
-        })
+        };
+        Ok((freed, end))
     }
 
     /// Run while the task makes progress: whether it finished, every output taken and every
-    /// stream's end sent.
+    /// stream's end sent ([`Self::check_done`]).
     pub(super) fn run_until_blocked(
         &mut self,
         at: usize,
@@ -261,16 +263,15 @@ impl<W: Write> Task<W> {
         let finished = loop {
             let mut progress = self.apply(host.completions(at))?;
             progress |= self.move_edges(&mut wakes)?;
-            let status = self.measured.heap(|| self.session.step(STEP_WORK));
+            let step = || self.spill.step(&mut self.session, STEP_WORK);
+            let (status, grown) = self.measured.heap(step);
             if status & STEP_FAILED != 0 {
                 let error = self.session.error().cloned();
                 return Err(task_error(self.id, error.unwrap_or("failed".into())));
             }
             progress |= status & STEP_PROGRESS != 0;
-            // A granted growth is done in the step after its answer is applied.
-            if self.spill.op == SpillOp::Granted {
-                self.spill.op = SpillOp::None;
-                host.grown(at)?;
+            if let Some(grown) = grown {
+                host.grown(at, grown)?;
             }
             progress |= self.take_read(at, host)?;
             progress |= status & STEP_SPILL_EXEC != 0 && self.take_spill(at, host)?;
@@ -282,9 +283,8 @@ impl<W: Write> Task<W> {
             if progress {
                 host.progressed();
             }
-            // A task holds its session until its spill op completes.
-            let holds = self.spill.op.pending();
-            if status & STEP_FINISHED != 0 && !holds && self.outputs_done() {
+            if status & STEP_FINISHED != 0 {
+                self.check_done()?;
                 break true;
             }
             if !progress || host.cancelled() {
@@ -466,11 +466,21 @@ impl<W: Write> Task<W> {
         self.took(host.submit(at, Io::Spill { io, submitted }))
     }
 
-    /// Every stream's end sent, and a sink's output written: an edge's end is sent only once
-    /// its port is done.
-    fn outputs_done(&self) -> bool {
+    /// An error, a bug, if the task, whose session has finished, is not: its end would free what a
+    /// spill op uses, or leave a consumer waiting. A session finishes only once it has nothing out
+    /// and all it sends is in its ports, which the same round then moves. [`RUN_PARTS`] is part of
+    /// why: each write is a whole part, so it is done only when its put is. Given equal parts, a
+    /// write is done with its bytes still held for a later put: show this again before that. Reads
+    /// are the exception: some may be out, and land late ([`Self::end`]).
+    fn check_done(&self) -> Result<(), NativeError> {
         let sunk = self.sink.is_none() || self.session.output_done(0) == 1;
-        sunk && self.outs.iter().all(|out| out.stream == Stream::Ended)
+        let sent = self.outs.iter().all(|out| out.stream == Stream::Ended);
+        let why = match (self.spill.op, sunk && sent) {
+            (SpillOp::None, true) => return Ok(()),
+            (SpillOp::None, false) => "finished with output left to send",
+            (SpillOp::Out | SpillOp::Asked | SpillOp::Granted, _) => "finished with a spill op out",
+        };
+        Err(task_error(self.id, WcolError::new(ErrorClass::Bug, why)))
     }
 
     pub(super) fn wait(&self) -> Wait {

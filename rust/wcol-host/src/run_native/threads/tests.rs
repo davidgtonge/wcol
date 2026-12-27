@@ -8,12 +8,18 @@ use std::sync::mpsc::channel;
 #[cfg(feature = "native")]
 use mimalloc::MiMalloc;
 use wcol_data::error::{ErrorClass, WcolError};
+use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
+use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 
 use super::super::claims::Claims;
 use super::super::io::{RangeRead, Read};
 use super::super::memory::{Floor, Pool, ScanFloor, Turns};
 use super::super::run::Life;
-use super::super::tests::{feed_last, one_row, parked, passing, passing_to, unbounded, unopenable};
+use super::super::spill::tests::grown;
+use super::super::spill::SpillOp;
+use super::super::tests::{
+    feed_last, holding, numbering, one_row, parked, passing, passing_to, unbounded, unopenable,
+};
 use super::super::Wait;
 use super::*;
 
@@ -92,6 +98,58 @@ fn a_task_that_failed_is_kept_in_the_table() {
     assert!(matches!(state.table.slots()[0], Life::Parked { .. }));
 }
 
+/// A run stopped, or refused memory, while a task's spill op is out fails with that, and the
+/// task, whose memory the op uses, stays in its slot.
+#[test]
+fn a_run_that_ends_with_a_spill_op_out_says_why_it_ended() {
+    let sort = CoordinatorStep::Sort(vec![SortKey {
+        target: SortTarget::Column(0),
+        order: KeyOrder {
+            descending: true,
+            nulls_first: false,
+        },
+    }]);
+    for refused in [false, true] {
+        let mut tasks = vec![parked(holding(1, numbering()))];
+        if refused {
+            // It cannot spill, so a refusal fails it.
+            tasks.push(parked(holding(2, sort.clone())));
+        }
+        let pool = Pool::new(0, 0, vec![Floor::default(); tasks.len()]).unwrap();
+        let stop = AtomicBool::new(false);
+        let shared = shared_within(pool, tasks, &[], &stop);
+        // As if every I/O thread were busy, so the op stays out.
+        shared.lock().io.started = shared.threads.io;
+        std::thread::scope(|scope| {
+            let shared = &shared;
+            scope.spawn(move || work(scope, shared));
+            assert!(within(TEN_SECONDS, || !shared.lock().submitted.is_empty()));
+            if !refused {
+                stop.store(true, Ordering::Relaxed);
+                shared.change(&mut shared.lock(), |table| table.wake(0));
+            }
+            let ended = within(TEN_SECONDS, || shared.lock().failed.is_some());
+            // Else a worker nothing wakes would hold the test for ever.
+            shared.fail(&mut shared.lock(), NativeError::Closed("it went on".into()));
+            assert!(ended);
+        });
+        let state = shared.lock();
+        match &state.failed {
+            Some(NativeError::Cancelled) => assert!(!refused),
+            Some(NativeError::Task { task: 2, error }) => {
+                assert!(refused);
+                assert_eq!(error.class(), ErrorClass::Refused, "{error}");
+            }
+            other => panic!("refused: {refused}: {other:?}"),
+        }
+        assert_eq!(state.submitted.len(), 1);
+        let Life::Parked { task, .. } = &state.table.slots()[0] else {
+            panic!("the task is in its slot");
+        };
+        assert_eq!(task.spill.op, SpillOp::Out);
+    }
+}
+
 /// Bytes elsewhere that answer a read late, or fail it.
 #[derive(Debug)]
 struct Late {
@@ -143,8 +201,8 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
             let Ok((Passed::End(task), _)) = passed else {
                 panic!("a finished task is its worker's to end");
             };
-            let end = task.end().unwrap();
-            let ended = shared.change(&mut state, |table| table.ended(0, end));
+            let (freed, end) = task.end().unwrap();
+            let ended = shared.change(&mut state, |table| table.ended(0, freed, end));
             assert_eq!(ended, Ok(()));
             state.free_places -= 1;
             let read = Read {
@@ -197,7 +255,7 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
     type Does = fn(&mut Worker<'_, '_, '_, Vec<u8>>);
     let lets_it_run: [(&str, Does); 3] = [
         ("a wake", |worker| worker.wake(&[1])),
-        ("a growth done", |worker| worker.grown(0).unwrap()),
+        ("a growth done", |worker| worker.grown(0, grown()).unwrap()),
         ("an event from outside", |worker| {
             let (events, from) = channel();
             events.send(Message::Event(Event::Wake(1))).unwrap();

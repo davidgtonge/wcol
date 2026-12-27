@@ -4,6 +4,11 @@ use wcol_exec::transport::spill::{encode_grow, encode_run_put_open, encode_run_r
 
 use super::*;
 
+/// As a task whose growth is done has.
+pub fn grown() -> Grown {
+    Grown(())
+}
+
 /// `bytes`, lent as a put's or a read's.
 fn lent(bytes: &mut [u8]) -> Lent {
     Lent::new(bytes.as_mut_ptr(), bytes.len()).unwrap()

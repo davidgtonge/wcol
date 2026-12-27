@@ -434,18 +434,23 @@ fn a_case_is_of_its_values_type() {
 /// A TIMESTAMP cast to a DATE is its day, by its unit, and prints as one; a DATE is itself.
 #[test]
 fn a_timestamp_casts_to_its_day() {
-    let day = |unit| ColumnExpr::Cast {
-        column: TS,
-        to: CastTo::Date(unit),
-    };
     let (planned, output) = plan("SELECT CAST(ts AS DATE), COUNT(*) FROM t GROUP BY 1").unwrap();
-    assert_eq!(planned.computed[0].expr, day(TimeUnit::Micros));
+    assert_eq!(
+        planned.computed[0].expr,
+        ColumnExpr::Day {
+            column: TS,
+            unit: TimeUnit::Micros
+        }
+    );
     assert_eq!(output[0].print, Print::Date);
     let (planned, output) = plan("SELECT CAST(DATE_TRUNC('month', d) AS DATE) FROM t").unwrap();
-    let ColumnExpr::Cast { column: 8, to } = planned.computed[1].expr else {
-        panic!("{:?}", planned.computed)
-    };
-    assert_eq!(to, CastTo::Date(TimeUnit::Seconds));
+    assert_eq!(
+        planned.computed[1].expr,
+        ColumnExpr::Day {
+            column: 8,
+            unit: TimeUnit::Seconds
+        }
+    );
     assert_eq!(output[0].print, Print::Date);
     assert!(plan("SELECT CAST(d AS DATE) FROM t")
         .unwrap()

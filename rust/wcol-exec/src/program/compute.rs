@@ -73,14 +73,12 @@ impl Ticks {
     }
 }
 
-/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE of a number or a
-/// text, or its DATE of a TIMESTAMP counting this unit.
+/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastTo {
     Int32,
     Int64,
     Float,
-    Date(TimeUnit),
     /// [`Self::Int32`], [`Self::Int64`] or [`Self::Float`], NULL past the type's range, or of a
     /// text that is no number of it: DuckDB's `TRY_CAST`.
     TryInt32,
@@ -95,7 +93,7 @@ impl CastTo {
             Self::Int32 => Self::TryInt32,
             Self::Int64 => Self::TryInt64,
             Self::Float => Self::TryFloat,
-            Self::Date(_) | Self::TryInt32 | Self::TryInt64 | Self::TryFloat => self,
+            Self::TryInt32 | Self::TryInt64 | Self::TryFloat => self,
         }
     }
 }
@@ -197,8 +195,10 @@ pub enum ColumnExpr {
     },
     /// A text as the number of type `to` it is ([`wcol_data::number`]); one that is none fails
     /// the scan. Or a number as type `to`: a float rounded half to even, as DuckDB casts one; past
-    /// `to`'s range the scan fails. Or the day a TIMESTAMP is in.
+    /// `to`'s range the scan fails.
     Cast { column: u32, to: CastTo },
+    /// The day a TIMESTAMP counting `unit` is in: DuckDB's DATE of it.
+    Day { column: u32, unit: TimeUnit },
     /// `f` of a number, a float.
     Math { column: u32, f: MathFn },
     /// A float rounded to `places` decimal places, as DuckDB's `round`
@@ -296,7 +296,8 @@ impl ColumnExpr {
                 Some(column)
             }
             Self::MinuteOfHour { seconds } => Some(seconds),
-            Self::DatePart { column, .. }
+            Self::Day { column, .. }
+            | Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
             | Self::AddInterval { column, .. }
             | Self::Strftime { column, .. } => Some(column),
@@ -326,6 +327,7 @@ impl ColumnExpr {
             Self::Cast { column, .. }
             | Self::Math { column, .. }
             | Self::Round { column, .. }
+            | Self::Day { column, .. }
             | Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
             | Self::AddInterval { column, .. }
@@ -418,6 +420,7 @@ impl ColumnExpr {
             | Self::Constant(Value::Int(_))
             | Self::Cast { .. }
             | Self::Compare { .. }
+            | Self::Day { .. }
             | Self::MinuteOfHour { .. }
             | Self::DatePart { .. }
             | Self::DateTrunc { .. }

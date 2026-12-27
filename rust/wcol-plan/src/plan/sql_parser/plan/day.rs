@@ -4,7 +4,7 @@ use super::{fold, interval, Columns, Interval, PlanError};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::kernels::compute::Format;
-use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type, Value};
+use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type, Value};
 use wcol_exec::program::result_columns::Print;
 
 const FIELD: PlanError = PlanError::Unsupported(
@@ -37,16 +37,13 @@ impl Columns<'_, '_> {
     pub(super) fn day(&mut self, cast: &Expr<'_>, time: &Expr<'_>) -> Result<u32, PlanError> {
         if let Some(days) = fold::date(cast) {
             let column = self.add(ColumnExpr::Constant(Value::Int(days * 86_400)))?;
-            let to = CastTo::Date(TimeUnit::Seconds);
-            return self.add(ColumnExpr::Cast { column, to });
+            let unit = TimeUnit::Seconds;
+            return self.add(ColumnExpr::Day { column, unit });
         }
         let column = self.resolve(time)?;
         match self.print(column) {
             Print::Date => Ok(column),
-            Print::Timestamp { unit, utc: false } => self.add(ColumnExpr::Cast {
-                column,
-                to: CastTo::Date(unit),
-            }),
+            Print::Timestamp { unit, utc: false } => self.add(ColumnExpr::Day { column, unit }),
             _ => Err(PlanError::Unsupported(
                 "a cast to DATE but of 'YYYY-MM-DD', a DATE or a TIMESTAMP without a time zone",
             )),

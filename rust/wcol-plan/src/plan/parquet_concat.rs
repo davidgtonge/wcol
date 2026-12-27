@@ -12,7 +12,7 @@ use wcol_exec::tasks::page_copy::program::{
     encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram,
 };
 use wcol_parquet::codec::Codec;
-use wcol_parquet::footer_plan::{Leaf, Plan};
+use wcol_parquet::footer_plan::{Chunk, Leaf, Plan};
 
 /// [`concat_program`], encoded.
 pub fn concat_program_from_footers(footers: &[Plan]) -> WcolResult<Vec<u8>> {
@@ -20,13 +20,14 @@ pub fn concat_program_from_footers(footers: &[Plan]) -> WcolResult<Vec<u8>> {
 }
 
 /// The program for the shards whose footers are `footers`; input `i` of the program is
-/// `footers[i]`, and each source row group becomes one output row group.
+/// `footers[i]`, and each source row group becomes one output row group, but for those of no
+/// rows, which hold nothing to copy ([`copied_chunks`]).
 pub fn concat_program(footers: &[Plan]) -> WcolResult<PageCopyProgram> {
     let codec = validate(footers)?;
     let mut row_groups = Vec::new();
     for (input, plan) in footers.iter().enumerate() {
         let input = u16::try_from(input).map_err(|_| bad_input("too many concat inputs"))?;
-        for row_group in 0..row_group_count(plan) {
+        for (row_group, _) in (0..).zip(&plan.row_groups).filter(|(_, &rows)| rows > 0) {
             row_groups.push(copy_row_group(plan, input, row_group)?);
         }
     }
@@ -38,11 +39,16 @@ pub fn concat_program(footers: &[Plan]) -> WcolResult<PageCopyProgram> {
     })
 }
 
+/// `plan`'s chunks of the row groups that have rows.
+fn copied_chunks(plan: &Plan) -> impl Iterator<Item = &Chunk> {
+    (plan.chunks.iter()).filter(|chunk| plan.row_groups[chunk.row_group as usize] > 0)
+}
+
 /// What the footers of the shards of a [`concat_program`] say of each chunk's values, in the
 /// program's order.
 pub fn chunk_stats(footers: &[Plan]) -> impl Iterator<Item = ChunkStats> + '_ {
     footers.iter().flat_map(|plan| {
-        plan.chunks.iter().map(|chunk| ChunkStats {
+        copied_chunks(plan).map(|chunk| ChunkStats {
             null_count: chunk.null_count.and_then(|nulls| i64::try_from(nulls).ok()),
             range: (chunk.min_i64.zip(chunk.max_i64)).and_then(|(min, max)| {
                 value_range(plan.leaves[chunk.leaf as usize].physical, min, max)
@@ -86,7 +92,7 @@ fn validate(footers: &[Plan]) -> WcolResult<Codec> {
             leaf.name, leaf.logical
         )));
     }
-    let codec = footers.iter().flat_map(|plan| &plan.chunks).next();
+    let codec = footers.iter().flat_map(copied_chunks).next();
     let codec = codec.map_or(Codec::Uncompressed.code(), |chunk| chunk.pages.codec);
     let written = Codec::from_code(codec)
         .filter(|codec| matches!(codec, Codec::Uncompressed | Codec::Snappy))
@@ -97,7 +103,7 @@ fn validate(footers: &[Plan]) -> WcolResult<Codec> {
                 "input {index} schema differs from input 0"
             )));
         }
-        for chunk in &plan.chunks {
+        for chunk in copied_chunks(plan) {
             if chunk.has_page_index {
                 return Err(bad_input(format!(
                     "input {index} row group {}: column indexes or bloom filters must be stripped before compaction",
@@ -113,14 +119,6 @@ fn validate(footers: &[Plan]) -> WcolResult<Codec> {
         }
     }
     Ok(written)
-}
-
-fn row_group_count(plan: &Plan) -> u32 {
-    plan.chunks
-        .iter()
-        .map(|c| c.row_group + 1)
-        .max()
-        .unwrap_or(0)
 }
 
 fn copy_row_group(plan: &Plan, input: u16, row_group: u32) -> WcolResult<CopiedRowGroup> {
@@ -223,7 +221,7 @@ mod tests {
         let plan = shard_plan();
         let wire = concat_program_from_footers(&[plan.clone(), plan.clone()]).unwrap();
         let program = decode_page_copy(&mut Cursor::new(&wire[6..])).unwrap();
-        let groups = row_group_count(&plan) as usize;
+        let groups = plan.row_groups.len();
         let inputs: Vec<u16> = program.row_groups.iter().map(|group| group.input).collect();
         assert_eq!(inputs, [vec![0; groups], vec![1; groups]].concat());
     }

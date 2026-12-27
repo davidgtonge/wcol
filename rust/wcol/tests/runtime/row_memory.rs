@@ -119,8 +119,9 @@ fn a_scan_holds_deleted_rows_within_its_floor() {
         hash_reducers: None,
     };
     let job = plan(&request).unwrap();
-    let on = Order::Tiers.into();
-    let ran = run_job(&[Source::Memory(&bytes)], &request, &job, on, None).unwrap();
+    let sources = [Source::Memory(&bytes)];
+    let on = Runner::new(&sources, Order::Tiers.into());
+    let ran = run_job(&on, &request, &job).unwrap();
     let answer: Value = serde_json::from_str(&ran.json).unwrap();
     assert_eq!(answer["rows"], serde_json::json!([[groups]]));
 }

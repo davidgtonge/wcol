@@ -73,12 +73,12 @@ fn scribble(r: &mut Reducer) {
         let Writing {
             bytes,
             widths,
-            segments: Segments { bounds, starts },
+            segments: Segments { ends, starts },
             order,
         } = &mut spills.writing;
         bytes.fill(0xA5);
         widths.fill(0xA5);
-        bounds.fill(usize::MAX);
+        ends.fill(u32::MAX);
         starts.fill(u64::MAX);
         order.fill(u32::MAX);
     }

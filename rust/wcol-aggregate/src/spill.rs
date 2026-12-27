@@ -69,6 +69,7 @@ use core::ops::Range;
 use crate::agg::{self, Agg};
 use crate::key;
 use crate::pack::MAX_FIXED;
+use crate::partitions;
 use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
 use crate::state::{Folded, Resident, Run, Spill, SpillScratch, TakeScratch};
@@ -231,7 +232,7 @@ impl Spills {
                 bytes: Box::default(),
                 widths: filled(columns, 0)?,
                 segments: Segments {
-                    bounds: [0; PARTS + 1],
+                    ends: [0; PARTS + 1],
                     starts: [0; PARTS],
                 },
                 order: Box::default(),
@@ -252,10 +253,11 @@ impl Spills {
     }
 }
 
-/// The segments of a run, one a partition: where each partition's groups start in the resident
-/// groups' order, and where its segment starts in the run, once its first block is put.
+/// The segments of a run, one a partition: where each partition's groups end in the resident
+/// groups' order ([`partitions::sort`]), and where its segment starts in the run, once its first
+/// block is put.
 pub(crate) struct Segments {
-    pub bounds: [usize; PARTS + 1],
+    pub ends: [u32; PARTS + 1],
     pub starts: [u64; PARTS],
 }
 
@@ -518,25 +520,19 @@ fn group_of<'a>(s: &Schema, stored: &'a [u8], out: &'a mut [u8; MAX_FIXED]) -> &
 }
 
 /// Put the ids of `t`'s groups in `order` by partition of `target`, each partition's in table
-/// order: where each partition's start in it. Each id's partition is held after them meanwhile.
+/// order: where each partition's end in it. Each id's partition is held after them meanwhile.
 fn order_by_partition(t: &GroupTable, order: &mut [u32], s: &Schema, target: Target) -> Segments {
     let n = t.len();
     let (ids, places) = order[..2 * n].split_at_mut(n);
-    let mut bounds = [0; PARTS + 1];
+    let mut ends = [0; PARTS + 1];
     for (id, (place, &hash)) in places.iter_mut().zip(t.hashes()).enumerate() {
         let p = partition_of(t, s, id, hash, target);
-        (*place, bounds[p + 1]) = (p as u32, bounds[p + 1] + 1);
+        // As [`partitions::count`] does.
+        (*place, ends[p + 1]) = (p as u32, ends[p + 1] + 1);
     }
-    for p in 0..PARTS {
-        bounds[p + 1] += bounds[p];
-    }
-    let mut at = bounds;
-    for (id, &place) in places.iter().enumerate() {
-        ids[at[place as usize]] = id as u32;
-        at[place as usize] += 1;
-    }
+    partitions::sort(places, 0..n as u32, ids, &mut ends);
     Segments {
-        bounds,
+        ends,
         starts: [0; PARTS],
     }
 }
@@ -613,10 +609,10 @@ pub(crate) fn commit(
     });
     stats.in_memory += run.memory;
     stats.peak_run_bytes += run.bytes - run.memory;
-    let (bounds, mut end) = (&segments.bounds, run.bytes);
+    let mut end = run.bytes;
     for p in (0..target.partitions())
         .rev()
-        .filter(|&p| bounds[p] < bounds[p + 1])
+        .filter(|&p| !partitions::run(&segments.ends, p).is_empty())
     {
         let offset = segments.starts[p];
         let partition = &mut spills.partitions[target.first() + p];

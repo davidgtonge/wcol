@@ -9,7 +9,8 @@
 //!   change and its queue insertion happen under it together. It is never held while a task
 //!   steps or a read runs.
 //! - **One call changes that state,** [`Signals::change`], and tells the threads that wait for
-//!   what came about: a task ready, I/O to run, nothing more to wait for, the run's end.
+//!   what came about: a task ready, I/O to run, nothing more to wait for, the run's end. What
+//!   only takes from it, and so brings nothing about, goes past that ([`Guarded`]).
 //! - **A worker owns the task it runs.** Dispatch takes the task out of the table and parking
 //!   puts it back, so no lock guards a session, and kernels take none. A task's first dispatch
 //!   opens its session, outside the lock, so tasks open in parallel and a worker starts as soon
@@ -317,11 +318,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
                     shared.fail(&mut state, NativeError::Stalled { waiting });
                     return;
                 }
-                Idle::Wait => {
-                    let waited = Instant::now();
-                    state = shared.signals.wait_for_task(state);
-                    shared.change(&mut state, |state| state.idle += waited.elapsed());
-                }
+                Idle::Wait => state = shared.signals.wait_for_task(state),
             }
             continue;
         };
@@ -434,17 +431,7 @@ fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
 /// completion, wake its task, and free its place, waking every task that waited for room.
 fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
     let mut state = shared.lock();
-    loop {
-        if state.over() {
-            return;
-        }
-        let Some((at, job)) = shared.change(&mut state, State::take_io) else {
-            shared.change(&mut state, |state| state.io.idle += 1);
-            state = shared.signals.wait_for_io(state);
-            shared.change(&mut state, |state| state.io.idle -= 1);
-            continue;
-        };
-        drop(state);
+    while let Some((at, job)) = shared.signals.next_io(state) {
         if let Some((rng, most)) = &mut jitter {
             let most = most.as_nanos().min(u64::MAX as u128) as u64;
             std::thread::sleep(Duration::from_nanos(rng.below(most + 1)));
@@ -514,9 +501,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         if !self.shared.pending[at].load(Ordering::Acquire) {
             return VecDeque::new();
         }
-        let state = &mut self.shared.lock();
-        self.shared
-            .change(state, |state| state.table.completions(at))
+        self.shared.lock().completions(at)
     }
 
     fn wake(&mut self, tasks: &[usize]) {
@@ -537,7 +522,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
 
     fn submit(&mut self, at: usize, make: impl FnOnce() -> WcolResult<Io>) -> Submitted {
         let shared = self.shared;
-        if !shared.change(&mut shared.lock(), |state| state.reserve(at)) {
+        if !shared.lock().reserve(at) {
             return Submitted::NoPlace;
         }
         let io = match make() {

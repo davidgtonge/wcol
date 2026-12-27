@@ -5,7 +5,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Condvar, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::events::Message;
 use super::super::io::{Completion, Io};
@@ -108,11 +108,6 @@ impl<W> State<W> {
         })
     }
 
-    /// The I/O a thread runs next.
-    pub fn take_io(&mut self) -> Option<(usize, Io)> {
-        self.submitted.pop_front()
-    }
-
     /// Task `at`'s I/O is done, and its place free: a read's completion back, to drop, if the task
     /// has ended.
     pub fn landed(
@@ -137,7 +132,6 @@ impl<W> State<W> {
 
     fn seen(&self) -> Seen {
         Seen {
-            over: self.over(),
             queued: self.table.queued(),
             out: self.out(),
             held: self.held,
@@ -149,7 +143,6 @@ impl<W> State<W> {
 
 /// What of the state a waiting thread waits for.
 struct Seen {
-    over: bool,
     /// Tasks put on the ready queue since the run began. Not that queue's length: a change that
     /// takes one task and queues another leaves the length as it was.
     queued: usize,
@@ -160,7 +153,8 @@ struct Seen {
 }
 
 /// The state, read as it is and changed only by [`Signals::change`], so that nothing a thread
-/// waits for comes about with no thread told.
+/// waits for comes about with no thread told. What only takes from it is here, and in
+/// [`Signals::next_io`]: it brings nothing about, and is spared the look at what did.
 pub(super) struct Guarded<W>(State<W>);
 
 impl<W> Guarded<W> {
@@ -170,6 +164,16 @@ impl<W> Guarded<W> {
 
     pub fn into_state(self) -> State<W> {
         self.0
+    }
+
+    /// [`State::reserve`].
+    pub fn reserve(&mut self, at: usize) -> bool {
+        self.0.reserve(at)
+    }
+
+    /// [`Table::completions`].
+    pub fn completions(&mut self, at: usize) -> VecDeque<Completion> {
+        self.0.table.completions(at)
     }
 }
 
@@ -222,13 +226,13 @@ impl Signals {
         let state = &mut guarded.0;
         let before = state.seen();
         let changed = change(state);
-        let now = state.seen();
-        if now.over {
-            if !before.over {
+        if state.over() {
+            if !self.over() {
                 self.end();
             }
             return changed;
         }
+        let now = state.seen();
         for _ in before.queued..now.queued {
             self.workers.notify_one();
         }
@@ -253,20 +257,29 @@ impl Signals {
         }
     }
 
-    /// A worker waits for a task.
+    /// A worker waits for a task, its time added to the run's.
     pub fn wait_for_task<'a, W>(
         &self,
         state: MutexGuard<'a, Guarded<W>>,
     ) -> MutexGuard<'a, Guarded<W>> {
-        wait(&self.workers, state)
+        let waited = Instant::now();
+        let mut state = wait(&self.workers, state);
+        state.0.idle += waited.elapsed();
+        state
     }
 
-    /// An I/O thread waits for I/O.
-    pub fn wait_for_io<'a, W>(
-        &self,
-        state: MutexGuard<'a, Guarded<W>>,
-    ) -> MutexGuard<'a, Guarded<W>> {
-        wait(&self.io, state)
+    /// The I/O a thread runs next, the state let go: waited for while there is none, and `None`
+    /// once the run is over.
+    pub fn next_io<W>(&self, mut state: MutexGuard<'_, Guarded<W>>) -> Option<(usize, Io)> {
+        while !state.over() {
+            if let Some(io) = state.0.submitted.pop_front() {
+                return Some(io);
+            }
+            state.0.io.idle += 1;
+            state = wait(&self.io, state);
+            state.0.io.idle -= 1;
+        }
+        None
     }
 }
 

@@ -443,7 +443,7 @@ describe("a stall watch", () => {
   /** What `watch` says once `ms` more of the test's own time have passed. */
   async function after(t: TestContext, watch: StallWatch, ms: number): Promise<string> {
     t.mock.timers.tick(ms);
-    const stall = await Promise.race([watch.stalled, undefined]);
+    const stall = await Promise.race([watch.stalled, Promise.resolve(undefined)]);
     return stall?.message ?? "waiting";
   }
 

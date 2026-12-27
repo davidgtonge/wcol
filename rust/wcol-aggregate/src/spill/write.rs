@@ -5,8 +5,9 @@ use super::blocks::{keep, place, Place};
 use super::{room, Form, Spills, Writing, PARTS};
 use crate::agg;
 use crate::run::{self, Segment};
+use crate::state::{Resident, Scratch, Setup, Spill, SpillWait};
 use crate::table::GroupTable;
-use crate::{Error, Resident, Scratch, Setup, Spill, SpillWait};
+use crate::Error;
 
 /// The partition of the group at `written` in the resident groups' order.
 fn partition_at(bounds: &[usize; PARTS + 1], written: usize) -> usize {

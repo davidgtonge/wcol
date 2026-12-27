@@ -5,6 +5,7 @@ use super::events::{answer, cases, end_frame, frame_of, Case, Host};
 use super::*;
 use crate::schema::COUNT_DISTINCT;
 use crate::spill::{Segments, Writing};
+use crate::state::Then;
 
 /// Fill with garbage all that no step may read of the ones before it: the scratch buffers, and
 /// what the buffers with an owner hold while it has nothing in them. Each struct is taken apart

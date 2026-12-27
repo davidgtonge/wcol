@@ -17,15 +17,14 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-model-"));
 const source = await parquetOf("SELECT (i * 7919) % 1009 AS x, (i * 104729) % 997 AS y FROM range(20000) r(i)", dir);
 fs.rmSync(dir, { recursive: true });
 
-/** A model trained on `NODES` nodes, each call of theirs after `before`: its record once it has ended, and what it published. */
-async function trained(jobId: string, before: BeforeCall) {
-  const bucket = jobBucket(source);
+/** A model trained on `nodes` nodes, each call of theirs after `before`: its record once it has ended, and what it published. */
+async function trained(jobId: string, before: BeforeCall, nodes = NODES, bucket = jobBucket(source)) {
   const jobs = inProcessCluster(bucket, { before });
   const accepted = await jobs.submit({
     jobId,
     sources: { t: { bucket: "output", key: SOURCE } },
     sql: "CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=3, max_iterations=6) AS SELECT x, y FROM t",
-    maxNodes: NODES,
+    maxNodes: nodes,
     minBytesPerNode: 1,
   });
   assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
@@ -70,6 +69,26 @@ describe("training a model", () => {
     assert.deepEqual(resumed.record.modelSummary, once.record.modelSummary);
     assert.ok(once.model);
     assert.deepEqual(resumed.model?.centroids, once.model.centroids);
+  });
+
+  it("stops the one node of a lost attempt before the next begins", { timeout: 60_000 }, async () => {
+    const bucket = jobBucket(source);
+    // What a node writes of a session once it has let its rows go.
+    const released = () => [...bucket.objects.keys()].filter((key) => key.endsWith("-resident-memory.json"));
+    const atLoad: string[][] = [];
+    const { record } = await trained(
+      "one-node",
+      ({ method, params }) => {
+        if (method === "loadResidentKMeans") atLoad.push(released());
+        // The first attempt loses its node, whose release is lost with it.
+        const { executionAttempt } = params as { executionAttempt: number };
+        if (executionAttempt === 1 && /^(runResidentKMeansRound|releaseResidentKMeans)$/.test(method)) throw new WcolError("retryable", "resident node lost");
+      },
+      1,
+      bucket,
+    );
+    assert.deepEqual([record.state, record.executionAttempt], ["completed", 2], JSON.stringify(record));
+    assert.deepEqual(atLoad, [[], ["_jobs/one-node/a1/t0-resident-memory.json"]]);
   });
 
   it("releases its nodes once every call of a failed round has ended, and fails for the round", { timeout: 60_000 }, async () => {

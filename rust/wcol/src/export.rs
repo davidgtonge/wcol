@@ -14,7 +14,7 @@ mod split;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -40,6 +40,17 @@ pub const BATCH_ROWS: u32 = 8192;
 pub enum Target {
     File(PathBuf),
     Folder(PathBuf),
+}
+
+impl Target {
+    /// What `name` asks for: a folder if it ends in a separator, else one file.
+    pub fn named(name: PathBuf) -> Self {
+        let end = name.as_os_str().as_encoded_bytes().last();
+        match end.is_some_and(|&end| end == b'/' || char::from(end) == MAIN_SEPARATOR) {
+            true => Self::Folder(name),
+            false => Self::File(name),
+        }
+    }
 }
 
 /// The rows a row group has at most without `target_row_group_rows`: as DuckDB's, which reads a
@@ -412,7 +423,7 @@ pub(crate) fn write_export(
             let [file, parts @ ..] = &files[..] else {
                 return Err("an export that no task writes".into());
             };
-            join::join(file, parts, on.executor, on.memory)?;
+            join::join(file, parts, on)?;
             Written::file(file)?
         }
         // Each file is closed once counted: Windows renames no folder that has one open.

@@ -2,7 +2,7 @@
 
 A query's answer can be Parquet files in place of JSON. So you can filter, reshape or sum up large files, and query the result again.
 
-The command and Cloudflare write Parquet. In the browser, the answer is always JSON.
+The command, [Python](python.md#write-an-answer-as-parquet) and Cloudflare write Parquet. In the browser, the answer is always JSON.
 
 ## On your machine
 

@@ -21,5 +21,12 @@ def reads() -> int:
         return sum(row["n"] for row in rows)
 
 
+def writes() -> int:
+    answer = wcol.query({"a": "a.parquet"}, "SELECT 1")
+    names: list[str] = answer.columns
+    written: wcol.Written = answer.write_parquet(Path("b.parquet"))
+    return written.rows + len(names)
+
+
 def refused(error: wcol.WcolError) -> bool:
     return error.code == "WCOL_REFUSED"

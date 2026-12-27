@@ -327,12 +327,13 @@ impl ParquetEncode {
             if held.rows > 0 && which(held) {
                 let rows = std::mem::replace(held, Held::new(schema)).into_chunk(schema)?;
                 if gathers && rows.ids.is_none() {
-                    if pages.encoded.is_empty() && pages.dictionary.is_none() {
-                        pages.dictionary = Dictionary::new(schema);
-                    }
-                    if let Some(mut dictionary) = pages.dictionary.take() {
+                    let dictionary = match pages {
+                        Pages::None => Dictionary::new(schema),
+                        _ => pages.take_dictionary(),
+                    };
+                    if let Some(mut dictionary) = dictionary {
                         if dictionary.extend(&rows, most) {
-                            pages.dictionary = Some(dictionary);
+                            *pages = Pages::Gathering(dictionary);
                             continue;
                         }
                         if let Some(before) = dictionary.into_chunk() {
@@ -349,7 +350,7 @@ impl ParquetEncode {
     /// Encode the rows that dictionaries hold, a column at a time.
     fn encode_dictionaries(&mut self, encoder: &mut PageEncoder) -> WcolResult<()> {
         for (schema, pages) in self.schema.iter().zip(&mut self.pages) {
-            let dictionary = pages.dictionary.take();
+            let dictionary = pages.take_dictionary();
             if let Some(chunk) = dictionary.and_then(Dictionary::into_chunk) {
                 pages.push(encoder.encode(schema, chunk)?);
             }
@@ -406,15 +407,8 @@ impl ParquetEncode {
 
     /// Bytes the row group occupies: its pages and dictionaries, and the rows held for more.
     fn row_group_bytes(&self) -> usize {
-        let pages: u64 = (self.pages.iter())
-            .map(|pages| pages.place.compressed_size)
-            .sum();
-        let dictionaries = self
-            .pages
-            .iter()
-            .filter_map(|pages| pages.dictionary.as_ref());
-        let dictionaries: usize = dictionaries.map(Dictionary::held_bytes).sum();
-        (self.held_bytes().saturating_add(pages as usize)).saturating_add(dictionaries)
+        let pages: usize = self.pages.iter().map(Pages::bytes).sum();
+        self.held_bytes().saturating_add(pages)
     }
 }
 

@@ -357,7 +357,7 @@ fn opening_a_sink_reserves_no_row_group() {
     )
     .unwrap();
     assert_eq!(sink.out.pending.capacity(), 0);
-    assert!((sink.pages.iter()).all(|pages| pages.encoded.capacity() == 0));
+    assert!((sink.pages.iter()).all(|pages| matches!(pages, Pages::None)));
     for held in &sink.held {
         assert_eq!(held.present.capacity(), 0);
         match &held.values {

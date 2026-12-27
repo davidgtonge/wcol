@@ -76,10 +76,28 @@ pub(crate) fn after(r: &Reducer, before: Before) {
         }
         Phase::Rebuilding { .. } | Phase::Sending { .. } => {}
     }
+    assert!(
+        rows_wait(&r.phase) || !c.decoded.waiting(),
+        "decoded rows left unapplied"
+    );
     assert_eq!(counted(c), before.counted, "bytes counted, not granted");
     let table = r.stats().table.total().allocated;
     assert!(table <= c.resident.held as u64, "the table past its bytes");
     spill::blocks::check(&c.spills.blocks);
+}
+
+/// Whether rows of a frame or a block may wait for `phase` to end what it does.
+fn rows_wait(phase: &Phase) -> bool {
+    match phase {
+        Phase::Receiving(from) => matches!(from.at, At::Growing(..)),
+        Phase::Rebuilding { wait, .. } => matches!(wait, Some(RebuildWait::Grow(_))),
+        Phase::Spilling { then, .. } => matches!(then, Then::Receive { .. } | Then::Rebuild { .. }),
+        Phase::Folding { .. }
+        | Phase::Sending { .. }
+        | Phase::Closing
+        | Phase::Finished
+        | Phase::Failed(_) => false,
+    }
 }
 
 /// The bytes the host granted that the reducer counts: the table's, and the blocks'.

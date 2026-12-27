@@ -1,14 +1,18 @@
 //! A partition's rebuild: its segments read back a block at a time, their groups upserted as
 //! an input frame's are.
 
+use core::ops::Range;
+
 use super::blocks::{take_block, Blocks};
-use super::{room, Open, Rebuild, READ};
+use super::{room, Open, Reading, Rebuild, Spills};
 use crate::agg;
-use crate::machine::upserted;
+use crate::decoded::Decoded;
+use crate::frame::RowsOut;
+use crate::machine::take;
 use crate::run::{self, Next, Shape};
 use crate::schema::Schema;
-use crate::table::{upsert, Batch, GroupTable, Short};
-use crate::{filled, oom, Charge, Error, Meter, ReduceStats, Setup, Source, Workspace};
+use crate::table::{GroupTable, Short};
+use crate::{filled, oom, Charge, Error, Meter, Setup, Source};
 
 /// Why a rebuild stopped taking its partition's rows.
 pub(crate) enum Rebuilt {
@@ -26,50 +30,63 @@ pub(crate) enum Rebuilt {
 pub(crate) fn rebuild(
     setup: &Setup,
     b: &mut Rebuild,
-    blocks: &mut Blocks,
+    spills: &mut Spills,
     table: &mut GroupTable,
-    ws: &mut Workspace,
+    decoded: &mut Decoded,
+    ids: &mut [u32],
     meter: &mut Meter,
 ) -> Result<Rebuilt, Error> {
     let (schema, io_bytes) = (&setup.config.schema, setup.config.io_bytes);
+    let (blocks, reading) = (&mut spills.blocks, &mut spills.reading);
     let room = room(&setup.config);
     loop {
         if b.cursor.fetched == 0 {
-            if let Some(read) = read_segment(io_bytes, b, blocks, ws, meter)? {
+            if let Some(read) = read_segment(io_bytes, b, blocks, reading, meter)? {
                 return Ok(Rebuilt::Read(read));
             }
         }
         let shape = match &b.open {
             Some(open) => open.shape,
             None => {
-                b.open = Some(open_segment(schema, b, ws)?);
+                b.open = Some(open_segment(schema, b, reading)?);
                 continue;
             }
         };
-        let (block, decoded) = (b.cursor.block, b.decoded.1);
-        if b.next < decoded {
-            meter.charge(Charge::Upsert);
-            if let Some(short) = apply_block(shape, b, table, ws, &mut meter.stats)? {
-                return Ok(Rebuilt::Short(short));
+        let n = b.cursor.block.n;
+        if n > 0 {
+            if decoded.waiting() {
+                meter.charge(Charge::Upsert);
+                let block = laid_out(reading, b.cursor);
+                let keys = &block[run::keys(block, shape, n)];
+                let sketches = &block[run::sketch_bytes(block, shape, n)];
+                let batch = decoded.batch(keys, sketches);
+                let (applied, short) = take(batch, table, ids, &mut meter.stats)?;
+                decoded.applied(applied);
+                if let Some(short) = short {
+                    return Ok(Rebuilt::Short(short));
+                }
+                continue;
             }
-            continue;
+            if decoded.end() < n {
+                meter.charge(Charge::Decode);
+                let (groups, out) = decoded.take(n);
+                meter.stats.spill.read.records += groups.len() as u64;
+                let block = laid_out(reading, b.cursor);
+                decode_block(schema, block, shape, &reading.widths, n, groups, out);
+                continue;
+            }
+            b.cursor.pos += b.cursor.block.len;
+            b.cursor.block = run::Block::default();
         }
-        if decoded < block.n {
-            meter.charge(Charge::Decode);
-            let groups = decode_block(setup, shape, b, ws);
-            meter.stats.spill.read.records += groups as u64;
-            continue;
-        }
-        if block.n > 0 {
-            b.cursor.pos += block.len;
-            (b.cursor.block, b.decoded, b.next) = (run::Block::default(), (0, 0), 0);
-        }
-        let unread = &ws.read[b.cursor.pos..b.cursor.end];
+        let unread = &reading.bytes[b.cursor.pos..b.cursor.end];
         let (place, more) = (run::place(b.cursor), b.cursor.fetched < b.segment.bytes);
-        match run::next(unread, place, more, shape, room, &mut ws.decoded) {
-            Next::Block(block) => b.cursor.block = block,
+        match run::next(unread, place, more, shape, room, &mut reading.unzipped) {
+            Next::Block(block) => {
+                b.cursor.block = block;
+                decoded.begin();
+            }
             Next::Refill => {
-                if let Some(read) = read_segment(io_bytes, b, blocks, ws, meter)? {
+                if let Some(read) = read_segment(io_bytes, b, blocks, reading, meter)? {
                     return Ok(Rebuilt::Read(read));
                 }
             }
@@ -122,10 +139,10 @@ fn read_segment(
     io_bytes: usize,
     b: &mut Rebuild,
     blocks: &mut Blocks,
-    ws: &mut Workspace,
+    reading: &mut Reading,
     meter: &mut Meter,
 ) -> Result<Option<Read>, Error> {
-    let (read, stats) = (&mut ws.read, &mut meter.stats.spill);
+    let (read, stats) = (&mut reading.bytes, &mut meter.stats.spill);
     let segment = b.segment;
     let at = segment.offset + b.cursor.fetched;
     if at < segment.memory {
@@ -148,15 +165,15 @@ fn read_segment(
     }))
 }
 
-/// The first read of `b`'s segment is in `ws.read`: take its widths and the segment before it
+/// The first read of `b`'s segment is in `reading`: take its widths and the segment before it
 /// from its header, and its blocks from after it. A header that does not describe `s`'s
 /// columns at widths they take is a corrupt run.
-fn open_segment(s: &Schema, b: &mut Rebuild, ws: &mut Workspace) -> Result<Open, Error> {
+fn open_segment(s: &Schema, b: &mut Rebuild, reading: &mut Reading) -> Result<Open, Error> {
     let corrupt = Error::CorruptRun(b.segment.run);
     let columns = s.columns().columns();
-    let bytes = &ws.read[b.cursor.pos..b.cursor.end];
+    let bytes = &reading.bytes[b.cursor.pos..b.cursor.end];
     let (previous, description) = run::header(bytes, s.run_key(), columns).ok_or(corrupt)?;
-    let widths = &mut ws.widths[READ * columns..][..columns];
+    let widths = &mut reading.widths;
     if !s.columns().described(description, widths) {
         return Err(corrupt);
     }
@@ -165,27 +182,33 @@ fn open_segment(s: &Schema, b: &mut Rebuild, ws: &mut Workspace) -> Result<Open,
     Ok(Open { shape, previous })
 }
 
-/// Decode the next groups of the block `b` is at, laid out as `shape`, into the workspace, as
-/// many as a frame's slice holds: each key's start in the block's keys, its hash, and its row,
-/// its sketches located in the block's sketch bytes. How many it decoded.
-fn decode_block(setup: &Setup, shape: Shape, b: &mut Rebuild, ws: &mut Workspace) -> usize {
-    let (s, dims) = (&setup.config.schema, &setup.dims);
-    let (rw, columns) = (dims.row_words, s.columns());
-    let (cursor, from) = (b.cursor, b.decoded.1);
-    let n = cursor.block.n;
-    let to = (from + dims.frame_rows).min(n);
-    let block = laid_out(&ws.read, &ws.decoded, cursor);
-    let widths = &ws.widths[READ * columns.columns()..][..columns.columns()];
+/// Decode groups `groups` of the `n` of `block`, laid out as `shape`, its columns `widths` wide,
+/// into `out`: each key's start in the block's keys, its hash, and its row, its sketches located
+/// in the block's sketch bytes.
+fn decode_block(
+    s: &Schema,
+    block: &[u8],
+    shape: Shape,
+    widths: &[u8],
+    n: usize,
+    groups: Range<usize>,
+    out: RowsOut,
+) {
+    let RowsOut {
+        key_offsets,
+        hashes,
+        states: rows,
+    } = out;
+    let (from, to, rw) = (groups.start, groups.end, s.row_words());
     let sketches = &block[run::sketch_bytes(block, shape, n)];
     for (j, i) in (from..to).enumerate() {
-        ws.key_offsets[j] = run::key_in(block, shape, n, i).start as u32;
-        ws.hashes[j] = run::hash(block, shape, n, i);
+        key_offsets[j] = run::key_in(block, shape, n, i).start as u32;
+        hashes[j] = run::hash(block, shape, n, i);
     }
-    let rows = &mut ws.rows[..(to - from) * rw];
     for (c, &w) in widths.iter().enumerate() {
         let w = usize::from(w);
         let values = &run::column(block, shape, widths, n, c)[from * w..to * w];
-        columns.get_column(c, w, values, rows, rw);
+        s.columns().get_column(c, w, values, rows, rw);
     }
     if shape.sketches > 0 {
         for (j, i) in (from..to).enumerate() {
@@ -193,44 +216,13 @@ fn decode_block(setup: &Setup, shape: Shape, b: &mut Rebuild, ws: &mut Workspace
             agg::locate_held(s.aggs(), &mut rows[j * rw..][..rw], sketches, at);
         }
     }
-    ws.key_offsets[to - from] = run::key_in(block, shape, n, to - 1).end as u32;
-    (b.decoded, b.next) = ((from, to), from);
-    to - from
+    key_offsets[to - from] = run::key_in(block, shape, n, to - 1).end as u32;
 }
 
-/// Apply the decoded groups not yet applied, as far as the table has room, as an input frame's
-/// rows are.
-fn apply_block(
-    shape: Shape,
-    b: &mut Rebuild,
-    table: &mut GroupTable,
-    ws: &mut Workspace,
-    stats: &mut ReduceStats,
-) -> Result<Option<Short>, Error> {
-    // `record` holds one row.
-    let rw = ws.record.len();
-    let (cursor, (start, end)) = (b.cursor, b.decoded);
-    let (from, to, n) = (b.next - start, end - start, cursor.block.n);
-    let block = laid_out(&ws.read, &ws.decoded, cursor);
-    let batch = Batch {
-        key_offsets: &ws.key_offsets[from..=to],
-        keys: &block[run::keys(block, shape, n)],
-        hashes: &ws.hashes[from..to],
-        rows: &ws.rows[from * rw..to * rw],
-        sketches: &block[run::sketch_bytes(block, shape, n)],
-    };
-    let before = table.len();
-    let consumed = upsert(table, batch, &mut ws.ids).map_err(Error::Aggregate)?;
-    let (applied, short) = upserted(table, stats, consumed, before, to - from)?;
-    b.next += applied;
-    Ok(short)
-}
-
-/// The block at `cursor`, as laid out: where it lies in the read buffer `read`, or, for an LZ4
-/// block, `decoded` from it.
-fn laid_out<'a>(read: &'a [u8], decoded: &'a [u8], cursor: run::Cursor) -> &'a [u8] {
+/// The block at `cursor`, as laid out: where it was read, or, for an LZ4 block, unzipped.
+fn laid_out(reading: &Reading, cursor: run::Cursor) -> &[u8] {
     match cursor.block.decoded {
-        Some(len) => &decoded[..len],
-        None => &read[cursor.pos..cursor.pos + cursor.block.len],
+        Some(len) => &reading.unzipped[..len],
+        None => &reading.bytes[cursor.pos..cursor.pos + cursor.block.len],
     }
 }

@@ -90,7 +90,7 @@ pub enum CombineError {
 /// and to compare the frames it sends against what the reducers ingest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CombineStats {
-    /// Rows applied through [`super::Combiner::update`], [`super::Combiner::forward`] or a fold.
+    /// Rows applied through [`super::KeyGroups::update`], [`super::Combiner::forward`] or a fold.
     pub rows: u64,
     pub inserted: u64,
     pub updated: u64,

@@ -9,6 +9,8 @@ mod counting;
 #[path = "../common/jobs.rs"]
 mod jobs;
 
+use std::num::NonZeroU32;
+
 use jobs::footer;
 use wcol::export::{parquet_job, run_export, Options, Progress, Target, Unfinished};
 use wcol::native_job::{plan, NativeTable, Runner};
@@ -153,7 +155,7 @@ fn exported(file: &[u8], rows: u32, scans: u32) -> WcolResult<(usize, usize)> {
     let path = std::env::temp_dir().join(format!("wcol-end-{}.parquet", std::process::id()));
     let target = Target::File(path.clone());
     let options = Options {
-        target_row_group_rows: Some(rows),
+        target_row_group_rows: NonZeroU32::new(rows),
         ..Options::default()
     };
     let hints = PlannerHints::native(None);

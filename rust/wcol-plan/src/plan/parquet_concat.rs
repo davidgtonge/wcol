@@ -74,7 +74,8 @@ fn value_range(physical: PhysicalType, min: i64, max: i64) -> Option<ValueRange>
 }
 
 /// Page copy takes only what the shard writer produces: one schema, one codec, which it returns,
-/// and no page indexes.
+/// and no page indexes. Its callers give it only files their own job has just written, so no
+/// other writer's page headers, right or wrong, are copied.
 fn validate(footers: &[Plan]) -> WcolResult<Codec> {
     let Some(first) = footers.first() else {
         return Err(bad_input("concat requires at least one footer"));

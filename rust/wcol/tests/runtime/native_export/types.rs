@@ -373,7 +373,7 @@ fn a_window_sum_is_typed_over_whatever_its_scans_read() {
         fs::write(&u, right).unwrap();
         let (parquet, empty) = (folder.join("t.parquet"), folder.join("e.parquet"));
         let groups = Options {
-            target_row_group_rows: Some(8),
+            target_row_group_rows: NonZeroU32::new(8),
             ..Options::default()
         };
         for (path, sql) in [

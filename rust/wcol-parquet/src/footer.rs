@@ -15,7 +15,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 
 use compact_parquet_thrift::parquet::{footer_range, scan_footer_with, ColumnChunkInfo};
-use compact_parquet_thrift::Error as Thrift;
+use compact_parquet_thrift::{Error as Thrift, Reader, WireType};
 use wcol_data::catalog::{Logical, PhysicalType};
 
 use crate::codec::Codec;
@@ -216,6 +216,26 @@ pub struct Chunk {
     /// dictionary page's encoding too. `None` when the footer names none, as early versions of
     /// DuckDB do: pages have an encoding, so a list of none says nothing.
     pub encodings: Option<u64>,
+    /// Whether a scan may pass over its pages by the ranges in their headers.
+    pub page_ranges: PageRanges,
+}
+
+/// Whether the least and greatest values that a chunk's page headers give are its rows'.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageRanges {
+    Believed,
+    /// Its writer gets them wrong ([`misstates_timestamps`]): no page is passed over by them.
+    Ignored,
+}
+
+/// Whether the writer a footer names in `created_by` gives TIMESTAMP columns the wrong least and
+/// greatest values, in the footer and page headers alike. Parquet.Net takes them in UTC where the
+/// rows are local times, and in milliseconds whatever the column's unit: read in the source of
+/// 4.25.0 and 6.1.0, its last official release. A maintained copy's release notes give the fix to
+/// 6.2.0: tell versions apart here once an official release is known to have it. NULL counts are
+/// right.
+fn misstates_timestamps(created_by: &[u8]) -> bool {
+    created_by.starts_with(b"Parquet.Net")
 }
 
 impl Chunk {
@@ -228,6 +248,7 @@ impl Chunk {
         dictionary: None,
         codec: 0,
         encodings: None,
+        page_ranges: PageRanges::Believed,
     };
 
     /// Whether its data pages may use `encoding`: they may when the footer does not say.
@@ -396,10 +417,15 @@ pub fn read_each(
     data_end: u64,
     mut each: impl FnMut(&ColumnChunkInfo<'_>, &Chunk),
 ) -> Result<Footer, FooterError> {
-    let parsed = map_chunks(metadata, data_end, |info, chunk| {
+    let mut parsed = map_chunks(metadata, data_end, |info, chunk| {
         each(info, &chunk);
         chunk
     })?;
+    for leaf in parsed.misstated_leaves() {
+        for chunk in parsed.chunks_of(leaf) {
+            chunk.page_ranges = PageRanges::Ignored;
+        }
+    }
     Footer::new(parsed.leaves, parsed.row_groups, parsed.chunks)
 }
 
@@ -409,7 +435,30 @@ pub(crate) struct ParsedFooter<C> {
     pub field_ids: Vec<Option<i32>>,
     pub row_groups: Vec<u64>,
     pub rows: u64,
+    /// In the footer's order: by row group, then by leaf.
     pub chunks: Vec<C>,
+    /// [`misstates_timestamps`], of its writer.
+    misstates_timestamps: bool,
+}
+
+impl<C> ParsedFooter<C> {
+    /// The leaves whose ranges are not to be believed, in the footer or in page headers.
+    pub fn misstated_leaves(&self) -> Vec<usize> {
+        if !self.misstates_timestamps {
+            return Vec::new();
+        }
+        let timestamp = |leaf: &Leaf| matches!(leaf.logical, Logical::Timestamp { .. });
+        let leaves = self.leaves.iter().enumerate();
+        leaves
+            .filter_map(|(at, leaf)| timestamp(leaf).then_some(at))
+            .collect()
+    }
+
+    /// Leaf `leaf`'s chunks.
+    pub fn chunks_of(&mut self, leaf: usize) -> impl Iterator<Item = &mut C> {
+        let columns = self.leaves.len();
+        self.chunks.iter_mut().skip(leaf).step_by(columns)
+    }
 }
 
 /// Validate chunks in file order and retain only the caller's representation of each one.
@@ -423,6 +472,7 @@ pub(crate) fn map_chunks<C>(
     let mut row_groups = Vec::new();
     // The first failure stops the walk, with a Thrift error standing in for it.
     let failure = Cell::new(None);
+    let mut misstates = false;
     let stop = |error| {
         failure.set(Some(error));
         Err(Thrift::UnexpectedStop)
@@ -445,6 +495,11 @@ pub(crate) fn map_chunks<C>(
             2 => schema(field, value, path_budget(metadata.len()))
                 .and_then(|schema| schema_leaves.set(schema).map_err(|_| FooterError::Schema))
                 .or_else(stop),
+            // `created_by`.
+            6 if field.kind == WireType::Binary => {
+                misstates = misstates_timestamps(Reader::new(value).binary()?);
+                Ok(())
+            }
             _ => Ok(()),
         },
     );
@@ -472,6 +527,7 @@ pub(crate) fn map_chunks<C>(
         row_groups,
         rows,
         chunks,
+        misstates_timestamps: misstates,
     })
 }
 
@@ -552,6 +608,7 @@ fn chunk(info: &ColumnChunkInfo<'_>, physical: PhysicalType, data_end: u64) -> O
         dictionary: (start < data).then(|| data - start),
         codec: info.codec?,
         encodings: chunk_encodings(info),
+        page_ranges: PageRanges::Believed,
     })
 }
 

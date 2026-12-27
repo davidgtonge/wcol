@@ -22,31 +22,38 @@ pub(super) struct ScannerRoom {
     ///
     /// [`dictionary_copy_bytes`]: crate::tasks::scan::program::scanner::dictionary_copy_bytes
     copy: usize,
+    /// The same for a dictionary of any type: for one the footer does not list.
+    unlisted_copy: usize,
+    /// Bytes of dictionary ids granted to columns whose footer lists no dictionary.
+    ids: usize,
     /// The room to grow to once `held` is granted it, and what needs it, which a refusal fails the
     /// scan with: some while `held` asks.
     wanted: Option<(Budgets, NeedRoom)>,
 }
 
 impl ScannerRoom {
-    pub(super) fn new(now: Budgets, bound: Budgets, copy: usize) -> Self {
+    pub(super) fn new(now: Budgets, bound: Budgets, copy: usize, unlisted_copy: usize) -> Self {
         let mut room = Self {
             now,
             bound,
             held: Room::new(0),
             copy,
+            unlisted_copy,
+            ids: 0,
             wanted: None,
         };
         room.held = Room::new(room.charge(now));
         room
     }
 
-    /// What `room` takes: the scanner's pages and dictionaries, and the copy's growth.
+    /// What `room` takes: the scanner's pages, dictionaries and ids, and the copy's growth.
     fn charge(&self, room: Budgets) -> usize {
         room.page_bytes
             .saturating_add(wcol_parquet::column::Dictionaries::bytes_for(
                 room.dictionary_bytes,
             ))
             .saturating_add(room.dictionary_bytes.saturating_mul(self.copy))
+            .saturating_add(self.ids)
     }
 
     /// The growth the host has yet to answer, encoded.
@@ -54,20 +61,20 @@ impl ScannerRoom {
         self.held.asking()
     }
 
-    /// The host granted the growth asked for: the room the scanner grows to. Refused, what
-    /// needed it, as `describe` says it.
+    /// The host granted the growth asked for: the room the scanner grows to, and what needs it.
+    /// Refused, that is the error, as `describe` says it.
     pub(super) fn answer(
         &mut self,
         grant: Grant,
         describe: impl Fn(Error) -> WcolError,
-    ) -> WcolResult<Budgets> {
+    ) -> WcolResult<(Budgets, NeedRoom)> {
         let (room, need) =
             (self.wanted.take()).ok_or("a scan's growth answered with none asked for")?;
         self.held
             .answer(grant)
             .map_err(|refused| describe(need.into()).context(refused))?;
         self.now = room;
-        Ok(room)
+        Ok((room, need))
     }
 
     /// Whether a scan asks its host for the room it needs ([`room_for`]). If not, the scan
@@ -76,6 +83,10 @@ impl ScannerRoom {
         let Some(wanted) = room_for(need.shortage, self.now, self.bound) else {
             return false;
         };
+        if let Shortage::Ids { needs } = need.shortage {
+            self.ids = self.ids.saturating_add(needs);
+            self.copy = self.copy.max(self.unlisted_copy);
+        }
         // The pages move to a new buffer.
         let moved = match wanted.page_bytes > self.now.page_bytes {
             true => self.now.page_bytes,
@@ -87,10 +98,10 @@ impl ScannerRoom {
     }
 }
 
-/// The room a scanner with room `now` needs to go on from `shortage`: for a page or a dictionary
-/// past what is free of it, room for it beside the others held. `None` past `bound`, the footer's.
-/// The pages' room at least doubles, up to `bound`: a scan of a hundred columns, each a page too
-/// many, would else move all its pages a hundred times.
+/// The room for pages and dictionaries that a scanner with room `now` needs to go on from
+/// `shortage`: for one past what is free of it, room for it beside the others held. `None` past
+/// `bound`, the footer's. The pages' room at least doubles, up to `bound`: a scan of a hundred
+/// columns, each a page too many, would else move all its pages a hundred times.
 pub(super) fn room_for(shortage: Shortage, now: Budgets, bound: Budgets) -> Option<Budgets> {
     match shortage {
         Shortage::Page(TooLarge { page, held, .. }) => {
@@ -105,5 +116,6 @@ pub(super) fn room_for(shortage: Shortage, now: Budgets, bound: Budgets) -> Opti
                 ..now
             })
         }
+        Shortage::Ids { .. } => Some(now),
     }
 }

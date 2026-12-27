@@ -145,7 +145,7 @@ pub(crate) fn build_aggregate_graph(
             aggregates: aggregate.aggregates.clone(),
             computed: aggregate.computed.clone(),
         })?,
-        spill_target: SpillTarget::Bytes(config.hash_aggregate.target_group_bytes),
+        spill_target: SpillTarget::Bytes(config.hash_aggregate.table_bytes()),
         partition: 0,
         having: aggregate.having.bound(),
     });

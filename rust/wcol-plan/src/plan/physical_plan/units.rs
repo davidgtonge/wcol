@@ -204,6 +204,7 @@ pub(super) fn row_group_unit(
             uncompressed: chunk.uncompressed,
             encodings: chunk.encodings,
             dictionary_bytes: chunk.dictionary_bytes,
+            page_ranges: chunk.page_ranges,
             int_range: None,
         });
     }

@@ -57,6 +57,7 @@ fn sized(sizes: [u64; 4]) -> Footer {
         dictionary: None,
         codec: codec::Codec::Uncompressed.code(),
         encodings,
+        page_ranges: footer::PageRanges::Believed,
     };
     let groups = [sizes, [u64::MAX; 4], [1; 4]];
     let chunks = groups.iter().flat_map(|g| g.iter().copied().zip(encodings));
@@ -80,6 +81,12 @@ fn footer_budgets_hold_the_row_group_that_needs_the_most() {
         string_bytes: STRING_BYTES,
     };
     assert_eq!(budgets(&[0, 1, 2, 3]), Ok(all));
+    // Column 1's chunk of 10 bytes may begin with a dictionary all the same.
+    let grown = Budgets {
+        dictionary_bytes: 220,
+        ..all
+    };
+    assert_eq!(growth_budgets(&footer, &[0, 1, 2, 3]), Ok(grown));
     let no_strings = Budgets {
         page_bytes: 103,
         dictionary_bytes: 196,
@@ -115,6 +122,7 @@ fn a_chunk_of_no_size_bounds_its_pages_by_its_bytes_on_disk() {
             dictionary: Some(30),
             codec: codec.code(),
             encodings: Some(encoding.codes()),
+            page_ranges: footer::PageRanges::Believed,
         };
         let column = footer::Leaf::flat("c", Physical::ByteArray, true);
         let footer = Footer::new(vec![column], vec![1], vec![chunk]).unwrap();
@@ -147,6 +155,7 @@ fn placed(rows: &[u64], spans: &[(u64, u64)]) -> Footer {
         dictionary: None,
         codec: codec::Codec::Uncompressed.code(),
         encodings: Some(Encoding::Plain.codes()),
+        page_ranges: footer::PageRanges::Believed,
     };
     Footer::new(
         (0..2).map(column).collect(),
@@ -204,6 +213,7 @@ fn string_room_is_claimed_only_where_values_are_packed() {
             dictionary: None,
             codec: codec::Codec::Uncompressed.code(),
             encodings: codes,
+            page_ranges: footer::PageRanges::Believed,
         };
         let footer = Footer::new(vec![column], vec![1], vec![chunk]).unwrap();
         string_share(&footer, 0, 0).is_some()
@@ -232,30 +242,31 @@ fn a_dictionary_is_bound_by_its_page_on_disk() {
         dictionary,
         codec,
         encodings: Some(Encoding::Plain.codes()),
+        page_ranges: footer::PageRanges::Believed,
     };
     let bound = |codec, dictionary| dictionary_bound(&chunk(codec, dictionary), 1000);
     let (plain, snappy) = (
         codec::Codec::Uncompressed.code(),
         codec::Codec::Snappy.code(),
     );
-    assert_eq!(bound(plain, Some(30)), 30);
+    assert_eq!(bound(plain, Some(30)), Some(30));
     // Snappy decompresses at most 64 bytes from 3: 30 bytes to 640.
-    assert_eq!(bound(snappy, Some(30)), 640);
-    assert_eq!(bound(snappy, Some(60)), 1000);
-    assert_eq!(bound(codec::Codec::Gzip.code(), Some(30)), 1000);
-    assert_eq!(bound(6, Some(30)), 1000);
+    assert_eq!(bound(snappy, Some(30)), Some(640));
+    assert_eq!(bound(snappy, Some(60)), Some(1000));
+    assert_eq!(bound(codec::Codec::Gzip.code(), Some(30)), Some(1000));
+    assert_eq!(bound(6, Some(30)), Some(1000));
     // No dictionary offset: none, unless the data pages may use one.
-    assert_eq!(bound(snappy, None), 0);
+    assert_eq!(bound(snappy, None), None);
     let ids = footer::Chunk {
         encodings: Some(Encoding::Dictionary.codes()),
         ..chunk(snappy, None)
     };
-    assert_eq!(dictionary_bound(&ids, 1000), 1000);
+    assert_eq!(dictionary_bound(&ids, 1000), Some(1000));
     let unknown = footer::Chunk {
         encodings: None,
         ..chunk(snappy, None)
     };
-    assert_eq!(dictionary_bound(&unknown, 1000), 1000);
+    assert_eq!(dictionary_bound(&unknown, 1000), Some(1000));
 }
 
 #[test]

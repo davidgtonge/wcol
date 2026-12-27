@@ -28,16 +28,14 @@ mod jobs;
 use duckdb::duckdb_answers;
 use jobs::{
     capped_json_body, executors, fixture_path, hits_subset_path, job, json_job, json_rows,
-    last_json_job, native_answer,
+    last_json_job, native_answer, scan_tasks,
 };
 use wcol_aggregate::Cut;
 use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
+use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_host::run_native::{run_native, Executor, Order, Source};
 use wcol_plan::plan::job_plan::{JobPlan, JsonGraph, Stage};
-use wcol_plan::plan::late_rows::plan_late_pick;
-use wcol_plan::plan::{
-    plan_sql, ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, Shape, TaskProgram,
-};
+use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TaskProgram};
 
 const TIES: &str = "ties/duckdb_ties.parquet";
 
@@ -437,44 +435,33 @@ fn a_limit_by_group_keys_keeps_the_least_whole_groups() {
 /// go by file position, which can differ from DuckDB's `ORDER BY …, 1, 2, …, n`.
 #[test]
 fn a_late_read_picks_by_the_querys_own_keys_then_row_id() {
-    let (_, footer) = wcol_parquet::open_plan(&hits_subset_path()).unwrap();
-    let objects = [("hits", &footer)];
-    let config = PhysicalPlannerConfig::for_coordinator(32);
-    let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let (_, plan, columns) = plan_late_pick(
-        &plan_sql(q23, &footer).unwrap(),
-        &objects,
-        0,
-        32_768,
-        &config,
-    )
-    .unwrap()
-    .expect("Q23 is read late");
-    let column = |name: &str| {
-        footer
-            .leaves
-            .iter()
-            .position(|leaf| leaf.name == name)
-            .unwrap()
+    let file = std::fs::read(hits_subset_path()).unwrap();
+    let q23 = "SELECT * FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
+    let JobPlan::Json(Stage::Step, JsonGraph { exec, columns, .. }) = json_job(&file, q23, 32, "")
+    else {
+        panic!("Q23 is read late");
     };
-    let ascending = |column| SortKey {
-        target: SortTarget::Column(column),
-        order: KeyOrder::ASCENDING,
-    };
-    let picked_by = [
-        ascending(column("EventTime") as u32),
-        ascending(columns[0].column),
-    ];
-    let Shape::Rows { sort, .. } = &plan.shape else {
-        panic!("the pick sorts: {:?}", plan.shape);
-    };
-    assert_eq!(sort, &picked_by);
-    let mut decoded: Vec<&str> = plan
-        .columns
-        .iter()
-        .filter(|&&leaf| leaf != columns[0].column)
-        .map(|&leaf| footer.leaves[leaf as usize].name.as_str())
-        .collect();
-    decoded.sort_unstable();
-    assert_eq!(decoded, ["EventTime", "URL"]);
+    let scans = scan_tasks(&exec);
+    assert!(!scans.is_empty());
+    for (_, scan) in scans {
+        let column = |name: &str| scan.catalog.iter().position(|column| column.name == name);
+        let ascending = |column| SortKey {
+            target: SortTarget::Column(column),
+            order: KeyOrder::ASCENDING,
+        };
+        let ScanOutput::Rows(rows) = &scan.output else {
+            panic!("the pick sends rows: {:?}", scan.output);
+        };
+        let picked_by = [
+            ascending(column("EventTime").unwrap() as u32),
+            ascending(columns[0].column),
+        ];
+        assert_eq!(rows.top_k().expect("the pick sorts").keys, picked_by);
+        for group in scan.source.input.row_groups() {
+            let read = group.chunks.iter().map(|chunk| chunk.column as usize);
+            let mut decoded: Vec<&str> = read.map(|at| scan.catalog[at].name.as_str()).collect();
+            decoded.sort_unstable();
+            assert_eq!(decoded, ["EventTime", "URL"]);
+        }
+    }
 }

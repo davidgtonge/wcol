@@ -26,9 +26,8 @@ use crate::plan::result::{
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
-    arrange, break_ties_at_limit, check_names, inline, parse_query, plan_lowered, unnest, Column,
-    Dialect, Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql, TableShape,
-    Written,
+    arrange, break_ties_at_limit, check_names, parse_query, plan_lowered, unnest, Column, Dialect,
+    Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use std::borrow::Cow;
@@ -43,7 +42,6 @@ use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
 use wcol_exec::tasks::reduce::aggregate_error;
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_parquet::footer_plan::Leaf;
-use wcol_parquet::Plan;
 
 mod scan_programs;
 pub(crate) use scan_programs::{node_programs, scans_whole, COMBINER_BYTES};
@@ -181,51 +179,18 @@ pub(crate) fn computed_catalog_column(
     })
 }
 
-/// Plan `sql` over one Parquet object for `node_count` slots.
-pub fn plan_query_graph(
-    sql: &str,
-    object_id: &str,
-    footer: &Plan,
-    node_count: u32,
-    batch_rows: u32,
-    config: &PhysicalPlannerConfig,
-) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan)> {
-    plan_query_job(sql, &[(object_id, footer)], node_count, batch_rows, config)
-        .map(|(exec, plan, _)| (exec, plan))
-}
-
-/// [`plan_query_graph`] plus the result columns: each output name and the row-frame column
-/// of the graph's root that holds it.
-/// `objects` are one table's Parquet objects in job-source order (an object's index is its
-/// ReadAt source). They share one schema; the first footer gives it to the SQL frontend.
+/// The graph of a query already planned, over `table`, the one it names; its physical plan; and its
+/// result columns: each output name and the row-frame column of the graph's root that holds it.
 /// A LIMIT's ties are broken by the result columns ([`break_ties_at_limit`]), and keys the
 /// other keys decide are computed after aggregation ([`derive_keys`]). A late read
 /// (`late_rows`) picks its rows by the query's own keys, then by row id: tied rows go by file
 /// position there, as the pick reads no printed column.
-pub fn plan_query_job(
-    sql: &str,
-    objects: &[(&str, &Plan)],
-    node_count: u32,
-    batch_rows: u32,
-    config: &PhysicalPlannerConfig,
-) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
-    let files = TableFiles::Parquet(objects.to_vec());
-    let planned = plan_leaves(sql, files.leaves()?).map_err(|err| err.context("sql"))?;
-    let table = Table::new(files, 0)?;
-    plan_logical_job(planned, &table, node_count, batch_rows, config)
-}
-
-/// [`plan_query_job`] of a query already planned, over `table`, the one it names.
 pub(crate) fn plan_logical_job(
     (mut logical, output): PlannedQuery,
     table: &Table<'_>,
-    node_count: u32,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
-    if node_count == 0 {
-        return Err("query needs at least one node slot".into());
-    }
     // The footer counts the rows of a client's one group, and does nothing else without a column.
     // Any other plan has a scan, whose scanner reads one.
     let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
@@ -237,7 +202,7 @@ pub(crate) fn plan_logical_job(
     let logical =
         break_ties_at_limit(logical, &output).map_err(|err| WcolError::from(err).context("sql"))?;
     let (logical, output) = derive_keys(logical, output, &table.metadata);
-    let plan = lower(&logical, table, node_count, config)?;
+    let plan = lower(&logical, table, config.max_nodes, config)?;
     let columns = result_columns(&plan, &output)?;
     let exec = plan_graph(&plan, table, batch_rows, config, &columns)?;
     Ok((exec, plan, columns))
@@ -325,21 +290,10 @@ pub(crate) fn sql_error(err: PlanError) -> WcolError {
 }
 
 /// What a query asks of its table, and its result columns.
-pub type PlannedQuery = (WcolLogicalPlan, Vec<OutputItem>);
+pub(crate) type PlannedQuery = (WcolLogicalPlan, Vec<OutputItem>);
 
-/// `sql`, none of whose nested queries runs first, planned against `footer`'s columns.
-pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<PlannedQuery> {
-    plan_leaves(sql, &footer.leaves)
-}
-
-fn plan_leaves(sql: &str, leaves: &[Leaf]) -> WcolResult<PlannedQuery> {
-    let names = Names::default();
-    let (query, written) = inline(&parse_sql(sql.into(), &[], &names)?, &[]).map_err(sql_error)?;
-    plan_inlined(query, &written, leaves, &[])
-}
-
-/// [`plan_sql`] of `query`, inlined, its SELECT list as `written`, of a table of columns
-/// `leaves`, whose numbers are `numbers` ([`leaf_columns`]).
+/// `query`, inlined, its SELECT list as `written`, planned against a table of columns `leaves`,
+/// whose numbers are `numbers` ([`leaf_columns`]).
 pub(crate) fn plan_inlined(
     query: Query<'_>,
     written: &[SelectItem<'_>],

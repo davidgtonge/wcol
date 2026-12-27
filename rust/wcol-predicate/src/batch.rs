@@ -4,7 +4,7 @@ use wcol_data::error::WcolResult;
 use wcol_data::mask::{count, is_zero};
 use wcol_data::{utf8_span, DictionaryId, EntryKind, FloatValues, WcolBatch, WcolColumn};
 
-use crate::float::FloatPred;
+use crate::float::{in_span, FloatPred};
 use crate::integer::{retain_few_ints, retain_ints, IntPred};
 use crate::mask;
 use crate::text::{retain_slices, test_bytes, TextPred};
@@ -148,17 +148,26 @@ fn column_of<'a>(batch: &WcolBatch<'a>, column: u32) -> Result<WcolColumn<'a>, &
 const OTHER_TYPE: &str = "a filter's column is not of the type the catalog gives it";
 
 /// Clear the rows of `mask` whose value of `values` fails `pred`, or that `nulls` says are NULL.
-/// Generic over the width, so each width's loop is its own.
+/// Generic over the width, so each width's loop is its own. A range or a `<>` is tested 32 rows
+/// at a time unless few are left, as an integer's is.
 fn retain_floats<T: Copy + Into<f64>>(
     mask: &mut [u32],
     values: &[T],
     nulls: &[u8],
     pred: &FloatPred,
 ) {
-    mask::retain(mask, |row| {
-        let pass = pred.test(values[row].into());
-        nulls[row] != 0 && pass
-    });
+    let range = match *pred {
+        FloatPred::Range { lo, hi, nan } => Some((lo, hi, nan, true)),
+        FloatPred::NotEq(x) => Some((x, x, false, false)),
+        FloatPred::Never | FloatPred::In { .. } => None,
+    };
+    match range {
+        Some((lo, hi, nan, within)) if !few_left(mask, values.len()) => {
+            let test = |v: T| in_span(lo, hi, nan, v.into());
+            mask::retain_each(mask, 0, values, nulls, within, test);
+        }
+        _ => mask::retain(mask, |row| nulls[row] != 0 && pred.test(values[row].into())),
+    }
 }
 
 /// Whether under a quarter of the `rows` are selected, so that testing those alone beats testing
@@ -176,16 +185,12 @@ fn retain_ids(mask: &mut [u32], ids: &[u32], nulls: &[u8], accepted: &[bool]) {
     if few_left(mask, ids.len()) {
         return mask::retain(mask, |row| nulls[row] != 0 && accepted[ids[row] as usize]);
     }
-    // `accepted_word` drops a row whose id is past the entries, and only a NULL's may be.
+    // `accepts` drops a row whose id is past the entries, and only a NULL's may be.
     debug_assert!(
         (ids.iter().zip(nulls)).all(|(&id, &n)| n == 0 || (id as usize) < accepted.len()),
         "a row that is not NULL has an id past its dictionary's entries"
     );
-    for (block, (ids, nulls)) in ids.chunks(32).zip(nulls.chunks(32)).enumerate() {
-        let valued = mask::filter_word(nulls, |n| n != 0);
-        let passed = mask::accepted_word(ids, accepted) & valued;
-        mask::and_bits(mask, block * 32, passed, ids.len() as u32);
-    }
+    mask::retain_each(mask, 0, ids, nulls, true, |id| mask::accepts(accepted, id));
 }
 
 /// Not inlined, nor is [`retain_float`]: their loops over the rows are to have the registers to

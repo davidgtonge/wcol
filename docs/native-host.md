@@ -520,9 +520,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   `parquet`, planned as Workers plan it, each of its sinks writing to a file.
   - **Whole or not there.** Each task that writes has its own file, in a hidden folder beside
     the target (`.<name>.wcol-<pid>`, `Unfinished`). Only a whole export gets its target's name:
-    a folder by a rename, a file by a hard link, which fails on a name taken. A failure removes
-    the hidden folder, and so do `--timeout`, Ctrl-C, SIGTERM and SIGHUP in the command, but for one that it
-    was started to ignore, as SIGHUP under `nohup`. SIGKILL and a power cut leave the folder. A
+    a file by a hard link, which fails on a name taken, and a folder by a rename once nothing has
+    the name. An empty folder, or on Windows a file, that takes it in the instant between is
+    replaced. A failure removes the hidden folder, and so do `--timeout`, Ctrl-C, SIGTERM and
+    SIGHUP in the command, but for one that it was started to ignore, as SIGHUP under `nohup`.
+    SIGKILL and a power cut leave the folder. A
     later run with the same process id, as in a container, keeps it and adds a number to its own
     (`-1`), up to ten: past that the export is refused, so that they do not fill the disk unsaid.
     Nothing is synced, so a power cut soon after may still lose a finished export.
@@ -665,9 +667,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   within what its scans may take together (below). A scan whose
   floor at its scanner's own limit (60 MiB) passes its share gets the largest limit, in whole
   MiB, at which it fits, its read window shrinking with it (`fit_scan`). Natively the read
-  window is two reads of 2 MiB (`NATIVE_FETCH_DEPTH`), not R2's eight: a `pread` of the local
+  window is two reads of 2 MiB (`ReadWindow::NATIVE`), not R2's eight: a `pread` of the local
   file needs no more ahead, and each read is 2 MiB of floor. Those bytes are split into a
-  buffer for each column the scan reads and one more (`NATIVE_READS_AHEAD`, at most eight
+  buffer for each column the scan reads and one more (its `ahead`, at most eight
   buffers): in two buffers, a scan of more columns dropped buffers it had read and read them
   again (Q22 read 8.6 GiB, 5.6 in five buffers). A read-back, which takes a few rows' pages of
   each chunk, keeps two. A scan reserves its dictionaries what they likely need (below), never
@@ -921,8 +923,7 @@ row on the subsets, the worst spiller) is the case to measure first.
        (`every_reducer_grown_to_its_share_draws_no_refusal`,
        `tables_grown_to_their_shares_fit_the_pool_with_a_move_a_mover`,
        `run_native_grows_each_table_to_its_share_and_spills_past_it`).
-     - The plan gives a native job's reducers no target of its own (`Tables::HostShare`,
-       `reducer_target`, `SpillTarget::HostShare`), unless the job fixes `targetGroupBytes`,
+     - The plan gives a native job's reducers no target of its own (`SpillTarget::HostShare`), unless the job fixes `targetGroupBytes`,
        which the host then only lowers to the share. A reducer or merging finaliser whose host
        did not size its table refuses to open (`Unsupported::Unsized`). On Workers a Durable Object reserves its planned size, the same target
        split the same way, and grants every growth within it.
@@ -1798,7 +1799,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      - an allocation failure after a grant fails the task, out of memory; the run fails with
        it, so nothing stays reserved;
      - every query equal with grants on and off: the reducer simulator with every growth
-       granted, some, and none (`wcol-aggregate/tests/sim.rs`), a native job at three budgets
+       granted, some, and none (`wcol-aggregate/tests/sim`), a native job at three budgets
        on every executor, and the 6M subset at 256 MiB against DuckDB;
      - engine memory never above the budget: counted in each simulated step, a reducer holds at
        most its floor, what it was granted, and, within the growing step, the temporary
@@ -1847,7 +1848,7 @@ Status as of 2026-12-10, after each item:
   `a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole`); a reducer's
   widest sketch group fits its floored edge (`many_reducers_carry_their_widest_group`). Unit
   tests hold the same limit: `KeyTooLong` in the combiner (`wcol-aggregate/src/combine/tests.rs`)
-  and the reducer (`wcol-aggregate/tests/sim.rs`).
+  and the reducer (`wcol-aggregate/tests/sim`).
 - **Deliberate breaks** each of these tests must catch. **Not run as a set:** only the edge
   floor was broken on purpose (removing it makes 128 reducers fail with `Invalid(FrameBytes)`).
   The breaks that touch grants, credits and `Grow` wait for stage 6:

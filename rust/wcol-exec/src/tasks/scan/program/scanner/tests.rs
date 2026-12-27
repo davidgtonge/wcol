@@ -3,7 +3,7 @@ use super::*;
 use std::num::NonZeroU64;
 use wcol_parquet::codec::Codec;
 use wcol_parquet::encoding::Physical;
-use wcol_parquet::footer::Unsupported;
+use wcol_parquet::footer::{PageRanges, Unsupported};
 
 /// LZ4_RAW: a codec no build decodes.
 const LZ4_RAW: i32 = 7;
@@ -52,6 +52,7 @@ fn the_footer_holds_the_scans_chunks_in_its_decode_order() {
         dictionary,
         codec: Codec::Snappy.code(),
         encodings: Some(1),
+        page_ranges: PageRanges::Believed,
     };
     // A chunk spans its dictionary and data reads.
     assert_eq!(*footer.footer.chunk(0, 0), chunk(4000, 800, 5000, None));

@@ -15,6 +15,8 @@
 mod duckdb;
 #[path = "../common/jobs.rs"]
 mod jobs;
+#[path = "../common/temp.rs"]
+mod temp;
 
 use std::path::PathBuf;
 
@@ -23,6 +25,8 @@ use compact_parquet_thrift::encode::{
     ValueRange, UNCOMPRESSED,
 };
 use serde_json::{json, Value};
+use temp::TempPath;
+use wcol_host::run_native::{Executor, Order};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -381,14 +385,83 @@ fn corrupt_statistics() {
     let range = "SELECT MIN(hcol0), MAX(hcol0), COUNT(hcol0) FROM t";
     assert_rows(name, range, &[1024], json!([[255, 255, 1]]));
     // 2021-01-01 12:00:00, as WCOL prints a TIMESTAMP. Its chunks begin with a dictionary page
-    // that their footer does not give (no dictionary offset, and no dictionary encoding listed),
-    // and WCOL sizes dictionaries from the footer, so with ZSTD built it refuses the dictionary
-    // as too large for the none it planned.
+    // that their footer does not list (no dictionary offset, and no dictionary encoding), so its
+    // scan asks for room for them once it comes to them.
     let name = "parquet-testing/corrupt_stats.parquet";
     let groups = "SELECT A, COUNT(*) FROM t GROUP BY A";
     let group = json!([["2021-01-01 12:00:00", 5]]);
-    let refusals = ["compressed with ZSTD", "the dictionary needs"];
-    assert_rows_or_refused(name, groups, group, &refusals);
+    assert_rows_or_refused(name, groups, group, &["compressed with ZSTD"]);
+}
+
+/// Parquet.Net's ranges of TIMESTAMP columns are not their rows' (`corrupt_stats.parquet`'s say
+/// 04:00 of rows of 12:00), so none is used: not the footer's, to pass over row groups or to
+/// answer MIN and MAX, nor its page headers', to pass over pages.
+#[test]
+fn parquet_net_timestamp_ranges_are_not_believed() {
+    let wrong = std::fs::read(fixture("parquet-testing/corrupt_stats.parquet")).unwrap();
+    let [said, is] = [1_609_473_600_000i64, 1_609_502_400_000].map(i64::to_le_bytes);
+    let tail = wrong.len() - 8;
+    let footer = u32::from_le_bytes(wrong[tail..][..4].try_into().unwrap()) as usize;
+    let footer = tail - footer..tail;
+    // The file with each range within `bytes` its rows' own.
+    let corrected = |bytes: std::ops::Range<usize>| {
+        let mut file = wrong.clone();
+        let mut ranges = 0;
+        for at in bytes {
+            if file[at..][..8] == said {
+                file[at..][..8].copy_from_slice(&is);
+                ranges += 1;
+            }
+        }
+        // Both columns' least and greatest, each in the current field and the deprecated one.
+        assert_eq!(ranges, 8);
+        file
+    };
+    let only_footer_wrong = corrected(4..footer.start);
+    let only_pages_wrong = corrected(footer);
+    let noon = "2021-01-01 12:00:00";
+    let answers = [
+        (
+            "COUNT(*) FROM t WHERE A = '2021-01-01 12:00:00'",
+            json!([[10]]),
+        ),
+        (
+            "COUNT(*) FROM t WHERE A > '2021-01-01 10:00:00'",
+            json!([[10]]),
+        ),
+        (
+            "COUNT(*) FROM t WHERE A < '2021-01-01 10:00:00'",
+            json!([[0]]),
+        ),
+        ("MIN(A), MAX(A) FROM t", json!([[noon, noon]])),
+    ];
+    // A table of the file twice, as one row group is kept of a table a filter rules out whole.
+    let run = jobs::FileRun {
+        table: "t",
+        types: &[],
+        batch_rows: 1024,
+        nodes: 1,
+        executor: Executor::Single(Order::Tiers),
+        budget: Some(jobs::FILE_BUDGET),
+        hash_reducers: None,
+    };
+    for (which, file) in [
+        ("both", &wrong),
+        ("footer", &only_footer_wrong),
+        ("pages", &only_pages_wrong),
+    ] {
+        let paths = [0, 1].map(|copy| TempPath::new(&format!("parquet-net-{which}-{copy}")));
+        for path in &paths {
+            std::fs::write(path, file).unwrap();
+        }
+        let tables = [("t", paths.iter().map(|path| path.to_path_buf()).collect())];
+        for (sql, expected) in &answers {
+            let sql = format!("SELECT {sql}");
+            let answer = jobs::staged_tables_answer(&tables, &sql, &run).unwrap();
+            let rows = serde_json::from_str::<Value>(&answer).unwrap()["rows"].take();
+            assert_eq!(rows, *expected, "{which} wrong: {sql}");
+        }
+    }
 }
 
 /// many_pages_per_chunk.test: more than 32,767 pages in one column chunk. DuckDB 1.3.2 cannot

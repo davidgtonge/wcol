@@ -171,11 +171,12 @@ fn a_reducer_count_no_exchange_takes_is_bad_input_from_the_request_or_the_host()
 
 #[test]
 fn a_native_host_sizes_its_reducers_tables_unless_the_job_fixes_their_target() {
-    let tables = |body: &str| hinted(body).unwrap().tables;
-    assert_eq!(tables(r#"{"sql":"SELECT 1"}"#), Tables::Planned);
-    assert_eq!(tables(r#"{"host":"native"}"#), Tables::HostShare);
+    let target = |body: &str| hinted(body).unwrap().spill_target;
+    let planned = SpillTarget::Bytes(16 << 20);
+    assert_eq!(target(r#"{"sql":"SELECT 1"}"#), planned);
+    assert_eq!(target(r#"{"host":"native"}"#), SpillTarget::HostShare);
     let fixed = r#"{"host":"native","targetGroupBytes":2048}"#;
-    assert_eq!(tables(fixed), Tables::Planned);
+    assert_eq!(target(fixed), SpillTarget::Bytes(2048));
 }
 
 #[test]
@@ -183,13 +184,10 @@ fn a_native_host_reads_one_buffer_ahead() {
     let window = |body: &str| {
         let mut config = PhysicalPlannerConfig::default();
         hint(&mut config, body).unwrap();
-        (config.fetch_depth, config.reads_ahead)
+        (config.read_window.reads, config.read_window.ahead)
     };
     assert_eq!(window(r#"{"sql":"SELECT 1"}"#), (8, None));
-    assert_eq!(
-        window(r#"{"host":"native"}"#),
-        (NATIVE_FETCH_DEPTH, Some(NATIVE_READS_AHEAD))
-    );
+    assert_eq!(window(r#"{"host":"native"}"#), (2, Some(1)));
 }
 
 #[test]

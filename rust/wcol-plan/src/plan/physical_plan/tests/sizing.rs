@@ -108,22 +108,6 @@ fn a_row_count_fallback_estimate_is_capped_at_the_host_limit() {
 }
 
 #[test]
-fn a_reducers_target_is_planned_unless_the_host_sizes_its_table() {
-    let tables = |tables| HashAggregateConfig {
-        tables,
-        ..HashAggregateConfig::default()
-    };
-    // On Workers each reducer has its own isolate, and the planned target.
-    let planned = reducer_target(&tables(Tables::Planned));
-    assert_eq!(planned, SpillTarget::Bytes(16 << 20));
-    // The native host sizes each table to its share when it opens the graph.
-    assert_eq!(
-        reducer_target(&tables(Tables::HostShare)),
-        SpillTarget::HostShare
-    );
-}
-
-#[test]
 fn a_bounded_estimate_above_the_host_limit_is_refused_without_spill() {
     // Footer bounds put 50M groups in 100M rows: more state than 128 reducers hold.
     assert_eq!(
@@ -278,7 +262,7 @@ fn a_bad_setting_is_a_bug_that_names_it() {
     type Set = fn(&mut PhysicalPlannerConfig);
     let zero_rows = ExportFormat::plain(0);
     let positive: [(Set, &str); 7] = [
-        (|c| c.fetch_depth = 0, "fetch_depth"),
+        (|c| c.read_window.reads = 0, "read_window.reads"),
         (|c| c.min_bytes_per_node = 0, "min_bytes_per_node"),
         (|c| c.max_nodes = 0, "max_nodes"),
         (
@@ -290,8 +274,8 @@ fn a_bad_setting_is_a_bug_that_names_it() {
             "hash_aggregate.max_shards",
         ),
         (
-            |c| c.hash_aggregate.target_group_bytes = 0,
-            "hash_aggregate.target_group_bytes",
+            |c| c.hash_aggregate.spill_target = SpillTarget::Bytes(0),
+            "hash_aggregate.spill_target",
         ),
         (|_| (), "parquet.row_group_rows"),
     ];

@@ -9,7 +9,7 @@ use wcol_plan::plan::execution_graph::{EdgeStream, ExecutionGraph, ExecutionPlan
 use wcol_plan::plan::job::{
     Dialect, ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
-use wcol_plan::plan::job_plan::{plan_next, JobPlan, ParquetGraph, PlanRequest, Stage};
+use wcol_plan::plan::job_plan::{plan_next, plan_with, JobPlan, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::{
     PhysicalPlannerConfig, ScanPlan, Shape, TableFile, TaskProgram, WcolPhysicalPlan,
 };
@@ -122,8 +122,7 @@ fn ordered_parquet_scan_plans_range_exchange() {
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
     let sql = "SELECT d, p FROM t ORDER BY d, p";
-    let (_, plan) =
-        wcol_plan::plan::plan_query_graph(sql, "t.parquet", &footer, 4, 1024, &config).unwrap();
+    let (_, plan, _) = plan_with(sql, ("t", &footer), 1024, &config).unwrap();
     assert!(
         matches!(
             plan,

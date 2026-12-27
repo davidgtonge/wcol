@@ -4,12 +4,10 @@ use crate::checked::{add, mul, vec_with};
 use crate::columns::Widths;
 use crate::grow::{half, most, old_buffer, opening, ORDER_BYTES};
 use crate::schema::{Keys, Schema};
+use crate::state::{group_sizes, Dims, Rank};
 use crate::stream::{StreamState, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use crate::table::{self, Part, TableSize};
-use crate::{
-    agg, frame, group_sizes, run, spill, Config, ConfigError, Cut, Dims, Emit, Invalid, Rank,
-    Reducer,
-};
+use crate::{agg, frame, run, spill, Config, ConfigError, Cut, Emit, Invalid, Reducer};
 
 /// The old buffer a growth or a widening holds beside its new one, at its largest. Buffers
 /// grow one at a time, each from at most [`half`] its part's size, so a growth's is the
@@ -74,7 +72,8 @@ pub(super) fn bytes(
         (d.frame_rows, size_of::<u32>()),
         (mul(d.frame_rows, d.row_words)?, 8),
         (1, d.sink_sketches),
-        // `record` and `state`, `written` and `written_at`.
+        // A row to fold, a row to spill, a run header's columns, a row to output and `written_at`.
+        (d.fold_words, 8),
         (2, mul(d.row_words, 8)?),
         (config.written().row_words(), size_of::<u64>()),
         (s.output().aggs().len(), size_of::<usize>()),
@@ -102,7 +101,7 @@ pub(super) fn held_key(d: &Dims) -> usize {
 
 /// Bytes [`Group::new`] allocates.
 ///
-/// [`Group::new`]: crate::Group::new
+/// [`Group::new`]: crate::state::Group::new
 fn group_bytes(key: Option<usize>, schema: &Schema) -> Result<usize, ConfigError> {
     let (key, words, sketches) = group_sizes(key, schema);
     add(add(key, mul(words, 8)?)?, mul(sketches, 2)?)
@@ -162,6 +161,7 @@ pub(super) fn dims(config: &Config) -> Result<Dims, ConfigError> {
         payload,
         label,
         folded_key,
+        fold_words: if s.pairs() { s.row_words() } else { 0 },
         sink_sketches: if s.pairs() && s.sketches() > 0 {
             payload
         } else {

@@ -17,6 +17,7 @@ mod unfinished;
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::sync_channel;

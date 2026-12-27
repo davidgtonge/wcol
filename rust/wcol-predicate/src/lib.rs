@@ -10,6 +10,7 @@ mod compile;
 pub mod float;
 pub mod float_key;
 pub mod integer;
+mod list;
 pub mod mask;
 mod spec;
 pub mod text;
@@ -18,5 +19,6 @@ pub use batch::{retain_text_by, CompiledPredicate, Conjunction, Filter, Tested, 
 pub use compile::{compile, in_bytes, in_value_bytes};
 pub use float::FloatPred;
 pub use integer::IntPred;
+pub use list::List;
 pub use spec::{CmpOp, ColumnMeta, Literal, Predicate};
 pub use text::TextPred;

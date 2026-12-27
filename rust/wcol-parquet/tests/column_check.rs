@@ -21,7 +21,7 @@ use wcol_parquet::column::{
     Shortage,
 };
 use wcol_parquet::encoding::{Encoding, Physical};
-use wcol_parquet::footer::Chunk;
+use wcol_parquet::footer::{Chunk, PageRanges};
 use wcol_parquet::page::ColumnType;
 use wcol_parquet::selection::Selection;
 use wcol_parquet::{ColumnPlan, Counters, SourceNs};
@@ -80,13 +80,14 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn loading(&mut self) -> Loading<'_> {
+    fn loading<'s>(&'s mut self, output: &'s Output) -> Loading<'s> {
         Loading {
             arena: self.arena,
             dictionaries: self.dictionaries,
             decompressor: &mut self.decompressor,
             header: &mut self.header,
             plan: &self.plan,
+            output,
             counters: &mut self.counters,
             source_ns: &mut self.source_ns,
         }
@@ -132,6 +133,7 @@ fn bad_chunk_case(dictionary: bool) -> (ColumnType, Vec<Value>, support::Chunk, 
         dictionary: None,
         codec: column.codec.code(),
         encodings: None,
+        page_ranges: PageRanges::Believed,
     };
     (column, values, chunk, file, at)
 }
@@ -284,7 +286,7 @@ fn read_chunk(
         let fill = reader.fill(MOST, &mut out, &mut scan.filling());
         if fill.map_err(|e| e.problem)? == Fill::NeedPage {
             while let Load::Need { at } = reader
-                .load(input, input_at, &mut scan.loading())
+                .load(input, input_at, &mut scan.loading(&out))
                 .map_err(|e| e.problem)?
             {
                 let from = at as usize;
@@ -396,6 +398,7 @@ fn a_read_page_gives_its_room_back_at_once() {
         dictionary: None,
         codec: Codec::Uncompressed.code(),
         encodings: None,
+        page_ranges: PageRanges::Believed,
     };
     let mut arena = Arena::new(800, 2).unwrap();
     let mut dictionaries = Dictionaries::new(0).unwrap();
@@ -412,7 +415,10 @@ fn a_read_page_gives_its_room_back_at_once() {
             100,
         );
         let mut out = Output::new(column.physical, 100, IdRoom::Rows).unwrap();
-        assert_eq!(reader.load(&file, 0, &mut scan.loading()), Ok(Load::Ready));
+        assert_eq!(
+            reader.load(&file, 0, &mut scan.loading(&out)),
+            Ok(Load::Ready)
+        );
         assert_eq!(
             reader.fill(100, &mut out, &mut scan.filling()),
             Ok(Fill::Reached)
@@ -446,6 +452,7 @@ fn dictionary_chunk(
         dictionary: None,
         codec: column.codec.code(),
         encodings: None,
+        page_ranges: PageRanges::Believed,
     };
     (chunk, file, at, truth)
 }
@@ -542,7 +549,10 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
         while reader.rows_left() > 0 {
             let left = reader.rows_left() as usize;
             while reader.fill(batch, &mut out, &mut scan.filling()) == Ok(Fill::NeedPage) {
-                assert_eq!(reader.load(&file, 0, &mut scan.loading()), Ok(Load::Ready));
+                assert_eq!(
+                    reader.load(&file, 0, &mut scan.loading(&out)),
+                    Ok(Load::Ready)
+                );
             }
             assert_eq!(out.rows(), batch.min(left));
             let view = out.view(
@@ -578,10 +588,10 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
     );
 }
 
-/// A column whose output has no room for ids, as its footer said its pages hold none, fails at
-/// its first page of ids.
+/// A column whose output has no room for ids, as its footer lists no dictionary, asks for it at
+/// its first page of them, taking nothing of it.
 #[test]
-fn ids_without_room_are_an_error() {
+fn a_dictionary_without_room_for_its_ids_asks_for_it() {
     let _watchdog = support::watchdog();
     let mut rng = Rng(29);
     let column = plain_column(Physical::Int64, false);
@@ -589,27 +599,23 @@ fn ids_without_room_are_an_error() {
     let mut arena = Arena::new(chunk.largest.max(chunk.dictionary_size), 1).unwrap();
     let mut dictionaries = Dictionaries::new(chunk.dictionary_room).unwrap();
     let mut scan = Scan::new(&mut arena, &mut dictionaries, column, FEED);
-    let mut reader = ChunkReader::new(
-        Place {
-            index: 0,
-            row_group: 0,
-            slot: 0,
-        },
-        column,
-        at,
-        300,
-    );
-    let mut out = Output::new(column.physical, 300, IdRoom::None).unwrap();
-    let failed = loop {
-        match reader.fill(300, &mut out, &mut scan.filling()) {
-            Ok(Fill::NeedPage) => {
-                assert_eq!(reader.load(&file, 0, &mut scan.loading()), Ok(Load::Ready))
-            }
-            other => break other,
-        }
+    let place = Place {
+        index: 0,
+        row_group: 0,
+        slot: 0,
     };
-    assert!(chunk.pages[2] > 0);
-    assert_eq!(failed.map_err(|e| e.problem), Err(Problem::UndeclaredIds));
+    let mut reader = ChunkReader::new(place, column, at, 300);
+    let out = Output::new(column.physical, 300, IdRoom::None).unwrap();
+    let ids = Problem::Room(Shortage::Ids { needs: 4 * 300 });
+    for _ in 0..2 {
+        let short = reader.load(&file, 0, &mut scan.loading(&out));
+        assert_eq!(short.map_err(|e| e.problem), Err(ids));
+    }
+    let out = Output::new(column.physical, 300, IdRoom::Rows).unwrap();
+    assert_eq!(
+        reader.load(&file, 0, &mut scan.loading(&out)),
+        Ok(Load::Ready)
+    );
 }
 
 /// A column takes its next page from whatever bytes it is given, if they hold it: none, bytes
@@ -637,13 +643,16 @@ fn any_bytes_may_be_given_at_any_time() {
     let (mut batches, mut pages) = (0, 0);
     while reader.rows_left() > 0 {
         while reader.fill(MOST, &mut out, &mut scan.filling()) == Ok(Fill::NeedPage) {
-            let Ok(Load::Need { at }) = reader.load(&[], 0, &mut scan.loading()) else {
+            let Ok(Load::Need { at }) = reader.load(&[], 0, &mut scan.loading(&out)) else {
                 panic!("given no bytes, a column needs some");
             };
             let past = (at + 1) as usize;
-            let need = reader.load(&file[past..], past as u64, &mut scan.loading());
+            let need = reader.load(&file[past..], past as u64, &mut scan.loading(&out));
             assert_eq!(need, Ok(Load::Need { at }));
-            assert_eq!(reader.load(&file, 0, &mut scan.loading()), Ok(Load::Ready));
+            assert_eq!(
+                reader.load(&file, 0, &mut scan.loading(&out)),
+                Ok(Load::Ready)
+            );
             pages += 1;
         }
         rows::append(
@@ -684,7 +693,10 @@ fn a_row_group_of_no_rows_is_not_read() {
         0,
     );
     let mut out = Output::new(column.physical, MOST, IdRoom::Rows).unwrap();
-    assert_eq!(reader.load(&[], 0, &mut scan.loading()), Ok(Load::Ready));
+    assert_eq!(
+        reader.load(&[], 0, &mut scan.loading(&out)),
+        Ok(Load::Ready)
+    );
     assert_eq!(
         reader.fill(MOST, &mut out, &mut scan.filling()),
         Ok(Fill::Reached)

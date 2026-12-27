@@ -1,10 +1,13 @@
 //! Loading a column's next page: its header, its dictionary, and its body as reads bring it.
 
 use super::output::Mode;
-use super::{ChunkReader, ColumnError, Dictionaries, Load, Page, Phase, Problem, Shortage, Unread};
+use super::{
+    ChunkReader, ColumnError, Dictionaries, Load, Output, Page, Phase, Problem, Shortage, Unread,
+};
 use crate::arena::Arena;
 use crate::codec::Decompressor;
 use crate::encoding::Encoding;
+use crate::footer::PageRanges;
 use crate::page::{self, DataPage, Kind};
 use crate::state::{ColumnPlan, ColumnPreds, PageKernel};
 use crate::Malformed;
@@ -21,6 +24,8 @@ pub struct Loading<'a> {
     pub header: &'a mut [u8],
     /// The predicates its pages and its dictionary are tested by, as the scan plans the column.
     pub plan: &'a ColumnPlan,
+    /// What its pages are read into, which has room for a dictionary's ids or not.
+    pub output: &'a Output,
     /// Kernel coverage.
     pub counters: &'a mut crate::Counters,
     /// Page load versus value decode.
@@ -139,6 +144,10 @@ impl ChunkReader {
             // A DELTA_BYTE_ARRAY page keeps its previous value beside it.
             (Kind::Data(data), _) => match data.encoding {
                 Encoding::DeltaByteArray => header.size.saturating_mul(2),
+                Encoding::Dictionary if !cx.output.holds_ids() => {
+                    let needs = cx.output.id_bytes();
+                    return Err(Problem::Room(Shortage::Ids { needs }));
+                }
                 _ => header.size,
             },
         };
@@ -160,7 +169,7 @@ impl ChunkReader {
     /// Whether every row of a data page of `data` fails the column's predicates `plan`, a NULL
     /// failing too: it holds ids of a dictionary that fails them all ([`Dictionary::fails_ids`]),
     /// or its header bounds its values where one of them passes none
-    /// ([`wcol_predicate::IntPred::excludes`]).
+    /// ([`wcol_predicate::IntPred::excludes`]), if its chunk's pages are believed of them.
     fn fails_every_row(&self, data: page::Data, plan: &ColumnPlan) -> bool {
         let ids =
             data.encoding == Encoding::Dictionary && self.dictionary.is_some_and(|d| d.fails_ids);
@@ -168,7 +177,8 @@ impl ChunkReader {
             ColumnPreds::Ints(preds) => preds.iter().any(|pred| pred.excludes(min, max)),
             ColumnPreds::None | ColumnPreds::Texts(_) => false,
         };
-        ids || data.bounds.is_some_and(|(min, max)| excludes(min, max))
+        let believed = self.chunk.page_ranges == PageRanges::Believed;
+        ids || believed && data.bounds.is_some_and(|(min, max)| excludes(min, max))
     }
 
     /// Take a data page's stored bytes unread, its rows then `unread`. Nothing in them is

@@ -98,7 +98,8 @@ Checked in `wcol-phase6`:
      planning error, never a fallback.
 3. **One pure step per batch,** for each output:
    - **Combine:**
-     - The kept rows' keys go to `Combiner::group_ids`, and their raw values to `update`. A
+     - The kept rows' keys go to `Combining::group_ids`, and their raw values to the `update` of
+       what it gives. A
        short take means flush, drain, then ask again for the rest.
      - `pass` counts the selected rows.
    - **Rows:**

@@ -258,7 +258,7 @@ fn the_join_task_count_is_a_power_of_two_within_the_reducer_cap() {
         );
     }
     assert_eq!(join_task_count(0, 3 * ROWS_PER_REDUCER, &hash), 4.min(most));
-    let target = hash.target_group_bytes;
+    let target = hash.table_bytes();
     assert_eq!(join_task_count(3 * target, 0, &hash), 4.min(most));
 }
 

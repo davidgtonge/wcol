@@ -762,8 +762,10 @@ fn equal_dictionary_values_share_a_group() {
     let Taking::Local(mut local) = combiner.taking() else {
         panic!("a combiner that forwards from open");
     };
-    keyed.look_up(&mut local).unwrap();
-    let groups: Vec<u32> = (0..8).map(|r| keyed.ids[keyed.refs[r] as usize]).collect();
+    let (offsets, hashes, mut ids) = (&keyed.key_offsets[..=8], &keyed.hashes[..8], [0; 8]);
+    let given = local.group_ids(offsets, &keyed.keys, hashes, &mut ids);
+    assert_eq!(given.map(|groups| groups.count()), Ok(8));
+    let groups: Vec<u32> = (0..8).map(|r| ids[keyed.refs[r] as usize]).collect();
     let (a, b) = (groups[0], groups[1]);
     assert_ne!(a, b);
     assert_eq!(groups, [a, b, a, a, b, a, a, b]);

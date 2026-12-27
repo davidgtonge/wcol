@@ -95,13 +95,7 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
         "byte_stream_split.parquet",
     ),
     // Valid, or as a known writer writes them, and refused all the same: these are WCOL's to mend.
-    // Parquet.Net does not say that a chunk has a dictionary, and fastparquet writes an empty
-    // list's element type as 0.
-    (
-        ErrorClass::Refused,
-        "and the scan has 0 left for dictionaries",
-        "corrupt_stats.parquet",
-    ),
+    // fastparquet writes an empty list's element type as 0.
     (
         ErrorClass::BadInput,
         "invalid Thrift Compact type tag 0",

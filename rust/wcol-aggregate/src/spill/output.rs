@@ -9,12 +9,13 @@ use crate::machine::table_rows;
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
 use crate::rank;
 use crate::schema::{group_hash, Schema};
+use crate::state::{FoldScratch, Folded, Group, Resident, Sent, Setup};
 use crate::stream::HEADER_BYTES;
 use crate::table::{
     self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, FoldError, GroupTable,
     Part, Short,
 };
-use crate::{Error, Folded, Group, ReduceStats, Resident, Scratch, Sent, Setup};
+use crate::{Error, ReduceStats};
 
 /// Cut the table's groups, which are whole, to those the output keeps: those a HAVING drops gone,
 /// then a cut to any's first still owed, or a rank's, which sorts no more than it must. They go
@@ -23,7 +24,7 @@ pub(crate) fn cut_groups(
     setup: &Setup,
     resident: &mut Resident,
     owed: &mut Option<usize>,
-    scratch: &mut Scratch,
+    (top, key): (&mut [u64], &mut [u8]),
 ) {
     let config = &setup.config;
     let (table, order) = resident.parts();
@@ -42,7 +43,6 @@ pub(crate) fn cut_groups(
         *owed -= table.len();
     }
     if let Some(rank) = setup.dims.rank {
-        let (top, key) = (&mut scratch.top, &mut scratch.held.key);
         rank::cut_table(table, rank.word, config.ties(), top, order, key);
     }
 }
@@ -60,8 +60,8 @@ pub(crate) fn fold(
     s: &Schema,
     resident: &mut Resident,
     folded: &mut Folded,
-    staged: &mut [u64],
-    scratch: &mut Scratch,
+    (staged, ids): (&mut [u64], &mut [u32]),
+    scratch: &mut FoldScratch,
 ) -> Result<Option<Short>, Error> {
     let (t, order) = resident.parts();
     if let Some(w) = table::fold_widen(t, s) {
@@ -69,12 +69,12 @@ pub(crate) fn fold(
     }
     let grouped = table::group_pairs(t, s, order);
     if grouped.groups() == 1 {
-        return fold_into(s, t, folded, &mut scratch.record).map(|()| None);
+        return fold_into(s, t, folded, &mut scratch.row).map(|()| None);
     }
-    let Some(grouped) = table::fold_room(t, s, grouped, &mut scratch.record) else {
+    let Some(grouped) = table::fold_room(t, s, grouped, &mut scratch.row) else {
         return Ok(Some(Short::Of(Part::Sketches)));
     };
-    let staging = (staged, &mut scratch.ids[..], &mut scratch.sink);
+    let staging = (staged, ids, &mut scratch.sink);
     table::fold_pairs(t, s, grouped, s.output().packing(), staging).map_err(
         |error| match error {
             FoldError::Aggregate(error) => Error::Aggregate(error),
@@ -231,20 +231,4 @@ fn merge_into(aggs: &[Agg], g: &mut Group, row: &[u64], sketches: &[u8]) -> Resu
         AggError::Full => Error::Internal("a group's moved sketches leave no room to merge"),
         error => Error::Aggregate(error),
     })
-}
-
-/// Start `g` afresh on `row`, whose sketches are in `sketches`, its key's hash `hash`; the
-/// caller sets its key.
-pub(super) fn hold(
-    aggs: &[Agg],
-    g: &mut Group,
-    hash: u64,
-    row: &[u64],
-    sketches: &[u8],
-) -> Result<(), Error> {
-    g.hash = hash;
-    g.row.copy_from_slice(row);
-    g.sketches.clear();
-    agg::copy_held(aggs, &mut g.row, sketches, &mut g.sketches)
-        .map_err(|_| Error::Internal("a row's sketches do not fit an empty group"))
 }

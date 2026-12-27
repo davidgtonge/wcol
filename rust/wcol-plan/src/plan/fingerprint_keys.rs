@@ -346,6 +346,7 @@ mod tests {
     use crate::plan::sql_parser::{parse_query, plan_query, Column, Numbers};
     use wcol_data::catalog::PhysicalType;
     use wcol_data::error::ErrorClass;
+    use wcol_parquet::footer::PageRanges;
 
     /// `sql` over `ClientIP`, an INT32, and `URL`, as a fingerprint query.
     fn query(sql: &str) -> Option<FingerprintQuery> {
@@ -406,6 +407,7 @@ mod tests {
             codec: 0,
             uncompressed: std::num::NonZeroU64::new(1),
             encodings: None,
+            page_ranges: PageRanges::Believed,
             dictionary_bytes: None,
             int_range,
         };

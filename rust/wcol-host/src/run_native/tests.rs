@@ -386,15 +386,12 @@ pub(super) fn scan_of_a_chunk(offset: u64) -> TaskProgram {
         null_free: false,
     };
     let chunk = scan::program::ingest::IngestGroupChunk {
-        column: 0,
         offset,
         codec: 1,
         length: 100,
-        dict_encoded: false,
         uncompressed: std::num::NonZeroU64::new(100),
         encodings: Some(1),
-        dictionary_bytes: None,
-        int_range: None,
+        ..scan::program::ingest::IngestGroupChunk::absent(0)
     };
     let group = scan::program::ingest::IngestGroup {
         source: 0,

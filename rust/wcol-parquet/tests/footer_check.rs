@@ -3,11 +3,11 @@
 //! bounds. Then the same metadata damaged, truncated or with bytes changed, which must be an
 //! error or a footer, never a panic.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use compact_parquet_thrift::parquet::scan_footer;
 use wcol_parquet::encoding::Encoding;
-use wcol_parquet::footer;
+use wcol_parquet::footer::{self, PageRanges};
 use wcol_parquet::footer_plan::{self, leaf_byte_bounds, plan_footer, LeafByteBounds};
 use wcol_parquet::page;
 use wcol_parquet::page::Kind;
@@ -177,5 +177,38 @@ fn damaged_footers_are_errors_not_panics() {
             "{}: {read} of 2000 damaged footers read",
             path.display()
         );
+    }
+}
+
+/// Both columns of `corrupt_stats.parquet` are TIMESTAMPs by Parquet.Net, whose ranges are wrong:
+/// its plan has none, and its scans are told to believe no page's. Its NULL counts stay. The same
+/// footer by another writer is believed.
+#[test]
+fn a_footer_by_parquet_net_gives_no_timestamp_ranges() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/duckdb/parquet-testing/corrupt_stats.parquet");
+    let bytes = std::fs::read(path).unwrap();
+    let (metadata, data_end) = metadata(&bytes);
+    let writer = |name: &[u8; 11]| {
+        let at = metadata.windows(11).position(|w| w == b"Parquet.Net");
+        let mut metadata = metadata.to_vec();
+        metadata[at.unwrap()..][..11].copy_from_slice(name);
+        metadata
+    };
+    let (other, own) = (writer(b"parquet-cpp"), writer(b"Parquet.Net"));
+    for (metadata, believed) in [(own, false), (other, true)] {
+        let plan = plan_footer(&metadata, bytes.len() as u64).unwrap();
+        assert_eq!(plan.chunks.len(), 2);
+        for chunk in &plan.chunks {
+            let ranges = [chunk.min_i64, chunk.max_i64].map(|value| value.is_some());
+            assert_eq!(ranges, [believed; 2]);
+            assert_eq!(chunk.pages.page_ranges == PageRanges::Believed, believed);
+            assert!(chunk.null_count.is_some());
+        }
+        for bound in plan.min_bytes.iter().chain(&plan.max_bytes) {
+            assert_eq!(bound.is_some(), believed);
+        }
+        let (.., chunks) = footer::read(&metadata, data_end).unwrap().into_parts();
+        assert!(plan.chunks.iter().map(|chunk| chunk.pages).eq(chunks));
     }
 }

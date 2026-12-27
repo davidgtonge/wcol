@@ -204,6 +204,24 @@ pub fn fit_reads(
 /// many pages, so the page budget is loose: a planner with a memory limit may give pages less
 /// ([`Action::NeedRoom`](crate::Action::NeedRoom) if one does not fit).
 pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Error> {
+    budgets(footer, columns, |_| 0)
+}
+
+/// The most a scan's budgets may grow to: [`footer_budgets`], where a chunk may also begin with a
+/// dictionary that its footer does not list, as Parquet.Net's do ([`Shortage::Ids`]).
+///
+/// [`Shortage::Ids`]: crate::column::Shortage::Ids
+pub fn growth_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Error> {
+    budgets(footer, columns, |size| size)
+}
+
+/// [`footer_budgets`], with `unlisted` the most a dictionary takes that the footer does not list,
+/// in a chunk that decompresses to a size.
+fn budgets(
+    footer: &Footer,
+    columns: &[usize],
+    unlisted: impl Fn(usize) -> usize,
+) -> Result<Budgets, Error> {
     check_columns(footer, columns)?;
     let mut most = (0usize, 0usize);
     for g in read_row_groups(footer) {
@@ -214,7 +232,8 @@ pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Err
             let delta = Encoding::DeltaByteArray;
             let delta = encoding::supported(physical, delta) && chunk.may_use(delta);
             let page = size.saturating_mul(if delta { 2 } else { 1 });
-            let dictionary = dictionary_bound(chunk, size).saturating_mul(entry_factor(physical));
+            let dictionary = dictionary_bound(chunk, size).unwrap_or_else(|| unlisted(size));
+            let dictionary = dictionary.saturating_mul(entry_factor(physical));
             group = (
                 group.0.saturating_add(page),
                 group.1.saturating_add(dictionary),
@@ -237,18 +256,18 @@ pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Err
 /// The most a chunk's dictionary page can decompress to, given its chunk's decompressed `size`:
 /// what its page on disk can decompress to where the footer places it. Without a dictionary
 /// offset, a chunk whose data pages may use a dictionary may still begin with one (some writers
-/// point the data page offset at it), so it may be the whole chunk; else there is none.
-fn dictionary_bound(chunk: &footer::Chunk, size: usize) -> usize {
+/// point the data page offset at it), so it may be the whole chunk; else `None`, as the footer
+/// says that there is none.
+fn dictionary_bound(chunk: &footer::Chunk, size: usize) -> Option<usize> {
     match chunk.dictionary {
         Some(page) => {
             let most = codec::Codec::from_code(chunk.codec)
                 .and_then(|codec| codec.most_decompressed(page));
-            most.map_or(size, |most| {
+            Some(most.map_or(size, |most| {
                 size.min(usize::try_from(most).unwrap_or(usize::MAX))
-            })
+            }))
         }
-        None if chunk.may_use(Encoding::Dictionary) => size,
-        None => 0,
+        None => chunk.may_use(Encoding::Dictionary).then_some(size),
     }
 }
 

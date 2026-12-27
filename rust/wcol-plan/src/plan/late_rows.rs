@@ -20,7 +20,7 @@ use crate::plan::execution_graph::{
     build_row_graph, row_root_program, ExecutionPlan, TaskWork, WorkGroup,
 };
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
-use crate::plan::physical_plan::{GraphMemory, PhysicalPlannerConfig, Sink, MAX_SCANS};
+use crate::plan::physical_plan::{GraphMemory, PhysicalPlannerConfig, ReadWindow, Sink, MAX_SCANS};
 use crate::plan::query_dispatch::{
     lower_rows, node_programs, root_project, scan_graph, scans_whole, NodeProgram, PlannedQuery,
     Table,
@@ -262,7 +262,7 @@ impl LateQuery {
 /// The first graph of a late row query: its winners' row ids, under one result column
 /// that names the row-id column. `None` when the query reads its rows in one pass. It reads
 /// `objects` as the job's sources from `start` on, which its row ids name.
-pub fn plan_late_pick(
+pub(crate) fn plan_late_pick(
     (logical, _): &PlannedQuery,
     objects: &[(&str, &Plan)],
     start: usize,
@@ -288,7 +288,7 @@ pub fn plan_late_pick(
 /// together in the pick's order and sends them to `sink`, a file of them as any row root's is
 /// ([`row_sink`]). With no rows picked the root runs alone and sends an empty answer. The pick
 /// read `objects` as the job's sources from `start` on, which its row ids name.
-pub fn plan_late_read(
+pub(crate) fn plan_late_read(
     (logical, items): &PlannedQuery,
     objects: &[(&str, &Plan)],
     start: usize,
@@ -350,7 +350,10 @@ fn read_back_scans(
     // A read-back takes a few rows' pages of each chunk, not its columns' pages in step, so its
     // window is not split a column (`scan_reads`).
     let config = &PhysicalPlannerConfig {
-        reads_ahead: None,
+        read_window: ReadWindow {
+            ahead: None,
+            ..config.read_window
+        },
         ..config.clone()
     };
     let read_back_rows = batch_rows.min(READ_BACK_BATCH_ROWS);

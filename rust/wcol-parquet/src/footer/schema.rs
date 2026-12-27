@@ -230,6 +230,8 @@ fn converted(code: i32, precision: Option<i32>, scale: Option<i32>) -> Logical {
         19 => Logical::Json,
         20 => Logical::Bson,
         21 => Logical::Interval,
+        // Never the format's: parquet-cpp's for a column of NULLs, before UNKNOWN.
+        24 => Logical::Null,
         _ => Logical::Other(0),
     }
 }

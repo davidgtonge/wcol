@@ -47,7 +47,7 @@ pub(super) fn chunk(rows: u64) -> Option<Chunk> {
     Some(Chunk {
         start: u64::from(ABSENT_SOURCE) << OFFSET_BITS | rows << PAGE_BITS,
         len,
-        uncompressed: len,
+        uncompressed: std::num::NonZeroU64::new(len),
         encodings: Some(Encoding::Plain.codes()),
         ..Chunk::ABSENT
     })

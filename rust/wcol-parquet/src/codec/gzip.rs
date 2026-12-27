@@ -1,5 +1,6 @@
-//! gzip pages (RFC 1952): the member's header and trailer read here, its DEFLATE stream
-//! inflated by `miniz_oxide`'s core decoder straight into the page, and the CRC-32 checked.
+//! gzip pages (RFC 1952), of one member or several, one after another: a member's header and
+//! trailer read here, its DEFLATE stream inflated by `miniz_oxide`'s core decoder straight into
+//! the page, and the CRC-32 checked.
 
 use miniz_oxide::inflate::core::{decompress as inflate, inflate_flags, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
@@ -14,27 +15,20 @@ pub(super) enum Stage {
     /// The fixed 10 bytes.
     Header,
     /// The optional fields from `field` on: those of `flags` are present.
-    Field {
-        flags: u8,
-        field: u8,
-    },
+    Field { flags: u8, field: u8 },
     /// `left` bytes of the extra field to skip.
-    Extra {
-        flags: u8,
-        left: usize,
-    },
+    Extra { flags: u8, left: usize },
     /// Within the zero-terminated name or comment.
-    Text {
-        flags: u8,
-        field: u8,
-    },
-    Deflate,
-    /// The CRC-32 and size of the data, then nothing.
-    Trailer,
+    Text { flags: u8, field: u8 },
+    /// The member's data, which starts at `from` in the page.
+    Deflate { from: usize },
+    /// The CRC-32 and size of the member's data, which starts at `from` in the page.
+    Trailer { from: usize },
+    /// Nothing, or another member.
     End,
 }
 
-/// Take the next piece of a gzip member, `input`, into `out` after its first `*written` bytes.
+/// Take the next piece of the gzip members, `input`, into `out` after its first `*written` bytes.
 pub(super) fn feed(
     stage: &mut Stage,
     inflater: &mut DecompressorOxide,
@@ -44,22 +38,22 @@ pub(super) fn feed(
     out: &mut [u8],
 ) -> Result<(), Malformed> {
     loop {
-        if *stage != Stage::Deflate {
-            if !framing(stage, held, &mut input, out)? {
+        let Stage::Deflate { from } = *stage else {
+            if !framing(stage, held, &mut input, &out[..*written])? {
                 return Ok(());
             }
             // The header is read: the stream starts.
-            if *stage == Stage::Deflate {
+            if let Stage::Deflate { .. } = *stage {
                 inflater.init();
             }
             continue;
-        }
+        };
         let (read, ended) = inflate_piece(inflater, written, input, out)?;
         input = &input[read..];
         if !ended {
             return Ok(());
         }
-        *stage = Stage::Trailer;
+        *stage = Stage::Trailer { from };
     }
 }
 
@@ -71,14 +65,17 @@ const FCOMMENT: u8 = 16;
 const RESERVED: u8 = 0xe0;
 
 /// Take one of a gzip member's stages, other than its DEFLATE stream, from `input`, and move
-/// `stage` on: `false` when `input` ends first. The stream is inflated straight into `out`,
-/// the whole page, so the decoder needs no window, and the trailer's CRC-32 is checked over it.
+/// `stage` on: `false` when `input` ends first. `written` is the page as far as it is inflated,
+/// over whose last member the trailer's CRC-32 is checked.
 fn framing(
     stage: &mut Stage,
     held: &mut Held,
     input: &mut &[u8],
-    out: &[u8],
+    written: &[u8],
 ) -> Result<bool, Malformed> {
+    let deflate = Stage::Deflate {
+        from: written.len(),
+    };
     *stage = match *stage {
         Stage::Header => {
             let Some(header) = gather(held, input, 10) else {
@@ -117,10 +114,10 @@ fn framing(
                     field: FHCRC,
                 },
                 _ if present => match gather(held, input, 2) {
-                    Some(_) => Stage::Deflate,
+                    Some(_) => deflate,
                     None => return Ok(false),
                 },
-                _ => Stage::Deflate,
+                _ => deflate,
             }
         }
         Stage::Extra { flags, left } => {
@@ -150,27 +147,28 @@ fn framing(
             };
             Stage::Field { flags, field }
         }
-        Stage::Trailer => {
+        Stage::Trailer { from } => {
             let Some(trailer) = gather(held, input, 8) else {
                 return Ok(false);
             };
-            if le(&trailer[4..8]) != out.len() as u32 {
+            let member = &written[from..];
+            if le(&trailer[4..8]) != member.len() as u32 {
                 return Err(Malformed::PageSize);
             }
-            if le(&trailer[..4]) != crc32fast::hash(out) {
+            if le(&trailer[..4]) != crc32fast::hash(member) {
                 return Err(Malformed::Checksum);
             }
             Stage::End
         }
         Stage::End if input.is_empty() => return Ok(false),
-        Stage::End => return Err(Malformed::Gzip),
-        Stage::Deflate => unreachable!("the stream is inflated by `inflate_piece`"),
+        Stage::End => Stage::Header,
+        Stage::Deflate { .. } => unreachable!("the stream is inflated by `inflate_piece`"),
     };
     Ok(true)
 }
 
-/// Inflate `input` into `out` after its first `*written` bytes: how many bytes of `input` it
-/// read, and whether the stream ended, having filled `out` exactly.
+/// Inflate `input` into `out`, the whole page, after its first `*written` bytes, so the decoder
+/// needs no window: how many bytes of `input` it read, and whether the stream ended.
 fn inflate_piece(
     inflater: &mut DecompressorOxide,
     written: &mut usize,
@@ -182,13 +180,13 @@ fn inflate_piece(
     let (status, read, wrote) = inflate(inflater, input, out, *written, flags);
     *written += wrote;
     match status {
-        TINFLStatus::Done if *written == out.len() => Ok((read, true)),
+        TINFLStatus::Done => Ok((read, true)),
         // A full page may be told there is more output when the input ends inside the stream's
         // last symbol: the input that follows says whether it is the end, or more output.
         TINFLStatus::NeedsMoreInput | TINFLStatus::HasMoreOutput if read == input.len() => {
             Ok((read, false))
         }
-        TINFLStatus::Done | TINFLStatus::HasMoreOutput => Err(Malformed::PageSize),
+        TINFLStatus::HasMoreOutput => Err(Malformed::PageSize),
         _ => Err(Malformed::Gzip),
     }
 }
@@ -281,14 +279,53 @@ pub(super) mod tests {
             Err(Malformed::PageSize),
             "page larger"
         );
-        let trailing = [member.clone(), vec![0]].concat();
+        let two = [member.clone(), member.clone()].concat();
         assert_eq!(
-            gunzip(&trailing, data.len()),
-            Err(Malformed::Gzip),
-            "bytes after"
+            gunzip(&two, data.len()),
+            Err(Malformed::PageSize),
+            "page smaller than its members"
         );
+        assert_eq!(
+            gunzip(&two, 2 * data.len() + 1),
+            Err(Malformed::PageSize),
+            "page larger than its members"
+        );
+        for end in (0..two.len()).filter(|&end| end != n) {
+            let cut = gunzip(&two[..end], 2 * data.len());
+            assert_eq!(cut, Err(Malformed::Truncated), "{end} bytes of two members");
+        }
+        let mut second = two.clone();
+        second[2 * n - 8] ^= 1;
+        assert_eq!(
+            gunzip(&second, 2 * data.len()),
+            Err(Malformed::Checksum),
+            "the second member's CRC-32"
+        );
+        // Bytes after a member are the start of another, or of nothing.
+        for (len, want) in [(9, Malformed::Truncated), (10, Malformed::Gzip)] {
+            let trailing = [member.clone(), vec![0; len]].concat();
+            assert_eq!(gunzip(&trailing, data.len()), Err(want), "{len} after");
+        }
         for end in 0..n {
             assert!(gunzip(&member[..end], data.len()).is_err(), "{end} bytes");
+        }
+    }
+
+    /// A page may be of several members, one after another, some of no data, cut anywhere.
+    #[test]
+    fn a_page_of_several_gzip_members_decompresses() {
+        let data: Vec<u8> = (0..600u32).map(|i| (i * 31 % 251) as u8).collect();
+        let members = [&data[..500], &[], &data[500..], &[]].map(gzip_member);
+        let page = members.concat();
+        assert_eq!(gunzip(&page, data.len()), Ok(data.clone()));
+        for a in 0..=page.len() {
+            let out = in_pieces(
+                Codec::Gzip,
+                &page,
+                &[a, (a + 7).min(page.len())],
+                data.len(),
+            );
+            assert_eq!(out.as_ref(), Ok(&data), "cut at {a}");
         }
     }
 

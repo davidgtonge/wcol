@@ -134,7 +134,7 @@ export async function stageAppend(ctx: GraphJobContext, jobId: string, append: I
     staged = { added: { ...answer.added, path } };
   }
   // A scan that kept no row wrote a file the table is not given.
-  if (answer.empty.length > 0) await data.store.delete?.(answer.empty.map((at) => present(written[at], `written file ${at}`).objectKey));
+  if (answer.empty.length > 0) await data.store.delete(answer.empty.map((at) => present(written[at], `written file ${at}`).objectKey));
   const body = JSON.stringify(staged);
   await ctx.env.OUTPUT.put(stagedKey(jobId, attempt), body);
   return body;

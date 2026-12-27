@@ -68,8 +68,6 @@ pub enum Unsupported {
     NoSuchColumn(u32),
     /// SUM, AVG, MIN, MAX or approx distinct of a column that is not a number.
     NotANumber(u32),
-    /// The reducer only runs with spill on (hosting decision 6).
-    SpillOff,
     /// A table whose target its host was to size, opened unsized ([`SpillTarget::HostShare`]).
     Unsized,
     /// An aggregate list the reducer cannot run (`check_aggregates`, `distinct_column`).
@@ -94,7 +92,7 @@ pub fn config(
     budget_share: u32,
     frame_bytes: usize,
 ) -> Result<Config, Unsupported> {
-    let (spill_target, _partition) = program.spill.ok_or(Unsupported::SpillOff)?;
+    let (spill_target, _partition) = program.spill;
     let of = |aggregates: &[AggExpr]| schema(&program.group_by, aggregates, &program.catalog);
     let schema = of(&program.aggregates)?;
     let emit = match program.emit_aggregates.as_deref() {

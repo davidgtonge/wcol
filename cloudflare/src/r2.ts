@@ -33,7 +33,7 @@ export function r2BindingSession(bucket: R2OutputBucket, key: string): R2Multipa
 export type R2BindingName = "output";
 
 export type R2Env = {
-  OUTPUT?: R2OutputBucket;
+  OUTPUT: R2OutputBucket;
 };
 
 export function parseR2BindingName(value: unknown): R2BindingName | null {

@@ -13,7 +13,7 @@ use crate::plan::sql_parser::{Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Type, Value};
 use wcol_exec::program::result_columns::Print;
-use wcol_exec::program::types::{AggExpr, AggKind, Apply, GroupValue, Operand, ValueOp};
+use wcol_exec::program::types::{AggValue, Apply, GroupValue, Operand, ValueOp};
 use wcol_predicate::CmpOp;
 
 pub(super) const PAST: PlanError =
@@ -336,13 +336,9 @@ impl Held {
     /// What `op` gives of two numbers held so, neither a DECIMAL.
     fn result(op: ValueOp, [left, right]: [Self; 2]) -> Self {
         match op {
-            ValueOp::Div | ValueOp::RootDiv => Self::Float,
             ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Self::Int,
-            ValueOp::Round | ValueOp::NullIf | ValueOp::AddWhole => left,
-            ValueOp::Add | ValueOp::Sub | ValueOp::Mul | ValueOp::Coalesce => match left {
-                Self::Float => left,
-                _ => right,
-            },
+            _ if op.floats(left == Self::Float, right == Self::Float) => Self::Float,
+            _ => left,
         }
     }
 }
@@ -391,9 +387,7 @@ impl Groups {
             OutputSource::Column(id) => Some(id),
             OutputSource::Key(at) => self.agg.group_by.get(at as usize).copied(),
             OutputSource::Aggregate(at) => match self.agg.aggregates.get(at as usize) {
-                Some(of) if matches!(of.kind, AggKind::Sum | AggKind::Min | AggKind::Max) => {
-                    of.column
-                }
+                Some(of) if of.kind.value() == AggValue::OfColumn => of.column,
                 Some(_) => None,
                 None => match self.held.get(at as usize - self.agg.aggregates.len()) {
                     Some(&Held::Decimal(scale)) => return Print::Decimal { scale },
@@ -425,18 +419,14 @@ impl Groups {
             Operand::Float(_) => Ok(Held::Float),
             Operand::Key(at) => column(self.agg.group_by.get(at as usize).copied()),
             Operand::Computed(at) => Ok(self.held[at as usize]),
-            Operand::Aggregate(at) => match self.agg.aggregates[at as usize] {
-                AggExpr {
-                    kind: AggKind::Sum | AggKind::Min | AggKind::Max,
-                    column: id,
-                    ..
-                } => column(id),
-                AggExpr {
-                    kind: AggKind::Avg | AggKind::VarPop | AggKind::VarSamp,
-                    ..
-                } => Ok(Held::Float),
-                _ => Ok(Held::Int),
-            },
+            Operand::Aggregate(at) => {
+                let aggregate = self.agg.aggregates[at as usize];
+                match aggregate.kind.value() {
+                    AggValue::OfColumn => column(aggregate.column),
+                    AggValue::Float => Ok(Held::Float),
+                    AggValue::Count => Ok(Held::Int),
+                }
+            }
         }
     }
 

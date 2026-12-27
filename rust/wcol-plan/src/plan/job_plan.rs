@@ -316,6 +316,13 @@ enum Next<'s> {
     Query(Planned<'s>),
 }
 
+impl<'s> Next<'s> {
+    /// `planned`, a query of `table` alone, for one graph over what planning `read` of its files.
+    fn whole(planned: PlannedQuery, read: Table<'s>, table: &'s SourceTable) -> Self {
+        Self::Query(Planned::Table(Box::new(planned), Box::new(read), table))
+    }
+}
+
 /// A query of the tables a job reads, planned but for where it runs and what takes its rows.
 enum Planned<'s> {
     /// A query of one table, and what planning reads of that table's files, derived once: a
@@ -413,55 +420,26 @@ fn next_graph<'s>(
     if let Some(Sink::Parquet(_)) = late {
         check_exported(&planned.1)?;
     }
-    let start = table.places().start;
-    // What planning reads of the table's files, and the query's one graph over that.
-    let derive = || table.planned();
-    let whole =
-        |read, planned| Next::Query(Planned::Table(Box::new(planned), Box::new(read), table));
     // A few of a column's most counted groups, as far as the query says, are an aggregate's, so
-    // no late read picks its rows. The table's statistics judge the rest, and are derived once:
-    // the graph that runs next is planned over the same ones.
+    // no late read picks its rows. The table's statistics judge the rest.
     if let (Some(Sink::Rows { .. }), Some(_)) = (late, top_counts(&planned.0)) {
-        let read = derive()?;
-        let fewest_rows = config.fingerprint_rows;
-        let query = fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)?
-            .filter(|_| has_row_ids(&read));
-        return match (query, steps) {
-            (None, []) => Ok(whole(read, planned)),
-            (Some(query), []) => {
-                // Its groups come back whole: a row cap would hide a tie past it.
-                let config = &PhysicalPlannerConfig {
-                    sink: Sink::ROWS,
-                    ..config.clone()
-                };
-                let (exec, plan, columns) =
-                    plan_logical_job(query.pick, &read, batch_rows, config)?;
-                Ok(Next::Groups(exec, columns, plan.estimated_group_bytes()))
-            }
-            (Some(query), [picked]) => {
-                match query.read_back(objects, start, picked, batch_rows, config)? {
-                    Some((exec, columns)) => Ok(Next::ReadBack(exec, columns)),
-                    // Groups tie at the cut: the query's one graph orders them by text.
-                    None => Ok(whole(read, planned)),
-                }
-            }
-            _ => Err("more step results than the job has steps".into()),
-        };
+        return next_of_top_counts(planned, table, steps, batch_rows, config);
     }
+    let start = table.places().start;
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {
         (Some(_), []) => match plan_late_pick(&planned, objects, start, batch_rows, config)? {
             Some((exec, plan, columns)) => {
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
-            None => Ok(whole(derive()?, planned)),
+            None => Ok(Next::whole(planned, table.planned()?, table)),
         },
         (Some(sink), [picked]) => {
             let (exec, columns) =
                 plan_late_read(&planned, objects, start, picked, batch_rows, config, sink)?;
             Ok(Next::ReadBack(exec, columns))
         }
-        (None, []) => Ok(whole(derive()?, planned)),
+        (None, []) => Ok(Next::whole(planned, table.planned()?, table)),
         _ => Err("more step results than the job has steps".into()),
     }
 }
@@ -482,6 +460,44 @@ pub fn plan_with(
     match next_graph(sql.into(), &mut sources, &[], batch_rows, config, None)? {
         Next::Query(planned) => planned.place(batch_rows, config),
         _ => Err("the query has no one graph over the table".into()),
+    }
+}
+
+/// The next graph of `planned`, a query of `table`'s few most counted groups: the pick of its
+/// groups by fingerprint, then their texts read back by the row ids `steps` hold; or its one
+/// graph, where the statistics are against a fingerprint, or groups tie at the cut. They are
+/// derived once: the graph that runs next is planned over the same ones.
+fn next_of_top_counts<'s>(
+    planned: PlannedQuery,
+    table: &'s SourceTable,
+    steps: &[&[u8]],
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<Next<'s>> {
+    let read = table.planned()?;
+    let fewest_rows = config.fingerprint_rows;
+    let query = fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)?
+        .filter(|_| has_row_ids(&read));
+    match (query, steps) {
+        (None, []) => Ok(Next::whole(planned, read, table)),
+        (Some(query), []) => {
+            // Its groups come back whole: a row cap would hide a tie past it.
+            let config = &PhysicalPlannerConfig {
+                sink: Sink::ROWS,
+                ..config.clone()
+            };
+            let (exec, plan, columns) = plan_logical_job(query.pick, &read, batch_rows, config)?;
+            Ok(Next::Groups(exec, columns, plan.estimated_group_bytes()))
+        }
+        (Some(query), [picked]) => {
+            let (files, start) = (table.files(), table.places().start);
+            match query.read_back(files.objects(), start, picked, batch_rows, config)? {
+                Some((exec, columns)) => Ok(Next::ReadBack(exec, columns)),
+                // Groups tie at the cut: the query's one graph orders them by text.
+                None => Ok(Next::whole(planned, read, table)),
+            }
+        }
+        _ => Err("more step results than the job has steps".into()),
     }
 }
 

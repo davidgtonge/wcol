@@ -16,6 +16,7 @@ use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::export::{Options, Target};
 use crate::open_file::{check_written_here, is_elsewhere};
+use crate::query::Table;
 use wcol_host::usable_memory::{budget_of, usable_memory};
 
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
@@ -34,12 +35,8 @@ const VERSION: &str = match option_env!("WCOL_VERSION") {
 };
 
 pub(super) struct Args {
-    /// Each table's files, by its name.
-    pub tables: BTreeMap<String, Vec<PathBuf>>,
+    pub tables: Vec<Table>,
     pub sql: String,
-    /// The table that `types` are of.
-    pub table: String,
-    pub types: BTreeMap<String, Logical>,
     pub settings: Settings,
     /// Where the answer goes as Parquet; none prints it as JSON.
     pub output: Option<(Target, Options)>,
@@ -70,13 +67,6 @@ impl Default for Settings {
             row_cap: ROW_CAP,
             timeout: None,
         }
-    }
-}
-
-impl Settings {
-    /// Whether a CSV file is read as one split: `--nodes 1` asks for it, one thread does not.
-    pub fn uncut(&self) -> bool {
-        self.nodes == Some(NonZeroU32::MIN)
     }
 }
 
@@ -222,18 +212,31 @@ fn given(mut args: impl Iterator<Item = OsString>) -> Result<Given, String> {
 /// What was `given`, if all of it goes together.
 fn checked(given: Given) -> Result<Args, String> {
     let table = given.table.unwrap_or_else(|| "hits".to_string());
-    let mut tables = given.sources;
+    let mut sources = given.sources;
     let mut positional = given.positional.into_iter();
     let positional = [positional.next(), positional.next(), positional.next()];
-    let sql = text(match (positional, tables.is_empty()) {
+    let sql = text(match (positional, sources.is_empty()) {
         ([Some(path), Some(sql), None], true) => {
-            tables.insert(table.clone(), vec![path.into()]);
+            sources.insert(table.clone(), vec![path.into()]);
             sql
         }
         ([Some(sql), None, None], false) => sql,
         _ => return Err(USAGE.to_string()),
     })?;
-    if !given.types.is_empty() && !tables.contains_key(&table) {
+    let mut types = given.types;
+    let tables = sources.into_iter().map(|(name, files)| Table {
+        types: match name == table {
+            true => std::mem::take(&mut types).into_iter().collect(),
+            false => Vec::new(),
+        },
+        name,
+        files,
+        // One scan asks for it, and one thread does not.
+        uncut: given.settings.nodes == Some(NonZeroU32::MIN),
+    });
+    let tables = tables.collect();
+    // No table took them.
+    if !types.is_empty() {
         return Err(format!(
             "--types types table {table}, which no --source names"
         ));
@@ -244,8 +247,6 @@ fn checked(given: Given) -> Result<Args, String> {
     Ok(Args {
         tables,
         sql,
-        table,
-        types: given.types,
         settings: given.settings,
         output: parse_output(given.output, given.options)?,
     })
@@ -376,24 +377,48 @@ mod tests {
     fn parsing_asks_the_machine_nothing_and_what_is_asked_for_is_taken() {
         let parse = |more: &[&str]| {
             let args = [&["a.parquet", "SELECT 1"], more].concat();
-            let args = parse_args(args.into_iter().map(OsString::from));
-            args.unwrap().settings
+            parse_args(args.into_iter().map(OsString::from)).unwrap()
         };
-        let unsaid = parse(&["--share", "4"]);
+        let Args {
+            tables,
+            settings: unsaid,
+            ..
+        } = parse(&["--share", "4"]);
         assert_eq!(
             (unsaid.on, unsaid.share.get(), unsaid.memory),
             (None, 4, None)
         );
-        assert!(!unsaid.uncut());
+        assert!(!tables[0].uncut);
 
         let said = parse(&["--threads", "3", "--memory", "1000", "--nodes", "1"]);
         let taken = Takes {
             on: On::Workers(NonZeroUsize::new(3).unwrap()),
             budget: 1000,
         };
-        assert_eq!(takes(&said).unwrap(), taken);
-        assert!(said.uncut());
-        assert_eq!(parse(&["--threads", "0"]).on, Some(On::Own));
+        assert_eq!(takes(&said.settings).unwrap(), taken);
+        assert!(said.tables[0].uncut);
+        assert_eq!(parse(&["--threads", "0"]).settings.on, Some(On::Own));
+    }
+
+    #[test]
+    fn types_are_those_of_the_table_that_is_named() {
+        let parse = |named: &[&str]| {
+            let args = ["--source", "a=a.csv", "--source", "b=b.csv", "SELECT 1"];
+            let types = ["--types", "day=DATE"];
+            let args = [&args, named, &types].concat();
+            parse_args(args.into_iter().map(OsString::from))
+        };
+        let day = vec![("day".to_string(), source_type("DATE").unwrap())];
+        let types = |args: Args| {
+            args.tables
+                .into_iter()
+                .map(|table| (table.name, table.types))
+        };
+        let typed: Vec<_> = types(parse(&["--table", "b"]).unwrap()).collect();
+        assert_eq!(typed, [("a".into(), Vec::new()), ("b".into(), day)]);
+        // The table that is meant where none is named.
+        let why = "--types types table hits, which no --source names";
+        assert_eq!(parse(&[]).err().unwrap(), why);
     }
 
     #[test]

@@ -13,7 +13,6 @@ use std::ffi::OsString;
 use std::fmt::Display;
 use std::io::{self, ErrorKind, Write};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -39,16 +38,7 @@ fn answer(
     export: &Progress,
 ) -> Result<String, Failed> {
     let started = Instant::now();
-    let table = |(name, files): (&String, &Vec<PathBuf>)| Table {
-        name: name.clone(),
-        files: files.clone(),
-        types: match *name == args.table {
-            true => args.types.clone().into_iter().collect(),
-            false => Vec::new(),
-        },
-        uncut: args.settings.uncut(),
-    };
-    let (tables, asked) = open(args.tables.iter().map(table).collect())?;
+    let (tables, asked) = open(args.tables.clone())?;
     let scans = || tables.scans(takes.on.workers(), takes.budget);
     let limits = Limits {
         scans: args.settings.nodes.map_or_else(scans, NonZeroU32::get),

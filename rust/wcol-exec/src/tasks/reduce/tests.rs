@@ -309,6 +309,26 @@ fn a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part() {
     assert_eq!(file.commits, r2.commits);
 }
 
+/// A write that a full part cuts goes on where the part ended, however many parts cut it: the
+/// runs and the output are those of a host that takes each write whole.
+#[test]
+fn a_write_cut_by_full_parts_goes_on_where_each_ended() {
+    let inputs = scans(GROUPS, 2, 6000);
+    let run_in = |parts| {
+        let mut host = SpillHost::default();
+        let serve = |s: &mut StreamPoolSession| host.serve(s);
+        let (out, _) = testutil::run_pool_in(parts, &program(SPILLED), &inputs, serve).unwrap();
+        (out, host.runs, host.puts)
+    };
+    let (out, runs, writes) = run_in(RunParts::Any);
+    let longest = writes.iter().map(|put| put.3).max().unwrap();
+    for part in [longest / 7 + 1, longest - 1, longest, longest + 1] {
+        let (cut, cut_runs, puts) = run_in(RunParts::Equal(part));
+        assert!(puts.iter().any(|put| !put.2), "no part of {part} filled");
+        assert!(cut == out && cut_runs == runs, "parts of {part}");
+    }
+}
+
 /// Workers opens its pools through the FFI, which takes runs in R2's equal parts: a spilling
 /// reducer's parts are R2-shaped, as with a part buffer.
 #[test]

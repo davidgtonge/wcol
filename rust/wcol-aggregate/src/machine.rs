@@ -30,7 +30,7 @@ use core::ops::Range;
 #[cfg(debug_assertions)]
 use crate::check;
 use crate::grow::{answered, ask, give_back, refit};
-use crate::spill::{Parts, Rebuild, Rebuilt, Split, Target};
+use crate::spill::{Fold, Parts, Rebuild, Rebuilt, Split, Target};
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES};
 use crate::table::{upsert, Batch, Consumed, Find, GroupTable, Short, TableRows};
 use crate::{
@@ -385,13 +385,16 @@ fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error
     match parts {
         Parts::Unwritten(split) if c.setup.config.schema.pairs() => match split {
             Split::Groups { level } => fold(c, source, level, Room::Made),
-            Split::Keys { folds, .. } => match spill::fold_one(c, folds)? {
-                None => output(c),
-                carried => {
-                    spill::output_done(c);
-                    next_partition(c, carried)
+            Split::Keys { fold: ends, .. } => {
+                spill::fold_one(c, ends)?;
+                match ends {
+                    Fold::Ends => output(c),
+                    Fold::Continues => {
+                        spill::output_done(c);
+                        next_partition(c)
+                    }
                 }
-            },
+            }
         },
         Parts::Unwritten(_) => output(c),
         Parts::Written(target) if c.resident.table.is_empty() => split(c, target),
@@ -442,12 +445,12 @@ fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
 /// The source's groups are all in the partitions of `target`: rebuild them.
 fn split(c: &mut Common, target: Target) -> Result<Phase, Error> {
     spill::settle_folds(&mut c.spills, target);
-    next_partition(c, target.folds().carried)
+    next_partition(c)
 }
 
-/// Rebuild the next partition, folding into the group `carried`, or close once none is left.
-fn next_partition(c: &mut Common, carried: Option<usize>) -> Result<Phase, Error> {
-    Ok(match spill::next_partition(c, carried)? {
+/// Rebuild the next partition, or close once none is left.
+fn next_partition(c: &mut Common) -> Result<Phase, Error> {
+    Ok(match spill::next_partition(c)? {
         Some((of, parts)) => Phase::Rebuilding {
             of,
             parts,
@@ -499,7 +502,7 @@ fn send(c: &mut Common, next: usize) -> Result<Phase, Error> {
     spill::output_done(c);
     match c.owed {
         0 => Ok(close(c)),
-        _ => next_partition(c, None),
+        _ => next_partition(c),
     }
 }
 

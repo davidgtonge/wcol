@@ -25,16 +25,13 @@ use support::Value;
 use support::{file, watchdog, Pages, Rng};
 use support::{DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, PLAIN};
 use wcol_data::{Entries, WcolColumn};
-use wcol_parquet::arena::TooLarge;
-use wcol_parquet::column::{ColumnError, Problem, Shortage};
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer;
 use wcol_parquet::footer::{Footer, Unsupported};
 use wcol_parquet::internals::selection::GAP_WORDS;
-use wcol_parquet::schedule::Op;
 use wcol_parquet::{
-    bytes_for, footer_budgets, Action, Batch, Budgets, ColumnRole, Config, Counters, Error, Event,
-    Fusion, Listed, Scanner, Setting,
+    bytes_for, footer_budgets, Action, Batch, Budgets, ColumnError, ColumnRole, Config, Counters,
+    Error, Event, Fusion, Listed, Op, Problem, Scanner, Setting, Shortage, TooLarge,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 

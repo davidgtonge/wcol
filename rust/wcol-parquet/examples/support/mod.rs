@@ -189,7 +189,7 @@ pub fn scan(
 
 enum Next {
     Poll,
-    Done(wcol_parquet::schedule::Op),
+    Done(wcol_parquet::Op),
     Give(usize),
     End,
 }

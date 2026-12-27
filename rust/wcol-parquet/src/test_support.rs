@@ -12,8 +12,19 @@ use crate::footer_plan::{plan_footer, Plan};
 
 /// Modules this crate keeps to itself, which its own tests and examples read by themselves.
 pub mod internals {
+    pub use crate::budget::string_share;
+
+    pub mod arena {
+        pub use crate::arena::*;
+    }
+    pub mod column {
+        pub use crate::column::*;
+    }
     pub mod delta {
         pub use crate::delta::*;
+    }
+    pub mod fusion {
+        pub use crate::fusion::*;
     }
     pub mod levels {
         pub use crate::levels::*;

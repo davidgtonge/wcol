@@ -4,9 +4,9 @@ use wcol_data::catalog::PhysicalType;
 use wcol_data::mask::for_each_set;
 use wcol_data::IntValues;
 use wcol_parquet::encoding::{Encoding, Physical};
+use wcol_parquet::internals::fusion::{ColumnPlan, ColumnPreds, PageKernel};
 use wcol_parquet::internals::predicate;
 use wcol_parquet::internals::selection::Selection;
-use wcol_parquet::{ColumnPlan, ColumnPreds, PageKernel};
 use wcol_predicate::{CmpOp, CompiledPredicate, Literal, Predicate, TextPred};
 use wcol_predicate::{IntPred, List};
 

@@ -4,7 +4,7 @@
 //! in the file's data, row groups hold one chunk per column in schema order, and the file's rows
 //! are its row groups' rows. A column or codec the scanner cannot decode does not fail the file,
 //! since a scan may never read it: it is recorded as [`Unsupported`], and asking for its
-//! [`ColumnType`] says so before any page is read.
+//! `ColumnType` says so before any page is read.
 //!
 //! Reading a footer allocates (names, and a few words per column chunk); nothing after it does.
 

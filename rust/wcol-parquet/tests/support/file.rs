@@ -8,7 +8,7 @@ use wcol_parquet::footer;
 use wcol_parquet::footer::Footer;
 use wcol_parquet::internals::page;
 use wcol_parquet::internals::page::ColumnType;
-use wcol_parquet::string_share;
+use wcol_parquet::internals::string_share;
 
 use super::{Chunk, Pages, Rng, Value};
 

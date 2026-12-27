@@ -13,17 +13,18 @@
 #![warn(clippy::unwrap_used)]
 
 mod alloc;
-pub mod arena;
+mod arena;
 mod budget;
 mod bytes;
 pub mod clock;
 pub mod codec;
-pub mod column;
+mod column;
 mod counters;
 mod delta;
 // Public for the inliner, not for callers: private, its kernels are inlined into
-// `ChunkReader::fill` before their own loops are, and a PLAIN byte-array LIKE runs 8 more
-// instructions a row (Q20 and Q23, +1.3% and +0.3%).
+// `ChunkReader::fill` before their own loops are, and a PLAIN byte-array LIKE runs 7 more
+// instructions a row (Q23, +0.4%).
+#[doc(hidden)]
 pub mod dispatch;
 pub mod encoding;
 pub mod footer;
@@ -33,7 +34,7 @@ mod levels;
 mod page;
 mod predicate;
 mod scanner;
-pub mod schedule;
+mod schedule;
 mod selection;
 #[cfg(feature = "test-support")]
 mod test_support;
@@ -46,25 +47,25 @@ use std::collections::TryReserveError;
 use std::ops::Range;
 
 use arena::Arena;
-use column::{ChunkReader, ColumnError, Dictionaries, Output, Problem, Shortage};
+use column::{ChunkReader, Dictionaries, Output};
 use footer::Unsupported;
-use schedule::Op;
 use wcol_data::{DictRef, WcolColumn};
 
+pub use arena::TooLarge;
 pub use budget::{
-    bytes_for, fit_reads, footer_budgets, growth_budgets, reservation, string_share, Budgets,
-    ReadWindow, Reservation, HEADER_BYTES, STRING_BYTES,
+    bytes_for, fit_reads, footer_budgets, growth_budgets, reservation, Budgets, ReadWindow,
+    Reservation, HEADER_BYTES,
 };
 pub use clock::SourceNs;
+pub use column::{ColumnError, Problem, Shortage};
 pub use counters::Counters;
 pub use footer_plan::{
     leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds, leaf_null_free,
     plan_footer, Leaf, Plan,
 };
-pub use fusion::{
-    plan_fusion, ColumnPlan, ColumnPreds, ColumnRole, Fusion, FusionPlan, Listed, PageKernel,
-};
+pub use fusion::{plan_fusion, ColumnRole, Fusion, FusionPlan, Listed};
 pub use scanner::Scanner;
+pub use schedule::Op;
 #[cfg(feature = "test-support")]
 pub use test_support::{internals, open_plan};
 pub use writer::{sink_columns, FileFooter, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -81,7 +82,7 @@ pub struct Config {
     /// A row group's dictionaries.
     pub dictionary_bytes: usize,
     /// Byte-array values, split afresh for each row group into a region for each column that
-    /// may need one (see [`string_share`]).
+    /// may need one (see `string_share` in `budget.rs`).
     pub string_bytes: usize,
     /// The most reads in flight, each into a buffer of `read_bytes`.
     pub window: usize,

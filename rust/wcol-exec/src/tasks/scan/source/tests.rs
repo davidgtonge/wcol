@@ -9,9 +9,8 @@ use crate::tasks::scan::program::{ScanInput, ScanOutput, ScanSource};
 use std::num::NonZeroU64;
 use wcol_data::error::ErrorClass;
 use wcol_data::{DictEntries, Entries};
-use wcol_parquet::arena::TooLarge;
-use wcol_parquet::column::Shortage;
 use wcol_parquet::footer::PageRanges;
+use wcol_parquet::TooLarge;
 
 #[test]
 fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {

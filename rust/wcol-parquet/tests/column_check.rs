@@ -14,17 +14,17 @@ use oracle::first_difference;
 use std::num::NonZeroU64;
 use support::{Rng, Value};
 use wcol_data::{DictRef, WcolColumn};
-use wcol_parquet::arena::Arena;
 use wcol_parquet::codec::{Codec, Decompressor};
-use wcol_parquet::column::{
-    ChunkReader, Dictionaries, Fill, Filling, IdRoom, Load, Loading, Output, Place, Problem,
-    Shortage,
-};
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::{Chunk, PageRanges};
+use wcol_parquet::internals::arena::Arena;
+use wcol_parquet::internals::column::{
+    ChunkReader, Dictionaries, Fill, Filling, IdRoom, Load, Loading, Output, Place,
+};
+use wcol_parquet::internals::fusion::ColumnPlan;
 use wcol_parquet::internals::page::ColumnType;
 use wcol_parquet::internals::selection::Selection;
-use wcol_parquet::{ColumnPlan, Counters, SourceNs};
+use wcol_parquet::{Counters, Problem, Shortage, SourceNs};
 
 /// The most rows a read takes.
 const MOST: usize = 256;

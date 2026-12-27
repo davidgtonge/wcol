@@ -8,9 +8,9 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
-use wcol_parquet::column::Shortage;
-use wcol_parquet::schedule::Op;
-use wcol_parquet::{growth_budgets, reservation, Action, Budgets, Event, Fusion, Scanner};
+use wcol_parquet::{
+    growth_budgets, reservation, Action, Budgets, Event, Fusion, Op, Scanner, Shortage,
+};
 
 use super::claims::{Claims, More};
 use super::scan_memory::ScanMemory;

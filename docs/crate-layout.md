@@ -69,7 +69,7 @@ wcol-exec/src/
 
 ### Programs
 
-**`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files as typed rows (`src/query.rs`) or through Arrow's C interface (`src/arrow_c.rs`), which tables in memory come by too, Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
+**`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files (`src/query.rs`) as typed rows (`src/query/rows.rs`) or through Arrow's C interface (`src/arrow_c.rs`), which tables in memory come by too, Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
 
 **`wcol-arrow`** takes record batches of the `arrow` crates as tables and gives answers as them ([arrow.md](arrow.md)), over that interface. It is a crate of its own so that `wcol` depends on none of Arrow's, whose major versions come often.
 

@@ -19,6 +19,7 @@ pub mod arrow_c;
 pub mod command;
 pub mod export;
 mod file_version;
+mod footer;
 pub mod native_job;
 pub mod package;
 pub mod query;

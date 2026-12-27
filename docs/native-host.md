@@ -921,8 +921,7 @@ row on the subsets, the worst spiller) is the case to measure first.
        (`every_reducer_grown_to_its_share_draws_no_refusal`,
        `tables_grown_to_their_shares_fit_the_pool_with_a_move_a_mover`,
        `run_native_grows_each_table_to_its_share_and_spills_past_it`).
-     - The plan gives a native job's reducers no target of its own (`Tables::HostShare`,
-       `reducer_target`, `SpillTarget::HostShare`), unless the job fixes `targetGroupBytes`,
+     - The plan gives a native job's reducers no target of its own (`SpillTarget::HostShare`), unless the job fixes `targetGroupBytes`,
        which the host then only lowers to the share. A reducer or merging finaliser whose host
        did not size its table refuses to open (`Unsupported::Unsized`). On Workers a Durable Object reserves its planned size, the same target
        split the same way, and grants every growth within it.

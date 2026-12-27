@@ -171,11 +171,12 @@ fn a_reducer_count_no_exchange_takes_is_bad_input_from_the_request_or_the_host()
 
 #[test]
 fn a_native_host_sizes_its_reducers_tables_unless_the_job_fixes_their_target() {
-    let tables = |body: &str| hinted(body).unwrap().tables;
-    assert_eq!(tables(r#"{"sql":"SELECT 1"}"#), Tables::Planned);
-    assert_eq!(tables(r#"{"host":"native"}"#), Tables::HostShare);
+    let target = |body: &str| hinted(body).unwrap().spill_target;
+    let planned = SpillTarget::Bytes(16 << 20);
+    assert_eq!(target(r#"{"sql":"SELECT 1"}"#), planned);
+    assert_eq!(target(r#"{"host":"native"}"#), SpillTarget::HostShare);
     let fixed = r#"{"host":"native","targetGroupBytes":2048}"#;
-    assert_eq!(tables(fixed), Tables::Planned);
+    assert_eq!(target(fixed), SpillTarget::Bytes(2048));
 }
 
 #[test]

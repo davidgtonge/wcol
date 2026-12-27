@@ -1,5 +1,6 @@
 use super::*;
 use wcol_exec::program::types::{KeyOrder, WindowFunction};
+use wcol_exec::tasks::reduce::program::SpillTarget;
 
 #[test]
 fn sort_and_limit_run_after_the_final_aggregate() {
@@ -410,7 +411,7 @@ fn window_tasks_scale_with_rows_and_bytes() {
     assert_eq!(window_task_count(16_000_000, 100, &capped), 32);
     // Sharing the host's memory, by rows alone.
     let shared = HashAggregateConfig {
-        tables: Tables::HostShare,
+        spill_target: SpillTarget::HostShare,
         ..planned
     };
     assert_eq!(window_task_count(16_000_000, 100, &shared), 2);

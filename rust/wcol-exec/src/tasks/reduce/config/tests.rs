@@ -58,7 +58,7 @@ fn program(group_by: &[u32], aggregates: Vec<AggExpr>) -> HashReducerProgram {
         fetch: None,
         cut: Cut::None,
         ties: Vec::new(),
-        spill: Some((SpillTarget::Bytes(16 << 20), 0)),
+        spill: (SpillTarget::Bytes(16 << 20), 0),
         emit_aggregates: None,
         having: None,
     }
@@ -299,7 +299,7 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
         };
         for share in [0, 256 << 10, 1 << 20, 4 << 20] {
             let shared = share_target(&planned, share).unwrap();
-            program.spill = Some((SpillTarget::Bytes(shared.target), 0));
+            program.spill = (SpillTarget::Bytes(shared.target), 0);
             let sized = config(&program, 1, MAX_FRAME).unwrap();
             assert!(sized.groups <= planned.groups, "{group_by:?}, {share}");
             assert!(most(&sized) <= floor + share, "{group_by:?}, {share}");
@@ -324,7 +324,7 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
         }
         // A share past the planned table's growth gives the planned table.
         let shared = share_target(&planned, u64::MAX).unwrap();
-        program.spill = Some((SpillTarget::Bytes(shared.target), 0));
+        program.spill = (SpillTarget::Bytes(shared.target), 0);
         let table = |c: &Config| (c.groups, c.key_bytes, c.sketch_bytes, c.block_memory);
         assert_eq!(
             table(&config(&program, 1, MAX_FRAME).unwrap()),
@@ -334,7 +334,7 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
     // The least table: a share too small for it gets it, its growth past the share then
     // granted only from what the pool has free.
     let mut program = program(&[REGION], count());
-    program.spill = Some((SpillTarget::Bytes(MIN_TARGET), 0));
+    program.spill = (SpillTarget::Bytes(MIN_TARGET), 0);
     let least = config(&program, 1, MAX_FRAME).unwrap();
     let grows = Reducer::bytes_for(&least).unwrap() - Reducer::growth_bytes(&least).unwrap()
         > Reducer::floor_bytes(&least).unwrap();
@@ -377,7 +377,7 @@ fn a_tasks_bytes_are_v2s_the_part_buffer_on_r2_and_the_pools_slots() {
 #[test]
 fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
     let mut program = program(&[USER], vec![agg(Kind::ApproxDistinct, Some(USER))]);
-    program.spill = Some((SpillTarget::Bytes(1), 0));
+    program.spill = (SpillTarget::Bytes(1), 0);
     let c = config(&program, 8, MAX_FRAME).unwrap();
     assert!(c.groups >= 1);
     assert!(c.key_bytes >= c.schema.max_key_bytes());
@@ -391,7 +391,7 @@ fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
 #[test]
 fn a_tiny_target_with_string_keys_plans_the_string_floor_and_a_longest_key_on_top() {
     let mut program = program(&[REGION, URL], vec![agg(Kind::CountStar, None)]);
-    program.spill = Some((SpillTarget::Bytes(1), 0));
+    program.spill = (SpillTarget::Bytes(1), 0);
     let c = config(&program, 8, MAX_FRAME).unwrap();
     let s = &c.schema;
     assert!(s.max_key_bytes() > (MIN_TARGET / 2) as usize);
@@ -484,9 +484,6 @@ fn programs_the_reducer_cannot_run_are_rejected() {
         reject(program(&[REGION; 33], vec![agg(Kind::CountStar, None)])),
         Unsupported::Config(ConfigError::Invalid(_))
     ));
-    let mut spill_off = program(&[REGION], vec![agg(Kind::CountStar, None)]);
-    spill_off.spill = None;
-    assert_eq!(reject(spill_off), Unsupported::SpillOff);
     // A rank must name a COUNT.
     let mut rank_sum = program(&[REGION], vec![agg(Kind::Sum, Some(USER))]);
     (rank_sum.fetch, rank_sum.cut) = (Some(10), Cut::Rank(0));

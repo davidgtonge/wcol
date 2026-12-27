@@ -237,7 +237,7 @@ fn another_program_is_not_a_finaliser() {
         fetch: None,
         cut: wcol_aggregate::Cut::None,
         ties: Vec::new(),
-        spill: None,
+        spill: (crate::tasks::reduce::program::SpillTarget::HostShare, 0),
         emit_aggregates: None,
         having: None,
     });

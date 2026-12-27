@@ -21,8 +21,9 @@ use wcol_exec::transport::spill::{Grant, GrowPlan};
 
 use super::claims::Claims;
 use super::io::Completion;
-use super::memory::{Pool, Room};
+use super::memory::{Freed, Pool, Room};
 use super::run::{idle, Asked, BadTransition, Enqueue, Idle, Life, Outstanding, Passed, Taken};
+use super::spill::Grown;
 
 /// The table of tasks not opened yet `U`, open `T` and ended `E`.
 pub(super) struct Table<U, T, E> {
@@ -173,12 +174,17 @@ impl<U, T, E> Table<U, T, E> {
         idle(self.unfinished, self.pool.growths_wait(), out)
     }
 
-    /// Task `at` is freed, its memory credited now, and its `end` made of the most it held of
+    /// Task `at` is `freed`, its memory credited now, and its `end` made of the most it held of
     /// the budget: the scans there is room for are ready, and the growths there is room for
     /// granted.
-    pub fn ended(&mut self, at: usize, end: impl FnOnce(u64) -> E) -> Result<(), BadTransition> {
+    pub fn ended(
+        &mut self,
+        at: usize,
+        freed: Freed,
+        end: impl FnOnce(u64) -> E,
+    ) -> Result<(), BadTransition> {
         let pool = &mut self.pool;
-        self.slots[at].ended(|| end(pool.ended(at)))?;
+        self.slots[at].ended(|| end(pool.ended(at, freed)))?;
         self.unfinished -= 1;
         for scan in std::mem::take(&mut self.turned_away) {
             self.queue(scan);
@@ -222,14 +228,14 @@ impl<U, T, E> Table<U, T, E> {
 
     /// The pool's answer to task `at`'s growth: `None` for one that waits, and lands for the task
     /// once memory comes back ([`Pool::grow`]).
-    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Grant> {
+    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> WcolResult<Option<Grant>> {
         self.pool.grow(at, plan)
     }
 
     /// Task `at` has grown: its temporary bytes go back, and the growths there is then room for
     /// are granted.
-    pub fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
-        self.pool.grown(at);
+    pub fn grown(&mut self, at: usize, grown: Grown) -> Result<(), BadTransition> {
+        self.pool.grown(at, grown);
         self.grant_growths()
     }
 

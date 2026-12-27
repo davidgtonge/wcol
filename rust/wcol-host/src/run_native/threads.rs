@@ -51,6 +51,7 @@ use super::measure::{Ended, Waited};
 use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
 use super::run::{BadTransition, Idle, Passed, Taken};
+use super::spill::Grown;
 use super::table::{Landed, Started};
 use super::task::{ended, waiting, Host, Slot, Table, Task};
 use super::{NativeError, Prepared, Source};
@@ -467,8 +468,10 @@ fn run_task<'scope, W: Write + Send>(
                 drop(late);
                 let end = caught(task.id, || task.end());
                 state = shared.lock();
-                let ended = end
-                    .and_then(|end| Ok(shared.change(&mut state, |table| table.ended(at, end))?));
+                let ended = end.and_then(|(freed, end)| {
+                    let ended = shared.change(&mut state, |table| table.ended(at, freed, end));
+                    Ok(ended?)
+                });
                 if let Err(error) = ended {
                     shared.fail(&mut state, error);
                 }
@@ -655,13 +658,12 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
         let state = &mut self.shared.lock();
-        let grant = self.shared.change(state, |table| table.grow(at, plan));
-        grant.map(Completion::Grown)
+        Completion::to_growth(self.shared.change(state, |table| table.grow(at, plan)))
     }
 
-    fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
+    fn grown(&mut self, at: usize, grown: Grown) -> Result<(), BadTransition> {
         let state = &mut self.shared.lock();
-        self.shared.change(state, |table| table.grown(at))
+        self.shared.change(state, |table| table.grown(at, grown))
     }
 
     fn cancelled(&self) -> bool {

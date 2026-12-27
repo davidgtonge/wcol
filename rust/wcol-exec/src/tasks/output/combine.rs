@@ -5,14 +5,14 @@
 //! The batch's rows are keyed a segment at a time ([`Keyed`]): each run of one key is written
 //! once, as the schema's tables store it, with its hash, and each kept row points at its run's
 //! key, so a run folds into one group with one lookup. The keys are written a key part at a
-//! time over the segment ([`build`]): packed when no part is a string, canonical otherwise. The combiner gives each key its group ([`Combining::group_ids`]), then
-//! updates each run's group from its kept rows' values, an aggregate at a time
-//! ([`KeyGroups::update`]), by these rules for a row: COUNT(*) counts a row; every other
-//! aggregate skips a NULL input; COUNT counts a present value; COUNT(DISTINCT)'s value is the
-//! key's last part, and its state is never read: the reducer counts a pair once when its value
-//! is present, so a combiner of COUNT(DISTINCT)s alone updates nothing and sends counts of 0;
-//! SUM, AVG, MIN and MAX take the value plus the aggregate's offset (`SUM(c + 3)`); approx
-//! distinct sketches a number, a float by its order key.
+//! time over the segment ([`build`]): packed when no part is a string, canonical otherwise. The
+//! combiner gives each key its group ([`Combining::group_ids`]), then updates each run's group from
+//! its kept rows' values, an aggregate at a time ([`KeyGroups::update`]), by these rules for a row:
+//! COUNT(*) counts a row; every other aggregate skips a NULL input; COUNT counts a present value;
+//! COUNT(DISTINCT)'s value is the key's last part, and its state is never read: the reducer counts
+//! a pair once when its value is present, so a combiner of COUNT(DISTINCT)s alone updates nothing
+//! and sends counts of 0; SUM, AVG, MIN and MAX take the value plus the aggregate's offset
+//! (`SUM(c + 3)`); approx distinct sketches a number, a float by its order key.
 //!
 //! With no key, every kept row is in the one group, of the empty key: no row is keyed, and
 //! the batch is one run from its first kept row.

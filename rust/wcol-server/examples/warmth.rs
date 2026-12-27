@@ -92,7 +92,8 @@ fn ask(engine: &Engine, sql: &str) -> Value {
     let answer = (engine.locate(&hits, None, &Until::Never))
         .and_then(|hits| engine.plan(&[hits], sql.into(), limits, &Until::Never))
         .and_then(|planned| planned.run(WORKERS))
-        .expect(sql);
+        .expect(sql)
+        .expect("an answer of any size");
     let mut answer: Value = serde_json::from_str(&answer.json).expect("JSON");
     answer["rows"].take()
 }

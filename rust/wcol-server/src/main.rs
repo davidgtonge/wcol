@@ -263,7 +263,7 @@ fn one(engine: &Engine, tables: &[Table], sql: Sql<'_>, limits: Limits) -> Resul
             .map(|table| engine.locate(table, None, until))
             .collect::<Result<Vec<_>, _>>()?;
         let opened = started.elapsed();
-        let answer = (engine.plan(&tables, sql, limits, until))?.run(limits.workers)?;
+        let answer = (engine.plan(&tables, sql, limits, until))?.run(limits.workers)??;
         Ok((opened, answer))
     });
     let (opened, answer) = answered.map_err(|why| why.to_string())?;

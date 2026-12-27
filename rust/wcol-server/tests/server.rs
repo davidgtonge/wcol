@@ -810,6 +810,38 @@ fn athena_is_not_paid_for_what_finds_no_room() {
     assert_eq!(athena.started.lock().unwrap().len(), 1);
 }
 
+/// Nor for an answer that would be over the limit from there too. A subquery's rows are no answer:
+/// what is made of them may be small.
+#[test]
+fn athena_is_not_paid_for_an_answer_over_the_limit() {
+    let athena = Arc::new(athena::Athena::default());
+    let all = "SELECT id FROM events";
+    let long = format!("CONCAT('{}', CAST(id AS VARCHAR))", "x".repeat(1100));
+    let part = format!(
+        "SELECT COUNT(*) AS n FROM events WHERE CAST(id AS VARCHAR) <> (SELECT MAX({long}) FROM events)"
+    );
+    let part = part.as_str();
+    let mut settings = SETTINGS;
+    settings.limits.answer = 1000;
+    for sql in [all, part] {
+        let says = Says::Rows(vec![("id", "bigint")], vec![some(&["1"])]);
+        athena.answers.lock().unwrap().insert(sql.into(), says);
+    }
+    let address = start_beside(&Arc::new(warehouse()), settings, Some(&athena));
+    let got = ask(&address, all);
+    assert_eq!(got.status, 400, "{}", got.body);
+    assert_eq!(
+        got.body["error"],
+        "the answer is over the limit of 1000 bytes"
+    );
+    assert!(athena.started.lock().unwrap().is_empty());
+    by(ask(&address, part), "athena", "a subquery");
+
+    let id = begin(&address, all, "a");
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+    assert_eq!(*athena.started.lock().unwrap(), [part, all]);
+}
+
 /// Nothing is started for it, here or in Athena, so nothing is there to be said again.
 #[test]
 fn what_is_not_athenas_request_is_refused() {

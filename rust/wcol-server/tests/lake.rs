@@ -34,7 +34,7 @@ fn answer_on(lake: &Engine, tables: &[Table], sql: Sql, workers: usize) -> WcolR
     .collect::<WcolResult<Vec<_>>>()?;
     let answer = lake
         .plan(&tables, sql, limits, &Until::Never)?
-        .run(workers)?;
+        .run(workers)??;
     Ok(serde_json::from_str(&answer.json).unwrap())
 }
 

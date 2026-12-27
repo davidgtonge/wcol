@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol::native_job::{
-    default_scans, plan, remote_scans, run_job_on, too_large, GraphRun, Runner, StepTables,
+    default_scans, plan, remote_scans, run_job_on, GraphRun, Runner, StepTables, TooLarge,
 };
 use wcol::query;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -255,7 +255,7 @@ impl Planned<'_> {
     }
 
     /// Run it on `workers`.
-    pub fn run(&self, workers: usize) -> WcolResult<Answer> {
+    pub fn run(&self, workers: usize) -> WcolResult<Result<Answer, TooLarge>> {
         let started = Instant::now();
         let threads = match any_remote(&self.tables) {
             true => Threads {
@@ -289,10 +289,12 @@ impl Planned<'_> {
             Some(_) => why.context("a table's file"),
             None => why,
         })?;
-        if ran.json.len() as u64 > self.limits.answer {
-            return Err(too_large(self.limits.answer));
-        }
-        Ok(Answer {
+        let most = self.limits.answer;
+        let ran = match ran {
+            Ok(ran) if ran.json.len() as u64 <= most => ran,
+            Ok(_) | Err(_) => return Ok(Err(TooLarge(most))),
+        };
+        Ok(Ok(Answer {
             json: match self.request.job.dialect {
                 Dialect::DuckDb => ran.json,
                 Dialect::Trino => in_lower_case(&ran.json)?,
@@ -305,7 +307,7 @@ impl Planned<'_> {
                 plan: self.plan,
                 run: started.elapsed(),
             },
-        })
+        }))
     }
 
     /// The files of its tables as a run's sources, `files` being those that are of no lake, and the
@@ -334,7 +336,7 @@ impl Planned<'_> {
         files: &[Option<&DataFile>],
         exec: &ExecutionPlan,
         tables: &mut StepTables,
-    ) -> WcolResult<GraphRun> {
+    ) -> WcolResult<Result<GraphRun, TooLarge>> {
         let file = |source: usize| files.get(source).copied().flatten();
         let ahead = prefetch::requests(exec, |source| file(source).is_some(), self.limits.ahead);
         let requests: Vec<(&DataFile, Range<u64>)> = (ahead.into_iter())

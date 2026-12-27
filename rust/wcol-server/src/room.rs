@@ -6,6 +6,7 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use wcol::native_job::TooLarge;
 use wcol_data::error::{ErrorClass, WcolError};
 
 /// The answers of the largest size that there is room for.
@@ -43,10 +44,7 @@ pub enum NoRoom {
 impl From<NoRoom> for WcolError {
     fn from(why: NoRoom) -> Self {
         match why {
-            NoRoom::Ever(most) => {
-                let why = format!("the answer takes more than {most} bytes");
-                Self::new(ErrorClass::Refused, why)
-            }
+            NoRoom::Ever(most) => TooLarge(most).into(),
             NoRoom::Now => Self::new(ErrorClass::Retryable, NO_ROOM),
         }
     }

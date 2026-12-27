@@ -93,12 +93,9 @@ pub fn write_next(file: &mut File, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// `what` failed with `err`: the system's failure, not the engine's, so another attempt may
-/// succeed. A `WcolError` inside `err`, as of a writer with a limit of its own, is what it is.
+/// succeed.
 pub fn storage_failed(what: impl Display, err: io::Error) -> WcolError {
-    match err.downcast::<WcolError>() {
-        Ok(own) => own,
-        Err(err) => WcolError::new(ErrorClass::Retryable, format!("{what}: {err}")),
-    }
+    WcolError::new(ErrorClass::Retryable, format!("{what}: {err}"))
 }
 
 /// Read `file`'s bytes from `offset` into `buf`, as many as one call gives: how many.

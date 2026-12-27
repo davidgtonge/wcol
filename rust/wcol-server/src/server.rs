@@ -17,8 +17,8 @@
 //!
 //! With an Athena beside it ([`athena`](crate::athena)), every query that is not answered here goes
 //! there: one that the engine refuses or fails, that comes when no turn is free, or that Athena may
-//! read otherwise, whose SQL is Trino's. So does what is no query, a write among them. Only one whose
-//! answer finds no room is told to come back, as Athena's answer would need the same.
+//! read otherwise, whose SQL is Trino's. So does what is no query, a write among them. Not so one
+//! whose answer is over the limit, or finds no room: Athena's would be held to the same.
 //! `x-wcol-engine` says which of the two answered, and `x-wcol-reason` why it was not this one.
 
 use std::borrow::Cow;
@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use wcol::native_job::TooLarge;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::{Body, Connections, Method, Reply, Request};
 use wcol_plan::plan::job::{Dialect, Sql};
@@ -121,6 +122,8 @@ pub(crate) enum Failed {
     Crowded,
     /// It ran, and there is no room for its answer while others are sent.
     Unheld,
+    /// Its answer is over the limit of one.
+    TooLarge(WcolError),
     Query(WcolError),
 }
 
@@ -129,7 +132,7 @@ impl Failed {
         match self {
             Self::Crowded => "no turn was free",
             Self::Unheld => NO_ROOM,
-            Self::Query(why) => why.as_str(),
+            Self::TooLarge(why) | Self::Query(why) => why.as_str(),
         }
     }
 
@@ -151,8 +154,14 @@ impl From<NoRoom> for Failed {
     fn from(why: NoRoom) -> Self {
         match why {
             NoRoom::Now => Self::Unheld,
-            NoRoom::Ever(_) => Self::Query(why.into()),
+            NoRoom::Ever(most) => TooLarge(most).into(),
         }
+    }
+}
+
+impl From<TooLarge> for Failed {
+    fn from(why: TooLarge) -> Self {
+        Self::TooLarge(why.into())
     }
 }
 
@@ -261,8 +270,9 @@ impl Server {
             Err(why) => why,
         };
         match (why, &self.athena) {
-            // Athena's answer would need the same room, and be paid for.
+            // Athena's answer would need the same room, under the same limit, and be paid for.
             (why @ Failed::Unheld, _) => failed(503, why.reason()),
+            (Failed::TooLarge(why), _) => failed(status_of(&why), why.as_str()),
             // Nobody is there to read what Athena would be paid for.
             (why, Some(beside)) if stop.why() != Some(Why::Left) => beside.delegate(
                 sql,
@@ -295,7 +305,7 @@ impl Server {
             self.engine.plan(&versions, sql, limits, until)
         })?;
         if planned.scanned() <= self.settings.heavy {
-            let answer = watch.over(|_| planned.run(limits.workers))?;
+            let answer = watch.over(|_| planned.run(limits.workers))??;
             return self.with_room(answer, waited);
         }
         // Never hold a turn while waiting for a heavy one's: others could run in it.
@@ -308,7 +318,7 @@ impl Server {
                 let why = format!("run a heavy query at a low priority: {why}");
                 WcolError::new(ErrorClass::Retryable, why)
             })?
-        })?;
+        })??;
         self.with_room(answer, waited)
     }
 

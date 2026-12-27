@@ -44,7 +44,7 @@ fn files(name: &str, files: &[&Path]) -> Table {
 
 fn rows(engine: &Engine, tables: &[Version], sql: &str) -> WcolResult<Value> {
     let planned = engine.plan(tables, sql.into(), LIMITS, &Until::Never)?;
-    let answer = planned.run(LIMITS.workers)?;
+    let answer = planned.run(LIMITS.workers)??;
     let answer: Value = serde_json::from_str(&answer.json).unwrap();
     Ok(answer["rows"].clone())
 }

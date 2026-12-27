@@ -7,7 +7,8 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -39,7 +40,7 @@ pub struct Runner<'a> {
     /// them is refused before it opens.
     pub memory: u64,
     /// The most bytes of rows that a graph leaves in memory, outside those: more are refused
-    /// ([`too_large`]).
+    /// ([`TooLarge`]).
     pub answer: u64,
     /// Once it is set, from any thread, a job on [`Executor::Threads`] ends with an error.
     pub stop: &'a AtomicBool,
@@ -78,17 +79,27 @@ impl<'a> Runner<'a> {
     }
 
     /// Run `exec`, a step's graph or the one a JSON job ends with, each task's run beside its kind.
-    pub fn run_graph(&self, exec: &ExecutionPlan, tables: &mut StepTables) -> WcolResult<GraphRun> {
+    pub fn run_graph(
+        &self,
+        exec: &ExecutionPlan,
+        tables: &mut StepTables,
+    ) -> WcolResult<Result<GraphRun, TooLarge>> {
         let ExecutionPlan::Graph(graph) = exec else {
             return Err("a footer answer has no graph".into());
         };
-        let outs = tables.outs(exec, self.answer)?;
-        Ok(GraphRun {
+        let passed = Arc::default();
+        let outs = tables.outs(exec, self.answer, &passed)?;
+        let ran = self.run(exec, tables, outs);
+        // Which the run's own error says only in words.
+        if passed.load(Ordering::Relaxed) {
+            return Ok(Err(TooLarge(self.answer)));
+        }
+        Ok(Ok(GraphRun {
             kinds: (graph.tasks.iter())
                 .map(|task| task_kind(&task.program))
                 .collect(),
-            run: self.run(exec, tables, outs)?,
-        })
+            run: ran?,
+        }))
     }
 }
 
@@ -116,16 +127,22 @@ impl GraphRun {
 /// Where a sink writes: rows into memory, `most` bytes of them, for the host to read, or a table
 /// step's Parquet into its file.
 pub enum Out {
-    Rows { rows: Vec<u8>, most: u64 },
+    Rows {
+        rows: Vec<u8>,
+        most: u64,
+        /// Set where there were more.
+        passed: Arc<AtomicBool>,
+    },
     Table(File),
 }
 
 impl Write for Out {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Rows { rows, most } => {
+            Self::Rows { rows, most, passed } => {
                 if (rows.len() + buf.len()) as u64 > *most {
-                    return Err(io::Error::other(too_large(*most)));
+                    passed.store(true, Ordering::Relaxed);
+                    return Err(io::Error::other("over its limit"));
                 }
                 rows.write(buf)
             }
@@ -150,8 +167,13 @@ pub struct StepTables {
 
 impl StepTables {
     /// Where each sink of `exec` writes, by task id: for a table step a new file each, kept
-    /// here, else memory, up to `most` bytes.
-    fn outs(&mut self, exec: &ExecutionPlan, most: u64) -> WcolResult<impl FnMut(u32) -> Out> {
+    /// here, else memory, up to `most` bytes, past which `passed` is set.
+    fn outs(
+        &mut self,
+        exec: &ExecutionPlan,
+        most: u64,
+        passed: &Arc<AtomicBool>,
+    ) -> WcolResult<impl FnMut(u32) -> Out> {
         let mut files = Vec::new();
         if let Some(graph) = table_graph(exec) {
             for task in graph.sinks() {
@@ -161,12 +183,14 @@ impl StepTables {
                 self.files.push(file);
             }
         }
+        let passed = Arc::clone(passed);
         Ok(
             move |task| match files.iter().position(|(id, _)| *id == task) {
                 Some(at) => Out::Table(files.swap_remove(at).1),
                 None => Out::Rows {
                     rows: Vec::new(),
                     most,
+                    passed: Arc::clone(&passed),
                 },
             },
         )
@@ -195,10 +219,16 @@ fn table_graph(exec: &ExecutionPlan) -> Option<&ExecutionGraph> {
     }
 }
 
-/// Why rows of over `most` bytes, or their JSON, are no answer.
-pub fn too_large(most: u64) -> WcolError {
-    let why = format!("the answer, or a subquery's, is over the limit of {most} bytes");
-    WcolError::new(ErrorClass::Refused, why)
+/// Rows, or their JSON, that are no answer, as they are of more bytes than this. It is no error of a
+/// run's, so that whoever set the limit can tell it from those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge(pub u64);
+
+impl From<TooLarge> for WcolError {
+    fn from(TooLarge(most): TooLarge) -> Self {
+        let why = format!("the answer is over the limit of {most} bytes");
+        Self::new(ErrorClass::Refused, why)
+    }
 }
 
 /// A job's answer, as the JSON a caller gets, and the graphs run for it in order: none for an
@@ -299,16 +329,19 @@ pub fn plan(request: &PlanRequest) -> WcolResult<JobPlan> {
 /// Run `job`, which `request` planned, and print its last graph's rows. A failure keeps its class
 /// ([`wcol_host::run_native::NativeError::class`]).
 pub fn run_job(on: &Runner, request: &PlanRequest, job: &JobPlan) -> WcolResult<JobRun> {
-    run_job_on(request, job, |exec, tables| on.run_graph(exec, tables))
+    Ok(run_job_on(request, job, |exec, tables| {
+        on.run_graph(exec, tables)
+    })??)
 }
 
 /// Run `job`, which `request` planned, each of its graphs through `run_graph`, given the tables
-/// its steps wrote so far, and print its last one's rows.
+/// its steps wrote so far, and print its last one's rows. Only those are its answer: a step's that
+/// are too large are an error.
 pub fn run_job_on(
     request: &PlanRequest,
     job: &JobPlan,
-    mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<GraphRun>,
-) -> WcolResult<JobRun> {
+    mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
+) -> WcolResult<Result<JobRun, TooLarge>> {
     let Steps {
         mut tables,
         mut graphs,
@@ -323,17 +356,20 @@ pub fn run_job_on(
     let json = match exec {
         ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap)?,
         ExecutionPlan::Graph(_) => {
-            let graph = run_graph(exec, &mut tables)?;
+            let graph = match run_graph(exec, &mut tables)? {
+                Ok(graph) => graph,
+                Err(too_large) => return Ok(Err(too_large)),
+            };
             let json = result_json(exec, columns, graph.root()?, *row_cap)?;
             graphs.push(graph);
             json
         }
     };
-    Ok(JobRun {
+    Ok(Ok(JobRun {
         json,
         columns: columns.to_vec(),
         graphs,
-    })
+    }))
 }
 
 /// `job` as the last graph of a JSON job, whose root gives the answer.
@@ -357,7 +393,7 @@ pub(crate) struct Steps {
 pub(crate) fn run_steps(
     job: &JobPlan,
     plan: impl Fn(&[&[u8]]) -> WcolResult<JobPlan>,
-    mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<GraphRun>,
+    mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
 ) -> WcolResult<Steps> {
     let mut tables = StepTables::default();
     let mut graphs = Vec::new();
@@ -367,7 +403,8 @@ pub(crate) fn run_steps(
     | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. }) = last.as_ref().unwrap_or(job)
     {
         let kept = tables.files.len();
-        let graph = run_graph(exec, &mut tables)?;
+        let graph = run_graph(exec, &mut tables)?
+            .map_err(|too_large| WcolError::from(too_large).context("a subquery"))?;
         steps.push(if table_graph(exec).is_some() {
             tables.footers(kept)?
         } else {

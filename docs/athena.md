@@ -95,7 +95,7 @@ A query goes to Athena if WCOL refuses it or fails, if it is the first of its ta
 
 The server prints the reason for each.
 
-`POST /query` answers here too, and hands on the same queries. There, a query whose answer finds [no room](server.md#asking) gets status 503 and is not sent to Athena, whose answer would need the same room and be paid for. A client that starts it by Athena's API can fetch the answer from Athena, so there it goes to Athena. A query that `/query` hands on for another reason is paid for even if there is then no room for Athena's answer, as its size is not known before it has run.
+`POST /query` answers here too, and hands on the same queries. There, a query whose answer is [over the limit](server.md#asking) gets status 400, and one whose answer finds no room 503. Neither is sent to Athena, whose answer would be held to the same and be paid for. A client that starts one by Athena's API can fetch the answer from Athena, so there it goes to Athena. A query with a subquery whose rows are over the limit goes to Athena too, as its own answer may be small. A query that `/query` hands on for another reason is paid for even if there is then no room for Athena's answer, as its size is not known before it has run.
 
 A table may be named alone, with its database, or with its catalog too: `orders`, `"sales"."orders"` and `"AwsDataCatalog"."sales"."orders"` are the same, in any case.
 

@@ -32,7 +32,7 @@ use core::ops::Range;
 #[cfg(debug_assertions)]
 use crate::check;
 use crate::grow::{answered, ask, give_back, refit};
-use crate::receive::{input_stream, receive, Received};
+use crate::receive::{all_ended, input_stream, receive, Received};
 use crate::spill::{Fold, Parts, Rebuild, Rebuilt, SpillStats, Spills, Split, Target};
 use crate::stream::{self, HEADER_BYTES};
 use crate::table::{GroupTable, TableRows};
@@ -367,6 +367,9 @@ fn rebuilding(
 /// The table has taken every row of `source`: output its groups, folding pairs into theirs, or,
 /// when spills split them, spill the rest of them too.
 fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error> {
+    if let Source::Streams = source {
+        all_ended(&c.input)?;
+    }
     match parts {
         Parts::Unwritten(split) if c.setup.config.schema.pairs() => match split {
             Split::Groups { level } => fold(c, source, level, Room::Made),
@@ -405,8 +408,8 @@ fn write(c: &mut Common, spill: &mut Spill) -> Result<Option<SpillWait>, Error> 
 
 /// `spill`'s run is sealed, so its groups are the partitions': go on as `then`.
 fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
-    let (table, stats) = (&mut c.resident.table, &mut c.stats.spill);
-    spill::commit(spill, &mut c.spills, table, then.find(), stats)?;
+    let (resident, stats) = (&mut c.resident, &mut c.stats.spill);
+    spill::commit(spill, &mut c.spills, resident, then.find(), stats)?;
     // Only the receiving reducer's first spill gives anything back: from it on, a receiving
     // table grows no further than `most_held` (`receiving_room`).
     if let Then::Receive { .. } = then {
@@ -472,7 +475,7 @@ fn fold(c: &mut Common, source: Source, level: u8, mut room: Room) -> Result<Pha
                 return start_spill(c, parts, Then::Refold { widen });
             }
         }
-        let (s, staged) = (&c.setup.config.schema, c.decoded.staging());
+        let (s, staged) = (&c.setup.config.schema, c.decoded.staging()?);
         let short = spill::fold(s, &mut c.resident, &mut c.folded, staged, &mut c.scratch)?;
         room = match short {
             None => return output(c),

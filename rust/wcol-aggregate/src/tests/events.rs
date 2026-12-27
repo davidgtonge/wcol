@@ -1,6 +1,7 @@
 //! Every event in every phase: what the reducer waits for decides what an event may do, so each
 //! pair is written down here ([`expected`]) and tried, from the phase as a run first came to it.
 
+use core::num::NonZeroUsize;
 use std::collections::{BTreeMap, HashMap};
 
 use super::*;
@@ -219,15 +220,27 @@ pub(super) struct Case {
     pub(super) config: Config,
     pub(super) frames: Vec<Box<[u8]>>,
     refuse_from: usize,
+    /// The most rows decoded at a time.
+    slice: NonZeroUsize,
 }
 
+/// Fewer rows than most of the frames and blocks here hold, so that the table stops, and spills,
+/// partway through a slice with more to come.
+const FEW: NonZeroUsize = NonZeroUsize::new(7).unwrap();
+
 impl Case {
+    /// Its reducer, before any step.
+    pub(super) fn open(&self) -> Reducer {
+        Reducer::with_slices(self.config.clone(), self.slice).unwrap()
+    }
+
     /// Every growth granted.
     pub(super) fn granted(config: Config, frames: Vec<Box<[u8]>>) -> Self {
         Self {
             config,
             frames,
             refuse_from: usize::MAX,
+            slice: FEW,
         }
     }
 }
@@ -299,7 +312,7 @@ pub(super) fn answer(case: &Case, host: &mut Host, r: &mut Reducer) -> Event {
 
 /// A reducer of `case` after `steps` answers of its host.
 fn after(case: &Case, steps: usize) -> (Reducer, Host) {
-    let (mut r, mut host) = (Reducer::new(case.config.clone()).unwrap(), Host::default());
+    let (mut r, mut host) = (case.open(), Host::default());
     for _ in 0..steps {
         let event = answer(case, &mut host, &mut r);
         step(&mut r, event);
@@ -429,10 +442,16 @@ pub(super) fn cases() -> Vec<Case> {
                 config: config.clone(),
                 frames,
                 refuse_from,
+                slice: FEW,
             });
         }
     }
-    cases
+    let whole = |case: &Case| Case {
+        slice: NonZeroUsize::MAX,
+        ..case.clone()
+    };
+    let whole: Vec<_> = cases.iter().map(whole).collect();
+    cases.into_iter().chain(whole).collect()
 }
 
 /// Each phase the runs of [`cases`] rest at takes each event as [`expected`] says, leaving what

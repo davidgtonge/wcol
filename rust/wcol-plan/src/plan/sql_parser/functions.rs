@@ -26,6 +26,7 @@ pub enum Function {
     EndsWith,
     Epoch,
     Exp,
+    /// `EXTRACT(field FROM time)`: the function its field names ([`Function::extracting`]).
     Extract,
     /// `YEAR(x)`, and so for each field.
     Field(DateField),
@@ -103,7 +104,6 @@ impl Function {
             "date_trunc" | "datetrunc" => Self::DateTrunc,
             "dense_rank" => Self::DenseRank,
             "ends_with" | "suffix" => Self::EndsWith,
-            "epoch" => Self::Epoch,
             "exp" => Self::Exp,
             "extract" | "date_part" | "datepart" => Self::Extract,
             "first_value" => Self::FirstValue,
@@ -150,7 +150,15 @@ impl Function {
             "trim" => Self::Trim,
             "try_cast" => Self::TryCast,
             "upper" | "ucase" => Self::Upper,
-            field => Self::Field(date_field(field)?),
+            _ => Self::extracting(&name)?,
         })
+    }
+
+    /// The one that gives what `EXTRACT(field FROM time)` does, `field` in any case.
+    pub(super) fn extracting(field: &str) -> Option<Self> {
+        match field.to_ascii_lowercase().as_str() {
+            "epoch" => Some(Self::Epoch),
+            field => date_field(field).map(Self::Field),
+        }
     }
 }

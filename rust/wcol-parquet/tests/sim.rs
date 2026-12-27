@@ -723,18 +723,17 @@ fn lent_and_packed_pages_alternate_within_a_batch() {
     assert_rows(&got, &truth[..8]);
 }
 
-/// A footer saying a column's pages hold no dictionary ids in any row group, when some do,
-/// leaves its output no room for them: an error naming the column and the first row group
-/// read whose pages hold them.
+/// A footer saying a column's pages hold no dictionary ids in any row group, when some do: the
+/// scan asks once for room for them, at the first page of them it comes to, and goes on to
+/// every row as written.
 #[test]
-fn a_footer_listing_no_ids_leaves_ids_no_room() {
+fn a_dictionary_its_footer_does_not_list_asks_for_room_for_its_ids() {
     let _watchdog = watchdog();
-    let (mut rng, mut seen) = (Rng(41), Seen::default());
+    let mut rng = Rng(41);
     let mut scans = 0;
     while scans < 100 {
-        let (mut file, mut config, order) = synthetic(&mut rng);
+        let (mut file, mut config, _) = synthetic(&mut rng);
         let groups = &file.row_groups;
-        let ids = |g: usize, c: usize| groups[g].rows > 0 && groups[g].chunks[c].pages[2] > 0;
         // Values the scan packs need string room the PLAIN listing does not give, which would
         // fail first (`ValueTooLong`): this test is about ids, so its column has none.
         let packs = |c: usize| {
@@ -747,32 +746,46 @@ fn a_footer_listing_no_ids_leaves_ids_no_room() {
                 g.rows > 0 && (pages[5] + pages[6] > 0 || fixed && pages[1] > 0)
             })
         };
-        let columns: Vec<usize> = config
+        let ids = |c: usize| {
+            groups
+                .iter()
+                .any(|g| g.rows > 0 && g.chunks[c].pages[2] > 0)
+        };
+        let unlisted = config
             .columns
             .iter()
             .copied()
-            .filter(|&c| !packs(c) && order.iter().any(|&g| ids(g, c)))
-            .collect();
-        let Some(&c) = columns.get(rng.below(columns.len().max(1) as u64) as usize) else {
+            .filter(|&c| !packs(c) && ids(c));
+        let unlisted: Vec<usize> = unlisted.collect();
+        let Some(&c) = unlisted.get(rng.below(unlisted.len().max(1) as u64) as usize) else {
             continue;
         };
-        let g = *order.iter().find(|&&g| ids(g, c)).unwrap();
         for group in &mut file.row_groups {
             group.listings[c] = file::Listing::Values;
         }
         file.footer = file::footer(&file);
         config.string_bytes = file.string_bytes(&config.columns, 0);
         scans += 1;
-        let scanned = scan(
-            &file.bytes,
-            file.footer.clone(),
-            config,
-            &order,
-            &mut rng,
-            &mut seen,
-            |_| {},
+        let planned = config.columns.clone();
+        let needs = 4 * config.batch_rows;
+        let fusion = Fusion::default();
+        let mut scanner = Scanner::new(file.footer.clone(), config, fusion).unwrap();
+        let (mut groups, mut results) = (0..file.row_groups.len(), no_rows(&file, &planned));
+        let mut to = |batch: &Batch| append_batch(&mut results, batch);
+        let short = drive(&mut scanner, &file, &mut groups, &mut to);
+        let Err(Error::Column(ColumnError {
+            column, problem, ..
+        })) = short
+        else {
+            panic!("{short:?}");
+        };
+        assert_eq!(
+            (column, problem),
+            (c, Problem::Room(Shortage::Ids { needs }))
         );
-        assert_eq!(problem(scanned), Some((c, g, Problem::UndeclaredIds)));
+        scanner.hold_ids(c).unwrap();
+        assert_eq!(drive(&mut scanner, &file, &mut groups, &mut to), Ok(()));
+        assert_written(scans, &file, &planned, &results);
     }
 }
 

@@ -53,8 +53,8 @@ use schedule::Op;
 use wcol_data::{DictRef, WcolColumn};
 
 pub use budget::{
-    bytes_for, fit_reads, footer_budgets, reservation, string_share, Budgets, Reservation,
-    HEADER_BYTES, STRING_BYTES,
+    bytes_for, fit_reads, footer_budgets, growth_budgets, reservation, string_share, Budgets,
+    Reservation, HEADER_BYTES, STRING_BYTES,
 };
 pub use clock::SourceNs;
 pub use counters::Counters;

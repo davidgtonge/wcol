@@ -26,7 +26,7 @@ pub(crate) fn cut_groups(
     scratch: &mut Scratch,
 ) {
     let config = &setup.config;
-    let Resident { table, order, .. } = resident;
+    let (table, order) = resident.parts();
     if let Some(having) = config.limit.having {
         let word = agg::row_words(&config.schema.aggs()[..having.aggregate]);
         retain_counts(table, word, having.min..=having.max, order);
@@ -63,24 +63,24 @@ pub(crate) fn fold(
     staged: &mut [u64],
     scratch: &mut Scratch,
 ) -> Result<Option<Short>, Error> {
-    let (t, order) = (&mut resident.table, &mut resident.order);
+    let (t, order) = resident.parts();
     if let Some(w) = table::fold_widen(t, s) {
         return Ok(Some(Short::Wide(w)));
     }
-    let groups = table::group_pairs(t, s, order);
-    if groups == 1 {
+    let grouped = table::group_pairs(t, s, order);
+    if grouped.groups() == 1 {
         return fold_into(s, t, folded, &mut scratch.record).map(|()| None);
     }
-    if table::fold_room(t, s, order, groups, &mut scratch.record).is_some() {
-        table::reindex(t);
+    let Some(grouped) = table::fold_room(t, s, grouped, &mut scratch.record) else {
         return Ok(Some(Short::Of(Part::Sketches)));
-    }
+    };
     let staging = (staged, &mut scratch.ids[..], &mut scratch.sink);
-    let order = (&mut order[..], groups);
-    table::fold_pairs(t, s, order, s.output().packing(), staging).map_err(|error| match error {
-        FoldError::Aggregate(error) => Error::Aggregate(error),
-        FoldError::NoRoom => Error::Internal("a fold stopped short of the room it checked"),
-    })?;
+    table::fold_pairs(t, s, grouped, s.output().packing(), staging).map_err(
+        |error| match error {
+            FoldError::Aggregate(error) => Error::Aggregate(error),
+            FoldError::NoRoom => Error::Internal("a fold stopped short of the room it checked"),
+        },
+    )?;
     Ok(None)
 }
 
@@ -93,10 +93,11 @@ pub(crate) fn fold_one(
     folded: &mut Folded,
     row: &mut [u64],
 ) -> Result<(), Error> {
-    if table::group_pairs(&mut resident.table, s, &mut resident.order) != 1 {
+    let (t, order) = resident.parts();
+    if table::group_pairs(t, s, order).groups() != 1 {
         return Err(Error::Internal("pairs split by their hash hold two groups"));
     }
-    fold_into(s, &resident.table, folded, row)
+    fold_into(s, t, folded, row)
 }
 
 /// Fold the table's pairs, every one of one group, into the group `folded` holds, as a partition

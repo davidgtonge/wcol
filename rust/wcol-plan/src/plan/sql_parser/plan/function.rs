@@ -2,12 +2,13 @@
 
 use super::case::{coalesce, null_if};
 use super::columns::cast_to;
+use super::day::FIELD;
 use super::filter::collect_filters;
 use super::guard::Rows;
 use super::literal::expr_to_literal;
 use super::pattern::{escaped, regex_options};
 use super::{scaled, Columns, PlanError};
-use crate::plan::sql_parser::{BinOp, Expr, Function};
+use crate::plan::sql_parser::{BinOp, Expr, Function, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
 use wcol_exec::program::compute::{
@@ -30,7 +31,11 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
     Some(match (function?, args) {
         // A cast that never fails, whatever it is of, is its own TRY_CAST.
         (TryCast, [cast @ Expr::Cast { to, .. }]) if cast_to(to.kind).is_none() => cast.clone(),
-        (Epoch, [time]) => extract("epoch", time),
+        (Extract, [Expr::Str(field), time]) => Expr::Call {
+            name: Ident("extract"),
+            function: Some(Function::extracting(field)?),
+            args: vec![time.clone()],
+        },
         (Concat, [_, ..]) => joined("", args),
         // Each text after its separator, but for the first separator.
         (ConcatWs, [Expr::Str(separator), args @ ..]) if !args.is_empty() => {
@@ -64,9 +69,9 @@ impl Columns<'_, '_> {
         let computed = match (function, args) {
             // Integer seconds since the epoch, UTC, as the table stores them.
             (ToDateTime, [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
-            (Extract, [Expr::Str(field), value]) => self.date(field, value, false)?,
-            (Field(field), [value]) => self.date_part(field, value, false)?,
-            (DateTrunc, [Expr::Str(field), value]) => self.date(field, value, true)?,
+            (Epoch, [time]) => self.epoch(time)?,
+            (Field(field), [time]) => self.date_part(field, time)?,
+            (DateTrunc, [Expr::Str(field), time]) => self.date_trunc(field, time)?,
             (Strftime, [time, format]) => self.strftime(time, format)?,
             (Length, [text]) => ColumnExpr::CharLength {
                 text: self.resolve_kind(text, ColumnKind::Text)?,
@@ -242,6 +247,7 @@ impl Columns<'_, '_> {
             (Greatest, [_, ..]) => self.furthest(CmpOp::GtEq, args),
             (Least, [_, ..]) => self.furthest(CmpOp::LtEq, args),
             (DateDiff, [Expr::Str(field), from, to]) => self.boundaries(field, from, to),
+            (Extract, [Expr::Str(_), _]) => Err(FIELD),
             (Right, [text, Expr::Int(length @ 1..)]) => self.last(text, *length),
             // A start below 0 counts from the end.
             (Substring, [text, start]) => match expr_to_literal(start) {

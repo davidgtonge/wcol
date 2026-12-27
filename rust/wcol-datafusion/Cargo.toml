@@ -37,7 +37,6 @@ datafusion-execution = { version = "56", default-features = false }
 datafusion-expr = { version = "56", default-features = false }
 datafusion-functions = { version = "56", default-features = false, features = ["datetime_expressions", "regex_expressions", "unicode_expressions"] }
 datafusion-functions-aggregate = { version = "56", default-features = false }
-datafusion-optimizer = { version = "56", default-features = false }
 datafusion-physical-expr = { version = "56", default-features = false }
 datafusion-physical-plan = { version = "56", default-features = false }
 

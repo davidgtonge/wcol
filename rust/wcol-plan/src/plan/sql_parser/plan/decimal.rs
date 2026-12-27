@@ -192,17 +192,13 @@ impl Columns<'_, '_> {
                 kind => kind,
             },
             Some(Sqrt | Ln | Log | Log10 | Exp | Power | Epoch) => Double,
-            Some(Extract) => match args {
-                [Expr::Str(field), _] if field.eq_ignore_ascii_case("epoch") => Double,
-                _ => Integer,
-            },
             // Whole numbers, dates, times, texts and matches; and High, a count of 2^32s.
             Some(
                 ByteLength | Concat | ConcatWs | Contains | DateDiff | DateSub | DateTrunc
-                | EndsWith | Field(_) | Glob | Grouping | High | ILike | Left | Length | LikeEscape
-                | Lower | Ltrim | RegexpFullMatch | RegexpMatches | RegexpReplace | Replace | Right
-                | Rtrim | Sign | SplitPart | StartsWith | Strftime | Strpos | Substring
-                | ToDateTime | Trim | Upper,
+                | EndsWith | Extract | Field(_) | Glob | Grouping | High | ILike | Left | Length
+                | LikeEscape | Lower | Ltrim | RegexpFullMatch | RegexpMatches | RegexpReplace
+                | Replace | Right | Rtrim | Sign | SplitPart | StartsWith | Strftime | Strpos
+                | Substring | ToDateTime | Trim | Upper,
             ) => Integer,
             Some(DenseRank | Ntile | Rank | RowNumber) => Integer,
             Some(CumeDist | PercentRank) => Double,

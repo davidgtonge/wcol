@@ -300,8 +300,8 @@ What joining the engine asked of the crate, built
   that reaches a page of values resolves the ids read so far in place and goes on in values,
   and a page of ids in a batch of values is resolved as it is read. Each output has room for
   a batch of ids (`IdRoom::Rows`) only if the footer says its column's pages may hold them in
-  a row group of some rows, byte arrays included; ids in a column it gave none are
-  `UndeclaredIds`, naming the column and row group. The scan-wide ids buffer numbers were
+  a row group of some rows, byte arrays included; a page of ids in a column it gave none asks
+  the host for that room (`Shortage::Ids`, `Scanner::hold_ids`), as Parquet.Net's files need. The scan-wide ids buffer numbers were
   resolved through is gone. `Output::data()` gives the rows as `Data::Values` or `Data::Ids`,
   so that neither is read in the other's mode. `Batch::column(k)` returns the output and a
   `Lookup`: `Strings`, the bytes a byte-array output's ends index, or `Dictionary(Entries)`,

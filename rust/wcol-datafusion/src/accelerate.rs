@@ -40,6 +40,8 @@ pub fn accelerated(context: SessionContext) -> SessionContext {
 pub struct Accelerator {
     rest: Arc<dyn QueryPlanner + Send + Sync>,
     files: Arc<Files>,
+    /// Which kinds of query WCOL is given: those it [`is_faster`] at, but where a test asks for all.
+    takes: fn(Kind) -> bool,
 }
 
 impl fmt::Debug for Accelerator {
@@ -55,29 +57,38 @@ impl fmt::Debug for Accelerator {
 fn is_faster(kind: Kind) -> bool {
     match kind {
         Kind::First { filtered } => filtered,
-        Kind::FirstGroups(Aggregates::None | Aggregates::Counts) => true,
-        Kind::FirstGroups(Aggregates::Sums | Aggregates::Distinct)
+        Kind::FirstGroups(Aggregates::None | Aggregates::Counts | Aggregates::Lengths) => true,
+        // Of every row, DataFusion has counts, MIN and MAX in the files' metadata.
+        Kind::Whole {
+            works_out: Aggregates::None | Aggregates::Counts,
+            filtered,
+        } => filtered,
+        Kind::Whole {
+            works_out: Aggregates::Distinct,
+            ..
+        } => true,
+        Kind::Whole {
+            works_out: Aggregates::Lengths | Aggregates::Sums,
+            ..
+        }
+        | Kind::FirstGroups(Aggregates::Sums | Aggregates::Distinct)
         | Kind::FirstBySmallKey(_)
-        | Kind::Groups(_)
-        | Kind::Whole(_) => false,
+        | Kind::Groups(_) => false,
     }
 }
 
-/// The parts of `plan` that WCOL can do and is faster at, each with its place among the plan's
+/// The parts of `plan` that WCOL can do, of the kinds that it `takes`, each with its place among the plan's
 /// nodes from the top, or why there is none.
-fn parts(plan: &LogicalPlan) -> Result<std::result::Result<Vec<(usize, Part)>, Left>> {
+fn parts(
+    plan: &LogicalPlan,
+    takes: fn(Kind) -> bool,
+) -> Result<std::result::Result<Vec<(usize, Part)>, Left>> {
     let (mut at, mut parts, mut left) = (0, Vec::new(), None);
-    // Whether the next grouping is the lower of a COUNT(DISTINCT)'s, which are one above the other.
-    let mut split = false;
     plan.apply(|node| {
         match select::part(node) {
-            Some(Ok(_)) if split => split = false,
-            Some(Ok(part)) if is_faster(part.select.kind()) => parts.push((at, part)),
+            Some(Ok(part)) if takes(part.select.kind()) => parts.push((at, part)),
             Some(Ok(part)) => left = left.take().or(Some(Left::Kind(part.select.kind()))),
-            Some(Err(why)) => {
-                split = why == Left::Split;
-                left = left.take().or(Some(why));
-            }
+            Some(Err(why)) => left = left.take().or(Some(why)),
             None => {}
         }
         at += 1;
@@ -98,6 +109,7 @@ impl Accelerator {
         Self {
             rest,
             files: Arc::default(),
+            takes: is_faster,
         }
     }
 
@@ -108,7 +120,7 @@ impl Accelerator {
         plan: &LogicalPlan,
         session: &dyn Session,
     ) -> Result<std::result::Result<LogicalPlan, Left>> {
-        let parts = match parts(plan)? {
+        let parts = match parts(plan, self.takes)? {
             Ok(parts) => parts,
             Err(why) => return Ok(Err(why)),
         };
@@ -280,3 +292,6 @@ impl TableProvider for Answer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

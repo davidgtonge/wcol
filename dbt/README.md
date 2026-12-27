@@ -84,7 +84,7 @@ sources:
             wcol: { keys: [raw/hits-1.parquet, raw/hits-2.parquet], types: { EventDate: DATE } }
 ```
 
-A `key` is a file's path in the profile's `path`, or an absolute one. `keys` are Parquet files with the same columns, each named: `*` does not work. `types` names integer columns that hold days (`DATE`) or seconds (`TIMESTAMP_S`) since 1970, or columns of a CSV file to read as text (`VARCHAR`).
+A `key` is a file's path in the profile's `path`, or an absolute one. It is not a URL: copy files from S3 or the web to this machine first. `keys` are Parquet files with the same columns, each named: `*` does not work. `types` names integer columns that hold days (`DATE`) or seconds (`TIMESTAMP_S`) since 1970, or columns of a CSV file to read as text (`VARCHAR`).
 
 ## Models
 

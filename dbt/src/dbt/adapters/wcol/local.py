@@ -173,6 +173,9 @@ class LocalEngine:
             raise WcolError(f"{name} is an Iceberg table, which a local target does not read. Give the source key or keys")
         if table.bucket != DEFAULT_BUCKET:
             raise WcolError(f"{name} is in the bucket {table.bucket}, and a local target has none but its `path`")
+        if any("://" in key for key in table.keys):
+            # Without the key, as a URL may hold a signature.
+            raise WcolError(f"{name} is at a URL, and a local target reads only files of this machine. Copy it here first")
         return {"files": [self._folder.root / key for key in table.keys], "types": dict(table.types)}
 
 

@@ -152,9 +152,7 @@ impl Tables {
     }
 
     /// Whether each file is still the one its path names, with nothing written to it. Of one that
-    /// is elsewhere only its server knows, so that is no ([`Stores::is_current`] asks).
-    ///
-    /// [`Stores::is_current`]: crate::remote::Stores::is_current
+    /// is elsewhere only its server knows, so that is no (`remote::Stores::is_current` asks).
     pub fn current(&self) -> bool {
         !self.any_elsewhere() && self.current_here()
     }

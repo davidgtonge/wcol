@@ -2776,18 +2776,22 @@ dependencies = [
  "arrow-cast",
  "arrow-schema",
  "async-trait",
+ "datafusion",
  "datafusion-catalog",
  "datafusion-common",
+ "datafusion-common-runtime",
  "datafusion-execution",
  "datafusion-expr",
  "datafusion-functions",
  "datafusion-functions-aggregate",
  "datafusion-optimizer",
+ "datafusion-physical-expr",
  "datafusion-physical-plan",
  "futures",
  "wcol",
  "wcol-arrow",
  "wcol-data",
+ "wcol-parquet",
 ]
 
 [[package]]

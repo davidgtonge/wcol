@@ -1,36 +1,39 @@
-//! WCOL beside DataFusion (`docs/datafusion.md`): the answer of a WCOL query as a table of
-//! DataFusion's ([`WcolTable`]), and what a DataFusion query gives as a table of WCOL's
+//! WCOL beside DataFusion (`docs/datafusion.md`): the parts of DataFusion's queries that WCOL does
+//! faster ([`accelerated`]), the answer of a WCOL query as a table of DataFusion's ([`WcolTable`]),
+//! and what a DataFusion query gives as a table of WCOL's
 //! ([`arrow_table`]). Batches change hands as Arrow, without a copy.
 
 #![warn(clippy::unwrap_used)]
 
+mod accelerate;
+mod exec;
+mod files;
 mod filter;
 mod pushdown;
+mod select;
 
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchOptions};
-use arrow_cast::{cast_with_options, CastOptions};
+use arrow_array::{RecordBatch, RecordBatchIterator};
 use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion_catalog::{Session, TableProvider};
 use datafusion_common::{plan_err, DataFusionError, Result};
-use datafusion_execution::{SendableRecordBatchStream, TaskContext};
+use datafusion_execution::SendableRecordBatchStream;
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datafusion_physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
-use datafusion_physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion_physical_plan::ExecutionPlan;
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use wcol::arrow_c::ArrowTable;
 use wcol::query::{Limits, Planned, Query, Tables};
 use wcol::Threads;
 use wcol_data::error::WcolError;
 
+pub use accelerate::{accelerated, Accelerator};
+use exec::{Memory, WcolExec};
 pub use pushdown::optimizer_rules;
-use pushdown::Select;
+use select::Select;
 
 /// The answer of a WCOL query as a table. It is worked out anew by each scan, which asks WCOL for
 /// no more than the columns, the rows and, as far as WCOL has them, the filters that DataFusion
@@ -44,7 +47,8 @@ pub struct WcolTable {
 
 /// A part of a plan that a rule has WCOL do.
 struct Pushed {
-    /// What it asks, for any of its columns.
+    over: Asked,
+    /// What it asks over that, for any of its columns.
     select: Select,
     /// That for all of them, which WCOL has planned to see that it takes it.
     whole: Arc<Planned>,
@@ -109,30 +113,35 @@ impl WcolTable {
         })
     }
 
-    /// The answer of `select`, which is over this one, with the columns of `schema`: `None` if WCOL
-    /// refuses it, or would have to run a part of it to plan the rest.
-    fn pushed(self, select: Select, schema: Schema) -> Option<Self> {
+    /// The answer of `select`, which is over this one: `None` if it is part of an answer itself, or
+    /// WCOL refuses it, or would have to run a part of it to plan the rest.
+    fn pushed(self, select: Select) -> Option<Self> {
+        if self.pushed.is_some() {
+            return None;
+        }
+        let schema = select.fields(&self.schema);
         let names = schema.fields().iter().map(|field| field.name().as_str());
         let asked = Asked {
-            sql: select.sql(names.enumerate()),
-            ..self.asked
+            sql: select.sql(&self.asked.nested(), names.enumerate()),
+            ..self.asked.clone()
         };
         let whole = asked.query().planned().ok()?;
         whole.columns()?;
         Some(Self {
-            asked,
             schema: Arc::new(schema),
             pushed: Some(Arc::new(Pushed {
+                over: self.asked,
                 select,
                 whole: Arc::new(whole),
             })),
+            asked,
         })
     }
 
     /// What to ask for the columns `wanted` and those that `filters` are over, and the columns of
     /// its answer: of SQL that it was given, all.
     fn reading(&self, wanted: &[usize], filters: &[Expr]) -> Result<(Asked, SchemaRef)> {
-        let Some(Pushed { select, .. }) = self.pushed.as_deref() else {
+        let Some(Pushed { over, select, .. }) = self.pushed.as_deref() else {
             return Ok((self.asked.clone(), Arc::clone(&self.schema)));
         };
         let mut read = wanted.to_vec();
@@ -145,7 +154,7 @@ impl WcolTable {
         let schema = Arc::new(self.schema.project(&read)?);
         let names = schema.fields().iter().map(|field| field.name().as_str());
         let asked = Asked {
-            sql: select.sql(read.into_iter().zip(names)),
+            sql: select.sql(&over.nested(), read.into_iter().zip(names)),
             ..self.asked.clone()
         };
         Ok((asked, schema))
@@ -156,8 +165,7 @@ impl Asked {
     /// `columns` of its answer's rows, those that `filters` keep and at most `limit` of them. WCOL
     /// may have to run a query whole before one around it, so for all of an answer ask itself.
     fn part(&self, columns: &str, filters: &[String], limit: Option<usize>) -> Self {
-        // On a line of its own, as the query may end in a comment.
-        let mut sql = format!("SELECT {columns} FROM ({}\n) AS t", self.sql);
+        let mut sql = format!("SELECT {columns} FROM {}", self.nested());
         if !filters.is_empty() {
             sql += &format!(" WHERE {}", filters.join(" AND "));
         }
@@ -168,6 +176,11 @@ impl Asked {
             sql,
             ..self.clone()
         }
+    }
+
+    /// It as what a query is over, on a line of its own, as it may end in a comment.
+    fn nested(&self) -> String {
+        format!("({}\n) AS t", self.sql)
     }
 
     fn query(&self) -> Query {
@@ -234,17 +247,13 @@ impl TableProvider for WcolTable {
         let limit = limit.filter(|_| filters.is_empty());
         let filters = filter::each(filters, &filter::columns_of(&self.schema));
         let filters: Vec<String> = filters.into_iter().flatten().collect();
-        let scan = Scan {
-            asked: match whole {
-                true => asked,
-                false => asked.part(&columns(&schema), &filters, limit),
-            },
-            planned: planned.map(|pushed| Arc::clone(&pushed.whole)),
-            schema: Arc::clone(&schema),
+        let asked = match whole {
+            true => asked,
+            false => asked.part(&columns(&schema), &filters, limit),
         };
-        let plan =
-            StreamingTableExec::try_new(schema, vec![Arc::new(scan)], None, [], false, limit);
-        Ok(Arc::new(plan?))
+        let planned = planned.map(|pushed| Arc::clone(&pushed.whole));
+        let scan = WcolExec::new(asked, planned, Memory::Given, schema);
+        Ok(Arc::new(scan))
     }
 }
 
@@ -257,87 +266,6 @@ fn columns(schema: &Schema) -> String {
         true => "1 AS n".into(),
         false => names.join(", "),
     }
-}
-
-/// A query whose answer has the columns of `schema`, or, if that has none, only as many rows.
-struct Scan {
-    asked: Asked,
-    /// What is asked, if it is planned.
-    planned: Option<Arc<Planned>>,
-    schema: SchemaRef,
-}
-
-impl fmt::Debug for Scan {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (f.debug_struct("Scan"))
-            .field("asked", &self.asked)
-            .field("schema", &self.schema)
-            .finish()
-    }
-}
-
-impl PartitionStream for Scan {
-    fn schema(&self) -> &SchemaRef {
-        &self.schema
-    }
-
-    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let stop = StopOnDrop::default();
-        let mut stream = RecordBatchReceiverStream::builder(Arc::clone(&self.schema), 1);
-        let (to, schema) = (stream.tx(), Arc::clone(&self.schema));
-        let (asked, planned) = (self.asked.clone(), self.planned.clone());
-        let stopped = Arc::clone(&stop.0);
-        // WCOL has threads of its own, and this one waits for them.
-        stream.spawn_blocking(move || {
-            let batches = match planned {
-                Some(planned) => wcol_arrow::planned_batches(planned, asked.threads, stopped),
-                None => wcol_arrow::record_batches(asked.query(), asked.threads, stopped),
-            };
-            for batch in batches.map_err(failed)? {
-                if to.blocking_send(as_table(batch?, &schema)).is_err() {
-                    break; // Nothing reads the stream any more.
-                }
-            }
-            Ok(())
-        });
-        let batches = stream.build().inspect(move |_| {
-            let _held = &stop;
-        });
-        Box::pin(RecordBatchStreamAdapter::new(
-            Arc::clone(&self.schema),
-            batches,
-        ))
-    }
-}
-
-/// Ends the query of a stream that is dropped before its end.
-#[derive(Default)]
-struct StopOnDrop(Arc<AtomicBool>);
-
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
-/// `batch` with the columns of `schema`. A `SUM` of integers that WCOL took from a query within
-/// another is a `BIGINT`, and otherwise a wider decimal.
-fn as_table(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    if schema.fields().is_empty() {
-        let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-        let none = RecordBatch::try_new_with_options(Arc::clone(schema), Vec::new(), &rows);
-        return Ok(none?);
-    }
-    let columns = batch.columns().iter().zip(schema.fields());
-    // A sum past `BIGINT` is an error, not NULL.
-    let exact = CastOptions {
-        safe: false,
-        ..CastOptions::default()
-    };
-    let columns =
-        columns.map(|(column, field)| cast_with_options(column, field.data_type(), &exact));
-    let columns = columns.collect::<Result<_, _>>()?;
-    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
 /// All that `stream` gives, such as a `DataFrame`'s `execute_stream`, as a table for

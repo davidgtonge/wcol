@@ -1,9 +1,10 @@
 # WCOL beside DataFusion
 
 The crate `wcol-datafusion` lets a program that uses
-[DataFusion](https://datafusion.apache.org) ask WCOL for the parts it wants WCOL to do. A WCOL query
-is a table there, and what DataFusion gives can be a table of WCOL's. Batches go between them as
-Arrow, without a copy.
+[DataFusion](https://datafusion.apache.org) have WCOL do parts of its queries. DataFusion's own
+tables of Parquet files can be [made faster](#datafusions-own-tables-made-faster), a WCOL query can be
+a table there, and what DataFusion gives can be a table of WCOL's. Batches go between them as Arrow,
+without a copy.
 
 It is for DataFusion 56, which needs Rust 1.95. Like `wcol`, it is not on crates.io, and is new: its
 names may still change.
@@ -15,6 +16,66 @@ wcol-datafusion = { git = "https://github.com/davidgtonge/wcol", rev = "..." }
 ```
 
 To a program that has DataFusion already it adds WCOL's own crates and three small ones.
+
+## DataFusion's own tables, made faster
+
+`accelerated` gives a session whose queries over Parquet files are DataFusion's as before, but for
+the parts that WCOL is faster at, which WCOL does. The tables are DataFusion's, and so are the types,
+names and values of an answer:
+
+```rust,no_run
+use datafusion::error::Result;
+use datafusion::prelude::{DataFrame, ParquetReadOptions, SessionContext};
+use wcol_datafusion::accelerated;
+
+async fn most_seen() -> Result<DataFrame> {
+    let context = accelerated(SessionContext::new());
+    let options = ParquetReadOptions::default();
+    context.register_parquet("hits", "hits.parquet", options).await?;
+    let sql = r#"SELECT "URL", COUNT(*) AS c FROM hits GROUP BY "URL" ORDER BY c DESC LIMIT 10"#;
+    context.sql(sql).await
+}
+```
+
+A program with a query planner of its own puts `Accelerator::around` it.
+
+At most one part of a query is WCOL's: the first from the top that is of a kind it is faster at.
+ClickBench has these, over 10 million rows, with 4 threads on an AMD Ryzen 5 3600, and "times
+faster" is against the better of DataFusion with its filters pushed down and without:
+
+| Kind | WCOL does it | ClickBench's | Times faster |
+| --- | --- | --- | --- |
+| The first groups, with `COUNT`, `MIN`, `MAX` or no aggregate | yes | 17 queries | 0.9 to 8.8 |
+| The first rows by an order, with a filter | yes | Q23 to Q26 | 1.3 to 2.4 |
+| The first rows by an order of a whole table | no | none | not measured |
+| The first groups with `SUM`, `AVG` or `COUNT(DISTINCT)` | no | Q9, Q22, Q27, Q28, Q30 to Q32 | |
+| `COUNT(DISTINCT)` alone | no | Q4, Q5, Q8, Q10, Q11, Q13 | |
+| Groups by one key of 16 bits or fewer | no | Q7 | |
+| Groups without a `LIMIT` | no | none | not measured |
+| One group of all rows | no | Q0 to Q3, Q6, Q20, Q29 | |
+
+- **The one slower is Q41,** by a tenth: 24 ms for 22. It and the other short queries, Q36 to Q42,
+  take up to twice the CPU time of DataFusion, which reads their few row groups on fewer threads.
+- **What WCOL may answer otherwise stays with DataFusion,** as [below](#ordinary-sql-over-a-wcol-table),
+  and so does a table with partition columns, encrypted files, files not on this machine's disk, or
+  files whose columns differ. So do columns of unsigned integers, decimals, lists, bytes, and
+  timestamps but those of microseconds without a time zone.
+- **Files compressed as WCOL was not built to read stay too.** It reads Snappy always, ZSTD with
+  `wcol`'s feature `zstd`, and gzip with `gzip`. DataFusion reads both, so without the features these
+  files are just no faster.
+- **It is decided as a query is planned.** `EXPLAIN` shows WCOL's part as `WcolExec`, with its SQL,
+  and `EXPLAIN VERBOSE` says why there is none. Once WCOL runs a query, an error of its is the
+  query's.
+- **Two answers may differ from DataFusion's:** which rows are given among those that tie at a
+  `LIMIT`, and `MIN` or `MAX` of text past 16 KiB, which is an error.
+- **Memory is the session's pool's:** half of it at most, taken when the query starts. If the pool has
+  less left, WCOL asks for half as much until it is given it, and plans the query again for that. It
+  fails if there is not 64 MiB, and a pool under 128 MiB is DataFusion's alone. Without a limit on the
+  pool, it is up to half of the machine's.
+- **It writes to temporary files** past that. In a session that allows none, WCOL does nothing.
+- **Its threads are its own,** as many as `target_partitions`, beside DataFusion's.
+- **A file may be replaced between queries.** WCOL keeps the metadata of files it has read, up to
+  50 MiB, and reads it again once a file is another.
 
 ## A WCOL query as a table
 

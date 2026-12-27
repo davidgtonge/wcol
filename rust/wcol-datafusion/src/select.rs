@@ -1,0 +1,719 @@
+//! A part of a DataFusion plan as SQL of WCOL's over one table: a grouping, or the first rows by an
+//! order, where WCOL has the same answer.
+
+use std::fmt;
+use std::sync::Arc;
+
+use arrow_schema::{DataType, Field, Schema};
+use datafusion_catalog::default_table_source::provider_as_source;
+use datafusion_catalog::TableProvider;
+use datafusion_common::{Column, DFSchemaRef, Result as DataFusionResult};
+use datafusion_expr::expr::{
+    AggregateFunction, AggregateFunctionParams, Alias, Case, Cast, ScalarFunction,
+};
+use datafusion_expr::{
+    Aggregate, BinaryExpr, Expr, FetchType, Limit, LogicalPlan, LogicalPlanBuilder, Operator,
+    ScalarUDF, SkipType, Sort, SortExpr, TableScan,
+};
+use datafusion_functions::datetime::{date_part, date_trunc};
+use datafusion_functions::regex::regexp_replace;
+use datafusion_functions::unicode::character_length;
+use datafusion_functions_aggregate::average::avg_udaf;
+use datafusion_functions_aggregate::count::count_udaf;
+use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
+use datafusion_functions_aggregate::sum::sum_udaf;
+
+use crate::filter;
+
+/// The rows that `limit` reads.
+fn most(limit: &Limit) -> Option<usize> {
+    match (limit.get_skip_type().ok()?, limit.get_fetch_type().ok()?) {
+        (SkipType::Literal(skip), FetchType::Literal(Some(fetch))) => skip.checked_add(fetch),
+        _ => None,
+    }
+}
+
+/// A value of a row or a group, as SQL.
+#[derive(Clone)]
+struct Value {
+    sql: String,
+    ty: DataType,
+    of: Of,
+}
+
+/// What a value is made of, as far as it matters.
+#[derive(Clone)]
+enum Of {
+    Any,
+    /// A constant alone, which is no key: a whole number is there the position of a column to WCOL.
+    Constant,
+    /// A cast of this, a narrower value: their counts, sums and averages are the same, and WCOL
+    /// makes no new column for that of the narrower.
+    Widened(String),
+    /// This, a number of 32 bits or fewer, and a constant added to it or taken from it.
+    Shifted(String),
+}
+
+impl Value {
+    fn new(sql: String, ty: DataType) -> Self {
+        let of = Of::Any;
+        Self { sql, ty, of }
+    }
+
+    fn is_constant(&self) -> bool {
+        matches!(self.of, Of::Constant)
+    }
+
+    /// What to count or add up for it, as SQL.
+    fn summed(self) -> String {
+        match self.of {
+            Of::Widened(narrow) => narrow,
+            Of::Any | Of::Constant | Of::Shifted(_) => self.sql,
+        }
+    }
+}
+
+/// A `SELECT` over one table, which its caller knows.
+#[derive(Clone)]
+pub struct Select {
+    /// The columns of the plan it is.
+    schema: DFSchemaRef,
+    /// The SQL of each.
+    columns: Vec<Value>,
+    filters: Vec<String>,
+    of: Rows,
+    /// What follows: `ORDER BY` and `LIMIT`.
+    end: String,
+}
+
+#[derive(Clone)]
+enum Rows {
+    /// The table's.
+    Table,
+    Groups(Groups),
+}
+
+/// One for each value of `keys`, or one of all rows without them, that `having` keeps.
+#[derive(Clone)]
+struct Groups {
+    keys: Vec<Value>,
+    having: Vec<String>,
+    works_out: Aggregates,
+}
+
+/// The aggregates of a grouping, by the most costly of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Aggregates {
+    None,
+    /// Counts, `MIN` and `MAX`.
+    Counts,
+    /// `SUM` or `AVG`.
+    Sums,
+    /// `COUNT(DISTINCT)`.
+    Distinct,
+}
+
+/// What kind of query a [`Select`] is, by which it is known whether WCOL is faster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The first rows by an order, of all or of those that a filter keeps.
+    First { filtered: bool },
+    /// One group of all rows.
+    Whole(Aggregates),
+    /// The first groups, all by one key of 16 bits or fewer.
+    FirstBySmallKey(Aggregates),
+    /// The first groups, by an order or any.
+    FirstGroups(Aggregates),
+    /// Groups without a `LIMIT`, which may be many to hand over.
+    Groups(Aggregates),
+}
+
+/// Why a part of a plan is DataFusion's to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Left {
+    /// Over something else than one table's rows, such as a join.
+    Over(&'static str),
+    /// A `COUNT(DISTINCT)` that DataFusion has made two groupings of, the lower by its keys and what
+    /// it counts: that alone would give nearly every row.
+    Split,
+    /// Of something that WCOL lacks, or might answer otherwise.
+    Expression(String),
+    /// By a filter of which that holds, or that is too large.
+    Filter(String),
+    /// Of a kind that WCOL is not known to do faster.
+    Kind(Kind),
+    /// Over a table that it does not read, for this reason.
+    Table(&'static str),
+    /// Over this column, of a type that the two read otherwise.
+    Column(String),
+    /// The session gives it too little memory, or no temporary files.
+    Session(&'static str),
+    /// WCOL refuses it, saying this.
+    Refused(String),
+}
+
+impl fmt::Display for Left {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Over(what) => write!(f, "it reads {what}"),
+            Self::Split => f.write_str("it is a COUNT(DISTINCT), split in two groupings"),
+            Self::Expression(what) => write!(f, "WCOL may not have the same {what}"),
+            Self::Filter(what) => write!(f, "WCOL may not filter the same by {what}"),
+            Self::Kind(kind) => write!(f, "WCOL is not known to be faster at {kind:?}"),
+            Self::Table(why) | Self::Session(why) => f.write_str(why),
+            Self::Column(name) => {
+                write!(f, "the column {name} is of a type WCOL may read otherwise")
+            }
+            Self::Refused(why) => write!(f, "WCOL refuses it: {why}"),
+        }
+    }
+}
+
+/// A part of a plan that WCOL can do.
+pub struct Part {
+    pub select: Select,
+    /// The table that it is over.
+    pub scan: TableScan,
+}
+
+/// `plan` as one, but for a sort or a limit at its top, which stays: `None` if it is no grouping
+/// and no first rows by an order.
+pub fn part(plan: &LogicalPlan) -> Option<Result<Part, Left>> {
+    let grouped = |plan| {
+        let (select, scan) = Select::of(plan).ok()?;
+        matches!(select.of, Rows::Groups(_)).then_some((select, scan))
+    };
+    let part = match plan {
+        LogicalPlan::Aggregate(_) => Select::of(plan),
+        LogicalPlan::Filter(_) => Ok(grouped(plan)?),
+        LogicalPlan::Sort(Sort {
+            expr,
+            input,
+            fetch: Some(fetch),
+        }) => Select::of(input).and_then(|(select, scan)| Ok((select.first(expr, *fetch)?, scan))),
+        LogicalPlan::Limit(limit) => {
+            let (select, scan) = grouped(&limit.input)?;
+            Ok((select.limited(most(limit)?), scan))
+        }
+        _ => return None,
+    };
+    Some(part.map(|(select, scan)| Part { select, scan }))
+}
+
+/// `plan`, which is a [`part`], with that done by `answer`, whose columns are [`Select::fields`].
+/// Its rows come in no order, so a sort or a limit stays, over no more rows than it keeps.
+pub fn replaced(
+    plan: LogicalPlan,
+    answer: Arc<dyn TableProvider>,
+) -> DataFusionResult<LogicalPlan> {
+    let of = match &plan {
+        LogicalPlan::Sort(sort) => sort.input.schema(),
+        LogicalPlan::Limit(limit) => limit.input.schema(),
+        plan => plan.schema(),
+    };
+    let given = answer.schema();
+    let named = of
+        .iter()
+        .zip(given.fields())
+        .map(|((qualifier, field), given)| {
+            Expr::Column(Column::from_name(given.name()))
+                .alias_qualified(qualifier.cloned(), field.name())
+        });
+    let named: Vec<Expr> = named.collect();
+    let scan = LogicalPlanBuilder::scan("wcol", provider_as_source(answer), None)?;
+    let answer = scan.project(named)?.build()?;
+    match plan {
+        LogicalPlan::Aggregate(_) | LogicalPlan::Filter(_) => Ok(answer),
+        _ => plan.with_new_exprs(plan.expressions(), vec![answer]),
+    }
+}
+
+impl Select {
+    /// `plan` as one, if WCOL has the same rows for it, and the table that it is over.
+    fn of(plan: &LogicalPlan) -> Result<(Self, TableScan), Left> {
+        match plan {
+            LogicalPlan::TableScan(scan) if scan.fetch.is_none() && scan.skip.is_none() => {
+                let fields = scan.projected_schema.fields().iter();
+                let columns = fields
+                    .map(|field| {
+                        Value::new(filter::quoted(field.name()), field.data_type().clone())
+                    })
+                    .collect();
+                // They name the table's columns, those too that the scan leaves out.
+                let all = scan.source.schema();
+                let select = Self {
+                    schema: Arc::clone(&scan.projected_schema),
+                    columns,
+                    filters: filters(&scan.filters, &filter::columns_of(&all))?,
+                    of: Rows::Table,
+                    end: String::new(),
+                };
+                Ok((select, scan.clone()))
+            }
+            LogicalPlan::TableScan(_) => Err(Left::Over("some rows of a table")),
+            LogicalPlan::SubqueryAlias(alias) => {
+                let (select, scan) = Self::of(&alias.input)?;
+                Ok((select.of_schema(&alias.schema), scan))
+            }
+            LogicalPlan::Filter(kept) => {
+                let (mut select, scan) = Self::of(&kept.input)?;
+                let parts = datafusion_expr::utils::split_conjunction(&kept.predicate);
+                let parts = filters(parts, &|column| select.typed(column))?;
+                let to = match &mut select.of {
+                    Rows::Groups(groups) => &mut groups.having,
+                    Rows::Table => &mut select.filters,
+                };
+                // A scan's filters are over it too, where it applies them inexactly.
+                for part in parts {
+                    if !to.contains(&part) {
+                        to.push(part);
+                    }
+                }
+                Ok((select, scan))
+            }
+            LogicalPlan::Projection(projection) => {
+                let (select, scan) = Self::of(&projection.input)?;
+                // Of one group, each is of an aggregate: a constant alone would be one of each row.
+                let of_none = |expr: &&Expr| expr.column_refs().is_empty();
+                if let Some(constant) = projection.expr.iter().find(of_none) {
+                    if select.is_one_group() {
+                        return Err(Left::Expression(constant.to_string()));
+                    }
+                }
+                let columns = projection.expr.iter().map(|expr| select.value(expr));
+                let columns = columns.collect::<Result<_, _>>()?;
+                let select = Self { columns, ..select };
+                Ok((select.of_schema(&projection.schema), scan))
+            }
+            LogicalPlan::Aggregate(aggregate) => {
+                let (select, scan) = Self::of(&aggregate.input)?;
+                Ok((select.grouped(aggregate)?, scan))
+            }
+            LogicalPlan::Join(_) => Err(Left::Over("a join")),
+            LogicalPlan::Union(_) => Err(Left::Over("a union")),
+            LogicalPlan::Window(_) => Err(Left::Over("a window")),
+            _ => Err(Left::Over("another query")),
+        }
+    }
+
+    fn of_schema(self, schema: &DFSchemaRef) -> Self {
+        let schema = Arc::clone(schema);
+        Self { schema, ..self }
+    }
+
+    pub fn kind(&self) -> Kind {
+        let small = |key: &Value| matches!(key.ty, DataType::Int8 | DataType::Int16);
+        match &self.of {
+            Rows::Table => Kind::First {
+                filtered: !self.filters.is_empty(),
+            },
+            Rows::Groups(Groups {
+                keys, works_out, ..
+            }) => match keys.as_slice() {
+                [] => Kind::Whole(*works_out),
+                _ if self.end.is_empty() => Kind::Groups(*works_out),
+                [key] if small(key) => Kind::FirstBySmallKey(*works_out),
+                _ => Kind::FirstGroups(*works_out),
+            },
+        }
+    }
+
+    /// Its columns, under names that are none of `table`'s, as an alias would hide it.
+    pub fn fields(&self, table: &Schema) -> Schema {
+        let mut prefix = String::from("c");
+        let taken = |prefix: &str| {
+            let mut names = table.fields().iter();
+            names.any(|field| field.name().to_lowercase().starts_with(prefix))
+        };
+        while taken(&prefix) {
+            prefix.push('_');
+        }
+        let fields = self.schema.fields().iter().enumerate();
+        let fields = fields.map(|(at, field)| (**field).clone().with_name(format!("{prefix}{at}")));
+        Schema::new(fields.collect::<Vec<Field>>())
+    }
+
+    /// Whether it is of one group, whatever its rows.
+    fn is_one_group(&self) -> bool {
+        matches!(&self.of, Rows::Groups(groups) if groups.keys.is_empty())
+    }
+
+    fn grouped(self, aggregate: &Aggregate) -> Result<Self, Left> {
+        if let Rows::Groups(Groups { works_out, .. }) = &self.of {
+            return Err(match works_out {
+                Aggregates::None => Left::Split,
+                _ => Left::Over("another grouping"),
+            });
+        }
+        let mut keys = Vec::new();
+        let mut columns = Vec::new();
+        for of in &aggregate.group_expr {
+            let key = self.value(of)?;
+            // The order of floats that a group may be of, and which are equal, may differ.
+            if key.ty.is_floating() {
+                return Err(Left::Expression(of.to_string()));
+            }
+            if !key.is_constant() {
+                keys.push(key.clone());
+            }
+            columns.push(key);
+        }
+        // By constants alone there is no group of no rows, and without keys there is one.
+        if keys.is_empty() && !aggregate.group_expr.is_empty() {
+            return Err(Left::Over("groups by constants alone"));
+        }
+        let mut works_out = Aggregates::None;
+        for one in &aggregate.aggr_expr {
+            let unlike = || Left::Expression(one.to_string());
+            let (value, cost) = self.aggregated(one).ok_or_else(unlike)?;
+            columns.push(value);
+            works_out = works_out.max(cost);
+        }
+        Ok(Self {
+            schema: Arc::clone(&aggregate.schema),
+            columns,
+            of: Rows::Groups(Groups {
+                keys,
+                having: Vec::new(),
+                works_out,
+            }),
+            ..self
+        })
+    }
+
+    /// An aggregate of rows, as SQL.
+    fn aggregated(&self, one: &Expr) -> Option<(Value, Aggregates)> {
+        let AggregateFunction { func, params } = match one {
+            Expr::Alias(Alias { expr, .. }) => return self.aggregated(expr),
+            Expr::AggregateFunction(function) => function,
+            _ => return None,
+        };
+        let AggregateFunctionParams {
+            args,
+            distinct,
+            filter: None,
+            order_by,
+            null_treatment: None,
+        } = params
+        else {
+            return None;
+        };
+        let ([arg], true) = (args.as_slice(), order_by.is_empty()) else {
+            return None;
+        };
+        if *func == count_udaf() {
+            let (sql, cost) = match (arg, distinct) {
+                (Expr::Literal(value, _), false) if !value.is_null() => {
+                    ("COUNT(*)".into(), Aggregates::Counts)
+                }
+                (arg, false) => {
+                    let sql = format!("COUNT({})", self.typed_value(arg)?.summed());
+                    (sql, Aggregates::Counts)
+                }
+                (arg, true) => {
+                    let of = self.typed_value(arg).filter(|of| !of.ty.is_floating())?;
+                    (
+                        format!("COUNT(DISTINCT {})", of.summed()),
+                        Aggregates::Distinct,
+                    )
+                }
+            };
+            return Some((Value::new(sql, DataType::Int64), cost));
+        }
+        let extreme = [(min_udaf(), "MIN"), (max_udaf(), "MAX")];
+        if let Some((_, name)) = extreme.iter().find(|(of, _)| of == func) {
+            let Value { sql, ty, .. } = self.typed_value(arg)?;
+            let value = Value::new(format!("{name}({sql})"), ty);
+            return (!value.ty.is_floating()).then_some((value, Aggregates::Counts));
+        }
+        // Of whole numbers, which DataFusion makes floats of first for an average.
+        let arg = match arg {
+            Expr::Cast(Cast { expr, field })
+                if *func == avg_udaf() && *field.data_type() == DataType::Float64 =>
+            {
+                expr
+            }
+            arg => arg,
+        };
+        let of = self.typed_value(arg)?;
+        if *distinct || !(is_narrow(&of.ty) || of.ty == DataType::Int64) {
+            return None;
+        }
+        let sql = of.summed();
+        if *func == sum_udaf() {
+            let sum = Value::new(format!("SUM({sql})"), DataType::Int64);
+            return Some((sum, Aggregates::Sums));
+        }
+        let average = Value::new(format!("AVG({sql})"), DataType::Float64);
+        (*func == avg_udaf()).then_some((average, Aggregates::Sums))
+    }
+
+    /// `expr` over the plan that this is.
+    fn value(&self, expr: &Expr) -> Result<Value, Left> {
+        let unlike = || Left::Expression(expr.to_string());
+        self.typed_value(expr).ok_or_else(unlike)
+    }
+
+    fn typed_value(&self, expr: &Expr) -> Option<Value> {
+        match expr {
+            Expr::Alias(Alias { expr, .. }) => self.typed_value(expr),
+            Expr::Column(column) => self.column(column).cloned(),
+            Expr::Literal(value, _) => {
+                let ty = value.data_type();
+                Some(Value {
+                    sql: filter::literal(expr, &ty)?,
+                    ty,
+                    of: Of::Constant,
+                })
+            }
+            Expr::Cast(Cast { expr, field }) if *field.data_type() == DataType::Int64 => {
+                let Value { sql, ty, .. } = self.typed_value(expr)?;
+                is_narrow(&ty).then(|| Value {
+                    of: Of::Widened(sql.clone()),
+                    ..Value::new(format!("CAST({sql} AS BIGINT)"), DataType::Int64)
+                })
+            }
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                let op = match op {
+                    Operator::Plus => "+",
+                    Operator::Minus => "-",
+                    _ => return None,
+                };
+                let (left, right) = (self.typed_value(left)?, self.typed_value(right)?);
+                // Neither side is near 64 bits, past which DataFusion wraps and WCOL does not.
+                let small = |value: &Value| match value.of {
+                    Of::Widened(_) => true,
+                    Of::Constant => value.ty == DataType::Int64 && value.sql.parse::<i32>().is_ok(),
+                    Of::Any | Of::Shifted(_) => false,
+                };
+                if !small(&left) || !small(&right) {
+                    return None;
+                }
+                let sql = format!("({} {op} {})", left.sql, right.sql);
+                let of = match (left.of, op, right.of) {
+                    (Of::Widened(of), _, Of::Constant) | (Of::Constant, "+", Of::Widened(of)) => {
+                        Of::Shifted(of)
+                    }
+                    _ => Of::Any,
+                };
+                let ty = DataType::Int64;
+                Some(Value { sql, ty, of })
+            }
+            Expr::Case(case) => self.case(case),
+            Expr::ScalarFunction(function) => self.function(function),
+            _ => None,
+        }
+    }
+
+    fn case(&self, case: &Case) -> Option<Value> {
+        if case.expr.is_some() {
+            return None;
+        }
+        let mut sql = String::from("CASE");
+        let mut types = Vec::new();
+        for (when, then) in &case.when_then_expr {
+            let when = filter::each([&**when], &|column| self.typed(column)).pop()??;
+            let Value { sql: then, ty, .. } = self.typed_value(then)?;
+            sql += &format!(" WHEN {when} THEN {then}");
+            types.push(ty);
+        }
+        if let Some(or) = &case.else_expr {
+            let Value { sql: or, ty, .. } = self.typed_value(or)?;
+            sql += &format!(" ELSE {or}");
+            types.push(ty);
+        }
+        // One over another has the SQL of that in it, as often as it names it.
+        if sql.len() > filter::MAX_BYTES {
+            return None;
+        }
+        let ty = types.pop()?;
+        (types.iter().all(|one| *one == ty)).then(|| Value::new(sql + " END", ty))
+    }
+
+    fn function(&self, call: &ScalarFunction) -> Option<Value> {
+        let is = |function: Arc<ScalarUDF>| call.func == function;
+        let value = |expr: &Expr| self.typed_value(expr);
+        let text = |expr: &Expr| value(expr).filter(|value| filter::is_text(&value.ty));
+        // Without a time zone, in which DataFusion would take it apart.
+        let time = |expr: &Expr| {
+            value(expr).filter(|value| matches!(value.ty, DataType::Timestamp(_, None)))
+        };
+        let part = |expr: &Expr| {
+            let part = constant(expr)?.to_lowercase();
+            let parts = ["year", "quarter", "month", "day", "hour", "minute"];
+            parts.contains(&part.as_str()).then_some(part)
+        };
+        match call.args.as_slice() {
+            [of] if is(character_length()) => {
+                let sql = format!("LENGTH({})", text(of)?.sql);
+                Some(Value::new(sql, DataType::Int32))
+            }
+            [unit, of] if is(date_part()) => {
+                let sql = format!("EXTRACT({} FROM {})", part(unit)?, time(of)?.sql);
+                Some(Value::new(sql, DataType::Int32))
+            }
+            [unit, of] if is(date_trunc()) => {
+                let (unit, Value { sql, ty, .. }) = (part(unit)?, time(of)?);
+                Some(Value::new(format!("DATE_TRUNC('{unit}', {sql})"), ty))
+            }
+            [of, pattern, new] if is(regexp_replace()) => {
+                let is_same =
+                    is_same_pattern(constant(pattern)?) && is_same_rewrite(constant(new)?);
+                let Value { sql: of, ty, .. } = text(of)?;
+                let (pattern, new) = (value(pattern)?.sql, value(new)?.sql);
+                let sql = format!("REGEXP_REPLACE({of}, {pattern}, {new})");
+                is_same.then(|| Value::new(sql, ty))
+            }
+            _ => None,
+        }
+    }
+
+    fn column(&self, column: &Column) -> Option<&Value> {
+        self.columns.get(self.schema.maybe_index_of_column(column)?)
+    }
+
+    fn typed(&self, column: &Column) -> Option<(String, DataType)> {
+        let Value { sql, ty, .. } = self.column(column)?;
+        Some((sql.clone(), ty.clone()))
+    }
+
+    /// The `fetch` first of its rows by `order`.
+    fn first(self, order: &[SortExpr], fetch: usize) -> Result<Self, Left> {
+        let mut keys = Vec::new();
+        for by in order {
+            let key = self.value(&by.expr)?;
+            // An AVG here is of whole numbers, so never NaN.
+            if key.ty.is_floating() && matches!(self.of, Rows::Table) {
+                return Err(Left::Expression(by.expr.to_string()));
+            }
+            let way = if by.asc { "ASC" } else { "DESC" };
+            let nulls = if by.nulls_first { "FIRST" } else { "LAST" };
+            if !key.is_constant() {
+                keys.push(format!("{} {way} NULLS {nulls}", key.sql));
+            }
+        }
+        if keys.is_empty() {
+            return Ok(self.limited(fetch));
+        }
+        Ok(Self {
+            end: format!(" ORDER BY {} LIMIT {fetch}", keys.join(", ")),
+            ..self
+        })
+    }
+
+    fn limited(self, fetch: usize) -> Self {
+        Self {
+            end: format!(" LIMIT {fetch}"),
+            ..self
+        }
+    }
+
+    /// What it groups by: `keys`, and those columns that are a key and a constant. The groups are
+    /// the same with them, and WCOL works them out of the groups that it keeps, where it would
+    /// otherwise read every group for a cast of its key.
+    fn group_by(&self, keys: &[Value]) -> Vec<String> {
+        let mut by: Vec<String> = keys.iter().map(|key| key.sql.clone()).collect();
+        for column in &self.columns {
+            let is_of_key = match &column.of {
+                Of::Shifted(of) => keys.iter().any(|key| key.sql == *of),
+                Of::Any | Of::Constant | Of::Widened(_) => false,
+            };
+            if is_of_key && !by.contains(&column.sql) {
+                by.push(column.sql.clone());
+            }
+        }
+        by
+    }
+
+    /// Its SQL, of the columns at `read` alone, each with its name, over the table that `from` names.
+    pub fn sql<'a>(&self, from: &str, read: impl IntoIterator<Item = (usize, &'a str)>) -> String {
+        let items = read.into_iter();
+        let items = items.map(|(at, name)| format!("{} AS {name}", self.columns[at].sql));
+        let mut items: Vec<String> = items.collect();
+        if items.is_empty() {
+            // For the count of its rows alone. It has no name, which might be that of a key.
+            let any = if self.is_one_group() { "COUNT(*)" } else { "1" };
+            items.push(any.into());
+        }
+        let clause = |word: &str, parts: &[String], by: &str| match parts {
+            [] => String::new(),
+            parts => format!(" {word} {}", parts.join(by)),
+        };
+        let (keys, having) = match &self.of {
+            Rows::Table => (Vec::new(), &[][..]),
+            Rows::Groups(Groups { keys, having, .. }) => (self.group_by(keys), &having[..]),
+        };
+        format!(
+            "SELECT {} FROM {from}{}{}{}{}",
+            items.join(", "),
+            clause("WHERE", &self.filters, " AND "),
+            clause("GROUP BY", &keys, ", "),
+            clause("HAVING", having, " AND "),
+            self.end,
+        )
+    }
+}
+
+/// Each of `filters` in WCOL's SQL.
+fn filters<'a>(
+    filters: impl IntoIterator<Item = &'a Expr> + Clone,
+    columns: filter::Columns<'_>,
+) -> Result<Vec<String>, Left> {
+    let sql = filter::each(filters.clone(), columns);
+    let each = sql.into_iter().zip(filters);
+    each.map(|(sql, filter)| sql.ok_or_else(|| Left::Filter(filter.to_string())))
+        .collect()
+}
+
+/// Whether numbers of type `ty` have 32 bits or fewer.
+fn is_narrow(ty: &DataType) -> bool {
+    matches!(ty, DataType::Int8 | DataType::Int16 | DataType::Int32)
+}
+
+/// The text that `expr` is.
+fn constant(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Literal(value, _) => value.try_as_str().flatten(),
+        _ => None,
+    }
+}
+
+/// Whether a pattern matches the same in both, which parse it by the same crate: `\\w` and its like
+/// are of all letters in DataFusion and of ASCII's in WCOL, and flags set what more may be.
+fn is_same_pattern(pattern: &str) -> bool {
+    let mut escaped = pattern.split('\\').skip(1);
+    escaped.all(|after| after.starts_with(|first: char| first.is_ascii_punctuation()))
+        && !pattern.contains("\\\\")
+        && pattern.matches("(?").count() == pattern.matches("(?:").count()
+}
+
+/// Whether what replaces a match is the same in both: `$1` is a group to DataFusion alone, and so
+/// is the 12th of `\\12`.
+fn is_same_rewrite(new: &str) -> bool {
+    let mut groups = new.split('\\').skip(1);
+    groups.all(|after| {
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        digits == 1
+    }) && !new.contains('$')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_that_may_match_otherwise_is_left_to_datafusion() {
+        for pattern in [r"^https?://(?:www\.)?([^/]+)/.*$", "a|b", "[a-z]{2,3}", ""] {
+            assert!(is_same_pattern(pattern), "{pattern}");
+        }
+        for pattern in [r"\w+", r"\d", r"a\", r"\\d", "(?i)a", "(?P<n>a)", r"[\s]"] {
+            assert!(!is_same_pattern(pattern), "{pattern}");
+        }
+        for new in [r"\1", r"<\1-\2>", "", "x"] {
+            assert!(is_same_rewrite(new), "{new}");
+        }
+        for new in ["$1", r"\12", r"\\1", r"\n", r"a\"] {
+            assert!(!is_same_rewrite(new), "{new}");
+        }
+    }
+}

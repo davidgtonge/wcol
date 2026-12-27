@@ -92,7 +92,7 @@ fn sql(filter: &Expr, columns: Columns<'_>, depth: usize) -> Option<String> {
             let (name, ty) = column_of(expr, columns)?;
             // To DataFusion a backslash escapes what follows it.
             let pattern = literal(pattern, &ty).filter(|pattern| !pattern.contains('\\'))?;
-            if ty != DataType::Utf8 {
+            if !is_text(&ty) {
                 return None;
             }
             format!("({name} {}LIKE {pattern})", not(*negated))
@@ -121,15 +121,22 @@ fn column_of(expr: &Expr, columns: Columns<'_>) -> Option<(String, DataType)> {
     }
 }
 
+/// Whether a column of type `ty` is text, as Arrow's two usual types of it are.
+pub fn is_text(ty: &DataType) -> bool {
+    matches!(ty, DataType::Utf8 | DataType::Utf8View)
+}
+
 /// A constant to compare a column of type `ty` with: `None` of another type, or NULL.
 pub fn literal(expr: &Expr, ty: &DataType) -> Option<String> {
     let Expr::Literal(value, _) = expr else {
         return None;
     };
     match (ty, value) {
+        (DataType::Int8, ScalarValue::Int8(Some(value))) => Some(value.to_string()),
+        (DataType::Int16, ScalarValue::Int16(Some(value))) => Some(value.to_string()),
         (DataType::Int32, ScalarValue::Int32(Some(value))) => Some(value.to_string()),
         (DataType::Int64, ScalarValue::Int64(Some(value))) => Some(value.to_string()),
-        (DataType::Utf8, value) => {
+        (ty, value) if is_text(ty) => {
             let text = value.try_as_str().flatten()?;
             Some(format!("'{}'", text.replace('\'', "''")))
         }

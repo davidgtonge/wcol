@@ -11,7 +11,6 @@ use arrow_array::{
 };
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::physical_plan::streaming::StreamingTableExec;
 use datafusion::prelude::SessionContext;
 use datafusion_catalog::TableProvider;
 use datafusion_common::DataFusionError;
@@ -317,8 +316,8 @@ async fn asked(context: &SessionContext, sql: &str) -> String {
     let mut asked = String::new();
     while let Some(plan) = plans.pop() {
         plans.extend(plan.children().into_iter().cloned());
-        if let Some(scan) = plan.downcast_ref::<StreamingTableExec>() {
-            asked += &format!("{:?}", scan.partitions());
+        if plan.name() == "WcolExec" {
+            asked += &format!("{plan:?}");
         }
     }
     asked
@@ -405,11 +404,10 @@ async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
     for (filters, rest) in [(&filter[..], " WHERE (\"c\" > 9000)"), (&[], " LIMIT 3")] {
         let plan = table.scan(&state, Some(&[1]), filters, Some(3));
         let plan = plan.await.unwrap();
-        let plan = plan.downcast_ref::<StreamingTableExec>();
         assert_eq!(
-            format!("{:?}", plan.unwrap().partitions()[0]),
+            format!("{plan:?}"),
             format!(
-                "Scan {{ asked: WCOL(SELECT \"c\" FROM (SELECT RegionID, COUNT(*) AS c FROM hits \
+                "WcolExec {{ asked: WCOL(SELECT \"c\" FROM (SELECT RegionID, COUNT(*) AS c FROM hits \
                  GROUP BY RegionID\n) AS t{rest}), schema: {:?} }}",
                 table.schema().project(&[1]).unwrap()
             )
@@ -417,10 +415,9 @@ async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
     }
 
     let plan = table.scan(&state, None, &[], None).await.unwrap();
-    let plan = plan.downcast_ref::<StreamingTableExec>();
-    let asked = format!("{:?}", plan.unwrap().partitions()[0]);
+    let asked = format!("{plan:?}");
     assert!(
-        asked.starts_with("Scan { asked: WCOL(SELECT RegionID, COUNT(*)"),
+        asked.starts_with("WcolExec { asked: WCOL(SELECT RegionID, COUNT(*)"),
         "{asked}"
     );
 

@@ -73,10 +73,7 @@ pub fn parquet_job(
             idempotency_key: None,
             sources: tables.iter().map(NativeTable::source).collect(),
             sql: Some(sql.into()),
-            to: ExportTo::Prefix {
-                bucket: "disk".into(),
-                prefix: "export".into(),
-            },
+            to: ExportTo::Host,
             partition_by: options.partition_by.clone(),
             layout: Some(layout),
             // The planner takes as many scans as files of this size need. One byte needs them all.

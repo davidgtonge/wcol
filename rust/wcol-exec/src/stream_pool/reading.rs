@@ -51,7 +51,6 @@ impl HostReader for PageCopy {
 
 pub(super) struct Reading<T> {
     pub(super) task: T,
-    pub(super) finished: bool,
     /// The read the task offers, until the host takes it.
     pub(super) read_at: Option<ReadAt>,
 }
@@ -70,7 +69,6 @@ impl<T> Reading<T> {
     pub(super) fn new(task: T) -> Box<Self> {
         Box::new(Self {
             task,
-            finished: false,
             read_at: None,
         })
     }
@@ -88,7 +86,7 @@ pub(super) fn step_ports<T: HostReader>(
 ) -> u32 {
     step_until(max_work, error, || {
         // An offered read stays offered until the host takes it (`take_read_at`).
-        if reading.finished || reading.read_at.is_some() {
+        if reading.read_at.is_some() {
             return Ok(false);
         }
         Ok(match reading.task.step()? {
@@ -112,11 +110,7 @@ pub(super) fn step_ports<T: HostReader>(
             }
             TaskAction::Progress => true,
             // A growth is the step's spill op (`step`).
-            TaskAction::Wait | TaskAction::Grow => false,
-            TaskAction::Finished => {
-                reading.finished = true;
-                false
-            }
+            TaskAction::Wait | TaskAction::Grow | TaskAction::Finished => false,
         })
     })
 }

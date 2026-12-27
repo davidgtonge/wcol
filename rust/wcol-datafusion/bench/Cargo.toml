@@ -13,10 +13,14 @@ publish = false
 [lints.rust]
 unsafe_code = "forbid"
 
+[features]
+# Without it, the system's allocator, as a program has that chooses none.
+default = ["mimalloc"]
+
 [dependencies]
 wcol = { path = "../../wcol", default-features = false, features = ["native"] }
 wcol-datafusion = { path = ".." }
 cpu-time = "1"
 datafusion = { version = "56", default-features = false, features = ["sql", "parquet", "compression", "datetime_expressions", "regex_expressions", "string_expressions", "unicode_expressions"] }
-mimalloc = "3.7.3"
+mimalloc = { version = "3.7.3", optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

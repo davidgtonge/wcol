@@ -16,7 +16,7 @@ impl StreamPoolSession {
     pub fn resident_ready(&self) -> bool {
         match &self.driver {
             Driver::Scan(scan) => {
-                scan.finished && scan.task.resident().is_some_and(ResidentExec::ready)
+                scan.task.finished() && scan.task.resident().is_some_and(ResidentExec::ready)
             }
             _ => false,
         }
@@ -52,7 +52,7 @@ impl StreamPoolSession {
         let Driver::Scan(scan) = &mut self.driver else {
             return 0;
         };
-        if !scan.finished || self.error.is_some() {
+        if !scan.task.finished() || self.error.is_some() {
             return 0;
         }
         let Some(resident) = scan.task.resident_mut().filter(|r| r.has_command()) else {

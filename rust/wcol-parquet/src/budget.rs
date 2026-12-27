@@ -143,8 +143,15 @@ pub const STRING_BYTES: usize = 4 << 20;
 /// largest (70 bytes) and still small beside the rest of a scan.
 pub const HEADER_BYTES: usize = 64 << 10;
 
-/// The read window a scan of `columns` needs, within `window` buffers of `read_bytes`: as
-/// `(window, read_bytes)`. A read never runs past a run of a row group's chunks adjacent in the
+/// The buffers a scan reads into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadWindow {
+    pub buffers: usize,
+    /// The bytes of each.
+    pub read_bytes: usize,
+}
+
+/// The read window a scan of `columns` needs, within `most`. A read never runs past a run of a row group's chunks adjacent in the
 /// file (gaps of at most `gap_bytes`), so no buffer needs more than the longest run, and the
 /// window needs no more buffers than all row groups' runs take reads: reading ahead across row
 /// groups keeps its concurrency, and a scan with little to read does not hold all of `window`.
@@ -152,10 +159,9 @@ pub const HEADER_BYTES: usize = 64 << 10;
 pub fn fit_reads(
     footer: &Footer,
     columns: &[usize],
-    window: usize,
-    read_bytes: usize,
+    most: ReadWindow,
     gap_bytes: u64,
-) -> Result<(usize, usize), Error> {
+) -> Result<ReadWindow, Error> {
     check_columns(footer, columns)?;
     let runs = |g: usize| {
         let mut spans: Vec<(u64, u64)> = columns
@@ -174,7 +180,7 @@ pub fn fit_reads(
         runs.into_iter().map(|(start, end)| end - start)
     };
     let longest = read_row_groups(footer).flat_map(runs).max().unwrap_or(1);
-    let read_bytes = read_bytes
+    let read_bytes = (most.read_bytes)
         .min(usize::try_from(longest).unwrap_or(usize::MAX))
         .max(1);
     let reads = |g: usize| {
@@ -185,7 +191,10 @@ pub fn fit_reads(
     let total = read_row_groups(footer)
         .map(reads)
         .fold(0, usize::saturating_add);
-    Ok((window.min(total).max(1), read_bytes))
+    Ok(ReadWindow {
+        buffers: most.buffers.min(total).max(1),
+        read_bytes,
+    })
 }
 
 /// The budgets a scan of `columns` needs in the row group that needs the most, from the footer

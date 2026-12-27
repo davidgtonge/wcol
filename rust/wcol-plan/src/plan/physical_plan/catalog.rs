@@ -441,22 +441,22 @@ impl ParquetMetadataCatalog {
             .iter()
             .flat_map(|(_, footer)| &footer.chunks)
             .collect();
-        let (min_i64, max_i64) = leaf_int_bounds(leaves, &chunks);
+        let ints = leaf_int_bounds(leaves, &chunks);
         let plans: Vec<&wcol_parquet::Plan> = objects.iter().map(|(_, footer)| *footer).collect();
-        let (mut min_bytes, mut max_bytes) = leaf_byte_bounds(leaves.len(), &plans);
+        let mut bytes = leaf_byte_bounds(leaves.len(), &plans);
         let distinct_upper = leaf_distinct_upper(leaves, &chunks);
         let dictionary_bytes = leaf_dictionary_bytes(leaves, &chunks);
         // Each of these is as long as `leaves`. By index, which a plan of a hundred columns
-        // builds in a fifth of the instructions a zip of the five vectors took.
+        // builds in a fifth of the instructions a zip of the vectors took.
         let stats = (leaves.iter().enumerate())
             .map(|(at, leaf)| LeafStats {
                 physical: Some(leaf.physical),
                 distinct_upper: distinct_upper[at],
                 dictionary_bytes: dictionary_bytes[at],
-                min_i64: min_i64[at],
-                max_i64: max_i64[at],
-                min_bytes: min_bytes[at].take(),
-                max_bytes: max_bytes[at].take(),
+                min_i64: ints[at].min,
+                max_i64: ints[at].max,
+                min_bytes: bytes[at].min.take(),
+                max_bytes: bytes[at].max.take(),
             })
             .collect();
         Self {

@@ -338,7 +338,7 @@ pub(super) fn hash_exchange_for(
                 rows.source,
                 group_state_bytes(&agg.aggregates),
                 &hash,
-            )?
+            )
         }
     };
     let reducers = match several {

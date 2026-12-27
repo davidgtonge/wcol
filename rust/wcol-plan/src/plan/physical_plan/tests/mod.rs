@@ -10,13 +10,6 @@ mod grouping;
 mod placement;
 mod sizing;
 
-pub(super) fn spill(enabled: bool) -> HashAggregateConfig {
-    HashAggregateConfig {
-        group_spill_enabled: enabled,
-        ..HashAggregateConfig::default()
-    }
-}
-
 /// `logical` placed on at most `nodes` nodes, and otherwise by `config`.
 fn lower_on(
     logical: &WcolLogicalPlan,

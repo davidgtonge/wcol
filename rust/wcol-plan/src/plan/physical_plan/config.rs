@@ -347,32 +347,6 @@ impl GroupBytes {
     }
 }
 
-/// Power-of-two reducer count for `groups` distinct keys. `1` keeps the gather plan.
-pub fn hash_reducer_count(
-    groups: u64,
-    bytes_per_group: u64,
-    target_group_bytes: u64,
-    max_reducers: u32,
-) -> Result<u32, PlaceError> {
-    if groups == 0 || bytes_per_group == 0 || target_group_bytes == 0 {
-        return Ok(1);
-    }
-    let memory = groups.saturating_mul(bytes_per_group);
-    if memory <= target_group_bytes {
-        return Ok(1);
-    }
-    let need = memory.div_ceil(target_group_bytes).max(2);
-    let pow = need.next_power_of_two();
-    let reducers = u32::try_from(pow)
-        .map_err(|_| PlaceError::Unsupported("hash aggregate exceeds max reducers"))?;
-    if reducers > max_reducers {
-        return Err(PlaceError::Unsupported(
-            "hash aggregate exceeds max reducers (host limit on input/output streams per node)",
-        ));
-    }
-    Ok(reducers)
-}
-
 /// The most scans of a table: a task takes an input stream from each.
 pub const MAX_SCANS: u32 = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
 
@@ -400,13 +374,12 @@ pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
     1 << (31 - cap.leading_zeros())
 }
 
-/// Reducer count when the request does not fix one.
+/// Reducer count when the request does not fix one: a power of two, or one, the gather plan.
 ///
 /// Memory decides *whether* to hash-partition: groups within [`GATHER_GROUP_BYTES`] stay on
-/// the gather plan, where scans pre-aggregate. Once partitioned, the count also scales with input rows so every
-/// reducer ingests a bounded share in parallel. A memory need above the host limit is capped
-/// instead of refused when spill can absorb the excess, or when the need is only an upper
-/// bound: a reducer that really overflows fails with the group-budget error.
+/// the gather plan, where scans pre-aggregate. Once partitioned, the count also scales with
+/// input rows so every reducer ingests a bounded share in parallel. Groups past what the most
+/// reducers hold spill.
 ///
 /// Memory counts under a host's share too, though the host fits the tables to it: more reducers
 /// have smaller tables, and fewer were no faster
@@ -416,29 +389,19 @@ pub fn auto_reducer_count(
     source_rows: u64,
     bytes_per_group: u64,
     hash: &HashAggregateConfig,
-) -> Result<u32, PlaceError> {
-    let need = GroupBytes::of(groups, source_rows, bytes_per_group);
-    // An upper bound tells nothing: it stays partitioned.
-    if matches!(need, GroupBytes::Estimate(bytes) if bytes <= GATHER_GROUP_BYTES) {
-        return Ok(1);
-    }
-    let largest = largest_reducer_count(hash.max_reducers);
-    let memory = match hash_reducer_count(groups, bytes_per_group, hash.table_bytes(), largest) {
-        Ok(count) => count,
-        Err(_) if hash.group_spill_enabled || matches!(need, GroupBytes::UpperBound(_)) => largest,
-        Err(err) => return Err(err),
+) -> u32 {
+    let bytes = match GroupBytes::of(groups, source_rows, bytes_per_group) {
+        GroupBytes::Estimate(bytes) if bytes <= GATHER_GROUP_BYTES => return 1,
+        // An upper bound tells nothing: it stays partitioned.
+        GroupBytes::Estimate(bytes) | GroupBytes::UpperBound(bytes) => bytes,
     };
+    let memory = bytes.div_ceil(hash.table_bytes().max(1));
     if memory <= 1 {
-        return Ok(1);
+        return 1;
     }
-    let input = u32::try_from(
-        source_rows
-            .div_ceil(ROWS_PER_REDUCER)
-            .max(1)
-            .next_power_of_two(),
-    )
-    .unwrap_or(largest);
-    Ok(memory.max(input).min(largest))
+    let need = memory.max(source_rows.div_ceil(ROWS_PER_REDUCER));
+    let largest = largest_reducer_count(hash.max_reducers);
+    u32::try_from(need).map_or(largest, |need| need.min(largest).next_power_of_two())
 }
 
 /// How many tasks a hash join runs: enough that each holds at most

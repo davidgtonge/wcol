@@ -7,6 +7,7 @@
 //! short decimals and 1.2% more for integers.
 
 /// `text` without the spaces, tabs and ends of line around it, which DuckDB's casts leave out.
+#[inline(never)]
 pub fn trimmed(mut text: &[u8]) -> &[u8] {
     let space = |byte: &u8| matches!(byte, b' ' | b'\t'..=b'\r');
     while let [first, rest @ ..] = text {
@@ -24,62 +25,25 @@ pub fn trimmed(mut text: &[u8]) -> &[u8] {
     text
 }
 
-/// The integer `text` is, digits alone with or without a sign: none past an `i64`.
-#[inline]
-fn digits(text: &[u8]) -> Option<i64> {
-    let (negative, digits) = signed(text);
-    // 19 digits fit in a u64.
-    if digits.is_empty() || digits.len() > 19 {
-        return None;
-    }
-    let mut value = 0u64;
-    for &byte in digits {
-        let digit = byte.wrapping_sub(b'0');
-        if digit > 9 {
-            return None;
-        }
-        value = value * 10 + u64::from(digit);
-    }
-    with_sign(negative, value)
-}
-
 /// The integer nearest the number `text` is, a half away from zero, by its digits: 2 of `1.5`
 /// and 1 of `1.4999999999999999999`. Or of `0x1F` and `0b11`. None past an `i64`, as a number
 /// divided by its exponent is if what is before its point is past one.
 pub fn integer(text: &[u8]) -> Option<i64> {
-    if let Some(value) = digits(text) {
-        return Some(value);
-    }
     match text {
-        [b'0', b'x' | b'X', digits @ ..] => return based(digits, 16),
-        [b'0', b'b' | b'B', digits @ ..] => return based(digits, 2),
+        [b'0', b'x' | b'X', digits @ ..] => return based(digits, 16)?.try_into().ok(),
+        [b'0', b'b' | b'B', digits @ ..] => return based(digits, 2)?.try_into().ok(),
         _ => {}
     }
     let number = decimal(text)?;
+    if number.scale() == 0 && number.significant <= 19 {
+        return with_sign(number.negative, number.head);
+    }
     let exponent = i64::from(i32::try_from(number.exponent).ok()?);
-    let whole = |places: i64| {
-        let mut digits = number.digits();
-        let mut value = 0u64;
-        let mut place = 0;
-        while place < places {
-            // Past the last digit, each place is ten times what is there: of zero, still zero.
-            let digit = digits.next();
-            if digit.is_none() && value == 0 {
-                break;
-            }
-            let digit = u64::from(digit.unwrap_or(0));
-            value = value.checked_mul(10)?.checked_add(digit)?;
-            place += 1;
-        }
-        // The first digit left out alone says whether the rest is a half or more.
-        let up = place == places && places >= 0 && digits.next().is_some_and(|digit| digit >= 5);
-        Some((value, value.checked_add(u64::from(up))?))
-    };
     let point = number.whole as i64;
     if exponent < 0 {
-        with_sign(number.negative, whole(point)?.0)?;
+        with_sign(number.negative, number.first(point)?.0)?;
     }
-    with_sign(number.negative, whole(point + exponent)?.1)
+    with_sign(number.negative, number.first(point + exponent)?.1)
 }
 
 /// The double nearest the number `text` is, its last bit even on a tie, or the infinity or NaN
@@ -87,14 +51,13 @@ pub fn integer(text: &[u8]) -> Option<i64> {
 pub fn double(text: &[u8]) -> Option<f64> {
     let Some(number) = decimal(text) else {
         let (negative, name) = signed(text);
-        let named = |names: &[&str]| {
-            (names.iter()).any(|other| name.eq_ignore_ascii_case(other.as_bytes()))
-        };
-        let value = match () {
-            () if named(&["inf", "infinity"]) => f64::INFINITY,
-            () if named(&["nan"]) => f64::NAN,
-            () => return None,
-        };
+        const NAMES: [(&str, f64); 3] = [
+            ("inf", f64::INFINITY),
+            ("infinity", f64::INFINITY),
+            ("nan", f64::NAN),
+        ];
+        let mut names = NAMES.iter();
+        let (_, value) = *names.find(|(own, _)| name.eq_ignore_ascii_case(own.as_bytes()))?;
         return Some(if negative { -value } else { value });
     };
     let value = match number.short() {
@@ -137,14 +100,17 @@ fn with_sign(negative: bool, value: u64) -> Option<i64> {
     }
 }
 
-/// The integer `digits` write in `base`, without a sign, a `_` between two of them.
-fn based(digits: &[u8], base: u32) -> Option<i64> {
-    let mut value = 0i64;
+/// The integer `digits` write in `base`, without a sign, a `_` between two of them: past a `u64`,
+/// its most.
+fn based(digits: &[u8], base: u32) -> Option<u64> {
+    let mut value = 0u64;
     let mut after_digit = false;
     for &byte in digits {
         match char::from(byte).to_digit(base) {
             Some(digit) => {
-                value = (value.checked_mul(i64::from(base))?).checked_add(i64::from(digit))?
+                value = value
+                    .saturating_mul(u64::from(base))
+                    .saturating_add(u64::from(digit))
             }
             None if byte == b'_' && after_digit => {}
             None => return None,
@@ -196,18 +162,10 @@ fn decimal(text: &[u8]) -> Option<Decimal<'_>> {
         [] => 0,
         [b'e' | b'E', exponent @ ..] => {
             let (negative, digits) = signed(exponent);
-            let mut value = 0i64;
-            for (at, &byte) in digits.iter().enumerate() {
-                match byte.wrapping_sub(b'0') {
-                    digit @ 0..=9 => value = (value * 10 + i64::from(digit)).min(1 << 40),
-                    _ if byte == b'_' && between_digits(digits, at) => {}
-                    _ => return None,
-                }
-            }
-            match (digits.is_empty(), negative) {
-                (true, _) => return None,
-                (false, true) => -value,
-                (false, false) => value,
+            let size = based(digits, 10)?.min(1 << 40) as i64;
+            match negative {
+                true => -size,
+                false => size,
             }
         }
         _ => return None,
@@ -235,6 +193,26 @@ impl Decimal<'_> {
         (self.written.iter())
             .map(|byte| byte.wrapping_sub(b'0'))
             .filter(|digit| *digit <= 9)
+    }
+
+    /// The integer its first `places` digits are, and that rounded by the next, a half up.
+    #[inline(never)]
+    fn first(&self, places: i64) -> Option<(u64, u64)> {
+        let mut digits = self.digits();
+        let mut value = 0u64;
+        let mut place = 0;
+        while place < places {
+            // Past the last digit, each place is ten times what is there: of zero, still zero.
+            let digit = digits.next();
+            if digit.is_none() && value == 0 {
+                break;
+            }
+            value = (value.checked_mul(10)?).checked_add(u64::from(digit.unwrap_or(0)))?;
+            place += 1;
+        }
+        // The first digit left out alone says whether the rest is a half or more.
+        let up = place == places && places >= 0 && digits.next().is_some_and(|digit| digit >= 5);
+        Some((value, value.checked_add(u64::from(up))?))
     }
 
     /// The power of ten its digits, as one integer, are multiplied by.
@@ -298,9 +276,9 @@ impl Decimal<'_> {
             let words = ((-scale * 4 + 64) as usize)
                 .div_ceil(32)
                 .min(WORDS - number.held);
-            number.words.copy_within(..number.held, words);
-            number.words[..words].fill(0);
-            number.held += words;
+            for _ in 0..words * 2 {
+                number.times_plus(1 << 16, 0);
+            }
             under = words as i32 * 32;
         }
         while scale < 0 {
@@ -320,6 +298,7 @@ struct Words {
 }
 
 impl Words {
+    #[inline(never)]
     fn times_plus(&mut self, by: u32, add: u32) {
         let mut carry = u64::from(add);
         for word in self.words.iter_mut().take(self.held) {

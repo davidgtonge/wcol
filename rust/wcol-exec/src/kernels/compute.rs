@@ -204,24 +204,26 @@ fn input_of(
 /// column's values or NULL, that one's.
 fn name_of(id: u32, computed: &[Computed], catalog: &[CatalogColumn]) -> Option<String> {
     let expr = |id: u32| computed.iter().find(|c| c.id == id).map(|c| &c.expr);
-    let null = |id: &u32| matches!(expr(*id), Some(ColumnExpr::Case { branches, .. }) if branches.is_empty());
-    match expr(id) {
-        None => catalog.get(id as usize).map(|column| column.name.clone()),
-        Some(ColumnExpr::Case {
-            branches,
-            otherwise,
-            ..
-        }) => {
-            let values = branches.iter().map(|branch| branch.then).chain(*otherwise);
-            let mut values = values.filter(|value| !null(value));
-            let value = values.next()?;
-            values
-                .next()
-                .is_none()
-                .then(|| name_of(value, computed, catalog))?
+    let Some(own) = expr(id) else {
+        return catalog.get(id as usize).map(|column| column.name.clone());
+    };
+    let ColumnExpr::Case {
+        branches,
+        otherwise,
+        ..
+    } = own
+    else {
+        return None;
+    };
+    let mut from = None;
+    for value in branches.iter().map(|branch| branch.then).chain(*otherwise) {
+        let null =
+            matches!(expr(value), Some(ColumnExpr::Case { branches, .. }) if branches.is_empty());
+        if !null && from.replace(value).is_some() {
+            return None;
         }
-        Some(_) => None,
     }
+    name_of(from?, computed, catalog)
 }
 
 impl Kind {

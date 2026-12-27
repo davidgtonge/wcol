@@ -102,29 +102,30 @@ impl ReadNumber {
         Ok(())
     }
 
+    #[inline(never)]
     fn read_entries(&mut self, dictionary: DictRef<'_>) {
         if self.from == Some(dictionary.id()) {
             return;
         }
         let entries = dictionary.as_entries();
         self.entries.clear();
-        for at in 0..entries.len() {
-            let text = entries.bytes(at);
-            self.entries
-                .push(text.and_then(|text| (self.read)(trimmed(text))));
-        }
+        let read = |at| (self.read)(trimmed(entries.bytes(at)?));
+        self.entries.extend((0..entries.len()).map(read));
         self.from = Some(dictionary.id());
     }
 
+    #[cold]
     fn failure(&self, ty: &str, text: &[u8]) -> WcolError {
         let text = String::from_utf8_lossy(text);
-        let quoted: String = text.chars().take(QUOTED).collect();
-        let more = if quoted.len() < text.len() { "…" } else { "" };
-        let of = match &self.named {
-            Some(name) => format!(" in column \"{name}\""),
-            None => String::new(),
+        let (quoted, more) = match text.char_indices().nth(QUOTED) {
+            Some((end, _)) => (&text[..end], "…"),
+            None => (&*text, ""),
         };
-        let why = format!("cannot cast '{quoted}{more}'{of} to {ty}");
+        let (of, named, end) = match &self.named {
+            Some(name) => (" in column \"", &**name, "\""),
+            None => ("", "", ""),
+        };
+        let why = format!("cannot cast '{quoted}{more}'{of}{named}{end} to {ty}");
         WcolError::new(ErrorClass::BadInput, why)
     }
 

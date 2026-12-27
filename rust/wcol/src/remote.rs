@@ -18,9 +18,8 @@ use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
 use crate::footer::{footer_range, is_csv, not_parquet};
-use crate::query::{
-    elsewhere, Elsewhere, OpenFile, Place, RemoteVersion, Table, Tables, ToOpen, REMOTE_READS,
-};
+use crate::open_file::{elsewhere, Elsewhere, OpenFile, Place, RemoteVersion, ToOpen};
+use crate::query::{Table, Tables, REMOTE_READS};
 use wcol_host::run_native::RangeRead;
 
 /// How much of a file's end is read to open it: most footers, in the first request.

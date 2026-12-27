@@ -709,6 +709,7 @@ fn every_converted_type_is_read() {
         (20, L::Bson),
         (21, L::Interval),
         (22, L::Other(0)),
+        (24, L::Null),
     ];
     for (code, want) in expected {
         assert_eq!(logical(|w| w.field_i32(6, code)), want, "{code}");

@@ -68,11 +68,6 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
     ),
     (
         ErrorClass::Refused,
-        "is UNKNOWN in INT32, which WCOL does not read",
-        "null_type_column.parquet",
-    ),
-    (
-        ErrorClass::Refused,
         "its statistics do not prove every value below 2^31",
         "dbp_int32_unwrapped_deltas.parquet",
     ),
@@ -100,8 +95,8 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
         "byte_stream_split.parquet",
     ),
     // Valid, or as a known writer writes them, and refused all the same: these are WCOL's to mend.
-    // Parquet.Net does not say that a chunk has a dictionary; fastparquet writes an empty list's
-    // element type as 0; and parquet-cpp once had a type of its own for a column of NULLs.
+    // Parquet.Net does not say that a chunk has a dictionary, and fastparquet writes an empty
+    // list's element type as 0.
     (
         ErrorClass::Refused,
         "and the scan has 0 left for dictionaries",
@@ -111,11 +106,6 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
         ErrorClass::BadInput,
         "invalid Thrift Compact type tag 0",
         "internal_5994.parquet",
-    ),
-    (
-        ErrorClass::Refused,
-        "is an unknown converted type in INT32, which WCOL does not read",
-        "empty.parquet",
     ),
     // Damaged, or at odds with its own footer, where DuckDB is more lenient.
     (

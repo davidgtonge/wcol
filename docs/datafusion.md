@@ -109,10 +109,11 @@ WCOL is asked only where its answer is DataFusion's:
 
 `rust/wcol-datafusion/bench` times each ClickBench query in DataFusion alone, without and with its
 filters pushed down, and over a WCOL table. Each has 4 threads, and the same allocator. DuckDB's CLI
-makes the file:
+makes the file, of 10 million rows, from ClickBench's of 15 GB:
 
 ```text
 cd rust/wcol-datafusion/bench
+curl -O https://datasets.clickhouse.com/hits_compatible/hits.parquet
 duckdb < hits.sql
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits_10m.parquet ../../../clickbench/wcol/queries.sql
 ```

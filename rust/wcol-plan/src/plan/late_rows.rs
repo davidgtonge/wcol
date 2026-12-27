@@ -20,7 +20,7 @@ use crate::plan::execution_graph::{
     build_row_graph, row_root_program, ExecutionPlan, TaskWork, WorkGroup,
 };
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
-use crate::plan::physical_plan::{PhysicalPlannerConfig, Sink, MAX_SCANS};
+use crate::plan::physical_plan::{GraphMemory, PhysicalPlannerConfig, Sink, MAX_SCANS};
 use crate::plan::query_dispatch::{
     lower_rows, node_programs, root_project, scan_graph, scans_whole, NodeProgram, PlannedQuery,
     Table,
@@ -410,10 +410,12 @@ fn read_back_scans(
         .map(|group| lower_rows(&query.read_back(group, ids), &table, holders, &group_config))
         .collect::<WcolResult<Vec<_>>>()?;
     // Each scan is planned as if alone, so no page is refused for the scans beside its own.
-    let alone = config.row_scan_memory();
     let planned = plans.iter().map(|plan| {
         let config = PhysicalPlannerConfig {
-            scans_memory: alone.map(|memory| memory.saturating_mul(plan.scans.len())),
+            memory: group_config.memory.map(|memory| GraphMemory {
+                scans: memory.row_scan().saturating_mul(plan.scans.len()),
+                ..memory
+            }),
             ..group_config.clone()
         };
         node_programs(plan, &table, read_back_rows, &config, &[])

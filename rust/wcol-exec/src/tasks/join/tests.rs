@@ -468,6 +468,19 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     assert_refuses_damage("join program", &bytes, |bytes| {
         Ok(decode_join_program(&mut plan_operator(bytes)?.1)?)
     });
+    let kinds = [
+        JoinKind::Inner,
+        JoinKind::Left,
+        JoinKind::Full,
+        JoinKind::Semi,
+        JoinKind::Anti,
+    ];
+    for kind in kinds {
+        let program = of_kind(program.clone(), kind, false);
+        let bytes = encode_join_program(&program);
+        let (_, mut body) = plan_operator(&bytes).unwrap();
+        assert_eq!(decode_join_program(&mut body).unwrap(), program);
+    }
     let mut text = program.clone();
     text.catalog[2].kind = ColumnKind::Text;
     text.catalog[2].physical = PhysicalType::ByteArray;

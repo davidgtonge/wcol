@@ -127,14 +127,20 @@ pub fn joins_on(physical: PhysicalType) -> bool {
     matches!(physical, Boolean | Int32 | Int64) || physical.is_bytes()
 }
 
+/// The place of `kind` in [`KINDS`].
+fn kind_tag(kind: JoinKind) -> u8 {
+    match kind {
+        JoinKind::Inner => 0,
+        JoinKind::Left => 1,
+        JoinKind::Full => 2,
+        JoinKind::Semi => 3,
+        JoinKind::Anti => 4,
+    }
+}
+
 pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
     let mut body = vec![JOIN_WIRE_VERSION];
-    body.push(
-        KINDS
-            .iter()
-            .position(|&kind| kind == program.kind)
-            .unwrap_or(0) as u8,
-    );
+    body.push(kind_tag(program.kind));
     push_u32(&mut body, program.build_ports);
     push_u32(&mut body, program.probe_ports);
     for side in [&program.sides.build, &program.sides.probe] {

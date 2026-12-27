@@ -6,8 +6,6 @@
 //! that can fail is checked only on the rows the filter keeps that are not NULL: others may
 //! hold whatever the scanner left.
 
-use std::cmp::Ordering;
-
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::date::{civil_from_days, days_from_civil, shift};
@@ -18,7 +16,7 @@ use wcol_predicate::CmpOp;
 
 use super::read_column;
 use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, MathFn, Ticks, Type};
-use crate::program::types::round;
+use crate::program::types::{float_order, round};
 
 /// The integers an integer column holds, at its physical width.
 type Width = std::ops::RangeInclusive<i64>;
@@ -696,12 +694,6 @@ fn days_since_monday(day: i64) -> i64 {
 fn day_of_year(day: i64) -> i64 {
     let (year, ..) = civil_from_days(day);
     day - days_from_civil(year, 1, 1) + 1
-}
-
-/// Floats in DuckDB's order: NaN equal to NaN and above every other number, -0 equal to 0.
-fn float_order(x: f64, y: f64) -> Ordering {
-    x.partial_cmp(&y)
-        .unwrap_or_else(|| x.is_nan().cmp(&y.is_nan()))
 }
 
 /// `column`'s first `rows` integers as `i64`s, its presence, and its width: borrowed where its

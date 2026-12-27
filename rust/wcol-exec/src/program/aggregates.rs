@@ -1,8 +1,8 @@
-//! What the tasks and the planner check of a program's aggregates, the aggregate kind tags, and
-//! how a text value becomes a `COUNT(DISTINCT)` key.
+//! What the tasks and the planner check of a program's aggregates, their kinds' numbers, and how
+//! a text value becomes a `COUNT(DISTINCT)` key.
 
 use crate::program::types::{AggExpr, AggKind};
-use wcol_aggregate::schema::{VAR_POP, VAR_SAMP};
+use wcol_aggregate::schema;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 
 /// The column of the plan's `COUNT(DISTINCT ..)` aggregates. All of them must share one
@@ -41,30 +41,19 @@ pub fn hashes_text_distinct(
             .is_some_and(|column| column.kind == ColumnKind::Text)
 }
 
-const KIND_COUNT_STAR: u8 = 0;
-const KIND_COUNT: u8 = 1;
-const KIND_SUM: u8 = 2;
-const KIND_AVG: u8 = 3;
-const KIND_MIN: u8 = 4;
-const KIND_MAX: u8 = 5;
-/// `approx_count_distinct(col)`: count of non-null rows plus an HLL sketch of their values.
-pub const KIND_APPROX_DISTINCT: u8 = 6;
-/// `COUNT(DISTINCT col)`: in a partial, a state per (groups.., col) pair that nothing reads: a
-/// pair counts once when its value is present.
-pub const KIND_COUNT_DISTINCT: u8 = 7;
-
+/// The number of `kind` in a job's partials.
 pub fn kind_tag(kind: AggKind) -> u8 {
     match kind {
-        AggKind::CountStar => KIND_COUNT_STAR,
-        AggKind::Count => KIND_COUNT,
-        AggKind::Sum => KIND_SUM,
-        AggKind::Avg => KIND_AVG,
-        AggKind::Min => KIND_MIN,
-        AggKind::Max => KIND_MAX,
-        AggKind::ApproxDistinct => KIND_APPROX_DISTINCT,
-        AggKind::CountDistinct => KIND_COUNT_DISTINCT,
-        AggKind::VarPop => VAR_POP,
-        AggKind::VarSamp => VAR_SAMP,
+        AggKind::CountStar => schema::COUNT_STAR,
+        AggKind::Count => schema::COUNT,
+        AggKind::Sum => schema::SUM,
+        AggKind::Avg => schema::AVG,
+        AggKind::Min => schema::MIN,
+        AggKind::Max => schema::MAX,
+        AggKind::ApproxDistinct => schema::APPROX_DISTINCT,
+        AggKind::CountDistinct => schema::COUNT_DISTINCT,
+        AggKind::VarPop => schema::VAR_POP,
+        AggKind::VarSamp => schema::VAR_SAMP,
     }
 }
 

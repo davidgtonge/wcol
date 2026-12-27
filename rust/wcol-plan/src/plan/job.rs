@@ -11,8 +11,7 @@ use serde_json::Value;
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 
-use crate::plan::distributed::ParquetOutputPolicy;
-use crate::plan::output_plan::OutputLayout;
+use crate::plan::output_plan::{OutputLayout, TARGET_FILE_BYTES, TARGET_ROW_GROUP_ROWS};
 use crate::plan::sql_parser::{inline, parse_statement, unnest, KMeansOptions, Names, Statement};
 
 pub use crate::plan::sql_parser::{Dialect, Sql};
@@ -465,12 +464,11 @@ fn export_request(
     if sql.is_none() && sources.len() > 1 {
         return Err(bad_input("an export of several tables needs sql"));
     }
-    let defaults = ParquetOutputPolicy::default();
     let target_file_bytes = optional_u64(output.get("targetFileBytes"), "targetFileBytes")?
-        .unwrap_or(defaults.target_file_bytes);
+        .unwrap_or(TARGET_FILE_BYTES);
     let target_row_group_rows =
         optional_u64(output.get("targetRowGroupRows"), "targetRowGroupRows")?
-            .unwrap_or(defaults.target_row_group_rows as u64);
+            .unwrap_or(u64::from(TARGET_ROW_GROUP_ROWS));
     if target_file_bytes == 0 || target_row_group_rows == 0 {
         return Err(bad_input("parquet sizes must be positive"));
     }

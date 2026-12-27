@@ -9,7 +9,6 @@ import { createHostBytes, type HostBytes } from "../../../src/runtime/host/host-
 import { createIsolatePeak, isolateLoad, joinIsolate } from "./isolate-load.ts";
 import { type StreamPool } from "../../../src/runtime/host/stream-pool.ts";
 import { parseR2BindingName, validateObjectKey, type R2Env, type R2OutputBucket } from "../r2.ts";
-import { type NodeWasm } from "./session.ts";
 import {
   type GraphTaskEnv,
   type IsolateProgress,
@@ -81,15 +80,12 @@ function byteStream(): TransformStream<Uint8Array, Uint8Array> {
 /** The task whose output is streamed back, and what its body does when the task fails. */
 export type StreamedTask = {
   env: R2Env;
-  wasm: NodeWasm;
   jobId: string;
   attempt: number;
   taskId: number;
   slot: number;
   /** Holds the node until the task and its clean-up end. */
   waitUntil: (promise: Promise<unknown>) => void;
-  /** False once a newer execution owns the node. Its Wasm stays with that owner. */
-  ownsSession: () => boolean;
   /**
    * `abort`: the body fails, which tells its reader nothing (`abortAttempt` does).
    * `receipt`: the body ends with the failure as an `ErrorReceipt`, for a reader that waits on it.
@@ -124,10 +120,6 @@ export function streamed(
           await writer.close().catch(() => writer.abort(error));
           return;
       }
-    })
-    .finally(() => {
-      // A newer execution may already own this object. Do not reset its Wasm.
-      if (task.ownsSession()) task.wasm.reset();
     });
   task.waitUntil(work);
   return rpc.readable;

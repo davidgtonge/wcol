@@ -10,8 +10,8 @@ import { destinationForPort } from "../cloudflare/src/node/scan.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import {
   NODE_HASH_LEASE_MS,
+  alarmDue,
   claimNode,
-  nodeLeaseExpired,
   releaseNode,
   touchNodeLease,
 } from "../cloudflare/src/node/session.ts";
@@ -26,22 +26,22 @@ describe("node execution lease", () => {
     const now = 1_000;
     const first = claimNode({ kind: "unclaimed" }, 1, { jobId: "job", executionAttempt: 1 }, now);
     assert.throws(() => claimNode(first, 2, { jobId: "other", executionAttempt: 1 }), /node is executing job attempt 1/);
-    const second = claimNode(releaseNode(first, 1, "done", now).hold, 2, { jobId: "job", executionAttempt: 2 }, now);
-    const stale = releaseNode(second, first.execution.id, "late", now);
+    const second = claimNode(releaseNode(first, 1, "stream settled", now).hold, 2, { jobId: "job", executionAttempt: 2 }, now);
+    const stale = releaseNode(second, first.execution.id, "stream settled", now);
     assert.equal(stale.released, null);
     assert.equal(stale.hold, second);
-    const ended = releaseNode(second, second.execution.id, "done", now);
+    const ended = releaseNode(second, second.execution.id, "stream settled", now);
     assert.equal(ended.released, second);
     assert.equal(ended.hold.kind, "released");
   });
 
   it("keeps a progressing reducer past the original alarm", () => {
     const now = 5_000;
-    const { execution } = claimNode({ kind: "unclaimed" }, 1, { jobId: "job", executionAttempt: 1 }, now);
+    const held = claimNode({ kind: "unclaimed" }, 1, { jobId: "job", executionAttempt: 1 }, now);
     const alarmAt = now + NODE_HASH_LEASE_MS;
-    touchNodeLease(execution, alarmAt - 1);
-    assert.equal(nodeLeaseExpired(execution, alarmAt), false);
-    assert.equal(nodeLeaseExpired(execution, execution.expiresAt), true);
+    assert.equal(alarmDue(held, null), alarmAt);
+    touchNodeLease(held.execution, alarmAt - 1);
+    assert.equal(alarmDue(held, null), alarmAt - 1 + NODE_HASH_LEASE_MS);
   });
 
   it("does not abort a different attempt", () => {

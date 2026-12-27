@@ -28,35 +28,30 @@ import { runConcatTaskOnNode, runParquetShardTaskOnNode } from "./run.ts";
 import { runTaskOnNode } from "./scan.ts";
 import { coordinatorHeartbeat } from "./heartbeat.ts";
 import {
+  alarmDue,
+  attemptSuperseded,
+  checkDeploy,
   claimNode,
-  emptyNodeSessionLease,
   lastEndOf,
-  nodeLeaseExpired,
-  nodeWasm,
-  prepareNodeSession,
   releaseNode,
-  releaseNodeSession,
   sameAttemptGraph,
   sameNodeAttempt,
   touchNodeLease,
   type AttemptGraph,
+  type EndReason,
   type HeldNode,
+  type JobAttempt,
   type NodeExecution,
   type NodeHold,
-  type NodeSessionLease,
   type NodeWasm,
-  attemptSuperseded,
-  noteAborted,
-  checkDeploy,
-  type AbortedAttempts,
 } from "./session.ts";
 import {
   releaseHashIngress,
   type AcceptEdgeParams,
+  type CompleteScanParams,
   type GraphTaskEnv,
-  type HashAttemptParams,
+  type GraphTaskNode,
   type HashIngressHolder,
-  type HashSessionParams,
   type PrepareTaskParams,
   type ReducerPlacementFacts,
   type RunConcatTaskParams,
@@ -68,13 +63,7 @@ import {
   type ResidentKMeansReleaseParams,
 } from "./types.ts";
 
-export {
-  emptyNodeSessionLease,
-  graphNodeStub,
-  graphSlotObjectName,
-  prepareNodeSession,
-  releaseNodeSession,
-} from "./session.ts";
+export { graphNodeStub, graphSlotObjectName } from "./session.ts";
 export { r2Bucket, sourceBucket } from "./program.ts";
 export type {
   GraphJobSource,
@@ -92,12 +81,7 @@ export type {
 const NODE_CLAIM_WAIT_MS = 120 * 1000;
 
 /** Graph task execution on a node Durable Object. */
-export class WcolNode extends DurableObject {
-  protected readonly nodeState: DurableObjectState;
-  protected readonly nodeEnv: GraphTaskEnv;
-  private readonly sessionLease: NodeSessionLease = emptyNodeSessionLease();
-  /** This object's own Wasm instance (never shared with other objects in the isolate). */
-  private readonly wasm = nodeWasm(this.sessionLease);
+export class WcolNode extends DurableObject<GraphTaskEnv> implements GraphTaskNode {
   /** Who holds the node. Every change of it goes through `claim` and `releaseOwned`. */
   private hold: NodeHold = { kind: "unclaimed" };
   /**
@@ -105,8 +89,11 @@ export class WcolNode extends DurableObject {
    * no part of `hold`: a claim by another job or attempt, its own release, or its time, ends it.
    */
   private residentKMeans: ResidentKMeansSession | null = null;
-  /** Attempts this node was told to abort; their late RPCs fail at once. */
-  private readonly aborted: AbortedAttempts = new Map();
+  /**
+   * The attempt this node was told to abort, whose late RPCs fail at once. One at most: the object
+   * is named by the attempt it serves (`graphSlotObjectName`).
+   */
+  private aborted: JobAttempt | null = null;
   /**
    * The first failure of this object's attempt, for the abort that follows it. It outlives the
    * execution that failed: the abort arrives after that execution released the node.
@@ -118,29 +105,23 @@ export class WcolNode extends DurableObject {
     return this.hold.kind === "held" ? this.hold.execution : null;
   }
 
-  constructor(state: DurableObjectState, env: GraphTaskEnv) {
-    super(state, env);
-    this.nodeState = state;
-    this.nodeEnv = env;
-  }
-
   /**
    * An instance from an earlier deploy can outlive it (it is not evicted while it has I/O
    * pending), and would run old code against new programs. Reset it: the caller's retry
    * reaches a fresh instance of this object on the current deploy.
    */
   private resetIfStale(deployId: string | undefined): void {
-    const check = checkDeploy(this.nodeEnv.WCOL_DEPLOY_ID, deployId);
+    const check = checkDeploy(this.env.WCOL_DEPLOY_ID, deployId);
     if (check.kind === "current") return;
     if (check.kind === "coordinator-stale") throw new WcolError("retryable", check.message);
     const reason = check.message;
-    console.warn(JSON.stringify({ event: "stale_node_reset", doId: this.nodeState.id.toString().slice(0, 8), reason }));
+    console.warn(JSON.stringify({ event: "stale_node_reset", doId: this.ctx.id.toString().slice(0, 8), reason }));
     // The object is aborted next, so the drop is not awaited: its failure is logged.
     void this.dropResidentKMeans().catch((error: unknown) => {
       console.warn(JSON.stringify({ event: "stale_node_resident_drop_failed", error: String(error) }));
     });
     if (this.hold.kind === "held") releaseHashIngress(this.hold.ingress, new WcolError("retryable", reason));
-    this.nodeState.abort(reason);
+    this.ctx.abort(reason);
     throw new WcolError("retryable", reason);
   }
 
@@ -168,7 +149,7 @@ export class WcolNode extends DurableObject {
   }
 
   /** A node runs one execution at a time: wait for the current one, then claim. */
-  private async claim(params: { jobId: string; executionAttempt: number; step?: number; deployId?: string }): Promise<HeldNode> {
+  private async claim(params: JobAttempt & { step?: number; deployId?: string }): Promise<HeldNode> {
     this.resetIfStale(params.deployId);
     this.refuseSuperseded(params);
     await this.whenReady(() => this.execution === null || attemptSuperseded(this.aborted, this.execution, params), NODE_CLAIM_WAIT_MS);
@@ -209,15 +190,15 @@ export class WcolNode extends DurableObject {
    * the lease alarm, and storage outlives the instance, so an alarm found before this instance's
    * first claim is an earlier one's.
    */
-  private async refuseLostSession(params: { jobId: string; executionAttempt: number }): Promise<void> {
+  private async refuseLostSession(params: JobAttempt): Promise<void> {
     const claimed = () => this.hold.kind !== "unclaimed";
     if (claimed()) return;
-    const armed = await this.nodeState.storage.getAlarm();
+    const armed = await this.ctx.storage.getAlarm();
     if (armed === null || claimed()) return;
     throw new WcolError("retryable", `this node object restarted and lost its session of ${params.jobId} attempt ${params.executionAttempt}`);
   }
 
-  private refuseSuperseded(params: { jobId: string; executionAttempt: number }): void {
+  private refuseSuperseded(params: JobAttempt): void {
     const resident = this.residentKMeans;
     const residentSuperseded = resident?.jobId === params.jobId && resident.attempt > params.executionAttempt;
     if (!residentSuperseded && !attemptSuperseded(this.aborted, this.execution, params)) return;
@@ -229,7 +210,7 @@ export class WcolNode extends DurableObject {
    * a throttled heartbeat, its attempt's liveness on the coordinator (`coordinator/renewal.ts`).
    */
   private progress(execution: NodeExecution, heartbeatMs: number): () => void {
-    const beat = coordinatorHeartbeat(this.nodeEnv, execution, heartbeatMs);
+    const beat = coordinatorHeartbeat(this.env, execution, heartbeatMs);
     return () => {
       if (!this.owns(execution.id)) return;
       touchNodeLease(execution);
@@ -257,16 +238,15 @@ export class WcolNode extends DurableObject {
   }
 
   /**
-   * This object's Wasm, for `execution`'s task. A task released before it came to load it gets
-   * none: the instance would be one nobody drops, or the one of the task that holds the node now.
+   * `held`'s Wasm, for its task. A task released before it came to load it gets none: the instance
+   * would be one nobody drops.
    */
-  private wasmOf(execution: NodeExecution): NodeWasm {
+  private wasmOf({ execution, wasm }: HeldNode): NodeWasm {
     return {
       load: async () => {
         this.requireHeld(execution);
-        return this.wasm.load();
+        return wasm.load();
       },
-      reset: () => this.wasm.reset(),
     };
   }
 
@@ -275,21 +255,20 @@ export class WcolNode extends DurableObject {
    * next claim, so work still running for the old execution must stop: a scan that kept going
    * held its own Wasm instance beside the next scan's, past the isolate's memory limit.
    */
-  private releaseOwned(executionId: number, reason: string): void {
+  private releaseOwned(executionId: number, reason: EndReason): void {
     const { hold, released } = releaseNode(this.hold, executionId, reason);
     if (!released) return;
     this.hold = hold;
     released.abort.abort(new WcolError("retryable", `node execution released: ${reason}`));
     releaseHashIngress(released.ingress);
-    if (!this.residentKMeans) releaseNodeSession(this.sessionLease);
-    if (this.residentKMeans) void this.nodeState.storage.setAlarm(this.residentKMeans.expiresAt).catch(() => undefined);
-    else void this.disarm();
+    released.wasm.reset();
+    void this.rearm().catch(() => undefined);
     this.stateChanged();
   }
 
   /** Cleanup runs only while this id still owns the node. A later session is left alone. */
   private persist(executionId: number, promise: Promise<unknown>): void {
-    this.nodeState.waitUntil(promise.finally(() => this.releaseOwned(executionId, "stream settled")));
+    this.ctx.waitUntil(promise.finally(() => this.releaseOwned(executionId, "stream settled")));
   }
 
   /**
@@ -297,21 +276,29 @@ export class WcolNode extends DurableObject {
    * node; it holds this object in memory (`durable_object_io_tasks_prevent_eviction`), so the
    * write lands after the task's output, and the job, have ended.
    */
-  private readonly background = (write: Promise<unknown>): void => this.nodeState.waitUntil(write);
+  private readonly background = (write: Promise<unknown>): void => this.ctx.waitUntil(write);
 
   /**
-   * The lease alarm only backstops a hung node. `allowUnconfirmed` lets an RPC reply without
-   * waiting for these storage writes to be confirmed (the output gate). Without it on the
+   * Set the alarm for what the node has now (`alarmDue`), after every change of that. It only
+   * backstops a hung node or a K-means job that went away. `allowUnconfirmed` lets an RPC reply
+   * without waiting for these storage writes to be confirmed (the output gate). Without it on the
    * delete, a finished reducer's answer to its seal waits on any write of the object that is
    * stuck, and is lost when the platform resets the object for that write.
    */
+  private async rearm(): Promise<void> {
+    const due = alarmDue(this.hold, this.residentKMeans);
+    if (due === null) await this.disarm();
+    else await this.ctx.storage.setAlarm(due, { allowUnconfirmed: true });
+  }
+
+  /** Set the lease alarm of `execution`, which has claimed the node. */
   private async arm(execution: NodeExecution): Promise<void> {
-    await this.nodeState.storage.setAlarm(execution.expiresAt, { allowUnconfirmed: true });
+    await this.rearm();
     this.requireHeld(execution);
   }
 
   private async disarm(): Promise<void> {
-    await this.nodeState.storage.deleteAlarm({ allowUnconfirmed: true }).catch(() => undefined);
+    await this.ctx.storage.deleteAlarm({ allowUnconfirmed: true }).catch(() => undefined);
   }
 
   /** The hold of `params`'s graph, which must be the one that holds the node now. */
@@ -331,21 +318,20 @@ export class WcolNode extends DurableObject {
   /** One hash scan. Returns a streaming RPC body when the scan finishes. */
   async runTask(params: RunTaskParams) {
     const enteredAt = Date.now();
-    const { execution, abort } = await this.claim(params);
+    const held = await this.claim(params);
+    const { execution, abort } = held;
     const claimedAt = Date.now();
     try {
-      prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
       return await runTaskOnNode({
-        env: this.nodeEnv,
-        wasm: this.wasmOf(execution),
+        env: this.env,
+        wasm: this.wasmOf(held),
         params,
         timing: { enteredAt, claimedAt, armedAt: Date.now() },
-        durableObjectId: this.nodeState.id.toString(),
+        durableObjectId: this.ctx.id.toString(),
         waitUntil: (promise) => this.persist(execution.id, promise),
         hooks: {
           onActivity: this.progress(execution, params.heartbeatMs),
-          ownsSession: () => this.owns(execution.id),
           signal: abort.signal,
         },
       });
@@ -356,14 +342,14 @@ export class WcolNode extends DurableObject {
   }
 
   async loadResidentKMeans(params: ResidentKMeansLoadParams) {
-    const { execution, abort } = await this.claim(params);
+    const held = await this.claim(params);
+    const { execution, abort } = held;
     try {
       await this.dropResidentKMeans();
-      prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
       const session = await loadResidentSession({
-        env: this.nodeEnv,
-        wasm: this.wasmOf(execution),
+        env: this.env,
+        wasm: this.wasmOf(held),
         params,
         rpcAt: Date.now(),
         background: this.background,
@@ -401,27 +387,30 @@ export class WcolNode extends DurableObject {
 
   async releaseResidentKMeans(params: ResidentKMeansReleaseParams) {
     if (!isResidentSession(this.residentKMeans, params)) return;
-    await this.dropResidentKMeans();
-    if (!this.execution && !this.residentKMeans) await this.disarm();
+    await this.endResidentKMeans();
   }
 
+  /** Drop the resident session, if there is one, and set the alarm for what is left. */
+  private async endResidentKMeans(): Promise<void> {
+    await this.dropResidentKMeans();
+    await this.rearm();
+  }
+
+  /** Drop the resident session, if there is one, for a caller that sets the alarm itself or needs none. */
   private async dropResidentKMeans(): Promise<void> {
     const session = this.residentKMeans;
     this.residentKMeans = null;
-    if (!session) return;
-    // Detach this Wasm before awaiting cleanup, so a later claim cannot reuse it.
-    releaseNodeSession(this.sessionLease);
-    await endResidentSession(session, this.nodeEnv.OUTPUT);
+    if (session) await endResidentSession(session, this.env.OUTPUT);
   }
 
   async runParquetShardTask(params: RunParquetShardParams) {
-    const { execution, abort } = await this.claim(params);
+    const held = await this.claim(params);
+    const { execution, abort } = held;
     try {
-      prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
       return await runParquetShardTaskOnNode({
-        env: this.nodeEnv,
-        wasm: this.wasmOf(execution),
+        env: this.env,
+        wasm: this.wasmOf(held),
         params,
         background: this.background,
         onActivity: this.progress(execution, params.heartbeatMs),
@@ -433,33 +422,32 @@ export class WcolNode extends DurableObject {
   }
 
   async runConcatTask(params: RunConcatTaskParams) {
-    const { execution, abort } = await this.claim(params);
+    const held = await this.claim(params);
+    const { execution, abort } = held;
     try {
-      prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
-      return await runConcatTaskOnNode({ env: this.nodeEnv, wasm: this.wasmOf(execution), params, signal: abort.signal });
+      return await runConcatTaskOnNode({ env: this.env, wasm: this.wasmOf(held), params, signal: abort.signal });
     } finally {
       this.releaseOwned(execution.id, "concat finished");
     }
   }
 
   async prepareTask(params: PrepareTaskParams) {
-    const { execution, ingress } = await this.claim(params);
+    const held = await this.claim(params);
+    const { execution, ingress } = held;
     try {
-      prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
       const handle = await prepareTaskOnNode({
-        env: this.nodeEnv,
-        wasm: this.wasmOf(execution),
+        env: this.env,
+        wasm: this.wasmOf(held),
         params,
         holder: ingress,
-        durableObjectId: this.nodeState.id.toString(),
+        durableObjectId: this.ctx.id.toString(),
         waitUntil: (promise) => this.persist(execution.id, promise),
         background: this.background,
         hooks: {
           onActivity: this.progress(execution, params.heartbeatMs),
           onFailure: (error) => this.noteFailure(execution, error),
-          ownsSession: () => this.owns(execution.id),
         },
       });
       // Edges that arrived before this reducer was ready are waiting on its session.
@@ -480,11 +468,11 @@ export class WcolNode extends DurableObject {
     }
   }
 
-  async completeScan(params: HashSessionParams) {
+  async completeScan(params: CompleteScanParams) {
     return this.withSession(params, (ingress) => completeScanOnNode(ingress, params));
   }
 
-  async sealInputs(params: HashSessionParams) {
+  async sealInputs(params: AttemptGraph) {
     // Once every port has reached EOF the reducer finishes and releases before
     // the coordinator's seal arrives. Its result or failure is on the body
     // stream, so a late seal for that same graph has nothing left to do.
@@ -497,8 +485,8 @@ export class WcolNode extends DurableObject {
     return { colo: await coloOnce(), runtime: "node" };
   }
 
-  async abortAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined> {
-    noteAborted(this.aborted, params.jobId, params.executionAttempt);
+  async abortAttempt(params: JobAttempt & { error?: string }): Promise<ErrorReceipt | undefined> {
+    if (!attemptSuperseded(this.aborted, null, params)) this.aborted = { jobId: params.jobId, executionAttempt: params.executionAttempt };
     // Edges and claims waiting for this attempt fail now instead of at their timeout.
     this.stateChanged();
     const { hold } = this;
@@ -506,60 +494,43 @@ export class WcolNode extends DurableObject {
       if (!sameNodeAttempt(hold.execution, params)) return undefined;
       abortAttemptOnNode(hold.ingress, params);
       this.releaseOwned(hold.execution.id, "abortAttempt");
-    } else if (this.residentKMeans) await this.nodeState.storage.setAlarm(this.residentKMeans.expiresAt).catch(() => undefined);
-    else await this.disarm();
-    if (this.residentKMeans && residentOfAttempt(this.residentKMeans, params)) {
-      await this.dropResidentKMeans();
-      if (!this.execution && !this.residentKMeans) await this.disarm();
-    }
+    } else await this.rearm().catch(() => undefined);
+    if (this.residentKMeans && residentOfAttempt(this.residentKMeans, params)) await this.endResidentKMeans();
     return this.failure;
   }
 
+  /** What the alarm was due for has run out, unless it was renewed: the lease of a held node, or an idle one's session. */
   async alarm(): Promise<void> {
     const { hold } = this;
-    if (hold.kind !== "held") {
-      if (this.residentKMeans && Date.now() < this.residentKMeans.expiresAt) {
-        await this.nodeState.storage.setAlarm(this.residentKMeans.expiresAt);
-        return;
-      }
-      await this.dropResidentKMeans();
-      if (!this.execution && !this.residentKMeans) await this.disarm();
-      return;
-    }
-    const { execution } = hold;
-    if (!nodeLeaseExpired(execution)) {
-      await this.nodeState.storage.setAlarm(execution.expiresAt);
-      return;
-    }
-    abortAttemptOnNode(hold.ingress, {
+    const due = alarmDue(hold, this.residentKMeans);
+    if (due === null || Date.now() < due) return this.rearm();
+    if (hold.kind !== "held") return this.endResidentKMeans();
+    const { execution, ingress } = hold;
+    abortAttemptOnNode(ingress, {
       jobId: execution.jobId,
       executionAttempt: execution.executionAttempt,
       error: "hash attempt lease expired",
     });
     this.releaseOwned(execution.id, "lease expired");
-    if (this.residentKMeans && residentOfAttempt(this.residentKMeans, execution)) {
-      await this.dropResidentKMeans();
-      if (!this.execution && !this.residentKMeans) await this.disarm();
-    }
+    if (this.residentKMeans && residentOfAttempt(this.residentKMeans, execution)) await this.endResidentKMeans();
   }
 
   /** Drop this object's SQLite database and alarm. One write, not a per-row delete. */
   async purgeStorage(): Promise<{ ok: true; tablesBefore: number }> {
     let tablesBefore = -1;
     try {
-      tablesBefore = [...this.nodeState.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'")].length;
+      tablesBefore = [...this.ctx.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table'")].length;
     } catch {
       tablesBefore = -2;
     }
     await this.disarm();
-    await this.nodeState.storage.deleteAll();
+    await this.ctx.storage.deleteAll();
     // The task that holds the node stops, and what waits for the node is let in: only now, as
     // the delete takes the object's alarm, and a claim let in before it would lose its own.
     if (this.hold.kind === "held") this.releaseOwned(this.hold.execution.id, "storage purged");
     // After the release: a K-means load that ended meanwhile kept its session, whose alarm
     // the delete took. The release of a node with a session sets that alarm, so it goes too.
-    await this.dropResidentKMeans();
-    if (!this.execution && !this.residentKMeans) await this.disarm();
+    await this.endResidentKMeans();
     return { ok: true, tablesBefore };
   }
 }

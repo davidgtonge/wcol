@@ -85,5 +85,3 @@ renamed_classes = [{ from = "WcolReducerContainer", to = "WcolReducer" }]
 [vars]
 # New coordinators and nodes are created in the data bucket's region (wcol-hits-exports: EEUR).
 WCOL_DO_LOCATION_HINT = "eeur"
-# Set on deploy (`scripts/deploy-worker.ts`); nodes reload their Wasm when it changes.
-WCOL_NODE_WASM_BUILD = "dev"

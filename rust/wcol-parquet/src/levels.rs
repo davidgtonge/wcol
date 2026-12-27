@@ -235,15 +235,51 @@ impl Hybrid {
     }
 
     /// Unpack up to `out.len()` of the run's `left` values, from group `group` past its first
-    /// `skip`, a whole group at a time. Returns how many were written.
+    /// `skip`. Returns how many were written.
     fn unpack(&self, input: &[u8], group: usize, left: usize, skip: u8, out: &mut [u32]) -> usize {
         let n = left.min(out.len());
         let (out, skip) = (&mut out[..n], usize::from(skip));
         // A hybrid value has at most 32 bits.
         let put = |v| v as u32;
-        by_width!(32, usize::from(self.width), W => unpack::<W, u32>(input, group, skip, out, put));
+        by_width!(32, usize::from(self.width), W => {
+            // What is left of a group begun, then whole groups, then the rest.
+            let (head, out) = out.split_at_mut(((8 - skip) % 8).min(n));
+            unpack::<W, u32>(input, group, skip, head, put);
+            let group = group + usize::from(skip > 0) * W;
+            let whole = unpack_groups::<W>(&input[group.min(input.len())..], out);
+            unpack::<W, u32>(input, group + whole * W, 0, &mut out[whole * 8..], put);
+        });
         n
     }
+}
+
+/// Unpack whole groups of 8 values of `W` bits from the start of `input` into `out`, as many as
+/// `out` has room for and `input` has the words of, returning how many. Up to 16 bits, half a
+/// group's values are in one word, which is read once for them; wider ones are left.
+#[inline(always)]
+fn unpack_groups<const W: usize>(input: &[u8], out: &mut [u32]) -> usize {
+    if W == 0 || W > 16 {
+        return 0;
+    }
+    let mask = (1u32 << W) - 1;
+    let (groups, _) = out.as_chunks_mut::<8>();
+    // The word of a group's second half starts at its byte `W / 2`, in its middle if `W` is odd.
+    let windows = input.windows(W / 2 + 8).step_by(W);
+    let mut done = 0;
+    for (group, window) in groups.iter_mut().zip(windows) {
+        let word = |at: usize| {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(&window[at..at + 8]);
+            u64::from_le_bytes(bytes)
+        };
+        let (first, second) = (word(0), word(W / 2) >> (W * 4 % 8));
+        for i in 0..4 {
+            group[i] = (first >> (i * W)) as u32 & mask;
+            group[i + 4] = (second >> (i * W)) as u32 & mask;
+        }
+        done += 1;
+    }
+    done
 }
 
 fn next_repeat(value: u32, left: usize) -> Run {

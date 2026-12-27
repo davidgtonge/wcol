@@ -6,9 +6,11 @@
     reason = "each test crate that includes this module uses part of it"
 )]
 
+#[path = "../../../wcol-plan/tests/common/plans.rs"]
+mod plans;
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use std::time::Duration;
 
@@ -21,94 +23,12 @@ use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{HostAnswer, RunParts, SPILL_OP_GROW};
 use wcol_host::run_native::{run_native, Executor, Order, Source, Threads};
-use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job::{source_type, PlannerHints};
-use wcol_plan::plan::job_plan::{job_sources, plan_next, JobPlan, JsonGraph, PlanRequest, Stage};
-use wcol_plan::plan::{ExecutionPlan, TableFile};
+use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, PlanRequest, Stage};
+use wcol_plan::plan::ExecutionPlan;
 
-/// The rows of a scan's batch, as jobs read them unless a test says otherwise.
-pub const BATCH_ROWS: u32 = 1024;
-
-pub fn fixture_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures")
-        .join(name)
-}
-
-pub fn hits_subset_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet")
-}
-
-/// The footer bytes of a whole Parquet file (`... footer len PAR1`).
-pub fn footer_bytes(file: &[u8]) -> &[u8] {
-    let n = file.len();
-    let len = u32::from_le_bytes(file[n - 8..n - 4].try_into().unwrap()) as usize;
-    &file[n - 8 - len..n - 8]
-}
-
-pub fn footer(file: &[u8]) -> Arc<Plan> {
-    Arc::new(plan_footer(footer_bytes(file), file.len() as u64).unwrap())
-}
-
-/// `body` planned for the native host, whose edges between slots move between threads.
-pub fn for_native(body: &str) -> String {
-    let mut job: serde_json::Value = serde_json::from_str(body).expect("a JSON job body");
-    job["host"] = "native".into();
-    job.to_string()
-}
-
-/// `body`'s request over `files` for the native host, one file per source, on at most `nodes`
-/// scans of `batch_rows` rows.
-pub fn request(
-    body: &str,
-    files: &[&[u8]],
-    nodes: u32,
-    batch_rows: u32,
-) -> WcolResult<PlanRequest> {
-    let (job, sources) = job_sources(&for_native(body))?;
-    assert_eq!(sources.len(), files.len());
-    let files = files.iter().map(|file| TableFile::Parquet(footer(file)));
-    Ok(PlanRequest {
-        max_nodes: nodes,
-        batch_rows,
-        job,
-        files: files.collect(),
-        iceberg: Vec::new(),
-        append: None,
-        min_bytes_per_node: None,
-        hash_reducers: None,
-    })
-}
-
-/// The first graph of `body`'s [`request`].
-pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolResult<JobPlan> {
-    plan_next(&request(body, files, nodes, batch_rows)?, &[])
-}
-
-pub fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
-    plan(body, files, nodes, BATCH_ROWS).unwrap_or_else(|err| panic!("{body}: {err}"))
-}
-
-/// The JSON job body for `sql` over table `t`, with `hints` (`,"name":value...`).
-pub fn json_body(sql: &str, hints: &str) -> String {
-    format!(
-        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
-    )
-}
-
-/// The JSON job body for `sql` over table `t`, its answer at most `row_cap` rows. Past the cap,
-/// an answer without ORDER BY may print any of its rows.
-pub fn capped_json_body(sql: &str, row_cap: u32) -> String {
-    format!(
-        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json","rowCap":{row_cap}}}}}"#
-    )
-}
-
-/// The JSON job for `sql` over `file` (table `t`), with `hints` (`,"name":value...`).
-pub fn json_job(file: &[u8], sql: &str, nodes: u32, hints: &str) -> JobPlan {
-    job(&json_body(sql, hints), &[file], nodes)
-}
+pub use plans::*;
 
 /// The last graph of the JSON job for `sql` over `file` (table `t`), with `hints`: each step
 /// before it runs on `executor`, and the next is planned from the rows its root printed.
@@ -162,7 +82,10 @@ pub fn native_answer(file: &[u8], plan: &JobPlan, executor: impl Into<Executor>)
     };
     match exec {
         ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap).unwrap(),
-        exec => result_json(exec, columns, &native(file, exec, executor)[0], *row_cap).unwrap(),
+        exec => {
+            let root = native(file, exec, executor).remove(0);
+            result_json(exec, columns, root, *row_cap).unwrap()
+        }
     }
 }
 

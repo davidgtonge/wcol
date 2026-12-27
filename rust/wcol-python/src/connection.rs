@@ -64,11 +64,10 @@ impl Connection {
     fn export(&self, py: Python<'_>, sql: String, to: PathBuf) -> PyResult<(u64, u64, usize)> {
         let _turn = self.turn(py)?;
         let stop = AtomicBool::new(false);
-        let target = Target::named(to);
         let exported = self.run(py, sql, &stop, |query, threads| {
-            let begin = || Unfinished::begin(target.clone(), &Progress::default());
+            let begin = |target| Unfinished::begin(target, &Progress::default());
             let on = Executor::Threads(threads);
-            Ok(query.export(&target, &Options::default(), on, &stop, begin)?)
+            Ok(query.export(Target::named(to), &Options::default(), on, &stop, begin)?)
         })?;
         let Written { rows, bytes, files } = exported.written;
         Ok((rows, bytes, files))

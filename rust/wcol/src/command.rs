@@ -73,7 +73,9 @@ fn answer(
             (tasks, String::new())
         }
         Some((target, options)) => {
-            let ran = query.export(target, options, executor, &NEVER, || begin(target, export))?;
+            let ran = query.export(target.clone(), options, executor, &NEVER, |target| {
+                begin(target, export)
+            })?;
             let wrote = ran.written;
             let s = if wrote.files == 1 { "" } else { "s" };
             let wrote = format!(

@@ -332,7 +332,7 @@ fn json_row_cap_keeps_one_extra_row_and_respects_sql_limit() {
     assert_eq!(root_limit_fetch(&exec), 3, "cap 2 asks the root for 3 rows");
     let (_, out) = run_graph(&file, &exec);
     assert_eq!(
-        result_json(&exec, &columns, &out[0], row_cap).unwrap(),
+        result_json(&exec, &columns, out[0].clone(), row_cap).unwrap(),
         r#"{"columns":["d","c"],"rows":[[0,188],[1,188]],"truncated":true}"#
     );
 
@@ -354,7 +354,7 @@ fn json_row_cap_keeps_one_extra_row_and_respects_sql_limit() {
         .iter()
         .any(|step| matches!(step, CoordinatorStep::Limit { .. })));
     let (_, out) = run_graph(&file, &exec);
-    let all = result_json(&exec, &columns, &out[0], row_cap).unwrap();
+    let all = result_json(&exec, &columns, out[0].clone(), row_cap).unwrap();
     assert!(all.starts_with(r#"{"columns":["d","c"],"rows":[[0,188],[1,188],["#));
     assert!(!all.contains("truncated"));
 
@@ -388,7 +388,7 @@ fn json_job_caps_rows() {
     assert_eq!(row_cap, 2);
     let (_, out) = run_graph(&file, &exec);
     assert_eq!(
-        result_json(&exec, &columns, &out[0], row_cap).unwrap(),
+        result_json(&exec, &columns, out[0].clone(), row_cap).unwrap(),
         r#"{"columns":["d","c"],"rows":[[0,188],[1,188]],"truncated":true}"#
     );
 }
@@ -466,7 +466,7 @@ fn scan_export_writes_one_part_per_node() {
         };
         let json = match exec {
             ExecutionPlan::Footer(rows) => rows_json(&columns, &rows, 0).unwrap(),
-            exec => result_json(&exec, &columns, &run_graph(bytes, &exec).1[0], 0).unwrap(),
+            exec => result_json(&exec, &columns, run_graph(bytes, &exec).1[0].clone(), 0).unwrap(),
         };
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         (
@@ -1626,7 +1626,7 @@ fn run_native_writes_the_same_rows_on_every_executor() {
             let root = exec.clone();
             let same: Same = Box::new(move |out| {
                 json_rows(
-                    &result_json(&root, &columns, &out[0], row_cap).unwrap(),
+                    &result_json(&root, &columns, out[0].clone(), row_cap).unwrap(),
                     !ordered,
                 )
             });
@@ -1953,7 +1953,7 @@ fn late_answer(
         panic!("{body}: a read-back is the job's last graph");
     };
     assert_reads_back(&exec, body);
-    result_json(&exec, &columns, &run(&exec), row_cap).unwrap()
+    result_json(&exec, &columns, run(&exec), row_cap).unwrap()
 }
 
 /// The job's batches: a late read's pick scans read these, its read-back scans
@@ -2296,7 +2296,7 @@ fn clickbench_aggregates_finish_within_their_floors() {
                 |_| Vec::new(),
             )
             .unwrap_or_else(|err| panic!("{label} within {budget} bytes: {err}"));
-            let answer = result_json(&exec, &columns, &run.sinks[0].out, row_cap).unwrap();
+            let answer = result_json(&exec, &columns, run.sinks[0].out.clone(), row_cap).unwrap();
             (answer, run.spilled_bytes)
         };
         let ((expected, _), (answer, spill)) = (run(u64::MAX), run(floors));
@@ -2393,7 +2393,7 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
                 panic!("one root");
             };
             assert_eq!(
-                result_json(&exec, &columns, &root.out, row_cap).unwrap(),
+                result_json(&exec, &columns, root.out.clone(), row_cap).unwrap(),
                 expected,
                 "{hints}, {order:?}"
             );
@@ -2608,7 +2608,7 @@ fn group_long_key(
     let run = run_native(&exec, &[Source::Memory(&file)], executor, u64::MAX, |_| {
         Vec::new()
     })?;
-    let json = result_json(&exec, &columns, &run.sinks[0].out, row_cap).unwrap();
+    let json = result_json(&exec, &columns, run.sinks[0].out.clone(), row_cap).unwrap();
     let answer: serde_json::Value = serde_json::from_str(&json).unwrap();
     let mut groups: Vec<(usize, u64)> = answer["rows"]
         .as_array()
@@ -2719,7 +2719,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
             let threads = Threads::new(nodes as usize);
             let sources = [Source::Memory(&file)];
             let ran = run_native(exec, &sources, threads, mib << 20, |_| Vec::new())?;
-            let answer = result_json(exec, columns, &ran.sinks[0].out, *row_cap).unwrap();
+            let answer = result_json(exec, columns, ran.sinks[0].out.clone(), *row_cap).unwrap();
             Ok((json_rows(&answer, false), ran.memory))
         };
         // The least memory whose plan opens gives its scans less room than their pages need.
@@ -3530,7 +3530,7 @@ fn run_native_grows_each_table_to_its_share_and_spills_past_it() {
             let [root] = run.sinks.as_slice() else {
                 panic!("one root");
             };
-            let json = result_json(&exec, &columns, &root.out, row_cap).unwrap();
+            let json = result_json(&exec, &columns, root.out.clone(), row_cap).unwrap();
             assert_eq!(json, expected, "{executor:?}, a budget of {budget}");
             let reserved = check_budget(&exec, executor, budget).unwrap();
             assert_eq!(run.memory.floors + run.memory.host, reserved);
@@ -3622,7 +3622,7 @@ fn run_native_reads_long_spill_runs_back() {
             panic!("one root");
         };
         assert_eq!(
-            result_json(&exec, &columns, &root.out, row_cap).unwrap(),
+            result_json(&exec, &columns, root.out.clone(), row_cap).unwrap(),
             expected,
             "{order:?}"
         );
@@ -3840,7 +3840,7 @@ fn a_dictionary_past_its_likely_room_grows_by_a_grant() {
                 })
             };
             let ran = run(u64::MAX).unwrap_or_else(|err| panic!("{sql} {executor:?}: {err}"));
-            let answer = result_json(&exec, &columns, &ran.sinks[0].out, row_cap).unwrap();
+            let answer = result_json(&exec, &columns, ran.sinks[0].out.clone(), row_cap).unwrap();
             assert_eq!(json_rows(&answer, true), expected, "{sql} {executor:?}");
             assert!(
                 ran.memory.grants > 0,

@@ -102,6 +102,21 @@ impl GraphRun {
             sinks => Err(format!("{} sinks where the root's rows are one", sinks.len()).into()),
         }
     }
+
+    /// As [`Self::root`], for the caller to keep: the sink goes with its rows, so that the run is
+    /// not taken for one that printed none.
+    fn take_root(&mut self) -> WcolResult<Vec<u8>> {
+        match (self.run.sinks.pop(), self.run.sinks.as_slice()) {
+            (
+                Some(SinkOutput {
+                    out: Out::Rows(rows),
+                    ..
+                }),
+                [],
+            ) => Ok(rows),
+            _ => Err("a graph whose sinks are not its root's rows alone".into()),
+        }
+    }
 }
 
 /// Where a sink writes: rows into memory, for the host to read, or a table step's Parquet into
@@ -179,15 +194,15 @@ fn table_graph(exec: &ExecutionPlan) -> Option<&ExecutionGraph> {
 }
 
 /// A job's answer, as the JSON a caller gets, and the graphs run for it in order: none for an
-/// answer from the footer, its steps' before its last.
+/// answer from the footer, its steps' before its last, whose sink the answer was taken from.
 pub struct JobRun {
     pub json: String,
     pub graphs: Vec<GraphRun>,
 }
 
 impl JobRun {
-    /// Memory that holds the answer, whole: its rows as each graph's root wrote them, and their
-    /// JSON. It is the caller's, in no reservation.
+    /// Memory that holds the answer, whole, and the rows its steps' roots wrote. It is the
+    /// caller's, in no reservation.
     pub fn answer_bytes(&self) -> u64 {
         let sinks = self.graphs.iter().flat_map(|graph| &graph.run.sinks);
         let rows = sinks.map(|sink| match &sink.out {
@@ -298,8 +313,8 @@ pub fn run_job_on(
     let json = match exec {
         ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap)?,
         ExecutionPlan::Graph(_) => {
-            let graph = run_graph(exec, &mut tables)?;
-            let json = result_json(exec, columns, graph.root()?, *row_cap)?;
+            let mut graph = run_graph(exec, &mut tables)?;
+            let json = result_json(exec, columns, graph.take_root()?, *row_cap)?;
             graphs.push(graph);
             json
         }

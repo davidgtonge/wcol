@@ -162,7 +162,10 @@ pub fn native_answer(file: &[u8], plan: &JobPlan, executor: impl Into<Executor>)
     };
     match exec {
         ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap).unwrap(),
-        exec => result_json(exec, columns, &native(file, exec, executor)[0], *row_cap).unwrap(),
+        exec => {
+            let root = native(file, exec, executor).remove(0);
+            result_json(exec, columns, root, *row_cap).unwrap()
+        }
     }
 }
 

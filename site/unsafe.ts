@@ -79,11 +79,6 @@ const USES: readonly Use[] = [
     files: ["wcol/src/arrow_c.rs", "wcol/src/arrow_c/reader.rs", "wcol/src/arrow_c/table.rs", "wcol/src/arrow_c/writer.rs", "wcol-arrow/src/lib.rs"],
   },
   {
-    what: "Temporary files",
-    why: "Lends a block of memory to another thread while it is written or read",
-    files: ["wcol-host/src/run_native/spill.rs"],
-  },
-  {
     what: "Buffers that start as zeros",
     why: "Takes zeroed memory from the system, rather than writing the zeros",
     files: ["wcol-parquet/src/alloc.rs"],

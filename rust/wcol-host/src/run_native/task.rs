@@ -494,9 +494,10 @@ impl<W: Write> Task<W> {
     /// An error, a bug, if the task, whose session has finished, is not: its end would leave
     /// a spill op with no task to answer, or a consumer waiting. A session finishes only once it
     /// has nothing out and all it sends is in its ports, which the same round then moves.
-    /// [`Sizes::run_parts`] is part of why: each write is a whole part, so it is done only when its put is. Given equal
-    /// parts, a write is done with its bytes still held for a later put: show this again before
-    /// that. Reads are the exception: some may be out, and land late ([`Self::end`]).
+    /// [`Sizes::run_parts`] is part of why: each write is a whole part, so it is done only when
+    /// its put is. Given equal parts, a write is done with its bytes still held for a later put:
+    /// show this again before that. Reads are the exception: some may be out, and land late
+    /// ([`Self::end`]).
     fn check_done(&self) -> Result<(), NativeError> {
         let sunk = self.sink.is_none() || self.session.output_done(0) == 1;
         let sent = self.outs.iter().all(|out| out.stream == Stream::Ended);

@@ -16,3 +16,11 @@ rustflags = ["-C", "target-cpu=x86-64-v3"]
 # runs without Visual C++'s redistributable.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+crt-static"]
+
+# mimalloc starts as a program or package loads, before a package can look at the CPU and say that
+# it is too old. So its C must run on any x86-64 CPU, but its build script takes the above to mean
+# that it may use AVX2. These flags come after the script's own. `-mno-sse3` takes away all that
+# `-mavx2` turned on: `-mno-avx` would leave SSE3 to SSE4.2, and CI's old CPU has those.
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64 -mno-sse3"
+CXXFLAGS_x86_64_pc_windows_msvc = "/arch:SSE2"

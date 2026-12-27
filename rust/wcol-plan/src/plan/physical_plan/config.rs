@@ -273,10 +273,10 @@ impl PhysicalPlannerConfig {
     }
 }
 
-/// The floor a host reserves for a finaliser that writes its partition's groups as a Parquet
-/// shard, streamed from one reducer ([`wcol_exec::tasks::finalise::task_bytes`]): its sink holds
-/// up to a row group's worth of rows, whatever the groups.
-fn shard_bytes() -> u64 {
+/// The floor a host reserves for a finaliser that writes its partition's groups, or a range
+/// worker its rows, as a Parquet shard ([`wcol_exec::tasks::finalise::task_bytes`]): its sink
+/// holds up to a row group's worth of rows, however many come.
+pub(super) fn shard_bytes() -> u64 {
     use wcol_exec::tasks::finalise::coordinator::{FinaliseSink, TailProgram};
     use wcol_exec::tasks::finalise::{task_bytes, FinaliseInput, FinaliseProgram, Groups};
     let shard = FinaliseProgram {

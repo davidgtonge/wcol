@@ -68,20 +68,19 @@ pub(crate) fn fold(
     if let Some(w) = table::fold_widen(t, s) {
         return Ok(Some(Short::Wide(w)));
     }
-    let grouped = table::group_pairs(t, s, order);
-    if grouped.groups() == 1 {
+    let groups = table::group_pairs(t, s, order);
+    if groups == 1 {
         return fold_into(s, t, folded, &mut scratch.record).map(|()| None);
     }
-    let Some(grouped) = table::fold_room(t, s, grouped, &mut scratch.record) else {
+    if table::fold_room(t, s, order, groups, &mut scratch.record).is_some() {
         return Ok(Some(Short::Of(Part::Sketches)));
-    };
+    }
     let staging = (staged, &mut scratch.ids[..], &mut scratch.sink);
-    table::fold_pairs(t, s, grouped, s.output().packing(), staging).map_err(
-        |error| match error {
-            FoldError::Aggregate(error) => Error::Aggregate(error),
-            FoldError::NoRoom => Error::Internal("a fold stopped short of the room it checked"),
-        },
-    )?;
+    let order = (&mut order[..], groups);
+    table::fold_pairs(t, s, order, s.output().packing(), staging).map_err(|error| match error {
+        FoldError::Aggregate(error) => Error::Aggregate(error),
+        FoldError::NoRoom => Error::Internal("a fold stopped short of the room it checked"),
+    })?;
     Ok(None)
 }
 
@@ -95,7 +94,7 @@ pub(crate) fn fold_one(
     row: &mut [u64],
 ) -> Result<(), Error> {
     let (t, order) = resident.parts()?;
-    if table::group_pairs(t, s, order).groups() != 1 {
+    if table::group_pairs(t, s, order) != 1 {
         return Err(Error::Internal("pairs split by their hash hold two groups"));
     }
     fold_into(s, t, folded, row)

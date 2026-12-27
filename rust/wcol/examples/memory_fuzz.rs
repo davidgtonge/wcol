@@ -34,7 +34,7 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use wcol::native_job::{json_job, plan, run_job, NativeTable, Out};
+use wcol::native_job::{json_job, plan, run_job, NativeTable, Out, Runner};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_host::alloc_track;
 use wcol_host::run_native::{Executor, Order, Source, Threads};
@@ -275,9 +275,14 @@ fn answer(file: &[u8], footer: &Arc<Plan>, sql: &str, set_up: SetUp) -> WcolResu
         hash_reducers: None,
     };
     let job = plan(&request)?;
+    let sources = [Source::Memory(file)];
+    let on = Runner {
+        memory: budget.unwrap_or(u64::MAX),
+        ..Runner::new(&sources, executor)
+    };
     alloc_track::reset_peak();
     let before = alloc_track::snapshot().live_bytes;
-    let ran = run_job(&[Source::Memory(file)], &request, &job, executor, budget)?;
+    let ran = run_job(&on, &request, &job)?;
     let held = alloc_track::snapshot().peak_bytes.saturating_sub(before) as u64;
     let runs = || ran.graphs.iter().map(|graph| &graph.run);
     let sinks = runs().flat_map(|run| &run.sinks);

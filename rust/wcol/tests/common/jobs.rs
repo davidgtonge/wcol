@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use std::time::Duration;
 
-use wcol::native_job::{self, run_job, NativeTable};
+use wcol::native_job::{self, run_job, NativeTable, Runner};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::stream_pool::{
     PoolPorts, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_SPILL_EXEC,
@@ -268,7 +268,11 @@ pub fn staged_tables_answer<'a>(
     };
     let job = native_job::plan(&request).map_err(planning)?;
     let sources: Vec<_> = files.iter().map(Source::File).collect();
-    let ran = run_job(&sources, &request, &job, run.executor, run.budget);
+    let on = Runner {
+        memory: run.budget.unwrap_or(u64::MAX),
+        ..Runner::new(&sources, run.executor)
+    };
+    let ran = run_job(&on, &request, &job);
     Ok(ran.map_err(|err| (Failed::Running, err))?.json)
 }
 

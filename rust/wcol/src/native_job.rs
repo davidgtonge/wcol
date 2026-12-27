@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use compact_parquet_thrift::parquet::scan_footer;
@@ -29,7 +30,74 @@ use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, ParquetGraph, Pla
 use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TableFile, TaskProgram};
 
 use wcol_host::file_at::{read_exact_at, storage_failed, temp_file, write_next};
-use wcol_host::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
+use wcol_host::run_native::{
+    run_native, run_until_stopped, Executor, NativeRun, SinkOutput, Source,
+};
+
+/// The stop of a run that nothing ends early.
+pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
+
+/// What a job's graphs, its steps' and its last, run over, on and within.
+#[derive(Clone, Copy)]
+pub struct Runner<'a> {
+    pub sources: &'a [Source<'a>],
+    pub executor: Executor,
+    /// The bytes each graph runs within, `u64::MAX` for no limit: one whose tasks' floors exceed
+    /// them is refused before it opens.
+    pub memory: u64,
+    /// Once it is set, from any thread, a job on [`Executor::Threads`] ends with an error.
+    pub stop: &'a AtomicBool,
+}
+
+impl<'a> Runner<'a> {
+    /// Without a limit of memory, and which nothing stops.
+    pub fn new(sources: &'a [Source<'a>], executor: Executor) -> Self {
+        Self {
+            sources,
+            executor,
+            memory: u64::MAX,
+            stop: &NEVER,
+        }
+    }
+
+    /// Run `exec`, a graph of a job whose steps wrote `tables`, each sink writing to `sink` of its
+    /// task's id.
+    pub(crate) fn run<W: Write + Send>(
+        &self,
+        exec: &ExecutionPlan,
+        tables: &StepTables,
+        sink: impl FnMut(u32) -> W,
+    ) -> WcolResult<NativeRun<W>> {
+        let written = tables.files.iter().map(Source::File);
+        let sources: Vec<Source> = self.sources.iter().copied().chain(written).collect();
+        let Self { memory, stop, .. } = *self;
+        let ran = match self.executor {
+            Executor::Threads(threads) => {
+                run_until_stopped(exec, &sources, threads, memory, stop, sink)
+            }
+            Executor::Single(order) => run_native(exec, &sources, order, memory, sink),
+        };
+        Ok(ran?)
+    }
+
+    /// Run `exec`, a step's graph or the one a JSON job ends with, each task's run beside its kind.
+    pub(crate) fn run_graph(
+        &self,
+        exec: &ExecutionPlan,
+        tables: &mut StepTables,
+    ) -> WcolResult<GraphRun> {
+        let ExecutionPlan::Graph(graph) = exec else {
+            return Err("a footer answer has no graph".into());
+        };
+        let outs = tables.outs(exec)?;
+        Ok(GraphRun {
+            kinds: (graph.tasks.iter())
+                .map(|task| task_kind(&task.program))
+                .collect(),
+            run: self.run(exec, tables, outs)?,
+        })
+    }
+}
 
 /// One graph's run: each task's kind, in plan order, beside what `run_native` measured. A JSON
 /// job's root writes into memory, as its answer is decoded whole; a table step's tasks write
@@ -83,14 +151,9 @@ pub struct StepTables {
 }
 
 impl StepTables {
-    /// The tables' files as sources, after the job's own.
-    pub(crate) fn sources(&self) -> impl Iterator<Item = Source<'_>> {
-        self.files.iter().map(Source::File)
-    }
-
     /// Where each sink of `exec` writes, by task id: for a table step a new file each, kept
     /// here, else memory.
-    pub(crate) fn outs(&mut self, exec: &ExecutionPlan) -> WcolResult<impl FnMut(u32) -> Out> {
+    fn outs(&mut self, exec: &ExecutionPlan) -> WcolResult<impl FnMut(u32) -> Out> {
         let mut files = Vec::new();
         if let Some(graph) = table_graph(exec) {
             for task in graph.sinks() {
@@ -303,19 +366,10 @@ pub fn plan(request: &PlanRequest) -> WcolResult<JobPlan> {
     plan_next(request, &[])
 }
 
-/// Run `job`, which `request` planned, over `sources` on `executor`, each graph within `budget`
-/// (none: no limit), and refused before it opens if its tasks' floors exceed it. A failure
-/// keeps its class ([`wcol_host::run_native::NativeError::class`]).
-pub fn run_job(
-    sources: &[Source],
-    request: &PlanRequest,
-    job: &JobPlan,
-    executor: Executor,
-    budget: Option<u64>,
-) -> WcolResult<JobRun> {
-    run_job_on(request, job, |exec, tables| {
-        run_graph(sources, exec, executor, budget, tables)
-    })
+/// Run `job`, which `request` planned, and print its last graph's rows. A failure keeps its class
+/// ([`wcol_host::run_native::NativeError::class`]).
+pub fn run_job(on: &Runner, request: &PlanRequest, job: &JobPlan) -> WcolResult<JobRun> {
+    run_job_on(request, job, |exec, tables| on.run_graph(exec, tables))
 }
 
 /// Run `job`, which `request` planned, each of its graphs through `run_graph`, given the tables
@@ -393,32 +447,6 @@ pub(crate) fn run_steps(
         tables,
         graphs,
         last,
-    })
-}
-
-pub(crate) fn run_graph(
-    sources: &[Source],
-    exec: &ExecutionPlan,
-    executor: Executor,
-    budget: Option<u64>,
-    tables: &mut StepTables,
-) -> WcolResult<GraphRun> {
-    let budget = budget.unwrap_or(u64::MAX);
-    let outs = tables.outs(exec)?;
-    let sources: Vec<Source> = sources.iter().copied().chain(tables.sources()).collect();
-    graph_run(exec, run_native(exec, &sources, executor, budget, outs)?)
-}
-
-/// `exec`'s `run`, each task beside its kind.
-pub(crate) fn graph_run(exec: &ExecutionPlan, run: NativeRun<Out>) -> WcolResult<GraphRun> {
-    let ExecutionPlan::Graph(graph) = exec else {
-        return Err("a footer answer has no graph".into());
-    };
-    Ok(GraphRun {
-        kinds: (graph.tasks.iter())
-            .map(|task| task_kind(&task.program))
-            .collect(),
-        run,
     })
 }
 

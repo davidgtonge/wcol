@@ -18,7 +18,7 @@ use jobs::{
 use wcol::export::{
     parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Written,
 };
-use wcol::native_job::{footer, plan, table_file, NativeTable};
+use wcol::native_job::{footer, plan, table_file, NativeTable, Runner};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::run_native::{Executor, Order, Source, Threads};
@@ -116,7 +116,11 @@ fn export(
     let job = plan(&request)?;
     let to = Unfinished::begin(target, &Progress::default())?;
     let sources = [Source::File(&file)];
-    run_export(&sources, &request, &job, executor, Some(budget), to)
+    let on = Runner {
+        memory: budget,
+        ..Runner::new(&sources, executor)
+    };
+    run_export(&on, &request, &job, to)
 }
 
 /// The rows of `sql` over the export at `path`, one file after another, as JSON arrays.
@@ -279,15 +283,12 @@ fn window_rows_have_several_writers() {
         };
         let job = plan(&request).unwrap();
         let to = Unfinished::begin(target, &Progress::default()).unwrap();
-        run_export(
-            &[Source::File(&file)],
-            &request,
-            &job,
-            threads(),
-            Some(BUDGET),
-            to,
-        )
-        .unwrap();
+        let sources = [Source::File(&file)];
+        let on = Runner {
+            memory: BUDGET,
+            ..Runner::new(&sources, threads())
+        };
+        run_export(&on, &request, &job, to).unwrap();
         let mut rows = read_back(path, "SELECT * FROM t");
         rows.sort_unstable();
         (rows, files(path).len())
@@ -560,7 +561,8 @@ fn export_after(name: &str, meanwhile: impl FnOnce(&Path, &Progress)) -> (Folder
     let to = Unfinished::begin(target, &progress).unwrap();
     meanwhile(&path, &progress);
     let sources = [Source::File(&source)];
-    let why = run_export(&sources, &request, &job, threads(), None, to).unwrap_err();
+    let on = Runner::new(&sources, threads());
+    let why = run_export(&on, &request, &job, to).unwrap_err();
     (folder, why)
 }
 
@@ -1149,7 +1151,11 @@ fn export_tables(
     let job = plan(&request)?;
     let to = Unfinished::begin(target, &Progress::default())?;
     let sources: Vec<_> = files.iter().map(Source::File).collect();
-    run_export(&sources, &request, &job, threads(), Some(BUDGET), to)
+    let on = Runner {
+        memory: BUDGET,
+        ..Runner::new(&sources, threads())
+    };
+    run_export(&on, &request, &job, to)
 }
 
 /// A window SUM is typed by its column in the scans' catalog, whatever the scans read: a file

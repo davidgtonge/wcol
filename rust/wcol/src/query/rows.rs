@@ -104,9 +104,12 @@ impl Query {
             let answer = Reader {
                 batch_bytes: batch_bytes as usize,
                 to: begin(named(&last.columns, &types), sinks as usize)?,
-                ids: last.columns.iter().map(|column| column.column).collect(),
-                types: (types.into_iter().zip(&last.columns))
-                    .map(|(ty, column)| (ty, column.print))
+                columns: (types.into_iter().zip(&last.columns))
+                    .map(|(ty, column)| Made {
+                        id: column.column,
+                        ty,
+                        print: column.print,
+                    })
                     .collect(),
             };
             let rows = || Rows {
@@ -158,10 +161,17 @@ struct Reader<To> {
     /// The most bytes of a batch, unless one frame has more.
     batch_bytes: usize,
     to: To,
-    /// The answer's columns, by the ids their rows carry. One may be there twice.
-    ids: Vec<u32>,
-    /// The type of each, and how its plan prints it.
-    types: Vec<(ResultType, Print)>,
+    /// The answer's columns. One of the rows' may be there twice.
+    columns: Vec<Made>,
+}
+
+/// How a column of the answer is made of its rows.
+struct Made {
+    /// The id its rows carry.
+    id: u32,
+    ty: ResultType,
+    /// How its plan prints it.
+    print: Print,
 }
 
 /// Where a sink writes its row frames, which fill one batch after another.
@@ -197,16 +207,12 @@ impl<To: Fn(Batch) -> WcolResult<()>> Rows<'_, To> {
 
     /// Give the reader the batch that was filling, if it has rows.
     fn hand_over(&mut self) -> WcolResult<()> {
-        let Reader { to, ids, types, .. } = self.answer;
+        let Reader { to, columns, .. } = self.answer;
         let Some(mut batch) = self.filling.take().filter(|batch| batch.row_count() > 0) else {
             return Ok(());
         };
         batch.shrink();
-        let Batch { rows, columns } = in_order(batch, ids)?;
-        let columns = (columns.into_iter().zip(types))
-            .map(|(column, (ty, print))| typed(column, *ty, *print))
-            .collect::<WcolResult<_>>()?;
-        to(Batch { rows, columns })
+        to(made(batch, columns)?)
     }
 }
 
@@ -273,20 +279,21 @@ fn check(column: &OwnedColumn, ty: ResultType, print: Print) -> WcolResult<()> {
         .try_for_each(|(value, _)| check_time_of_day(value, unit))
 }
 
-/// `batch`'s columns in the order of `ids`.
-fn in_order(batch: OwnedWcolBatch, ids: &[u32]) -> WcolResult<Batch> {
+/// The answer's `columns`, made of `batch`'s.
+fn made(batch: OwnedWcolBatch, columns: &[Made]) -> WcolResult<Batch> {
     let rows = batch.row_count();
     let mut held = batch.into_columns();
-    let columns = ids.iter().enumerate().map(|(at, id)| {
+    let make = |(at, Made { id, ty, print }): (usize, &Made)| {
         let found = held.iter().position(|column| column.column == *id);
         let found = found.ok_or_else(|| format!("the rows have no column {id}"))?;
-        Ok(match ids[at + 1..].contains(id) {
+        let column = match columns[at + 1..].iter().any(|later| later.id == *id) {
             true => held[found].clone(),
             false => held.swap_remove(found),
-        })
-    });
+        };
+        typed(column, *ty, *print)
+    };
     Ok(Batch {
         rows,
-        columns: columns.collect::<WcolResult<_>>()?,
+        columns: (columns.iter().enumerate().map(make)).collect::<WcolResult<_>>()?,
     })
 }

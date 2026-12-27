@@ -229,7 +229,7 @@ fn a_copy_holds_exactly_the_text_counted_before_it() {
         _ => panic!("a string column"),
     };
     for (selected, text, entries) in [(None, 31, 33), (Some(&[0b0110][..]), 23, 19)] {
-        assert_eq!(OwnedWcolBatch::text_bytes(&view, selected), text + entries);
+        assert_eq!(view.text_bytes(selected), text + entries);
         let mut copy = OwnedWcolBatch::from_view(&view, selected).unwrap();
         assert_eq!(strings(&copy, 0), (text, text));
         copy.expand_dicts(&[1]).unwrap();
@@ -382,7 +382,7 @@ fn resolved_rows_keep_no_dictionary_and_concatenate_in_order() {
             kept.refill_resolved(&view, &[row]).unwrap();
             let grew = kept.heap_bytes() - before;
             assert!(
-                grew <= OwnedWcolBatch::row_heap_bound(&view, row),
+                grew <= OwnedWcolBatch::refill_bytes(&view, row),
                 "row {row}"
             );
             kept
@@ -496,10 +496,10 @@ fn text_counted_past_4_gib_does_not_wrap() {
         columns: &[column, column],
     };
     let counted = |text: u64| usize::try_from(text).unwrap_or(usize::MAX);
-    let all = OwnedWcolBatch::text_bytes(&view, None);
+    let all = view.text_bytes(None);
     assert_eq!(all, counted((2 * 4097) << 20));
     let but_one = [vec![u32::MAX; 128], vec![0]].concat();
-    let selected = OwnedWcolBatch::text_bytes(&view, Some(&but_one));
+    let selected = view.text_bytes(Some(&but_one));
     assert_eq!(selected, counted((2 * 4096) << 20));
 }
 

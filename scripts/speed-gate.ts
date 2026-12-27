@@ -120,9 +120,15 @@ function describe(change: Change): string {
   return `${query.padEnd(10)} ${counter.padEnd(20)} ${values.padStart(31)}  ${delta.padStart(9)}  slack ${slack * 100}%  ${verdict}`;
 }
 
-/** A query's counters from its report. */
-function counters(report: Report): Record<string, number> {
+/** `report`, once its query has run. */
+function answered(report: Report): Report & { status: "ok" } {
   assert(report.status === "ok", `${report.name}: ${report.status}${report.status === "ok" ? "" : `: ${report.why}`}`);
+  return report;
+}
+
+/** A query's counters from its report. */
+function counters(given: Report): Record<string, number> {
+  const report = answered(given);
   const [run] = report.runs;
   assert(run !== undefined, `${report.name}: no timed run`);
   return Object.fromEntries(Object.entries(COUNTERS).map(([name, counter]) => [name, counter.of(report.counted, run)]));
@@ -132,20 +138,21 @@ function counters(report: Report): Record<string, number> {
  * it past the common ones. */
 type Case = { name: string; sql: string; args: string[] };
 
-/** `native_bench`'s arguments: one timed run after the counted one, one scan, one thread. */
-const benchArgs = [FILE, "--runs", "1", "--nodes", "1"];
+/** What `native_bench` runs under: a command and its arguments, and variables of its own. */
+type Under = { wrap: string[]; env: Record<string, string> };
 
-/** Run `cases`, which share their arguments, through `native_bench`, under `wrap` (a command
- * and its arguments) if given. */
-function runBench(bench: string, cases: Case[], wrap: string[] = []) {
+/** Run `cases`, which share their arguments, through `native_bench` on one scan and one thread,
+ * with `benchArgs` for which runs it makes. */
+function runBench(bench: string, cases: Case[], benchArgs: string[], under: Under = { wrap: [], env: {} }) {
   const caseArgs = cases[0]?.args ?? [];
   assert(cases.every((c) => c.args === caseArgs), "cases of one run share their arguments");
-  const [command, ...args] = [...wrap, bench, ...benchArgs, ...caseArgs];
+  const [command, ...args] = [...under.wrap, bench, FILE, "--nodes", "1", ...benchArgs, ...caseArgs];
   assert(command !== undefined, "no command");
   const ran = spawnSync(command, args, {
     input: cases.map(({ name, sql }) => JSON.stringify({ name, sql })).join("\n"),
     encoding: "utf8",
     maxBuffer: 64 << 20,
+    env: { ...process.env, ...under.env },
   });
   assert(ran.status === 0, `${command} exited ${ran.status}: ${ran.stderr}`);
   return { reports: ran.stdout.trim().split("\n").map((line) => JSON.parse(line) as Report), stderr: ran.stderr };
@@ -155,15 +162,24 @@ function runBench(bench: string, cases: Case[], wrap: string[] = []) {
  * that never run: it joins `a && b`'s two branches into one block when `b` cannot fault, and
  * counts `b` on every row that `a` turns away. Register allocation alone moved Q7 1.9% that way. */
 const CACHEGRIND = ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--vex-guest-chase=no"];
+/** What the query's process is set to while its instructions are counted:
+ * - mimalloc gives no freed memory back to the OS, which it does by the clock: two runs of one
+ *   build differed by up to 0.6% on Q37;
+ * - glibc's `memset` never uses `rep stosb`, which cachegrind counts as an instruction a byte:
+ *   clearing buffers would be most of Q37's count, and its work lost in the slack. */
+const COUNTED_ENV = { MIMALLOC_PURGE_DELAY: "-1", GLIBC_TUNABLES: `glibc.cpu.x86_rep_stosb_threshold=${2 ** 40}` };
 /** Where each query's cachegrind output is kept, `<query>.out`: `cg_annotate` reads one, and two
  * runs' differ by function where their counts differ. CI uploads them beside `MEASURED`. */
 const CACHEGRIND_OUT = path.join(ROOT, "data/speed-gate-cachegrind");
 
-/** The instructions `native_bench` executes for `c`, footer read, counted and timed run all. */
+/** The instructions `native_bench` executes for `c`: the footer read, the plan and one run, which
+ * clears every zeroed allocation. mimalloc clears one only if its memory was used before, which
+ * hangs on how the smallest allocations lie: that alone moved Q37 from 25 to 53 million. */
 function instructions(bench: string, c: Case): number {
   const out = path.join(CACHEGRIND_OUT, `${c.name.replaceAll(" ", "-")}.out`);
-  const { reports, stderr } = runBench(bench, [c], [...CACHEGRIND, `--cachegrind-out-file=${out}`]);
-  reports.forEach(counters);
+  const under = { wrap: [...CACHEGRIND, `--cachegrind-out-file=${out}`], env: COUNTED_ENV };
+  const { reports, stderr } = runBench(bench, [c], ["--instructions"], under);
+  reports.forEach(answered);
   const refs = /I\s+refs:\s+([\d,]+)/.exec(stderr)?.[1];
   assert(refs !== undefined, `${c.name}: no instruction count from cachegrind: ${stderr.slice(-500)}`);
   return Number(refs.replaceAll(",", ""));
@@ -193,7 +209,7 @@ if (process.env.NATIVE_BENCH === undefined) {
 const bench = process.env.NATIVE_BENCH ?? path.join(process.env.CARGO_TARGET_DIR ?? path.join(rust, "target"), "release/native_bench");
 
 const started = performance.now();
-const reports = [planned, shared].flatMap((cases) => runBench(bench, cases).reports);
+const reports = [planned, shared].flatMap((cases) => runBench(bench, cases, ["--runs", "1"]).reports);
 const measured: Measured = Object.fromEntries(reports.map((report) => [report.name, counters(report)]));
 const names = CASES.map((c) => c.name);
 assert(names.every((name) => name in measured), `native_bench did not answer every query of ${names.join(", ")}`);

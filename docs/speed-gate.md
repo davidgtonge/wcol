@@ -55,9 +55,8 @@ It compares each query's values with `scripts/speed-gate-baseline.json`.
 - **Memory slack.** Memory has slack for changes of layout.
 - **Exact counters.** Volumes and counts of work have none: they repeat exactly, so any growth
   is a change in what the engine does.
-- **Instructions.** Each count covers one process: one footer read and parse (the timed run
-  takes the footer the process kept), planning for each run, the counted run
-  and the timed run. Their noise is about a millionth, so 1% is far above it. At 3%, the rank
+- **Instructions.** Each count covers one process, `native_bench --instructions`: one footer read
+  and parse, the plan, and one run of the query. Their noise is far below 1%. At 3%, the rank
   regression below passed.
 
 ## Cost
@@ -93,26 +92,34 @@ it adds runner minutes, not waiting.
     and RDSEED from the host. So GitHub's AMD and Intel runners should count alike; the first CI
     runs confirm it.
 
-## When a total moves and the work has not
+## How memory is kept out of the instructions
 
-What a change allocates can move a query's instruction total by up to about 0.4% on x86-64 while
-the engine does the same work. Measured on 2026-12-26 at main 420cca53: one unused allocation of
-12,600 bytes, held from the start of `native_bench`, moved Q4 by -0.46%, Q31 by +0.43%, Q8 by
-+0.18%, Q9 by +0.13% and Q32 by +0.09%, and no other query by more than 0.06%. The difference
-was in glibc's `memset`, in steps of about 512 KiB, with at most tens of thousands of
-instructions in mimalloc. A planner change that allocated less moved Q4, Q8, Q9 and Q32 as far
-(PR 500).
+What a query's memory costs in instructions must not hang on where the allocator finds it. Three
+settings see to that. They apply to the process under cachegrind only: the counters come from
+runs as users have them.
 
-Inferred, not shown: the steps are tables asked for zeroed. mimalloc clears one again when it
-lands on memory the process used before, and not when the memory is fresh from the OS; an
-earlier allocation changes which it is. Also inferred: `Spill::put`, which moved by up to
-30,000 instructions in the same runs, moves with the random seed of its map's hash.
+- **Every zeroed allocation is cleared** (`alloc_track::clear_zeroed`). On its own, mimalloc
+  clears one only if its memory was used before, since fresh memory from the OS is zero already.
+  Which it hands out hangs on where every earlier allocation lies, down to the smallest. PR 663
+  only took code out, and Q37 went from 24.8 to 53.0 million instructions, all of it in glibc's
+  `memset`. Main did the same on arm64 when the query was given a longer name: +21%, and with one
+  run in place of two still +44% at another length. Cleared always, `memset` ran the same number
+  of instructions at every length. So a query pays for each zeroed buffer it asks for, and one
+  that asks for more than it needs shows.
+- **mimalloc gives no memory back to the OS** (`MIMALLOC_PURGE_DELAY=-1`). It does so by the
+  clock. Two runs of one build differed by up to 0.6% on Q37, and by 0.01% without it.
+- **`memset` never uses `rep stosb`** (`GLIBC_TUNABLES`). Cachegrind counts that as an instruction
+  a byte, so clearing would be most of Q37's count, and a change in its work would sit within
+  the slack.
 
-To tell this from work, compare the two runs by function. Each run's `speed-gate` artifact
+What an earlier allocation moves can still show as up to about 0.1% of the smallest queries (Q7,
+Q37): mimalloc's own bookkeeping.
+
+To see where a count moved, compare the two runs by function. Each run's `speed-gate` artifact
 holds `speed-gate-cachegrind/<query>.out`; run `cg_annotate --threshold=0 --auto=no` on the
 same query's file from both runs and compare the totals of each function. A difference that
-sits in `memset` and the `mi_` functions, with the engine's own functions unchanged, is the
-heap. A difference in a function of the engine is work.
+sits in `memset` and the `mi_` functions, with the engine's own functions unchanged, is memory
+asked for: more of it, or more often. A difference in a function of the engine is work.
 
 ## What it catches
 

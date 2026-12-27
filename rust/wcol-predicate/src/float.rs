@@ -8,10 +8,17 @@ use crate::spec::{CmpOp, Literal};
 /// A predicate over `f64` values, compiled to inclusive ranges on [`float_key`].
 #[derive(Clone, Debug)]
 pub enum FloatPred {
-    Range { lo: u64, hi: u64 },
+    Range {
+        lo: u64,
+        hi: u64,
+    },
     NotEq(u64),
     Never,
-    In(FxHashSet<u64>),
+    /// The listed values, or, `negated`, all others.
+    In {
+        keys: FxHashSet<u64>,
+        negated: bool,
+    },
 }
 
 impl FloatPred {
@@ -22,7 +29,7 @@ impl FloatPred {
             FloatPred::Range { lo, hi } => key >= *lo && key <= *hi,
             FloatPred::NotEq(x) => key != *x,
             FloatPred::Never => false,
-            FloatPred::In(values) => values.contains(&key),
+            FloatPred::In { keys, negated } => keys.contains(&key) != *negated,
         }
     }
 }
@@ -68,15 +75,15 @@ pub fn compile_compare(op: CmpOp, value: &Literal) -> Option<FloatPred> {
     })
 }
 
-pub fn compile_in(values: &[Literal]) -> FloatPred {
+pub fn compile_in(values: &[Literal], negated: bool) -> FloatPred {
     let keys: FxHashSet<u64> = values
         .iter()
         .filter_map(literal_f64)
         .map(float_key)
         .collect();
-    if keys.is_empty() {
+    if !negated && keys.is_empty() {
         FloatPred::Never
     } else {
-        FloatPred::In(keys)
+        FloatPred::In { keys, negated }
     }
 }

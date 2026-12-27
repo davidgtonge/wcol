@@ -34,7 +34,7 @@ use crate::arena::{Arena, TooLarge};
 use crate::dispatch::{consume_dict, consume_plain_bytes, consume_plain_ints, Mask};
 use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Out};
-use crate::predicate::{and_int_tests, and_text_preds, ByteValues};
+use crate::predicate::{and_int_preds, and_text_preds, ByteValues};
 use crate::selection::Selection;
 use crate::state::{ColumnPlan, ColumnPreds, PageKernel};
 use crate::Malformed;
@@ -669,9 +669,9 @@ impl ChunkReader {
         let present = &out.present[filled..filled + read];
         match (&cx.plan.preds, &out.values) {
             (ColumnPreds::None, _) => {}
-            (ColumnPreds::Ints(tests), Values::Ints(v)) => {
+            (ColumnPreds::Ints(preds), Values::Ints(v)) => {
                 let values = v.view().slice(filled..filled + read);
-                and_int_tests(mask, filled, values, present, tests)
+                and_int_preds(mask, filled, values, present, preds)
             }
             (
                 ColumnPreds::Texts(preds),

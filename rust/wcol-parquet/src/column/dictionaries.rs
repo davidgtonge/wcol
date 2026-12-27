@@ -5,7 +5,7 @@ use super::Problem;
 use crate::alloc::zeroed;
 use crate::encoding::{plain_bools, Physical};
 use crate::page::{self, Out};
-use crate::state::{ColumnPreds, IntTest};
+use crate::state::ColumnPreds;
 use crate::{Error, Malformed};
 use wcol_data::Entries;
 use wcol_predicate::integer::in_range;
@@ -196,17 +196,17 @@ fn fill_acceptance(accept: &mut [u8], entries: Entries<'_>, preds: &ColumnPreds)
     accept.fill(1);
     match (preds, entries) {
         (ColumnPreds::None, _) => {}
-        (ColumnPreds::Ints(tests), Entries::Bools(e)) => {
-            and_ints(accept, e.iter().map(|&b| i64::from(b)), tests)
+        (ColumnPreds::Ints(preds), Entries::Bools(e)) => {
+            and_ints(accept, e.iter().map(|&b| i64::from(b)), preds)
         }
-        (ColumnPreds::Ints(tests), Entries::Int32(e)) => {
+        (ColumnPreds::Ints(preds), Entries::Int32(e)) => {
             let values = e.as_chunks::<4>().0.iter();
             let values = values.map(|&b| i64::from(i32::from_le_bytes(b)));
-            and_ints(accept, values, tests)
+            and_ints(accept, values, preds)
         }
-        (ColumnPreds::Ints(tests), Entries::Int64(e)) => {
+        (ColumnPreds::Ints(preds), Entries::Int64(e)) => {
             let values = e.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b));
-            and_ints(accept, values, tests)
+            and_ints(accept, values, preds)
         }
         (ColumnPreds::Texts(preds), Entries::Bytes(ends, data)) => {
             for pred in preds {
@@ -225,18 +225,16 @@ fn fill_acceptance(accept: &mut [u8], entries: Entries<'_>, preds: &ColumnPreds)
     }
 }
 
-/// AND each entry's acceptance with whether its integer value passes every one of `tests`. A
+/// AND each entry's acceptance with whether its integer value passes every one of `preds`. A
 /// range, as `=`, `<` and BETWEEN compile to, is matched once for all the entries, so its test
 /// has no branch and they are tested in vector lanes: a dictionary of millions, a filter's on an
 /// id, costs a few instructions an entry, not a call each.
-fn and_ints(accept: &mut [u8], values: impl Iterator<Item = i64> + Clone, tests: &[IntTest]) {
-    for IntTest { pred, negated } in tests {
+fn and_ints(accept: &mut [u8], values: impl Iterator<Item = i64> + Clone, preds: &[IntPred]) {
+    for pred in preds {
         let values = values.clone();
         match *pred {
-            IntPred::Range { lo, hi } => {
-                and_each(accept, values, |v| in_range(lo, hi, v) != *negated)
-            }
-            _ => and_each(accept, values, |v| pred.test(v) != *negated),
+            IntPred::Range { lo, hi } => and_each(accept, values, |v| in_range(lo, hi, v)),
+            _ => and_each(accept, values, |v| pred.test(v)),
         }
     }
 }

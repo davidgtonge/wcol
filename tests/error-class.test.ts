@@ -13,6 +13,7 @@ import { HttpRangeSource } from "../src/runtime/host/ports/http-range.ts";
 import { R2MultipartWritePort } from "../src/runtime/host/ports/r2-write.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import { createSharedBytePool } from "../src/runtime/host/shared-byte-pool.ts";
+import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 /** Asserts `error` is a failure WCOL classed as `errorClass`, saying `message`. */
 function classed(errorClass: ErrorClass, message: RegExp): (error: unknown) => boolean {
@@ -132,7 +133,7 @@ describe("the errors WCOL makes", () => {
   it("class a setting or a source the sender got wrong as bad input", () => {
     assert.throws(() => browserProfile({ memoryBytes: 1 }), classed("bad_input", /^memory budget must be 64 MiB to 4096 MiB, not 0 MiB$/));
     assert.throws(() => browserProfile({ rowCap: 0 }), classed("bad_input", /^row cap must be a positive integer, not 0$/));
-    assert.throws(() => sourceBucket({}, "nowhere"), classed("bad_input", /^unknown bucket nowhere$/));
+    assert.throws(() => sourceBucket({ OUTPUT: createMemoryR2SpillBucket() }, "nowhere"), classed("bad_input", /^unknown bucket nowhere$/));
   });
 
   it("class a broken rule of its own as a bug, which no attempt mends", () => {

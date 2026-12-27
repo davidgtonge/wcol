@@ -14,10 +14,7 @@ import { createCoordinatorWasm, objectWasm } from "../wasm.ts";
 import { attemptKey, nextUnit, type WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
 
 /** What the object is bound to, as deployed: its configuration may leave the bucket out. */
-export type ShardCoordinatorEnv = R2Env &
-  Omit<GraphJobEnv, "OUTPUT"> & {
-    WCOL_NODE: DurableObjectNamespace;
-  };
+export type ShardCoordinatorEnv = Omit<GraphJobEnv, keyof R2Env> & Partial<R2Env>;
 
 /** The one check that the job's bucket is bound: before anything of a job is read or run. */
 function requireOutput(env: ShardCoordinatorEnv): asserts env is ShardCoordinatorEnv & GraphJobEnv {

@@ -80,13 +80,6 @@ export function jobBucket(source: Uint8Array, slow: Slow = { readMs: 0 }) {
       const put = await memory.put(key, value);
       return put && { ...put, etag };
     },
-    async list(options: { prefix?: string }) {
-      const prefix = options.prefix ?? "";
-      return { objects: [...memory.objects.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })), truncated: false };
-    },
-    async delete(keys: string | string[]) {
-      for (const key of [keys].flat()) memory.objects.delete(key);
-    },
   };
 }
 

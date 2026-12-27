@@ -105,7 +105,6 @@ export async function prepareTaskOnNode(options: PrepareTaskOnNodeOptions): Prom
   }
   const body = streamed(task, async (write, chunks) => {
     if (params.trace) {
-      if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing for a dispatch trace");
       await env.OUTPUT.put(
         traceObjectKey(params.jobId, params.taskId),
         JSON.stringify({ durableObjectId, slot: params.slot, taskId: params.taskId, hashReducer: true }),

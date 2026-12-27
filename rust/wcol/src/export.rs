@@ -24,6 +24,7 @@ use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
 use crate::native_job::{footer_counts, run_graph, run_steps, NativeTable};
+use crate::query::path_failed;
 use split::SplitFiles;
 use wcol_host::file_at::{storage_failed, write_next};
 use wcol_host::run_native::{run_native, Executor, Source};
@@ -157,7 +158,7 @@ impl Unfinished {
         let folder = to.with_file_name(hidden);
         fs::create_dir(&folder).map_err(|err| match err.kind() {
             ErrorKind::NotFound => bad("the folder it goes in does not exist"),
-            _ => storage_failed(folder.display(), err),
+            _ => path_failed(to, err),
         })?;
         *stage = Stage::Unfinished(folder.clone());
         drop(stage);
@@ -291,6 +292,20 @@ pub struct Exported {
     pub tasks: usize,
 }
 
+/// An export all of whose files are whole, and that has yet to get its target's name.
+pub(crate) struct Whole {
+    to: Unfinished,
+    exported: Exported,
+}
+
+impl Whole {
+    /// Give it the name ([`Unfinished::finish`]).
+    pub fn name(self) -> WcolResult<Exported> {
+        self.to.finish()?;
+        Ok(self.exported)
+    }
+}
+
 /// Run `job`, which `request` planned of a [`parquet_job`], over `sources` on `executor`, each
 /// graph within `budget` (none: no limit), and write its rows to `to`, which then has its
 /// target's name. If it fails, nothing is left of it.
@@ -302,6 +317,18 @@ pub fn run_export(
     budget: Option<u64>,
     to: Unfinished,
 ) -> WcolResult<Exported> {
+    write_export(sources, request, job, executor, budget, to)?.name()
+}
+
+/// [`run_export`], but for its target's name.
+pub(crate) fn write_export(
+    sources: &[Source],
+    request: &PlanRequest,
+    job: &JobPlan,
+    executor: Executor,
+    budget: Option<u64>,
+    to: Unfinished,
+) -> WcolResult<Whole> {
     let steps = run_steps(
         job,
         |steps| plan_next(request, steps),
@@ -352,10 +379,10 @@ pub fn run_export(
             })
             .try_fold(Written::default(), |all, one| WcolResult::Ok(all.and(one?)))?,
     };
-    to.finish()?;
     let ran: usize = steps.graphs.iter().map(|graph| graph.kinds.len()).sum();
-    Ok(Exported {
-        written,
-        tasks: ran + graph.tasks.len(),
+    let tasks = ran + graph.tasks.len();
+    Ok(Whole {
+        to,
+        exported: Exported { written, tasks },
     })
 }

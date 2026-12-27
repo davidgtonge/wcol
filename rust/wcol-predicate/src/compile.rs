@@ -82,7 +82,7 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
             } else if meta.is_float() {
                 Some(float_filter(
                     *column,
-                    float_pred::compile_compare(*op, value)?,
+                    float_pred::compile_compare(*op, value),
                 ))
             } else {
                 Some(int_filter(

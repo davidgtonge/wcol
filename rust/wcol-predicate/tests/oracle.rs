@@ -11,10 +11,11 @@ use wcol_data::{
     WcolColumn,
 };
 use wcol_predicate::float::FloatPred;
-use wcol_predicate::integer::{retain_ints, IntList, IntPred};
+use wcol_predicate::float_key::float_key;
+use wcol_predicate::integer::{retain_ints, IntPred};
 use wcol_predicate::mask::{retain, retain_range};
 use wcol_predicate::text::TextPred;
-use wcol_predicate::{compile, CompiledPredicate, Conjunction, Filter};
+use wcol_predicate::{compile, CompiledPredicate, Conjunction, Filter, List};
 use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
 
 fn int_meta() -> ColumnMeta {
@@ -323,7 +324,7 @@ fn compiled_int_pred_variants_cover_the_enum() {
     assert!(matches!(
         wcol_predicate::integer::compile_in(&[Literal::Int(1)], false),
         IntPred::In {
-            list: IntList::Small(_),
+            list: List::Small(_),
             negated: false
         }
     ));
@@ -331,14 +332,14 @@ fn compiled_int_pred_variants_cover_the_enum() {
     assert!(matches!(
         wcol_predicate::integer::compile_in(&many, false),
         IntPred::In {
-            list: IntList::Set(_),
+            list: List::Set(_),
             negated: false
         }
     ));
     assert!(matches!(
         wcol_predicate::integer::compile_in(&many, true),
         IntPred::In {
-            list: IntList::Set(_),
+            list: List::Set(_),
             negated: true
         }
     ));
@@ -346,9 +347,9 @@ fn compiled_int_pred_variants_cover_the_enum() {
 
 #[test]
 fn compiled_float_pred_variants_cover_the_enum() {
-    let eq = wcol_predicate::float::compile_compare(CmpOp::Eq, &Literal::float(1.0)).unwrap();
+    let eq = wcol_predicate::float::compile_compare(CmpOp::Eq, &Literal::float(1.0));
     assert!(matches!(eq, FloatPred::Range { .. }));
-    let ne = wcol_predicate::float::compile_compare(CmpOp::NotEq, &Literal::float(1.0)).unwrap();
+    let ne = wcol_predicate::float::compile_compare(CmpOp::NotEq, &Literal::float(1.0));
     assert!(matches!(ne, FloatPred::NotEq(_)));
     assert!(matches!(
         wcol_predicate::float::compile_in(&[], false),
@@ -362,6 +363,70 @@ fn compiled_float_pred_variants_cover_the_enum() {
         wcol_predicate::float::compile_in(&[Literal::float(1.0)], true),
         FloatPred::In { negated: true, .. }
     ));
+}
+
+/// Every float comparison with every edge of DuckDB's order keeps the rows whose keys compare so:
+/// -0.0 as 0.0, a NaN as equal to any other and above all else, whichever side it is on. In row
+/// counts either side of a word's 32, all rows tested 32 at a time and few of them one by one.
+#[test]
+fn float_comparisons_keep_the_order_of_their_keys() {
+    let around = |v: f64| [v.next_down(), v, v.next_up()];
+    let mut edges = vec![f64::NAN, f64::from_bits(0xfff0_0000_0000_0001), -0.0];
+    let numbers = [
+        0.0,
+        1.5,
+        f64::MAX,
+        f64::INFINITY,
+        -1.5,
+        f64::MIN,
+        f64::NEG_INFINITY,
+    ];
+    edges.extend(numbers.into_iter().flat_map(around));
+    let holds = |a: u64, op, b: u64| match op {
+        CmpOp::Eq => a == b,
+        CmpOp::NotEq => a != b,
+        CmpOp::Lt => a < b,
+        CmpOp::LtEq => a <= b,
+        CmpOp::Gt => a > b,
+        CmpOp::GtEq => a >= b,
+    };
+    let ops = [
+        CmpOp::Eq,
+        CmpOp::NotEq,
+        CmpOp::Lt,
+        CmpOp::LtEq,
+        CmpOp::Gt,
+        CmpOp::GtEq,
+    ];
+    for rows in [31, 32, 33, 63, 64, 65, 97] {
+        let values: Vec<f64> = edges.iter().copied().cycle().take(rows).collect();
+        let present: Vec<u8> = (0..rows).map(|row| u8::from(row % 7 != 3)).collect();
+        let every = full_mask(rows);
+        let mut few = every.clone();
+        retain(&mut few, |row| row % 5 == 0);
+        for (&literal, op) in edges.iter().flat_map(|v| ops.map(|op| (v, op))) {
+            let spec = Predicate::Compare {
+                column: 0,
+                op,
+                value: Literal::float(literal),
+            };
+            let filters = compile(&[spec], &[float_meta()]).unwrap();
+            for mask in [&every, &few] {
+                let column = WcolColumn::F64 {
+                    column: 0,
+                    values: FloatValues::F64(&values),
+                    nulls: &present,
+                };
+                let mut kept = mask.clone();
+                apply(&filters, column, &mut kept);
+                let passes = |&row: &usize| {
+                    present[row] != 0 && holds(float_key(values[row]), op, float_key(literal))
+                };
+                let expected: Vec<usize> = selected(mask).into_iter().filter(passes).collect();
+                assert_eq!(selected(&kept), expected, "{op:?} {literal} in {rows} rows");
+            }
+        }
+    }
 }
 
 #[test]
@@ -708,7 +773,7 @@ fn a_predicate_keeps_the_same_rows_however_many_are_selected() {
         IntPred::AnyValid,
         IntPred::Never,
         IntPred::In {
-            list: IntList::Small(vec![0, 4]),
+            list: List::Small(vec![0, 4]),
             negated: true,
         },
     ];

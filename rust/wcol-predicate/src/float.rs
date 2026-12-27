@@ -1,35 +1,43 @@
-//! Compiled float predicates on DuckDB [`float_key`](crate::float_key::float_key) order.
-
-use rustc_hash::FxHashSet;
+//! Compiled float predicates, in DuckDB's order of DOUBLE: -0.0 equals 0.0, and a NaN equals
+//! any other and is above all numbers.
 
 use crate::float_key::{float_key, float_text_literal};
+use crate::integer::in_range;
+use crate::list::List;
 use crate::spec::{CmpOp, Literal};
 
-/// A predicate over `f64` values, compiled to inclusive ranges on [`float_key`].
 #[derive(Clone, Debug)]
 pub enum FloatPred {
+    /// The numbers from `lo` to `hi`, none if `lo` is above it, and, with `nan`, a NaN.
     Range {
-        lo: u64,
-        hi: u64,
+        lo: f64,
+        hi: f64,
+        nan: bool,
     },
-    NotEq(u64),
+    /// All but this number.
+    NotEq(f64),
     Never,
-    /// The listed values, or, `negated`, all others.
+    /// The values listed by their [`float_key`], or, `negated`, all others.
     In {
-        keys: FxHashSet<u64>,
+        list: List<u64>,
         negated: bool,
     },
+}
+
+/// Whether `v` passes a [`FloatPred::Range`], tested without a branch, as [`in_range`] is.
+#[inline(always)]
+pub(crate) fn in_span(lo: f64, hi: f64, nan: bool, v: f64) -> bool {
+    in_range(lo, hi, v) | (nan & v.is_nan())
 }
 
 impl FloatPred {
     #[inline]
     pub fn test(&self, v: f64) -> bool {
-        let key = float_key(v);
         match self {
-            FloatPred::Range { lo, hi } => key >= *lo && key <= *hi,
-            FloatPred::NotEq(x) => key != *x,
+            FloatPred::Range { lo, hi, nan } => in_span(*lo, *hi, *nan, v),
+            FloatPred::NotEq(x) => v != *x,
             FloatPred::Never => false,
-            FloatPred::In { keys, negated } => keys.contains(&key) != *negated,
+            FloatPred::In { list, negated } => list.holds(float_key(v)) != *negated,
         }
     }
 }
@@ -42,48 +50,39 @@ fn literal_f64(value: &Literal) -> Option<f64> {
     }
 }
 
-pub fn compile_compare(op: CmpOp, value: &Literal) -> Option<FloatPred> {
+pub fn compile_compare(op: CmpOp, value: &Literal) -> FloatPred {
+    const LEAST: f64 = f64::NEG_INFINITY;
+    const MOST: f64 = f64::INFINITY;
     let Some(v) = literal_f64(value) else {
-        return Some(FloatPred::Never);
+        return FloatPred::Never;
     };
-    let key = float_key(v);
-    Some(match op {
-        CmpOp::Eq => FloatPred::Range { lo: key, hi: key },
-        CmpOp::NotEq => FloatPred::NotEq(key),
-        CmpOp::Lt => {
-            if key == 0 {
-                FloatPred::Never
-            } else {
-                FloatPred::Range { lo: 0, hi: key - 1 }
-            }
-        }
-        CmpOp::LtEq => FloatPred::Range { lo: 0, hi: key },
-        CmpOp::Gt => {
-            if key == u64::MAX {
-                FloatPred::Never
-            } else {
-                FloatPred::Range {
-                    lo: key + 1,
-                    hi: u64::MAX,
-                }
-            }
-        }
-        CmpOp::GtEq => FloatPred::Range {
-            lo: key,
-            hi: u64::MAX,
-        },
-    })
+    let range = |lo, hi, nan| FloatPred::Range { lo, hi, nan };
+    let only_nan = range(MOST, LEAST, true);
+    if v.is_nan() {
+        return match op {
+            CmpOp::Eq | CmpOp::GtEq => only_nan,
+            CmpOp::NotEq | CmpOp::Lt => range(LEAST, MOST, false),
+            CmpOp::LtEq => range(LEAST, MOST, true),
+            CmpOp::Gt => FloatPred::Never,
+        };
+    }
+    match op {
+        CmpOp::Eq => range(v, v, false),
+        CmpOp::NotEq => FloatPred::NotEq(v),
+        CmpOp::Lt if v == LEAST => FloatPred::Never,
+        CmpOp::Lt => range(LEAST, v.next_down(), false),
+        CmpOp::LtEq => range(LEAST, v, false),
+        CmpOp::Gt if v == MOST => only_nan,
+        CmpOp::Gt => range(v.next_up(), MOST, true),
+        CmpOp::GtEq => range(v, MOST, true),
+    }
 }
 
 pub fn compile_in(values: &[Literal], negated: bool) -> FloatPred {
-    let keys: FxHashSet<u64> = values
-        .iter()
-        .filter_map(literal_f64)
-        .map(float_key)
-        .collect();
-    if !negated && keys.is_empty() {
+    let list = List::of(values.iter().filter_map(literal_f64).map(float_key));
+    if !negated && list.is_empty() {
         FloatPred::Never
     } else {
-        FloatPred::In { keys, negated }
+        FloatPred::In { list, negated }
     }
 }

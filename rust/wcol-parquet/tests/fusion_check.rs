@@ -7,8 +7,8 @@ use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::predicate;
 use wcol_parquet::selection::Selection;
 use wcol_parquet::{ColumnPlan, ColumnPreds, PageKernel};
-use wcol_predicate::integer::{IntList, IntPred};
 use wcol_predicate::{CmpOp, ColumnMeta, CompiledPredicate, Literal, Predicate, TextPred};
+use wcol_predicate::{IntPred, List};
 
 /// The plan of a column of `physical` type, kept or not, filtered by `specs`.
 fn plan(physical: PhysicalType, materialize: bool, specs: &[Predicate]) -> ColumnPlan {
@@ -94,11 +94,11 @@ fn every_int_predicate_on_values_read_keeps_the_rows_it_passes() {
         IntPred::AnyValid,
         IntPred::Never,
         IntPred::In {
-            list: IntList::Small(vec![2, 5]),
+            list: List::Small(vec![2, 5]),
             negated: false,
         },
         IntPred::In {
-            list: IntList::Small(vec![2, 5]),
+            list: List::Small(vec![2, 5]),
             negated: true,
         },
     ];

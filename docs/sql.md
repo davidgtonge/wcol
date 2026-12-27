@@ -30,7 +30,7 @@ Refused:
 - After a `FULL JOIN … USING (k)`, `k` alone and `SELECT *`. Write `COALESCE(a.k, b.k)`.
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
 - `t.*` under a name, as `t.* AS x`, in an expression or in an aggregate.
-- `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE` and table functions.
+- `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table named with its schema, as `sales.orders`, but [in front of Athena](athena.md#what-happens-to-a-query).
 - A name in quotes such as `"#1"` or `"#k0"`, a `#` with a number or one of a few short words, for a column or anything else: WCOL names its own columns so. Any other name with a `#`, such as `"# of rows"`, is yours to use.
 
 ## Set operations, `WITH` and nested queries
@@ -204,7 +204,7 @@ A query that reads one fails before it starts, and names the column and its type
 
 ## Trino's and Athena's SQL
 
-A build with the Cargo feature `wcol-plan/trino` can read queries as Trino's SQL, which is Athena's too. It gives Trino's answer, or refuses. The `wcol` command, the packages and jobs are built without it and read DuckDB's.
+`wcol-server --dialect trino` reads queries as Trino's SQL, which is Athena's too. It gives Trino's answer, or refuses. The `wcol` command, the packages and jobs read DuckDB's.
 
 It is a part of what the lists above run. These mean what they do in Trino:
 

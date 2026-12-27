@@ -18,6 +18,7 @@ function sources(dir: string): string[] {
 const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-data": [],
   "wcol-iceberg": [],
+  "wcol-http": [],
   "wcol-remote": ["wcol-data"],
   "wcol-aggregate": ["wcol-data"],
   "wcol-predicate": ["wcol-data"],
@@ -31,7 +32,8 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
   "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],
   "wcol-python": ["wcol", "wcol-arrow", "wcol-data", "wcol-host"],
-  "wcol-reducer-server": ["wcol-data", "wcol-exec", "wcol-host"],
+  "wcol-reducer-server": ["wcol-data", "wcol-exec", "wcol-host", "wcol-http"],
+  "wcol-server": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-http", "wcol-parquet", "wcol-plan", "wcol-remote"],
 };
 
 /**

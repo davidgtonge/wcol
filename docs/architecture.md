@@ -66,6 +66,8 @@ rust/
   wcol-remote/     files in S3 and at URLs, read by ranges, for the wcol command
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
+  wcol-server/     SQL over files and Iceberg tables in S3, answered over HTTP on the native host
+  wcol-http/       the HTTP/1.1 server of those two
   wcol-arrow/      wcol's answers as the arrow crates' record batches
   wcol-datafusion/ a WCOL query as a table of DataFusion's: a workspace of its own
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command

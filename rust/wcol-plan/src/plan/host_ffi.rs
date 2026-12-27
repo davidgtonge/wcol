@@ -34,10 +34,10 @@ pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
     let Ok(body) = std::str::from_utf8(request) else {
         return fail(bad_input("job body is not UTF-8"));
     };
-    match crate::plan::job_plan::job_sources(body) {
-        Ok((job, _)) => {
-            set_plan_output(crate::plan::job_plan::job_sources_json(&job.request).into_bytes())
-        }
+    let sources = crate::plan::job_plan::job_sources(body)
+        .and_then(|(job, _)| crate::plan::job_plan::job_sources_json(&job.request));
+    match sources {
+        Ok(sources) => set_plan_output(sources.into_bytes()),
         Err(err) => fail(err.context("job")),
     }
 }

@@ -51,7 +51,7 @@ use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, R
 use crate::plan::sql_parser::{result_types, ResultType};
 use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::MAX_SOURCES;
 
@@ -113,12 +113,20 @@ pub fn job_sources(body: &str) -> WcolResult<(Job, Vec<ObjectLocation>)> {
     if needs_iceberg(&job.request) {
         return Err(crate::plan::iceberg_table::not_built());
     }
-    let locations = |source: &NamedObject| match &source.location {
-        TableLocation::Objects(objects) => objects.clone(),
-        TableLocation::Iceberg(_) => Vec::new(),
-    };
-    let sources = job.request.sources().iter().flat_map(locations).collect();
+    let mut sources = Vec::new();
+    for source in job.request.sources() {
+        match &source.location {
+            TableLocation::Objects(objects) => sources.extend_from_slice(objects),
+            TableLocation::Iceberg(_) => {}
+            TableLocation::Host { .. } => return Err(no_location(&source.table)),
+        }
+    }
     Ok((job, sources))
+}
+
+/// Why there is nowhere to say that `table` is, whose files the host holds: a bug of what asks.
+fn no_location(table: &str) -> WcolError {
+    format!("table {table} is of the host's own files, which have no location").into()
 }
 
 /// Whether `request` reads or appends to an Iceberg table.
@@ -482,7 +490,7 @@ fn one_table<'a>(query: &Query<'a>) -> WcolResult<&'a str> {
 
 /// `{"kind":..,"sources":[{"bucket":..,"key":..} | {"url":..} | {"iceberg":..}]}` for the host, in
 /// the tables' order: where a catalog names a table, its data files are the sources there.
-pub fn job_sources_json(request: &JobRequest) -> String {
+pub fn job_sources_json(request: &JobRequest) -> WcolResult<String> {
     let kind = match request {
         JobRequest::Json { .. } => "json",
         JobRequest::Parquet { .. } => "parquet",
@@ -494,16 +502,18 @@ pub fn job_sources_json(request: &JobRequest) -> String {
         }
         ObjectLocation::Url(url) => serde_json::json!({ "url": url }),
     };
-    let sources: Vec<serde_json::Value> = (request.sources().iter())
-        .flat_map(|source| match &source.location {
-            TableLocation::Objects(objects) => objects.iter().map(object).collect(),
-            TableLocation::Iceberg(name) => vec![serde_json::json!({ "iceberg": {
+    let mut sources = Vec::new();
+    for source in request.sources() {
+        match &source.location {
+            TableLocation::Objects(objects) => sources.extend(objects.iter().map(object)),
+            TableLocation::Iceberg(name) => sources.push(serde_json::json!({ "iceberg": {
                 "catalog": name.catalog,
                 "namespace": name.namespace,
                 "table": name.table,
-            } })],
-        })
-        .collect();
+            } })),
+            TableLocation::Host { .. } => return Err(no_location(&source.table)),
+        }
+    }
     let mut value = serde_json::json!({ "kind": kind, "sources": sources });
     if let JobRequest::CreateModel { name, options, .. } = request {
         value["modelName"] = serde_json::Value::from(name.clone());
@@ -528,7 +538,7 @@ pub fn job_sources_json(request: &JobRequest) -> String {
     if let Some(key) = request.idempotency_key() {
         value["idempotencyKey"] = serde_json::Value::from(key);
     }
-    value.to_string()
+    Ok(value.to_string())
 }
 
 /// A host planning request: the job, its files, and the host's planner overrides.

@@ -15,9 +15,7 @@ use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::RootOutputKind;
-use wcol_plan::plan::job::{
-    Dialect, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
-};
+use wcol_plan::plan::job::{Dialect, Job, JobRequest, NamedObject, PlannerHints, TableLocation};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TaskProgram};
 
@@ -213,13 +211,11 @@ impl<'a> NativeTable<'a> {
         }
     }
 
-    /// The table as a job names it. Its files' names are for the request alone: the host opens
-    /// them itself.
+    /// The table as a job names it.
     pub(crate) fn source(&self) -> NamedObject {
-        let file = |at| ObjectLocation::Url(format!("http://x/{}/{at}.parquet", self.name));
         NamedObject {
             table: self.name.into(),
-            location: TableLocation::Objects((0..self.files).map(file).collect()),
+            location: TableLocation::Host { files: self.files },
             types: self.types.clone(),
         }
     }

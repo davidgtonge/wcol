@@ -166,7 +166,8 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
         scan: Some(ScanFloor::default()),
         ..Floor::default()
     };
-    let lets_it_run: [(&str, fn(&mut Worker<'_, '_, '_, Vec<u8>>)); 3] = [
+    type Does = fn(&mut Worker<'_, '_, '_, Vec<u8>>);
+    let lets_it_run: [(&str, Does); 3] = [
         ("a wake", |worker| worker.wake(&[1])),
         ("a growth done", |worker| worker.grown(0).unwrap()),
         ("an event from outside", |worker| {

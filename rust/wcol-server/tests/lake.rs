@@ -1,19 +1,18 @@
 //! Queries over PyIceberg's tables (`tests/fixtures/iceberg/make.py`), from a catalog and an S3 in
 //! this process. The answers are those `tests/iceberg-job.test.ts` has of the Cloudflare host.
 
-mod common;
 mod warehouse;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::TOKEN;
 use serde_json::{json, Value};
 use warehouse::{client, expected, table, warehouse};
+use warehouse::{Served, TOKEN};
 use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_data::stop::Until;
 use wcol_plan::plan::job::{Dialect, Sql};
-use wcol_remote::stop::Until;
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::tables::{Table, Version};
 
@@ -139,7 +138,7 @@ fn reads_only_files_the_filter_may_pass() {
 /// Once connected, a query on data that nobody has read opens no connection.
 #[test]
 fn a_query_finds_its_connections_open() {
-    let served = Arc::new(common::Lake {
+    let served = Arc::new(Served {
         // Longer than it takes to ask on all of them, so that none is used twice.
         latency: Duration::from_millis(100),
         ..warehouse()
@@ -149,8 +148,7 @@ fn a_query_finds_its_connections_open() {
     let Version::Snapshot(snapshot) = engine.locate(&events, None, &Until::Never).unwrap() else {
         panic!("an Iceberg table of files");
     };
-    let lake = engine.lake.as_ref().unwrap();
-    lake.connect(&snapshot).unwrap();
+    engine.remote.as_ref().unwrap().connect(&snapshot).unwrap();
     let open = served.connections.load(Ordering::Relaxed);
     assert!(open > 64, "{open}");
     rows_on(&engine, &[events], "SELECT * FROM t", 4).unwrap();
@@ -163,7 +161,7 @@ fn a_query_finds_its_connections_open() {
 fn a_second_query_asks_s3_for_nothing() {
     let served = Arc::new(warehouse());
     let engine = client(&served, TOKEN);
-    let lake = engine.lake.as_ref().unwrap();
+    let lake = engine.lake().unwrap();
     let sql = "SELECT COUNT(*), SUM(id) FROM t WHERE id > (SELECT AVG(id) FROM t)";
     let first = rows_on(&engine, &[table("t", "trimmed")], sql, 4).unwrap();
     let asked = lake.s3.usage().requests;
@@ -173,7 +171,7 @@ fn a_second_query_asks_s3_for_nothing() {
         first
     );
     assert_eq!(lake.s3.usage().requests, asked);
-    assert!(lake.blocks.usage().hits > 0);
+    assert!(engine.remote.as_ref().unwrap().blocks.usage().hits > 0);
 
     let count =
         |lake: &Engine| rows_on(lake, &[table("t", "trimmed")], "SELECT COUNT(*) FROM t", 1);
@@ -187,7 +185,7 @@ fn a_second_query_asks_s3_for_nothing() {
 
 #[test]
 fn asks_again_where_s3_was_busy() {
-    let served = Arc::new(common::Lake {
+    let served = Arc::new(Served {
         failures: Mutex::new(3),
         ..warehouse()
     });

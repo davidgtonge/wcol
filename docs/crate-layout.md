@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with eighteen crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
+The Rust workspace is `rust/`, with twenty-two crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 
@@ -13,6 +13,7 @@ wcol-data             nothing of WCOL's
 wcol-iceberg          nothing of WCOL's
 wcol-http             nothing of WCOL's
 wcol-remote           wcol-data (its errors)
+wcol-cache            wcol-data (its errors)
 wcol-aggregate        wcol-data (the WCS1 envelope only)
 wcol-predicate        wcol-data
 wcol-parquet          wcol-data, wcol-predicate
@@ -20,10 +21,13 @@ wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
 wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg
 wcol-host             wcol-plan (the graph's types only), wcol-exec, wcol-data
 wcol                  wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote
+wcol-request          wcol-http, wcol-data
+wcol-athena           wcol-plan, wcol-remote, wcol-request, wcol-http, wcol-data
+wcol-lake             wcol-plan, wcol-remote, wcol-cache, wcol-data
 wcol-node-wasm        wcol-exec
 wcol-coordinator-wasm wcol-exec, wcol-plan
 wcol-reducer-server   wcol-host, wcol-exec, wcol-data, wcol-http
-wcol-server           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-http
+wcol-server           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-cache, wcol-lake, wcol-athena, wcol-request, wcol-http
 wcol-arrow            wcol, wcol-data
 wcol-nodejs           wcol, wcol-host, wcol-plan, wcol-exec, wcol-data
 wcol-python           wcol, wcol-arrow, wcol-host, wcol-data
@@ -35,7 +39,7 @@ wcol-python           wcol, wcol-arrow, wcol-host, wcol-data
 
 ### Data and kernels
 
-**`wcol-data`** holds the representations every other crate shares: batches and their column views, dictionaries, the selection mask's layout, the column catalog, dates, and the wire that data travels on (WCS1 frames, and the row-frame and dictionary-frame payloads). The error type and its classes, `WcolError` and `ErrorClass`, are here too (`src/error.rs`).
+**`wcol-data`** holds the representations every other crate shares: batches and their column views, dictionaries, the selection mask's layout, the column catalog, dates, and the wire that data travels on (WCS1 frames, and the row-frame and dictionary-frame payloads). The error type and its classes, `WcolError` and `ErrorClass`, are here too (`src/error.rs`), and `Until`, which says how long work is wanted (`src/stop.rs`).
 
 **`wcol-predicate`** is the predicate vocabulary (`Predicate`), its compilation, and the kernels that evaluate a predicate over a batch into a selection mask. The planner writes predicates and task programs carry them.
 
@@ -45,9 +49,13 @@ wcol-python           wcol, wcol-arrow, wcol-host, wcol-data
 
 **`wcol-iceberg`** reads an Iceberg table's metadata, manifest lists and manifests, and writes them for an append, without I/O. It refuses what it does not know rather than pass over it.
 
-**`wcol-remote`** reads files in S3 and at URLs by byte ranges: the HTTP client, its bound on requests at once, retries, request signatures, the AWS settings and a role's keys. It knows nothing of queries or Parquet.
+**`wcol-remote`** reads files in S3 and at URLs by byte ranges: the HTTP client, its bound on requests at once, retries, request signatures, the AWS settings and a role's keys. It also asks services small questions, as a catalog's and AWS's own APIs. It knows nothing of queries or Parquet.
+
+**`wcol-cache`** keeps what is read of files elsewhere: blocks of them on local disk under S3-FIFO, and small values in memory. Whoever uses it names a file, fetches its bytes and gives it a disk (`Disk`), so it knows nothing of S3, URLs, Parquet or queries. A name stands for the same bytes for ever, so that of a file that may change holds its version.
 
 **`wcol-http`** is a minimal HTTP/1.1 server, one thread per connection, for `wcol-reducer-server` and `wcol-server`.
+
+**`wcol-request`** is what bounds a request of a server's, whoever answers it: how long it is wanted, with a thread that watches for its end (`Watch`), and the memory its answer holds until it is sent (`Room`). `wcol-server` and `wcol-athena` share one `Room`, so that Athena's answers and the server's own count together.
 
 ### Tasks
 
@@ -71,6 +79,12 @@ wcol-exec/src/
 
 **`wcol-host`** runs one planned graph in this process: every task on one thread or a pool of them (`src/run_native/`), within a memory budget, reading its sources by byte ranges and writing each sink to a writer its caller gives. It also holds reads and writes at an offset of a file (`src/file_at.rs`), the memory a process may use (`src/usable_memory.rs`), and what a run is measured with (`src/alloc_track.rs`, `src/usage.rs`). It plans nothing, and knows no SQL, no Parquet footer and no job of several graphs: those are `wcol`'s. What it owns and must not do is in `rust/wcol-host/AGENTS.md`, and its design in [native-host.md](native-host.md).
 
+### Tables elsewhere
+
+**`wcol-lake`** says which files an Iceberg table of a catalog is of now, and which of those a query may need. The catalog is one of the Iceberg REST protocol, or AWS Glue. `wcol-plan` reads the metadata and names the next files to read; this crate fetches them and keeps them in memory. It opens no data file and runs no query, so it knows nothing of the native host.
+
+**`wcol-athena`** puts Amazon Athena beside a query server. It hands Athena what the server did not answer, and answers Athena's own API, so that Athena's clients need only the server's address. Of the server it knows one trait, `Here`: answer this SQL while the request lasts, or say why not. It has no engine.
+
 ### Programs
 
 **`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files (`src/query.rs`) as typed rows (`src/query/rows.rs`) or through Arrow's C interface (`src/arrow_c.rs`), which tables in memory come by too, Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
@@ -83,7 +97,7 @@ wcol-exec/src/
 
 **`wcol-reducer-server`** serves one reducer over HTTP, for a Cloudflare Container. It runs the reducer on `wcol-host` and has no reduction, scheduling or spill logic of its own.
 
-**`wcol-server`** answers SQL over HTTP, of files on its machine and of Iceberg tables in S3 ([server.md](server.md)). Queries run on `wcol`'s native host, a bounded number at once. Between them it keeps files open with their footers, and of Iceberg tables their metadata too, and blocks of data files on local disk under S3-FIFO. Its `athena` module, used only with `--athena`, answers Athena's own API and sends Athena the rest ([athena.md](athena.md)). It is optional: nothing depends on it, and it alone turns on `wcol-plan`'s `trino` feature.
+**`wcol-server`** answers SQL over HTTP, of files on its machine, in S3 and at URLs, and of Iceberg tables ([server.md](server.md)). Queries run on `wcol`'s native host, a bounded number at once. Between them it keeps files open with their footers, of Iceberg tables (`wcol-lake`) their metadata too, and blocks of files elsewhere in one `wcol-cache`. With `--athena`, and only then, `wcol-athena` stands beside it ([athena.md](athena.md)). It alone turns on `wcol-plan`'s `trino` feature.
 
 **`wcol-nodejs`** is the native add-on of the `@wcol/node` npm package (`nodejs/`). All of its `unsafe` is in `src/napi.rs`.
 

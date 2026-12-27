@@ -487,7 +487,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 
   Without a file elsewhere the command makes no client, reads no setting and starts no thread
   for them. Every read of a file asks for the version that its footer came from, and a file with
-  neither an ETag nor a time is refused, as nothing could tell that it changed.
+  neither a strong ETag nor a time is refused, as nothing could tell that it changed. Where it has
+  both an ETag and a time, both must stay the same.
 
   Now and then one answer comes at a trickle, or stops in the middle, while the others come at full
   speed, and the query waits for it. The client drops such an answer and asks for the bytes that

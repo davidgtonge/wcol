@@ -1,0 +1,24 @@
+[package]
+name = "wcol-athena"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Amazon Athena beside a query server: it answers what the server does not, and its clients reach the server by its own API"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+wcol-data = { path = "../wcol-data" }
+wcol-http = { path = "../wcol-http" }
+wcol-plan = { path = "../wcol-plan", features = ["native", "iceberg"] }
+wcol-remote = { path = "../wcol-remote" }
+wcol-request = { path = "../wcol-request" }
+# Random numbers: rustls has it built already.
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[dev-dependencies]
+ureq = { version = "~3.6", default-features = false }

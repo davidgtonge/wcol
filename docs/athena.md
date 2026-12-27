@@ -75,7 +75,7 @@ QuickSight has no such setting.
 2. A query that ran here has a name of ours. `GetQueryExecution`, `BatchGetQueryExecution`, `GetQueryResults` and `StopQueryExecution` know it. Its `DataScannedInBytes` is 0, as Athena scanned nothing.
 3. A query that cannot run here starts in Athena, with the client's own request. The client is told Athena's name for it, and what it asks after that goes to Athena as it is. If the client has our name already, its questions go to Athena under Athena's.
 4. Every other operation, such as `ListDatabases`, goes to Athena.
-5. If Athena is too busy to start a query, the server asks it again a few times, and then tells the client. A client that asks once more with the same `ClientRequestToken` starts the query anew. The same token with another request is an error, as in Athena.
+5. If Athena is too busy to start a query, the server asks it again a few times, and then tells the client: after about 61 s at most, as each of four attempts may take 15 s. A client that asks once more with the same `ClientRequestToken` starts the query anew. The same token with another request is an error, as in Athena.
 
 AWS's own SDKs and command send a token with every query they start. **A client that sends none must not repeat a write**, such as an `INSERT`: each request then starts another query, as in Athena.
 

@@ -11,11 +11,11 @@
 //! they came. Of heavy ones, which scan much, only half as many run at once, and in the
 //! background, so that others always have a turn to wait for and cores to run on. One that waits too
 //! long for its turn is answered 503, so that a crowd is told to come back rather than all being
-//! slow. One stops at its time limit, or once its client has gone ([`stop`](crate::stop)), and an
-//! answer is held only while there is [`room`](crate::room). There is no authentication: a proxy's
+//! slow. One stops at its time limit, or once its client has gone ([`stop`](wcol_request::stop)), and an
+//! answer is held only while there is [`room`](wcol_request::room). There is no authentication: a proxy's
 //! job. A web page is not heard, though ([`callers`](crate::callers)).
 //!
-//! With an Athena beside it ([`athena`](crate::athena)), every query that is not answered here goes
+//! With an Athena beside it (`wcol-athena`), every query that is not answered here goes
 //! there: one that the engine refuses or fails, that comes when no turn is free, or that Athena may
 //! read otherwise, whose SQL is Trino's. So does what is no query, a write among them. Not so one
 //! whose answer is over the limit, or finds no room: Athena's would be held to the same.
@@ -24,25 +24,22 @@
 use std::borrow::Cow;
 use std::io::Read;
 use std::net::TcpListener;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use wcol::native_job::TooLarge;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_http::{Body, Connections, Method, Reply, Request};
+use wcol_athena::{Athena, Beside, Here, Times};
+use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
+use wcol_http::{Connections, Method, Reply, Request};
 use wcol_plan::plan::job::{Dialect, Sql};
 use wcol_remote::turns::{Turn, Turns};
+use wcol_request::room::{held, NoRoom, Room, Share};
+use wcol_request::stop::{Stop, Watch, Why};
 
-use crate::athena::beside::{check_names, Beside};
-use crate::athena::Athena;
 use crate::background;
 use crate::callers::Callers;
 use crate::engine::{Answer, Engine, Limits};
-use crate::room::{NoRoom, Room, Share, NO_ROOM};
-use crate::stop::{Stop, Watch, Why};
 use crate::tables::Table;
 use crate::versions::Versions;
 
@@ -104,20 +101,20 @@ pub struct Server {
     turns: Turns,
     /// The heavy queries' own, each taken before one of `turns`.
     heavy: Turns,
-    pub(crate) room: Arc<Room>,
-    pub(crate) settings: Settings,
+    room: Arc<Room>,
+    settings: Settings,
     athena: Option<Arc<Beside>>,
 }
 
 /// A query's answer, and the room it has until it is sent.
-pub(crate) struct Answered {
-    pub answer: Answer,
-    pub share: Share,
+struct Answered {
+    answer: Answer,
+    share: Share,
     /// How long the query waited for its turns.
     waited: Duration,
 }
 
-pub(crate) enum Failed {
+enum Failed {
     /// No turn came in time.
     Crowded,
     /// It ran, and there is no room for its answer while others are sent.
@@ -127,19 +124,12 @@ pub(crate) enum Failed {
     Query(WcolError),
 }
 
-impl Failed {
-    pub fn reason(&self) -> &str {
-        match self {
-            Self::Crowded => "no turn was free",
-            Self::Unheld => NO_ROOM,
-            Self::TooLarge(why) | Self::Query(why) => why.as_str(),
-        }
-    }
-
-    /// Print a fault of the engine, which Athena's answer would hide.
-    pub fn show_fault(&self) {
-        if matches!(self, Self::Query(why) if why.class() == ErrorClass::Bug) {
-            eprintln!("a fault of the engine: {}", self.reason());
+impl From<Failed> for WcolError {
+    fn from(failed: Failed) -> Self {
+        match failed {
+            Failed::Crowded => Self::new(ErrorClass::Retryable, "no turn was free"),
+            Failed::Unheld => NoRoom::Now.into(),
+            Failed::TooLarge(why) | Failed::Query(why) => why,
         }
     }
 }
@@ -168,6 +158,7 @@ impl From<TooLarge> for Failed {
 impl Server {
     pub fn new(engine: Engine, mode: Mode, settings: Settings) -> WcolResult<Self> {
         let wrong = |why| WcolError::new(ErrorClass::BadInput, why);
+        let room = Arc::new(Room::new(settings.limits.answer));
         let (versions, athena) = match mode {
             Mode::Alone(tables) => (Versions::of(&engine, tables, settings.stale)?, None),
             Mode::Beside(athena, tables) => {
@@ -175,8 +166,7 @@ impl Server {
                     let why = "Athena answers Trino's SQL: the queries must be of it";
                     return Err(wrong(why));
                 }
-                let none = || wrong("Athena needs a catalog and S3");
-                let s3 = Arc::clone(&engine.lake.as_ref().ok_or_else(none)?.s3);
+                let s3 = Arc::clone(&engine.lake()?.s3);
                 let versions = match tables {
                     Tables::Named(tables) => {
                         check_names(&tables, &athena.database)?;
@@ -184,7 +174,12 @@ impl Server {
                     }
                     Tables::Learned => Versions::learned(athena.database.clone(), settings.stale),
                 };
-                let beside = Beside::new(*athena, s3, settings.limits.answer)?;
+                let times = Times {
+                    hold: settings.hold,
+                    work: settings.limits.time,
+                    room: settings.wait,
+                };
+                let beside = Beside::new(*athena, s3, Arc::clone(&room), times)?;
                 (versions, Some(Arc::new(beside)))
             }
         };
@@ -196,7 +191,7 @@ impl Server {
             connected,
             turns: Turns::new(settings.at_once),
             heavy: Turns::new(settings.at_once.div_ceil(2)),
-            room: Arc::new(Room::new(settings.limits.answer)),
+            room,
             settings,
         })
     }
@@ -237,7 +232,10 @@ impl Server {
                 .unwrap_or_default()
                 .to_owned();
             return match read(request.body) {
-                Ok(body) => self.athena_api(beside, &target, &body),
+                Ok(body) => {
+                    let here: Arc<dyn Here> = self.clone();
+                    beside.api(here, &target, &body)
+                }
                 Err((status, why)) => failed(status, &why),
             };
         }
@@ -258,7 +256,7 @@ impl Server {
             Ok(answered) => {
                 let mut headers = vec![("server-timing", server_timing(&answered))];
                 if let Some(beside) = &self.athena {
-                    beside.kept.fetch_add(1, Ordering::Relaxed);
+                    beside.count_kept();
                     headers.push(("x-wcol-engine", "wcol".into()));
                 }
                 return Reply::Json(
@@ -271,23 +269,27 @@ impl Server {
         };
         match (why, &self.athena) {
             // Athena's answer would need the same room, under the same limit, and be paid for.
-            (why @ Failed::Unheld, _) => failed(503, why.reason()),
-            (Failed::TooLarge(why), _) => failed(status_of(&why), why.as_str()),
+            (why @ (Failed::Unheld | Failed::TooLarge(_)), _) => refused(why.into()),
             // Nobody is there to read what Athena would be paid for.
-            (why, Some(beside)) if stop.why() != Some(Why::Left) => beside.delegate(
-                sql,
-                self.settings.limits.row_cap,
-                self.room.share(),
-                &why,
-                is_gone,
-            ),
+            (why, Some(beside)) if stop.why() != Some(Why::Left) => {
+                let most = self.settings.limits.row_cap;
+                let handed = beside.delegate(sql, most, &why.into(), is_gone);
+                match handed.answer {
+                    Some(Ok(answer)) => Reply::Json(200, handed.headers, answer),
+                    Some(Err(why)) => {
+                        let why_not = Box::new(error(why.as_str()));
+                        Reply::Json(status_of(&why), handed.headers, why_not)
+                    }
+                    None => crowded(handed.headers),
+                }
+            }
             (Failed::Crowded, _) => crowded(Vec::new()),
-            (Failed::Query(why), _) => failed(status_of(&why), why.as_str()),
+            (why @ Failed::Query(_), _) => refused(why.into()),
         }
     }
 
     /// The answer to `sql`, unless `watch` stops it.
-    pub(crate) fn answer(&self, sql: &str, watch: &mut Watch<'_>) -> Result<Answered, Failed> {
+    fn answer(&self, sql: &str, watch: &mut Watch<'_>) -> Result<Answered, Failed> {
         let mut waited = Duration::ZERO;
         let turn = self.turn(&self.turns, &mut waited, watch)?;
         let alone = match &self.athena {
@@ -360,11 +362,12 @@ impl Server {
             "tables": tables,
             "waiting": self.turns.waiting() + self.heavy.waiting(),
         });
-        if let Some(lake) = &self.engine.lake {
-            let (blocks, s3) = (lake.blocks.usage(), lake.s3.usage());
+        if let Some(remote) = &self.engine.remote {
+            let (blocks, asked) = (remote.blocks.usage(), remote.usage());
             status["cache"] = json!({ "hits": blocks.hits, "unwritten": blocks.unwritten });
-            status["s3"] =
-                json!({ "requests": s3.requests, "bytes": s3.bytes, "repeats": s3.repeats });
+            status["fetched"] = json!({
+                "requests": asked.requests, "bytes": asked.bytes, "repeats": asked.repeats,
+            });
         }
         if let Some(beside) = &self.athena {
             status["answered"] = beside.status();
@@ -373,11 +376,38 @@ impl Server {
     }
 }
 
+impl Here for Server {
+    fn answer(&self, sql: &str, watch: &mut Watch<'_>) -> WcolResult<wcol_athena::Answer> {
+        let Answered { answer, share, .. } = Server::answer(self, sql, watch)?;
+        let Answer { json, types, .. } = answer;
+        Ok(wcol_athena::Answer { json, types, share })
+    }
+}
+
+/// That the SQL's names are the same tables' in Athena's `database`.
+fn check_names(tables: &[Table], database: &str) -> WcolResult<()> {
+    for table in tables {
+        let Table::Iceberg { name, of: iceberg } = table else {
+            let why = format!("table {} is of files: Athena has none such", table.name());
+            return Err(WcolError::new(ErrorClass::BadInput, why));
+        };
+        if iceberg.namespace != [database] || iceberg.table != *name {
+            let why = format!(
+                "table {name} is {}.{} in the catalog: Athena would read {database}.{name}",
+                iceberg.namespace.join("."),
+                iceberg.table,
+            );
+            return Err(WcolError::new(ErrorClass::BadInput, why));
+        }
+    }
+    Ok(())
+}
+
 /// Open the connections to the store ahead of the queries, and say when, if there is one and it is
 /// known where to.
 fn connect(engine: &Engine, versions: &Versions) -> Option<Instant> {
-    let lake = engine.lake.as_ref()?;
-    versions.connect(lake).then(Instant::now)
+    let remote = engine.remote.as_ref()?;
+    versions.connect(remote).then(Instant::now)
 }
 
 /// A request's body, or the status and the reason that it is not read.
@@ -392,12 +422,12 @@ fn read(body: &mut dyn Read) -> Result<String, (u16, String)> {
     }
 }
 
-pub(crate) fn crowded(mut headers: Vec<(&'static str, String)>) -> Reply {
+fn crowded(mut headers: Vec<(&'static str, String)>) -> Reply {
     headers.push(("retry-after", "1".into()));
     Reply::Json(503, headers, Box::new(error("too many queries at once")))
 }
 
-pub(crate) fn status_of(why: &WcolError) -> u16 {
+fn status_of(why: &WcolError) -> u16 {
     match why.class() {
         ErrorClass::BadInput | ErrorClass::Refused => 400,
         ErrorClass::Retryable => 503,
@@ -405,8 +435,12 @@ pub(crate) fn status_of(why: &WcolError) -> u16 {
     }
 }
 
-pub(crate) fn error(why: &str) -> String {
+fn error(why: &str) -> String {
     json!({ "error": why }).to_string()
+}
+
+fn refused(why: WcolError) -> Reply {
+    failed(status_of(&why), why.as_str())
 }
 
 fn failed(code: u16, why: &str) -> Reply {
@@ -415,23 +449,6 @@ fn failed(code: u16, why: &str) -> Reply {
         _ => Vec::new(),
     };
     Reply::Json(code, headers, Box::new(error(why)))
-}
-
-/// `body`, whose room is `share`'s until it is sent.
-pub(crate) fn held(body: Body, share: Share) -> Body {
-    struct Held {
-        body: Body,
-        _share: Share,
-    }
-    impl AsRef<str> for Held {
-        fn as_ref(&self) -> &str {
-            (*self.body).as_ref()
-        }
-    }
-    Box::new(Held {
-        body,
-        _share: share,
-    })
 }
 
 fn server_timing(answered: &Answered) -> String {

@@ -1,5 +1,4 @@
-//! What is small and read by every query, kept in memory between them: a table's metadata files and
-//! its data files' footers. Files never change under a name, so nothing goes stale.
+//! What is small and read by every query, kept in memory between them, as a table's metadata is.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};

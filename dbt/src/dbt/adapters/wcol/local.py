@@ -133,8 +133,9 @@ class LocalEngine:
 
     _turns = threading.BoundedSemaphore(2)
 
-    def __init__(self, folder: Folder):
+    def __init__(self, folder: Folder, sources_in_s3: bool = False):
         self._folder = folder
+        self._sources_in_s3 = sources_in_s3
         self._cancelled = False
 
     def query(self, run_id: str, tables: Tables, sql: str) -> Rows:
@@ -164,7 +165,7 @@ class LocalEngine:
             if self._cancelled:
                 raise WcolError("cancelled before it ran")
             try:
-                yield wcol.query(named, sql)
+                yield wcol.query(named, sql, s3=self._sources_in_s3)
             except wcol.WcolError as error:
                 raise WcolError(str(error), error.code.removeprefix("WCOL_").lower()) from error
 
@@ -173,10 +174,19 @@ class LocalEngine:
             raise WcolError(f"{name} is an Iceberg table, which a local target does not read. Give the source key or keys")
         if table.bucket != DEFAULT_BUCKET:
             raise WcolError(f"{name} is in the bucket {table.bucket}, and a local target has none but its `path`")
-        if any("://" in key for key in table.keys):
+        if not self._sources_in_s3 and any(_is_elsewhere(key) for key in table.keys):
             # Without the key, as a URL may hold a signature.
-            raise WcolError(f"{name} is at a URL, and a local target reads only files of this machine. Copy it here first")
-        return {"files": [self._folder.root / key for key in table.keys], "types": dict(table.types)}
+            raise WcolError(
+                f"{name} is not on this machine. A target with a path reads files in S3 if its profile has "
+                "`sources_in_s3: true`, and none at a URL: copy those here first"
+            )
+        # The engine refuses what it does not read elsewhere, such as a URL.
+        files = [key if _is_elsewhere(key) else self._folder.root / key for key in table.keys]
+        return {"files": files, "types": dict(table.types)}
+
+
+def _is_elsewhere(key: str) -> bool:
+    return "://" in key
 
 
 def open_folder(path: Path) -> Folder:

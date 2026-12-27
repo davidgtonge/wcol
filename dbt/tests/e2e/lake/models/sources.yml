@@ -1,0 +1,7 @@
+sources:
+  - name: lake
+    tables:
+      - name: visits
+        config:
+          meta:
+            wcol: { keys: ["s3://lake/visits 1.parquet", raw/visits.parquet] }

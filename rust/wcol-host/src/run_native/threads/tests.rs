@@ -155,6 +155,44 @@ fn a_run_that_ends_with_a_spill_op_out_says_why_it_ended() {
     }
 }
 
+/// A task that finds no place free leaves its spill op with its session, not taken, and parks: a
+/// place that comes free wakes it, and it goes on to its end.
+#[test]
+fn a_task_takes_no_op_until_it_has_a_place() {
+    let pool = Pool::new(0, 0, vec![Floor::default()]).unwrap();
+    let going = AtomicBool::new(false);
+    let tasks = vec![parked(holding(1, numbering()))];
+    let shared = shared_within(pool, tasks, &[], &going);
+    let places = shared.threads.places();
+    // Held as by I/O in flight.
+    shared.change(&mut shared.lock(), |state| {
+        assert!((0..places).all(|_| state.reserve(0)));
+    });
+    std::thread::scope(|scope| {
+        let shared = &shared;
+        scope.spawn(move || work(scope, shared));
+        let op = || match shared.lock().table.slots() {
+            [Life::Parked {
+                task,
+                queued: false,
+            }] => Some(task.spill.op),
+            _ => None,
+        };
+        let parks = within(TEN_SECONDS, || op().is_some());
+        let op = op();
+        shared.change(&mut shared.lock(), |state| {
+            (0..places).for_each(|_| state.free_place());
+        });
+        let ends = within(TEN_SECONDS, || shared.signals.over());
+        if !ends {
+            // Else a worker nothing wakes would hold the test for ever.
+            shared.fail(&mut shared.lock(), NativeError::Cancelled);
+        }
+        assert_eq!((parks, op, ends), (true, Some(SpillOp::None), true));
+    });
+    assert_eq!(shared.lock().failed, None);
+}
+
 /// An answer to a spill op that its task does not wait for is a bug, and fails the run: the
 /// session would go on from an op it never offered.
 #[test]

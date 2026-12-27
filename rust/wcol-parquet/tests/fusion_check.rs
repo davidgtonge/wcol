@@ -269,7 +269,7 @@ fn column_usage_is_independent_materialize_and_filter() {
 
 #[test]
 fn dict_ids_lookup_acceptance() {
-    let accept = [0u8, 1, 0, 1];
+    let accept = [false, true, false, true];
     let ids = [0u32, 1, 3, 2];
     let mut mask = Selection::all(4);
     predicate::and_dict_ids(&mut mask, 0, &ids, &accept);

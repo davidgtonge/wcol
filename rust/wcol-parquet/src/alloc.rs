@@ -21,10 +21,11 @@ pub(crate) fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, TryReserv
     Ok(vec)
 }
 
-/// Numbers, for which all-zero bytes are a value: [`zeroed`] hands out zeroed memory as values
-/// of these types, so nothing else may implement it.
+/// Numbers and `bool`, for which all-zero bytes are a value: [`zeroed`] hands out zeroed memory
+/// as values of these types, so nothing else may implement it.
 pub(crate) trait Zeroable: Copy {}
 
+impl Zeroable for bool {}
 impl Zeroable for u8 {}
 impl Zeroable for u32 {}
 impl Zeroable for i32 {}

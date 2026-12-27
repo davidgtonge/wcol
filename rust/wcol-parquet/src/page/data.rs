@@ -100,14 +100,15 @@ impl DataPage {
     pub fn new(page: &[u8], data: Data, dictionary: Option<u32>) -> Result<Self, Malformed> {
         let end = page.len();
         let (definitions, start) = match data.levels {
-            Levels::None => (Definitions::Required, 0),
+            Levels::None => (Definitions::Required, data.repetition),
             Levels::V1 => {
                 let (levels, stop) = Hybrid::length_prefixed(page, 0, end, 1)?;
                 (Definitions::V1(levels), stop)
             }
             Levels::V2 { bytes, nulls } => {
-                let levels = Hybrid::new(0, bytes, 1)?;
-                (Definitions::V2 { levels, nulls }, bytes)
+                let end = data.repetition + bytes;
+                let levels = Hybrid::new(data.repetition, end, 1)?;
+                (Definitions::V2 { levels, nulls }, end)
             }
         };
         let values = match data.encoding {

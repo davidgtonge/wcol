@@ -98,7 +98,7 @@ fn members_of(
 ) -> WcolResult<HashMap<u32, Vec<usize>>> {
     let place = |unit: u32, member: &u32| {
         places.get(member).copied().ok_or_else(|| {
-            format!("claim unit {unit} names row group {member} this scan has no plan for")
+            format!("claim unit {unit} names member {member}, which this scan does not read")
         })
     };
     let units = units.iter().map(|unit| {

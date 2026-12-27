@@ -369,6 +369,50 @@ fn rows_go_to_their_values_folders() {
     assert_eq!(names(&path), ["odd=0", "odd=1"]);
 }
 
+/// A partition whose folder a disk cannot have fails the export for good, and not as one to try
+/// again: a value too long for a name, and on a disk that ignores case two that differ in it alone.
+#[test]
+fn a_value_the_disk_has_no_folder_for_is_not_to_be_tried_again() {
+    let folder = Folder::new("folders");
+    let ignores_case = {
+        fs::create_dir(folder.join("case")).unwrap();
+        folder.join("CASE").exists()
+    };
+    let by = Options {
+        partition_by: vec!["d".into()],
+        ..Options::default()
+    };
+    let export = |name: &str, values: &str| {
+        let source = folder.join(&format!("{name}.csv"));
+        fs::write(&source, format!("d,n\n{values}")).unwrap();
+        let target = Target::Folder(folder.join(name));
+        export(
+            &source,
+            "SELECT d, n FROM t",
+            target,
+            &by,
+            threads(),
+            BUDGET,
+        )
+    };
+
+    let long = export("long", &format!("{},1\n", "x".repeat(300))).unwrap_err();
+    assert_eq!(long.class(), ErrorClass::BadInput, "{long}");
+
+    let both = export("both", "a,1\nA,2\n");
+    if ignores_case {
+        let why = both.unwrap_err();
+        assert_eq!(why.class(), ErrorClass::Refused, "{why}");
+        assert!(
+            why.as_str().starts_with("this disk has one name for d="),
+            "{why}"
+        );
+    } else {
+        assert_eq!(names(&folder.join("both")), ["d=A", "d=a"]);
+        assert_eq!(both.unwrap().written.rows, 2);
+    }
+}
+
 /// The options of a job's `parquet` output do what they say there.
 #[test]
 fn options_size_the_files_and_row_groups() {

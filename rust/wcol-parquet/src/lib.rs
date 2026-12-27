@@ -256,7 +256,8 @@ pub enum Malformed {
     Snappy,
     /// A page that decompresses to a size other than its header's.
     PageSize,
-    /// A gzip member with a bad header, corrupt DEFLATE data, or bytes after it.
+    /// A gzip member with a bad header or corrupt DEFLATE data, or bytes after it that begin no
+    /// other.
     Gzip,
     /// A ZSTD frame libzstd rejects: a bad header or block, a window larger than the format
     /// allows, or bytes after the last frame that are not one.

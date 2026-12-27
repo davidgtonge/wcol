@@ -11,14 +11,14 @@ from dbt.adapters.wcol.refs import Model
 from dbt.adapters.wcol.relation import WcolRelation
 from dbt.adapters.wcol.session import Session
 
-# Rows read to tell a table's column types: the job API's answers carry no schema.
+# Rows read to tell a table's column types, as answers carry no schema.
 TYPE_SAMPLE_ROWS = 100
 
 
 class WcolAdapter(SQLAdapter):
     """
-    The relations are the catalogue entries in the bucket (`layout`), so what a warehouse
-    adapter does with SQL statements about tables is done here with objects.
+    The relations are the catalogue entries (`layout`), so what a warehouse
+    adapter does with SQL statements about tables is done here with `Objects`.
     """
 
     ConnectionManager = WcolConnectionManager
@@ -29,9 +29,9 @@ class WcolAdapter(SQLAdapter):
     def date_function(cls) -> str:
         return "current_timestamp"
 
-    @classmethod
-    def is_cancelable(cls) -> bool:
-        return False
+    def is_cancelable(self) -> bool:
+        """The coordinator has no way to stop a job."""
+        return self.config.credentials.path is not None
 
     def debug_query(self) -> None:
         self._session().check()
@@ -40,7 +40,7 @@ class WcolAdapter(SQLAdapter):
     def build_table(self, relation: BaseRelation, sql: str) -> AdapterResponse:
         sql = self.connections._add_query_comment(sql)
         built = self._session().build(Model(relation.schema, relation.identifier), sql)
-        return AdapterResponse(_message=f"BUILT {built.files} file(s)", code="BUILT", query_id=built.job_id)
+        return AdapterResponse(_message=f"BUILT {built.files} file(s)", code="BUILT", query_id=built.run_id)
 
     def list_schemas(self, database: str) -> list:
         return self._session().schemas()

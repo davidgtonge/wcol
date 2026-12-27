@@ -4,11 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dbt-wcol"
-description = "dbt adapter for WCOL, an analytical SQL engine on Cloudflare"
+description = "dbt adapter for WCOL, an analytical SQL engine over Parquet and CSV files"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dynamic = ["version"]
+# A target on this machine also needs the `wcol` package, which is not on PyPI to be named here.
 dependencies = [
   "boto3>=1.36",
   "dbt-adapters>=1.16,<2",
@@ -21,6 +22,10 @@ test = ["dbt-core>=1.10,<2", "pytest>=8"]
 
 [tool.hatch.version]
 path = "src/dbt/adapters/wcol/__version__.py"
+
+[tool.hatch.build]
+# The repository ignores `*.sql` but dbt's, by a path from its root, which hatch reads from here.
+artifacts = ["src/dbt/include/**/*.sql"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dbt"]

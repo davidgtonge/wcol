@@ -1,5 +1,7 @@
 //! A scan program on the wire: its source, its computed columns, its filter and its output.
 
+use std::num::NonZeroU64;
+
 #[cfg(feature = "csv")]
 use super::csv;
 #[cfg(feature = "native")]
@@ -132,7 +134,7 @@ fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) 
             push_var_signed(out, i64::from(chunk.codec));
             push_var(out, u64::from(chunk.length));
             out.push(u8::from(chunk.dict_encoded));
-            push_var(out, chunk.uncompressed);
+            push_var(out, chunk.uncompressed.map_or(0, NonZeroU64::get));
             push_option(out, chunk.encodings);
             push_option(out, chunk.dictionary_bytes);
             match chunk.int_range {
@@ -168,7 +170,7 @@ fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
                         .map_err(|_| Malformed::Invalid("a codec past 32 bits"))?,
                     length: cur.var_u32()?,
                     dict_encoded: cur.flag("flag")?,
-                    uncompressed: cur.var()?,
+                    uncompressed: NonZeroU64::new(cur.var()?),
                     encodings: cur.option("option's flag", Cursor::var)?,
                     dictionary_bytes: cur.option("option's flag", Cursor::var)?,
                     int_range: cur.option("integer range's flag", |cur| {

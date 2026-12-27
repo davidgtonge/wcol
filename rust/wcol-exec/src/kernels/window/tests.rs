@@ -789,11 +789,39 @@ fn a_float_sum_keeps_nothing_of_the_rows_that_left_its_frame() {
     );
 }
 
-/// A rank written to a column that has no room for it fails: it would be a zero.
+/// A value written to a column that has no room for it fails: it would be a zero.
 #[test]
 fn a_value_goes_only_in_a_column_of_its_type() {
     let mut ranks = Values::of(WindowFunction::Rank, None, 1).unwrap();
-    assert!(ranks.set_int(0, 2).is_ok() && ranks.set_float(0, 0.5).is_err());
+    assert!(ranks.set_int(0, 2).is_ok() && ranks.set_float(0, 0.5, 1).is_err());
     let mut shares = Values::of(WindowFunction::CumeDist, None, 1).unwrap();
-    assert!(shares.set_float(0, 0.5).is_ok() && shares.set_int(0, 2).is_err());
+    assert!(shares.set_float(0, 0.5, 1).is_ok() && shares.set_int(0, 2).is_err());
+}
+
+/// An aggregate that no window has fails in any column: it would be a count or a sum.
+#[test]
+fn an_aggregate_of_no_window_is_no_value() {
+    let columns = || {
+        [
+            Values::Int(vec![0]),
+            Values::Wide(vec![0], vec![0]),
+            Values::Float(vec![0.0], vec![0]),
+        ]
+    };
+    let fits = |kind| columns().map(|mut to| to.set_aggregate(0, kind, &Sum::default()).is_ok());
+    for kind in [AggKind::CountStar, AggKind::Count] {
+        assert_eq!(fits(kind), [true, false, false], "{kind}");
+    }
+    assert_eq!(fits(AggKind::Sum), [false, true, true]);
+    assert_eq!(fits(AggKind::Avg), [false, false, true]);
+    for kind in [
+        AggKind::Min,
+        AggKind::Max,
+        AggKind::CountDistinct,
+        AggKind::ApproxDistinct,
+        AggKind::VarPop,
+        AggKind::VarSamp,
+    ] {
+        assert_eq!(fits(kind), [false; 3], "{kind}");
+    }
 }

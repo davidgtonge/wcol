@@ -78,14 +78,23 @@ unsafe fn c_text<'a>(at: *const c_char) -> Option<&'a CStr> {
     (!at.is_null()).then(|| unsafe { CStr::from_ptr(at) })
 }
 
+/// `text`, which the interface has in UTF-8: empty if there is none.
+fn utf8(text: Option<&CStr>) -> WcolResult<&str> {
+    let text = text.unwrap_or_default().to_str();
+    text.map_err(|_| bad("a name or a type that is not UTF-8"))
+}
+
 impl ArrowSchema {
-    /// One of this schema's own C strings, which the interface has in UTF-8: empty if it is null,
-    /// as a name may be.
-    pub(super) fn text(&self, own: *const c_char) -> WcolResult<&str> {
-        // SAFETY: its strings live as long as it does.
-        let text = unsafe { c_text(own) }.unwrap_or_default();
-        text.to_str()
-            .map_err(|_| bad("a name or a type that is not UTF-8"))
+    /// Its name: empty if it has none.
+    pub(super) fn name(&self) -> WcolResult<&str> {
+        // SAFETY: the interface's: null, or a C string that lives as long as this schema.
+        utf8(unsafe { c_text(self.name) })
+    }
+
+    /// Its type, as the interface writes one.
+    pub(super) fn format(&self) -> WcolResult<&str> {
+        // SAFETY: as in `name`.
+        utf8(unsafe { c_text(self.format) })
     }
 
     pub(super) fn children(&self) -> WcolResult<Vec<&ArrowSchema>> {
@@ -133,8 +142,21 @@ impl ArrowSchema {
 }
 
 impl ArrowArray {
+    /// Whether some of its rows are NULL as a whole, where it is a batch.
+    pub(super) fn has_null_rows(&self) -> WcolResult<bool> {
+        let first = usize::try_from(self.offset).map_err(|_| bad("an offset below 0"))?;
+        let rows = usize::try_from(self.length).map_err(|_| bad("a length below 0"))?;
+        // SAFETY: they are all its rows.
+        let valid = unsafe { self.valid(first, rows)? };
+        Ok(valid.is_some_and(|valid| !(0..rows).all(|row| valid.get(row))))
+    }
+
     /// Column `at` of this batch, which lies as `layout` says, over all the batch's rows.
-    pub(super) fn column(&self, at: usize, layout: Layout) -> WcolResult<HeldColumn<'_>> {
+    ///
+    /// # Safety
+    /// `layout` is that of the column's type: it says how wide the values are, and so how much of
+    /// each buffer is read.
+    pub(super) unsafe fn column(&self, at: usize, layout: Layout) -> WcolResult<HeldColumn<'_>> {
         if at as i64 >= self.n_children || self.children.is_null() {
             return Err(bad("a column it does not have"));
         }
@@ -146,84 +168,103 @@ impl ArrowArray {
             return Err(bad("a column shorter than its batch"));
         }
         let (first, rows) = ((first + child.offset) as usize, rows as usize);
-        let values = match layout {
-            Layout::Bool => HeldValues::Bools(Bits {
-                bytes: child.buffer(1, 0, (first + rows).div_ceil(8))?,
-                offset: first,
-            }),
-            Layout::Int(kind) => HeldValues::Ints(child.ints(first, rows, kind)?),
-            Layout::I128 => HeldValues::I128(child.buffer(1, first, rows)?),
-            Layout::F32 => HeldValues::F32(child.buffer(1, first, rows)?),
-            Layout::F64 => HeldValues::F64(child.buffer(1, first, rows)?),
-            Layout::Text(kind) => HeldValues::Texts(child.texts(first, rows, kind)?),
-            Layout::Keyed { keys, entries } => {
-                // SAFETY: null, or an array that lives as long as this one.
-                let dictionary = unsafe { child.dictionary.as_ref() };
-                let dictionary = dictionary.ok_or_else(|| bad("keys without their dictionary"))?;
-                let (start, count) = (dictionary.offset, dictionary.length);
-                if start < 0 || count < 0 {
-                    return Err(bad("a dictionary of fewer than no entries"));
+        // SAFETY: the column has the rows from `first`, as was just checked, and they lie as
+        // `layout` says, by the caller. A bitmap has a byte for each eight of them.
+        let (values, valid) = unsafe {
+            let values = match layout {
+                Layout::Bool => HeldValues::Bools(Bits {
+                    bytes: child.buffer(1, 0, (first + rows).div_ceil(8))?,
+                    offset: first,
+                }),
+                Layout::Int(kind) => HeldValues::Ints(child.ints(first, rows, kind)?),
+                Layout::I128 => HeldValues::I128(child.buffer(1, first, rows)?),
+                Layout::F32 => HeldValues::F32(child.buffer(1, first, rows)?),
+                Layout::F64 => HeldValues::F64(child.buffer(1, first, rows)?),
+                Layout::Text(kind) => HeldValues::Texts(child.texts(first, rows, kind)?),
+                Layout::Keyed { keys, entries } => {
+                    // Null, or an array that lives as long as this one.
+                    let dictionary = child.dictionary.as_ref();
+                    let dictionary =
+                        dictionary.ok_or_else(|| bad("keys without their dictionary"))?;
+                    let (start, count) = (dictionary.offset, dictionary.length);
+                    if start < 0 || count < 0 {
+                        return Err(bad("a dictionary of fewer than no entries"));
+                    }
+                    let (start, count) = (start as usize, count as usize);
+                    HeldValues::Keyed {
+                        keys: child.ints(first, rows, keys)?,
+                        entries: dictionary.texts(start, count, entries)?,
+                        valid: dictionary.valid(start, count)?,
+                    }
                 }
-                HeldValues::Keyed {
-                    keys: child.ints(first, rows, keys)?,
-                    entries: dictionary.texts(start as usize, count as usize, entries)?,
-                    valid: dictionary.valid(start, count as usize)?,
-                }
-            }
+            };
+            (values, child.valid(first, rows)?)
         };
-        let valid = child.valid(first as i64, rows)?;
         Ok(HeldColumn { values, valid })
     }
 
     /// `rows` integers from place `first` of its buffer.
-    fn ints(&self, first: usize, rows: usize, kind: IntKind) -> WcolResult<Ints<'_>> {
-        Ok(match kind {
-            IntKind::I8 => Ints::I8(self.buffer(1, first, rows)?),
-            IntKind::U8 => Ints::U8(self.buffer(1, first, rows)?),
-            IntKind::I16 => Ints::I16(self.buffer(1, first, rows)?),
-            IntKind::U16 => Ints::U16(self.buffer(1, first, rows)?),
-            IntKind::I32 => Ints::I32(self.buffer(1, first, rows)?),
-            IntKind::U32 => Ints::U32(self.buffer(1, first, rows)?),
-            IntKind::I64 => Ints::I64(self.buffer(1, first, rows)?),
-            IntKind::U64 => Ints::U64(self.buffer(1, first, rows)?),
+    ///
+    /// # Safety
+    /// They are of its rows, counted from its buffer's start, and of its type.
+    unsafe fn ints(&self, first: usize, rows: usize, kind: IntKind) -> WcolResult<Ints<'_>> {
+        // SAFETY: the caller's.
+        Ok(unsafe {
+            match kind {
+                IntKind::I8 => Ints::I8(self.buffer(1, first, rows)?),
+                IntKind::U8 => Ints::U8(self.buffer(1, first, rows)?),
+                IntKind::I16 => Ints::I16(self.buffer(1, first, rows)?),
+                IntKind::U16 => Ints::U16(self.buffer(1, first, rows)?),
+                IntKind::I32 => Ints::I32(self.buffer(1, first, rows)?),
+                IntKind::U32 => Ints::U32(self.buffer(1, first, rows)?),
+                IntKind::I64 => Ints::I64(self.buffer(1, first, rows)?),
+                IntKind::U64 => Ints::U64(self.buffer(1, first, rows)?),
+            }
         })
     }
 
     /// `rows` texts from place `first` of its buffers.
-    fn texts(&self, first: usize, rows: usize, kind: TextKind) -> WcolResult<Texts<'_>> {
-        Ok(match kind {
-            TextKind::View => Texts::Views {
-                views: self.buffer(1, first, rows)?,
-                buffers: self,
-            },
-            TextKind::Fixed(width) => Texts::Fixed {
-                width,
-                bytes: self.buffer(1, first * width, rows * width)?,
-            },
-            // An array of no rows may have no offsets.
-            TextKind::Short if rows == 0 => Texts::Short {
-                offsets: &[0],
-                bytes: &[],
-            },
-            TextKind::Long if rows == 0 => Texts::Long {
-                offsets: &[0],
-                bytes: &[],
-            },
-            TextKind::Short => {
-                // Signed: if the last is not below 0, one that is is out of order as unsigned.
-                let offsets: &[u32] = self.buffer(1, first, rows + 1)?;
-                let end = i32::try_from(offsets[rows]).map_err(|_| bad(OFFSETS))? as usize;
-                Texts::Short {
-                    offsets,
-                    bytes: self.buffer(2, 0, end)?,
+    ///
+    /// # Safety
+    /// As for [`Self::ints`].
+    unsafe fn texts(&self, first: usize, rows: usize, kind: TextKind) -> WcolResult<Texts<'_>> {
+        // SAFETY: the caller's. There is one offset more than there are rows, and the bytes are
+        // as many as the last says.
+        Ok(unsafe {
+            match kind {
+                TextKind::View => Texts::Views {
+                    views: self.buffer(1, first, rows)?,
+                    buffers: self,
+                },
+                TextKind::Fixed(width) => Texts::Fixed {
+                    width,
+                    bytes: self.buffer(1, first * width, rows * width)?,
+                },
+                // An array of no rows may have no offsets.
+                TextKind::Short if rows == 0 => Texts::Short {
+                    offsets: &[0],
+                    bytes: &[],
+                },
+                TextKind::Long if rows == 0 => Texts::Long {
+                    offsets: &[0],
+                    bytes: &[],
+                },
+                TextKind::Short => {
+                    // Signed: if the last is not below 0, one that is is out of order as unsigned.
+                    let offsets: &[u32] = self.buffer(1, first, rows + 1)?;
+                    let end = i32::try_from(offsets[rows]).map_err(|_| bad(OFFSETS))? as usize;
+                    Texts::Short {
+                        offsets,
+                        bytes: self.buffer(2, 0, end)?,
+                    }
                 }
-            }
-            TextKind::Long => {
-                let offsets: &[u64] = self.buffer(1, first, rows + 1)?;
-                let end = i64::try_from(offsets[rows]).map_err(|_| bad(OFFSETS))? as usize;
-                Texts::Long {
-                    offsets,
-                    bytes: self.buffer(2, 0, end)?,
+                TextKind::Long => {
+                    let offsets: &[u64] = self.buffer(1, first, rows + 1)?;
+                    let end = i64::try_from(offsets[rows]).map_err(|_| bad(OFFSETS))? as usize;
+                    Texts::Long {
+                        offsets,
+                        bytes: self.buffer(2, 0, end)?,
+                    }
                 }
             }
         })
@@ -231,13 +272,17 @@ impl ArrowArray {
 
     /// Which of `rows` rows from place `first` of its buffers have a value: `None` if all do, and
     /// maybe where its maker did not count them.
-    pub(super) fn valid(&self, first: i64, rows: usize) -> WcolResult<Option<Bits<'_>>> {
-        let first = usize::try_from(first).map_err(|_| bad("an offset below 0"))?;
+    ///
+    /// # Safety
+    /// They are of its rows, counted from its buffers' start.
+    unsafe fn valid(&self, first: usize, rows: usize) -> WcolResult<Option<Bits<'_>>> {
         if self.null_count == 0 || self.pointer(0).is_null() {
             return Ok(None);
         }
+        // SAFETY: a byte for each eight of the rows, which are the caller's.
+        let bytes = unsafe { self.buffer(0, 0, (first + rows).div_ceil(8))? };
         Ok(Some(Bits {
-            bytes: self.buffer(0, 0, (first + rows).div_ceil(8))?,
+            bytes,
             offset: first,
         }))
     }
@@ -252,7 +297,10 @@ impl ArrowArray {
     }
 
     /// `len` values of buffer `at`, from its value `first`.
-    fn buffer<T: Plain>(&self, at: usize, first: usize, len: usize) -> WcolResult<&[T]> {
+    ///
+    /// # Safety
+    /// The buffer is of `T`s, and the array's type, offset and length ask it for that many.
+    unsafe fn buffer<T: Plain>(&self, at: usize, first: usize, len: usize) -> WcolResult<&[T]> {
         if len == 0 {
             return Ok(&[]);
         }
@@ -263,9 +311,8 @@ impl ArrowArray {
         if values.addr() % align_of::<T>() != 0 {
             return Err(bad("a buffer that is not aligned to its values"));
         }
-        // SAFETY: the interface gives the buffer at least the values that the array's offset and
-        // length ask for, which its callers ask for no more than, unchanged for as long as the
-        // array lives; and any bits are a `T`.
+        // SAFETY: the interface gives the buffer at least those values, which are the caller's,
+        // unchanged for as long as the array lives; and any bits are a `T`.
         Ok(unsafe { from_raw_parts(values.add(first), len) })
     }
 }
@@ -275,9 +322,13 @@ impl TextBuffers for ArrowArray {
     fn buffer(&self, at: usize) -> Option<&[u8]> {
         let last = usize::try_from(self.n_buffers - 1).ok()?;
         let place = at.checked_add(2).filter(|&place| place < last)?;
-        let lengths: &[i64] = self.buffer(last, 0, last - 2).ok()?;
-        self.buffer(place, 0, usize::try_from(lengths[at]).ok()?)
-            .ok()
+        // SAFETY: of the arrays that have a fourth buffer all are of views, whose last holds the
+        // length of each between.
+        unsafe {
+            let lengths: &[i64] = self.buffer(last, 0, last - 2).ok()?;
+            let length = usize::try_from(lengths[at]).ok()?;
+            self.buffer(place, 0, length).ok()
+        }
     }
 }
 

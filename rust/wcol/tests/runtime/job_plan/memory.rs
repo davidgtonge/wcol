@@ -72,7 +72,8 @@ fn clickbench_aggregates_finish_within_their_floors() {
 
 /// A page past its scan's room, a data page or a dictionary's, grows the room by a grant, up to
 /// the footer's bound, and the scan answers. Where the budget has no room for it, the run fails
-/// with what it lacked. Eight scans growing at once stay within the budget together.
+/// with what it lacked. Eight scans growing at once stay within the budget together, as they do
+/// where the footer gives their chunks no size to bound a page by.
 #[test]
 fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
     use wcol::native_job::{json_job as native_job, NativeTable};
@@ -87,12 +88,14 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
         // One page of 8 MiB, and a dictionary of as much.
         (
             big_fixture(rows as usize),
+            true,
             one,
             1,
             format!("[{}]", sum(rows)),
         ),
         (
             dictionary_fixture(rows as usize),
+            true,
             one,
             1,
             format!("[{}]", 3 * sum(rows)),
@@ -100,12 +103,26 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
         // Two pages of 8 MiB in each of eight scans.
         (
             many_groups_fixture(8, rows as usize),
+            true,
+            two,
+            8,
+            format!("[{},{}]", cycled(4), cycled(7)),
+        ),
+        (
+            many_groups_fixture(8, rows as usize),
+            false,
             two,
             8,
             format!("[{},{}]", cycled(4), cycled(7)),
         ),
     ];
-    for (file, sql, nodes, row) in cases {
+    for (file, sized, sql, nodes, row) in cases {
+        let mut footer = footer(&file);
+        if !sized {
+            for chunk in &mut Arc::make_mut(&mut footer).chunks {
+                chunk.pages.uncompressed = None;
+            }
+        }
         let plan_within = |mib: u64| {
             let job = native_job(
                 &[NativeTable::one("t")],
@@ -117,7 +134,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                 max_nodes: nodes,
                 batch_rows: 32_768,
                 job,
-                files: vec![TableFile::Parquet(footer(&file))],
+                files: vec![TableFile::Parquet(footer.clone())],
                 iceberg: Vec::new(),
                 append: None,
                 statistics: Vec::new(),
@@ -164,7 +181,9 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                     let why = error.as_str();
                     assert_eq!(error.class(), ErrorClass::Refused, "{mib} MiB: {why}");
                     assert!(
-                        why.contains("memory budget refused") && why.contains("page at byte"),
+                        why.contains("memory budget refused")
+                            && why.contains("column '")
+                            && why.contains("page at byte"),
                         "{mib} MiB: {why}"
                     );
                     refused += 1;
@@ -174,7 +193,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
         }
         assert!(
             grew > 0 && refused > 0,
-            "{nodes} scans from {least} MiB: {grew} grew, {refused} refused"
+            "{nodes} scans from {least} MiB, sized: {sized}: {grew} grew, {refused} refused"
         );
     }
 }

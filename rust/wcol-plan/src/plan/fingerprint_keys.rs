@@ -404,7 +404,7 @@ mod tests {
             rows,
             dictionary_in_span: false,
             codec: 0,
-            uncompressed: 1,
+            uncompressed: std::num::NonZeroU64::new(1),
             encodings: None,
             dictionary_bytes: None,
             int_range,

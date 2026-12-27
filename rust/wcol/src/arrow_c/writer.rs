@@ -249,19 +249,31 @@ struct ArrayOwner {
 }
 
 impl ArrowArray {
-    /// `batch`, whose columns are `columns`: a struct with a child for each.
+    /// `batch`, whose columns are `columns`: a struct with a child for each. Whoever reads it takes
+    /// its lengths on trust, so one whose own do not agree is refused.
     pub fn of_batch(columns: &[Column], batch: Batch) -> WcolResult<Self> {
+        if batch.columns.len() != columns.len() {
+            return Err("a batch with more or fewer columns than its answer".into());
+        }
         let arrays = batch.columns.into_iter().zip(columns).map(|(values, of)| {
             let named = |why: WcolError| why.context(format!("column {}", of.name));
-            Self::of_column(values, of.ty).map_err(named)
+            Self::of_column(values, of.ty, batch.rows).map_err(named)
         });
         let children = Children::new(arrays.collect::<WcolResult<_>>()?);
         Ok(Self::new(batch.rows, None, Vec::new(), children))
     }
 
-    fn of_column(column: OwnedColumn, ty: ResultType) -> WcolResult<Self> {
+    fn of_column(column: OwnedColumn, ty: ResultType, rows: usize) -> WcolResult<Self> {
         let nulls = column.nulls;
-        let rows = nulls.len();
+        let fits = match &column.data {
+            OwnedData::I64(values) => values.view().len() == rows,
+            OwnedData::F64(values) => values.view().len() == rows,
+            OwnedData::Utf8 { offsets, .. } => offsets.len() == rows + 1,
+            OwnedData::DictId { ids, .. } => ids.len() == rows,
+        };
+        if !fits || nulls.len() != rows {
+            return Err("a column that is not as long as its batch".into());
+        }
         let buffers = match column.data {
             // Whatever its type, if no row has a value.
             OwnedData::I64(_) if nulls.iter().all(|valid| *valid == 0) => zeros(ty, rows),
@@ -330,3 +342,6 @@ unsafe extern "C" fn release_array(array: *mut ArrowArray) {
         (*array).release = None;
     }
 }
+
+#[cfg(test)]
+mod tests;

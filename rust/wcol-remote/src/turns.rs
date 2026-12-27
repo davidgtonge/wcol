@@ -35,11 +35,21 @@ impl Turns {
 
     /// A turn, if one comes within `most`.
     pub fn wait_for(&self, most: Duration) -> Option<Turn<'_>> {
-        self.wait_unless(most, || false)
+        self.wait(most, most, || false)
     }
 
     /// A turn, if one comes within `most` and before it is `given_up`.
     pub fn wait_unless(&self, most: Duration, given_up: impl Fn() -> bool) -> Option<Turn<'_>> {
+        self.wait(most, LOOK, given_up)
+    }
+
+    /// [`Self::wait_unless`], which looks `every` so often whether it is given up.
+    fn wait(
+        &self,
+        most: Duration,
+        every: Duration,
+        given_up: impl Fn() -> bool,
+    ) -> Option<Turn<'_>> {
         let started = Instant::now();
         let mut state = self.lock();
         if state.free > 0 {
@@ -51,7 +61,7 @@ impl Turns {
         state.waiting.push_back((id, thread::current()));
         loop {
             drop(state);
-            thread::park_timeout(most.saturating_sub(started.elapsed()).min(LOOK));
+            thread::park_timeout(most.saturating_sub(started.elapsed()).min(every));
             state = self.lock();
             let Some(at) = state.waiting.iter().position(|(other, _)| *other == id) else {
                 return Some(Turn(self));

@@ -9,7 +9,7 @@ use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_remote::client::host;
 use wcol_remote::s3::Config;
-use wcol_remote::stop;
+use wcol_remote::stop::Until;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const ATTEMPTS: u32 = 4;
@@ -54,9 +54,10 @@ impl Api {
         })
     }
 
-    /// `action`'s answer to `request`, asked again where Athena is busy or not heard.
-    pub fn ask(&self, action: &str, request: &Value) -> WcolResult<Value> {
-        let (status, answer) = self.repeated(action, request)?;
+    /// `action`'s answer to `request`, asked again `until` then where Athena is busy or
+    /// not heard.
+    pub fn ask(&self, action: &str, request: &Value, until: &Until) -> WcolResult<Value> {
+        let (status, answer) = self.repeated(action, request, until)?;
         if status == 200 {
             return Ok(answer);
         }
@@ -74,14 +75,19 @@ impl Api {
 
     /// `action`'s answer to `request`, and its status, asked again as [`Self::ask`] does. One that
     /// starts something needs a token, by which it starts no more than one.
-    pub fn repeated(&self, action: &str, request: &Value) -> WcolResult<(u16, Value)> {
+    pub fn repeated(
+        &self,
+        action: &str,
+        request: &Value,
+        until: &Until,
+    ) -> WcolResult<(u16, Value)> {
         let mut pause = RETRY;
         for _ in 1..ATTEMPTS {
             match self.send(action, request) {
-                Ok((status, answer)) if !is_passing(status, &answer) => {
+                Ok((status, answer)) if until.is_over() || !is_passing(status, &answer) => {
                     return Ok((status, answer))
                 }
-                Err(why) if why.class() != ErrorClass::Retryable || stop::is_set() => {
+                Err(why) if why.class() != ErrorClass::Retryable || until.is_over() => {
                     return Err(why)
                 }
                 _ => {}

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_remote::s3::{Headers, Object};
+use wcol_remote::stop::Until;
 
 use super::Athena;
 
@@ -18,7 +19,7 @@ const FRESH: Duration = Duration::from_secs(60);
 pub struct Workgroups(Mutex<HashMap<String, (Instant, Value)>>);
 
 impl Workgroups {
-    fn get(&self, athena: &Athena, name: &str) -> WcolResult<Value> {
+    fn get(&self, athena: &Athena, name: &str, until: &Until) -> WcolResult<Value> {
         let lock = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((asked, settings)) = lock().get(name) {
             if asked.elapsed() < FRESH {
@@ -27,7 +28,7 @@ impl Workgroups {
         }
         let mut answer = athena
             .api
-            .ask("GetWorkGroup", &json!({ "WorkGroup": name }))?;
+            .ask("GetWorkGroup", &json!({ "WorkGroup": name }), until)?;
         let settings = answer["WorkGroup"].take();
         lock().insert(name.into(), (Instant::now(), settings.clone()));
         Ok(settings)
@@ -49,9 +50,10 @@ impl Output {
         athena: &Athena,
         request: &Value,
         id: &str,
+        until: &Until,
     ) -> WcolResult<Option<Self>> {
         let name = request["WorkGroup"].as_str().unwrap_or("primary");
-        output(&workgroups.get(athena, name)?, request, id)
+        output(&workgroups.get(athena, name, until)?, request, id)
     }
 }
 

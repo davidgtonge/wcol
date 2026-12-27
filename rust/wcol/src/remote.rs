@@ -12,6 +12,7 @@ use wcol_plan::plan::TableFile;
 use wcol_remote::client::{Client, Store, Usage};
 use wcol_remote::concurrent;
 use wcol_remote::s3::{Config, Object, S3};
+use wcol_remote::stop::Until;
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
@@ -106,7 +107,7 @@ fn one_parquet_file(path: &str, wild: &[char]) -> WcolResult<()> {
 
 /// Open Parquet `file` of `client`'s.
 fn parquet<S: Store + 'static>(client: &Arc<Client<S>>, file: S::File) -> WcolResult<OpenFile> {
-    let (file, footer) = open_parquet(client, file)?;
+    let (file, footer) = open_parquet(client, file, &Until::Never)?;
     Ok(OpenFile {
         read: TableFile::Parquet(Arc::new(footer)),
         from: Place::Elsewhere(Box::new(Ranges(file))),
@@ -117,14 +118,15 @@ fn parquet<S: Store + 'static>(client: &Arc<Client<S>>, file: S::File) -> WcolRe
 pub fn open_parquet<S: Store>(
     client: &Arc<Client<S>>,
     file: S::File,
+    until: &Until,
 ) -> WcolResult<(RemoteFile<S>, Plan)> {
-    let (file, tail) = RemoteFile::open(client, file, TAIL_BYTES)?;
-    let footer = footer(&file, &tail)?;
+    let (file, tail) = RemoteFile::open(client, file, TAIL_BYTES, until)?;
+    let footer = footer(&file, &tail, until)?;
     Ok((file, footer))
 }
 
 /// The footer of `file`, which ends in `tail`.
-fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
+fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8], until: &Until) -> WcolResult<Plan> {
     let named = |why: WcolError| why.context(file);
     let size = file.size();
     let at = (tail.last_chunk().ok_or_else(not_parquet))
@@ -136,7 +138,7 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
         None | Some(0) => Cow::Borrowed(held),
         Some(before) => {
             let mut bytes = vec![0; before as usize];
-            file.read_exact_at(&mut bytes, at.start)?;
+            file.read_exact_at(&mut bytes, at.start, until)?;
             bytes.extend(held);
             Cow::Owned(bytes)
         }
@@ -156,6 +158,6 @@ impl<S: Store> std::fmt::Debug for Ranges<S> {
 
 impl<S: Store> RangeRead for Ranges<S> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
-        self.0.read_exact_at(buf, offset)
+        self.0.read_exact_at(buf, offset, &Until::Never)
     }
 }

@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::Reply;
+use wcol_remote::stop::Until;
 
 use super::beside::{header_text, Beside};
 use super::executions::{Asked, Begun, Execution, Outcome, Phase};
@@ -147,7 +148,8 @@ impl Server {
     ) -> Result<Outcome, Failed> {
         // Whoever asked has its name, and may come for it on another connection.
         let mut watch = Watch::new(stop, self.settings.limits.time, &|| false);
-        let output = watch.over(|_| Output::of(&beside.workgroups, &beside.athena, request, id))?;
+        let output = watch
+            .over(|until| Output::of(&beside.workgroups, &beside.athena, request, id, until))?;
         let sql = request["QueryString"].as_str().unwrap_or_default();
         let mut answered = self.answer(sql, &mut watch)?;
         let json = &answered.answer.json;
@@ -155,9 +157,9 @@ impl Server {
         let rows = ResultSet::new(json, answered.answer.types)?;
         let output = match output {
             Some(output) => {
-                watch.over(|_| {
+                watch.over(|until| {
                     let csv = rows.csv();
-                    (beside.s3).put(&output.object, csv.as_bytes(), output.headers)
+                    (beside.s3).put(&output.object, csv.as_bytes(), output.headers, until)
                 })?;
                 Some(output.object.to_string())
             }
@@ -213,7 +215,7 @@ fn delegated(beside: &Beside, request: &Value) -> Outcome {
         if request["ClientRequestToken"].is_null() {
             request["ClientRequestToken"] = json!(super::token()?);
         }
-        (beside.athena.api).repeated("StartQueryExecution", &request)
+        (beside.athena.api).repeated("StartQueryExecution", &request, &Until::Never)
     };
     let (status, body) = start().unwrap_or_else(|why| unheard(&why));
     match body["QueryExecutionId"].as_str() {

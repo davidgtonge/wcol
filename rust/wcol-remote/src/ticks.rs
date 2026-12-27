@@ -4,16 +4,34 @@
 //! ureq itself has one time for every read of a request, which the wait for the answer's head
 //! needs to be long.
 //!
-//! Every wait of theirs, for an answer's head too, also ends soon after its thread's work is to
-//! [`stop`](crate::stop).
+//! Every wait of theirs, for an answer's head too, also ends soon after its request is no longer
+//! wanted. ureq tells a connection nothing of the request that it waits for, and all of one request is
+//! one thread's: so for as long as [`wanted`] does its work, the thread says until when.
 
+use std::cell::RefCell;
 use std::io;
 use std::time::{Duration, Instant};
 
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
 use ureq::{Error, Timeout};
 
-use crate::stop;
+use crate::stop::{Until, LOOK};
+
+thread_local! {
+    static UNTIL: RefCell<Until> = const { RefCell::new(Until::Never) };
+}
+
+/// `work`, whose waits on connections end soon after `until`.
+pub fn wanted<T>(until: &Until, work: impl FnOnce() -> T) -> T {
+    struct Before(Until);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            UNTIL.set(std::mem::replace(&mut self.0, Until::Never));
+        }
+    }
+    let _before = Before(UNTIL.replace(until.clone()));
+    work()
+}
 
 /// Ends a wait for more of a body after so long. All other waits need a time of their own.
 #[derive(Debug)]
@@ -57,25 +75,26 @@ impl<T: Transport> Transport for Ticking<T> {
         if timeout.after.is_not_happening() {
             timeout.per_read = Some(self.tick.into());
         }
-        if stop::flag().is_none() {
+        let until = UNTIL.with_borrow(Until::clone);
+        if matches!(until, Until::Never) {
             return self.transport.await_input(timeout);
         }
         // In short waits, whose own end is none of the whole one's.
         let whole = timeout.for_read();
         let (began, most) = (Instant::now(), *whole.after);
         loop {
-            if stop::is_set() {
+            if until.is_over() {
                 return Err(Error::Io(io::Error::other("it is no longer wanted")));
             }
             let left = most.saturating_sub(began.elapsed());
             let short = NextTimeout {
-                after: left.min(stop::LOOK).into(),
+                after: left.min(LOOK).into(),
                 reason: whole.reason,
                 per_read: None,
                 ..timeout
             };
             match self.transport.await_input(short) {
-                Err(Error::Timeout(_)) if left > stop::LOOK => {}
+                Err(Error::Timeout(_)) if left > LOOK => {}
                 ended => return ended,
             }
         }

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use warehouse::{client, expected, table, warehouse};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_plan::plan::job::{Dialect, Sql};
-use wcol_remote::stop::Flag;
+use wcol_remote::stop::Until;
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::tables::{Table, Version};
 
@@ -28,10 +28,12 @@ fn answer_on(lake: &Engine, tables: &[Table], sql: Sql, workers: usize) -> WcolR
         ahead: 32 << 20,
         time: None,
     };
-    let tables =
-        (tables.iter().map(|table| lake.locate(table, None))).collect::<WcolResult<Vec<_>>>()?;
+    let tables = (tables
+        .iter()
+        .map(|table| lake.locate(table, None, &Until::Never)))
+    .collect::<WcolResult<Vec<_>>>()?;
     let answer = lake
-        .plan(&tables, sql, limits, &Flag::default())?
+        .plan(&tables, sql, limits, &Until::Never)?
         .run(workers)?;
     Ok(serde_json::from_str(&answer.json).unwrap())
 }
@@ -144,7 +146,7 @@ fn a_query_finds_its_connections_open() {
     });
     let engine = client(&served, TOKEN);
     let events = table("t", "events");
-    let Version::Snapshot(snapshot) = engine.locate(&events, None).unwrap() else {
+    let Version::Snapshot(snapshot) = engine.locate(&events, None, &Until::Never).unwrap() else {
         panic!("an Iceberg table of files");
     };
     let lake = engine.lake.as_ref().unwrap();

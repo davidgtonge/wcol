@@ -14,7 +14,7 @@ use wcol_plan::plan::iceberg_table::{read_table, IcebergTable, MetadataFile, Tab
 use wcol_plan::plan::job::{IcebergName, Sql};
 use wcol_remote::concurrent;
 use wcol_remote::s3::{Config, Object, S3};
-use wcol_remote::stop::{until, Flag};
+use wcol_remote::stop::Until;
 use wcol_remote::RemoteFile;
 
 use crate::blocks::{Blocks, Sized};
@@ -59,14 +59,14 @@ pub struct DataFile<'a> {
     footer: Arc<Footer>,
     sized: Sized,
     query: u32,
-    /// Set once the query wants no more of it.
-    stop: Flag,
+    /// How long the query wants it.
+    until: Until,
 }
 
 impl DataFile<'_> {
     fn fetch(&self, bytes: Range<u64>) -> WcolResult<Vec<u8>> {
         let mut fetched = vec![0; (bytes.end - bytes.start) as usize];
-        (self.footer.file).read_exact_at(&mut fetched, bytes.start)?;
+        (self.footer.file).read_exact_at(&mut fetched, bytes.start, &self.until)?;
         Ok(fetched)
     }
 
@@ -83,8 +83,7 @@ impl DataFile<'_> {
     /// Have `blocks` of it in the cache.
     pub fn fill(&self, blocks: Range<u64>) -> WcolResult<()> {
         let fetch = |bytes| self.fetch(bytes);
-        let fill = || (self.lake.blocks).fill(&self.sized, blocks, self.query, fetch);
-        until(&self.stop, fill)
+        (self.lake.blocks).fill(&self.sized, blocks, self.query, fetch)
     }
 }
 
@@ -97,8 +96,7 @@ impl fmt::Debug for DataFile<'_> {
 impl RangeRead for DataFile<'_> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
         let fetch = |bytes| self.fetch(bytes);
-        let read = || (self.lake.blocks).read(&self.sized, offset, buf, self.query, fetch);
-        until(&self.stop, read)
+        (self.lake.blocks).read(&self.sized, offset, buf, self.query, &self.until, fetch)
     }
 }
 
@@ -121,8 +119,8 @@ impl Lake {
     }
 
     /// The metadata file of `table` as the catalog has it now.
-    pub fn metadata_location(&self, table: &IcebergName) -> WcolResult<String> {
-        self.catalog.metadata_location(table)
+    pub fn metadata_location(&self, table: &IcebergName, until: &Until) -> WcolResult<String> {
+        self.catalog.metadata_location(table, until)
     }
 
     /// Have as many connections open as a query may use, by way of a file of `version`. One opened
@@ -133,27 +131,27 @@ impl Lake {
     }
 
     /// Read what planning a query over `version` needs, to be kept for the queries to come.
-    pub fn warm(&self, version: &Snapshot) -> WcolResult<()> {
-        let mut files = self.find(version, None)?.files;
+    pub fn warm(&self, version: &Snapshot, until: &Until) -> WcolResult<()> {
+        let mut files = self.find(version, None, until)?.files;
         files.truncate(WARM_FILES);
-        concurrent::map(&files, REQUESTS, |file| self.footer(file)).map(drop)
+        concurrent::map(&files, REQUESTS, |file| self.footer(file, until)).map(drop)
     }
 
-    /// The files of each of `tables`, for one query to read until `stop` is set.
+    /// The files of each of `tables`, for one query to read `until` then.
     pub fn data_files(
         &self,
         tables: Vec<Vec<Object>>,
-        stop: &Flag,
+        until: &Until,
     ) -> WcolResult<Vec<Vec<DataFile<'_>>>> {
         let query = self.queries.fetch_add(1, Ordering::Relaxed);
         let objects: Vec<&Object> = tables.iter().flatten().collect();
-        let footers = concurrent::map(&objects, REQUESTS, |object| self.footer(object))?;
+        let footers = concurrent::map(&objects, REQUESTS, |object| self.footer(object, until))?;
         let mut files = (objects.into_iter().zip(footers)).map(|(object, footer)| DataFile {
             lake: self,
             sized: Sized::new(object, footer.file.size()),
             footer,
             query,
-            stop: Flag::clone(stop),
+            until: until.clone(),
         });
         let own = |table: &Vec<Object>| files.by_ref().take(table.len()).collect();
         Ok(tables.iter().map(own).collect())
@@ -161,7 +159,12 @@ impl Lake {
 
     /// What planning needs of `version`, and its data files: of those, for `sql`, the ones that may
     /// hold rows it keeps.
-    pub fn find(&self, version: &Snapshot, sql: Option<Sql<'_>>) -> WcolResult<Found> {
+    pub fn find(
+        &self,
+        version: &Snapshot,
+        sql: Option<Sql<'_>>,
+        until: &Until,
+    ) -> WcolResult<Found> {
         let mut next = vec![MetadataFile {
             path: version.location.clone(),
             range: None,
@@ -169,7 +172,7 @@ impl Lake {
         let mut read: Vec<Arc<Vec<u8>>> = Vec::new();
         loop {
             read.extend(concurrent::map(&next, REQUESTS, |file| {
-                self.metadata(file)
+                self.metadata(file, until)
             })?);
             let bytes: Vec<&[u8]> = read.iter().map(|file| file.as_slice()).collect();
             match read_table(&version.name, sql, &bytes)? {
@@ -185,31 +188,31 @@ impl Lake {
         }
     }
 
-    fn metadata(&self, file: &MetadataFile) -> WcolResult<Arc<Vec<u8>>> {
+    fn metadata(&self, file: &MetadataFile, until: &Until) -> WcolResult<Arc<Vec<u8>>> {
         let name = format!("{}{:?}", file.path, file.range);
         self.metadata.get(name, || {
-            let bytes = self.read_metadata(file)?;
+            let bytes = self.read_metadata(file, until)?;
             Ok((bytes.len() as u64, Arc::new(bytes)))
         })
     }
 
-    fn read_metadata(&self, file: &MetadataFile) -> WcolResult<Vec<u8>> {
+    fn read_metadata(&self, file: &MetadataFile, until: &Until) -> WcolResult<Vec<u8>> {
         let object = Object::parse(&file.path)?;
         let Some((offset, length)) = file.range else {
-            return self.s3.whole(&object, METADATA_FILE_BYTES);
+            return self.s3.whole(&object, METADATA_FILE_BYTES, until);
         };
         if length > METADATA_FILE_BYTES {
             let why = format!("{object}: {length} bytes of deleted rows");
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
         let mut bytes = vec![0; length as usize];
-        self.s3.range(&object, offset, &mut bytes)?;
+        self.s3.range(&object, offset, &mut bytes, until)?;
         Ok(bytes)
     }
 
-    fn footer(&self, object: &Object) -> WcolResult<Arc<Footer>> {
+    fn footer(&self, object: &Object, until: &Until) -> WcolResult<Arc<Footer>> {
         self.footers.get(object.to_string(), || {
-            let (file, plan) = open_parquet(&self.s3, object.clone())?;
+            let (file, plan) = open_parquet(&self.s3, object.clone(), until)?;
             let bytes = plan_bytes(&plan);
             let plan = Arc::new(plan);
             Ok((bytes, Arc::new(Footer { file, plan })))

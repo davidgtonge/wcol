@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use ureq::{Agent, AgentBuilder};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::IcebergName;
+use wcol_remote::stop::Until;
 
 use crate::aws::Api;
 use crate::versions::AT_ONCE;
@@ -27,14 +28,14 @@ pub enum Catalog {
 }
 
 impl Catalog {
-    /// Where the current metadata of `table` is.
-    pub fn metadata_location(&self, table: &IcebergName) -> WcolResult<String> {
+    /// Where the current metadata of `table` is, asked `until` then.
+    pub fn metadata_location(&self, table: &IcebergName, until: &Until) -> WcolResult<String> {
         match self {
             Self::Rest(rest) => rest.metadata_location(table),
             Self::Glue(glue) => {
                 let (database, name) = (table.namespace.join("."), &table.table);
                 let asked = json!({ "DatabaseName": database, "Name": name });
-                let answer = glue.ask("GetTable", &asked)?;
+                let answer = glue.ask("GetTable", &asked, until)?;
                 glue_location(&answer["Table"]).map_err(|why| {
                     let why = format!("table {database}.{name} {why}");
                     WcolError::new(ErrorClass::Refused, why)

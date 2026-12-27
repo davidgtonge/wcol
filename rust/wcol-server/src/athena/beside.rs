@@ -84,8 +84,8 @@ impl Beside {
         self.delegated.fetch_add(1, Ordering::Relaxed);
         // For as long as Athena lets it run.
         let stop = Stop::default();
-        let ran =
-            Watch::new(&stop, None, is_gone).over(|_| self.athena.run(sql, row_cap, &mut share));
+        let ran = Watch::new(&stop, None, is_gone)
+            .over(|until| self.athena.run(sql, row_cap, &mut share, until));
         match ran {
             Ok(answer) => {
                 self.scanned.fetch_add(answer.scanned, Ordering::Relaxed);

@@ -12,7 +12,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Number, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_remote::sign::hex;
-use wcol_remote::stop;
+use wcol_remote::stop::Until;
 
 use crate::aws::Api;
 use crate::room::Share;
@@ -51,19 +51,25 @@ pub struct Delegated {
 }
 
 impl Athena {
-    /// Run `sql`, for as long as Athena lets it and it is wanted ([`stop`]), and read at most
+    /// Run `sql`, for as long as Athena lets it, `until` then, and read at most
     /// `row_cap` rows (0: all), as many as `share` finds room for.
-    pub fn run(&self, sql: &str, row_cap: u32, share: &mut Share) -> WcolResult<Delegated> {
+    pub fn run(
+        &self,
+        sql: &str,
+        row_cap: u32,
+        share: &mut Share,
+        until: &Until,
+    ) -> WcolResult<Delegated> {
         let start = json!({
             "QueryString": sql,
             // An attempt after one whose answer was lost finds its query, and starts no other.
             "ClientRequestToken": token()?,
             "QueryExecutionContext": { "Database": self.database },
         });
-        let started = self.api.ask("StartQueryExecution", &start)?;
+        let started = self.api.ask("StartQueryExecution", &start, until)?;
         let id = text(&started, "QueryExecutionId")?;
-        let finished = self.finish(id, row_cap, share);
-        if stop::is_set() {
+        let finished = self.finish(id, row_cap, share, until);
+        if until.is_over() {
             // Else it is paid for to its end.
             let theirs = json!({ "QueryExecutionId": id });
             let _ = self.api.forward("StopQueryExecution", &theirs);
@@ -71,17 +77,25 @@ impl Athena {
         finished.map_err(|why| why.context(format!("Athena's query {id}")))
     }
 
-    fn finish(&self, id: &str, row_cap: u32, share: &mut Share) -> WcolResult<Delegated> {
+    fn finish(
+        &self,
+        id: &str,
+        row_cap: u32,
+        share: &mut Share,
+        until: &Until,
+    ) -> WcolResult<Delegated> {
         let mut pause = FIRST_POLL;
         let ended = loop {
-            let asked = self
-                .api
-                .ask("GetQueryExecution", &json!({ "QueryExecutionId": id }))?;
+            let asked = self.api.ask(
+                "GetQueryExecution",
+                &json!({ "QueryExecutionId": id }),
+                until,
+            )?;
             if ended(&asked["QueryExecution"]["Status"])? {
                 break asked;
             }
             thread::sleep(pause);
-            if stop::is_set() {
+            if until.is_over() {
                 return Err("it is no longer wanted".into());
             }
             pause = (pause * 3 / 2).min(LAST_POLL);
@@ -89,14 +103,21 @@ impl Athena {
         let query = &ended["QueryExecution"];
         let statistics = &query["Statistics"];
         Ok(Delegated {
-            json: self.rows(id, query["StatementType"] == "DML", row_cap, share)?,
+            json: self.rows(id, query["StatementType"] == "DML", row_cap, share, until)?,
             id: id.into(),
             scanned: statistics["DataScannedInBytes"].as_u64().unwrap_or(0),
         })
     }
 
     /// The rows of query `id`, the first of which are the columns' names where they are `headed`.
-    fn rows(&self, id: &str, headed: bool, row_cap: u32, share: &mut Share) -> WcolResult<String> {
+    fn rows(
+        &self,
+        id: &str,
+        headed: bool,
+        row_cap: u32,
+        share: &mut Share,
+        until: &Until,
+    ) -> WcolResult<String> {
         let most = match row_cap {
             0 => usize::MAX,
             cap => cap as usize,
@@ -108,7 +129,7 @@ impl Athena {
             if let Some(next) = &next {
                 request["NextToken"] = json!(next);
             }
-            let page = self.api.ask("GetQueryResults", &request)?;
+            let page = self.api.ask("GetQueryResults", &request, until)?;
             let columns = list(&page["ResultSet"]["ResultSetMetadata"], "ColumnInfo");
             let names: Vec<String> = (columns.iter())
                 .map(|column| column["Name"].as_str().unwrap_or_default().to_lowercase())

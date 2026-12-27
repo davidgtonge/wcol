@@ -19,7 +19,7 @@ use wcol_plan::plan::job::{
 };
 use wcol_plan::plan::job_plan::{answer_types, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
-use wcol_remote::stop::Flag;
+use wcol_remote::stop::Until;
 
 use crate::lake::{DataFile, Lake, PREFETCHES, REQUESTS};
 use crate::prefetch;
@@ -95,7 +95,7 @@ pub struct Planned<'a> {
     /// Its tables' files, in the job's order.
     tables: Vec<Open<'a>>,
     limits: Limits,
-    stop: Flag,
+    until: Until,
     metadata: Duration,
     footers: Duration,
     plan: Duration,
@@ -112,8 +112,13 @@ impl Engine {
         self.lake.as_ref().ok_or_else(none)
     }
 
-    /// `table` as it is now: `held`, if it is that still.
-    pub fn locate(&self, table: &Table, held: Option<&Version>) -> WcolResult<Version> {
+    /// `table` as it is now: `held`, if it is that still. A catalog is asked `until` then.
+    pub fn locate(
+        &self,
+        table: &Table,
+        held: Option<&Version>,
+        until: &Until,
+    ) -> WcolResult<Version> {
         match (table, held) {
             (Table::Files(_), Some(Version::Files(files))) if files.current() => {
                 Ok(Version::Files(Arc::clone(files)))
@@ -125,29 +130,34 @@ impl Engine {
             (Table::Iceberg { name, of }, _) => Ok(Version::Snapshot(Snapshot {
                 name: name.clone(),
                 of: of.clone(),
-                location: self.lake()?.metadata_location(of)?,
+                location: self.lake()?.metadata_location(of, until)?,
             })),
         }
     }
 
     /// [`Self::locate`], with all that planning a query over it needs read, for the queries to come.
-    pub fn read(&self, table: &Table, held: Option<&Version>) -> WcolResult<Version> {
-        let version = self.locate(table, held)?;
+    pub fn read(
+        &self,
+        table: &Table,
+        held: Option<&Version>,
+        until: &Until,
+    ) -> WcolResult<Version> {
+        let version = self.locate(table, held, until)?;
         if let Version::Snapshot(now) = &version {
             if !matches!(held, Some(Version::Snapshot(held)) if held == now) {
-                self.lake()?.warm(now)?;
+                self.lake()?.warm(now, until)?;
             }
         }
         Ok(version)
     }
 
-    /// Plan `sql` over `tables`, to run within `limits`, until `stop` is set.
+    /// Plan `sql` over `tables`, to run within `limits`, `until` then.
     pub fn plan(
         &self,
         tables: &[Version],
         sql: Sql<'_>,
         limits: Limits,
-        stop: &Flag,
+        until: &Until,
     ) -> WcolResult<Planned<'_>> {
         let sources: Vec<NamedObject> = tables.iter().flat_map(named).collect();
         check_table_names(sources.iter().map(|source| source.table.as_str()))?;
@@ -159,7 +169,7 @@ impl Engine {
             Version::Files(_) => None,
         });
         let found = snapshots
-            .map(|snapshot| self.lake()?.find(snapshot, Some(sql)))
+            .map(|snapshot| self.lake()?.find(snapshot, Some(sql), until))
             .collect::<WcolResult<Vec<_>>>()?;
         let metadata = clock.lap();
 
@@ -167,7 +177,7 @@ impl Engine {
             .map(|found| (found.table, found.files))
             .unzip();
         let mut lakes = match &self.lake {
-            Some(lake) => lake.data_files(objects, stop)?,
+            Some(lake) => lake.data_files(objects, until)?,
             None => Vec::new(),
         }
         .into_iter();
@@ -213,7 +223,7 @@ impl Engine {
             job,
             tables,
             limits,
-            stop: Flag::clone(stop),
+            until: until.clone(),
             metadata,
             footers,
             plan: clock.lap(),
@@ -294,7 +304,7 @@ impl Planned<'_> {
         tables: &mut StepTables,
         workers: usize,
     ) -> WcolResult<GraphRun> {
-        let (limits, stop) = (self.limits, &*self.stop);
+        let (limits, stop) = (self.limits, self.until.flag());
         let (sources, files): (Vec<Source>, Vec<Option<&DataFile>>) =
             self.tables.iter().flat_map(Open::sources).unzip();
         let threads = match any_remote(&self.tables) {

@@ -3,7 +3,7 @@
 //!
 //! - **A block is fetched once,** however many readers want it: the first claims it, and the others
 //!   wait. A reader fetches all it claimed before it waits, so no two wait for each other. One whose
-//!   query is to [`stop`] waits no longer.
+//!   query stops waits no longer.
 //! - **No lock is held while bytes move.** A reader notes its block's slot and that slot's version,
 //!   reads, and then checks the version, which a slot changes before it is written again.
 //! - **It starts empty:** what the file holds is known only to the process that wrote it.
@@ -19,7 +19,7 @@ use ring::digest;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::file_at::{read_exact_at, storage_failed, write_all_at};
 use wcol_remote::s3::Object;
-use wcol_remote::stop::{self, LOOK};
+use wcol_remote::stop::{Until, LOOK};
 
 use crate::s3fifo::S3Fifo;
 
@@ -148,13 +148,14 @@ impl Blocks {
     }
 
     /// Fill `buf` with `object`'s bytes from `offset`, for `query`, from the blocks kept and, for
-    /// the rest, `fetch`, which gives a range of the object.
+    /// the rest, `fetch`, which gives a range of the object. It waits for other readers `until` then.
     pub fn read(
         &self,
         object: &Sized,
         offset: u64,
         buf: &mut [u8],
         query: u32,
+        until: &Until,
         fetch: impl Fn(Range<u64>) -> WcolResult<Vec<u8>>,
     ) -> WcolResult<()> {
         let end = offset.checked_add(buf.len() as u64);
@@ -214,7 +215,7 @@ impl Blocks {
             }
             drop(claimed);
 
-            self.wait_for(object, &others)?;
+            self.wait_for(object, &others, until)?;
             left.extend(others);
         }
         Ok(())
@@ -274,11 +275,11 @@ impl Blocks {
         }
     }
 
-    /// Wait until nobody is fetching any of `blocks`.
-    fn wait_for(&self, object: &Sized, blocks: &[u64]) -> WcolResult<()> {
+    /// Wait until nobody is fetching any of `blocks`, or fail as `until` is over.
+    fn wait_for(&self, object: &Sized, blocks: &[u64], until: &Until) -> WcolResult<()> {
         let mut state = self.lock();
         while (blocks.iter()).any(|&block| state.claimed.contains(&object.key(block))) {
-            if stop::is_set() {
+            if until.is_over() {
                 let why = "a block is no longer wanted";
                 return Err(WcolError::new(ErrorClass::Retryable, why));
             }
@@ -322,13 +323,15 @@ pub fn runs(blocks: &[u64], most: u64) -> Vec<Range<u64>> {
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
 
     use wcol_data::error::WcolResult;
     use wcol_host::file_at::temp_file;
     use wcol_remote::s3::Object;
+    use wcol_remote::stop::Until;
 
     use super::{runs, Blocks, Sized, BLOCK_BYTES};
 
@@ -361,7 +364,9 @@ mod tests {
         };
         let read = |offset: u64, length: usize| {
             let mut buf = vec![0; length];
-            cache.read(&object, offset, &mut buf, 1, fetch).unwrap();
+            cache
+                .read(&object, offset, &mut buf, 1, &Until::Never, fetch)
+                .unwrap();
             assert_eq!(buf, bytes(0, offset..offset + length as u64));
         };
         read(BLOCK_BYTES + 10, 20);
@@ -374,7 +379,7 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), size);
         assert_eq!(cache.usage().hits, 5);
         assert!(cache
-            .read(&object, size - 1, &mut [0; 2], 1, fetch)
+            .read(&object, size - 1, &mut [0; 2], 1, &Until::Never, fetch)
             .is_err());
     }
 
@@ -394,7 +399,13 @@ mod tests {
         };
         let failed = thread::scope(|scope| {
             let readers: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| cache.read(&object, 0, &mut [0; 9], 1, fetch).is_err()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        cache
+                            .read(&object, 0, &mut [0; 9], 1, &Until::Never, fetch)
+                            .is_err()
+                    })
+                })
                 .collect();
             readers
                 .into_iter()
@@ -403,6 +414,21 @@ mod tests {
                 .count()
         });
         assert_eq!((failed, asked.load(Ordering::SeqCst)), (1, 2));
+    }
+
+    #[test]
+    fn one_who_waits_for_another_waits_no_longer_than_it_wants_the_block() {
+        let cache = cache(8);
+        let object = object("a", BLOCK_BYTES);
+        let over = Until::Set(Arc::new(AtomicBool::new(true)));
+        let fetch = |range: Range<u64>| {
+            // While this one fetches it.
+            let none = |_| Err("it is fetched twice".into());
+            let why = (cache.read(&object, 0, &mut [0; 9], 1, &over, none)).unwrap_err();
+            assert_eq!(why.as_str(), "a block is no longer wanted");
+            Ok(bytes(0, range))
+        };
+        (cache.read(&object, 0, &mut [0; 9], 1, &Until::Never, fetch)).unwrap();
     }
 
     /// Few slots, many readers and fillers: no reader may see another block's bytes.
@@ -429,7 +455,9 @@ mod tests {
                             cache.fill(object, block..block + 1, query, fetch).unwrap();
                         }
                         let mut buf = vec![0; 70_000];
-                        cache.read(object, offset, &mut buf, query, fetch).unwrap();
+                        cache
+                            .read(object, offset, &mut buf, query, &Until::Never, fetch)
+                            .unwrap();
                         let right = (offset..).zip(&buf).all(|(at, &got)| got == byte(of, at));
                         assert!(right, "object {of} at {offset}");
                     }

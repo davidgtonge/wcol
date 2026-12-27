@@ -278,8 +278,10 @@ impl Known {
             state.version.as_ref().map(|(held, _)| held.clone())
         };
         let (asked, stop) = (Instant::now(), Stop::default());
-        let read = || engine.read(&self.table, held.as_ref());
-        let read = || Watch::new(&stop, most, &|| false).over(|_| read());
+        let read = || {
+            let mut watch = Watch::new(&stop, most, &|| false);
+            watch.over(|until| engine.read(&self.table, held.as_ref(), until))
+        };
         let read = catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|_| {
             let why = "a fault while it was read";
             Err(WcolError::new(ErrorClass::Bug, why))

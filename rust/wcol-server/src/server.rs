@@ -270,14 +270,14 @@ impl Server {
             None => Cow::Borrowed(sql),
         };
         let limits = self.settings.limits;
-        let planned = watch.over(|flag| {
+        let planned = watch.over(|until| {
             // Its version is chosen now, not when it came.
             let versions = self.versions.named_in(&alone)?;
             let sql = Sql {
                 text: &alone,
                 dialect: self.settings.dialect,
             };
-            self.engine.plan(&versions, sql, limits, flag)
+            self.engine.plan(&versions, sql, limits, until)
         })?;
         if planned.scanned() <= self.settings.heavy {
             let answer = watch.over(|_| planned.run(limits.workers))?;

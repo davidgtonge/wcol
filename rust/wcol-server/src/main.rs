@@ -61,6 +61,7 @@ use wcol_host::file_at::temp_file;
 use wcol_host::usable_memory::{budget_of, usable_memory};
 use wcol_plan::plan::job::{Dialect, IcebergName, Sql};
 use wcol_remote::s3::{Config, S3};
+use wcol_remote::stop::Until;
 use wcol_server::athena::Athena;
 use wcol_server::aws::Api;
 use wcol_server::blocks::Blocks;
@@ -254,13 +255,13 @@ fn health(address: &str) -> Result<(), String> {
 
 fn one(engine: &Engine, tables: &[Table], sql: Sql<'_>, limits: Limits) -> Result<(), String> {
     let stop = Stop::default();
-    let answered = Watch::new(&stop, limits.time, &|| false).over(|flag| {
+    let answered = Watch::new(&stop, limits.time, &|| false).over(|until| {
         let started = Instant::now();
         let tables = (tables.iter())
-            .map(|table| engine.locate(table, None))
+            .map(|table| engine.locate(table, None, until))
             .collect::<Result<Vec<_>, _>>()?;
         let opened = started.elapsed();
-        let answer = (engine.plan(&tables, sql, limits, flag))?.run(limits.workers)?;
+        let answer = (engine.plan(&tables, sql, limits, until))?.run(limits.workers)?;
         Ok((opened, answer))
     });
     let (opened, answer) = answered.map_err(|why| why.to_string())?;
@@ -494,7 +495,7 @@ fn in_front_of(database: String, cache: u64) -> Result<(Lake, Athena), String> {
         let [s3, athena, glue] = Config::of_services(["s3", "athena", "glue"])?;
         let (athena, glue) = (Api::athena(athena)?, Api::glue(glue)?);
         // So that a wrong role, region or database shows now.
-        glue.ask("GetDatabase", &json!({ "Name": database }))?;
+        glue.ask("GetDatabase", &json!({ "Name": database }), &Until::Never)?;
         Ok::<_, WcolError>((s3, athena, glue))
     };
     let (s3, api, glue) = connect().map_err(|why| why.to_string())?;

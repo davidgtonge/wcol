@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_remote::stop::{until, Flag, LOOK};
+use wcol_remote::stop::{Flag, Until, LOOK};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
@@ -92,9 +92,9 @@ impl<'a> Watch<'a> {
         self.stop.check()
     }
 
-    /// `work`, a part of the query's, given what says that it is to stop: if it failed once it was
+    /// `work`, a part of the query's, given how long it is wanted: if it failed once it was
     /// stopped, for that reason.
-    pub fn over<T>(&mut self, work: impl FnOnce(&Flag) -> WcolResult<T>) -> WcolResult<T> {
+    pub fn over<T>(&mut self, work: impl FnOnce(&Until) -> WcolResult<T>) -> WcolResult<T> {
         self.is_over();
         self.check()?;
         let began = Instant::now();
@@ -107,7 +107,7 @@ impl<'a> Watch<'a> {
                     WcolError::new(ErrorClass::Retryable, why)
                 },
             )?;
-            until(&watch.stop.flag, || work(&watch.stop.flag))
+            work(&Until::Set(Flag::clone(&watch.stop.flag)))
         });
         self.worked += began.elapsed();
         done.map_err(|why| self.stop.check().err().unwrap_or(why))
@@ -139,12 +139,12 @@ mod tests {
     use std::time::Duration;
 
     use wcol_data::error::WcolResult;
-    use wcol_remote::stop::{is_set, Flag};
+    use wcol_remote::stop::Until;
 
     use super::{Stop, Watch, Why};
 
-    fn until_stopped(_: &Flag) -> WcolResult<()> {
-        while !is_set() {
+    fn until_stopped(until: &Until) -> WcolResult<()> {
+        while !until.is_over() {
             thread::yield_now();
         }
         Err("it noticed".into())
@@ -168,7 +168,7 @@ mod tests {
         let stop = Stop::default();
         let most = Duration::from_millis(60);
         let mut watch = Watch::new(&stop, Some(most), &|| false);
-        let sleep = |_: &Flag| {
+        let sleep = |_: &Until| {
             thread::sleep(Duration::from_millis(40));
             Ok(())
         };
@@ -181,9 +181,9 @@ mod tests {
         let (stop, gone) = (Stop::default(), AtomicBool::new(false));
         let is_gone = || gone.load(Ordering::Relaxed);
         let mut watch = Watch::new(&stop, None, &is_gone);
-        let left = watch.over(|flag| {
+        let left = watch.over(|until| {
             gone.store(true, Ordering::Relaxed);
-            until_stopped(flag)
+            until_stopped(until)
         });
         assert!(left.is_err());
         assert_eq!(stop.why(), Some(Why::Left));

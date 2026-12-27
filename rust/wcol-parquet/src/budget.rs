@@ -10,7 +10,7 @@ use crate::column::{ChunkReader, Dictionaries, IdRoom, Output};
 use crate::encoding::{self, Encoding, Physical};
 use crate::footer::{self, Footer, Unsupported};
 use crate::schedule::{Buffer, Chunk};
-use crate::{codec, state, Config, Error, Setting};
+use crate::{codec, fusion, Config, Error, Setting};
 
 /// What [`Scanner::new`] allocates for `config`, exactly: the scan's whole memory.
 pub fn bytes_for(footer: &Footer, config: &Config) -> Result<usize, Error> {
@@ -87,7 +87,7 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
             bytes::<Output>(n),
             bytes::<Range<usize>>(n),
             bytes::<ChunkReader>(n),
-            bytes::<state::ColumnPlan>(n),
+            bytes::<fusion::ColumnPlan>(n),
             // The fill order and the load queue.
             bytes::<usize>(n).saturating_mul(2),
             bytes::<Chunk>(n.saturating_mul(config.queued_row_groups)),

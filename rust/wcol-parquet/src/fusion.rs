@@ -1,4 +1,5 @@
-//! Resumable page kernel: selected once when a data page opens, matched on each resume.
+//! What a scan does of its host's filter: the predicates fused into its columns and the rows it
+//! keeps, each column's plan by them, and the kernel a data page chooses by it, once, as it opens.
 
 use std::sync::Arc;
 

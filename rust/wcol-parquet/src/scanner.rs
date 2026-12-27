@@ -16,11 +16,11 @@ use crate::column::{
 };
 use crate::encoding::Physical;
 use crate::footer::Footer;
+use crate::fusion::{ColumnPlan, ColumnPreds, ColumnRole, Fusion};
 use crate::schedule::{Chunk, Op, Read};
-use crate::state::{ColumnPlan, ColumnPreds, ColumnRole, Fusion};
 use crate::window::Window;
 use crate::{
-    clock, selection, state, Action, Batch, Config, Counters, Error, Event, NeedRoom, Setting,
+    clock, fusion, selection, Action, Batch, Config, Counters, Error, Event, NeedRoom, Setting,
     SourceNs,
 };
 use queue::Queue;
@@ -120,11 +120,11 @@ pub struct Scanner {
     header: Vec<u8>,
     window: Window,
     /// Each planned column's plan, as its filters compiled.
-    plans: Vec<state::ColumnPlan>,
+    plans: Vec<fusion::ColumnPlan>,
     /// The fused predicates, and the last [`Scanner::bound`].
     specs: Vec<Predicate>,
     bound: Option<Bound>,
-    rows: state::Listed,
+    rows: fusion::Listed,
     selection: selection::Selection,
     counters: Counters,
     source_ns: clock::SourceNs,
@@ -235,7 +235,7 @@ impl Scanner {
     /// Whether any column is filtered, or only some rows are kept, so that batches carry a
     /// selection.
     fn filters(&self) -> bool {
-        !matches!(self.rows, state::Listed::All)
+        !matches!(self.rows, fusion::Listed::All)
             || self.plans.iter().any(|plan| !plan.preds.is_none())
     }
 
@@ -468,9 +468,9 @@ impl Scanner {
         self.selection.reset(rows);
         let group = self.given.row_groups()[0];
         match &self.rows {
-            state::Listed::All => {}
-            state::Listed::Only(kept) => self.selection.keep_only(&kept[group], current.done),
-            state::Listed::AllBut(dropped) => {
+            fusion::Listed::All => {}
+            fusion::Listed::Only(kept) => self.selection.keep_only(&kept[group], current.done),
+            fusion::Listed::AllBut(dropped) => {
                 self.selection.drop_all(&dropped[group], current.done)
             }
         }
@@ -639,7 +639,7 @@ fn compile(
         .collect();
     let refused = Error::Config(Setting::Fusion);
     // A predicate left unevaluated would pass every row, or none.
-    let evaluates = |spec: &Predicate| state::evaluates(spec, &meta);
+    let evaluates = |spec: &Predicate| fusion::evaluates(spec, &meta);
     let compiled = (specs.iter().all(evaluates))
         .then(|| wcol_predicate::compile(specs, &meta))
         .flatten()

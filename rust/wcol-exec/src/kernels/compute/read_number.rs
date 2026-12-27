@@ -3,7 +3,7 @@
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 use wcol_data::number::{double, integer};
-use wcol_data::{DictRef, DictionaryId, FloatValues, IntValues, WcolColumn};
+use wcol_data::{DictRef, DictionaryId, FloatValues, IntValues, WcolBatch, WcolColumn};
 
 use super::row_text;
 use crate::program::compute::CastTo;
@@ -63,24 +63,25 @@ impl ReadNumber {
         &mut self,
         id: u32,
         input: WcolColumn<'_>,
-        rows: usize,
+        batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
         nulls: &mut [u8],
     ) -> WcolResult<()> {
         let (ids, present) = match input {
             WcolColumn::Utf8 { nulls, .. } => (None, nulls),
             WcolColumn::DictId {
+                column,
                 ids,
                 nulls,
                 dictionary,
-                ..
             } => {
-                self.read_entries(dictionary);
+                self.read_entries(batch.dictionary_id(column, dictionary), dictionary);
                 (Some(ids), nulls)
             }
             _ => return Err(format!("computed column {id} needs text").into()),
         };
-        for (row, (null, &present)) in nulls[..rows].iter_mut().zip(present).enumerate() {
+        for (row, (null, &present)) in nulls[..batch.row_count].iter_mut().zip(present).enumerate()
+        {
             *null = 0;
             if present == 0 || !selected.is_none_or(|words| is_set(words, row)) {
                 continue;
@@ -103,15 +104,15 @@ impl ReadNumber {
     }
 
     #[inline(never)]
-    fn read_entries(&mut self, dictionary: DictRef<'_>) {
-        if self.from == Some(dictionary.id()) {
+    fn read_entries(&mut self, from: DictionaryId, dictionary: DictRef<'_>) {
+        if self.from == Some(from) {
             return;
         }
         let entries = dictionary.as_entries();
         self.entries.clear();
         let read = |at| (self.read)(entries.bytes(at)?);
         self.entries.extend((0..entries.len()).map(read));
-        self.from = Some(dictionary.id());
+        self.from = Some(from);
     }
 
     #[cold]

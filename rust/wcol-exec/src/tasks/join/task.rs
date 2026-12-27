@@ -68,7 +68,8 @@ pub struct JoinTask {
     batch_rows: usize,
     build_ports: usize,
     ports: Vec<Port>,
-    /// Probe batches leave in scopes of their own: producers number theirs alike.
+    /// Its rows take scopes of their own: producers number theirs alike, and each side's
+    /// columns are renumbered its own way.
     scopes: Scopes,
     stage: Stage,
     /// Its rows its host has no room for, build side then probe side.
@@ -353,10 +354,10 @@ impl JoinTask {
     /// Take `rows`, arrived on `port`, by their columns' numbers in the joined rows.
     fn take_arrived(&mut self, port: usize, mut rows: OwnedWcolBatch) -> WcolResult<()> {
         let side = &self.sides[self.spill.side()];
-        rows.renumber(|from| side.iter().find(|r| r.from == from).map(|r| r.to))?;
-        if let Stage::Probing(_) = self.stage {
-            self.scopes.rescope(port, &mut rows)?;
-        }
+        let scope = self.scopes.leaving(port, rows.dict_scope())?;
+        rows.renumber(scope, |from| {
+            side.iter().find(|r| r.from == from).map(|r| r.to)
+        })?;
         self.take_rows(rows)
     }
 

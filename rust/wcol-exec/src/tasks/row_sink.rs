@@ -15,7 +15,7 @@ use crate::tasks::row_sink::partitioned::PartitionedParquetEncode;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
-use wcol_data::RowBatchWcsEgress;
+use wcol_data::{RowBatchWcsEgress, SendDictionaries};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 use crate::tasks::output::combine::{route, RowHashes};
@@ -51,7 +51,7 @@ pub(crate) enum RowSink {
         plan: RangePartitionPlan,
         ports: Vec<PartPort>,
     },
-    /// Row frames tagged with their partition, one port per partition: a row goes to the one
+    /// Row frames, one port per partition: a row goes to the one
     /// its key hashes to ([`route`]). A partition no row reaches sends nothing, as a range.
     Hash {
         hashes: Box<RowHashes>,
@@ -172,12 +172,16 @@ impl RowSink {
                 let plan = RangePartitionPlan::new(keys.clone(), partitions, splits)?;
                 Self::Ranges {
                     plan,
-                    ports: part_ports(partitions, slot_bytes),
+                    ports: part_ports(partitions, slot_bytes, SendDictionaries::Referenced),
                 }
             }
             RowSend::Hash { keys, partitions } => Self::Hash {
                 hashes: Box::new(RowHashes::new(keys, catalog)?),
-                ports: part_ports(*partitions, slot_bytes),
+                // A key's rows are spread over every scan's row groups, so a part's
+                // dictionary ids are few of its entries: sent plain until the whole
+                // dictionary pays, as the coordinator's rows are, not as each part's own
+                // chunk of entries.
+                ports: part_ports(*partitions, slot_bytes, SendDictionaries::Whole),
             },
             RowSend::Parquet {
                 format,
@@ -240,18 +244,9 @@ impl RowSink {
         match self {
             Self::Coordinator(egress) => egress.push_batch(batch),
             Self::Ranges { plan, ports } => push_parts(ports, split_owned_batch(plan, &batch)?),
-            // A key's rows are spread over every scan's row groups, so a part's dictionary
-            // ids are few of its entries: sent plain until the whole dictionary pays, as the
-            // coordinator's rows are, not as each part's own chunk of entries.
             Self::Hash { hashes, ports } => {
                 let parts = split_by_hash(hashes, ports.len(), &batch)?;
-                for (rows, port) in parts.into_iter().zip(ports.iter_mut()) {
-                    if rows.row_count() > 0 {
-                        port.egress.push_batch(rows)?;
-                        port.opened = true;
-                    }
-                }
-                Ok(())
+                push_parts(ports, parts)
             }
             Self::Parquet { file, pieces, .. } => {
                 file.push_rows(&batch)?;
@@ -272,12 +267,8 @@ impl RowSink {
         match self {
             Self::Coordinator(egress) => egress.push_end(),
             Self::Ranges { ports, .. } | Self::Hash { ports, .. } => {
-                for (part, port) in ports.iter_mut().enumerate() {
-                    if port.opened {
-                        port.egress.push_end_partition(part as u32)?;
-                    }
-                }
-                Ok(())
+                let mut opened = ports.iter_mut().filter(|port| port.opened);
+                opened.try_for_each(|port| port.egress.push_end())
             }
             Self::Parquet { file, pieces, .. } => {
                 file.finish()?;
@@ -341,22 +332,22 @@ impl RowSink {
 }
 
 /// `partitions` ports of row frames, each at most a `slot_bytes` slot, none reached yet.
-fn part_ports(partitions: u32, slot_bytes: usize) -> Vec<PartPort> {
+fn part_ports(partitions: u32, slot_bytes: usize, send: SendDictionaries) -> Vec<PartPort> {
     (0..partitions)
-        .map(|_| PartPort {
-            egress: RowBatchWcsEgress::with_frame_bytes(slot_bytes),
+        .map(|part| PartPort {
+            egress: RowBatchWcsEgress::of_partition(part, slot_bytes, send),
             opened: false,
         })
         .collect()
 }
 
-/// Send each of `parts` on its port, tagged with its partition: none of an empty part.
+/// Send each of `parts` on its port: none of an empty part.
 fn push_parts(ports: &mut [PartPort], parts: Vec<OwnedWcolBatch>) -> WcolResult<()> {
-    for (part, (rows, port)) in parts.into_iter().zip(ports.iter_mut()).enumerate() {
+    for (rows, port) in parts.into_iter().zip(ports) {
         if rows.row_count() == 0 {
             continue;
         }
-        port.egress.push_batch_partition(rows, part as u32)?;
+        port.egress.push_batch(rows)?;
         port.opened = true;
     }
     Ok(())

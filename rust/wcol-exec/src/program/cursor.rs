@@ -1,5 +1,8 @@
 //! The one reader of a program's bytes.
 
+use std::iter::repeat_n;
+use std::sync::Arc;
+
 use super::codec::take;
 use super::error::{unknown, Malformed};
 
@@ -122,23 +125,43 @@ impl<'a> Cursor<'a> {
         self.items(count, item)
     }
 
+    /// A varint count, then that many numbers, in the one allocation those who share them hold: a
+    /// `Vec` made an `Arc` is copied, and a scan's floor has no room for the list twice.
+    pub fn var_shared(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<u32, Malformed>,
+    ) -> Result<Arc<[u32]>, Malformed> {
+        let count = self.var()?;
+        self.has(count)?;
+        let mut items: Arc<[u32]> = repeat_n(0, count as usize).collect();
+        for place in Arc::make_mut(&mut items) {
+            *place = item(self)?;
+        }
+        Ok(items)
+    }
+
     /// `count` items in a list of exactly that capacity, so a decoded program holds what its
-    /// lengths say ([`crate::tasks::scan::program::ScanProgram::heap_bytes`]). Every item is at
-    /// least one byte, so a count beyond the bytes left is refused before anything is allocated
-    /// for it.
+    /// lengths say ([`crate::tasks::scan::program::ScanProgram::heap_bytes`]).
     fn items<T>(
         &mut self,
         count: u64,
         mut item: impl FnMut(&mut Self) -> Result<T, Malformed>,
     ) -> Result<Vec<T>, Malformed> {
-        if count > self.rest.len() as u64 {
-            return Err(Malformed::CutShort);
-        }
+        self.has(count)?;
         let mut items = Vec::with_capacity(count as usize);
         for _ in 0..count {
             items.push(item(self)?);
         }
         Ok(items)
+    }
+
+    /// Refuse a list of `count` items if they are more than the bytes left, before anything is
+    /// allocated for it: every item is at least one byte.
+    fn has(&self, count: u64) -> Result<(), Malformed> {
+        match count > self.rest.len() as u64 {
+            true => Err(Malformed::CutShort),
+            false => Ok(()),
+        }
     }
 
     /// The version what follows was written in, which is the one `read` here.

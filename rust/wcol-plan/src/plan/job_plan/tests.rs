@@ -61,6 +61,28 @@ fn create_model_without_kmeans_is_refused() {
     assert!(error.to_string().contains("kmeans feature"), "{error}");
 }
 
+/// A host's own files are planned by how many there are, and are never said to be anywhere.
+#[test]
+fn a_hosts_own_files_have_no_location() {
+    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT 1 FROM t","output":{"format":"json"}}"#;
+    let (mut job, _) = job_sources(body).unwrap();
+    let JobRequest::Json { sources, .. } = &mut job.request else {
+        panic!("a job of JSON");
+    };
+    sources[0].location = TableLocation::Host { files: 2 };
+    let unsaid = job_sources_json(&job.request).unwrap_err();
+    assert_eq!(unsaid.class(), ErrorClass::Bug);
+    let why = "table t is of the host's own files, which have no location";
+    assert_eq!(unsaid.as_str(), why);
+    let Err(short) = plan_next(&request(job, Vec::new(), 1), &[]) else {
+        panic!("planned without its two files");
+    };
+    assert_eq!(
+        short.as_str(),
+        "fewer files than the job has source objects"
+    );
+}
+
 /// A host's zero bytes per node is refused, whether the wire or a caller hands it over; before a
 /// hash-reducer override the wire's zero leaves it out.
 #[test]

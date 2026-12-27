@@ -228,15 +228,8 @@ fn a_replacement_copies_what_a_repeated_value_wrote() {
 /// nulls, so entries that become equal stay apart.
 #[test]
 fn a_replacement_derives_a_dictionary_once() {
-    let words = DictionaryValues {
-        scope: 4,
-        column: 0,
-        entries: DictEntries::byte_arrays(&[
-            &b"http://www.a.com/x"[..],
-            b"https://a.com/y",
-            b"plain",
-        ]),
-    };
+    let words =
+        DictEntries::byte_arrays(&[&b"http://www.a.com/x"[..], b"https://a.com/y", b"plain"]);
     let columns = [WcolColumn::DictId {
         column: 0,
         ids: &[1, 0, 2, 2],
@@ -257,7 +250,6 @@ fn a_replacement_derives_a_dictionary_once() {
                     dictionary, ids, ..
                 } => Ok((
                     dictionary.as_entries().len(),
-                    dictionary.id(),
                     ids.to_vec(),
                     dictionary.as_entries().bytes(0).unwrap().as_ptr(),
                     strings(&lent.columns[1]),
@@ -267,24 +259,13 @@ fn a_replacement_derives_a_dictionary_once() {
             .unwrap()
     };
     computing.fill(&batch, None).unwrap();
-    let (len, id, ids, first, got) = derived(&mut computing);
+    let (len, ids, first, got) = derived(&mut computing);
     let s = |text: &str| Some(text.to_string());
     assert_eq!(got, [s("a.com"), s("a.com"), s("plain"), None]);
-    assert_eq!(
-        (len, id, ids),
-        (
-            3,
-            DictionaryId {
-                scope: 4,
-                column: 10,
-                entries: 3
-            },
-            vec![1, 0, 2, 2]
-        )
-    );
+    assert_eq!((len, ids), (3, vec![1, 0, 2, 2]));
     // The next batch of the same dictionary keeps the derived one.
     computing.fill(&batch, None).unwrap();
-    assert_eq!(derived(&mut computing).3, first);
+    assert_eq!(derived(&mut computing).2, first);
 }
 
 /// A batch's replaced text takes no more than its column's bound: rows of at most
@@ -496,11 +477,7 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
             offsets.push(bytes.len() as u32);
         }
         let entries: Vec<&[u8]> = values.iter().map(|value| value.as_bytes()).collect();
-        let dictionary = DictionaryValues {
-            scope: 3,
-            column: 0,
-            entries: DictEntries::byte_arrays(&entries),
-        };
+        let dictionary = DictEntries::byte_arrays(&entries);
         let ids: Vec<u32> = (0..rows as u32).collect();
         let plain = [WcolColumn::Utf8 {
             column: 0,

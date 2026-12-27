@@ -12,10 +12,7 @@ use wcol_data::emptied_views;
 use wcol_data::error::WcolResult;
 use wcol_data::mask::words_for;
 
-use wcol_data::{
-    DictEntries, DictRef, DictionaryValues, EntryKind, FloatValues, IntValues, WcolBatch,
-    WcolColumn,
-};
+use wcol_data::{DictEntries, DictRef, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
 
 use crate::kernels::filter::BatchFilter;
 use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value};
@@ -184,11 +181,10 @@ enum Kind {
     TextCompare(Box<TextCompare>),
     Concat(Box<Concat>),
     Strftime(Box<Strftime>),
-    /// The same text on every row: each row's id 0, of a dictionary of it alone, which takes
-    /// each batch's scope.
+    /// The same text on every row: each row's id 0, of a dictionary of it alone.
     Word {
         ids: Vec<u32>,
-        dictionary: DictionaryValues,
+        dictionary: DictEntries,
     },
 }
 
@@ -327,11 +323,7 @@ impl Kind {
             }
             ColumnExpr::Constant(Value::Text(text)) => Self::Word {
                 ids: vec![0; batch_rows],
-                dictionary: DictionaryValues {
-                    scope: 0,
-                    column: *id,
-                    entries: DictEntries::byte_arrays(&[text.as_bytes()]),
-                },
+                dictionary: DictEntries::byte_arrays(&[text.as_bytes()]),
             },
             _ => Self::Int(Ints::new(expr, 0, batch_rows)),
         })
@@ -412,7 +404,7 @@ impl Computing {
             dictionary_bytes,
             ..
         } = limits;
-        let dictionary = size_of::<DictionaryValues>() + 2 * ARC_BYTES;
+        let dictionary = size_of::<DictEntries>() + 2 * ARC_BYTES;
         let entries = dictionary_bytes / 4;
         let ints = batch_rows * (size_of::<i64>() + 1);
         let texts = (batch_rows + 1) * size_of::<u32>() + batch_rows;
@@ -506,7 +498,7 @@ impl Computing {
             }
             let (id, nulls) = (column.id, &mut column.nulls[..]);
             match (&mut column.kind, input) {
-                (Kind::Int(ints), input) => ints.compute(id, input, rows, nulls)?,
+                (Kind::Int(ints), input) => ints.compute(id, input, batch, nulls)?,
                 (Kind::Strftime(written), Some(input)) => {
                     written.compute(id, input, rows, selected, nulls)?
                 }
@@ -514,7 +506,7 @@ impl Computing {
                     return Err(format!("STRFTIME column {id} has no input").into())
                 }
                 (Kind::Fingerprint(prints), Some(input)) => {
-                    prints.compute(id, input, rows, selected, nulls)?
+                    prints.compute(id, input, batch, selected, nulls)?
                 }
                 (Kind::Fingerprint(_), None) => {
                     return Err(format!("fingerprint column {id} has no input").into())
@@ -534,7 +526,7 @@ impl Computing {
                     number.compute(id, lent, selected, nulls)
                 })?,
                 (Kind::ReadNumber(read), Some(input)) => {
-                    read.compute(id, input, rows, selected, nulls)?
+                    read.compute(id, input, batch, selected, nulls)?
                 }
                 (Kind::ReadNumber(_), None) => {
                     return Err(format!("cast column {id} has no input").into())
@@ -547,8 +539,7 @@ impl Computing {
                 (Kind::Concat(concat), _) => with_lent(&mut self.room, done, batch, |lent| {
                     concat.compute(id, lent, selected, nulls)
                 })?,
-                (Kind::Word { dictionary, .. }, _) => dictionary.scope = batch.dict_scope,
-                (Kind::Float(_), _) => {}
+                (Kind::Word { .. } | Kind::Float(_), _) => {}
             }
         }
         Ok(())

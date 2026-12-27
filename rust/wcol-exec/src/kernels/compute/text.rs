@@ -11,10 +11,7 @@ use std::sync::Arc;
 use wcol_aggregate::Fold;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
-use wcol_data::{
-    text_end, utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, WcolBatch,
-    WcolColumn,
-};
+use wcol_data::{text_end, utf8_span, DictEntries, DictionaryId, Entries, WcolBatch, WcolColumn};
 
 use crate::program::compute::{Ends, Matches, TextMap};
 pub(crate) use regex::REGEX_BYTES;
@@ -323,7 +320,7 @@ enum Held {
     /// kept while the input's batches have it.
     Mapped {
         from: DictionaryId,
-        dictionary: DictionaryValues,
+        dictionary: DictEntries,
     },
 }
 
@@ -335,7 +332,7 @@ pub(crate) enum TextView<'a> {
     },
     /// Over `dictionary`, by the input's ids.
     Mapped {
-        dictionary: &'a DictionaryValues,
+        dictionary: &'a DictEntries,
     },
 }
 
@@ -381,17 +378,13 @@ impl Text {
     ) -> WcolResult<()> {
         let rows = batch.row_count;
         match input {
-            WcolColumn::DictId { dictionary, .. } => {
-                let from = dictionary.id();
-                let entries = dictionary.as_entries();
-                let derived = |dictionary| DictionaryValues {
-                    scope: from.scope,
-                    column,
-                    entries: dictionary,
-                };
+            WcolColumn::DictId {
+                column, dictionary, ..
+            } => {
+                let from = batch.dictionary_id(column, dictionary);
                 if !matches!(self.held, Held::Mapped { from: had, .. } if had == from) {
                     self.held = Held::Plain;
-                    let dictionary = derived(mapped(&mut self.map, self.growth, entries)?);
+                    let dictionary = mapped(&mut self.map, self.growth, dictionary.as_entries())?;
                     self.held = Held::Mapped { from, dictionary };
                 }
                 Ok(())

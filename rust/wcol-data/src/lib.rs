@@ -23,11 +23,12 @@ mod wcs_row_stream;
 pub use wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_PARTIAL};
 
 pub use batch::{
-    emptied_views, holds_null, text_end, utf8_span, DictEntries, DictRef, DictionaryId,
-    DictionaryValues, Entries, Entry, EntryKind, FloatValues, FloatVec, IntValues, IntVec,
-    OwnedColumn, OwnedData, OwnedWcolBatch, WcolBatch, WcolColumn,
+    emptied_views, holds_null, text_end, utf8_span, DictEntries, DictRef, DictionaryId, Entries,
+    Entry, EntryKind, FloatValues, FloatVec, IntValues, IntVec, OwnedColumn, OwnedData,
+    OwnedWcolBatch, WcolBatch, WcolColumn,
 };
 pub use mask::SelectionMask;
 pub use wcs_row_stream::{
-    RowBatchWcsEgress, RowBatchWcsIngress, RowFrameForward, DECODED_PER_FRAME_BYTE,
+    RowBatchWcsEgress, RowBatchWcsIngress, RowFrameForward, SendDictionaries,
+    DECODED_PER_FRAME_BYTE,
 };

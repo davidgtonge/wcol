@@ -10,7 +10,7 @@ use std::process::Command;
 use temp::TempPath;
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
-use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use wcol_data::{DictEntries, OwnedWcolBatch, WcolColumn};
 use wcol_parquet::codec::Codec;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
@@ -42,28 +42,8 @@ fn col(
     }
 }
 
-fn dict_int(column: u32, entries: &[i64]) -> DictionaryValues {
-    DictionaryValues {
-        scope: 0,
-        column,
-        entries: DictEntries::int64(entries),
-    }
-}
-
-fn dict_float(column: u32, entries: &[f64]) -> DictionaryValues {
-    DictionaryValues {
-        scope: 0,
-        column,
-        entries: DictEntries::double(entries),
-    }
-}
-
-fn dict_bytes(column: u32, entries: &[&[u8]]) -> DictionaryValues {
-    DictionaryValues {
-        scope: 0,
-        column,
-        entries: DictEntries::byte_arrays(entries),
-    }
+fn dict_bytes(entries: &[&[u8]]) -> DictEntries {
+    DictEntries::byte_arrays(entries)
 }
 
 fn sample_batch() -> OwnedWcolBatch {
@@ -96,14 +76,19 @@ fn sample_batch() -> OwnedWcolBatch {
         8,
         vec![0, 1, 0, 1],
         vec![1, 1, 1, 1],
-        dict_bytes(8, &[b"aa", b"bb"]),
+        dict_bytes(&[b"aa", b"bb"]),
     );
-    batch.push_dict_id_column(9, vec![0, 1, 0, 1], vec![1, 1, 1, 1], dict_int(9, &[7, 8]));
+    batch.push_dict_id_column(
+        9,
+        vec![0, 1, 0, 1],
+        vec![1, 1, 1, 1],
+        DictEntries::int64(&[7, 8]),
+    );
     batch.push_dict_id_column(
         10,
         vec![0, 1, 0, 1],
         vec![1, 1, 1, 1],
-        dict_float(10, &[0.5, 1.5]),
+        DictEntries::double(&[0.5, 1.5]),
     );
     batch.set_row_count(4).unwrap();
     batch
@@ -169,7 +154,7 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
             }
             Action::Batch(batch) => {
                 for (k, out) in cells.iter_mut().enumerate() {
-                    let column = batch.column(k, k as u32, 0);
+                    let column = batch.column(k, k as u32);
                     out.extend((0..batch.rows).map(|row| cell(column, row)));
                 }
                 Event::Poll
@@ -616,10 +601,10 @@ fn a_changed_dictionary_starts_a_new_row_group() {
     let mut enc =
         ParquetEncode::open_typed(vec![col("s", false, 6, 0, Logical::None)], config).unwrap();
     let mut first = OwnedWcolBatch::empty();
-    first.push_dict_id_column(0, vec![0], vec![1], dict_bytes(0, &[b"one"]));
+    first.push_dict_id_column(0, vec![0], vec![1], dict_bytes(&[b"one"]));
     first.set_row_count(1).unwrap();
     let mut second = OwnedWcolBatch::empty();
-    second.push_dict_id_column(0, vec![0], vec![1], dict_bytes(0, &[b"two"]));
+    second.push_dict_id_column(0, vec![0], vec![1], dict_bytes(&[b"two"]));
     second.set_row_count(1).unwrap();
     let bytes = encode_file(&mut enc, vec![first, second]).unwrap();
     let path = TempPath::new("typed-dict-flush.parquet");

@@ -1,11 +1,12 @@
 //! WCS1 dictionary payloads: a dictionary sent as bounded chunks, each appending entries
 //! `[start_index, start_index + count)` to the receiver's table for `(scope, column)`.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::error::{ErrorClass, WcolError, WcolResult};
-use crate::{DictEntries, DictionaryValues, Entries};
+use crate::{DictEntries, Entries};
 
 /// Type tag at byte 12. Tags 0 and 1 were whole-dictionary payloads nothing sends any more.
 const DICT_TAG_AT: usize = 12;
@@ -15,23 +16,35 @@ const DICT_PAYLOAD_NUMERIC: u8 = 3;
 const DICT_HEADER: usize = 17;
 const DICT_NUMERIC_BODY: usize = 19;
 
+/// The column of a scope that a dictionary on the wire is of: its frames name both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScopedColumn {
+    pub scope: u32,
+    pub column: u32,
+}
+
+/// The dictionaries a stream's frames have given its reader.
+pub(crate) type Dictionaries = HashMap<ScopedColumn, DictEntries>;
+
 /// A dictionary chunk laid out: the entries it holds and its payload's length.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Chunk {
+pub(crate) struct Chunk {
     pub entries: Range<usize>,
     pub bytes: usize,
 }
 
-/// The chunk of `dict` from entry `from` that holds as many entries as fit `max_payload`. A
-/// dictionary is at least one chunk, as a batch is at least one frame: the receiver decodes
-/// ids against it, so an empty one goes as a chunk of no entries. An entry no chunk holds is a
-/// fatal error.
-pub fn dictionary_chunk(
-    dict: &DictionaryValues,
+/// The chunk of `dict`, `of`'s, from entry `from` that holds as many entries as fit
+/// `max_payload`. A dictionary is at least one chunk, as a batch is at least one frame: the
+/// receiver decodes ids against it, so an empty one goes as a chunk of no entries. An entry no
+/// chunk holds is a fatal error.
+pub(crate) fn dictionary_chunk(
+    of: ScopedColumn,
+    dict: &DictEntries,
     from: usize,
     max_payload: usize,
 ) -> WcolResult<Chunk> {
-    let total = dict.entry_count();
+    let entries = dict.as_entries();
+    let total = entries.len();
     if from > total {
         return Err(WcolError::from("dictionary from_entry out of range"));
     }
@@ -41,11 +54,10 @@ pub fn dictionary_chunk(
             ErrorClass::Refused,
             format!(
             "wcs: dictionary_entry_too_large (scope={} column={} index={from} max={max_payload})",
-            dict.scope, dict.column
+            of.scope, of.column
         ),
         )
     };
-    let entries = dict.as_entries();
     let (end, bytes) = match numeric(entries) {
         Some((_, width, _)) => {
             let fit = max_payload.saturating_sub(DICT_NUMERIC_BODY) / width;
@@ -76,18 +88,20 @@ pub fn dictionary_chunk(
     })
 }
 
-/// Write `entries` of `dict` as one chunk filling `out`, numbered from `entries.start + base`:
-/// a partition stream sends a subset of the scan's dictionary as chunks of its own numbering.
+/// Write `entries` of `dict`, `of`'s, as one chunk filling `out`, numbered from
+/// `entries.start + base`: a partition stream sends a subset of the scan's dictionary as chunks
+/// of its own numbering.
 pub(crate) fn write_dictionary_chunk(
-    dict: &DictionaryValues,
+    of: ScopedColumn,
+    dict: &DictEntries,
     entries: Range<usize>,
     base: usize,
     out: &mut [u8],
 ) -> WcolResult<()> {
     let start = u32::try_from(entries.start + base)
         .map_err(|_| WcolError::from("dictionary start index overflow"))?;
-    out[0..4].copy_from_slice(&dict.scope.to_le_bytes());
-    out[4..8].copy_from_slice(&dict.column.to_le_bytes());
+    out[0..4].copy_from_slice(&of.scope.to_le_bytes());
+    out[4..8].copy_from_slice(&of.column.to_le_bytes());
     out[8..12].copy_from_slice(&start.to_le_bytes());
     // Within a payload.
     out[13..17].copy_from_slice(&(entries.len() as u32).to_le_bytes());
@@ -128,23 +142,14 @@ fn numeric(entries: Entries<'_>) -> Option<(u8, usize, &[u8])> {
 }
 
 /// Apply one dictionary frame payload into `dicts`.
-pub(crate) fn apply_dictionary_payload(
-    dicts: &mut std::collections::HashMap<(u32, u32), DictionaryValues>,
-    payload: &[u8],
-) -> WcolResult<()> {
+pub(crate) fn apply_dictionary_payload(dicts: &mut Dictionaries, payload: &[u8]) -> WcolResult<()> {
     let chunk = decode_dictionary_chunk(payload)?;
-    let key = (chunk.scope, chunk.column);
-    match dicts.get_mut(&key) {
+    match dicts.get_mut(&chunk.of) {
         None => {
             if chunk.start_index != 0 {
                 return Err(WcolError::from("wcs: dictionary chunk gap at stream start"));
             }
-            let values = DictionaryValues {
-                scope: chunk.scope,
-                column: chunk.column,
-                entries: chunk.entries,
-            };
-            dicts.insert(key, values);
+            dicts.insert(chunk.of, chunk.entries);
         }
         Some(existing) => merge_dictionary_chunk(existing, &chunk)?,
     }
@@ -153,22 +158,13 @@ pub(crate) fn apply_dictionary_payload(
 
 /// Parsed dictionary payload before merge into a stream-scoped table.
 struct DictionaryChunk {
-    scope: u32,
-    column: u32,
+    of: ScopedColumn,
     start_index: u32,
     entries: DictEntries,
 }
 
-fn merge_dictionary_chunk(
-    existing: &mut DictionaryValues,
-    chunk: &DictionaryChunk,
-) -> WcolResult<()> {
-    if existing.scope != chunk.scope || existing.column != chunk.column {
-        return Err(WcolError::from("dictionary chunk scope mismatch"));
-    }
-    let start = chunk.start_index as usize;
-    let current = existing.entry_count();
-    if start != current {
+fn merge_dictionary_chunk(existing: &mut DictEntries, chunk: &DictionaryChunk) -> WcolResult<()> {
+    if chunk.start_index as usize != existing.as_entries().len() {
         return Err(WcolError::from("wcs: dictionary chunk gap"));
     }
     let append = |into: &mut Arc<Vec<u8>>, from: &[u8]| {
@@ -176,7 +172,7 @@ fn merge_dictionary_chunk(
         reserve_doubling(into, from.len());
         into.extend_from_slice(from);
     };
-    match (&mut existing.entries, &chunk.entries) {
+    match (existing, &chunk.entries) {
         (DictEntries::Bools(into), DictEntries::Bools(from))
         | (DictEntries::Int32(into), DictEntries::Int32(from))
         | (DictEntries::Int64(into), DictEntries::Int64(from))
@@ -225,8 +221,10 @@ fn decode_dictionary_chunk(payload: &[u8]) -> WcolResult<DictionaryChunk> {
     let word = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|byte| header[at + byte]));
     let count = word(DICT_TAG_AT + 1) as usize;
     Ok(DictionaryChunk {
-        scope: word(0),
-        column: word(4),
+        of: ScopedColumn {
+            scope: word(0),
+            column: word(4),
+        },
         start_index: word(8),
         entries: match numeric {
             true => decode_numeric_entries(body, count)?,
@@ -292,36 +290,33 @@ fn decode_numeric_entries(payload: &[u8], count: usize) -> WcolResult<DictEntrie
 mod dictionary_frame_tests {
     use super::*;
 
+    const OF: ScopedColumn = ScopedColumn {
+        scope: 1,
+        column: 7,
+    };
+
     fn encode_dictionary_frames(
-        dict: &DictionaryValues,
+        dict: &DictEntries,
         from: usize,
         max_payload: usize,
     ) -> WcolResult<Vec<Vec<u8>>> {
         let mut frames = Vec::new();
         let mut at = from;
-        while frames.is_empty() || at < dict.entry_count() {
-            let chunk = dictionary_chunk(dict, at, max_payload)?;
+        while frames.is_empty() || at < dict.as_entries().len() {
+            let chunk = dictionary_chunk(OF, dict, at, max_payload)?;
             let mut frame = vec![0; chunk.bytes];
-            write_dictionary_chunk(dict, chunk.entries.clone(), 0, &mut frame)?;
+            write_dictionary_chunk(OF, dict, chunk.entries.clone(), 0, &mut frame)?;
             frames.push(frame);
             at = chunk.entries.end;
         }
         Ok(frames)
     }
 
-    fn byte_dict(values: &[&str]) -> DictionaryValues {
-        DictionaryValues {
-            scope: 1,
-            column: 7,
-            entries: DictEntries::byte_arrays(values),
-        }
-    }
-
     #[test]
     fn chunked_dictionary_round_trips_many_short_strings() {
         let strings: Vec<String> = (0..100_000).map(|index| format!("k{index:06}")).collect();
         let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
-        let dict = byte_dict(&refs);
+        let dict = DictEntries::byte_arrays(&refs);
         let frames = encode_dictionary_frames(&dict, 0, crate::wcs::WCS_MAX_PAYLOAD).unwrap();
         assert!(
             frames.len() > 1,
@@ -331,26 +326,26 @@ mod dictionary_frame_tests {
         for payload in &frames {
             assert!(payload.len() <= crate::wcs::WCS_MAX_PAYLOAD);
         }
-        let mut dicts = std::collections::HashMap::new();
+        let mut dicts = Dictionaries::new();
         for payload in frames {
             apply_dictionary_payload(&mut dicts, &payload).unwrap();
         }
-        let installed = dicts.get(&(1, 7)).unwrap();
-        assert_eq!(installed.entry_count(), 100_000);
+        let installed = dicts.get(&OF).unwrap();
+        assert_eq!(installed.as_entries().len(), 100_000);
     }
 
     #[test]
     fn dictionary_extension_chunks_append() {
-        let dict = byte_dict(&["a", "b", "c", "d"]);
+        let dict = DictEntries::byte_arrays(&["a", "b", "c", "d"]);
         let first = encode_dictionary_frames(&dict, 0, 24).unwrap();
         assert!(first.len() >= 2);
-        let mut dicts = std::collections::HashMap::new();
+        let mut dicts = Dictionaries::new();
         apply_dictionary_payload(&mut dicts, &first[0]).unwrap();
-        assert!(dicts.get(&(1, 7)).unwrap().entry_count() < 4);
+        assert!(dicts.get(&OF).unwrap().as_entries().len() < 4);
         for payload in &first[1..] {
             apply_dictionary_payload(&mut dicts, payload).unwrap();
         }
-        assert_eq!(dicts.get(&(1, 7)).unwrap().entry_count(), 4);
+        assert_eq!(dicts.get(&OF).unwrap().as_entries().len(), 4);
     }
 
     /// Every physical width travels as it is, split across frames and appended back.
@@ -364,26 +359,21 @@ mod dictionary_frame_tests {
             DictEntries::Float(bytes(4 * 9)),
             DictEntries::Double(bytes(8 * 9)),
         ];
-        for entries in cases {
-            let dict = DictionaryValues {
-                scope: 1,
-                column: 7,
-                entries,
-            };
+        for dict in cases {
             // Room for a few entries a frame, so every dictionary takes several.
             let frames = encode_dictionary_frames(&dict, 0, DICT_NUMERIC_BODY + 16).unwrap();
             assert!(frames.len() > 1);
-            let mut dicts = std::collections::HashMap::new();
+            let mut dicts = Dictionaries::new();
             for frame in &frames {
                 apply_dictionary_payload(&mut dicts, frame).unwrap();
             }
-            assert_eq!(dicts[&(1, 7)], dict);
+            assert_eq!(dicts[&OF], dict);
         }
     }
 
     #[test]
     fn tag_is_byte_12_and_whole_dictionary_tags_are_rejected() {
-        let dict = byte_dict(&["ab", "cd"]);
+        let dict = DictEntries::byte_arrays(&["ab", "cd"]);
         let mut frame = encode_dictionary_frames(&dict, 0, 64).unwrap().remove(0);
         assert_eq!(frame[DICT_TAG_AT], DICT_PAYLOAD_BYTES);
         for retired in [0, 1] {
@@ -407,7 +397,7 @@ mod dictionary_frame_tests {
     #[test]
     fn oversized_dictionary_entry_is_explicit() {
         let huge = vec![b'x'; crate::wcs::WCS_MAX_PAYLOAD];
-        let dict = byte_dict(&[std::str::from_utf8(&huge).unwrap()]);
+        let dict = DictEntries::byte_arrays(&[std::str::from_utf8(&huge).unwrap()]);
         let err = encode_dictionary_frames(&dict, 0, crate::wcs::WCS_MAX_PAYLOAD).unwrap_err();
         assert!(
             err.as_str().contains("dictionary_entry_too_large"),
@@ -418,15 +408,11 @@ mod dictionary_frame_tests {
 
     #[test]
     fn a_chunk_of_entries_whose_ends_pass_their_bytes_is_an_error() {
-        let dict = DictionaryValues {
-            scope: 0,
-            column: 0,
-            entries: DictEntries::Bytes {
-                ends: std::sync::Arc::new(vec![9]),
-                bytes: std::sync::Arc::new(b"abc".to_vec()),
-            },
+        let dict = DictEntries::Bytes {
+            ends: std::sync::Arc::new(vec![9]),
+            bytes: std::sync::Arc::new(b"abc".to_vec()),
         };
-        let error = dictionary_chunk(&dict, 0, crate::wcs::WCS_MAX_PAYLOAD).unwrap_err();
+        let error = dictionary_chunk(OF, &dict, 0, crate::wcs::WCS_MAX_PAYLOAD).unwrap_err();
         assert_eq!(error.class(), ErrorClass::Bug);
         assert_eq!(error.as_str(), "dictionary entry 0 lies outside its bytes");
     }

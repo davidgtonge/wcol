@@ -1,4 +1,4 @@
-use wcol_data::{DictEntries, DictRef, DictionaryValues, WcolColumn};
+use wcol_data::{DictEntries, DictRef, WcolBatch, WcolColumn};
 
 use super::*;
 
@@ -23,11 +23,7 @@ fn each_layout(texts: &[&[u8]], present: &[u8], mut f: impl FnMut(WcolColumn<'_>
             nulls: present,
         });
     }
-    let dictionary = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::byte_arrays(texts),
-    };
+    let dictionary = DictEntries::byte_arrays(texts);
     let ids: Vec<u32> = (0..texts.len() as u32).collect();
     f(WcolColumn::DictId {
         column: 0,
@@ -46,7 +42,12 @@ fn cast(
 ) -> WcolResult<Vec<Option<i64>>> {
     let mut read = ReadNumber::new(to, Some("t".into()), rows)?;
     let mut nulls = vec![1; rows];
-    read.compute(9, input, rows, selected, &mut nulls)?;
+    let batch = WcolBatch {
+        row_count: rows,
+        dict_scope: 0,
+        columns: &[input],
+    };
+    read.compute(9, input, &batch, selected, &mut nulls)?;
     let bits: Vec<i64> = match read.view(9, rows, &nulls) {
         WcolColumn::I64 {
             values: IntValues::I64(values),

@@ -92,11 +92,11 @@ impl ScanTaskError {
 /// its sizes pass what the machine counts ([`Unsupported::class`]).
 impl From<ScanTaskError> for WcolError {
     fn from(error: ScanTaskError) -> Self {
-        let class = match &error {
-            ScanTaskError::Combine(why) => why.class(),
-            ScanTaskError::Open(why) | ScanTaskError::Scan(why) => why.class(),
-        };
-        WcolError::new(class, error.to_string())
+        let message = error.to_string();
+        match error {
+            ScanTaskError::Combine(why) => WcolError::new(why.class(), message),
+            ScanTaskError::Open(why) | ScanTaskError::Scan(why) => why.saying(message),
+        }
     }
 }
 

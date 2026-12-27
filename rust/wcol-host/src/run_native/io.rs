@@ -152,6 +152,8 @@ fn read(sources: &[Source], read: Read) -> Completion {
     };
     match read {
         Ok(()) => Completion::Read { ticket, buf, len },
-        Err(why) => Completion::Failed(why.context(format_args!("source {source}"))),
+        // A file elsewhere names itself, as its host's other errors do.
+        Err(why) if matches!(sources[source], Source::Remote(_)) => Completion::Failed(why),
+        Err(why) => Completion::Failed(why.of_source(source as u16)),
     }
 }

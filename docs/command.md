@@ -216,6 +216,8 @@ unknown column "Region"
 | `…: its bucket is in …, not …` | Set `AWS_REGION` to what the message says |
 | `…: its server …`, `…: no connection to its server …` | The server is slow, busy or away. WCOL has already asked four times, so try later |
 | `not a Parquet file` | Check the path. WCOL reads Parquet, and CSV if the name ends in `.csv` or `.tsv` |
+| `…: task 3: the scan task failed: column 'URL' in row group 2, page at byte … of the file: …` | That file is damaged, or its statistics are wrong. Write it again from its source |
+| `… which WCOL does not read …` | The file is valid, but stored in a way WCOL cannot decode. Write it with another encoding or codec, such as ZSTD |
 | `unknown column "…"` | Check the name. Case does not matter |
 | `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |
 | `sql is not supported by the planner: …` | WCOL [does not run this SQL](queries.md#write-this-instead). The rest of the message says which part |

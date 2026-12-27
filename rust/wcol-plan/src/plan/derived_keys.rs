@@ -110,12 +110,13 @@ fn decided(
     };
     // An integer cast to a BIGINT is the same integer.
     let uncast = |id: u32| match expr(id) {
-        Some(&ColumnExpr::Cast { column, to }) if to == CastTo::Int64 => {
-            match ranged.physical(column) {
-                Some(PhysicalType::Int32 | PhysicalType::Int64) => column,
-                _ => id,
-            }
-        }
+        Some(&ColumnExpr::Cast {
+            column,
+            to: CastTo::Int64,
+        }) => match ranged.physical(column) {
+            Some(PhysicalType::Int32 | PhysicalType::Int64) => column,
+            _ => id,
+        },
         _ => id,
     };
     match *expr(id)? {

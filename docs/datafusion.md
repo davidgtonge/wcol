@@ -44,7 +44,7 @@ file itself. DataFusion lowers the case of names it is given without quotes, and
 theirs. Two columns may not have the same name.
 
 - **WCOL does what the SQL you gave it says.** The rest of a query is DataFusion's: over `SELECT *
-  FROM hits`, a `GROUP BY` runs in DataFusion. Put the heavy part in WCOL's SQL.
+  FROM hits`, a `GROUP BY` runs in DataFusion, unless you add [the rule below](#ordinary-sql-over-a-wcol-table).
 - **A scan asks for no more than it needs.** The columns, a `LIMIT` and most filters go to WCOL, as
   SQL around yours. These filters do: `=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN` and `IN` between a
   column of `INTEGER`, `BIGINT`, text or `DATE` and constants, `LIKE` with no backslash in it,
@@ -65,6 +65,39 @@ theirs. Two columns may not have the same name.
   returns.
 - **`WcolTable::new` may block** while it plans the query, and runs a subquery that has to come
   first. In async code, call it by `tokio::task::spawn_blocking`.
+
+## Ordinary SQL over a WCOL table
+
+With `optimizer_rules`, DataFusion hands WCOL a whole grouping, or the first rows by an order, of a
+query over one `WcolTable`. So the table can be `SELECT * FROM hits`, and the query plain DataFusion
+SQL:
+
+```rust,no_run
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::SessionContext;
+
+fn context() -> SessionContext {
+    let rules = wcol_datafusion::optimizer_rules();
+    let state = SessionStateBuilder::new().with_default_features().with_optimizer_rules(rules);
+    SessionContext::new_with_state(state.build())
+}
+```
+
+These are DataFusion's own rules and one more. If you have rules of your own, add them to this list.
+
+WCOL is asked only where its answer is DataFusion's:
+
+- **What goes to WCOL:** `GROUP BY`, `HAVING`, and `ORDER BY` with a `LIMIT`, with `COUNT`,
+  `COUNT(DISTINCT)`, `MIN`, `MAX`, and `SUM` and `AVG` of `INTEGER` and `BIGINT`. Keys and arguments
+  may be columns, constants, `length`, `date_trunc` and `extract` from a year to a minute, `CASE`, small
+  integers added or taken away, and `regexp_replace` with a constant pattern and no flags.
+- **What stays with DataFusion:** joins, windows, `ROLLUP`, other functions, and keys, `MIN`, `MAX`
+  and orders of floats. So does a grouping whose filter is one that a scan does not take. Patterns
+  with `\w`, `\d`, `\s` or `\b` stay too: they match all of Unicode there, and ASCII in WCOL.
+- **Between rows that tie at a `LIMIT`,** either may be given, as with DataFusion alone.
+- **A `SUM` past `BIGINT` is an error,** where DataFusion's wraps around.
+- **`EXPLAIN` shows it.** What WCOL was asked for is one `TableScan` there, with no `Aggregate` or
+  `Sort` of its own beneath it.
 
 ## What DataFusion gives as a table of WCOL's
 

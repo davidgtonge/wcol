@@ -2,9 +2,8 @@
 
 use super::columns::find_column;
 use super::{window, Column, Columns, OutputItem, OutputSource};
-use crate::plan::sql_parser::grouping_sets::is_grouping;
 use crate::plan::sql_parser::{
-    AggFn, BinOp, Expr, Fraction, Ident, Quantile, QuantileAs, QuantileOf, SelectItem,
+    AggFn, BinOp, Expr, Fraction, Function, Ident, Quantile, QuantileAs, QuantileOf, SelectItem,
 };
 use std::ops::Range;
 use wcol_exec::program::result_columns::Print;
@@ -128,14 +127,19 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
             format!("({} {op} {})", output_name(left), output_name(right))
         }
         // Unnamed, as a CAST is.
-        Expr::Call { name, .. } if name.0.eq_ignore_ascii_case("try_cast") => {
-            "?column?".to_string()
-        }
-        Expr::Call { name, args } => {
+        Expr::Call {
+            function: Some(Function::TryCast),
+            ..
+        } => "?column?".to_string(),
+        Expr::Call {
+            name,
+            function,
+            args,
+        } => {
             let args: Vec<String> = args.iter().map(output_name).collect();
-            let name = match is_grouping(*name) {
-                true => "GROUPING".to_string(),
-                false => name.0.to_ascii_lowercase(),
+            let name = match function {
+                Some(Function::Grouping) => "GROUPING".to_string(),
+                _ => name.0.to_ascii_lowercase(),
             };
             format!("{name}({})", args.join(", "))
         }

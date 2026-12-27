@@ -8,7 +8,7 @@ use super::lower::same_name;
 use super::plan::has_aggregate;
 use super::quantiles::{has_quantile, has_spread};
 use super::walk::{children, visit_mut};
-use super::{AggFn, Expr, Ident, OrderItem, Query, SelectItem, Source, Written};
+use super::{AggFn, Expr, Function, Ident, OrderItem, Query, SelectItem, Source, Written};
 use wcol_predicate::CmpOp;
 
 /// A grouped query of one source, its names unqualified: what fusion combines.
@@ -304,10 +304,11 @@ pub(super) fn null_where_absent(expr: &mut Expr<'_>) -> bool {
         Expr::Agg { func, .. } => !matches!(func, AggFn::Count | AggFn::ApproxDistinct),
         Expr::Binary { left, right, .. } => null_where_absent(left) | null_where_absent(right),
         Expr::Cast { expr, .. } => null_where_absent(expr),
-        Expr::Call { name, args } => {
-            let keeps_null = matches!(&*name.0.to_ascii_lowercase(), "round" | "nullif");
-            keeps_null && args.first_mut().is_some_and(null_where_absent)
-        }
+        Expr::Call {
+            function: Some(Function::Round | Function::NullIf),
+            args,
+            ..
+        } => args.first_mut().is_some_and(null_where_absent),
         _ => false,
     }
 }

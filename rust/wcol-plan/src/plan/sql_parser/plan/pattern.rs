@@ -2,7 +2,7 @@
 
 use super::filter::no_row;
 use super::{Columns, PlanError, TYPED};
-use crate::plan::sql_parser::Expr;
+use crate::plan::sql_parser::{Expr, Function};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::{parses, Regex};
 use wcol_exec::program::result_columns::Print;
@@ -56,7 +56,8 @@ pub(super) fn matching(
     negated: bool,
     cols: &mut Columns<'_, '_>,
 ) -> Result<Predicate, PlanError> {
-    let Expr::Call { name, args } = call else {
+    use Function::*;
+    let Expr::Call { function, args, .. } = call else {
         return Err(PlanError::Unsupported("predicate"));
     };
     let (text, pattern, options) = match &args[..] {
@@ -66,27 +67,26 @@ pub(super) fn matching(
         }
         _ => return Err(PlanError::Unsupported("a function that is not a predicate")),
     };
-    let name = name.0.to_ascii_lowercase();
     let full = !matches!(
-        name.as_str(),
-        "regexp_matches" | "contains" | "starts_with" | "prefix" | "ends_with" | "suffix"
+        function,
+        Some(RegexpMatches | Contains | StartsWith | EndsWith)
     );
-    let (pattern, flags) = match (name.as_str(), options) {
-        ("contains", "") => (escaped(pattern), "(?s)"),
-        ("starts_with" | "prefix", "") => (format!("^{}", escaped(pattern)), "(?s)"),
-        ("ends_with" | "suffix", "") => (format!("{}$", escaped(pattern)), "(?s)"),
-        ("regexp_matches" | "regexp_full_match", _) => regex_options(pattern, options)?,
-        ("like_escape", _) => (escaped_like_regex(pattern, options)?, "(?s)"),
-        ("~~*", "") => (like_regex(pattern), "(?is)"),
+    let (pattern, flags) = match (function, options) {
+        (Some(Contains), "") => (escaped(pattern), "(?s)"),
+        (Some(StartsWith), "") => (format!("^{}", escaped(pattern)), "(?s)"),
+        (Some(EndsWith), "") => (format!("{}$", escaped(pattern)), "(?s)"),
+        (Some(RegexpMatches | RegexpFullMatch), _) => regex_options(pattern, options)?,
+        (Some(LikeEscape), _) => (escaped_like_regex(pattern, options)?, "(?s)"),
+        (Some(ILike), "") => (like_regex(pattern), "(?is)"),
         // GLOB's `*` is LIKE's `%`; its `?`, `[` and `\` match bytes and sets LIKE has not.
-        ("~~~", "") if !pattern.contains(['?', '[', '\\', '%', '_']) => {
+        (Some(Glob), "") if !pattern.contains(['?', '[', '\\', '%', '_']) => {
             return Ok(Predicate::Like {
                 column: text_column(text, cols)?,
                 pattern: pattern.replace('*', "%"),
                 negated,
             });
         }
-        ("~~~", "") => {
+        (Some(Glob), "") => {
             return Err(PlanError::Unsupported(
                 "GLOB with ?, [ or \\, or LIKE's % or _",
             ))

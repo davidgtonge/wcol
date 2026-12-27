@@ -7,7 +7,7 @@
 use std::mem;
 
 use crate::kernels::compute::Computing;
-use crate::kernels::filter::BatchFilter;
+use crate::kernels::filter::{mark_selected, mask_bytes, mask_room, BatchFilter};
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
 use crate::tasks::reduce::Unsupported;
@@ -91,13 +91,49 @@ pub(crate) fn top_k_room(n: usize, columns: usize) -> Option<usize> {
     rows_bytes(n, n, columns)?.checked_mul(2)
 }
 
+/// A filter a task runs on its batches, and the rows of the last one it kept (mask words): an
+/// output that stopped in the batch goes on in it by them, and the filter does not run again.
+pub(crate) struct TaskFilter {
+    filter: BatchFilter,
+    kept: Vec<u32>,
+}
+
+impl TaskFilter {
+    pub(crate) fn new(filter: BatchFilter, batch_rows: usize) -> Self {
+        let kept = mask_room(batch_rows);
+        Self { filter, kept }
+    }
+
+    /// What one of `predicates` holds ([`BatchFilter::bytes_for`]), with its mask.
+    pub(crate) fn bytes_for(predicates: &[Predicate], batch_rows: usize, entries: usize) -> usize {
+        let own = size_of::<Self>() - size_of::<BatchFilter>() + mask_bytes(batch_rows);
+        BatchFilter::bytes_for(predicates, batch_rows, entries).saturating_add(own)
+    }
+
+    /// The rows of `batch` that `selected` keeps (mask words; all without) and the filter does.
+    pub(crate) fn select(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<&[u32]> {
+        mark_selected(&mut self.kept, selected, batch.row_count);
+        self.filter.retain(batch, &mut self.kept)?;
+        Ok(&self.kept)
+    }
+
+    /// The rows of the last batch it kept.
+    pub(crate) fn kept(&self) -> &[u32] {
+        &self.kept
+    }
+}
+
 /// Fill `stage` of `computing` for the rows of `batch` that `selected` keeps (mask words; all
 /// without), and give those of them that `filter`, which that stage is for, keeps.
 pub(crate) fn compute_and_filter<'s>(
     batch: &WcolBatch<'_>,
     computing: &mut Option<Box<Computing>>,
     stage: usize,
-    filter: Option<&'s mut BatchFilter>,
+    filter: Option<&'s mut TaskFilter>,
     selected: Option<&'s [u32]>,
 ) -> WcolResult<Option<&'s [u32]>> {
     let filled = match computing {
@@ -572,7 +608,7 @@ impl RowOutput {
 
     /// Take `batch`'s rows that `selected` keeps from row `from`, or stop there, asking its
     /// host for room: a top-k where a row it keeps needs more than it has, and a copy before
-    /// it copies text its room cannot hold ([`OwnedWcolBatch::text_bytes`], as many times
+    /// it copies text its room cannot hold ([`WcolBatch::text_bytes`], as many times
     /// over as its sink holds it, [`RowSink::text_copies`]).
     fn offer_from(
         &mut self,
@@ -596,7 +632,7 @@ impl RowOutput {
                         .push_batch(&view, selected, room, from)
                         .map(|offered| (offered, None)),
                     Kept::All | Kept::Any(_) => {
-                        match OwnedWcolBatch::text_bytes(&view, selected).saturating_mul(copies) {
+                        match view.text_bytes(selected).saturating_mul(copies) {
                             bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
                             _ => Ok((
                                 Offered::All,

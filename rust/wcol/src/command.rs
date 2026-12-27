@@ -12,6 +12,7 @@ mod ending;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::io::{self, ErrorKind, Write};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -44,12 +45,12 @@ fn answer(
             true => args.types.clone().into_iter().collect(),
             false => Vec::new(),
         },
-        uncut: args.uncut(),
+        uncut: args.settings.uncut(),
     };
     let (tables, asked) = open(args.tables.iter().map(table).collect())?;
     let scans = || tables.scans(takes.threads, takes.budget);
     let limits = Limits {
-        scans: args.nodes.unwrap_or_else(scans),
+        scans: args.settings.nodes.map_or_else(scans, NonZeroU32::get),
         memory: takes.budget,
     };
     let executor = match takes.threads {
@@ -63,7 +64,7 @@ fn answer(
     };
     let (tasks, wrote) = match &args.output {
         None => {
-            let ran = query.json(args.row_cap, executor)?;
+            let ran = query.json(args.settings.row_cap, executor)?;
             writeln!(out, "{}", ran.json)
                 .and_then(|()| out.flush())
                 .map_err(|err| unprinted("writing the answer", err))?;
@@ -192,8 +193,8 @@ fn query(args: Vec<OsString>) -> Result<(), Failed> {
     let parsed = parse_args(args.into_iter());
     let args = parsed.map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
     let export = Progress::default();
-    let time = within(args.timeout, &export, || {
-        let takes = takes(&args)?;
+    let time = within(args.settings.timeout, &export, || {
+        let takes = takes(&args.settings)?;
         alloc_track::fit_pages(Some(takes.budget));
         if args.output.is_some() {
             alloc_track::free_at_once(takes.budget);
@@ -260,7 +261,7 @@ mod tests {
         );
         let args = [rows, "SELECT COUNT(*) FROM hits", "--memory", "268435456"];
         let args = parse_args(args.map(OsString::from).into_iter()).unwrap();
-        let takes = takes(&args).unwrap();
+        let takes = takes(&args.settings).unwrap();
         let into = |kind| answer(&args, &takes, &mut Shut(kind), &Progress::default());
         assert_eq!(into(ErrorKind::BrokenPipe), Err(Failed::Unread));
         let why = retryable("writing the answer: shut");

@@ -83,22 +83,6 @@ type Pipeline = {
     frame_bytes_avg: number;
     new_groups: number;
     old_groups: number;
-    apply_ms?: number;
-    inspect_ms?: number;
-    open_ms?: number;
-    decode_ms: number;
-    upsert_ms: number;
-    grow_ms?: number;
-    grow_reserve_ms?: number;
-    grow_slots_ms?: number;
-    grow_reindex_ms?: number;
-    release_ms?: number;
-    output_ms: number;
-    finalize_ms: number;
-    other_ms?: number;
-    accounted_ms?: number;
-    step_ms?: number;
-    clocks?: number;
     wait_polls: number;
     wait_ms: number;
     input_ms: number;
@@ -245,7 +229,7 @@ for (const outcome of outcomes) {
       );
     }
     console.log(
-      `      reduce  frames ${p.reduce.frames} rows ${p.reduce.rows} new ${p.reduce.new_groups} old ${p.reduce.old_groups} apply ${fixed(p.reduce.apply_ms ?? 0)} inspect ${fixed(p.reduce.inspect_ms ?? 0)} open ${fixed(p.reduce.open_ms ?? 0)} decode ${fixed(p.reduce.decode_ms)} upsert ${fixed(p.reduce.upsert_ms)} grow ${fixed(p.reduce.grow_ms ?? 0)} (res ${fixed(p.reduce.grow_reserve_ms ?? 0)} slots ${fixed(p.reduce.grow_slots_ms ?? 0)} reidx ${fixed(p.reduce.grow_reindex_ms ?? 0)}) fin ${fixed(p.reduce.finalize_ms)} rel ${fixed(p.reduce.release_ms ?? 0)} other ${fixed(p.reduce.other_ms ?? 0)} accounted ${fixed(p.reduce.accounted_ms ?? 0)} step ${fixed(p.reduce.step_ms ?? 0)} in ${fixed(p.reduce.input_ms)} port ${fixed(p.reduce.port_output_ms ?? 0)} wait ${fixed(p.reduce.wait_ms)}`,
+      `      reduce  frames ${p.reduce.frames} rows ${p.reduce.rows} new ${p.reduce.new_groups} old ${p.reduce.old_groups} in ${fixed(p.reduce.input_ms)} port ${fixed(p.reduce.port_output_ms ?? 0)} wait ${fixed(p.reduce.wait_ms)}`,
     );
     if (p.copy) {
       const c = p.copy;

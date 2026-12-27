@@ -33,7 +33,9 @@ use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::compute::Computed;
 use crate::tasks::finalise::Scopes;
 use crate::tasks::output::combine::{self, RowHashes};
-use crate::tasks::output::{output_bytes, rows_bytes, OpenError, Output, Sizes, Written};
+use crate::tasks::output::{
+    output_bytes, rows_bytes, OpenError, Output, Sizes, TaskFilter, Written,
+};
 use crate::tasks::row_spill::{self, Holding, Needs, RowSpill, Step};
 use crate::tasks::scan::task::ScanTaskError;
 use crate::transport::port_budget::Slots;
@@ -475,12 +477,12 @@ impl JoinTask {
     }
 }
 
-/// The batch kernel's filter of `predicates` over `catalog`'s columns, none for none.
+/// The filter of `predicates` over `catalog`'s columns, none for none.
 fn predicates(
     predicates: &[Predicate],
     catalog: &[CatalogColumn],
     batch_rows: usize,
-) -> WcolResult<Option<BatchFilter>> {
+) -> WcolResult<Option<TaskFilter>> {
     let filter = match predicates.is_empty() {
         true => None,
         false => BatchFilter::from_predicates(predicates, catalog, batch_rows)?,
@@ -488,7 +490,7 @@ fn predicates(
     if !predicates.is_empty() && filter.is_none() {
         return Err("a join's predicates the batch kernel does not run".into());
     }
-    Ok(filter)
+    Ok(filter.map(|filter| TaskFilter::new(filter, batch_rows)))
 }
 
 /// Whether `computed` computes column `id`.
@@ -525,7 +527,7 @@ pub fn task_bytes(
     .map_err(ScanTaskError::output)?;
     let filter = |predicates: &[Predicate]| match predicates.is_empty() {
         true => 0,
-        false => BatchFilter::bytes_for(predicates, batch_rows, limits.dictionary_bytes / 4),
+        false => TaskFilter::bytes_for(predicates, batch_rows, limits.dictionary_bytes / 4),
     };
     let held = [
         slots.output.checked_mul(outputs),

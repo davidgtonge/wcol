@@ -71,20 +71,13 @@ impl Listed {
     }
 }
 
-/// An integer predicate, or, `negated`, what it does not pass: a NULL passes neither.
-#[derive(Clone, Debug)]
-pub struct IntTest {
-    pub pred: IntPred,
-    pub negated: bool,
-}
-
 /// The predicates on one column, a conjunction that every page of it evaluates whole, of the type
 /// its values have. Several on one column are its one predicate, as compiling merged them.
 #[derive(Clone, Debug, Default)]
 pub enum ColumnPreds {
     #[default]
     None,
-    Ints(Vec<IntTest>),
+    Ints(Vec<IntPred>),
     Texts(Vec<TextPred>),
 }
 
@@ -99,12 +92,8 @@ impl ColumnPreds {
         let mut preds = Self::None;
         for pred in compiled {
             match (&mut preds, pred) {
-                (Self::None, CompiledPredicate::Int { pred, negated }) => {
-                    preds = Self::Ints(vec![IntTest { pred, negated }]);
-                }
-                (Self::Ints(tests), CompiledPredicate::Int { pred, negated }) => {
-                    tests.push(IntTest { pred, negated });
-                }
+                (Self::None, CompiledPredicate::Int(pred)) => preds = Self::Ints(vec![pred]),
+                (Self::Ints(preds), CompiledPredicate::Int(pred)) => preds.push(pred),
                 (Self::None, CompiledPredicate::Text(pred)) => preds = Self::Texts(vec![pred]),
                 (Self::Texts(preds), CompiledPredicate::Text(pred)) => preds.push(pred),
                 _ => return None,
@@ -227,24 +216,20 @@ impl PageKernel {
             (Encoding::Plain, Physical::ByteArray, ColumnPreds::Texts(_)) if !plan.materialize => {
                 Self::PlainBytes
             }
-            (Encoding::Plain, Physical::Int32 | Physical::Int64, ColumnPreds::Ints(tests))
+            (Encoding::Plain, Physical::Int32 | Physical::Int64, ColumnPreds::Ints(preds))
                 if !plan.materialize =>
             {
-                plain_range(tests, physical).unwrap_or(Self::Materialize)
+                plain_range(preds, physical).unwrap_or(Self::Materialize)
             }
             _ => Self::Materialize,
         }
     }
 }
 
-/// The PLAIN kernel that evaluates `tests` whole, if one does: a single range, as `=`, `<`, `>=`
+/// The PLAIN kernel that evaluates `preds` whole, if one does: a single range, as `=`, `<`, `>=`
 /// and BETWEEN compile to, and two comparisons of a column merge into.
-fn plain_range(tests: &[IntTest], physical: Physical) -> Option<PageKernel> {
-    let [IntTest {
-        pred: IntPred::Range { lo, hi },
-        negated: false,
-    }] = *tests
-    else {
+fn plain_range(preds: &[IntPred], physical: Physical) -> Option<PageKernel> {
+    let [IntPred::Range { lo, hi }] = *preds else {
         return None;
     };
     Some(match physical {

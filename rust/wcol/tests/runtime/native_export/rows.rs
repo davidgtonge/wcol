@@ -1,0 +1,353 @@
+//! The rows and files of an export: DuckDB's rows whatever the query's shape, a row group's
+//! statistics, a CSV file's types, `partitionBy`'s folders and the options that size files.
+
+use super::*;
+
+/// Exports of a fixture, each with the files its folder has, and the file of DuckDB's answers.
+struct Cases {
+    fixture: &'static str,
+    golden: &'static str,
+    exports: &'static [(&'static str, usize)],
+}
+
+const CASES: [Cases; 4] = [
+    Cases {
+        fixture: RANGES,
+        golden: "native_export_ranges",
+        exports: &[
+            // Each scan writes its rows.
+            ("SELECT * FROM t WHERE n % 10 = 0", 3),
+            // Workers each sort and write a range.
+            ("SELECT n, s FROM t WHERE n % 10 = 0 ORDER BY n DESC", 2),
+            // One root sorts, or stops.
+            ("SELECT s, n FROM t ORDER BY s, n LIMIT 700", 1),
+            // Aggregates: of groups, and of all rows.
+            (
+                "SELECT s, MIN(n) AS low, AVG(e) AS mean FROM t GROUP BY s",
+                1,
+            ),
+            ("SELECT COUNT(*) AS c, MAX(e) AS top FROM t", 1),
+            // Joins: of rows as they come, sorted, and grouped.
+            (
+                "SELECT a.n, b.s FROM t AS a LEFT JOIN t AS b ON a.n = b.n AND b.e > 2 \
+                 WHERE a.n % 100 = 0",
+                1,
+            ),
+            (
+                "SELECT a.n, b.e FROM t AS a JOIN t AS b ON a.n = b.n ORDER BY a.n LIMIT 50",
+                1,
+            ),
+            (
+                "SELECT b.s, COUNT(*) AS c FROM t AS a JOIN t AS b ON a.n = b.n GROUP BY b.s",
+                1,
+            ),
+            // No rows.
+            ("SELECT * FROM t WHERE e < 0", 1),
+            (
+                "SELECT s, COUNT(*) AS c FROM t WHERE e = 1 AND n = 0 GROUP BY s",
+                1,
+            ),
+            // Steps before the last graph: a subquery's rows, and a CTE's table.
+            ("SELECT n FROM t WHERE e = (SELECT MAX(e) FROM t)", 1),
+            (
+                "WITH g AS (SELECT s, COUNT(*) AS c FROM t GROUP BY s) \
+                 SELECT c, COUNT(*) AS n FROM g GROUP BY c",
+                1,
+            ),
+        ],
+    },
+    Cases {
+        fixture: NULLS,
+        golden: "native_export_nulls",
+        exports: &[
+            ("SELECT p, d FROM t WHERE d < 20 OR d IS NULL", 3),
+            (
+                "SELECT d, COUNT(*) AS c, SUM(p) AS total FROM t GROUP BY d",
+                1,
+            ),
+        ],
+    },
+    Cases {
+        fixture: TEXT,
+        golden: "native_export_text",
+        // NULLs, the empty text, and text not of ASCII.
+        exports: &[("SELECT i, d, p, code FROM t", 1)],
+    },
+    Cases {
+        fixture: TYPES,
+        golden: "native_export_types",
+        // A DATE, and TIMESTAMPs without a time zone and with one.
+        exports: &[("SELECT i, d, ts_ms, tz FROM t", 1)],
+    },
+];
+
+/// Every kind of export, to one file and to a folder of them, on every executor.
+#[test]
+fn an_export_has_duckdbs_rows() {
+    let folder = Folder::new("shapes");
+    for cases in &CASES {
+        let source = fixture_path(cases.fixture);
+        let queries: Vec<&str> = cases.exports.iter().map(|(sql, _)| *sql).collect();
+        let answers = duckdb_answers(&source, cases.golden, &queries);
+        for ((sql, in_folder), expected) in cases.exports.iter().zip(answers) {
+            let count = json_rows(&expected, false).len() as u64;
+            for executor in executors() {
+                let file = folder.join("one.parquet");
+                let many = folder.join("many");
+                for (target, path, files_in) in [
+                    (Target::File(file.clone()), &file, 1),
+                    (Target::Folder(many.clone()), &many, *in_folder),
+                ] {
+                    let options = Options::default();
+                    let exported = export(&source, sql, target, &options, executor, BUDGET)
+                        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+                    let written = files(path);
+                    assert_eq!(written.len(), files_in, "{sql}");
+                    let bytes = |file: &PathBuf| fs::metadata(file).unwrap().len();
+                    let said = Written {
+                        rows: count,
+                        bytes: written.iter().map(bytes).sum(),
+                        files: files_in,
+                    };
+                    assert_eq!(exported.written, said, "{sql}");
+                    let rows = read_back(path, "SELECT * FROM t").join(",");
+                    let rows = format!(r#"{{"rows":[{rows}]}}"#);
+                    let ordered = sql.contains("ORDER BY");
+                    let same = same_answer(&rows, &expected, ordered);
+                    assert!(same, "{sql}, on {executor:?}: {rows}");
+                }
+                fs::remove_file(&file).unwrap();
+                fs::remove_dir_all(&many).unwrap();
+                assert!(folder.names().is_empty(), "{sql}");
+            }
+        }
+    }
+}
+
+/// The rows of four window tasks, in no order, have several writers: a file each in a folder, or
+/// one file between them. They are the rows one task gives.
+#[test]
+fn window_rows_have_several_writers() {
+    let folder = Folder::new("windows");
+    let source = fixture_path(RANGES);
+    let file = File::open(&source).unwrap();
+    let sql = "SELECT n, s, ROW_NUMBER() OVER (PARTITION BY s ORDER BY n) AS r FROM t";
+    let written = |target: Target, path: &Path, tasks: u32| {
+        let options = Options::default();
+        let request = PlanRequest {
+            hash_reducers: Some(tasks),
+            ..export_request(&source, &file, sql, &target, &options, BUDGET).unwrap()
+        };
+        let job = plan(&request).unwrap();
+        let to = Unfinished::begin(target, &Progress::default()).unwrap();
+        let sources = [Source::File(&file)];
+        let on = Runner {
+            memory: BUDGET,
+            ..Runner::new(&sources, threads())
+        };
+        run_export(&on, &request, &job, to).unwrap();
+        let mut rows = read_back(path, "SELECT * FROM t");
+        rows.sort_unstable();
+        (rows, files(path).len())
+    };
+    let (one, many) = (folder.join("one.parquet"), folder.join("many"));
+    let alone = folder.join("alone.parquet");
+    let (rows, _) = written(Target::File(alone.clone()), &alone, 1);
+    assert_eq!(rows.len(), 6144);
+    assert_eq!(
+        written(Target::File(one.clone()), &one, 4),
+        (rows.clone(), 1)
+    );
+    let (split, in_folder) = written(Target::Folder(many.clone()), &many, 4);
+    assert_eq!(split, rows);
+    assert!((2..=4).contains(&in_folder), "{in_folder} files");
+}
+
+/// One file written by three scans keeps what their footers say of its row groups, so a reader
+/// skips those it does not need.
+#[test]
+fn a_joined_file_keeps_its_parts_statistics() {
+    let folder = Folder::new("statistics");
+    let path = folder.join("all.parquet");
+    let target = Target::File(path.clone());
+    let source = fixture_path(RANGES);
+    export(
+        &source,
+        "SELECT * FROM t",
+        target,
+        &Options::default(),
+        threads(),
+        BUDGET,
+    )
+    .unwrap();
+    let plan = footer(&File::open(&path).unwrap()).unwrap();
+    assert_eq!(plan.rows, 6144);
+    // `e` is an integer with NULLs, `n` the rows' numbers, `s` a text.
+    let before = footer(&File::open(&source).unwrap()).unwrap();
+    let nulls = |plan| -> u64 {
+        let chunks = chunks_of(plan, "e").into_iter();
+        chunks.map(|chunk| chunk.null_count.unwrap()).sum()
+    };
+    assert_eq!(nulls(&plan), nulls(&before));
+    // A scan may take another's row groups, so which rows lie together is not given.
+    let ranges: Vec<_> = (chunks_of(&plan, "n").into_iter())
+        .map(|chunk| chunk.min_i64.unwrap()..=chunk.max_i64.unwrap())
+        .collect();
+    assert!((0..6144).all(|n| ranges.iter().any(|range| range.contains(&n))));
+    assert!(ranges.iter().all(|range| *range.end() < 6144));
+}
+
+fn chunks_of<'a>(plan: &'a Plan, name: &str) -> Vec<&'a Chunk> {
+    let named = |chunk: &&Chunk| plan.leaves[chunk.leaf as usize].name == name;
+    plan.chunks.iter().filter(named).collect()
+}
+
+/// A CSV file's columns keep their types as Parquet, and its rows their values, within a budget
+/// that holds little of them as within one that holds them all.
+#[test]
+fn a_csv_file_converts_to_parquet() {
+    let folder = Folder::new("csv");
+    let (csv, path) = (folder.join("t.csv"), folder.join("t.parquet"));
+    let mut text = String::from("id,name,price,day,at,ok,gone\n");
+    for id in 0..200_000 {
+        let name = match id % 4 {
+            0 => String::new(),
+            1 => format!("\"a, {id}\""),
+            2 => format!("\"line\nbreak {}\"", id % 9),
+            _ => "\"say \"\"hi\"\"\"".into(),
+        };
+        let (day, second) = (1 + id % 28, id % 60);
+        text += &format!(
+            "{},{name},{}.25,2024-02-{day:02},2024-02-{day:02} 10:11:{second:02},{},\n",
+            id * 40_000_000_000_i64,
+            id % 100,
+            id % 3 == 0,
+        );
+    }
+    fs::write(&csv, text).unwrap();
+    let single = Executor::Single(Order::Tiers);
+    let queries = [
+        "SELECT COUNT(*), COUNT(name), COUNT(gone), COUNT(DISTINCT name), SUM(id), SUM(price) FROM t",
+        "SELECT name, day, at, ok, COUNT(*) AS c, MAX(id) FROM t WHERE price > 50 GROUP BY name, day, at, ok ORDER BY c DESC, name, day, at, ok LIMIT 50",
+        "SELECT * FROM t WHERE id < 800000000000 ORDER BY id",
+    ];
+    for (executor, budget) in [(single, 64 << 20), (threads(), BUDGET)] {
+        let target = Target::File(path.clone());
+        let options = Options::default();
+        let exported = export(&csv, "SELECT * FROM t", target, &options, executor, budget).unwrap();
+        assert_eq!(exported.written.rows, 200_000);
+        let leaves = &footer(&File::open(&path).unwrap()).unwrap().leaves;
+        let types: Vec<_> = leaves
+            .iter()
+            .map(|leaf| (leaf.physical.code(), leaf.logical))
+            .collect();
+        let timestamp = Logical::Timestamp {
+            unit: TimeUnit::Micros,
+            utc: false,
+        };
+        let text = (6, Logical::String);
+        assert_eq!(
+            types,
+            [
+                (2, Logical::None),
+                text,
+                (5, Logical::None),
+                (1, Logical::Date),
+                (2, timestamp),
+                (0, Logical::None),
+                text
+            ]
+        );
+        let run = FileRun {
+            table: "t",
+            types: &[],
+            batch_rows: 4096,
+            nodes: 3,
+            executor,
+            budget: Some(BUDGET),
+            hash_reducers: None,
+        };
+        for sql in queries {
+            let [expected, answer] =
+                [&csv, &path].map(|file| table_answer(file, sql, &run).unwrap());
+            assert_eq!(
+                json_rows(&answer, false),
+                json_rows(&expected, false),
+                "{sql}"
+            );
+        }
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+/// `partitionBy` gives each value its folder, and a value's rows are all there: NULL's, the
+/// empty text's and those of texts a disk may take for one another.
+#[test]
+fn rows_go_to_their_values_folders() {
+    let folder = Folder::new("partitions");
+    let source = fixture_path(TEXT);
+    let by = Options {
+        partition_by: vec!["d".into()],
+        ..Options::default()
+    };
+    let sql = "SELECT i, d FROM t";
+    let counts = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
+    let [expected] = &duckdb_answers(&source, "native_export_partitions", &[counts])[..] else {
+        panic!("one query, one answer");
+    };
+    for (run, executor) in executors().enumerate() {
+        let path = folder.join(&run.to_string());
+        let target = Target::Folder(path.clone());
+        let exported = export(&source, sql, target, &by, executor, BUDGET).unwrap();
+        assert_eq!(exported.written.rows, 12);
+        // One file a value, as one scan wrote them.
+        assert_eq!(exported.written.files, 10);
+        assert_eq!(names(&path).len(), 10);
+        let mut counted = read_back(&path, "SELECT COUNT(*) AS c FROM t");
+        counted.sort();
+        let rows = json_rows(expected, false).into_iter().map(|row| {
+            let row: Vec<serde_json::Value> = serde_json::from_str(&row).unwrap();
+            format!("[{}]", row[1])
+        });
+        let mut rows: Vec<String> = rows.collect();
+        rows.sort();
+        assert_eq!(counted, rows);
+    }
+    // Three scans write files of their own for a value.
+    let path = folder.join("scans");
+    let sql = "SELECT n, n % 2 AS odd FROM t";
+    let target = Target::Folder(path.clone());
+    let by = Options {
+        partition_by: vec!["odd".into()],
+        ..Options::default()
+    };
+    let exported = export(&fixture_path(RANGES), sql, target, &by, threads(), BUDGET).unwrap();
+    assert_eq!(exported.written.rows, 6144);
+    assert_eq!(exported.written.files, files(&path).len());
+    assert_eq!(names(&path), ["odd=0", "odd=1"]);
+}
+
+/// The options of a job's `parquet` output do what they say there.
+#[test]
+fn options_size_the_files_and_row_groups() {
+    let folder = Folder::new("options");
+    let source = fixture_path(RANGES);
+    let sql = "SELECT * FROM t";
+    let (few, groups) = (folder.join("few"), folder.join("groups.parquet"));
+    let options = Options {
+        target_file_bytes: Some(512 << 20),
+        ..Options::default()
+    };
+    let target = Target::Folder(few.clone());
+    let exported = export(&source, sql, target, &options, threads(), BUDGET).unwrap();
+    assert_eq!(exported.written.files, 1);
+    let options = Options {
+        target_row_group_rows: Some(1000),
+        ..Options::default()
+    };
+    let target = Target::File(groups.clone());
+    export(&source, sql, target, &options, threads(), BUDGET).unwrap();
+    let plan = footer(&File::open(&groups).unwrap()).unwrap();
+    assert!(plan.row_groups.iter().all(|rows| *rows <= 1000));
+    assert_eq!(plan.row_groups.iter().sum::<u64>(), 6144);
+}

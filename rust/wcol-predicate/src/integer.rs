@@ -20,8 +20,56 @@ pub enum IntPred {
     AnyValid,
     /// Matches no row.
     Never,
-    InSmall(Vec<i64>),
-    InSet(FxHashSet<i64>),
+    /// Matches every non-null row whose value is listed, or, `negated`, is not.
+    ///
+    /// [`IntPred::test`] applies the flag, so no kernel has it to remember. A case of its own for
+    /// `NOT IN` cost any compare 3 to 12 instructions more for each row (arm64, 2026-12-27): the
+    /// test was then too large to inline.
+    In {
+        list: IntList,
+        negated: bool,
+    },
+}
+
+/// An `IN`'s numbers, each once: few enough to compare with each in turn, or hashed.
+#[derive(Clone, Debug)]
+pub enum IntList {
+    Small(Vec<i64>),
+    Set(FxHashSet<i64>),
+}
+
+impl IntList {
+    fn of(values: impl IntoIterator<Item = i64>) -> Self {
+        let mut ints: Vec<i64> = values.into_iter().collect();
+        ints.sort_unstable();
+        ints.dedup();
+        match ints.len() {
+            0..=8 => Self::Small(ints),
+            _ => Self::Set(ints.into_iter().collect()),
+        }
+    }
+
+    #[inline]
+    fn holds(&self, v: i64) -> bool {
+        match self {
+            Self::Small(values) => values.contains(&v),
+            Self::Set(values) => values.contains(&v),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = i64> + '_ {
+        let (small, set) = match self {
+            Self::Small(values) => (Some(values), None),
+            Self::Set(values) => (None, Some(values)),
+        };
+        let set = set.into_iter().flatten();
+        small.into_iter().flatten().chain(set).copied()
+    }
+
+    /// Those of its numbers that pass `keep`.
+    fn keeping(&self, keep: impl Fn(i64) -> bool) -> Self {
+        Self::of(self.iter().filter(|&v| keep(v)))
+    }
 }
 
 /// Whether `v` is within `lo..=hi`: both bounds tested without a branch, so a loop over values
@@ -40,8 +88,7 @@ impl IntPred {
             IntPred::NotEq(x) => v != *x,
             IntPred::AnyValid => true,
             IntPred::Never => false,
-            IntPred::InSmall(values) => values.contains(&v),
-            IntPred::InSet(values) => values.contains(&v),
+            IntPred::In { list, negated } => list.holds(v) != *negated,
         }
     }
 
@@ -53,8 +100,18 @@ impl IntPred {
             IntPred::NotEq(x) => min == *x && max == *x,
             IntPred::AnyValid => false,
             IntPred::Never => true,
-            IntPred::InSmall(values) => !values.iter().any(|&v| in_range(min, max, v)),
-            IntPred::InSet(values) => !values.iter().any(|&v| in_range(min, max, v)),
+            IntPred::In {
+                list,
+                negated: false,
+            } => !list.iter().any(|v| in_range(min, max, v)),
+            // Each number between them is listed: a list holds each once.
+            IntPred::In {
+                list,
+                negated: true,
+            } => {
+                let listed = list.iter().filter(|&v| in_range(min, max, v)).count();
+                listed as i128 == i128::from(max) - i128::from(min) + 1
+            }
         }
     }
 
@@ -80,12 +137,7 @@ impl IntPred {
                 }
             }
             IntPred::AnyValid | IntPred::Never => self,
-            IntPred::InSmall(values) => {
-                from_values(values.into_iter().filter(|v| (LO..=HI).contains(v)))
-            }
-            IntPred::InSet(values) => {
-                from_values(values.into_iter().filter(|v| (LO..=HI).contains(v)))
-            }
+            IntPred::In { list, negated } => listed(list.keeping(|v| in_range(LO, HI, v)), negated),
         }
     }
 }
@@ -180,12 +232,13 @@ pub fn number_pred(op: CmpOp, v: f64) -> Option<IntPred> {
     })
 }
 
-pub fn compile_in(values: &[Literal]) -> IntPred {
-    from_values(values.iter().filter_map(|value| match value {
+pub fn compile_in(values: &[Literal], negated: bool) -> IntPred {
+    let list = IntList::of(values.iter().filter_map(|value| match value {
         Literal::Int(v) => Some(*v),
         Literal::Float(bits) => exact_i64_from_f64(f64::from_bits(*bits)),
         Literal::Text(_) => None,
-    }))
+    }));
+    listed(list, negated)
 }
 
 /// Intersection of two predicates on the same column. `None` when they cannot fold into one.
@@ -198,32 +251,23 @@ pub fn intersect(a: &IntPred, b: &IntPred) -> Option<IntPred> {
         }
         (IntPred::Range { lo, hi }, IntPred::NotEq(x))
         | (IntPred::NotEq(x), IntPred::Range { lo, hi }) => intersect_range_not_eq(*lo, *hi, *x),
-        (IntPred::Range { lo, hi }, IntPred::InSmall(values))
-        | (IntPred::InSmall(values), IntPred::Range { lo, hi }) => Some(from_values(
-            values.iter().copied().filter(|v| *v >= *lo && *v <= *hi),
-        )),
-        (IntPred::Range { lo, hi }, IntPred::InSet(values))
-        | (IntPred::InSet(values), IntPred::Range { lo, hi }) => Some(from_values(
-            values.iter().copied().filter(|v| *v >= *lo && *v <= *hi),
-        )),
-        (IntPred::InSmall(a), IntPred::InSmall(b)) => {
-            Some(from_values(a.iter().copied().filter(|v| b.contains(v))))
-        }
-        (IntPred::InSmall(a), IntPred::InSet(b)) | (IntPred::InSet(b), IntPred::InSmall(a)) => {
-            Some(from_values(a.iter().copied().filter(|v| b.contains(v))))
-        }
-        (IntPred::InSet(a), IntPred::InSet(b)) => {
-            Some(from_values(a.iter().copied().filter(|v| b.contains(v))))
-        }
-        (IntPred::NotEq(x), IntPred::InSmall(values))
-        | (IntPred::InSmall(values), IntPred::NotEq(x)) => {
-            Some(from_values(values.iter().copied().filter(|v| *v != *x)))
-        }
-        (IntPred::NotEq(x), IntPred::InSet(values))
-        | (IntPred::InSet(values), IntPred::NotEq(x)) => {
-            Some(from_values(values.iter().copied().filter(|v| *v != *x)))
-        }
-        (IntPred::NotEq(_), IntPred::NotEq(_)) => None,
+        (
+            IntPred::In {
+                list,
+                negated: false,
+            },
+            other,
+        )
+        | (
+            other,
+            IntPred::In {
+                list,
+                negated: false,
+            },
+        ) => Some(listed(list.keeping(|v| other.test(v)), false)),
+        (IntPred::NotEq(_), IntPred::NotEq(_))
+        | (IntPred::In { negated: true, .. }, _)
+        | (_, IntPred::In { negated: true, .. }) => None,
     }
 }
 
@@ -254,14 +298,11 @@ fn range(lo: i64, hi: i64) -> IntPred {
     }
 }
 
-fn from_values(values: impl IntoIterator<Item = i64>) -> IntPred {
-    let mut ints: Vec<i64> = values.into_iter().collect();
-    ints.sort_unstable();
-    ints.dedup();
-    match ints.len() {
-        0 => IntPred::Never,
-        1..=8 => IntPred::InSmall(ints),
-        _ => IntPred::InSet(ints.into_iter().collect()),
+fn listed(list: IntList, negated: bool) -> IntPred {
+    if !negated && list.iter().next().is_none() {
+        IntPred::Never
+    } else {
+        IntPred::In { list, negated }
     }
 }
 
@@ -280,10 +321,19 @@ mod tests {
             IntPred::NotEq(3),
             IntPred::AnyValid,
             IntPred::Never,
-            from_values([-1, 4, 6]),
-            from_values(-6..4),
+            listed(IntList::of([-1, 4, 6]), false),
+            listed(IntList::of(-6..4), false),
+            listed(IntList::of([]), true),
+            listed(IntList::of([-1, 4, 5, 6]), true),
+            listed(IntList::of(-6..4), true),
         ];
-        assert!(matches!(preds[7], IntPred::InSet(_)));
+        assert!(matches!(
+            &preds[7],
+            IntPred::In {
+                list: IntList::Set(_),
+                ..
+            }
+        ));
         for pred in &preds {
             for min in -8..8 {
                 for max in min..8 {
@@ -331,7 +381,7 @@ mod tests {
         assert_eq!(exact_i64_from_f64(-I64_BOUND), Some(i64::MIN));
         assert_eq!(exact_i64_from_f64(I64_BOUND), None);
         assert_eq!(exact_i64_from_f64(2.5), None);
-        let pred = compile_in(&[Literal::float(near_max)]);
+        let pred = compile_in(&[Literal::float(near_max)], false);
         assert!(pred.test(9_223_372_036_854_773_760));
         assert!(number_pred(CmpOp::Eq, -I64_BOUND).unwrap().test(i64::MIN));
     }
@@ -343,6 +393,42 @@ mod tests {
         let merged = intersect(&lower, &upper).unwrap();
         assert!(matches!(merged, IntPred::Range { lo: 21, hi: 59 }));
         assert!(merged.test(21) && merged.test(59) && !merged.test(20) && !merged.test(60));
+    }
+
+    /// Two predicates that fold into one keep the values both keep, for every kind of each, and
+    /// so does each narrowed to an `i32`.
+    #[test]
+    fn an_intersection_keeps_what_both_keep() {
+        let far = i64::from(i32::MAX) + 1;
+        let preds = [
+            range(2, 4),
+            range(3, 3),
+            IntPred::NotEq(3),
+            IntPred::AnyValid,
+            IntPred::Never,
+            listed(IntList::of([3, 7, far]), false),
+            listed(IntList::of(-6..4), false),
+            listed(IntList::of([]), true),
+            listed(IntList::of([3, 5, far]), true),
+            listed(IntList::of(-6..4), true),
+        ];
+        for a in &preds {
+            let narrowed = a.clone().narrow_i32();
+            for v in -8..10 {
+                assert_eq!(narrowed.test(v), a.test(v), "{a:?} on {v}");
+            }
+            for b in &preds {
+                let both = intersect(a, b);
+                let in_list = |pred: &IntPred| matches!(pred, IntPred::In { negated: false, .. });
+                assert!(both.is_some() || !(in_list(a) || in_list(b)), "{a:?} {b:?}");
+                for v in (-8..10).chain([far]) {
+                    let kept = both
+                        .as_ref()
+                        .is_none_or(|both| both.test(v) == (a.test(v) && b.test(v)));
+                    assert!(kept, "{a:?} and {b:?} on {v}");
+                }
+            }
+        }
     }
 
     #[test]

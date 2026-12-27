@@ -101,25 +101,8 @@ fn reduce(pipeline: &PipelineStats, spill: Value, table: Value) -> Value {
         "new_groups": pipeline.reduce.new_groups,
         "old_groups": pipeline.reduce.old_groups,
         "appended": pipeline.reduce.appended,
-        "apply_ms": ns(pipeline.reduce.apply_ns),
-        "inspect_ms": ns(pipeline.reduce.inspect_ns),
-        "open_ms": ns(pipeline.reduce.open_ns),
-        "decode_ms": ns(pipeline.reduce.decode_ns),
-        "upsert_ms": ns(pipeline.reduce.upsert_ns),
-        "grow_ms": ns(pipeline.reduce.grow_ns),
-        "grow_reserve_ms": ns(pipeline.reduce.grow_reserve_ns),
-        "grow_slots_ms": ns(pipeline.reduce.grow_slots_ns),
-        "grow_reindex_ms": ns(pipeline.reduce.grow_reindex_ns),
         "widenings": pipeline.reduce.widenings,
-        "widen_ms": ns(pipeline.reduce.widen_ns),
         "refits": pipeline.reduce.refits,
-        "release_ms": ns(pipeline.reduce.release_ns),
-        "output_ms": ns(pipeline.reduce.output_ns),
-        "finalize_ms": ns(pipeline.reduce.finalize_ns),
-        "other_ms": ns(pipeline.reduce.other_ns),
-        "accounted_ms": ns(pipeline.reduce.accounted_ns()),
-        "step_ms": ns(pipeline.reduce.step_ns),
-        "clocks": pipeline.reduce.clocks,
         "wait_polls": pipeline.reduce_wait_polls,
         "wait_ms": ns(pipeline.reduce_wait_ns),
         "input_ms": ns(pipeline.reduce_input_ns),
@@ -148,7 +131,6 @@ pub fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
     let mut task_reduce_bytes = Vec::new();
     let mut task_table_groups = Vec::new();
     let mut task_table_bytes = Vec::new();
-    let mut task_grow_ms = Vec::new();
     let mut task_kind = Vec::new();
     let mut task_input_bytes: Vec<u64> = Vec::new();
     let mut task_output_bytes: Vec<u64> = Vec::new();
@@ -168,7 +150,6 @@ pub fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
             task_reduce_bytes.push(stats.reduce.taken.bytes);
             task_table_groups.push(stats.reduce.table.groups);
             task_table_bytes.push(stats.reduce.table.total().allocated);
-            task_grow_ms.push(ns(stats.reduce.grow_ns));
         }
     }
     let (scanner, sent) = (&pipeline.scanner, pipeline.combine.sent);
@@ -248,7 +229,6 @@ pub fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
     out["task_reduce_bytes"] = json!(task_reduce_bytes);
     out["task_table_groups"] = json!(task_table_groups);
     out["task_table_bytes"] = json!(task_table_bytes);
-    out["task_grow_ms"] = json!(task_grow_ms);
     out
 }
 

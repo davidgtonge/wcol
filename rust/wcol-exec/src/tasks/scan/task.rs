@@ -22,6 +22,7 @@ use super::timings::{since, tick, Timings};
 pub use crate::tasks::output::Written;
 use crate::tasks::output::{
     combine, compute_and_filter, with_computed, with_computed_again, OpenError, Output, Sizes,
+    TaskFilter,
 };
 use crate::tasks::reduce::Unsupported;
 use crate::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
@@ -116,13 +117,12 @@ impl std::error::Error for ScanTaskError {}
 
 pub struct ScanTask {
     source: Input,
-    /// The predicates the scanner does not fuse. Its mask is the lent batch's selection until
-    /// the next batch: an output that stopped in the batch goes on in it by that mask, and the
-    /// filter does not run again ([`lent_selection`]).
-    filter: Option<BatchFilter>,
+    /// The predicates the scanner does not fuse. The rows it kept are the lent batch's
+    /// selection until the next batch ([`lent_selection`]).
+    filter: Option<TaskFilter>,
     /// The predicates of columns the scan computes, which it computes first for the rows
-    /// `filter` keeps: its mask is the lent batch's selection, as `filter`'s is.
-    late: Option<BatchFilter>,
+    /// `filter` keeps: the rows it kept are the lent batch's selection, as `filter`'s are.
+    late: Option<TaskFilter>,
     output: Output,
     phase: Phase,
     timings: Timings,
@@ -202,24 +202,25 @@ fn fuse(
     Ok(split.remaining)
 }
 
-/// The batch filter of `predicates`, none for none of them.
+/// The filter of `predicates`, none for none of them.
 fn residual_filter(
     predicates: &[Predicate],
     catalog: &[CatalogColumn],
     batch_rows: usize,
-) -> Result<Option<BatchFilter>, ScanTaskError> {
+) -> Result<Option<TaskFilter>, ScanTaskError> {
     if predicates.is_empty() {
         return Ok(None);
     }
     let filter = BatchFilter::from_predicates(predicates, catalog, batch_rows)
         .map_err(ScanTaskError::open)?;
     // A predicate no kernel runs is refused, as the planner refuses it.
-    filter.map(Some).ok_or_else(|| {
+    let filter = filter.ok_or_else(|| {
         ScanTaskError::open(WcolError::new(
             ErrorClass::Refused,
             "the remaining filter is not supported by the batch kernel",
         ))
-    })
+    })?;
+    Ok(Some(TaskFilter::new(filter, batch_rows)))
 }
 
 /// Where the task is: the source sends batches until it has no more or the output is full, then
@@ -589,7 +590,7 @@ fn early_and_late(program: &ScanProgram, remaining: Vec<Predicate>) -> [Vec<Pred
 fn take(
     batch: &WcolBatch<'_>,
     fused_words: Option<&[u32]>,
-    [filter, late]: [Option<&mut BatchFilter>; 2],
+    [filter, late]: [Option<&mut TaskFilter>; 2],
     computing: &mut Option<Box<Computing>>,
     timings: &mut Timings,
     output: &mut Output,
@@ -617,11 +618,11 @@ fn take(
 /// The rows of the lent batch its outputs take: those the last of its `filters` marked in it,
 /// which its mask holds until the next batch, or else the scanner's fused bits, or all of them.
 fn lent_selection<'a>(
-    filters: [&'a Option<BatchFilter>; 2],
+    filters: [&'a Option<TaskFilter>; 2],
     fused: Option<&'a [u32]>,
 ) -> Option<&'a [u32]> {
     let last = filters.into_iter().rev().flatten().next();
-    last.map(BatchFilter::mask).or(fused)
+    last.map(TaskFilter::kept).or(fused)
 }
 
 /// The columns a scan computes after its filter: all but its row ids, which its source

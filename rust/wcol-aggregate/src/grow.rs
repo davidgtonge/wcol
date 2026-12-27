@@ -10,7 +10,7 @@ use crate::schema::Schema;
 use crate::spill::{Blocks, Spills};
 use crate::table::{self, GroupTable, Part, Short, TableSize};
 use crate::{
-    pack, spill, Charge, Common, Config, ConfigError, Error, Grown, Growth, Meter, Resident, Room,
+    pack, spill, Common, Config, ConfigError, Error, Grown, Growth, ReduceStats, Resident, Room,
     Scratch, Setup, Source,
 };
 
@@ -91,7 +91,7 @@ fn ask_to_grow(r: &mut Common, source: Source, part: Part) -> Result<Room, Error
     if let Some(growth) = growth(r, source, part)? {
         return Ok(Room::Grow(growth));
     }
-    *r.meter.stats.spill.at_size.of(part) += 1;
+    *r.stats.spill.at_size.of(part) += 1;
     let aggs = r.setup.config.schema.aggs();
     without_growth(aggs, &mut r.resident.table, &mut r.scratch, part)
 }
@@ -229,13 +229,13 @@ fn held_at(
 fn ask_to_widen(r: &mut Common, source: Source, w: Widen) -> Result<Room, Error> {
     let table = &r.resident.table;
     if table.is_empty() {
-        refit(&r.setup, &mut r.resident, &mut r.meter, w)?;
+        refit(&r.setup, &mut r.resident, &mut r.stats, w)?;
         return Ok(Room::Made);
     }
     let need = widened_held(&r.setup.config, table, w, table.capacity(Part::Groups))?;
     let temporary = table.states().column_bytes(w.column);
     if need > table_room(&r.setup, &r.spills, source, temporary)? {
-        r.meter.stats.spill.at_size.widen += 1;
+        r.stats.spill.at_size.widen += 1;
         return Ok(Room::Spill(Some(w)));
     }
     let of = Grown::Widen(w);
@@ -262,7 +262,7 @@ fn widened_held(config: &Config, t: &GroupTable, w: Widen, groups: usize) -> Res
 pub(crate) fn refit(
     setup: &Setup,
     resident: &mut Resident,
-    meter: &mut Meter,
+    stats: &mut ReduceStats,
     w: Widen,
 ) -> Result<(), Error> {
     let (config, held) = (&setup.config, resident.held);
@@ -270,15 +270,14 @@ pub(crate) fn refit(
     let have = table.capacity(Part::Groups);
     let fits = |groups| Ok::<_, Error>(widened_held(config, table, w, groups)? <= held);
     if fits(have)? {
-        return widen(table, meter, w);
+        return widen(table, stats, w);
     }
     let opening = opening(config, &config.schema);
     let shrunk = match opening.groups < have && fits(opening.groups)? {
         true => Some(largest(opening.groups, have, fits)?),
         false => None,
     };
-    meter.stats.refits += 1;
-    meter.charge(Charge::Release);
+    stats.refits += 1;
     match shrunk {
         Some(groups) => {
             table::shrink_groups(table, groups).map_err(refused)?;
@@ -287,7 +286,7 @@ pub(crate) fn refit(
         }
         None => reopen(resident, opening)?,
     }
-    widen(&mut resident.table, meter, w)
+    widen(&mut resident.table, stats, w)
 }
 
 /// The receiving reducer's first spill has emptied its table: what the table held past
@@ -370,11 +369,11 @@ fn largest(
 
 /// The host answered `growth`: the room the table got by it, or what is left to get some.
 pub(crate) fn answered(r: &mut Common, growth: Growth, answer: Answer) -> Result<Room, Error> {
-    let refused = &mut r.meter.stats.spill.refused;
+    let refused = &mut r.stats.spill.refused;
     match (answer, growth.of) {
         (Answer::Done, _) => {
             let blocks = &mut r.spills.blocks;
-            grown(&mut r.resident, blocks, &mut r.meter, growth).map(|()| Room::Made)
+            grown(&mut r.resident, blocks, &mut r.stats, growth).map(|()| Room::Made)
         }
         (Answer::Refused, Grown::Table { part, .. }) => {
             *refused.of(part) += 1;
@@ -405,24 +404,21 @@ fn without_growth(
 fn grown(
     resident: &mut Resident,
     blocks: &mut Blocks,
-    meter: &mut Meter,
+    stats: &mut ReduceStats,
     growth: Growth,
 ) -> Result<(), Error> {
     blocks.granted -= growth.from_blocks;
     resident.held += growth.extra + growth.from_blocks;
     match growth.of {
-        Grown::Table { part, to } => grow(resident, meter, part, to),
-        Grown::Widen(w) => widen(&mut resident.table, meter, w),
+        Grown::Table { part, to } => grow(resident, part, to),
+        Grown::Widen(w) => widen(&mut resident.table, stats, w),
     }
 }
 
 /// Widen a column of the table's states, as the host granted or an empty table refits.
-fn widen(table: &mut GroupTable, meter: &mut Meter, w: Widen) -> Result<(), Error> {
-    meter.charge(Charge::Grow);
-    let t0 = table::grow_tick();
+fn widen(table: &mut GroupTable, stats: &mut ReduceStats, w: Widen) -> Result<(), Error> {
     table::widen(table, w).map_err(refused)?;
-    meter.stats.widenings += 1;
-    meter.stats.widen_ns += table::grow_elapsed(t0);
+    stats.widenings += 1;
     Ok(())
 }
 
@@ -446,19 +442,11 @@ pub(super) fn old_buffer(
 
 /// Grow the table's `part` to `to`, as the host granted, with its order, which holds
 /// [`spill::ORDER_WORDS`] words a group.
-fn grow(resident: &mut Resident, meter: &mut Meter, part: Part, to: usize) -> Result<(), Error> {
-    meter.charge(Charge::Grow);
-    let stats = &mut meter.stats;
+fn grow(resident: &mut Resident, part: Part, to: usize) -> Result<(), Error> {
     // `order` first: longer than the table needs is harmless, so a refusal at either leaves
     // the reducer consistent.
     if part == Part::Groups {
-        let t0 = table::grow_tick();
         lengthen(&mut resident.order, to * spill::ORDER_WORDS, 0).map_err(refused)?;
-        stats.grow_reserve_ns += table::grow_elapsed(t0);
     }
-    let ns = table::grow(&mut resident.table, part, to).map_err(refused)?;
-    stats.grow_reserve_ns += ns.reserve;
-    stats.grow_slots_ns += ns.slots;
-    stats.grow_reindex_ns += ns.reindex;
-    Ok(())
+    table::grow(&mut resident.table, part, to).map_err(refused)
 }

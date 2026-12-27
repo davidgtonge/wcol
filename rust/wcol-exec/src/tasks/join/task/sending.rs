@@ -8,10 +8,9 @@ use wcol_data::mask::{is_set, words_for};
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolColumn};
 
 use crate::kernels::compute::Computing;
-use crate::kernels::filter::BatchFilter;
 use crate::tasks::join::program::JoinKind;
 use crate::tasks::output::{
-    compute_and_filter, with_computed, with_computed_again, Output, Written,
+    compute_and_filter, with_computed, with_computed_again, Output, TaskFilter, Written,
 };
 
 pub(super) struct Sending {
@@ -20,8 +19,8 @@ pub(super) struct Sending {
     /// the next part's rows are read.
     lent: Option<Joined>,
     computing: Option<Box<Computing>>,
-    pub(super) residual: Option<BatchFilter>,
-    filter: Option<BatchFilter>,
+    pub(super) residual: Option<TaskFilter>,
+    filter: Option<TaskFilter>,
     pub(super) output: Output,
     /// Room for a joined batch's column views, kept across batches.
     views: Vec<WcolColumn<'static>>,
@@ -46,8 +45,8 @@ impl Sending {
     pub(super) fn new(
         output: Output,
         computing: Option<Box<Computing>>,
-        residual: Option<BatchFilter>,
-        filter: Option<BatchFilter>,
+        residual: Option<TaskFilter>,
+        filter: Option<TaskFilter>,
     ) -> Self {
         Self {
             lent: None,
@@ -110,7 +109,7 @@ impl Sending {
         let mut views = emptied_views(mem::take(room));
         let view = rows.view_with(&mut views);
         let mask = match filter {
-            Some(filter) => Some(filter.mask()),
+            Some(filter) => Some(filter.kept()),
             None => kept.as_deref(),
         };
         let resumed = with_computed_again(&view, computing, |view| output.resume(view, mask));

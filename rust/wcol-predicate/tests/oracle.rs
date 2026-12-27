@@ -8,7 +8,7 @@ use wcol_data::{
     WcolColumn,
 };
 use wcol_predicate::float::FloatPred;
-use wcol_predicate::integer::IntPred;
+use wcol_predicate::integer::{IntList, IntPred};
 use wcol_predicate::text::TextPred;
 use wcol_predicate::{compile, evaluate_conjunction, scratch_for};
 use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
@@ -313,17 +313,30 @@ fn compiled_int_pred_variants_cover_the_enum() {
         IntPred::NotEq(1)
     ));
     assert!(matches!(
-        wcol_predicate::integer::compile_in(&[]),
+        wcol_predicate::integer::compile_in(&[], false),
         IntPred::Never
     ));
     assert!(matches!(
-        wcol_predicate::integer::compile_in(&[Literal::Int(1)]),
-        IntPred::InSmall(_)
+        wcol_predicate::integer::compile_in(&[Literal::Int(1)], false),
+        IntPred::In {
+            list: IntList::Small(_),
+            negated: false
+        }
     ));
     let many: Vec<Literal> = (0..12).map(Literal::Int).collect();
     assert!(matches!(
-        wcol_predicate::integer::compile_in(&many),
-        IntPred::InSet(_)
+        wcol_predicate::integer::compile_in(&many, false),
+        IntPred::In {
+            list: IntList::Set(_),
+            negated: false
+        }
+    ));
+    assert!(matches!(
+        wcol_predicate::integer::compile_in(&many, true),
+        IntPred::In {
+            list: IntList::Set(_),
+            negated: true
+        }
     ));
 }
 
@@ -334,12 +347,16 @@ fn compiled_float_pred_variants_cover_the_enum() {
     let ne = wcol_predicate::float::compile_compare(CmpOp::NotEq, &Literal::float(1.0)).unwrap();
     assert!(matches!(ne, FloatPred::NotEq(_)));
     assert!(matches!(
-        wcol_predicate::float::compile_in(&[]),
+        wcol_predicate::float::compile_in(&[], false),
         FloatPred::Never
     ));
     assert!(matches!(
-        wcol_predicate::float::compile_in(&[Literal::float(1.0)]),
-        FloatPred::In(_)
+        wcol_predicate::float::compile_in(&[Literal::float(1.0)], false),
+        FloatPred::In { negated: false, .. }
+    ));
+    assert!(matches!(
+        wcol_predicate::float::compile_in(&[Literal::float(1.0)], true),
+        FloatPred::In { negated: true, .. }
     ));
 }
 
@@ -426,10 +443,7 @@ fn same_column_integer_ranges_merge() {
     let filters = compile(&specs, &[int_meta()]).unwrap();
     assert_eq!(filters.len(), 1);
     match &filters[0].pred {
-        wcol_predicate::CompiledPredicate::Int {
-            pred: IntPred::Range { lo: 21, hi: 59 },
-            negated: false,
-        } => {}
+        wcol_predicate::CompiledPredicate::Int(IntPred::Range { lo: 21, hi: 59 }) => {}
         other => panic!("{other:?}"),
     }
 }

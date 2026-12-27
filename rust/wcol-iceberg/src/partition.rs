@@ -5,7 +5,8 @@ use serde_json::Value as Json;
 
 use crate::avro::{Record, Value};
 use crate::field_ids::listed;
-use crate::table::{Column, ColumnType};
+use crate::table::{field_id, integer, Column, ColumnType};
+use crate::Error::{self, Malformed};
 
 /// The least and greatest values some rows may hold of a column, NULLs aside.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,15 +32,22 @@ pub(crate) fn range_bytes(ranges: &Ranges) -> u64 {
 /// A partition spec: how a table's files were partitioned when they were written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Spec {
-    id: i64,
+    pub(crate) id: i64,
     pub(crate) fields: Vec<Field>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub(crate) id: i32,
+    /// None if it bounds no column, as a bucket does not, or if this crate does not know how.
+    of: Option<Derived>,
+}
+
+/// How a partition field is computed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Derived {
     /// The column it is computed from.
-    source: i32,
+    column: i32,
     transform: Transform,
 }
 
@@ -51,8 +59,6 @@ enum Transform {
     Month,
     Day,
     Hour,
-    /// One that bounds no column, as a bucket does, or that this crate does not know.
-    Other,
 }
 
 /// A partition's value, or a bound of several's.
@@ -62,71 +68,74 @@ enum Part<'a> {
     Text(&'a [u8]),
 }
 
-/// The partition specs of table metadata `json`. One it cannot make out bounds nothing.
-pub(crate) fn specs(json: &Json) -> Vec<Spec> {
-    let field = |(at, field): (usize, &Json)| Field {
-        // Version 1 may leave the ids out: they count from 1000.
-        id: (field["field-id"].as_i64())
-            .and_then(|id| i32::try_from(id).ok())
-            .unwrap_or(1000 + at as i32),
-        source: (field["source-id"].as_i64())
-            .and_then(|id| i32::try_from(id).ok())
-            .unwrap_or(-1),
-        transform: transform(field["transform"].as_str().unwrap_or("")),
+/// The partition specs of table metadata `json`.
+pub(crate) fn specs(json: &Json) -> Result<Vec<Spec>, Error> {
+    let spec = |spec: &Json| {
+        let id = integer(&spec["spec-id"])?.ok_or(Malformed("a partition spec without an id"))?;
+        let fields = fields(&spec["fields"])?;
+        Ok(Spec { id, fields })
     };
-    let fields = |fields: &Json| {
-        let fields = fields.as_array().into_iter().flatten().enumerate();
-        fields.map(field).collect()
-    };
-    match json["partition-specs"].as_array() {
-        Some(specs) => (specs.iter())
-            .filter_map(|spec| {
-                Some(Spec {
-                    id: spec["spec-id"].as_i64()?,
-                    fields: fields(&spec["fields"]),
-                })
-            })
-            .collect(),
-        None => vec![Spec {
+    if let Some(specs) = json["partition-specs"].as_array() {
+        return specs.iter().map(spec).collect();
+    }
+    // Version 1 may hold its one spec alone.
+    match &json["partition-spec"] {
+        Json::Null => Ok(Vec::new()),
+        alone => Ok(vec![Spec {
             id: 0,
-            fields: fields(&json["partition-spec"]),
-        }],
+            fields: fields(alone)?,
+        }]),
     }
 }
 
-fn transform(name: &str) -> Transform {
-    let width = |name: &str| {
-        let width = name.strip_prefix("truncate[")?.strip_suffix(']')?;
-        width.parse().ok().filter(|&width| width > 0)
+fn fields(json: &Json) -> Result<Vec<Field>, Error> {
+    let fields = (json.as_array()).ok_or(Malformed("a partition spec without fields"))?;
+    let field = |(at, field): (usize, &Json)| {
+        let name = field["transform"].as_str();
+        let of = match transform(name.ok_or(Malformed("a partition field without a transform"))?) {
+            None => None,
+            Some(transform) => Some(Derived {
+                column: field_id(&field["source-id"])?
+                    .ok_or(Malformed("a partition field of no column"))?,
+                transform,
+            }),
+        };
+        // Version 1 may leave the ids out: they count from 1000.
+        let id = field_id(&field["field-id"])?.unwrap_or(1000 + at as i32);
+        Ok(Field { id, of })
     };
-    match name {
+    fields.iter().enumerate().map(field).collect()
+}
+
+/// None of one that bounds no column, or that this crate does not know.
+fn transform(name: &str) -> Option<Transform> {
+    Some(match name {
         "identity" => Transform::Identity,
         "year" => Transform::Year,
         "month" => Transform::Month,
         "day" => Transform::Day,
         "hour" => Transform::Hour,
-        _ => width(name).map_or(Transform::Other, Transform::Truncate),
-    }
-}
-
-/// The spec `id` of `specs`.
-pub(crate) fn spec(specs: &[Spec], id: i64) -> Option<&Spec> {
-    specs.iter().find(|spec| spec.id == id)
+        _ => {
+            let width = name.strip_prefix("truncate[")?.strip_suffix(']')?;
+            Transform::Truncate(width.parse().ok().filter(|&width| width > 0)?)
+        }
+    })
 }
 
 impl Spec {
     /// The bounds that `summaries`, one for each field, give each of `ranged`'s columns.
     pub(crate) fn summarised(&self, summaries: &[Value<'_>], ranged: &[&Column]) -> Ranges {
         let bounds = (self.fields.iter().zip(summaries)).filter_map(|(field, summary)| {
-            let column = field.column(ranged)?;
+            let derived = field.of?;
+            let column = derived.column(ranged)?;
             let Value::Record(summary) = summary else {
                 return None;
             };
             let part = |id| match summary.get(id)? {
-                Value::Bytes(bytes) => field.stored(column.column_type, bytes),
+                Value::Bytes(bytes) => derived.stored(column.column_type, bytes),
                 _ => None,
             };
-            let bounds = field.bounds(
+            let bounds = derived.bounds(
                 column.column_type,
                 part(listed::LOWER_BOUND)?,
                 part(listed::UPPER_BOUND)?,
@@ -136,39 +145,42 @@ impl Spec {
         bounds.collect()
     }
 
-    /// The columns whose one value in a file `partition`, the file's, holds: NULLs aside.
+    /// The columns whose one value in a file `partition`, the file's, holds: NULLs aside, which a
+    /// field that `partition` lacks may not be.
     pub(crate) fn columns_held(&self, partition: &Record<'_>) -> Vec<i32> {
         (self.fields.iter())
-            .filter(|field| field.transform == Transform::Identity)
-            .filter(|field| partition.get(field.id).is_some())
-            .map(|field| field.source)
+            .filter(|field| !partition.is_null(field.id))
+            .filter_map(|field| field.of)
+            .filter(|of| of.transform == Transform::Identity)
+            .map(|of| of.column)
             .collect()
     }
 
     /// The bounds that `partition`, a file's, gives each of `ranged`'s columns.
     pub(crate) fn of_file(&self, partition: &Record<'_>, ranged: &[&Column]) -> Ranges {
         let bounds = self.fields.iter().filter_map(|field| {
-            let column = field.column(ranged)?;
+            let derived = field.of?;
+            let column = derived.column(ranged)?;
             let part = match (partition.get(field.id)?, column.column_type) {
                 (Value::Long(value), _) => Part::Int(*value),
                 (Value::Bytes(text), ColumnType::String) => Part::Text(text),
                 _ => return None,
             };
-            Some((column.id, field.bounds(column.column_type, part, part)?))
+            Some((column.id, derived.bounds(column.column_type, part, part)?))
         });
         bounds.collect()
     }
 }
 
-impl Field {
+impl Derived {
     fn column<'c>(&self, ranged: &[&'c Column]) -> Option<&'c Column> {
         ranged
             .iter()
-            .find(|column| column.id == self.source)
+            .find(|column| column.id == self.column)
             .copied()
     }
 
-    /// The value of this field that a manifest list holds as `bytes`, of a column of `of`.
+    /// The value of the field that a manifest list holds as `bytes`, of a column of `of`.
     fn stored<'a>(&self, of: ColumnType, bytes: &'a [u8]) -> Option<Part<'a>> {
         match (self.transform, of) {
             (Transform::Identity | Transform::Truncate(_), ColumnType::String) => {
@@ -180,7 +192,7 @@ impl Field {
         }
     }
 
-    /// What a column of `of` holds where this field is from `lower` to `upper`.
+    /// What a column of `of` holds where the field is from `lower` to `upper`.
     fn bounds(&self, of: ColumnType, lower: Part<'_>, upper: Part<'_>) -> Option<Bounds> {
         let (lower, upper) = match (lower, upper) {
             (Part::Int(lower), Part::Int(upper)) => (lower, upper),
@@ -200,7 +212,6 @@ impl Field {
         let (least, most) = match self.transform {
             Transform::Identity => (lower, upper),
             Transform::Truncate(width) => (lower, upper.checked_add(width - 1)?),
-            Transform::Other => return None,
             // Older writers rounded times before 1970 up, not down.
             _ => {
                 let lower = if lower <= 0 {

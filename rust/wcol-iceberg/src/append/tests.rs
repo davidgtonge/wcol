@@ -147,11 +147,11 @@ fn a_heads_state_is_its_parent_its_sequence_number_and_its_next_row_id() {
     let head = loaded(&table).head().unwrap();
     assert_eq!(
         (head.state().as_str(), head.manifest_list()),
-        ("None 0 0", None)
+        ("None 1 0", None)
     );
     append(&mut table, 7, &[file("a", 10)], None);
     let head = loaded(&table).head().unwrap();
-    assert_eq!(head.state(), "Some(7) 1 10");
+    assert_eq!(head.state(), "Some(7) 2 10");
     assert_eq!(head.manifest_list(), Some("s3://lake/list.avro"));
 }
 
@@ -177,6 +177,27 @@ fn tables_an_append_does_not_keep_are_refused() {
         |t| t["properties"]["encryption.key-id"] = "k".into(),
         "encrypted",
     );
+}
+
+/// An append would otherwise build on another snapshot than the branch's, or on none.
+#[test]
+fn a_head_that_cannot_be_made_out_is_an_error() {
+    let mut table = metadata(2);
+    append(&mut table, 7, &[file("a", 10)], None);
+    table["refs"] = json!({"main": {"type": "branch", "snapshot-id": 7}});
+    assert_eq!(loaded(&table).head().unwrap().parent_id(), Some(7));
+    let malformed = |change: fn(&mut Json)| {
+        let mut table = table.clone();
+        change(&mut table);
+        let head = loaded(&table).head();
+        assert!(matches!(head, Err(Malformed(_))), "{head:?}");
+    };
+    malformed(|t| t["refs"]["main"]["snapshot-id"] = "7".into());
+    malformed(|t| {
+        t["refs"] = Json::Null;
+        t["current-snapshot-id"] = "7".into();
+    });
+    malformed(|t| t["last-sequence-number"] = i64::MAX.into());
 }
 
 #[test]

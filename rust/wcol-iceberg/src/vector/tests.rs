@@ -31,6 +31,25 @@ fn a_vector_of_other_rows_than_counted_is_refused() {
     }
 }
 
+/// A position is a row's of a file, a positive 64-bit number.
+#[test]
+fn a_position_past_63_bits_is_malformed() {
+    // One bitmap of one row, the last of its 2^32.
+    let of = |high: u32| {
+        let bitmap = [WITHOUT_RUNS, 1, 0xffff, 16];
+        let bytes = [1, 0, high]
+            .into_iter()
+            .chain(bitmap)
+            .flat_map(u32::to_le_bytes);
+        blob(&bytes.chain([0xff, 0xff]).collect::<Vec<_>>())
+    };
+    assert_eq!(vector_rows(&of(0x7fff_ffff), 1), Ok(vec![i64::MAX as u64]));
+    for high in [0x8000_0000, u32::MAX] {
+        let rows = vector_rows(&of(high), 1);
+        assert!(matches!(rows, Err(Malformed(_))), "{rows:?}");
+    }
+}
+
 #[test]
 fn damage_is_an_error() {
     let records = rows().len() as u64;

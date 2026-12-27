@@ -96,7 +96,7 @@ fn refused_in_time(
 #[test]
 fn metadata_takes_no_more_memory_than_its_limit() {
     let table = |json: &[u8]| Table::parse(json, &mut { Room::WHOLE }).map(drop);
-    let schema = r#""format-version": 2, "schema": {"fields": []}"#;
+    let schema = r#""format-version": 2, "schema": {"fields": []}, "partition-spec": []"#;
     for item in ["[0]", r#"{"":0}"#, r#"{"a":{"b":[1]}}"#, r#""\n""#] {
         let list = |size| vec![item; size].join(",");
         let make = |size| format!("{{{schema}, \"x\": [{}]}}", list(size)).into_bytes();
@@ -131,7 +131,9 @@ fn metadata_takes_no_more_memory_than_its_limit() {
     // Four manifests of one table, whose files are held together.
     let read = |file: &[u8]| {
         let (mut files, mut room) = (TableFiles::default(), Room::WHOLE);
-        (0..4).try_for_each(|_| files.read(&table, named, file, &[&column], &mut room))
+        let mut named = named.clone();
+        named.length = file.len() as u64;
+        (0..4).try_for_each(|_| files.read(&table, &named, file, &[&column], &mut room))
     };
     for path in paths {
         refused_in_time("manifests", |size| manifest(size, path, 0), read);

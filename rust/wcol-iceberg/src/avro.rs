@@ -39,7 +39,7 @@ pub(crate) enum Value<'a> {
 }
 
 /// A record's wanted fields by id.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct Record<'a>(Vec<(i32, Value<'a>)>);
 
 impl<'a> Record<'a> {
@@ -47,6 +47,11 @@ impl<'a> Record<'a> {
     pub(crate) fn get(&self, id: i32) -> Option<&Value<'a>> {
         let (_, value) = self.0.iter().find(|(field, _)| *field == id)?;
         Some(value).filter(|value| **value != Value::Null)
+    }
+
+    /// Whether the record has the field `id`, and it is null.
+    pub(crate) fn is_null(&self, id: i32) -> bool {
+        self.0.contains(&(id, Value::Null))
     }
 
     pub(crate) fn long(&self, id: i32) -> Result<Option<i64>, Error> {

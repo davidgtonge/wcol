@@ -7,7 +7,7 @@
 use serde_json::{json, Map, Value as Json};
 
 use crate::room::{json_bytes, Room};
-use crate::table::{columns, item, schema, snapshot, Column};
+use crate::table::{columns, item, schema, snapshot, snapshot_id, Column};
 use crate::Error::{self, Malformed, Unsupported};
 
 mod list;
@@ -62,6 +62,7 @@ pub struct Target {
 pub struct Head {
     /// The main branch's snapshot: none of an empty table.
     parent: Option<Parent>,
+    /// The new snapshot's.
     sequence_number: i64,
     updated_ms: i64,
     /// The first of the ids its rows get: 0 in version 2, which has none.
@@ -181,10 +182,10 @@ impl Loaded {
     /// What a snapshot added now builds on.
     pub fn head(&self) -> Result<Head, Error> {
         let main = &self.0["refs"]["main"];
-        let current = main["snapshot-id"]
-            .as_i64()
-            .or_else(|| self.0["current-snapshot-id"].as_i64())
-            .filter(|&id| id != -1);
+        let current = match snapshot_id(&main["snapshot-id"])? {
+            None => snapshot_id(&self.0["current-snapshot-id"])?,
+            current => current,
+        };
         let parent = match current {
             None => None,
             Some(id) => {
@@ -199,7 +200,8 @@ impl Loaded {
         };
         Ok(Head {
             parent,
-            sequence_number: self.number("last-sequence-number")?,
+            sequence_number: (self.number("last-sequence-number")?.checked_add(1))
+                .ok_or(Malformed("a sequence number past 63 bits"))?,
             updated_ms: self.number("last-updated-ms")?,
             next_row_id: match self.format_version()? {
                 FormatVersion::V2 => 0,
@@ -362,7 +364,7 @@ pub struct Snapshot<'a> {
 pub fn commit_request(target: &Target, head: &Head, added: &Added, snapshot: &Snapshot) -> String {
     let mut new = json!({
         "snapshot-id": snapshot.id,
-        "sequence-number": head.sequence_number + 1,
+        "sequence-number": head.sequence_number,
         "timestamp-ms": snapshot.now_ms.max(head.updated_ms),
         "manifest-list": snapshot.manifest_list,
         "summary": summary(head, added, snapshot.summary),

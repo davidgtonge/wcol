@@ -96,7 +96,7 @@ fn refused_in_time(
 #[test]
 fn metadata_takes_no_more_memory_than_its_limit() {
     let table = |json: &[u8]| Table::parse(json, &mut { Room::WHOLE }).map(drop);
-    let schema = r#""format-version": 2, "schema": {"fields": []}"#;
+    let schema = r#""format-version": 2, "schema": {"fields": []}, "partition-spec": []"#;
     for item in ["[0]", r#"{"":0}"#, r#"{"a":{"b":[1]}}"#, r#""\n""#] {
         let list = |size| vec![item; size].join(",");
         let make = |size| format!("{{{schema}, \"x\": [{}]}}", list(size)).into_bytes();

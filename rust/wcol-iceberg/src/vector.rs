@@ -33,8 +33,11 @@ pub fn vector_rows(blob: &[u8], records: u64) -> Result<Vec<u64>, Error> {
         most: records,
     };
     for _ in 0..u64::from_le_bytes(take(&mut bitmap)?) {
-        let high = u64::from(u32::from_le_bytes(take(&mut bitmap)?)) << 32;
-        bitmap_rows(&mut bitmap, high, &mut rows)?;
+        let high = u32::from_le_bytes(take(&mut bitmap)?);
+        if high > i32::MAX as u32 {
+            return Err(Malformed("a deletion vector's position past 63 bits"));
+        }
+        bitmap_rows(&mut bitmap, u64::from(high) << 32, &mut rows)?;
     }
     if !bitmap.is_empty() || rows.rows.len() as u64 != records {
         return Err(Rows::MISCOUNTED);

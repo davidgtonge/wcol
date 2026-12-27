@@ -2,7 +2,7 @@
 
 use crate::avro::{for_each_record, Record, Value};
 use crate::field_ids::{entry, listed};
-use crate::partition::{range_bytes, spec, Bounds, Ranges};
+use crate::partition::{range_bytes, Bounds, Ranges};
 use crate::room::Room;
 use crate::table::{Column, ColumnType, Table};
 use crate::Error::{self, Malformed, Unsupported};
@@ -119,22 +119,30 @@ pub fn manifests(
     let mut manifests = Vec::new();
     for_each_record(list, &LISTED, room, |record| {
         let of_spec = record.long(listed::SPEC)?.unwrap_or(0);
-        let ranges = match (spec(&table.specs, of_spec), record.get(listed::PARTITIONS)) {
-            (Some(spec), Some(Value::Array(summaries))) => spec.summarised(summaries, ranged),
+        let ranges = match record.get(listed::PARTITIONS) {
+            Some(Value::Array(summaries)) => table.spec(of_spec)?.summarised(summaries, ranged),
             _ => Vec::new(),
+        };
+        let content = match record.long(listed::CONTENT)?.unwrap_or(0) {
+            0 => Content::Data,
+            1 => Content::Deletes,
+            _ => return Err(Unsupported("a manifest of unknown content".into())),
+        };
+        let sequence_number = match (record.long(listed::SEQUENCE_NUMBER)?, content) {
+            (Some(number), _) => number,
+            // Version 1 has neither: its files are all data, from before any delete.
+            (None, Content::Data) => 0,
+            (None, Content::Deletes) => {
+                return Err(Malformed("a manifest of deletes without a sequence number"))
+            }
         };
         let path = required_string(record, listed::PATH)?;
         let bytes = listed_bytes::<Manifest>(&path) + range_bytes(&ranges);
         manifests.push(Manifest {
             path,
             length: count(record, listed::LENGTH)?,
-            // Version 1 has neither: its files are all data, from before any delete.
-            sequence_number: record.long(listed::SEQUENCE_NUMBER)?.unwrap_or(0),
-            content: match record.long(listed::CONTENT)?.unwrap_or(0) {
-                0 => Content::Data,
-                1 => Content::Deletes,
-                _ => return Err(Unsupported("a manifest of unknown content".into())),
-            },
+            sequence_number,
+            content,
             spec: of_spec,
             ranges,
         });
@@ -165,12 +173,17 @@ impl TableFiles {
         ranged: &[&Column],
         room: &mut Room,
     ) -> Result<(), Error> {
+        // Cut at the end of a block, it would only seem to name fewer files. A longer one has lost
+        // nothing: its writer gave the wrong length, by which no buffer is sized.
+        if (bytes.len() as u64) < manifest.length {
+            return Err(Malformed("a manifest is shorter than its list says"));
+        }
+        let spec = table.spec(manifest.spec)?;
         let mut wanted = ENTRY.to_vec();
-        let spec = spec(&table.specs, manifest.spec);
         if !ranged.is_empty() {
             wanted.extend(entry::LOWER_BOUNDS.iter().chain(&entry::UPPER_BOUNDS));
         }
-        if let Some(spec) = spec {
+        if !spec.fields.is_empty() {
             wanted.push(entry::PARTITION);
             wanted.extend(spec.fields.iter().map(|field| field.id));
         }
@@ -191,18 +204,17 @@ impl TableFiles {
             let Some(Value::Record(file)) = record.get(entry::DATA_FILE) else {
                 return Err(Malformed("a manifest entry without a file"));
             };
-            let partition = match (spec, file.get(entry::PARTITION)) {
-                (Some(spec), Some(Value::Record(values))) => Some((spec, values)),
-                _ => None,
+            let partition = match file.get(entry::PARTITION) {
+                Some(Value::Record(partition)) => partition,
+                _ if spec.fields.is_empty() => &Record::default(),
+                _ => return Err(Malformed("a file without its partition")),
             };
             let ranges = || {
                 let said = ranged.iter();
                 let said = said.filter_map(|column| Some((column.id, range(file, column)?)));
-                let of_file = partition.map(|(spec, values)| spec.of_file(values, ranged));
-                said.chain(of_file.into_iter().flatten()).collect()
+                said.chain(spec.of_file(partition, ranged)).collect()
             };
-            let partitioned =
-                partition.map_or_else(Vec::new, |(spec, values)| spec.columns_held(values));
+            let partitioned = spec.columns_held(partition);
             self.add(file, sequence_number, manifest.content, ranges, partitioned)
         })
     }

@@ -56,6 +56,9 @@ fn entry(record: &Read<'_>) -> Result<Entry, Error> {
         *count = record.long(id)?.ok_or_else(|| {
             Unsupported("a manifest list without the counts of its files and rows".to_owned())
         })?;
+        if *count < 0 {
+            return Err(Malformed("a manifest list's negative count"));
+        }
     }
     let bytes = |record: &Read<'_>, id| match record.get(id) {
         Some(Value::Bytes(bytes)) => Some(bytes.to_vec()),
@@ -195,14 +198,13 @@ pub fn manifest_list(
     base: Option<&[u8]>,
     mut room: Room,
 ) -> Result<ManifestList, Error> {
-    let sequence_number = head.sequence_number + 1;
     let mut entries = vec![Entry {
         path: added.path.clone(),
         length: long(added.length)?,
         spec_id: target.spec_id,
         content: DATA,
-        sequence_number,
-        min_sequence_number: sequence_number,
+        sequence_number: head.sequence_number,
+        min_sequence_number: head.sequence_number,
         added_snapshot_id: snapshot_id,
         counts: [long(added.files)?, 0, 0, long(added.records)?, 0, 0],
         partitions: Some(Vec::new()),
@@ -229,20 +231,23 @@ pub fn manifest_list(
             .filter(|entry| entry.content == DATA && entry.first_row_id.is_none());
         for entry in without {
             entry.first_row_id = Some(next);
-            next += entry.counts[3] + entry.counts[4];
+            next = (entry.counts[3].checked_add(entry.counts[4]))
+                .and_then(|rows| next.checked_add(rows))
+                .ok_or(Malformed("row ids past 63 bits"))?;
         }
-        RowIds {
+        Ok(RowIds {
             first: head.next_row_id,
             added: next - head.next_row_id,
-        }
+        })
     });
+    let row_ids = row_ids.transpose()?;
     let mut records = Record::default();
     for entry in &entries {
         write_entry(&mut records, entry, target.format_version);
     }
     let mut metadata = vec![
         ("snapshot-id", snapshot_id.to_string()),
-        ("sequence-number", sequence_number.to_string()),
+        ("sequence-number", head.sequence_number.to_string()),
         ("format-version", target.format_version.number().to_string()),
     ];
     if let Some(parent) = head.parent_id() {
@@ -259,4 +264,66 @@ pub fn manifest_list(
         records,
     );
     Ok(ManifestList { file, row_ids })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::append::Parent;
+
+    /// The row ids an append to a version 3 table gives, over a list from before it was one, of
+    /// manifests of `rows` rows.
+    fn row_ids(rows: &[i64]) -> Result<Option<RowIds>, Error> {
+        let mut records = Record::default();
+        for &added in rows {
+            let entry = Entry {
+                counts: [1, 0, 0, added, 0, 0],
+                ..Entry::default()
+            };
+            write_entry(&mut records, &entry, FormatVersion::V2);
+        }
+        let schema = list_schema(FormatVersion::V2);
+        let base = container(&schema, &[], [7; 16], rows.len(), records);
+        let target = Target {
+            format_version: FormatVersion::V3,
+            uuid: String::new(),
+            location: String::new(),
+            data_path: String::new(),
+            metadata_path: String::new(),
+            schema_id: 0,
+            spec_id: 0,
+            sort_order_id: 0,
+            schema: json!({}),
+        };
+        let head = Head {
+            parent: Some(Parent {
+                id: 1,
+                manifest_list: String::new(),
+                summary: Default::default(),
+            }),
+            sequence_number: 1,
+            updated_ms: 0,
+            next_row_id: 100,
+            main: Default::default(),
+        };
+        let added = Added {
+            records: 5,
+            ..Added::default()
+        };
+        manifest_list(&target, &head, 2, &added, Some(&base), Room::WHOLE).map(|list| list.row_ids)
+    }
+
+    /// Ids counted from it would be given twice.
+    #[test]
+    fn a_list_of_row_counts_that_are_not_counts_is_malformed() {
+        let ids = RowIds {
+            first: 100,
+            added: 5 + 20 + 30,
+        };
+        assert_eq!(row_ids(&[20, 30]), Ok(Some(ids)));
+        for rows in [&[-20][..], &[i64::MAX], &[i64::MAX - 200, 200]] {
+            let ids = row_ids(rows);
+            assert!(matches!(ids, Err(Malformed(_))), "{rows:?}: {ids:?}");
+        }
+    }
 }

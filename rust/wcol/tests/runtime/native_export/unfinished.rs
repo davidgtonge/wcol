@@ -1,6 +1,10 @@
 //! Exports that get no name: it is taken, the process is ending, or the run fails. None leaves
 //! anything behind.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use wcol_host::run_native::NativeError;
+
 use super::*;
 
 /// Nothing is replaced, whatever has the name, and nothing is left where the export could not
@@ -134,5 +138,47 @@ fn a_failed_export_leaves_nothing() {
             .unwrap_err();
             assert_eq!(folder.names(), ["source.parquet"]);
         }
+    }
+}
+
+/// An export that is stopped while its tasks write their parts leaves nothing.
+#[test]
+fn a_stopped_export_leaves_nothing() {
+    let folder = Folder::new("cancelled");
+    let source = hits_subset_path();
+    let file = File::open(&source).unwrap();
+    // Whether a part has rows in it by now.
+    let is_written = |hidden: &Path| {
+        let parts = files(hidden);
+        parts
+            .iter()
+            .any(|part| fs::metadata(part).unwrap().len() > 0)
+    };
+    for target in [
+        Target::File(folder.join("out.parquet")),
+        Target::Folder(folder.join("out")),
+    ] {
+        let sql = "SELECT * FROM t";
+        let request =
+            export_request(&source, &file, sql, &target, &Options::default(), BUDGET).unwrap();
+        let job = plan(&request).unwrap();
+        let to = Unfinished::begin(target, &Progress::default()).unwrap();
+        let hidden = folder.join(&folder.names()[0]);
+        let sources = [Source::File(&file)];
+        let stop = AtomicBool::new(false);
+        let on = Runner {
+            stop: &stop,
+            ..Runner::new(&sources, threads())
+        };
+        let ran = std::thread::scope(|scope| {
+            let ran = scope.spawn(|| run_export(&on, &request, &job, to));
+            while !ran.is_finished() && !is_written(&hidden) {
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Relaxed);
+            ran.join().unwrap()
+        });
+        assert_eq!(ran.unwrap_err(), NativeError::Cancelled.into());
+        assert!(folder.names().is_empty());
     }
 }

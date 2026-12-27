@@ -20,6 +20,7 @@ use std::time::Instant;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::export::Progress;
+use crate::native_job::NEVER;
 use crate::query::{Limits, Query, Table, Tables};
 use args::{about, parse_args, takes, Args, Takes};
 pub use args::{parse_source, parse_types};
@@ -72,7 +73,7 @@ fn answer(
             (tasks, String::new())
         }
         Some((target, options)) => {
-            let ran = query.export(target, options, executor, || begin(target, export))?;
+            let ran = query.export(target, options, executor, &NEVER, || begin(target, export))?;
             let wrote = ran.written;
             let s = if wrote.files == 1 { "" } else { "s" };
             let wrote = format!(

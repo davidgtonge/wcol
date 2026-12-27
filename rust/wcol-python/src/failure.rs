@@ -58,6 +58,12 @@ impl Failure {
     }
 }
 
+impl From<Why> for Failure {
+    fn from(why: Why) -> Self {
+        Self::Query(why)
+    }
+}
+
 impl From<Failure> for PyErr {
     fn from(failure: Failure) -> Self {
         match failure {

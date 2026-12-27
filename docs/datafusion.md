@@ -105,6 +105,25 @@ WCOL is asked only where its answer is DataFusion's:
 - **`EXPLAIN` shows it.** What WCOL was asked for is one `TableScan` there, with no `Aggregate` or
   `Sort` of its own beneath it.
 
+### How fast it is
+
+`rust/wcol-datafusion/bench` times each ClickBench query in DataFusion alone, without and with its
+filters pushed down, and over a WCOL table. Each has 4 threads, and the same allocator. DuckDB's CLI
+makes the file:
+
+```text
+cd rust/wcol-datafusion/bench
+duckdb < hits.sql
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits_10m.parquet ../../../clickbench/wcol/queries.sql
+```
+
+- **A time is the median** of 5 runs, planning included, that the three take in turns. A number after
+  the files is another count of runs, and a list such as `0,10,11` after that is of some queries.
+- **"Times faster" is against the better of DataFusion's two,** query by query. Below 1, DataFusion
+  alone is faster.
+- **CPU time is beside it,** as a query may be faster only for keeping more threads busy.
+- **It checks the number of rows of each answer,** not the rows: the tests of the crate do that.
+
 ## What DataFusion gives as a table of WCOL's
 
 ```rust,no_run

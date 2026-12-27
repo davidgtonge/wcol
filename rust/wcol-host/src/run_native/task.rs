@@ -263,8 +263,8 @@ impl<W: Write> Task<W> {
 
     /// Run while the task makes progress: whether it finished, every output taken and every
     /// stream's end sent ([`Self::check_done`]).
-    // On its own: in the executor's loop it shares a frame with every place a task is moved through,
-    // past the reach of short loads, and Q13 takes 0.3% more instructions.
+    // On its own: inlined in the executor's loop it shares a frame of 9 KiB with every place a task
+    // is moved through, and Q13 takes 0.3% more instructions.
     #[inline(never)]
     pub(super) fn run_until_blocked(
         &mut self,

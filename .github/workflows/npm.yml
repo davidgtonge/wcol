@@ -81,6 +81,20 @@ jobs:
           else
             "${build[@]}"
           fi
+      - name: Temporary, mimalloc's instructions
+        if: runner.os == 'Windows'
+        working-directory: rust
+        run: |
+          grep -h "arch\|D90" target/release/build/libmimalloc-sys-*/output target/release/build/libmimalloc-sys-*/stderr | cut -c1-600 || true
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
+          dumpbin=$(find "$(cygpath "$vs")/VC/Tools/MSVC" -path '*Hostx64/x64/dumpbin.exe' | head -1)
+          find target/release/build -name '*mimalloc*.lib' -o -name '*static.o*'
+          for object in $(find target/release/build -path '*libmimalloc-sys*' -name '*static.o*'); do
+            MSYS_NO_PATHCONV=1 "$dumpbin" /disasm /nologo "$object" > "$RUNNER_TEMP/disasm"
+            echo "$object: $(wc -l < "$RUNNER_TEMP/disasm") lines, $(grep -cE ' v[a-z0-9]+ |ymm' "$RUNNER_TEMP/disasm") AVX"
+            grep -E '^[^ ].*:$' "$RUNNER_TEMP/disasm" | grep -E 'mi_process_init|_mi_os_init'
+            grep -E ' v[a-z0-9]+ |ymm' "$RUNNER_TEMP/disasm" | head -5 || true
+          done
       - name: Package
         run: |
           scripts/third-party-licences.sh wcol-nodejs > rust/target/release/THIRD-PARTY-LICENSES

@@ -39,7 +39,7 @@ impl OptimizerRule for AskWcol {
         plan: LogicalPlan,
         _: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let Some(Ok(Part { select, scan })) = select::part(&plan) else {
+        let Some(Ok(Part { select, scan, .. })) = select::part(&plan) else {
             return Ok(Transformed::no(plan));
         };
         let provider = source_as_provider(&scan.source)?;

@@ -31,7 +31,7 @@ use wcol::Threads;
 use wcol_data::error::WcolError;
 
 pub use accelerate::{accelerated, Accelerator};
-use exec::{Memory, WcolExec};
+use exec::{For, WcolExec};
 pub use pushdown::optimizer_rules;
 use select::Select;
 
@@ -252,7 +252,7 @@ impl TableProvider for WcolTable {
             false => asked.part(&columns(&schema), &filters, limit),
         };
         let planned = planned.map(|pushed| Arc::clone(&pushed.whole));
-        let scan = WcolExec::new(asked, planned, Memory::Given, schema);
+        let scan = WcolExec::new(asked, planned, For::Itself, schema);
         Ok(Arc::new(scan))
     }
 }

@@ -19,7 +19,7 @@ use datafusion_physical_plan::ExecutionPlan;
 use wcol::package::part_of_memory;
 use wcol::query::{Limits, Planned};
 
-use crate::exec::{Memory, WcolExec, LEAST_MEMORY};
+use crate::exec::{For, WcolExec, LEAST_MEMORY};
 use crate::files::{self, Files};
 use crate::select::{self, Aggregates, Kind, Left, Part};
 use crate::Asked;
@@ -111,13 +111,20 @@ impl Accelerator {
         };
         let mut left = None;
         for (place, part) in parts {
-            let answer = match self.answered(part, session).await {
-                Ok(answer) => Arc::new(answer),
+            let own = part.plan.clone();
+            let (asked, planned, schema) = match self.planned(part, session).await {
+                Ok(planned) => planned,
                 Err(why) => {
                     left = left.or(Some(why));
                     continue;
                 }
             };
+            let answer = Arc::new(Answer {
+                asked,
+                planned,
+                instead: self.rest.create_physical_plan(&own, session).await?,
+                schema,
+            });
             let mut at = 0;
             let divided = plan.clone().transform_down(|node| {
                 at += 1;
@@ -133,8 +140,12 @@ impl Accelerator {
         Ok(Err(left.unwrap_or(Left::Over("nothing"))))
     }
 
-    /// `part` planned by WCOL.
-    async fn answered(&self, part: Part, session: &dyn Session) -> Result<Answer, Left> {
+    /// `part` planned by WCOL, and the columns of its answer.
+    async fn planned(
+        &self,
+        part: Part,
+        session: &dyn Session,
+    ) -> Result<(Asked, Arc<Planned>, SchemaRef), Left> {
         let runtime = session.runtime_env();
         if !runtime.disk_manager.tmp_files_enabled() {
             return Err(Left::Session("the session allows no temporary files"));
@@ -167,11 +178,7 @@ impl Accelerator {
                 tables,
             };
             let planned = asked.query().planned().map_err(refused)?;
-            Ok(Answer {
-                asked,
-                planned: Arc::new(planned),
-                schema: Arc::new(schema),
-            })
+            Ok((asked, Arc::new(planned), Arc::new(schema)))
         });
         let stopped = |_| Left::Refused("its planning stopped".into());
         planned.join_unwind().await.map_err(stopped)?
@@ -216,6 +223,8 @@ fn explained(explain: &Explain, why: &Left) -> LogicalPlan {
 struct Answer {
     asked: Asked,
     planned: Arc<Planned>,
+    /// DataFusion's own plan of it.
+    instead: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
 }
 
@@ -245,7 +254,8 @@ impl TableProvider for Answer {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let planned = Some(Arc::clone(&self.planned));
         let schema = Arc::clone(&self.schema);
-        let whole = WcolExec::new(self.asked.clone(), planned, Memory::OfPool, schema);
+        let instead = Arc::clone(&self.instead);
+        let whole = WcolExec::new(self.asked.clone(), planned, For::Part { instead }, schema);
         match projection {
             None => Ok(Arc::new(whole)),
             Some(_) => internal_err!("a part of WCOL's is read whole"),

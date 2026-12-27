@@ -65,18 +65,21 @@ faster" is against the better of DataFusion with its filters pushed down and wit
   `wcol`'s feature `zstd`, and gzip with `gzip`. DataFusion reads both, so without the features these
   files are just no faster.
 - **It is decided as a query is planned.** `EXPLAIN` shows WCOL's part as `WcolExec`, with its SQL,
-  and `EXPLAIN VERBOSE` says why there is none. Once WCOL runs a query, an error of its is the
-  query's.
+  and `EXPLAIN VERBOSE` says why there is none.
+- **What WCOL refuses as it runs, DataFusion does.** No plan can tell how long a text is, or how much
+  memory is left. WCOL refuses a query if the keys of a group are together longer than 64 KiB, if a row
+  of the first rows by an order is, with what it is ordered by, or if it needs more memory than it is
+  given. Then DataFusion's own plan of the part runs, from the start, and `EXPLAIN ANALYZE` says so
+  with WCOL's reason, as `wcol_refused`. The query takes the time of both, so leave a `GROUP BY` of
+  whole documents to a session without WCOL. Any other error of WCOL's is the query's, and so is any
+  after its first rows.
 - **A table of more than 100 files stays too.** WCOL has each file open for as long as it reads the
   table, and up to 100 between queries, out of those that your program may have open. macOS lets a
   program have 256 unless told otherwise.
 - **Which rows are given may differ** from DataFusion's among those that tie at a `LIMIT`.
-- **Long text may fail,** where DataFusion answers. It is an error if the keys of a group are together
-  longer than 64 KiB, or if a row of the first rows by an order is, with what it is ordered by. No
-  plan can tell: leave such queries, as a `GROUP BY` of whole documents, to a session without WCOL.
 - **Memory is the session's pool's:** half of it at most, taken when the query starts. If the pool has
-  less left, WCOL asks for half as much until it is given it, and plans the query again for that. It
-  fails if there is not 64 MiB, and a pool under 128 MiB is DataFusion's alone. Without a limit on the
+  less left, WCOL asks for half as much until it is given it, and plans the query again for that. With
+  less than 64 MiB left it refuses the query, and a pool under 128 MiB is DataFusion's alone. Without a limit on the
   pool, it is up to half of the machine's.
 - **It writes to temporary files** past that, in the system's folder for them (`TMPDIR`). The folders
   and the limit of the session's disk manager are not WCOL's, so set `TMPDIR` too if you chose a

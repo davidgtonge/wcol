@@ -3,8 +3,8 @@
 //! `s3://lake/db/T/`, and holds table `db.T`, whose metadata is `metadata/v1.metadata.json`.
 //! The catalog is at `/catalog`, its token `a-test-token`, and any key signs.
 
-#[path = "../tests/common/mod.rs"]
-mod common;
+#[path = "../../wcol-lake/tests/warehouse/server.rs"]
+mod server;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,17 +27,17 @@ fn main() -> io::Result<()> {
         let name = table.strip_prefix("s3://lake/db/")?;
         Some((format!("db/tables/{name}"), path.clone()))
     });
-    let lake = common::Lake {
+    let lake = server::Served {
         tables: Mutex::new(tables.collect()),
         objects,
         latency: Duration::from_secs_f64(number(latency)? / 1000.0),
         // A chunk is a sixteenth of a MiB.
         per_chunk: Duration::from_secs_f64(1.0 / 16.0 / number(speed)?),
-        ..common::Lake::default()
+        ..server::Served::default()
     };
     println!(
         "{}",
-        common::serve(Arc::new(lake), &format!("127.0.0.1:{port}"))?
+        server::serve(Arc::new(lake), &format!("127.0.0.1:{port}"))?
     );
     loop {
         thread::park();

@@ -12,17 +12,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_lake::catalog::CONNECTIONS;
 use wcol_plan::plan::iceberg_table::tables_named;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::concurrent;
+use wcol_request::stop::{Stop, Watch};
 
 use crate::engine::Engine;
-use crate::lake::Lake;
-use crate::stop::{Stop, Watch};
+use crate::remote::Remote;
 use crate::tables::{Table, Version};
 
 /// Tables asked after at once.
-pub const AT_ONCE: usize = 8;
+const AT_ONCE: usize = CONNECTIONS;
 /// The most tables learned.
 const LEARNED: usize = 1000;
 /// How long a table is asked after that no query names.
@@ -161,9 +162,9 @@ impl Versions {
         Next::Refresh(Arc::clone(known))
     }
 
-    /// Open the connections to `lake`'s store ahead of the queries; whether it is known yet where to.
+    /// Open the connections to the lake's store ahead of the queries; whether it is known yet where to.
     /// Where that fails, they open their own.
-    pub fn connect(&self, lake: &Lake) -> bool {
+    pub fn connect(&self, remote: &Remote) -> bool {
         let snapshot = |known: &Arc<Known>| match known.lock().found.version() {
             Some(Named(Version::Snapshot(snapshot), _)) => Some(snapshot.clone()),
             _ => None,
@@ -171,7 +172,7 @@ impl Versions {
         let Some(snapshot) = self.known().iter().find_map(snapshot) else {
             return false;
         };
-        let _ = lake.connect(&snapshot);
+        let _ = remote.connect(&snapshot);
         true
     }
 
@@ -399,10 +400,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use wcol_data::error::{ErrorClass, WcolError};
+    use wcol_lake::Snapshot;
     use wcol_plan::plan::job::IcebergName;
 
     use super::{Found, Known, Named, Next, Table, Version, Versions, AT_ONCE};
-    use crate::tables::Snapshot;
 
     const EVERY: Duration = Duration::from_secs(5);
 

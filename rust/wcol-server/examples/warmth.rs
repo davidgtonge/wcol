@@ -13,14 +13,15 @@ use std::os::fd::AsRawFd;
 use std::time::Instant;
 
 use serde_json::{json, Value};
+use wcol_cache::Blocks;
+use wcol_data::stop::Until;
 use wcol_host::file_at::temp_file;
+use wcol_lake::catalog::{self, Catalog, Rest};
+use wcol_lake::Lake;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::s3::{Config, Credentials, S3};
-use wcol_remote::stop::Until;
-use wcol_server::blocks::Blocks;
-use wcol_server::catalog::{self, Catalog, Rest};
 use wcol_server::engine::{Engine, Limits};
-use wcol_server::lake::{Lake, S3_REQUESTS};
+use wcol_server::remote::{CacheFile, Remote, STORE_REQUESTS};
 use wcol_server::tables::Table;
 
 const WORKERS: usize = 4;
@@ -46,8 +47,8 @@ fn main() {
                 times[at].push(started.elapsed().as_secs_f64() * 1000.0);
             };
             run(&engine, 0);
-            cold_mib = engine.lake.as_ref().expect("its lake").s3.usage().bytes as f64
-                / f64::from(1 << 20);
+            cold_mib =
+                engine.lake().expect("its lake").s3.usage().bytes as f64 / f64::from(1 << 20);
 
             let (engine, file) = open(address);
             // What it reads is in the metadata and footers.
@@ -101,7 +102,8 @@ fn ask(engine: &Engine, sql: &str) -> Value {
 /// A lake that has kept nothing, and the file of its blocks.
 fn open(address: &str) -> (Engine, File) {
     let file = temp_file().expect("a file for the cache");
-    let blocks = Blocks::new(file.try_clone().expect("its handle"), CACHE).expect("a cache");
+    let blocks =
+        Blocks::new(CacheFile(file.try_clone().expect("its handle")), CACHE).expect("a cache");
     let catalog = Catalog::Rest(Rest::new(catalog::Config {
         uri: format!("http://{address}/catalog"),
         warehouse: None,
@@ -120,8 +122,9 @@ fn open(address: &str) -> (Engine, File) {
             .into(),
         ),
     };
-    let lake = Lake::new(catalog, S3::new(config, S3_REQUESTS), blocks);
-    (Engine { lake: Some(lake) }, file)
+    let lake = Lake::new(catalog, S3::new(config, STORE_REQUESTS));
+    let remote = Some(Remote::new(Some(lake), blocks));
+    (Engine { remote }, file)
 }
 
 /// Write `file` to disk and drop it from the page cache; the pages still there.

@@ -6,8 +6,8 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use wcol::native_job::TooLarge;
-use wcol_data::error::{ErrorClass, WcolError};
+use wcol_data::error::{ErrorClass, TooLarge, WcolError};
+use wcol_http::Body;
 
 /// The answers of the largest size that there is room for.
 pub const LARGEST: u64 = 4;
@@ -30,7 +30,7 @@ pub struct Share {
 }
 
 /// What is said of [`NoRoom::Now`].
-pub const NO_ROOM: &str = "no room for the answer: others are still being sent";
+const NO_ROOM: &str = "no room for the answer: others are still being sent";
 
 /// Why an answer is not held.
 #[derive(Debug, PartialEq, Eq)]
@@ -65,6 +65,11 @@ impl Room {
             freed: Condvar::new(),
             most,
         }
+    }
+
+    /// The bytes that there are in all.
+    pub fn size(&self) -> u64 {
+        self.most.saturating_mul(LARGEST)
     }
 
     /// An answer's share, of nothing yet.
@@ -106,6 +111,23 @@ impl Drop for Share {
         *self.room.lock() += taken(self.bytes);
         self.room.freed.notify_all();
     }
+}
+
+/// `body`, whose room is `share`'s until it is sent.
+pub fn held(body: Body, share: Share) -> Body {
+    struct Held {
+        body: Body,
+        _share: Share,
+    }
+    impl AsRef<str> for Held {
+        fn as_ref(&self) -> &str {
+            (*self.body).as_ref()
+        }
+    }
+    Box::new(Held {
+        body,
+        _share: share,
+    })
 }
 
 #[cfg(test)]

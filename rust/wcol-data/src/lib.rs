@@ -1,6 +1,7 @@
 //! Canonical WCOL data: batches and their column views, dictionaries, the selection mask's
 //! layout, the column catalog, and the wire they travel on (WCS1 frames, row-frame and
-//! dictionary-frame payloads, row egress and ingress).
+//! dictionary-frame payloads, row egress and ingress). And what every crate says of work over it: why
+//! it failed ([`error`]) and how long it is wanted ([`stop`]).
 
 #![deny(unused, dead_code)]
 #![forbid(unsafe_code)]
@@ -15,6 +16,7 @@ pub mod float_key;
 pub mod mask;
 pub mod number;
 mod projection;
+pub mod stop;
 pub mod wcs;
 pub mod wcs_frame;
 mod wcs_projection;

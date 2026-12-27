@@ -83,6 +83,8 @@ pub(crate) fn after(r: &Reducer, before: Before) {
         rows_wait(&r.phase) || !c.decoded.waiting(),
         "decoded rows left unapplied"
     );
+    let spilling = matches!(r.phase, Phase::Spilling { .. });
+    assert_eq!(c.resident.order.is_none(), spilling, "whose is the order");
     assert_eq!(counted(c), before.counted, "bytes counted, not granted");
     let table = r.stats().table.total().allocated;
     assert!(table <= c.resident.held as u64, "the table past its bytes");

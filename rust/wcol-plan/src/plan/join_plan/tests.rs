@@ -220,7 +220,7 @@ fn the_side_that_sends_fewer_bytes_builds() {
     let exec = plan(sql, tiny(), CrossSlot::Thread).unwrap();
     let (_, program) = joins(&exec)[0];
     let width = tiny().leaves.len() as u32;
-    let [build, probe] = &program.sides;
+    let Sides { build, probe } = &program.sides;
     assert_eq!(build.len(), 1, "the build side sends its key alone");
     assert!(build[0].to >= width, "b's columns follow a's");
     assert_eq!(probe.len(), 4);
@@ -328,7 +328,7 @@ fn a_join_that_keeps_left_rows_builds_its_right_side() {
         };
         let (_, program) = joins(&exec)[0];
         assert_eq!(program.kind, kind, "{sql}");
-        let [build, probe] = &program.sides;
+        let Sides { build, probe } = &program.sides;
         assert!(build.iter().all(|column| column.to >= width), "{sql}");
         assert!(probe.iter().all(|column| column.to < width), "{sql}");
         let residual: Vec<u32> = program
@@ -458,5 +458,4 @@ fn a_join_builds_its_smaller_side_where_its_kind_lets_it() {
         assert_eq!(Roles::of(kind, [5, 10]), roles(1, 0));
         assert_eq!(Roles::of(kind, [10, 5]), roles(1, 0));
     }
-    assert_eq!(roles(1, 0).each(), [1, 0]);
 }

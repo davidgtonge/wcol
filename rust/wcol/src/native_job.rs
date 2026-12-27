@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{TooLarge, WcolError, WcolResult};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
@@ -212,18 +212,6 @@ fn table_graph(exec: &ExecutionPlan) -> Option<&ExecutionGraph> {
     match exec {
         ExecutionPlan::Graph(graph) if graph.root_output == RootOutputKind::Parquet => Some(graph),
         ExecutionPlan::Graph(_) | ExecutionPlan::Footer(_) => None,
-    }
-}
-
-/// Rows, or their JSON, that are no answer, as they are of more bytes than this. It is no error of a
-/// run's, so that whoever set the limit can tell it from those.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TooLarge(pub u64);
-
-impl From<TooLarge> for WcolError {
-    fn from(TooLarge(most): TooLarge) -> Self {
-        let why = format!("the answer is over the limit of {most} bytes");
-        Self::new(ErrorClass::Refused, why)
     }
 }
 

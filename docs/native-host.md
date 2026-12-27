@@ -487,7 +487,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 
   Without a file elsewhere the command makes no client, reads no setting and starts no thread
   for them. Every read of a file asks for the version that its footer came from, and a file with
-  neither an ETag nor a time is refused, as nothing could tell that it changed.
+  neither a strong ETag nor a time is refused, as nothing could tell that it changed. Where it has
+  both an ETag and a time, both must stay the same.
 
   Now and then one answer comes at a trickle, or stops in the middle, while the others come at full
   speed, and the query waits for it. The client drops such an answer and asks for the bytes that
@@ -516,7 +517,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     the target (`.<name>.wcol-<pid>`, `Unfinished`). Only a whole export gets its target's name:
     a folder by a rename, a file by a hard link, which fails on a name taken. A failure removes
     the hidden folder, and so do `--timeout`, Ctrl-C, SIGTERM and SIGHUP in the command, but for one that it
-    was started to ignore, as SIGHUP under `nohup`. SIGKILL and a power cut leave the folder.
+    was started to ignore, as SIGHUP under `nohup`. SIGKILL and a power cut leave the folder. A
+    later run with the same process id, as in a container, keeps it and adds a number to its own
+    (`-1`), up to ten: past that the export is refused, so that they do not fill the disk unsaid.
     Nothing is synced, so a power cut soon after may still lose a finished export.
   - **A folder's files** are `part-00000.parquet` on, in the order of a sorted export's rows, or
     in a folder for each `partitionBy` value (`export/split.rs`). It has no manifest: once it has

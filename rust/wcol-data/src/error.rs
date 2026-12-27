@@ -115,6 +115,18 @@ impl From<String> for WcolError {
     }
 }
 
+/// Rows, or their JSON, that are no answer, as they are of more bytes than this. It is no error of a
+/// run's, so that whoever set the limit can tell it from those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge(pub u64);
+
+impl From<TooLarge> for WcolError {
+    fn from(TooLarge(most): TooLarge) -> Self {
+        let why = format!("the answer is over the limit of {most} bytes");
+        Self::new(ErrorClass::Refused, why)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

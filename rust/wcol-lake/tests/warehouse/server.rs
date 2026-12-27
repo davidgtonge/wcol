@@ -1,4 +1,4 @@
-//! A catalog and an S3 of files on disk, in this process, for tests and `examples/fake_lake.rs`.
+//! A catalog and an S3 of files on disk, in this process.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -15,7 +15,7 @@ const CHUNK: usize = 64 << 10;
 
 /// What it serves, and how fast.
 #[derive(Default)]
-pub struct Lake {
+pub struct Served {
     /// Files by their `s3://` paths.
     pub objects: BTreeMap<String, PathBuf>,
     /// Each table's metadata file, by its path in the catalog: `db/tables/events`.
@@ -36,7 +36,7 @@ pub struct Lake {
     pub read_only: bool,
 }
 
-pub fn serve(lake: Arc<Lake>, on: &str) -> io::Result<SocketAddr> {
+pub fn serve(lake: Arc<Served>, on: &str) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind(on)?;
     let address = listener.local_addr()?;
     thread::spawn(move || {
@@ -56,7 +56,7 @@ struct Request {
     headers: BTreeMap<String, String>,
 }
 
-fn connection(lake: &Lake, mut stream: TcpStream) -> io::Result<()> {
+fn connection(lake: &Served, mut stream: TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     while let Some(request) = request(&mut reader)? {
@@ -102,7 +102,7 @@ fn answer(stream: &mut TcpStream, status: u16, extra: &str, length: u64) -> io::
     )
 }
 
-fn catalog(lake: &Lake, path: &str, request: &Request, to: &mut TcpStream) -> io::Result<()> {
+fn catalog(lake: &Served, path: &str, request: &Request, to: &mut TcpStream) -> io::Result<()> {
     let path = path.split('?').next().unwrap_or_default();
     let (status, body) = if request.headers.get("authorization") != Some(&format!("Bearer {TOKEN}"))
     {
@@ -138,7 +138,7 @@ fn decoded(path: &str) -> String {
 }
 
 fn write(
-    lake: &Lake,
+    lake: &Served,
     request: &Request,
     from: &mut impl Read,
     to: &mut TcpStream,
@@ -156,7 +156,7 @@ fn write(
     answer(to, 200, "", 0)
 }
 
-fn object(lake: &Lake, request: &Request, to: &mut TcpStream) -> io::Result<()> {
+fn object(lake: &Served, request: &Request, to: &mut TcpStream) -> io::Result<()> {
     thread::sleep(lake.latency);
     let signed = |name: &str| {
         request

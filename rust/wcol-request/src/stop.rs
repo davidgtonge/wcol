@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_remote::stop::{Switch, Until, LOOK};
+use wcol_data::stop::{Switch, Until, LOOK};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
@@ -142,7 +142,7 @@ mod tests {
     use std::time::Duration;
 
     use wcol_data::error::WcolResult;
-    use wcol_remote::stop::Until;
+    use wcol_data::stop::Until;
 
     use super::{Stop, Watch, Why};
 

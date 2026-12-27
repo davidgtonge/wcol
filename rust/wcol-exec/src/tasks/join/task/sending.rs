@@ -8,7 +8,7 @@ use wcol_data::mask::{is_set, words_for};
 use wcol_data::{emptied_views, OwnedWcolBatch, WcolColumn};
 
 use crate::kernels::compute::Computing;
-use crate::tasks::join::program::JoinKind;
+use crate::tasks::join::program::{JoinKind, Sides};
 use crate::tasks::output::{
     compute_and_filter, with_computed, with_computed_again, Output, TaskFilter, Written,
 };
@@ -35,10 +35,10 @@ struct Joined {
 /// Joined rows that are pairs of equal keys, to sift by the join's `kind` and its residual.
 pub(super) struct Sift<'a> {
     pub(super) kind: JoinKind,
-    /// Each joined row's probe row and build row.
-    pub(super) pairs: [&'a [usize]; 2],
-    /// Which rows of the probe batch and of the table a pair has matched.
-    pub(super) matched: [&'a mut [bool]; 2],
+    /// Each joined row's row of the table and of the probe batch.
+    pub(super) pairs: Sides<&'a [usize]>,
+    /// Which rows of the table and of the probe batch a pair has matched.
+    pub(super) matched: Sides<&'a mut [bool]>,
 }
 
 impl Sending {
@@ -147,24 +147,24 @@ impl Sift<'_> {
     fn kept(self, passed: Option<&[u32]>) -> Option<Vec<u32>> {
         let Self {
             kind,
-            pairs: [probe, build],
-            matched: [matched, build_matched],
+            pairs,
+            matched,
         } = self;
         if kind == JoinKind::Inner && passed.is_none() {
             return None;
         }
-        let mut kept = vec![0u32; words_for(probe.len())];
-        for (pair, (&row, &build)) in probe.iter().zip(build).enumerate() {
+        let mut kept = vec![0u32; words_for(pairs.probe.len())];
+        for (pair, (&probe, &build)) in pairs.probe.iter().zip(pairs.build).enumerate() {
             if passed.is_some_and(|passed| !is_set(passed, pair)) {
                 continue;
             }
             let keep = match kind {
                 JoinKind::Inner | JoinKind::Left | JoinKind::Full => true,
-                JoinKind::Semi => !matched[row],
+                JoinKind::Semi => !matched.probe[probe],
                 JoinKind::Anti => false,
             };
-            matched[row] = true;
-            build_matched[build] = true;
+            matched.probe[probe] = true;
+            matched.build[build] = true;
             if keep {
                 kept[pair / 32] |= 1 << (pair % 32);
             }

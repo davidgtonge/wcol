@@ -14,7 +14,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::export::{Options, Target};
-use crate::query::is_elsewhere;
+use crate::open_file::is_elsewhere;
 use wcol_host::usable_memory::{budget_of, usable_memory};
 
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
@@ -280,7 +280,16 @@ pub fn parse_source(source: &OsStr) -> Result<(String, Vec<PathBuf>), String> {
     let name = name.filter(|name| !name.is_empty() && !name.contains("://"));
     let files = parts.next().map(|files| cut(files, usize::MAX, ','));
     let files: Vec<PathBuf> = files.into_iter().flatten().map(PathBuf::from).collect();
+    // The rest of a signature, which would be told as the name of a file that is not here.
+    let is_cut = |pair: &[PathBuf]| {
+        is_elsewhere(&pair[0])
+            && pair[0].as_os_str().as_encoded_bytes().contains(&b'?')
+            && !is_elsewhere(&pair[1])
+    };
     match name {
+        Some(name) if files.windows(2).any(is_cut) => Err(format!(
+            "--source {name}: write a comma in a URL as %2C, and give files on this machine first"
+        )),
         Some(name) if !files.is_empty() && files.iter().all(|file| *file != *"") => {
             Ok((name.into(), files))
         }
@@ -360,6 +369,22 @@ mod tests {
         };
         assert_eq!(takes(&said).unwrap(), taken);
         assert!(said.uncut());
+    }
+
+    #[test]
+    fn the_rest_of_a_cut_url_is_not_told() {
+        let source = |files: &str| parse_source(OsStr::new(&format!("t={files}")));
+        let cut = source("https://a.b/c.parquet?signature=d,hush").unwrap_err();
+        assert!(cut.starts_with("--source t: write a comma"), "{cut}");
+        assert!(!cut.contains("hush") && !cut.contains("a.b"), "{cut}");
+        let whole = [
+            "https://a.b/c.parquet?signature=d%2Ce",
+            "here.parquet,https://a.b/c.parquet?d,https://a.b/e.parquet",
+            "https://a.b/c.parquet,here.parquet",
+        ];
+        for files in whole {
+            assert!(source(files).is_ok(), "{files}");
+        }
     }
 
     #[test]

@@ -4,14 +4,16 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use ureq::{Agent, AgentBuilder};
+use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 use wcol_plan::plan::job::IcebergName;
-use wcol_remote::stop::Until;
+use wcol_remote::aws::Api;
+use wcol_remote::s3;
+use wcol_remote::service::Services;
 
-use crate::aws::Api;
-use crate::versions::AT_ONCE;
-
+/// Connections kept open between requests: for as many tables asked after at once.
+pub const CONNECTIONS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Config {
@@ -24,7 +26,7 @@ pub struct Config {
 pub enum Catalog {
     Rest(Rest),
     /// Whose tables Athena reads.
-    Glue(Api),
+    Glue(Glue),
 }
 
 impl Catalog {
@@ -32,16 +34,31 @@ impl Catalog {
     pub fn metadata_location(&self, table: &IcebergName, until: &Until) -> WcolResult<String> {
         match self {
             Self::Rest(rest) => rest.metadata_location(table),
-            Self::Glue(glue) => {
-                let (database, name) = (table.namespace.join("."), &table.table);
-                let asked = json!({ "DatabaseName": database, "Name": name });
-                let answer = glue.ask("GetTable", &asked, until)?;
-                glue_location(&answer["Table"]).map_err(|why| {
-                    let why = format!("table {database}.{name} {why}");
-                    WcolError::new(ErrorClass::Refused, why)
-                })
-            }
+            Self::Glue(glue) => glue.metadata_location(table, until),
         }
+    }
+}
+
+/// AWS Glue.
+pub struct Glue(Api);
+
+impl Glue {
+    /// The Glue of `config`. An error if it has no `database`, so that a wrong role, region or name
+    /// shows before a query comes.
+    pub fn with(config: s3::Config, database: &str) -> WcolResult<Self> {
+        let api = Api::new(config, "AWSGlue")?;
+        api.ask("GetDatabase", &json!({ "Name": database }), &Until::Never)?;
+        Ok(Self(api))
+    }
+
+    fn metadata_location(&self, table: &IcebergName, until: &Until) -> WcolResult<String> {
+        let (database, name) = (table.namespace.join("."), &table.table);
+        let asked = json!({ "DatabaseName": database, "Name": name });
+        let answer = self.0.ask("GetTable", &asked, until)?;
+        glue_location(&answer["Table"]).map_err(|why| {
+            let why = format!("table {database}.{name} {why}");
+            WcolError::new(ErrorClass::Refused, why)
+        })
     }
 }
 
@@ -64,7 +81,7 @@ fn glue_location(table: &Value) -> Result<String, &'static str> {
 
 /// A catalog of the Iceberg REST protocol.
 pub struct Rest {
-    agent: Agent,
+    services: Services,
     config: Config,
     /// What it has its tables' paths start with, `""` or ending in `/`, once it has said.
     prefix: OnceLock<String>,
@@ -73,14 +90,8 @@ pub struct Rest {
 impl Rest {
     pub fn new(mut config: Config) -> Self {
         config.uri.truncate(config.uri.trim_end_matches('/').len());
-        // A redirect would take the token elsewhere.
-        let agent = AgentBuilder::new()
-            .timeout(TIMEOUT)
-            .redirects(0)
-            .max_idle_connections_per_host(AT_ONCE)
-            .build();
         Self {
-            agent,
+            services: Services::new(TIMEOUT, CONNECTIONS),
             config,
             prefix: OnceLock::new(),
         }
@@ -120,40 +131,33 @@ impl Rest {
     }
 
     fn json(&self, path: &str, query: &[(&str, &str)], what: &str) -> WcolResult<Value> {
-        let mut request = self.agent.get(&format!("{}/v1/{path}", self.config.uri));
-        for (name, value) in query {
-            request = request.query(name, value);
-        }
-        if let Some(token) = &self.config.token {
-            request = request.set("authorization", &format!("Bearer {token}"));
-        }
         let failed = |class, why: String| {
             let why = format!("the Iceberg catalog, asked for {what}: {why}");
             WcolError::new(class, why)
         };
-        match request.call() {
-            Ok(response) if response.status() == 200 => {
-                serde_json::from_reader(response.into_reader())
-                    .map_err(|err| failed(ErrorClass::Retryable, err.to_string()))
-            }
-            Ok(response) | Err(ureq::Error::Status(_, response)) => {
-                let status = response.status();
-                let class = match status >= 500 || status == 429 {
-                    true => ErrorClass::Retryable,
-                    false => ErrorClass::BadInput,
-                };
-                Err(failed(class, format!("it answered {status}")))
-            }
-            Err(ureq::Error::Transport(err)) => {
-                Err(failed(ErrorClass::Retryable, err.kind().to_string()))
-            }
+        let url = Url::parse_with_params(&format!("{}/v1/{path}", self.config.uri), query)
+            .map_err(|err| failed(ErrorClass::BadInput, format!("its URI is not one: {err}")))?;
+        let token = (self.config.token.as_ref()).map(|token| format!("Bearer {token}"));
+        let headers: Vec<_> = (token.iter())
+            .map(|token| ("authorization", token.as_str()))
+            .collect();
+        let answer = self.services.ask("GET", url.as_str(), &headers, "");
+        let (status, text) = answer.map_err(|why| failed(why.class(), why.to_string()))?;
+        if status == 200 {
+            return serde_json::from_str(&text)
+                .map_err(|err| failed(ErrorClass::Retryable, err.to_string()));
         }
+        let class = match status >= 500 || status == 429 {
+            true => ErrorClass::Retryable,
+            false => ErrorClass::BadInput,
+        };
+        Err(failed(class, format!("it answered {status}")))
     }
 }
 
 /// `text` as one part of a path.
 fn encoded(text: &str) -> String {
-    wcol_remote::s3::encoded(text).replace('/', "%2F")
+    s3::encoded(text).replace('/', "%2F")
 }
 
 #[cfg(test)]

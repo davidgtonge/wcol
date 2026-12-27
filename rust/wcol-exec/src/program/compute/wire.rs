@@ -54,17 +54,24 @@ const MATH_FNS: [MathFn; 5] = [
     MathFn::Log10,
     MathFn::Exp,
 ];
-const CASTS: [CastTo; 10] = [
-    CastTo::Int32,
-    CastTo::Int64,
-    CastTo::Float,
-    CastTo::Date(TimeUnit::Seconds),
-    CastTo::Date(TimeUnit::Millis),
-    CastTo::Date(TimeUnit::Micros),
-    CastTo::Date(TimeUnit::Nanos),
-    CastTo::TryInt32,
-    CastTo::TryInt64,
-    CastTo::TryFloat,
+/// What a [`CAST`] writes: a number's type, or the day of a TIMESTAMP.
+#[derive(Clone, Copy)]
+enum Cast {
+    To(CastTo),
+    Day(TimeUnit),
+}
+
+const CASTS: [Cast; 10] = [
+    Cast::To(CastTo::Int32),
+    Cast::To(CastTo::Int64),
+    Cast::To(CastTo::Float),
+    Cast::Day(TimeUnit::Seconds),
+    Cast::Day(TimeUnit::Millis),
+    Cast::Day(TimeUnit::Micros),
+    Cast::Day(TimeUnit::Nanos),
+    Cast::To(CastTo::TryInt32),
+    Cast::To(CastTo::TryInt64),
+    Cast::To(CastTo::TryFloat),
 ];
 const FIELDS: [DateField; 12] = [
     DateField::Year,
@@ -124,9 +131,87 @@ fn push_type(out: &mut Vec<u8>, ty: Type) {
     });
 }
 
-/// The place of `value` in `all`, which has each value of its type.
-fn push_tag<T: PartialEq>(out: &mut Vec<u8>, all: &[T], value: T) {
-    out.push(all.iter().position(|at| *at == value).unwrap_or(0) as u8);
+// Each value's place in the table above that it is read from.
+
+fn arith_tag(op: ArithOp) -> u8 {
+    match op {
+        ArithOp::Add => 0,
+        ArithOp::Sub => 1,
+        ArithOp::Mul => 2,
+        ArithOp::Div => 3,
+        ArithOp::Rem => 4,
+        ArithOp::Pow => 5,
+    }
+}
+
+fn math_tag(f: MathFn) -> u8 {
+    match f {
+        MathFn::Floor => 0,
+        MathFn::Sqrt => 1,
+        MathFn::Ln => 2,
+        MathFn::Log10 => 3,
+        MathFn::Exp => 4,
+    }
+}
+
+fn cast_tag(cast: Cast) -> u8 {
+    match cast {
+        Cast::To(CastTo::Int32) => 0,
+        Cast::To(CastTo::Int64) => 1,
+        Cast::To(CastTo::Float) => 2,
+        Cast::Day(unit) => 3 + unit_tag(unit),
+        Cast::To(CastTo::TryInt32) => 7,
+        Cast::To(CastTo::TryInt64) => 8,
+        Cast::To(CastTo::TryFloat) => 9,
+    }
+}
+
+fn field_tag(field: DateField) -> u8 {
+    match field {
+        DateField::Year => 0,
+        DateField::Month => 1,
+        DateField::Day => 2,
+        DateField::Hour => 3,
+        DateField::Minute => 4,
+        DateField::Second => 5,
+        DateField::Week => 6,
+        DateField::Quarter => 7,
+        DateField::DayOfWeek => 8,
+        DateField::IsoDayOfWeek => 9,
+        DateField::DayOfYear => 10,
+        DateField::Millisecond => 11,
+    }
+}
+
+fn matches_tag(matches: Matches) -> u8 {
+    match matches {
+        Matches::First => 0,
+        Matches::All => 1,
+    }
+}
+
+fn ends_tag(ends: Ends) -> u8 {
+    match ends {
+        Ends::Both => 0,
+        Ends::Start => 1,
+        Ends::End => 2,
+    }
+}
+
+fn ticks_tag(ticks: Ticks) -> u8 {
+    match ticks {
+        Ticks::Days => 0,
+        Ticks::Of(unit) => 1 + unit_tag(unit),
+    }
+}
+
+fn unit_tag(unit: TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Seconds => 0,
+        TimeUnit::Millis => 1,
+        TimeUnit::Micros => 2,
+        TimeUnit::Nanos => 3,
+    }
 }
 
 fn push_option(out: &mut Vec<u8>, value: Option<u32>) {
@@ -165,7 +250,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             of,
         } => {
             out.push(ARITH);
-            out.push(op as u8);
+            out.push(arith_tag(op));
             push_var(out, u64::from(left));
             push_var(out, u64::from(right));
             push_type(out, of);
@@ -173,12 +258,17 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::Cast { column, to } => {
             out.push(CAST);
             push_var(out, u64::from(column));
-            push_tag(out, &CASTS, to);
+            out.push(cast_tag(Cast::To(to)));
+        }
+        &ColumnExpr::Day { column, unit } => {
+            out.push(CAST);
+            push_var(out, u64::from(column));
+            out.push(cast_tag(Cast::Day(unit)));
         }
         &ColumnExpr::Math { column, f } => {
             out.push(MATH);
             push_var(out, u64::from(column));
-            out.push(f as u8);
+            out.push(math_tag(f));
         }
         &ColumnExpr::Round { column, places } => {
             out.push(ROUND);
@@ -208,8 +298,8 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             let trunc = matches!(computed.expr, ColumnExpr::DateTrunc { .. });
             out.push(if trunc { DATE_TRUNC } else { DATE_PART });
             push_var(out, u64::from(column));
-            out.push(field as u8);
-            push_tag(out, &TICKS, ticks);
+            out.push(field_tag(field));
+            out.push(ticks_tag(ticks));
         }
         &ColumnExpr::DateSub {
             field,
@@ -218,11 +308,11 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             ticks,
         } => {
             out.push(DATE_SUB);
-            out.push(field as u8);
+            out.push(field_tag(field));
             push_var(out, u64::from(from));
             push_var(out, u64::from(to));
             for ticks in ticks {
-                push_tag(out, &TICKS, ticks);
+                out.push(ticks_tag(ticks));
             }
         }
         &ColumnExpr::AddInterval {
@@ -234,8 +324,8 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         } => {
             out.push(ADD_INTERVAL);
             push_var(out, u64::from(column));
-            push_tag(out, &TICKS, ticks);
-            push_tag(out, &UNITS, unit);
+            out.push(ticks_tag(ticks));
+            out.push(unit_tag(unit));
             push_var_signed(out, i64::from(months));
             push_var_signed(out, add);
         }
@@ -246,7 +336,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         } => {
             out.push(STRFTIME);
             push_var(out, u64::from(*column));
-            push_tag(out, &TICKS, *ticks);
+            out.push(ticks_tag(*ticks));
             push_str(out, format);
         }
         &ColumnExpr::ByteLength { text } => {
@@ -275,7 +365,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                     matches,
                 } => {
                     out.push(REGEXP_REPLACE);
-                    out.push(*matches as u8);
+                    out.push(matches_tag(*matches));
                     push_str(out, pattern);
                     push_str(out, replacement);
                 }
@@ -283,7 +373,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                 TextMap::Upper => out.push(UPPER),
                 TextMap::Trim { ends, of } => {
                     out.push(TRIM);
-                    out.push(*ends as u8);
+                    out.push(ends_tag(*ends));
                     push_str(out, of);
                 }
                 TextMap::Replace { from, to } => {
@@ -350,10 +440,13 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
             right: cur.var_u32()?,
             of: read_type(cur)?,
         },
-        CAST => ColumnExpr::Cast {
-            column: cur.var_u32()?,
-            to: cur.tag(&CASTS, "cast")?,
-        },
+        CAST => {
+            let column = cur.var_u32()?;
+            match cur.tag(&CASTS, "cast")? {
+                Cast::To(to) => ColumnExpr::Cast { column, to },
+                Cast::Day(unit) => ColumnExpr::Day { column, unit },
+            }
+        }
         MATH => ColumnExpr::Math {
             column: cur.var_u32()?,
             f: cur.tag(&MATH_FNS, "math function")?,
@@ -476,4 +569,26 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
         tag => return unknown("computed column", tag),
     };
     Ok(Computed { id, expr })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A value is written as the place it is read from.
+    #[test]
+    fn each_tag_is_its_values_place_in_its_table() {
+        fn places<T: Copy>(all: &[T], tag: fn(T) -> u8) {
+            let tags: Vec<u8> = all.iter().map(|&value| tag(value)).collect();
+            assert_eq!(tags, (0..all.len() as u8).collect::<Vec<_>>());
+        }
+        places(&ARITH_OPS, arith_tag);
+        places(&MATH_FNS, math_tag);
+        places(&CASTS, cast_tag);
+        places(&FIELDS, field_tag);
+        places(&MATCHES, matches_tag);
+        places(&ENDS, ends_tag);
+        places(&TICKS, ticks_tag);
+        places(&UNITS, unit_tag);
+    }
 }

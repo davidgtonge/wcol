@@ -1076,7 +1076,7 @@ exchanges as for any column. Scan wire version 3.
   over the stored integers knowing how many make a day (`Ticks`): a time field by
   division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
   start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as
-  one (`Columns::print`). `CAST(x AS DATE)` of a TIMESTAMP (`CastTo::Date`) is the days
+  one (`Columns::print`). `CAST(x AS DATE)` of a TIMESTAMP (`ColumnExpr::Day`) is the days
   before its day, which print as a DATE. Plain integers have a minute too, read as seconds:
   `DateTrunc` of seconds, or `MinuteOfHour`. `MOD(a, b)` is `a % b`.
 - A DATE or TIMESTAMP moved by a constant INTERVAL (`ColumnExpr::AddInterval`) is one more

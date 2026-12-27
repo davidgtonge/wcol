@@ -14,6 +14,7 @@ use super::measure::Ended;
 use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
 use super::run::{BadTransition, Idle, Passed, Taken};
+use super::spill::Grown;
 use super::table::Started;
 use super::task::{ended, waiting, Host, Slot, Table};
 use wcol_data::error::WcolResult;
@@ -100,8 +101,8 @@ pub(super) fn run<W: Write>(
                 Passed::Again(again) => task = again,
                 Passed::Parked => break,
                 Passed::End(task) => {
-                    let end = task.end()?;
-                    sched.table.ended(at, end)?;
+                    let (freed, end) = task.end()?;
+                    sched.table.ended(at, freed, end)?;
                     break;
                 }
             }
@@ -200,12 +201,12 @@ impl<W> Host for Sched<'_, W> {
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
-        let grant = self.table.grow(at, plan)?;
-        self.complete(at, Completion::Grown(grant))
+        let answer = Completion::to_growth(self.table.grow(at, plan))?;
+        self.complete(at, answer)
     }
 
-    fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
-        self.table.grown(at)
+    fn grown(&mut self, at: usize, grown: Grown) -> Result<(), BadTransition> {
+        self.table.grown(at, grown)
     }
 
     fn cancelled(&self) -> bool {
@@ -217,6 +218,7 @@ impl<W> Host for Sched<'_, W> {
 mod tests {
     use super::super::claims::Claims;
     use super::super::memory::{Floor, Pool, ScanFloor};
+    use super::super::spill::tests::grown;
     use super::super::tests::{parked, passing};
     use super::*;
 
@@ -247,7 +249,7 @@ mod tests {
         assert!(sched.grow(0, plan(2, 8)).is_some());
         assert!(sched.grow(1, plan(8, 0)).is_none(), "it waits");
         assert!(sched.completions(1).is_empty());
-        sched.grown(0).unwrap();
+        sched.grown(0, grown()).unwrap();
         assert_eq!(sched.completions(1).len(), 1);
     }
 }

@@ -110,8 +110,19 @@ pub(super) enum Completion {
     Spilled { waited: Duration },
     /// The pool's answer to the task's growth.
     Grown(Grant),
-    /// The I/O operation failed.
+    /// The I/O operation failed, or the pool did, a bug, on the task's growth.
     Failed(WcolError),
+}
+
+impl Completion {
+    /// The pool's answer to a task's growth, `None` while it waits. A failure lands as an I/O
+    /// operation's does.
+    pub(super) fn to_growth(answer: WcolResult<Option<Grant>>) -> Option<Self> {
+        match answer {
+            Ok(grant) => grant.map(Self::Grown),
+            Err(error) => Some(Self::Failed(error)),
+        }
+    }
 }
 
 /// Run `io`, reading `sources`: the I/O itself, on whichever thread runs it.
@@ -147,8 +158,6 @@ fn read(sources: &[Source], read: Read) -> Completion {
     };
     match read {
         Ok(()) => Completion::Read { ticket, buf, len },
-        // A file elsewhere names itself, as its host's other errors do.
-        Err(why) if matches!(sources[source], Source::Remote(_)) => Completion::Failed(why),
         Err(why) => Completion::Failed(why.of_source(source as u16)),
     }
 }

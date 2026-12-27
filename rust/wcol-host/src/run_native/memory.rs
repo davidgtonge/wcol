@@ -10,11 +10,11 @@
 //! - **Each task that spills rows is sure of room for a run** ([`Floor::run`]): its neighbours
 //!   would take all there is, and it would spill a slot's rows at a time until the list of its
 //!   runs, which cannot spill, outgrew its floor.
-//! - **A growth's temporary bytes go back once the step that grew returns;** its extra bytes
-//!   stay with the task until it ends.
-//! - **A task's memory is credited only once it is freed:** its floor and grants when it ends,
-//!   but for its output slots, which its consumers may still hold and free only later. Those
-//!   stay counted until the run ends.
+//! - **A growth's temporary bytes go back once the step that grew returns** ([`Grown`]); its
+//!   extra bytes stay with the task until it ends.
+//! - **A task's memory is credited only once it is freed** ([`Freed`]): its floor and grants when
+//!   it ends, but for its output slots, which its consumers may still hold and free only later.
+//!   Those stay counted until the run ends.
 //! - **Scans of a graph of rows alone may take turns:** where their floors would leave less than
 //!   an eighth of the budget to grow in ([`ROW_SCAN_EIGHTHS`]), each is reserved when its scan
 //!   opens ([`Pool::open`]), and a scan there is no room for waits until another ends. Rows have
@@ -32,10 +32,13 @@
 //!   opens ([`size_tables`]): a table grows within it, and grants stay first come, first served
 //!   beneath it. A growth's move is not in the share: the pool keeps room for one move a worker.
 
+use wcol_data::error::WcolResult;
+use wcol_exec::stream_pool::StreamPoolSession;
 use wcol_exec::tasks::reduce::{self, ConfigError, SharedTable};
 use wcol_exec::transport::spill::{Grant, GrowPlan};
 use wcol_plan::plan::physical_plan::ROW_SCAN_EIGHTHS;
 
+use super::spill::Grown;
 use super::NativeError;
 
 /// A task's floor, and the part of it in its output slots.
@@ -200,6 +203,17 @@ pub(super) enum Room {
     Freed,
 }
 
+/// An ended task's memory is free: only dropping its session makes one, so the pool is credited
+/// with it no sooner.
+pub(super) struct Freed(());
+
+impl Freed {
+    pub fn by_dropping(session: StreamPoolSession) -> Self {
+        drop(session);
+        Self(())
+    }
+}
+
 /// The pool, and what each task holds of the budget.
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Pool {
@@ -314,21 +328,30 @@ impl Pool {
     }
 
     /// Answer task `at`'s growth: `None` for a scan's there is no room for, which waits to be one
-    /// of the next [`Self::granted`] or [`Self::refuse_waiting`].
-    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Grant> {
-        let Held { floor, extra, .. } = self.tasks[at];
+    /// of the next [`Self::granted`] or [`Self::refuse_waiting`]. An error for a task whose floor is
+    /// not held, a bug: what it opened in was never reserved.
+    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> WcolResult<Option<Grant>> {
+        let Held {
+            floor,
+            waits,
+            extra,
+            ..
+        } = self.tasks[at];
+        if waits {
+            return Err("a task grows before its floor is held".into());
+        }
         if floor.takes_turns() {
             self.scan_asked = self.scan_asked.max(extra.saturating_add(plan.bytes()));
         }
         if self.grant(at, plan) {
-            return Some(Grant::Granted);
+            return Ok(Some(Grant::Granted));
         }
         if floor.scan.is_some() {
             self.growths.push((at, plan));
-            return None;
+            return Ok(None);
         }
         self.memory.refusals += 1;
-        Some(Grant::Refused)
+        Ok(Some(Grant::Refused))
     }
 
     /// Whether any growth waits for room.
@@ -356,7 +379,6 @@ impl Pool {
     /// back once it has grown (section 6's first policy), beside what is kept from it. What the
     /// pool lacks for a scan, the room for turns lends.
     fn grant(&mut self, at: usize, plan: GrowPlan) -> bool {
-        debug_assert!(!self.tasks[at].waits, "{at} grows before its floor is held");
         let request = plan.bytes();
         let kept = match plan.or_spill_rows {
             true => self.kept_for_scans() + self.kept_for_runs(at),
@@ -413,14 +435,14 @@ impl Pool {
     }
 
     /// Task `at` has grown: its temporary bytes are free again.
-    pub fn grown(&mut self, at: usize) {
+    pub fn grown(&mut self, at: usize, _: Grown) {
         let temporary = std::mem::take(&mut self.tasks[at].temporary);
         self.give_back(temporary);
     }
 
-    /// Task `at` ended, its memory freed but for its output slots: the most it held of the
+    /// Task `at` ended, its memory free but for its output slots: the most it held of the
     /// budget, its floor, its grants and the most temporary bytes at once.
-    pub fn ended(&mut self, at: usize) -> u64 {
+    pub fn ended(&mut self, at: usize, _: Freed) -> u64 {
         let held = std::mem::take(&mut self.tasks[at]);
         let freed = held.floor.bytes - held.floor.outputs;
         self.give_back(held.extra + held.temporary);

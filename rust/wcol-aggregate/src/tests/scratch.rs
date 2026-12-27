@@ -49,12 +49,20 @@ fn scribble(r: &mut Reducer) {
     }
     if !decoded.waiting() {
         // A slice of garbage, every row of it applied.
-        decoded.begin();
-        let (rows, out) = decoded.take(usize::MAX);
-        out.key_offsets.fill(u32::MAX);
-        out.hashes.fill(0xA5A5_A5A5_A5A5_A5A5);
-        out.states.fill(0xA5A5_A5A5_A5A5_A5A5);
-        decoded.applied(rows.len());
+        decoded.begin(usize::MAX).unwrap();
+        let waiting = decoded.next(|_, out| {
+            out.key_offsets.fill(u32::MAX);
+            out.hashes.fill(0xA5A5_A5A5_A5A5_A5A5);
+            out.states.fill(0xA5A5_A5A5_A5A5_A5A5);
+        });
+        let waiting = waiting.unwrap();
+        let rows = waiting.batch(&[], &[]).hashes.len();
+        waiting.applied(rows);
+        decoded.begin(0).unwrap();
+    }
+    // A spill has it while it writes the groups in it.
+    if let Some(order) = &mut resident.order {
+        order.fill(u32::MAX);
     }
     let (writes, reads) = match &r.phase {
         Phase::Spilling { then, .. } => (true, matches!(then, Then::Rebuild { .. })),
@@ -66,13 +74,13 @@ fn scribble(r: &mut Reducer) {
             bytes,
             widths,
             segments: Segments { bounds, starts },
+            order,
         } = &mut spills.writing;
         bytes.fill(0xA5);
         widths.fill(0xA5);
         bounds.fill(usize::MAX);
         starts.fill(u64::MAX);
-        // The order of the groups, as a spill writes them.
-        resident.order.fill(u32::MAX);
+        order.fill(u32::MAX);
     }
     if !reads {
         spills.reading.bytes.fill(0xA5);
@@ -84,7 +92,7 @@ fn scribble(r: &mut Reducer) {
 /// Run `case` to its end, `before` each step: what the host was asked to do and store and was
 /// sent, the last action, and what was counted.
 fn run(case: &Case, before: fn(&mut Reducer)) -> (Host, String, String) {
-    let (mut r, mut host) = (Reducer::new(case.config.clone()).unwrap(), Host::default());
+    let (mut r, mut host) = (case.open(), Host::default());
     for _ in 0..10_000 {
         before(&mut r);
         let event = answer(case, &mut host, &mut r);

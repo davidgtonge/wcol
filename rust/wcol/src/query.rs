@@ -6,16 +6,13 @@
 
 mod rows;
 
-use std::fs::File;
-use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedColumn;
-use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_plan::plan::job::{check_table_names, Job, NamedObject, PlannerHints};
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::{ResultType, TableFile};
@@ -23,11 +20,14 @@ use wcol_plan::plan::{ResultType, TableFile};
 use crate::arrow_c::ArrowTable;
 use crate::export::{self, parquet_job, write_export, Exported, Options, Target, Unfinished};
 use crate::file_version::FileVersion;
-use crate::footer::table_file;
 use crate::native_job::{
     default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner, NEVER,
 };
-use wcol_host::run_native::{Executor, RangeRead, Source, Threads, IO_PLACES};
+pub use crate::open_file::{is_elsewhere, Lent, RemoteVersion};
+use crate::open_file::{OpenFile, Place, ToOpen};
+use wcol_host::run_native::{Executor, Source, Threads, IO_PLACES};
+
+pub use rows::Planned;
 
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
 const BATCH_ROWS: u32 = 32_768;
@@ -73,41 +73,6 @@ struct Named {
     /// How many of [`Tables::files`] are its own.
     files: usize,
     types: Vec<(String, Logical)>,
-}
-
-/// A file to open.
-#[derive(Clone, Copy)]
-pub(crate) struct ToOpen<'a> {
-    pub path: &'a Path,
-    /// Whether, if it is CSV, it is read as one split ([`Table::uncut`]).
-    pub uncut: bool,
-}
-
-pub(crate) struct OpenFile {
-    /// What planning reads of it.
-    pub read: TableFile,
-    pub from: Place,
-}
-
-/// Where an open file is.
-pub(crate) enum Place {
-    Here {
-        path: PathBuf,
-        file: File,
-        /// The version that was opened.
-        version: FileVersion,
-    },
-    /// A read of it fails if it is no longer the version that was opened.
-    #[cfg_attr(
-        not(feature = "remote"),
-        expect(dead_code, reason = "only the `remote` feature opens a file elsewhere")
-    )]
-    Elsewhere {
-        name: String,
-        file: Box<dyn RangeRead>,
-    },
-    /// In memory, which nothing writes to while it is held.
-    Memory(Arc<dyn HeldTable>),
 }
 
 /// A query. It may run more than once. Each run ends with an error if one of its files was written
@@ -180,15 +145,21 @@ impl Tables {
     }
 
     /// Whether each file is still the one its path names, with nothing written to it. Of one that
-    /// is elsewhere only its server knows, so that is no.
+    /// is elsewhere only its server knows, so that is no ([`Stores::is_current`] asks).
+    ///
+    /// [`Stores::is_current`]: crate::remote::Stores::is_current
     pub fn current(&self) -> bool {
+        !self.any_elsewhere() && self.current_here()
+    }
+
+    /// [`Self::current`], of the files on this machine alone.
+    pub(crate) fn current_here(&self) -> bool {
         self.files.iter().all(|open| match &open.from {
             Place::Here { path, version, .. } => {
                 let now = std::fs::metadata(path).and_then(|file| FileVersion::of(&file));
                 now.is_ok_and(|now| now == *version)
             }
-            Place::Elsewhere { .. } => false,
-            Place::Memory(_) => true,
+            Place::Elsewhere { .. } | Place::Memory(_) => true,
         })
     }
 
@@ -206,7 +177,8 @@ impl Tables {
         }
     }
 
-    fn any_elsewhere(&self) -> bool {
+    /// Whether any file is not on this machine.
+    pub fn any_elsewhere(&self) -> bool {
         (self.files.iter()).any(|open| matches!(open.from, Place::Elsewhere { .. }))
     }
 
@@ -233,6 +205,15 @@ impl Tables {
     /// What planning reads of each file, table by table.
     pub fn files(&self) -> impl Iterator<Item = &TableFile> {
         self.files.iter().map(|open| &open.read)
+    }
+
+    /// What is open of each file elsewhere.
+    #[cfg(feature = "remote")]
+    pub(crate) fn elsewhere(&self) -> impl Iterator<Item = &dyn RemoteVersion> {
+        self.files.iter().filter_map(|open| match &open.from {
+            Place::Elsewhere { file, .. } => Some(&**file),
+            Place::Here { .. } | Place::Memory(_) => None,
+        })
     }
 
     /// The tables as a job names them.
@@ -282,11 +263,12 @@ impl Query {
         stop: &AtomicBool,
         run: impl FnOnce(&Runner) -> WcolResult<T>,
     ) -> WcolResult<T> {
-        let ran = read(&[&self.tables], |sources| {
+        let ran = read(&[&self.tables], |files| {
+            let sources: Vec<Source> = files.iter().map(|file| file.source()).collect();
             run(&Runner {
                 memory: self.limits.memory,
                 stop,
-                ..Runner::new(sources, executor)
+                ..Runner::new(&sources, executor)
             })
         });
         ran.map_err(|why| self.tables.naming(why))
@@ -331,10 +313,10 @@ impl Query {
 /// another. What was made of a file that was written to since it was opened, answer or failure, is
 /// refused, as some of it may be the old file's and some the new one's: the error is of that source.
 /// Each read of one that is elsewhere has said so itself, in the same words.
-pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Source]) -> WcolResult<T>) -> WcolResult<T> {
+pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Lent]) -> WcolResult<T>) -> WcolResult<T> {
     let files = || tables.iter().flat_map(|tables| &tables.files);
-    let sources: Vec<Source> = files().map(OpenFile::source).collect();
-    let made = read(&sources);
+    let lent: Vec<Lent> = files().map(OpenFile::lent).collect();
+    let made = read(&lent);
     for (at, open) in files().enumerate() {
         if open.is_written_to() {
             let why = WcolError::new(ErrorClass::Retryable, "it changed while a query read it");
@@ -345,126 +327,4 @@ pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Source]) -> WcolResult<T>
         }
     }
     made
-}
-
-impl OpenFile {
-    fn source(&self) -> Source<'_> {
-        match &self.from {
-            Place::Here { file, .. } => Source::File(file),
-            Place::Elsewhere { file, .. } => Source::Remote(&**file),
-            Place::Memory(table) => Source::Held(table),
-        }
-    }
-
-    /// Whether it was written to since it was opened, as far as this machine knows.
-    fn is_written_to(&self) -> bool {
-        match &self.from {
-            Place::Here { file, version, .. } => {
-                let now = file.metadata().and_then(|file| FileVersion::of(&file));
-                !now.is_ok_and(|now| now.same_bytes(version))
-            }
-            Place::Elsewhere { .. } | Place::Memory(_) => false,
-        }
-    }
-
-    pub fn here(ToOpen { path, uncut }: ToOpen<'_>) -> WcolResult<Self> {
-        if is_elsewhere(path) {
-            // Without its name, as a URL's query may be a signature.
-            let why = "only the `wcol` command reads files in S3 and at URLs";
-            return Err(WcolError::new(ErrorClass::Refused, why));
-        }
-        let failed = |err| path_failed(path, err);
-        // Asked first: Unix opens a folder as a file, and Windows says of one that access is denied.
-        if path.is_dir() {
-            return Err(failed(ErrorKind::IsADirectory.into()));
-        }
-        let file = File::open(path).map_err(failed)?;
-        // Before it is read: a file written to in between is then not current.
-        let version = file.metadata().and_then(|file| FileVersion::of(&file));
-        let version = version.map_err(failed)?;
-        let read = table_file(path, &file).map_err(|why| why.context(path.display()))?;
-        Ok(Self {
-            read: if uncut { read.uncut() } else { read },
-            from: Place::Here {
-                path: path.into(),
-                file,
-                version,
-            },
-        })
-    }
-}
-
-/// Why nothing was opened or made at `path`, which the user named: their mistake if `err` is of
-/// that name or of what they may do there, and otherwise the system's, as where too many files are
-/// open, which may pass.
-pub(crate) fn path_failed(path: &Path, err: io::Error) -> WcolError {
-    let class = match err.kind() {
-        ErrorKind::NotFound
-        | ErrorKind::PermissionDenied
-        | ErrorKind::ReadOnlyFilesystem
-        | ErrorKind::IsADirectory
-        | ErrorKind::NotADirectory
-        | ErrorKind::InvalidFilename
-        | ErrorKind::InvalidInput => ErrorClass::BadInput,
-        // A name in bytes that a file system of text, as macOS's is, does not take.
-        _ if cfg!(unix) && err.raw_os_error() == Some(libc::EILSEQ) => ErrorClass::BadInput,
-        _ => ErrorClass::Retryable,
-    };
-    WcolError::new(class, err.to_string()).context(path.display())
-}
-
-/// The name of a file that is not on this machine, by what its scheme says reads it.
-#[cfg_attr(
-    not(any(feature = "remote", test)),
-    expect(dead_code, reason = "only the `remote` feature opens a file elsewhere")
-)]
-pub(crate) enum Elsewhere<'a> {
-    S3(&'a str),
-    Web(&'a str),
-}
-
-/// `path` as the name of a file in S3 or at a URL, if it is one, and not of one on this machine.
-pub(crate) fn elsewhere(path: &Path) -> Option<Elsewhere<'_>> {
-    let name = path.to_str()?;
-    let (scheme, _) = name.split_once("://")?;
-    let is_any = |of: &[&str]| of.iter().any(|known| scheme.eq_ignore_ascii_case(known));
-    if is_any(&["s3", "s3a", "s3n"]) {
-        Some(Elsewhere::S3(name))
-    } else if is_any(&["https", "http"]) {
-        Some(Elsewhere::Web(name))
-    } else {
-        None
-    }
-}
-
-/// Whether `path` names a file in S3 or at a URL, and not one on this machine.
-pub(crate) fn is_elsewhere(path: &Path) -> bool {
-    elsewhere(path).is_some()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_scheme_says_what_reads_a_file_that_is_elsewhere() {
-        let s3 = ["s3://b/k.parquet", "S3A://b/k.parquet", "s3n://b/k.parquet"];
-        for name in s3 {
-            let found = elsewhere(Path::new(name));
-            assert!(matches!(found, Some(Elsewhere::S3(found)) if found == name));
-        }
-        for name in ["https://h/k.parquet", "HTTP://h/k.parquet"] {
-            let found = elsewhere(Path::new(name));
-            assert!(matches!(found, Some(Elsewhere::Web(found)) if found == name));
-        }
-        // A scheme that nothing reads, and a name that only starts as one does, are files here.
-        for name in [
-            "ftp://h/k.parquet",
-            "http/k.parquet",
-            "s3.parquet",
-            "/a/b.parquet",
-        ] {
-            assert!(!is_elsewhere(Path::new(name)), "{name}");
-        }
-    }
 }

@@ -4,9 +4,9 @@
 use core::ops::Range;
 
 use super::blocks::{take_block, Blocks};
+use super::decoded::Decoded;
 use super::{room, Form, Open, Reading, Rebuild, SpillStats, Spills};
 use crate::agg;
-use crate::decoded::Decoded;
 use crate::frame::RowsOut;
 use crate::receive::take;
 use crate::run::{self, Next};
@@ -27,6 +27,11 @@ pub(crate) enum Rebuilt {
 /// Take the rows of `b`'s partition: apply the decoded groups of the block at hand, decode its next
 /// ones, and find the next block, reading the segment's next bytes as it needs and taking the
 /// segment its header links once it is exhausted, until the table stops.
+///
+/// The one loop that takes [`Decoded`]'s rows in parts, not through [`Decoded::next`]: it runs
+/// for each block, which may hold only a few groups, and with `next` in it ClickBench's Q16, of
+/// such blocks, ran 0.24% more instructions (arm64). What stops a slice going over rows that wait
+/// is here [`Decoded::take`], which refuses it, and the tests that take 7 rows a slice.
 pub(crate) fn rebuild(
     setup: &Setup,
     b: &mut Rebuild,
@@ -67,7 +72,7 @@ pub(crate) fn rebuild(
                 continue;
             }
             if decoded.end() < n {
-                let (groups, out) = decoded.take(n);
+                let (groups, out) = decoded.take()?;
                 stats.spill.read.records += groups.len() as u64;
                 let block = laid_out(reading, b.cursor);
                 let form = Form {
@@ -85,8 +90,8 @@ pub(crate) fn rebuild(
         let (place, more) = (run::place(b.cursor), b.cursor.fetched < b.segment.bytes);
         match run::next(unread, place, more, shape, room, &mut reading.unzipped) {
             Next::Block(block) => {
+                decoded.begin(block.n)?;
                 b.cursor.block = block;
-                decoded.begin();
             }
             Next::Refill => {
                 if let Some(read) = read_segment(io_bytes, b, blocks, reading, &mut stats.spill)? {

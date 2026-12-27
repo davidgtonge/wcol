@@ -481,9 +481,8 @@ pub(super) fn plan_shape(
             partition_columns: config.partition_columns.clone(),
         });
     }
-    let bytes = rows.source.saturating_mul(16);
     Ok(
-        match range_exchange_for(plan, node_count, bytes, metadata)? {
+        match range_exchange_for(plan, project.as_deref(), node_count, rows, config, metadata)? {
             Some(splits) => Shape::RangeSort {
                 sort,
                 splits,

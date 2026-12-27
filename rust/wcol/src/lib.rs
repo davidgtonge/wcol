@@ -21,6 +21,7 @@ pub mod export;
 mod file_version;
 mod footer;
 pub mod native_job;
+mod open_file;
 pub mod package;
 pub mod query;
 #[cfg(feature = "remote")]

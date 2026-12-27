@@ -1,0 +1,15 @@
+[package]
+name = "wcol-cache"
+version = "0.1.0"
+edition = "2021"
+description = "What is read of files elsewhere, kept: blocks on local disk under S3-FIFO, and small values in memory"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+wcol-data = { path = "../wcol-data" }
+# SHA-256, which names files: rustls has it built already.
+ring = "0.17"

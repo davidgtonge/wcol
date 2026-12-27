@@ -40,16 +40,20 @@ fn catalog() -> Vec<CatalogColumn> {
     ["pk", "pv", "bk", "bv", "lt"].map(column).to_vec()
 }
 
+fn renamed<const N: usize>(columns: [(u32, u32); N]) -> Vec<Renamed> {
+    columns.map(|(from, to)| Renamed { from, to }).to_vec()
+}
+
 fn program(build_ports: u32, probe_ports: u32, batch_rows: u32, send: RowSend) -> JoinProgram {
     JoinProgram {
         kind: JoinKind::Inner,
         build_ports,
         probe_ports,
         // The build side's producers number its columns 5 and 6.
-        sides: [
-            vec![Renamed { from: 5, to: 2 }, Renamed { from: 6, to: 3 }],
-            vec![Renamed { from: 0, to: 0 }, Renamed { from: 1, to: 1 }],
-        ],
+        sides: Sides {
+            build: renamed([(5, 2), (6, 3)]),
+            probe: renamed([(0, 0), (1, 1)]),
+        },
         keys: vec![KeyPair {
             build: 2,
             probe: 0,
@@ -464,6 +468,19 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     assert_refuses_damage("join program", &bytes, |bytes| {
         Ok(decode_join_program(&mut plan_operator(bytes)?.1)?)
     });
+    let kinds = [
+        JoinKind::Inner,
+        JoinKind::Left,
+        JoinKind::Full,
+        JoinKind::Semi,
+        JoinKind::Anti,
+    ];
+    for kind in kinds {
+        let program = of_kind(program.clone(), kind, false);
+        let bytes = encode_join_program(&program);
+        let (_, mut body) = plan_operator(&bytes).unwrap();
+        assert_eq!(decode_join_program(&mut body).unwrap(), program);
+    }
     let mut text = program.clone();
     text.catalog[2].kind = ColumnKind::Text;
     text.catalog[2].physical = PhysicalType::ByteArray;
@@ -655,11 +672,10 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
                     false,
                 );
                 program.catalog = catalog.clone();
-                program.sides = [
-                    [(10, 2), (11, 3), (12, 7), (13, 8)],
-                    [(0, 0), (1, 1), (2, 5), (3, 6)],
-                ]
-                .map(|side| side.map(|(from, to)| Renamed { from, to }).to_vec());
+                program.sides = Sides {
+                    build: renamed([(10, 2), (11, 3), (12, 7), (13, 8)]),
+                    probe: renamed([(0, 0), (1, 1), (2, 5), (3, 6)]),
+                };
                 program.keys = [(2, 0), (7, 5), (8, 6)]
                     .iter()
                     .zip(null_safe)
@@ -786,11 +802,10 @@ fn a_long_text_joined_to_many_rows_needs_no_more_room() {
             let mut program = program(1, 1, 32_768, RowSend::Coordinator);
             program.kind = kind;
             program.catalog = catalog.clone();
-            program.sides = [
-                [(10, 2), (11, 3), (12, 7), (13, 8)],
-                [(0, 0), (1, 1), (2, 5), (3, 6)],
-            ]
-            .map(|side| side.map(|(from, to)| Renamed { from, to }).to_vec());
+            program.sides = Sides {
+                build: renamed([(10, 2), (11, 3), (12, 7), (13, 8)]),
+                probe: renamed([(0, 0), (1, 1), (2, 5), (3, 6)]),
+            };
             program.output = ScanOutput::Rows(Rows {
                 columns: vec![0, 5, 2, 7],
                 keep: Keep::All,

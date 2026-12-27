@@ -19,8 +19,13 @@ use crate::{ConfigError, Invalid};
 /// value is present, so a combiner whose every aggregate is one leaves it 0 ([`crate::fold`]).
 pub const COUNT_DISTINCT: u8 = 7;
 
-const KIND_COUNT_STAR: u8 = 0;
-const KIND_COUNT: u8 = 1;
+/// The wire kinds of the aggregates of those names, COUNT(*) apart from a column's COUNT.
+pub const COUNT_STAR: u8 = 0;
+pub const COUNT: u8 = 1;
+pub const SUM: u8 = 2;
+pub const AVG: u8 = 3;
+pub const MIN: u8 = 4;
+pub const MAX: u8 = 5;
 
 /// The wire kind of `approx_count_distinct(col)`: a count of the non-NULL rows and a sketch.
 pub const APPROX_DISTINCT: u8 = 6;
@@ -71,7 +76,7 @@ impl Proofs {
         Self {
             key_widths: vec![8; key_parts],
             nullable_keys: parts_mask(key_parts),
-            counts_rows: specs.iter().map(|s| s.kind == KIND_COUNT_STAR).collect(),
+            counts_rows: specs.iter().map(|s| s.kind == COUNT_STAR).collect(),
         }
     }
 }
@@ -86,7 +91,7 @@ pub(crate) enum Keys {
     Pairs { value: Layout, output: Box<Schema> },
 }
 
-/// One aggregate: its wire kind (0 COUNT(*), 1 COUNT, 2 SUM, 3 AVG, 4 MIN, 5 MAX,
+/// One aggregate: its wire kind ([`COUNT_STAR`], [`COUNT`], [`SUM`], [`AVG`], [`MIN`], [`MAX`],
 /// [`APPROX_DISTINCT`], [`COUNT_DISTINCT`], [`VAR_POP`], [`VAR_SAMP`]), its wire column id, and
 /// the state the reducer keeps for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,10 +123,10 @@ impl Schema {
             use Agg::*;
             matches!(
                 (s.kind, s.agg),
-                (0 | 1 | COUNT_DISTINCT, Count)
-                    | (2 | 3, SumInt | SumFloat)
-                    | (4, MinInt | MinFloat | MinText)
-                    | (5, MaxInt | MaxFloat | MaxText)
+                (COUNT_STAR | COUNT | COUNT_DISTINCT, Count)
+                    | (SUM | AVG, SumInt | SumFloat)
+                    | (MIN, MinInt | MinFloat | MinText)
+                    | (MAX, MaxInt | MaxFloat | MaxText)
                     | (APPROX_DISTINCT, Sketch)
                     | (VAR_POP | VAR_SAMP, Codeviation)
             )
@@ -169,7 +174,7 @@ impl Schema {
                 .specs
                 .iter()
                 .zip(&proofs.counts_rows)
-                .all(|(s, &rows)| !rows || !matches!(s.kind, KIND_COUNT | COUNT_DISTINCT));
+                .all(|(s, &rows)| !rows || !matches!(s.kind, COUNT | COUNT_DISTINCT));
         if !(widths && nullable && counts) {
             return Err(ConfigError::Invalid(Invalid::Proofs));
         }
@@ -484,10 +489,7 @@ pub(crate) fn keys(
     let last = key_parts - 1;
     let group = (1u32 << last) - 1;
     let counts = specs.iter().map(|&s| match s.kind {
-        COUNT_DISTINCT => AggSpec {
-            kind: KIND_COUNT,
-            ..s
-        },
+        COUNT_DISTINCT => AggSpec { kind: COUNT, ..s },
         _ => s,
     });
     let output = Schema::new(

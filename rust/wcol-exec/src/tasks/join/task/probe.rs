@@ -6,7 +6,7 @@ use wcol_data::OwnedWcolBatch;
 
 use super::sending::Sift;
 use super::{JoinTask, Probing, Stage};
-use crate::tasks::join::program::{JoinKind, KeyPair};
+use crate::tasks::join::program::{JoinKind, KeyPair, Sides};
 use crate::tasks::join::table::{fitting, BuildTable, Keys};
 use crate::tasks::output::combine::RowHashes;
 
@@ -197,18 +197,28 @@ impl JoinTask {
         let probe_rows = probe.batch.view_with(&mut probe_views);
         let build_rows = table.rows().view_with(&mut build_views);
         let from = probe.joined;
-        let next = [&probe.pairs.probe[from..], &probe.pairs.build[from..]];
-        let fits = fitting(&[(&probe_rows, next[0]), (&build_rows, next[1])]);
+        let next = Sides {
+            build: &probe.pairs.build[from..],
+            probe: &probe.pairs.probe[from..],
+        };
+        let fits = fitting(&[(&probe_rows, next.probe), (&build_rows, next.build)]);
+        let pairs = Sides {
+            build: &next.build[..fits],
+            probe: &next.probe[..fits],
+        };
         let mut rows = OwnedWcolBatch::empty();
-        rows.refill_from(&probe_rows, &next[0][..fits])?;
+        rows.refill_from(&probe_rows, pairs.probe)?;
         let mut build = OwnedWcolBatch::empty();
-        build.refill_from(&build_rows, &next[1][..fits])?;
+        build.refill_from(&build_rows, pairs.build)?;
         rows.append_columns(build)?;
         probe.joined += fits;
         let sift = probe.pairs.equal.then_some(Sift {
             kind,
-            pairs: next.map(|rows| &rows[..fits]),
-            matched: [&mut probe.matched, &mut table.matched],
+            pairs,
+            matched: Sides {
+                build: &mut table.matched,
+                probe: &mut probe.matched,
+            },
         });
         sending.offer(rows, sift)
     }
@@ -225,7 +235,7 @@ impl JoinTask {
         let (Stage::Probing(probing), false) = (&self.stage, unmatched.is_empty()) else {
             return self.next_rows();
         };
-        let mut nulls = self.no_rows[1].clone();
+        let mut nulls = self.no_rows.probe.clone();
         nulls.push_null_row()?;
         let mut views = Vec::new();
         let mut rows = OwnedWcolBatch::empty();

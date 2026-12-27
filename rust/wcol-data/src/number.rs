@@ -2,11 +2,11 @@
 //! where it lies, its digits walked and never copied. The spaces, tabs and ends of line around it
 //! are left out.
 //!
-//! A CSV file's numbers have a reader of their own (`wcol-exec`'s `scan/csv/values.rs`), which takes
-//! fewer spellings and gives the same values: a cast reads `007` and `+7`, which there make a
-//! column text. By this one a query of a CSV took 2.0 times the
-//! instructions for floats of 17 digits, walked here and then again by `str::parse`, 2.2% more for
-//! short decimals and 1.2% more for integers.
+//! A CSV file's numbers have a reader of their own (`wcol-exec`'s `scan/csv/values.rs`), which
+//! takes fewer spellings and gives the same values: a cast reads `007` and `+7`, which there make
+//! a column text. By this one a query of a CSV took 2.0 times the instructions for floats of 17
+//! digits, walked here and then again by `str::parse`, 2.2% more for short decimals and 1.2% more
+//! for integers.
 
 fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t'..=b'\r')
@@ -37,9 +37,9 @@ fn before_spaces(mut text: &[u8]) -> &[u8] {
 }
 
 /// The integer nearest the number `text` is, a half away from zero, by its digits: 2 of `1.5`
-/// and 1 of `1.4999999999999999999`. Or of `0x1F` and `0b11`, with no space after them. None past an `i64`, as a number
-/// divided by its exponent is if what is before its point is past one, nor with an exponent past
-/// an `i16`.
+/// and 1 of `1.4999999999999999999`. Or of `0x1F` and `0b11`, with no space
+/// after them. None past an `i64`, as a number divided by its exponent is if what is before its
+/// point is past one, nor with an exponent past an `i16`.
 pub fn integer(text: &[u8]) -> Option<i64> {
     let text = after_spaces(text);
     match text {

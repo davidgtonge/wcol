@@ -38,6 +38,7 @@ mod window;
 use aggregate::{group_operand, plan_having};
 use columns::{column_id, Columns};
 use filter::collect_filters;
+use guard::Rows;
 use output::{group_items, row_items};
 use scaled::Groups;
 
@@ -512,20 +513,27 @@ fn scanned(plan: &WcolLogicalPlan, on: &JoinOn, columns: usize) -> Vec<u32> {
     scanned
 }
 
-/// A JOIN's ON, split into the keys it equates and the rest of its conjuncts, in order.
+/// A JOIN's ON, split into the keys it equates and the rest of its conjuncts, in order, each read
+/// of the pairs the predicates before it pass.
 fn join_on(on: Option<&Expr<'_>>, cols: &mut Columns<'_, '_>) -> Result<JoinOn, PlanError> {
-    let mut split = JoinOn::default();
-    let mut conjuncts: Vec<_> = on.into_iter().collect();
-    while let Some(conjunct) = conjuncts.pop() {
-        match conjunct {
-            Expr::And(left, right) => conjuncts.extend([&**right, &**left]),
-            _ => match on_key(conjunct, cols) {
-                Some(key) => split.keys.push(key),
-                None => split.predicates.extend(collect_filters(conjunct, cols)?),
-            },
+    cols.within(Rows::default(), |cols| {
+        let mut split = JoinOn::default();
+        let mut conjuncts: Vec<_> = on.into_iter().collect();
+        while let Some(conjunct) = conjuncts.pop() {
+            match conjunct {
+                Expr::And(left, right) => conjuncts.extend([&**right, &**left]),
+                _ => match on_key(conjunct, cols) {
+                    Some(key) => split.keys.push(key),
+                    None => {
+                        let found = collect_filters(conjunct, cols)?;
+                        cols.keep(&found);
+                        split.predicates.extend(found);
+                    }
+                },
+            }
         }
-    }
-    Ok(split)
+        Ok(split)
+    })
 }
 
 /// `plan` ordered as its LIMIT cuts it: after the query's own ORDER BY keys, every result

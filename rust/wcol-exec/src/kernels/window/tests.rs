@@ -788,3 +788,12 @@ fn a_float_sum_keeps_nothing_of_the_rows_that_left_its_frame() {
         ])
     );
 }
+
+/// A rank written to a column that has no room for it fails: it would be a zero.
+#[test]
+fn a_value_goes_only_in_a_column_of_its_type() {
+    let mut ranks = Values::of(WindowFunction::Rank, None, 1).unwrap();
+    assert!(ranks.set_int(0, 2).is_ok() && ranks.set_float(0, 0.5).is_err());
+    let mut shares = Values::of(WindowFunction::CumeDist, None, 1).unwrap();
+    assert!(shares.set_float(0, 0.5).is_ok() && shares.set_int(0, 2).is_err());
+}

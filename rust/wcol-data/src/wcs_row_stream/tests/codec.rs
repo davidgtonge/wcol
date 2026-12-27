@@ -1,4 +1,9 @@
+use std::collections::HashMap;
+
+use super::egress::{Sent, SentDictionaries};
 use super::*;
+use crate::dictionary_frame::ScopedColumn;
+use crate::wcs::FRAME_DICTIONARY;
 
 #[test]
 fn a_partition_stream_sends_only_the_entries_its_rows_reference() {

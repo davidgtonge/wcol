@@ -1,4 +1,5 @@
 use super::*;
+use crate::wcs::{DATA_BATCH_PREFIX, FRAME_DATA_BATCH};
 
 #[test]
 fn large_batch_splits_on_row_boundaries_and_round_trips() {

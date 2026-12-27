@@ -31,7 +31,8 @@ Which SQL runs is in
 
 ## Reading an answer
 
-Nothing runs until you read the answer. You can read it once: as Arrow, or a row at a time.
+Nothing runs until you read the answer. You can read it once: as Arrow, a row at a time, or into
+[a Parquet file](#writing-an-answer-as-parquet).
 
 ```python
 # As Arrow, by any library that takes its C streams.
@@ -51,6 +52,20 @@ Arrow is several times as fast as rows, so use it for large answers.
 The query waits for its reader, so a large answer does not fill memory. To read one as Arrow a
 batch at a time, use `pyarrow.RecordBatchReader.from_stream(answer)`. Leave a loop early, or close
 the reader, and the query stops. So does Ctrl-C.
+
+## Writing an answer as Parquet
+
+```python
+written = wcol.query(tables, sql).write_parquet("totals.parquet")
+print(written.rows, written.bytes, written.files)
+```
+
+The engine writes the files itself, so the rows never become Python objects. A name that ends in
+`/` makes a folder of files, one for each task that writes. The name must be new, and the folder it
+goes in must be there. It appears only when every file is complete: if the query fails, or Ctrl-C
+stops it, nothing is left.
+
+`answer.columns` names an answer's columns, and the answer can still be read or written after.
 
 ## Many queries
 

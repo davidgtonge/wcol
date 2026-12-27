@@ -301,6 +301,10 @@ fn one(engine: &Engine, tables: &[Table], sql: Sql<'_>, limits: Limits) -> Resul
             0 => {}
             blocks => eprintln!("{blocks} blocks were not cached: the disk did not take them"),
         }
+        match blocks.unread {
+            0 => {}
+            blocks => eprintln!("{blocks} blocks were fetched again: the disk did not give them"),
+        }
     }
     Ok(())
 }

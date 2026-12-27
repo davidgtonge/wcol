@@ -562,6 +562,77 @@ test("a warm query of a URL reads no footer, until its file changes", async () =
   }
 });
 
+/** One file served in ranges, with only the headers given: a browser hides those that are not exposed. */
+function replaceable(first: { text: string; headers?: Record<string, string>; sized?: boolean }) {
+  let file = first;
+  const server = http.createServer((request, response) => {
+    const bytes = Buffer.from(file.text);
+    const [, start, end] = (/bytes=(\d+)-(\d*)/.exec(request.headers.range ?? "") ?? []).map(Number);
+    if (start === undefined || start >= bytes.byteLength) {
+      response.writeHead(416).end();
+      return;
+    }
+    if (request.method === "HEAD") {
+      response.writeHead(206, { ...file.headers, "Content-Length": String(bytes.byteLength) }).end();
+      return;
+    }
+    const range = file.sized === false ? undefined : { "Content-Range": `bytes ${start}-${end}/${bytes.byteLength}` };
+    response.writeHead(206, { ...file.headers, ...range }).end(bytes.subarray(start, (end ?? start) + 1));
+  });
+  return { server, replace: (next: typeof first) => void (file = next) };
+}
+
+test("a read of a file replaced since it was opened fails, by what its server exposes", async () => {
+  const etag = (tag: string) => ({ headers: { ETag: tag } });
+  const old = "the old file";
+  type File = Parameters<typeof replaceable>[0];
+  const cases: { what: string; opened: File; now: File; changed: boolean }[] = [
+    { what: "another ETag, of the same size", opened: { text: old, ...etag('"1"') }, now: { text: "the new file", ...etag('"2"') }, changed: true },
+    { what: "another ETag, and no size", opened: { text: old, sized: false, ...etag('"1"') }, now: { text: "the new file", sized: false, ...etag('"2"') }, changed: true },
+    { what: "a weak ETag, as a file just written may have", opened: { text: old, ...etag('"1"') }, now: { text: "the new file", ...etag('W/"1"') }, changed: true },
+    { what: "another size, and no ETag", opened: { text: old }, now: { text: "the new, longer file" }, changed: true },
+    { what: "a shorter file, and neither", opened: { text: old, sized: false }, now: { text: "new", sized: false }, changed: true },
+    { what: "the same file", opened: { text: old, ...etag('"1"') }, now: { text: old, ...etag('"1"') }, changed: false },
+    { what: "a weak ETag throughout, which says nothing", opened: { text: old, ...etag('W/"1"') }, now: { text: old, ...etag('W/"2"') }, changed: false },
+  ];
+  for (const { what, opened, now, changed } of cases) {
+    const { server, replace } = replaceable(opened);
+    const served = await listening(server);
+    try {
+      const source = await urlSource(`${served.url}/t.parquet`);
+      assert.equal(String.fromCharCode(...(await source.read(4, 3))), "old", what);
+      replace(now);
+      const read = source.read(4, 3);
+      if (changed) await assert.rejects(read, (error) => /changed while the query read it/.test(String(error)) && classOf(error) === "retryable", what);
+      else assert.equal(String.fromCharCode(...(await read)), "old", what);
+    } finally {
+      await served.close();
+    }
+  }
+});
+
+test("a query whose URL's file is replaced before it reads the columns fails, and asked again reads the new one", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-replaced-"));
+  const file = path.join(dir, "t.parquet");
+  fs.copyFileSync(path.join(ROOT, "tests/fixtures/duckdb_nulls.parquet"), file);
+  const served = await listening(rangeServer([{ prefix: "/", dir }]));
+  const url = `${served.url}/t.parquet`;
+  const sql = "SELECT COUNT(DISTINCT d) FROM hits";
+  // Asked between the footer and the first column.
+  const replace = async () => {
+    const later = new Date(fs.statSync(file).mtimeMs + 1000);
+    fs.utimesSync(file, later, later);
+    return true;
+  };
+  try {
+    await assert.rejects(queryUrl(sql, await urlSource(url), replace), (error) => /changed while the query read it/.test(String(error)) && classOf(error) === "retryable");
+    assert.equal(JSON.parse((await queryUrl(sql, await urlSource(url), async () => true)).text).rows.length, 1);
+  } finally {
+    await served.close();
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
 // Node's fetch has no HTTP cache to wait on, so this checks what a browser is asked for.
 test("a URL's range reads skip the browser's HTTP cache, which would send them one at a time", async () => {
   const served = await listening(rangeServer([{ prefix: "/", dir: path.dirname(SAMPLE) }]));

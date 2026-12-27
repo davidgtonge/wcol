@@ -164,6 +164,11 @@ fn retain_ids(mask: &mut [u32], ids: &[u32], nulls: &[u8], accepted: &[bool]) {
     if few_left(mask, ids.len()) {
         return mask::retain(mask, |row| nulls[row] != 0 && accepted[ids[row] as usize]);
     }
+    // `accepted_word` drops a row whose id is past the entries, and only a NULL's may be.
+    debug_assert!(
+        (ids.iter().zip(nulls)).all(|(&id, &n)| n == 0 || (id as usize) < accepted.len()),
+        "a row that is not NULL has an id past its dictionary's entries"
+    );
     for (block, (ids, nulls)) in ids.chunks(32).zip(nulls.chunks(32)).enumerate() {
         let valued = mask::filter_word(nulls, |n| n != 0);
         let passed = mask::accepted_word(ids, accepted) & valued;

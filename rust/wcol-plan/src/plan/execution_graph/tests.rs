@@ -1360,7 +1360,7 @@ fn a_root_writes_the_json_on_the_coordinators_slot_and_anywhere_natively() {
     }
     let text = r#"{"columns":["s"],"rows":[[1]]}"#;
     assert_eq!(
-        result_json(&colocated, &columns, text.as_bytes(), 5).unwrap(),
+        result_json(&colocated, &columns, text.into(), 5).unwrap(),
         text
     );
     assert!(

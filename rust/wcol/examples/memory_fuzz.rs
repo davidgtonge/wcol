@@ -217,7 +217,7 @@ struct Ran {
     json: String,
     reserved: u64,
     held: u64,
-    /// What the job holds past its graphs' reservations: its answer, printed and as JSON.
+    /// Room for what the job holds past its graphs' reservations.
     answer_bytes: u64,
     spilled: u64,
     refusals: u64,
@@ -286,8 +286,7 @@ fn answer(file: &[u8], footer: &Arc<ParquetPlan>, sql: &str, set_up: SetUp) -> W
     Ok(Ran {
         reserved: runs().map(|run| run.memory.peak).max().unwrap_or(0),
         held,
-        // Rows decoded whole beside the bytes they came in and the JSON they go to.
-        answer_bytes: 8 * ran.answer_bytes(),
+        answer_bytes: 8 * ran.json.capacity() as u64,
         spilled: runs().map(|run| run.spilled_bytes).sum(),
         refusals: runs().map(|run| run.memory.refusals).sum(),
         json: ran.json,

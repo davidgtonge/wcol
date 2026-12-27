@@ -120,7 +120,9 @@ enum Cell {
 
 /// Every column of `path`, read back with the scanner, the reader jobs use.
 fn read_back(path: &Path) -> Vec<Vec<Cell>> {
-    use wcol_parquet::{footer, footer_budgets, Action, Config, Event, Scanner, HEADER_BYTES};
+    use wcol_parquet::{
+        footer, footer_budgets, Action, Config, Event, Fusion, Scanner, HEADER_BYTES,
+    };
     let bytes = fs::read(path).unwrap();
     let tail: &[u8; 8] = bytes[bytes.len() - 8..].try_into().unwrap();
     let range = footer::metadata_range(bytes.len() as u64, tail).unwrap();
@@ -142,7 +144,7 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
         header_bytes: HEADER_BYTES,
         queued_row_groups: row_groups.len().max(1),
     };
-    let mut scanner = Scanner::new(footer, config).unwrap();
+    let mut scanner = Scanner::new(footer, config, Fusion::default()).unwrap();
     let mut cells: Vec<Vec<Cell>> = columns.iter().map(|_| Vec::new()).collect();
     let (mut event, mut given) = (Event::Poll, false);
     loop {

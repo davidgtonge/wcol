@@ -10,7 +10,7 @@ streaming would still bring is less memory.
 A batch needs rows from every column, so each column's current data page sits whole and
 decompressed in the page arena until its last row is in a batch ([pages-and-codecs.md](pages-and-codecs.md)).
 A scan therefore holds the sum of its columns' current pages. A page larger than the arena's
-room fails the scan with `Problem::PageTooLarge` (`column.rs`).
+room fails the scan, unless its host gives it more (`Action::NeedRoom`).
 
 Some writers make that sum large:
 
@@ -25,8 +25,8 @@ Some writers make that sum large:
   The footer sizes one-page chunks exactly. Q23 is over before its pages are counted.
 - **Other DuckDB files fail.** Longer strings, or larger row groups (DuckDB's `ROW_GROUP_SIZE`),
   make pages larger than the room left after reads, strings and dictionaries. A string column
-  can reach 100 MiB in one page, past any scan limit. Such a scan fails with `PageTooLarge`
-  today.
+  can reach 100 MiB in one page, past any scan limit. Such a scan fails today,
+  its host refusing it the room.
 - **Pages are most of a DuckDB scan's memory.** Streaming frees that memory, so a scan could run
   under a lower limit.
 - **Full hits does not have the problem.** It was written by Arrow C++ ("parquet-cpp version
@@ -195,7 +195,7 @@ whole in memory.
 1. **Scope: PLAIN data pages only** (numbers, booleans and byte arrays), V1 and V2, under
    Uncompressed, Snappy and gzip.
    - Dictionary pages, ids pages and the delta encodings stay whole.
-   - One too large is still `PageTooLarge`.
+   - One too large still needs room (`Shortage`).
 2. **Which chunks stream is a plan decision**, made by one pure rule on the footer that budgets
    and the scanner share. It is not a runtime switch.
 3. **Snappy streams with a 64 KiB history,** and a copy reaching further back is an error.
@@ -236,8 +236,8 @@ whole in memory.
    - `STREAM_READ_BYTES`, starting at today's `read_bytes`.
 4. **Engine and measurement:**
    - the planner sizes streamed columns;
-   - native and Miniflare runs on stage 0's large-page file: queries that fail with
-     `PageTooLarge` today must run;
+   - native and Miniflare runs on stage 0's large-page file: queries that fail for
+     want of room today must run;
    - results against DuckDB, and request counts and scan time against whole pages.
 
 ## Tests

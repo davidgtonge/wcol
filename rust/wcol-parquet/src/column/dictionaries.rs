@@ -1,7 +1,7 @@
 //! The scan's dictionaries: the room a row group's dictionary pages are decoded into, and each
 //! entry's acceptance by its column's predicates.
 
-use super::Problem;
+use super::{Problem, Shortage};
 use crate::alloc::zeroed;
 use crate::encoding::{plain_bools, Physical};
 use crate::page::{self, Out};
@@ -130,7 +130,7 @@ impl Dictionaries {
         let free = self.bytes.len() - self.used;
         let needs = (entries as usize).saturating_mul(4).max(size);
         match needs > free {
-            true => Err(Problem::DictionaryTooLarge { needs, free }),
+            true => Err(Problem::Room(Shortage::Dictionary { needs, free })),
             false => Ok(needs),
         }
     }
@@ -289,7 +289,7 @@ mod tests {
         );
         assert!(matches!(
             dictionaries.add(&[1], Physical::Boolean, 1),
-            Err(Problem::DictionaryTooLarge { needs: 4, free: 0 })
+            Err(Problem::Room(Shortage::Dictionary { needs: 4, free: 0 }))
         ));
     }
 }

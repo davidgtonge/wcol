@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use wcol_parquet::codec::{Codec, ZSTD_STREAM_BYTES};
 use wcol_parquet::footer::{self, Footer, Unsupported};
-use wcol_parquet::{footer_budgets, reservation, Config, Error, Scanner, HEADER_BYTES};
+use wcol_parquet::{footer_budgets, reservation, Config, Error, Fusion, Scanner, HEADER_BYTES};
 
 fn read_footer(name: &str) -> Footer {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -49,7 +49,7 @@ fn compressed_chunks_are_sized_in_every_build_and_scanned_with_their_feature() {
         };
         let reserved = reservation(&footer, &config).unwrap();
         assert_eq!(reserved.decompressor, stream, "{codec:?}");
-        let scan = Scanner::new(footer, config);
+        let scan = Scanner::new(footer, config, Fusion::default());
         if built {
             assert!(scan.is_ok(), "{codec:?}");
         } else {

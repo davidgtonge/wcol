@@ -2,8 +2,8 @@
 
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_parquet::arena::TooLarge;
-use wcol_parquet::column::{ColumnError, Problem};
-use wcol_parquet::{Budgets, Error};
+use wcol_parquet::column::Shortage;
+use wcol_parquet::{Budgets, Error, NeedRoom};
 
 use crate::transport::spill::{Grant, Room};
 
@@ -22,9 +22,9 @@ pub(super) struct ScannerRoom {
     ///
     /// [`dictionary_copy_bytes`]: crate::tasks::scan::program::scanner::dictionary_copy_bytes
     copy: usize,
-    /// The room to grow to once `held` is granted it, and the failure a refusal fails the scan
-    /// with: some while `held` asks.
-    wanted: Option<(Budgets, Error)>,
+    /// The room to grow to once `held` is granted it, and what needs it, which a refusal fails the
+    /// scan with: some while `held` asks.
+    wanted: Option<(Budgets, NeedRoom)>,
 }
 
 impl ScannerRoom {
@@ -54,29 +54,26 @@ impl ScannerRoom {
         self.held.asking()
     }
 
-    /// The host granted the growth asked for: the room the scanner grows to. Refused, the
-    /// failure that asked for it, as `describe` says it.
+    /// The host granted the growth asked for: the room the scanner grows to. Refused, what
+    /// needed it, as `describe` says it.
     pub(super) fn answer(
         &mut self,
         grant: Grant,
         describe: impl Fn(Error) -> WcolError,
     ) -> WcolResult<Budgets> {
-        let (room, error) =
+        let (room, need) =
             (self.wanted.take()).ok_or("a scan's growth answered with none asked for")?;
         self.held
             .answer(grant)
-            .map_err(|refused| describe(error).context(refused))?;
+            .map_err(|refused| describe(need.into()).context(refused))?;
         self.now = room;
         Ok(room)
     }
 
-    /// Whether a scan that failed with `error` asks its host for more room ([`room_for`]). If not,
-    /// the scan fails.
-    pub(super) fn ask(&mut self, error: Error) -> bool {
-        let Error::Column(ColumnError { problem, .. }) = error else {
-            return false;
-        };
-        let Some(wanted) = room_for(problem, self.now, self.bound) else {
+    /// Whether a scan asks its host for the room it needs ([`room_for`]). If not, the scan
+    /// fails.
+    pub(super) fn ask(&mut self, need: NeedRoom) -> bool {
+        let Some(wanted) = room_for(need.shortage, self.now, self.bound) else {
             return false;
         };
         // The pages move to a new buffer.
@@ -85,29 +82,28 @@ impl ScannerRoom {
             false => 0,
         };
         self.held.ask_to_move(self.charge(wanted), moved);
-        self.wanted = Some((wanted, error));
+        self.wanted = Some((wanted, need));
         true
     }
 }
 
-/// The room a scanner with room `now` needs to go on from `problem`: for a page or a dictionary
-/// past what is free of it, room for it beside the others held. `None` past `bound`, the footer's,
-/// and for any other failure. The pages' room at least doubles, up to `bound`: a scan of a hundred
-/// columns, each a page too many, would else move all its pages a hundred times.
-pub(super) fn room_for(problem: Problem, now: Budgets, bound: Budgets) -> Option<Budgets> {
-    match problem {
-        Problem::PageTooLarge(TooLarge { page, held, .. }) => {
+/// The room a scanner with room `now` needs to go on from `shortage`: for a page or a dictionary
+/// past what is free of it, room for it beside the others held. `None` past `bound`, the footer's.
+/// The pages' room at least doubles, up to `bound`: a scan of a hundred columns, each a page too
+/// many, would else move all its pages a hundred times.
+pub(super) fn room_for(shortage: Shortage, now: Budgets, bound: Budgets) -> Option<Budgets> {
+    match shortage {
+        Shortage::Page(TooLarge { page, held, .. }) => {
             let needs = held.saturating_add(page);
             let page_bytes = needs.max(now.page_bytes.saturating_mul(2).min(bound.page_bytes));
             (needs <= bound.page_bytes).then_some(Budgets { page_bytes, ..now })
         }
-        Problem::DictionaryTooLarge { needs, free } => {
+        Shortage::Dictionary { needs, free } => {
             let dictionary_bytes = (now.dictionary_bytes - free).saturating_add(needs);
             (dictionary_bytes <= bound.dictionary_bytes).then_some(Budgets {
                 dictionary_bytes,
                 ..now
             })
         }
-        _ => None,
     }
 }

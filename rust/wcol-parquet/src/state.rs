@@ -8,35 +8,21 @@ use wcol_predicate::{CmpOp, ColumnMeta, CompiledPredicate, Literal, Predicate, T
 
 use crate::encoding::{Encoding, Physical};
 
-/// How a planned column is used.
+/// Whether a planned column's values are kept for the caller, whatever predicates are on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnRole {
     Materialize,
-    FilterMask,
-    Both,
+    /// Its values are read for its predicates alone.
+    FilterOnly,
 }
 
-impl ColumnRole {
-    /// Independent output vs filter use. Unused columns materialize (the scan default).
-    pub fn from_usage(materialize: bool, filter: bool) -> Self {
-        match (materialize, filter) {
-            (true, true) => Self::Both,
-            (false, true) => Self::FilterMask,
-            _ => Self::Materialize,
-        }
-    }
-
-    pub fn materialize(self) -> bool {
-        matches!(self, Self::Materialize | Self::Both)
-    }
-}
-
-/// Filter fusion settings. Empty specs mean no fused filter (materialize only).
+/// The rows a scan keeps, and the columns it keeps of them: by default, all.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fusion {
     /// One role per planned column. Empty: every column materializes.
     pub roles: Vec<ColumnRole>,
-    /// Predicates; `column` is the planned column index.
+    /// The predicates the scanner evaluates, on planned column indexes. One it cannot
+    /// ([`plan_fusion`]) is an error.
     pub specs: Vec<Predicate>,
     pub rows: Listed,
 }

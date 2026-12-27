@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use wcol_data::error::WcolResult;
 use wcol_data::WcolColumn;
-use wcol_parquet::{Counters, SourceNs};
+use wcol_parquet::{Counters, Fusion, SourceNs};
 use wcol_predicate::Predicate;
 
 #[cfg(feature = "csv")]
@@ -45,10 +45,16 @@ macro_rules! of_each {
 }
 
 impl Input {
-    pub fn open(program: &ScanProgram, dictionaries: Dictionaries) -> WcolResult<Self> {
+    /// The source `program` reads. Only a Parquet file's scanner takes `fusion`: no other source
+    /// has a planned column for it to be on.
+    pub fn open(
+        program: &ScanProgram,
+        dictionaries: Dictionaries,
+        fusion: Fusion,
+    ) -> WcolResult<Self> {
         Ok(match &program.source.input {
             ScanInput::Parquet(parquet) => {
-                Self::Parquet(ParquetScan::open(program, parquet, dictionaries)?)
+                Self::Parquet(ParquetScan::open(program, parquet, dictionaries, fusion)?)
             }
             #[cfg(feature = "csv")]
             ScanInput::Csv(csv) => Self::Csv(CsvScan::open(program, csv)?),
@@ -78,7 +84,7 @@ impl Input {
         }
     }
 
-    pub fn parquet_mut(&mut self) -> Option<&mut ParquetScan> {
+    fn parquet_mut(&mut self) -> Option<&mut ParquetScan> {
         match self {
             Self::Parquet(scan) => Some(scan),
             #[cfg(feature = "csv")]

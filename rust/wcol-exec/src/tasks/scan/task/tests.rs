@@ -1,10 +1,12 @@
 use super::memory::fused_bytes;
 use super::*;
+use crate::program::row_id::{row_id, RowPosition};
 use crate::program::types::{AggExpr, AggKind, KeyOrder, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::output::{Combines, Kept, RowOutput};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
+use crate::tasks::scan::program::ingest::IngestGroup;
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use crate::tasks::scan::program::scanner::ScannerSettings;
 use crate::tasks::scan::program::{predicates_bytes, RowGroups, ScanInput};
@@ -183,7 +185,7 @@ fn fused_scan_starts_with_zero_counters() {
 }
 
 #[test]
-fn fused_plus_residual_without_output_is_both() {
+fn fused_plus_residual_without_output_materializes() {
     let filter = vec![
         gt_zero(),
         Predicate::Compare {
@@ -194,7 +196,7 @@ fn fused_plus_residual_without_output_is_both() {
     ];
     let program = program(filter, count_by(Vec::new(), 1));
     let split = split_fusion(&program, &[0, 1, 2], None).unwrap();
-    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::Both);
+    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::Materialize);
     assert_eq!(split.fused.specs.len(), 1);
     assert_eq!(split.remaining.len(), 1);
 }
@@ -209,16 +211,16 @@ fn an_integer_list_fuses() {
     };
     let program = program(vec![listed], count_by(Vec::new(), 1));
     let split = split_fusion(&program, &[0, 1, 2], None).unwrap();
-    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterMask);
+    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterOnly);
     assert_eq!(split.fused.specs.len(), 1);
     assert!(split.remaining.is_empty());
 }
 
 #[test]
-fn fused_only_without_output_is_filter_mask() {
+fn fused_only_without_output_is_filter_only() {
     let program = program(vec![gt_zero()], count_by(Vec::new(), 1));
     let split = split_fusion(&program, &[0, 1, 2], None).unwrap();
-    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterMask);
+    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterOnly);
     assert!(split.remaining.is_empty());
 }
 
@@ -263,6 +265,38 @@ fn a_list_of_row_ids_is_the_rows_the_scanner_keeps() {
     assert_eq!(split.remaining.len(), 3);
     let without = split_fusion(&program, &[1, 2], None).unwrap();
     assert_eq!((without.row_ids, without.remaining.len()), (None, 4));
+}
+
+#[test]
+fn row_ids_name_rows_of_the_scans_own_row_groups() {
+    let id = |source, row_group, row| {
+        let position = RowPosition {
+            source,
+            row_group,
+            row,
+        };
+        row_id(position).unwrap()
+    };
+    let at = |source, row_group| IngestGroup {
+        source,
+        row_group,
+        rows: 50,
+        chunks: Vec::new(),
+        deleted: Default::default(),
+    };
+    // The scan reads row groups 7 and 2 of object 1 and 7 of object 0, in that order.
+    let scanned = [at(1, 7), at(1, 2), at(0, 7)];
+    let ids = vec![
+        id(1, 2, 40),
+        id(1, 7, 3),
+        id(1, 2, 5),
+        id(0, 7, 1),
+        id(1, 3, 0),
+        id(1, 2, 40),
+        -1,
+    ];
+    assert_eq!(rows_named(ids, &scanned), [vec![3], vec![5, 40], vec![1]]);
+    assert_eq!(rows_named(vec![], &scanned), vec![Vec::<u64>::new(); 3]);
 }
 
 /// A predicate the scanner does not fuse runs on a filter of the task's, which holds the mask of

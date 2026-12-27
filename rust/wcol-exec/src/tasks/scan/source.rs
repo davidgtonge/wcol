@@ -9,12 +9,11 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 
 use wcol_parquet::schedule::Op;
-use wcol_parquet::{footer_budgets, reservation, Action, Budgets, Event, Scanner};
+use wcol_parquet::{footer_budgets, reservation, Action, Budgets, Event, Fusion, Scanner};
 
 use super::claims::{Claims, More};
 use super::scan_memory::ScanMemory;
 
-use crate::program::row_id::row_position;
 use crate::program::types::READ_TICKETS;
 use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{
@@ -125,11 +124,13 @@ pub type Lent<'s> = (WcolBatch<'s>, Option<&'s [u32]>);
 
 impl ParquetScan {
     /// Open a scan of `program`'s row groups with the settings its planner sized: its claim
-    /// units if it has any, else its row groups in order.
+    /// units if it has any, else its row groups in order. The scanner evaluates `fusion`, on
+    /// planned columns, the footer's.
     pub fn open(
         program: &ScanProgram,
         RowGroups { groups, scan }: &RowGroups,
         dictionaries: Dictionaries,
+        fusion: Fusion,
     ) -> WcolResult<Self> {
         let source = &program.source;
         let batch_rows = program.batch_rows as usize;
@@ -167,7 +168,8 @@ impl ParquetScan {
         };
         let room = ScannerRoom::new(now, bound, copy);
         let names = footer.names();
-        let scanner = Scanner::new(footer.footer, config)
+        let roles = fusion.roles.clone();
+        let scanner = Scanner::new(footer.footer, config, fusion)
             .map_err(|error| describe(error, &names, &footer.row_groups))?;
         Ok(Self {
             scanner,
@@ -190,26 +192,12 @@ impl ParquetScan {
                 row_group: None,
                 rows_lent: 0,
                 row_ids,
-                roles: Vec::new(),
+                roles,
             },
             skipping,
             reserved,
             room,
         })
-    }
-
-    /// Compile fused filters. `specs` use planned column indexes (footer order).
-    pub fn set_fusion(&mut self, fusion: wcol_parquet::Fusion) -> WcolResult<()> {
-        let roles = fusion.roles.clone();
-        let fused = !fusion.specs.is_empty() || fusion.rows != wcol_parquet::Listed::All;
-        self.scanner
-            .set_fusion(fusion)
-            .map_err(|error| describe(error, &self.names, &self.lending.row_groups))?;
-        if fused && self.scanner.selection().is_none() {
-            return Err("fused predicates produced no selection".into());
-        }
-        self.lending.roles = roles;
-        Ok(())
     }
 
     /// Drop the rows that fail `bound`, a predicate on a planned column, from the next row
@@ -238,11 +226,6 @@ impl ParquetScan {
     /// Exclusive nanoseconds of page load versus value decode.
     pub fn source_ns(&self) -> wcol_parquet::SourceNs {
         self.scanner.source_ns()
-    }
-
-    /// The rows of each of the scan's row groups that `ids` names ([`rows_named`]).
-    pub fn rows_named(&self, ids: Vec<i64>) -> Vec<Vec<u64>> {
-        rows_named(ids, &self.lending.row_groups)
     }
 
     /// Make at most one scanner step: tell it a finished read or the answer to its ask, and
@@ -296,9 +279,6 @@ impl ParquetScan {
             }
             Action::Batch(batch) => {
                 begin(&batch, &mut self.lending)?;
-                if !self.lending.roles.is_empty() && batch.selection().is_none() {
-                    return Err("fused predicates produced no selection".into());
-                }
                 let selection = batch.selection();
                 Ok(Next::Rows(lend(batch, &self.lending, views), selection))
             }
@@ -331,10 +311,11 @@ impl ParquetScan {
                 }
             }
             Action::Done => Ok(Next::Done),
-            Action::Failed(error) => match self.room.ask(error) {
+            Action::NeedRoom(need) => match self.room.ask(need) {
                 true => Ok(Next::Grow),
-                false => Err(describe(error, &self.names, &self.lending.row_groups)),
+                false => Err(describe(need.into(), &self.names, &self.lending.row_groups)),
             },
+            Action::Failed(error) => Err(describe(error, &self.names, &self.lending.row_groups)),
         }
     }
 
@@ -345,7 +326,7 @@ impl ParquetScan {
     }
 
     /// The host granted the growth [`Self::growth`] asks for, and the scanner's room grows by
-    /// it, or refused it, which fails the scan as the page or dictionary did.
+    /// it, or refused it, which fails the scan for want of it.
     pub fn grown(&mut self, grant: Grant) -> WcolResult<()> {
         let describe = |error| describe(error, &self.names, &self.lending.row_groups);
         let room = self.room.answer(grant, describe)?;
@@ -459,28 +440,6 @@ impl ParquetScan {
 /// Whether `row_groups` are in one object, so that the numbers claim units name them by differ.
 fn of_one_object(row_groups: &[RowGroupAt]) -> bool {
     (row_groups.windows(2)).all(|two| two[0].source == two[1].source)
-}
-
-/// The rows `ids` names in each of the scan's `row_groups`, ascending: what a filter on the row-id
-/// column keeps, for the scanner to keep ([`wcol_parquet::Fusion::rows`]). Ids of other objects and
-/// row groups name none of them.
-fn rows_named(mut ids: Vec<i64>, row_groups: &[RowGroupAt]) -> Vec<Vec<u64>> {
-    // An id packs a row under its row group: in id order, each group's rows come ascending.
-    // Sorting the ids is the integer sort a filter's `IN` list already has, where sorting
-    // each group's rows would be one more in the Wasm.
-    ids.sort_unstable();
-    ids.dedup();
-    let mut rows = vec![Vec::new(); row_groups.len()];
-    for position in ids.into_iter().filter_map(row_position) {
-        let named = RowGroupAt {
-            source: position.source,
-            row_group: position.row_group,
-        };
-        if let Some(at) = row_groups.iter().position(|&at| at == named) {
-            rows[at].push(position.row);
-        }
-    }
-    rows
 }
 
 mod lending;

@@ -675,7 +675,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   rest as a grant, up to the footer's bound, and the scan goes on from that page (`ScannerRoom`).
   The pages' room at least doubles, so a scan of many large pages moves them few times.
   DuckDB writes a chunk's texts in pages of up to 100 MiB, past any scan's floor. Refused, the
-  scan fails, and says how much it lacked (`PageTooLarge`, `DictionaryTooLarge`); in a graph of
+  scan fails, and says how much it lacked (`Shortage`); in a graph of
   rows alone it first waits (below). The footer bounds a page
   by its whole chunk and a dictionary by what its page could decompress to, five to a hundred
   times what ClickBench's file holds, so below the bounds a scan is sized for what its columns
@@ -698,8 +698,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   groups, so each is planned as if alone in the seven eighths (`GraphMemory::row_scan`), as is a scan that
   writes its own Parquet file. Sharing them
   out instead gave each scan less than its pages: Q23's nine groups on ten row groups of hits
-  had 0.7 MB for WatchID's 1 MiB pages at a 128 MB budget, and it failed when one came
-  (`PageTooLarge`). A scan that takes a turn first has mimalloc give back what ended tasks
+  had 0.7 MB for WatchID's 1 MiB pages at a 128 MB budget, and it failed when one came. A scan that takes a turn first has mimalloc give back what ended tasks
   freed (`alloc_track::give_back_freed`), which it otherwise keeps for a second: at a 104 MB
   budget and two threads Q23's anonymous memory reached 162 to 183 MB, and 80 to 88 with it.
   A budget that holds every scan at once plans and runs as before.

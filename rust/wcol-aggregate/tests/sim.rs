@@ -2224,7 +2224,7 @@ fn a_rank_must_name_a_count_of_a_grouped_query() {
 }
 
 #[test]
-fn having_drops_groups_before_the_rank_resident_or_spilled() {
+fn having_drops_groups_before_a_cut_resident_or_spilled() {
     let mut rng = Rng(41);
     let streams: Vec<_> = (0..3)
         .map(|_| input(&mut rng, Keys::Numeric, 3, 200, 400))
@@ -2248,7 +2248,7 @@ fn having_drops_groups_before_the_rank_resident_or_spilled() {
             min,
             max,
         });
-        for cut in [Cut::None, Cut::Rank(0)] {
+        for cut in [Cut::None, Cut::Rank(0), Cut::Least, Cut::Any] {
             let limit = Limit {
                 skip: 0,
                 fetch: Some(5),
@@ -2263,7 +2263,13 @@ fn having_drops_groups_before_the_rank_resident_or_spilled() {
                 let (out, _) = run(c, bytes.clone(), 1, 3_000, NEVER).unwrap();
                 let (got, ..) = read_output(&grouped_schema(), &out);
                 let case = format!("{limit:?}, {groups} groups");
-                assert_top(Keys::Numeric, &got, &kept, &limit, &case);
+                if cut == Cut::Any {
+                    // Any five of them.
+                    assert_eq!(got.len(), kept.len().min(5), "{case}");
+                    assert!(got.iter().all(|(k, v)| kept.get(k) == Some(v)), "{case}");
+                } else {
+                    assert_top(Keys::Numeric, &got, &kept, &limit, &case);
+                }
             }
         }
     }

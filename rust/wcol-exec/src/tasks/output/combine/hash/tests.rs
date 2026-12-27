@@ -1,13 +1,12 @@
 use super::*;
 use wcol_aggregate::canonical_key_hash;
 use wcol_aggregate::schema::{put_key, Part};
-use wcol_data::catalog::{ColumnKind, PhysicalType};
+use wcol_data::catalog::PhysicalType;
 use wcol_data::{IntValues, WcolColumn};
 
 fn catalog() -> Vec<CatalogColumn> {
-    let column = |name: &str, kind, physical| CatalogColumn {
+    let column = |name: &str, physical| CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
@@ -16,8 +15,8 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column("i", ColumnKind::Number, PhysicalType::Int64),
-        column("s", ColumnKind::Text, PhysicalType::ByteArray),
+        column("i", PhysicalType::Int64),
+        column("s", PhysicalType::ByteArray),
     ]
 }
 

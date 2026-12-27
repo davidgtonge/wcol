@@ -2,7 +2,7 @@ use super::*;
 use crate::kernels::filter::{mark_selected, BatchFilter};
 use crate::kernels::sort::sort_rows;
 use crate::program::types::KeyOrder;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_data::OwnedColumn;
 
 /// Rows of an id (column 0), a first key (1) and a second key (2), NULL where `None`.
@@ -25,7 +25,6 @@ fn catalog() -> Vec<CatalogColumn> {
         .iter()
         .map(|name| CatalogColumn {
             name: (*name).into(),
-            kind: ColumnKind::Number,
             physical: PhysicalType::Int64,
             type_length: 0,
             logical: wcol_data::catalog::Logical::None,

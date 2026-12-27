@@ -14,7 +14,7 @@ use crate::transport::spill::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{
     DictEntries, IntValues, OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress,
@@ -29,7 +29,6 @@ const SLOT: usize = 16 << 10;
 fn catalog() -> Vec<CatalogColumn> {
     let column = |name: &str| CatalogColumn {
         name: name.into(),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
@@ -486,7 +485,6 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
         assert_eq!(decode_join_program(&mut body).unwrap(), program);
     }
     let mut text = program.clone();
-    text.catalog[2].kind = ColumnKind::Text;
     text.catalog[2].physical = PhysicalType::ByteArray;
     let mut types = program.clone();
     types.catalog[2].logical = Logical::Date;
@@ -629,8 +627,7 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
     let mut catalog = catalog();
     for name in ["ps", "pt", "bs", "bt"] {
         let mut column = catalog[0].clone();
-        (column.name, column.kind, column.physical) =
-            (name.into(), ColumnKind::Text, PhysicalType::ByteArray);
+        (column.name, column.physical) = (name.into(), PhysicalType::ByteArray);
         catalog.push(column);
     }
     for null_safe in [[false; 3], [false, true, false], [true; 3]] {
@@ -790,8 +787,7 @@ fn a_long_text_joined_to_many_rows_needs_no_more_room() {
     let mut catalog = catalog();
     for name in ["ps", "pt", "bs", "bt"] {
         let mut column = catalog[0].clone();
-        (column.name, column.kind, column.physical) =
-            (name.into(), ColumnKind::Text, PhysicalType::ByteArray);
+        (column.name, column.physical) = (name.into(), PhysicalType::ByteArray);
         catalog.push(column);
     }
     let matched: &[JoinKind] = &[JoinKind::Inner, JoinKind::Left, JoinKind::Full];

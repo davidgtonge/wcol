@@ -236,7 +236,6 @@ impl CopiedFooter {
 mod tests {
     use super::*;
     use crate::tasks::page_copy::program::{CopiedChunk, CopiedRowGroup};
-    use wcol_data::catalog::ColumnKind;
     use wcol_parquet::codec::Codec;
 
     /// Two inputs' one-chunk row groups: input 1's chunk takes two reads.
@@ -255,7 +254,6 @@ mod tests {
             inputs: 2,
             columns: vec![CatalogColumn {
                 name: "v".into(),
-                kind: ColumnKind::Number,
                 physical: wcol_data::catalog::PhysicalType::Int64,
                 type_length: 0,
                 logical: wcol_data::catalog::Logical::None,

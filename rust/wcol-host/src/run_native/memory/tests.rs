@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::*;
 use wcol_aggregate::Reducer;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 
@@ -431,9 +431,8 @@ impl Pool {
 /// A reducer of COUNT(*) and SUM(Price) by `group_by`, of ClickBench's column types: a text
 /// URL, an INT32 region, an INT64 user and a DOUBLE price.
 pub fn reducer(group_by: u32, target: SpillTarget) -> HashReducerProgram {
-    let column = |name: &str, kind, physical| CatalogColumn {
+    let column = |name: &str, physical| CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
@@ -449,10 +448,10 @@ pub fn reducer(group_by: u32, target: SpillTarget) -> HashReducerProgram {
     HashReducerProgram {
         producer_count: 2,
         catalog: vec![
-            column("URL", ColumnKind::Text, PhysicalType::ByteArray),
-            column("RegionID", ColumnKind::Number, PhysicalType::Int32),
-            column("UserID", ColumnKind::Number, PhysicalType::Int64),
-            column("Price", ColumnKind::Number, PhysicalType::Double),
+            column("URL", PhysicalType::ByteArray),
+            column("RegionID", PhysicalType::Int32),
+            column("UserID", PhysicalType::Int64),
+            column("Price", PhysicalType::Double),
         ],
         group_by: vec![group_by],
         aggregates: vec![agg(AggKind::CountStar, None), agg(AggKind::Sum, Some(3))],

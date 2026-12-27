@@ -32,7 +32,7 @@ use crate::plan::sql_parser::{
 use crate::plan::table_files::TableFiles;
 use std::borrow::Cow;
 use wcol_data::catalog::PhysicalType;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
+use wcol_data::catalog::{CatalogColumn, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedColumn, OwnedWcolBatch};
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type};
@@ -97,7 +97,6 @@ impl<'a> Table<'a> {
 pub(crate) fn row_id_catalog_column() -> CatalogColumn {
     CatalogColumn {
         name: "__row_id".to_string(),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
@@ -135,7 +134,6 @@ pub(crate) fn computed_catalog_column(
     };
     let column = CatalogColumn {
         name: "__computed".to_string(),
-        kind: expr.kind(),
         physical,
         type_length: 0,
         logical: Logical::None,
@@ -319,11 +317,7 @@ pub(crate) fn leaf_columns<'a>(leaves: &'a [Leaf], numbers: &[NumberKind]) -> Ve
     (leaves.iter().enumerate())
         .map(|(at, leaf)| Column {
             name: leaf.name.as_str(),
-            kind: if PhysicalType::is_bytes(leaf.physical) {
-                ColumnKind::Text
-            } else {
-                ColumnKind::Number
-            },
+            kind: leaf.physical.kind(),
             numbers: Numbers::of(leaf.physical, number(at)),
             print: print(leaf.logical),
             side: None,

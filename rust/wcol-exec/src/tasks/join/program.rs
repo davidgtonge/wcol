@@ -14,7 +14,7 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType, MAX_G
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
-const JOIN_WIRE_VERSION: u8 = 6;
+const JOIN_WIRE_VERSION: u8 = 7;
 
 /// Which rows a join keeps, of the pairs of a build row and a probe row whose keys are equal
 /// and that its residual keeps: those pairs (`Inner`); those, and each probe row of none with
@@ -101,7 +101,7 @@ impl JoinProgram {
         }
         let kind = |column: u32| {
             let column = self.catalog.get(column as usize)?;
-            match (column.kind, column.logical) {
+            match (column.kind(), column.logical) {
                 (ColumnKind::Text, _) => Some((ColumnKind::Text, Logical::None)),
                 (ColumnKind::Number, _) if !joins_on(column.physical) => None,
                 // Plain integers of any width are one type: each is its stored value.

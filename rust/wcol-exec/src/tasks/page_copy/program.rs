@@ -140,14 +140,12 @@ mod tests {
     use super::*;
     use crate::program::error::tests::assert_refuses_damage;
     use crate::program::stream_program::{plan_operator, PROGRAM_TAG};
-    use wcol_data::catalog::ColumnKind;
 
     fn program(inputs: usize, input: u16) -> PageCopyProgram {
         PageCopyProgram {
             inputs,
             columns: vec![CatalogColumn {
                 name: "v".into(),
-                kind: ColumnKind::Number,
                 physical: wcol_data::catalog::PhysicalType::Int64,
                 type_length: 0,
                 logical: wcol_data::catalog::Logical::None,

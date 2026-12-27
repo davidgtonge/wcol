@@ -12,7 +12,7 @@ use wcol_data::catalog::CatalogColumn;
 
 /// The body's first byte, which its layout's every change bumps: a host refuses a program of a
 /// planner that lays it out otherwise.
-const REDUCER_WIRE_VERSION: u8 = 1;
+const REDUCER_WIRE_VERSION: u8 = 2;
 
 /// The body of a hash reducer program, after its opcode, as [`decode_hash_reducer_program`]
 /// reads it: the same for both reducers.

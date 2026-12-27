@@ -160,7 +160,7 @@ pub(crate) fn no_rows(
     catalog: &[CatalogColumn],
 ) -> WcolResult<OwnedWcolBatch> {
     let empty = |&Renamed { to, .. }: &Renamed| match catalog.get(to as usize) {
-        Some(column) if column.kind == ColumnKind::Text => {
+        Some(column) if column.kind() == ColumnKind::Text => {
             OwnedColumn::utf8(to, vec![0], Vec::new(), Vec::new())
         }
         Some(column) if column.physical.is_float() => OwnedColumn::f64(to, Vec::new(), Vec::new()),

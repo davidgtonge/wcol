@@ -108,7 +108,7 @@ pub struct Groups {
 }
 
 /// The version of a finaliser's program, its input's and its tail's bytes.
-const FINALISE_WIRE_VERSION: u8 = 12;
+const FINALISE_WIRE_VERSION: u8 = 13;
 
 const ADD_MULTIPLE: u8 = 0;
 const KEY_PLUS: u8 = 1;

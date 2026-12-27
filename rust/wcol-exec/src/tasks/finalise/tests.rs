@@ -2,12 +2,11 @@ use super::*;
 use crate::program::error::tests::assert_refuses_damage;
 use crate::program::types::{AddMultiple, AggKind, Apply, GroupValue, Operand, ValueOp};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
-use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{Logical, PhysicalType};
 
-fn column(name: &str, kind: ColumnKind, physical: PhysicalType) -> CatalogColumn {
+fn column(name: &str, physical: PhysicalType) -> CatalogColumn {
     CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
@@ -79,8 +78,8 @@ fn program() -> FinaliseProgram {
 fn groups() -> Groups {
     Groups {
         catalog: vec![
-            column("URL", ColumnKind::Text, PhysicalType::ByteArray),
-            column("UserID", ColumnKind::Number, PhysicalType::Int64),
+            column("URL", PhysicalType::ByteArray),
+            column("UserID", PhysicalType::Int64),
         ],
         group_by: vec![0],
         aggregates: vec![

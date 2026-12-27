@@ -155,11 +155,9 @@ fn a_parquet_sink_keeps_the_writers_class() {
 /// to one partition, and drops the rows the selection drops.
 #[test]
 fn a_hash_split_sends_each_key_to_one_partition() {
-    use wcol_data::catalog::ColumnKind;
     use wcol_data::{IntValues, SelectionMask, WcolColumn};
     let catalog = vec![CatalogColumn {
         name: "k".into(),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
@@ -209,10 +207,8 @@ fn a_hash_split_sends_each_key_to_one_partition() {
 /// partition for its source.
 #[test]
 fn every_frame_of_a_part_names_it() {
-    use wcol_data::catalog::ColumnKind;
     let catalog = [CatalogColumn {
         name: "k".into(),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,

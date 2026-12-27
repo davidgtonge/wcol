@@ -2,15 +2,14 @@
 //! columns, two row groups read in the order 5, 3.
 
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
-use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_parquet::footer::PageRanges;
 
 const SNAPPY: i32 = 1;
 
 pub fn catalog() -> Vec<CatalogColumn> {
-    let column = |name: &str, kind, physical, max_def| CatalogColumn {
+    let column = |name: &str, physical, max_def| CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
@@ -19,9 +18,9 @@ pub fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column("id", ColumnKind::Number, PhysicalType::Int64, 0),
-        column("score", ColumnKind::Number, PhysicalType::Double, 1),
-        column("url", ColumnKind::Text, PhysicalType::ByteArray, 1),
+        column("id", PhysicalType::Int64, 0),
+        column("score", PhysicalType::Double, 1),
+        column("url", PhysicalType::ByteArray, 1),
     ]
 }
 

@@ -3,14 +3,12 @@ use crate::plan::job_plan::plan_with;
 use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::union_table::written_columns;
 use std::path::PathBuf;
-use wcol_data::catalog::ColumnKind;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::ErrorClass;
 
 fn held(physical: PhysicalType, logical: Logical) -> CatalogColumn {
     CatalogColumn {
         name: "held".into(),
-        kind: ColumnKind::Number,
         physical,
         type_length: 0,
         logical,

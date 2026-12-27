@@ -68,7 +68,7 @@ function load() {
     throw unsupported(why, undefined);
   }
   try {
-    return createRequire(import.meta.url)(packageOf(platform));
+    return /** @type {Addon} */ (createRequire(import.meta.url)(packageOf(platform)));
   } catch (cause) {
     throw whyNot(platform, cause);
   }

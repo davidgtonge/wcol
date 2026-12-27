@@ -12,7 +12,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader};
+use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchOptions};
 use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
@@ -86,8 +86,7 @@ impl WcolTable {
             sql: format!("{}\n;", asked.sql),
             ..asked.clone()
         };
-        // An answer's columns are known before its rows are made, and dropped it makes no more.
-        let schema = RecordBatchReader::schema(&ended.answer(Arc::default())?);
+        let schema = ended.schema()?;
         let mut names = HashSet::new();
         for field in schema.fields() {
             if !names.insert(field.name().to_lowercase()) {
@@ -109,7 +108,7 @@ impl WcolTable {
             sql,
             ..self.asked.clone()
         };
-        asked.answer(Arc::default()).ok()?;
+        asked.schema().ok()?;
         Some(Self {
             asked,
             schema: Arc::new(schema),
@@ -136,13 +135,20 @@ impl Asked {
         }
     }
 
-    fn answer(&self, stop: Arc<AtomicBool>) -> Result<wcol_arrow::RecordBatches> {
-        let query = Query {
+    fn query(&self) -> Query {
+        Query {
             tables: Arc::clone(&self.tables),
             sql: self.sql.clone(),
             limits: self.limits,
-        };
-        wcol_arrow::record_batches(query, self.threads, stop).map_err(failed)
+        }
+    }
+
+    fn schema(&self) -> Result<SchemaRef> {
+        wcol_arrow::answer_schema(self.query(), self.threads).map_err(failed)
+    }
+
+    fn answer(&self, stop: Arc<AtomicBool>) -> Result<wcol_arrow::RecordBatches> {
+        wcol_arrow::record_batches(self.query(), self.threads, stop).map_err(failed)
     }
 }
 

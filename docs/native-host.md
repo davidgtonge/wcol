@@ -1327,6 +1327,11 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      - So the 64-way plan is under a tenth of the gap. The scan is most of it: 1,060 ms for
        those queries against DuckDB's 620 for the whole query. Four reducers per worker is the
        first native setting to try when stage 4 picks partitions per worker.
+     - **The planner's own count is now at most 64, or 8 a scan if that is more** (2026-12-27;
+       `share_threads`). It was 128 whatever the threads. At 10 million rows and 4 threads, from
+       128 to 64: Q10 28 → 22 ms, Q11 32 → 26 ms, Q8, Q15 and Q35 7 to 9% less, and Q32 287 →
+       300 ms. 32 did more for Q10 (20 ms) but took Q32 to 321 ms. Joins, windows and shards
+       keep their counts, and so does the Cloudflare host.
    - **Deferred past the first numbers:**
      - the reviews' structural findings (2026-12-06), unless one blocks the path;
      - TypeScript (v2-host stage 5);

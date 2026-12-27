@@ -574,6 +574,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
         config.cross_slot = CrossSlot::Thread;
         config.fetch_depth = NATIVE_FETCH_DEPTH;
         config.reads_ahead = Some(NATIVE_READS_AHEAD);
+        config.share_threads();
         // It sizes its reducers' tables when it opens the graph, unless the job fixes their target.
         if hints.target_group_bytes.is_none() {
             config.hash_aggregate.tables = Tables::HostShare;

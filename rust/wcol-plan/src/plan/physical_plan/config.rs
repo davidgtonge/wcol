@@ -84,6 +84,9 @@ pub struct HashAggregateConfig {
     /// combine it in several families; it refuses the plan instead of going past this. An
     /// explicit `reducers` is bounded only by the stream limit. At least 1.
     pub max_reducers: u32,
+    /// The most of them for an aggregate that one task writes, where its reducers share a few
+    /// threads ([`PhysicalPlannerConfig::share_threads`]). At least 1.
+    pub max_threaded: u32,
     /// The most partitions the planner picks on its own for an aggregate written as one
     /// Parquet shard a partition, each shard's sink beside its reducers. At least 1.
     pub max_shards: u32,
@@ -152,6 +155,7 @@ impl Default for HashAggregateConfig {
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
             max_reducers: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
+            max_threaded: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
             max_shards: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
             reducers: None,
             group_spill_enabled: true,
@@ -186,6 +190,13 @@ pub const NATIVE_READS_AHEAD: usize = 1;
 /// columns share them, as smaller buffers would make reads too small.
 pub const WINDOW_BUFFERS: usize = 8;
 
+/// The most reducers the native host has for each scan, of which it has one a thread, or in all if
+/// that is more. Each opens a table, and two buffers for each scan, whatever it is sent: at 4
+/// threads and 10 million rows, 128 took Q10 a fifth more CPU time than 64. At 32, the larger
+/// tables of Q32's 10 million groups took it a tenth more.
+const REDUCERS_A_SCAN: u32 = 8;
+const NATIVE_REDUCERS: u32 = 64;
+
 /// Of the memory a host runs a graph within, the eighths its scans' floors may take, evenly
 /// between them. The rest opens the reducers and the finaliser, and grows the reducers'
 /// tables.
@@ -215,6 +226,13 @@ impl PhysicalPlannerConfig {
         self.memory = Some(usize::try_from(memory).unwrap_or(usize::MAX));
     }
 
+    /// Size the plan for a host whose tasks share its threads: no more reducers than keep those
+    /// busy ([`REDUCERS_A_SCAN`]). Joins have as many tasks as their build sides need.
+    pub fn share_threads(&mut self) {
+        let reducers = self.max_nodes.saturating_mul(REDUCERS_A_SCAN);
+        self.hash_aggregate.max_threaded = largest_reducer_count(reducers.max(NATIVE_REDUCERS));
+    }
+
     /// What each scan of a graph of rows alone may take, as such scans take turns
     /// ([`ROW_SCAN_EIGHTHS`]): no scan is refused its floor for the scans beside it.
     pub fn row_scan_memory(&self) -> Option<usize> {
@@ -242,6 +260,7 @@ impl PhysicalPlannerConfig {
             (self.min_bytes_per_node == 0, "min_bytes_per_node"),
             (self.max_nodes == 0, "max_nodes"),
             (hash.max_reducers == 0, "hash_aggregate.max_reducers"),
+            (hash.max_threaded == 0, "hash_aggregate.max_threaded"),
             (hash.max_shards == 0, "hash_aggregate.max_shards"),
             (
                 hash.target_group_bytes == 0,

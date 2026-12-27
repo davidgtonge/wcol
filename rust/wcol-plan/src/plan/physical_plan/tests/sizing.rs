@@ -158,6 +158,20 @@ fn a_memory_budget_bounds_the_reducers_and_shares_the_scans_part() {
 }
 
 #[test]
+fn a_host_whose_tasks_share_threads_has_reducers_for_those() {
+    let threaded = |scans| {
+        let mut config = PhysicalPlannerConfig::for_coordinator(scans);
+        config.share_threads();
+        let hash = config.hash_aggregate;
+        // What a join or a shard may have is as it was.
+        assert_eq!((hash.max_reducers, hash.max_shards), (128, 128));
+        hash.max_threaded
+    };
+    let reducers = [1, 4, 8, 15, 16, 128].map(threaded);
+    assert_eq!(reducers, [64, 64, 64, 64, 128, 128]);
+}
+
+#[test]
 fn the_cap_is_the_largest_power_of_two_within_the_stream_limit() {
     assert_eq!(largest_reducer_count(128), 128);
     assert_eq!(largest_reducer_count(100), 64);

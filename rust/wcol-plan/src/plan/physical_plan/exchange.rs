@@ -246,12 +246,16 @@ pub(super) fn hash_exchange_for(
             hash.max_reducers = (hash.max_reducers / families)
                 .min(shards)
                 .clamp(1, port_cap);
-            auto_reducer_count(
+            let needed = auto_reducer_count(
                 rows.groups,
                 rows.source,
                 group_state_bytes(&agg.aggregates),
                 &hash,
-            )?
+            )?;
+            match writers {
+                Writers::EachPartition => needed,
+                Writers::One => needed.min(largest_reducer_count(hash.max_threaded / families)),
+            }
         }
     };
     let reducers = match several {

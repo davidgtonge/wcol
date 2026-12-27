@@ -224,6 +224,11 @@ fn run(asked: &Asked) -> Ended {
     if let Some(odd) = odd {
         return Wrong(format!("a value that is not of {odd}"));
     }
+    match query.columns() {
+        Ok(None) => {} // A subquery runs first.
+        Ok(Some(planned)) if planned == columns => {}
+        planned => return Wrong(format!("{columns:?}, planned as {planned:?}")),
+    }
     let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
     if json["columns"] != Value::from(names) {
         return Wrong(format!("columns {}, and {columns:?}", json["columns"]));

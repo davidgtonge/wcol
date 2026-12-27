@@ -22,7 +22,7 @@ import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sinkTarget } from "./iceberg-append.ts";
 import { r2BindingSession } from "../r2.ts";
 import type { GraphJobContext, LiveAttempt } from "./context.ts";
-import type { GraphJobRecord, ModelTrainingSummary } from "./record.ts";
+import { type GraphJobRecord, jobBucket, type ModelTrainingSummary } from "./record.ts";
 import type { ModelArtifact } from "./publish.ts";
 import { liveGraph } from "./live.ts";
 import { takesEdges } from "../../../src/runtime/execution-graph.ts";
@@ -151,7 +151,7 @@ async function keptTable(
   prepared: Prepared,
   table: GraphResult,
 ): Promise<{ prepared: Prepared; footers: Uint8Array }> {
-  const bucketName = prepared.descriptor.bucket || "output";
+  const bucketName = jobBucket(prepared.descriptor);
   const bucket = r2Bucket(ctx.env, bucketName);
   const limit = createLimiter(FOOTER_READS);
   const objects = await Promise.all(

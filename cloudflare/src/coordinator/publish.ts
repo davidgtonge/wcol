@@ -41,12 +41,16 @@ export type Publication =
   | { kind: "model"; name: string };
 
 export function publicationOf(descriptor: JobDescriptor): Publication {
-  if (descriptor.kind === "parquet" && descriptor.append) return { kind: "iceberg", append: descriptor.append };
-  if (descriptor.kind === "parquet" && descriptor.bucket && descriptor.prefix !== undefined) {
-    return { kind: "parquet", bucket: descriptor.bucket, prefix: descriptor.prefix };
+  switch (descriptor.kind) {
+    case "json":
+      throw new WcolError("bug", "a json job has no publication");
+    case "parquet": {
+      const { append, bucket, prefix } = descriptor;
+      return append ? { kind: "iceberg", append } : { kind: "parquet", bucket, prefix };
+    }
+    case "model":
+      return { kind: "model", name: descriptor.modelName };
   }
-  if (descriptor.kind === "model" && descriptor.modelName) return { kind: "model", name: descriptor.modelName };
-  throw new WcolError("bug", `a ${descriptor.kind} job has no publication`);
 }
 
 /**

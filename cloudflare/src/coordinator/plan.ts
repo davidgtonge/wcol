@@ -19,7 +19,7 @@ import type { R2OutputBucket } from "../r2.ts";
 import { jobLimits, parseJobRequest, type JobRequest } from "./job-request.ts";
 import type { GraphJobContext } from "./context.ts";
 import type { GraphJobEnv } from "./env.ts";
-import { descriptorKey, graphObjectKey, type IcebergAppend, type JobDescriptor, type PinnedSource } from "./record.ts";
+import { descriptorKey, type DescriptorFacts, graphObjectKey, type IcebergAppend, type JobDescriptor, type PinnedSource, readDescriptor } from "./record.ts";
 import type { JobSettings } from "./settings.ts";
 
 /**
@@ -127,20 +127,24 @@ export async function planPinned(
   const plan = planJob(wasm, planRequest(request, objects.map((item) => ({ fileSize: item.size, footer: item.footer })), icebergTables, append));
   const graph = graphOf(plan);
   if (graph) assertNoStreamFanOut(graph);
-  const descriptor: JobDescriptor = {
+  const facts = {
     sources: objects.map(({ location, etag, size }) => ({ location, etag, size })),
     icebergTables,
-    append,
-    rowCap: plan.kind === "json" ? plan.rowCap : 0,
     byteCap: settings.jsonMaxBytes,
-    kind: plan.kind,
-    bucket: plan.kind === "parquet" ? plan.bucket : undefined,
-    prefix: plan.kind === "parquet" ? plan.prefix : undefined,
-    modelName: plan.kind === "model" ? plan.name : undefined,
-    modelOptions: plan.kind === "model" ? plan.options : undefined,
-    stepBody: plan.kind !== "model" && plan.step ? request.body : undefined,
   };
-  return { plan, descriptor };
+  return { plan, descriptor: descriptorOf(plan, facts, append, request.body) };
+}
+
+/** What recovery needs of `plan`, beside its graph, to run it as it was planned from `body`. Pure. */
+function descriptorOf(plan: JobPlan, facts: DescriptorFacts, append: IcebergAppend | undefined, body: string): JobDescriptor {
+  switch (plan.kind) {
+    case "json":
+      return { ...facts, kind: "json", rowCap: plan.rowCap, stepBody: plan.step ? body : undefined };
+    case "parquet":
+      return { ...facts, kind: "parquet", bucket: plan.bucket, prefix: plan.prefix, append, stepBody: plan.step ? body : undefined };
+    case "model":
+      return { ...facts, kind: "model", modelName: plan.name, modelOptions: plan.options };
+  }
 }
 
 export function unpinned(descriptor: JobDescriptor): boolean {
@@ -203,7 +207,7 @@ export async function loadDescriptor(ctx: GraphJobContext, jobId: string, digest
   // Written once, beside the first attempt, from a plan held in memory: no later attempt can
   // write it again, so a job without it is lost, and trying again finds the same.
   if (!bytes) throw new WcolError("bug", "job descriptor missing");
-  return JSON.parse(new TextDecoder().decode(bytes)) as JobDescriptor;
+  return readDescriptor(new TextDecoder().decode(bytes));
 }
 
 export async function pinsMatch(ctx: GraphJobContext, descriptor: JobDescriptor): Promise<boolean> {
@@ -225,22 +229,15 @@ export async function pinsMatch(ctx: GraphJobContext, descriptor: JobDescriptor)
   return true;
 }
 
-function storedPlan(descriptor: JobDescriptor, executable: ExecutionPlan, graphWire: Uint8Array): JobPlan {
-  if (descriptor.kind === "parquet") {
-    return {
-      kind: "parquet",
-      bucket: descriptor.bucket ?? "",
-      prefix: descriptor.prefix ?? "",
-      graph: executable,
-      graphWire,
-      step: descriptor.stepBody != null,
-    };
+function storedPlan(descriptor: JobDescriptor, graph: ExecutionPlan, graphWire: Uint8Array): JobPlan {
+  switch (descriptor.kind) {
+    case "json":
+      return { kind: "json", rowCap: descriptor.rowCap, step: descriptor.stepBody !== undefined, graph, graphWire };
+    case "parquet":
+      return { kind: "parquet", bucket: descriptor.bucket, prefix: descriptor.prefix, step: descriptor.stepBody !== undefined, graph, graphWire };
+    case "model":
+      return { kind: "model", name: descriptor.modelName, options: descriptor.modelOptions, graph, graphWire };
   }
-  if (descriptor.kind === "model") {
-    if (!descriptor.modelName || !descriptor.modelOptions) throw new WcolError("bug", "model job descriptor is incomplete");
-    return { kind: "model", name: descriptor.modelName, options: descriptor.modelOptions, graph: executable, graphWire };
-  }
-  return { kind: "json", step: descriptor.stepBody != null, rowCap: descriptor.rowCap, graph: executable, graphWire };
 }
 
 /** A job as recovery runs it: its immutable graph, read back from R2 once. */
@@ -299,14 +296,14 @@ export async function pinnedFooters(
 
 /** The next graph of a job of steps, planned from `steps`, what its steps run so far gave. */
 export async function planNext(ctx: GraphJobContext, prepared: Prepared, steps: readonly Uint8Array[]): Promise<QueryPlan> {
-  const { stepBody } = prepared.descriptor;
-  if (stepBody == null) throw new WcolError("bug", "not a job of steps");
-  const job = parseJobRequest(stepBody, jobLimits(ctx.env));
+  const { descriptor } = prepared;
+  if (descriptor.kind === "model" || descriptor.stepBody === undefined) throw new WcolError("bug", "not a job of steps");
+  const job = parseJobRequest(descriptor.stepBody, jobLimits(ctx.env));
   if (job.kind === "invalid") throw new WcolError("bug", `stored job request is invalid: ${job.error}`);
-  const footers = await pinnedFooters(ctx.env, prepared.descriptor.sources);
-  const plan = planJob(await ctx.wasm.load(), planRequest(job.request, footers, prepared.descriptor.icebergTables, prepared.descriptor.append), steps);
-  if (plan.kind !== prepared.plan.kind) throw new WcolError("bug", `a ${prepared.plan.kind} job planned a ${plan.kind} graph`);
-  if (plan.kind === "model") throw new WcolError("bug", "a model runs no steps");
+  const footers = await pinnedFooters(ctx.env, descriptor.sources);
+  const append = descriptor.kind === "parquet" ? descriptor.append : undefined;
+  const plan = planJob(await ctx.wasm.load(), planRequest(job.request, footers, descriptor.icebergTables, append), steps);
+  if (plan.kind !== descriptor.kind) throw new WcolError("bug", `a ${descriptor.kind} job planned a ${plan.kind} graph`);
   const graph = graphOf(plan);
   if (graph) assertNoStreamFanOut(graph);
   return plan;

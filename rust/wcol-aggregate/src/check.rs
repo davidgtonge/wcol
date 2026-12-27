@@ -2,7 +2,7 @@
 //! test, and by no release build.
 
 use crate::spill::{self, Parts};
-use crate::state::{At, Common, Last, Phase, RebuildWait, Receiving, Source, SpillWait, Then};
+use crate::state::{Common, Last, Phase, RebuildWait, ReceiveWait, Source, SpillWait, Then};
 use crate::table::Part;
 use crate::{Event, Reducer};
 
@@ -18,12 +18,12 @@ pub(crate) fn before(r: &Reducer, event: Event) -> Before {
     let (mut counted, mut kept) = (counted(&r.common), None);
     if event == Event::Done(r.op) {
         match &r.phase {
-            Phase::Receiving(Receiving {
-                at: At::Growing(_, growth),
+            Phase::Receiving {
+                wait: ReceiveWait::Grow(_, growth),
                 ..
-            })
+            }
             | Phase::Rebuilding {
-                wait: Some(RebuildWait::Grow(growth)),
+                wait: RebuildWait::Grow(growth),
                 ..
             }
             | Phase::Folding { growth, .. } => counted += growth.extra,
@@ -50,7 +50,7 @@ pub(crate) fn after(r: &Reducer, before: Before) {
     );
     match &r.phase {
         Phase::Failed(_) => return,
-        Phase::Receiving(_) => {
+        Phase::Receiving { .. } => {
             assert!(unsent, "{over}");
             let streams = spill::of_streams(&c.setup.config.schema, &c.spills);
             spill::check_parts(&c.spills, streams);
@@ -100,8 +100,8 @@ pub(crate) fn after(r: &Reducer, before: Before) {
 /// Whether rows of a frame or a block may wait for `phase` to end what it does.
 fn rows_wait(phase: &Phase) -> bool {
     match phase {
-        Phase::Receiving(from) => matches!(from.at, At::Growing(..)),
-        Phase::Rebuilding { wait, .. } => matches!(wait, Some(RebuildWait::Grow(_))),
+        Phase::Receiving { wait, .. } => matches!(wait, ReceiveWait::Grow(..)),
+        Phase::Rebuilding { wait, .. } => matches!(wait, RebuildWait::Grow(_)),
         Phase::Spilling { then, .. } => matches!(then, Then::Receive { .. } | Then::Rebuild { .. }),
         Phase::Folding { .. }
         | Phase::Sending { .. }

@@ -86,7 +86,7 @@ use spill::Decoded;
 pub use spill::{SpillStats, Volume};
 pub use state::Reducer;
 use state::{
-    At, Common, FoldScratch, Folded, Group, Input, OutputScratch, Phase, Receiving, Resident,
+    Common, FoldScratch, Folded, Group, Input, OutputScratch, Phase, ReceiveWait, Resident,
     Scratch, Setup, SpillScratch, SpillWait, TakeScratch,
 };
 pub use stats::ReduceStats;
@@ -315,10 +315,10 @@ impl Reducer {
         };
         Ok(Self {
             common,
-            phase: Phase::Receiving(Receiving {
-                at: At::Between,
+            phase: Phase::Receiving {
                 intake: bypass::Intake::FIRST,
-            }),
+                wait: ReceiveWait::Input,
+            },
             op: Op(1),
         })
     }

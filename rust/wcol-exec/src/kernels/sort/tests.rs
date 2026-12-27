@@ -170,13 +170,9 @@ fn dictionary_ids_sort_as_their_values_across_scopes() {
         1,
         vec![0, 1],
         vec![1, 1],
-        wcol_data::DictionaryValues {
-            scope: 1,
-            column: 1,
-            entries: wcol_data::DictEntries::Bytes {
-                ends: Arc::from(vec![1, 2]),
-                bytes: Arc::from(b"ba".to_vec()),
-            },
+        wcol_data::DictEntries::Bytes {
+            ends: Arc::from(vec![1, 2]),
+            bytes: Arc::from(b"ba".to_vec()),
         },
     );
     left.set_row_count(2).unwrap();
@@ -187,13 +183,9 @@ fn dictionary_ids_sort_as_their_values_across_scopes() {
         1,
         vec![0],
         vec![1],
-        wcol_data::DictionaryValues {
-            scope: 2,
-            column: 1,
-            entries: wcol_data::DictEntries::Bytes {
-                ends: Arc::from(vec![1]),
-                bytes: Arc::from(b"a".to_vec()),
-            },
+        wcol_data::DictEntries::Bytes {
+            ends: Arc::from(vec![1]),
+            bytes: Arc::from(b"a".to_vec()),
         },
     );
     right.set_row_count(1).unwrap();
@@ -399,13 +391,9 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
         2,
         vec![0, 1, 0, 1],
         vec![1; 4],
-        wcol_data::DictionaryValues {
-            scope: 0,
-            column: 2,
-            entries: wcol_data::DictEntries::Bytes {
-                ends: Arc::from(vec![1, 2]),
-                bytes: Arc::from(b"xy".to_vec()),
-            },
+        wcol_data::DictEntries::Bytes {
+            ends: Arc::from(vec![1, 2]),
+            bytes: Arc::from(b"xy".to_vec()),
         },
     );
     other.set_row_count(4).unwrap();

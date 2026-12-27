@@ -8,8 +8,8 @@ fn wcs_egress_writes_whole_frames_of_at_most_a_slot() {
     const BATCHES: usize = 12;
     const ROWS: usize = 64;
     const SLOT: usize = 200;
-    let mut egresses: Vec<RowBatchWcsEgress> = (0..PARTITIONS)
-        .map(|_| RowBatchWcsEgress::with_frame_bytes(SLOT))
+    let mut egresses: Vec<RowBatchWcsEgress> = (0..PARTITIONS as u32)
+        .map(|part| RowBatchWcsEgress::of_partition(part, SLOT, SendDictionaries::Referenced))
         .collect();
     let mut wires = vec![Vec::new(); PARTITIONS];
     let mut frames = 0usize;
@@ -38,12 +38,12 @@ fn wcs_egress_writes_whole_frames_of_at_most_a_slot() {
             let mut owned = OwnedWcolBatch::empty();
             owned.push_i64_column(0, rows, vec![1; ROWS]);
             owned.set_row_count(ROWS).unwrap();
-            egress.push_batch_partition(owned, part as u32).unwrap();
+            egress.push_batch(owned).unwrap();
             drain(egress, &mut wires[part]);
         }
     }
     for (part, egress) in egresses.iter_mut().enumerate() {
-        egress.push_end_partition(part as u32).unwrap();
+        egress.push_end().unwrap();
         drain(egress, &mut wires[part]);
     }
     assert!(frames > 4 * PARTITIONS, "{frames} frames");

@@ -1,5 +1,5 @@
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
-use wcol_data::{DictEntries, DictRef, DictionaryValues, FloatValues, IntValues};
+use wcol_data::{DictEntries, DictRef, FloatValues, IntValues};
 
 use super::*;
 use crate::kernels::compute::tests::{limits, strings, text_column, Rng};
@@ -30,11 +30,7 @@ fn catalog() -> Vec<CatalogColumn> {
 /// part is, or the filter drops the row.
 #[test]
 fn parts_join_as_duckdb_writes_them() {
-    let words = DictionaryValues {
-        scope: 0,
-        column: 2,
-        entries: DictEntries::byte_arrays(&[&b"x"[..], b"\xc3\xa9t\xc3\xa9"]),
-    };
+    let words = DictEntries::byte_arrays(&[&b"x"[..], b"\xc3\xa9t\xc3\xa9"]);
     let columns = [
         text_column(0, &[0, 2, 2, 5, 8, 8], b"abcdefgh", &[1, 1, 1, 0, 1]),
         WcolColumn::I64 {
@@ -112,11 +108,7 @@ fn parts_join_as_duckdb_writes_them() {
 #[test]
 fn a_pair_of_floats_joins_by_its_bytes() {
     let entries = [0f64, 0.1].map(f64::to_le_bytes).concat();
-    let doubles = DictionaryValues {
-        scope: 0,
-        column: 1,
-        entries: DictEntries::Double(entries.into()),
-    };
+    let doubles = DictEntries::Double(entries.into());
     let columns = [
         WcolColumn::F64 {
             column: 0,

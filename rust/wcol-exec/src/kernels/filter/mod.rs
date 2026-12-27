@@ -147,14 +147,10 @@ struct Matching {
 
 impl Matching {
     fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> WcolResult<()> {
-        let column = (batch.columns.iter())
-            .find(|col| col.column() == self.column)
-            .ok_or("filter column was not decoded")?;
         let (regex, negated) = (&mut self.regex, self.negated);
-        wcol_predicate::retain_text_by(&mut self.scratch, column, mask, |text| {
+        wcol_predicate::retain_text_by(&mut self.scratch, batch, self.column, mask, |text| {
             regex.is_match(text) != negated
-        })?;
-        Ok(())
+        })
     }
 }
 

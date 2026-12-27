@@ -15,7 +15,7 @@ use jobs::{native, run_finaliser};
 use temp::TempPath;
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
-use wcol_data::{utf8_span, DictEntries, DictionaryValues, Entry, OwnedWcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictEntries, Entry, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
@@ -399,13 +399,9 @@ fn dict_stream(text: &[u8]) -> Vec<u8> {
         0,
         vec![0],
         vec![1],
-        DictionaryValues {
-            scope: 1,
-            column: 0,
-            entries: DictEntries::Bytes {
-                ends: Arc::from(vec![text.len() as u32]),
-                bytes: Arc::from(text.to_vec()),
-            },
+        DictEntries::Bytes {
+            ends: Arc::from(vec![text.len() as u32]),
+            bytes: Arc::from(text.to_vec()),
         },
     );
     batch.set_row_count(1).unwrap();

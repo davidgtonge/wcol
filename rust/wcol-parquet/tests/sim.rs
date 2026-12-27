@@ -154,7 +154,7 @@ fn scan_bounded(
                 seen.batches += 1;
                 seen.short += usize::from(batch.rows < asked_rows);
                 for k in 0..columns {
-                    if let WcolColumn::DictId { dictionary, .. } = batch.column(k, k as u32, 0) {
+                    if let WcolColumn::DictId { dictionary, .. } = batch.column(k, k as u32) {
                         match dictionary.as_entries() {
                             Entries::Bytes(..) => seen.ids += 1,
                             _ => seen.number_ids += 1,
@@ -302,7 +302,7 @@ fn no_rows(file: &file::File, planned: &[usize]) -> Vec<Vec<Rows>> {
 /// `batch`'s rows after those `results` holds of its row group.
 fn append_batch(results: &mut [Vec<Rows>], batch: &Batch) {
     for (k, ours) in results[batch.row_group].iter_mut().enumerate() {
-        rows::append(ours, batch.column(k, k as u32, 0));
+        rows::append(ours, batch.column(k, k as u32));
     }
 }
 
@@ -385,7 +385,7 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
         let mut ours = rows::empty(footer.layout(leaf).unwrap().physical);
         ours.name.clone_from(&footer.leaves()[leaf].name);
         scan(&bytes, footer.clone(), config, &order, rng, seen, |batch| {
-            rows::append(&mut ours, batch.column(0, 0, 0));
+            rows::append(&mut ours, batch.column(0, 0));
         })
         .unwrap();
         goldens.check(leaf, &ours);
@@ -640,7 +640,7 @@ fn scan_pages(
         &[0],
         &mut rng,
         &mut Seen::default(),
-        |batch| rows::append(&mut got, batch.column(0, 0, 0)),
+        |batch| rows::append(&mut got, batch.column(0, 0)),
     );
     (scanned, got, truth)
 }
@@ -1447,7 +1447,7 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
             let words = batch.selection().expect("a fused scan selects");
             kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
             for (k, ours) in got.iter_mut().enumerate().skip(filtered_only) {
-                rows::append(ours, batch.column(k, k as u32, 0));
+                rows::append(ours, batch.column(k, k as u32));
             }
         });
         assert_eq!(kept, keep, "seed {seed}");
@@ -1639,7 +1639,7 @@ fn pages_failing_every_row_drop_their_rows_after_those_passed_over() {
                 kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
                 for (k, ours) in got.iter_mut().enumerate() {
                     if roles[k] != ColumnRole::FilterMask {
-                        rows::append(ours, batch.column(k, k as u32, 0));
+                        rows::append(ours, batch.column(k, k as u32));
                     }
                 }
             },
@@ -1768,7 +1768,7 @@ fn a_scan_keeps_only_the_rows_it_is_given() {
                 let words = batch.selection().expect("a scan keeping some rows selects");
                 kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
                 for (k, ours) in got.iter_mut().enumerate() {
-                    rows::append(ours, batch.column(k, k as u32, 0));
+                    rows::append(ours, batch.column(k, k as u32));
                 }
             },
         )
@@ -1924,7 +1924,7 @@ fn a_bound_filters_the_row_groups_begun_after_it() {
                 });
                 batches.push((batch.row_group, in_force, selected.collect()));
                 for (k, ours) in got.iter_mut().enumerate() {
-                    rows::append(ours, batch.column(k, k as u32, 0));
+                    rows::append(ours, batch.column(k, k as u32));
                 }
                 // Mostly a new bound, sometimes the same again, sometimes none.
                 match bounds.below(3) {

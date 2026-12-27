@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use crate::batch::{holds_null, FloatValues, IntValues, WcolBatch, WcolColumn};
 use crate::error::{WcolError, WcolResult};
-use crate::{DictionaryValues, OwnedWcolBatch};
+use crate::{DictEntries, OwnedWcolBatch};
 
 pub const PROJ_MAGIC: &[u8; 8] = b"WCOLpjv1";
 pub const PROJ_KIND_DICT_ID: u8 = 1;
@@ -550,7 +550,7 @@ fn write_section(column: &WcolColumn<'_>, section: &Section, out: &mut [u8]) {
 /// gives a dictionary column's values by its column id.
 pub fn decode_projection(
     body: &[u8],
-    mut dictionary: impl FnMut(u32) -> WcolResult<DictionaryValues>,
+    mut dictionary: impl FnMut(u32) -> WcolResult<DictEntries>,
 ) -> WcolResult<OwnedWcolBatch> {
     let header = body.strip_prefix(PROJ_MAGIC).and_then(|rest| {
         let (rows, rest) = take_word(rest)?;
@@ -617,7 +617,7 @@ pub fn decode_projection(
             PROJ_KIND_DICT_ID => {
                 let nulls = decode_nulls(null_raw, null_encoding, rows)?;
                 let (ids, dictionary) = (read_dict_ids(raw, vw), dictionary(col_id)?);
-                check_ids(&ids, &nulls, dictionary.entry_count())?;
+                check_ids(&ids, &nulls, dictionary.as_entries().len())?;
                 out.push_dict_id_column(col_id, ids, nulls, dictionary);
             }
             PROJ_KIND_F64 => {

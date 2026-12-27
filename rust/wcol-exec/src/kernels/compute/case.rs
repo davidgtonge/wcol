@@ -14,8 +14,8 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_data::mask::{clear_tail, for_each_set, words_for};
 use wcol_data::{
-    utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, EntryKind,
-    FloatValues, IntValues, WcolBatch, WcolColumn,
+    utf8_span, DictEntries, DictRef, DictionaryId, Entries, EntryKind, FloatValues, IntValues,
+    WcolBatch, WcolColumn,
 };
 
 use super::read_column;
@@ -58,7 +58,7 @@ struct Text {
 
 enum Held {
     Plain,
-    Joined(DictionaryValues),
+    Joined(DictEntries),
 }
 
 impl Case {
@@ -150,9 +150,7 @@ impl Case {
                 }
                 Ok(())
             }
-            Rows::Text(text) => {
-                text.compute(column, batch.dict_scope, values.len(), value, taken, nulls)
-            }
+            Rows::Text(text) => text.compute(column, batch, values.len(), value, taken, nulls),
         }
     }
 
@@ -194,7 +192,7 @@ impl Text {
     fn compute<'a>(
         &mut self,
         column: u32,
-        scope: u32,
+        batch: &WcolBatch<'_>,
         count: usize,
         value: impl Fn(usize) -> WcolResult<WcolColumn<'a>>,
         taken: impl Fn(usize) -> &'a [u32],
@@ -202,15 +200,16 @@ impl Text {
     ) -> WcolResult<()> {
         let needs = |what: &str| format!("CASE column {column} needs {what}");
         let dictionary = |at: usize| match value(at) {
-            Ok(WcolColumn::DictId { dictionary, .. })
-                if dictionary.as_entries().kind() == EntryKind::Bytes =>
-            {
-                Some(dictionary)
-            }
+            Ok(WcolColumn::DictId {
+                column, dictionary, ..
+            }) if dictionary.as_entries().kind() == EntryKind::Bytes => Some((
+                batch.dictionary_id(column, dictionary),
+                dictionary.as_entries(),
+            )),
             _ => None,
         };
         if (0..count).all(|at| dictionary(at).is_some()) {
-            self.join(column, scope, count, dictionary)?;
+            self.join(count, dictionary)?;
             let rows = nulls.len();
             let ids = &mut self.ids[..rows];
             ids.fill(0);
@@ -258,23 +257,26 @@ impl Text {
         Ok(())
     }
 
-    /// Hold the `count` values' dictionaries back to back, under `scope`, unless they are
-    /// the ones held. The last joined goes first, so at most one is held.
+    /// Hold the `count` values' dictionaries, each `dictionary(at)` by its id, back to back,
+    /// unless they are the ones held. The last joined goes first, so at most one is held.
     fn join<'a>(
         &mut self,
-        column: u32,
-        scope: u32,
         count: usize,
-        dictionary: impl Fn(usize) -> Option<DictRef<'a>>,
+        dictionary: impl Fn(usize) -> Option<(DictionaryId, Entries<'a>)>,
     ) -> WcolResult<()> {
         let held = matches!(self.held, Held::Joined(_))
-            && (0..count).all(|at| dictionary(at).map(DictRef::id) == Some(self.joined_from[at]));
+            && (0..count)
+                .all(|at| dictionary(at).is_some_and(|(id, _)| id == self.joined_from[at]));
         if held {
             return Ok(());
         }
         self.held = Held::Plain;
         self.joined_from.clear();
-        let parts = || (0..count).filter_map(&dictionary).map(DictRef::as_entries);
+        let parts = || {
+            (0..count)
+                .filter_map(&dictionary)
+                .map(|(_, entries)| entries)
+        };
         let used = |entries: Entries<'_>| match entries {
             Entries::Bytes(ends, _) => ends.last().map_or(0, |&end| end as usize),
             _ => 0,
@@ -288,24 +290,20 @@ impl Text {
         let mut all_ends = Vec::with_capacity(entries as usize);
         let mut all = Vec::with_capacity(bytes as usize);
         for at in 0..count {
-            let part = dictionary(at).ok_or("a CASE value that is not a dictionary")?;
-            let Entries::Bytes(ends, from) = part.as_entries() else {
+            let (id, part) = dictionary(at).ok_or("a CASE value that is not a dictionary")?;
+            let Entries::Bytes(ends, from) = part else {
                 return Err("a CASE dictionary that is not text".into());
             };
             // Both fit a u32, checked above.
             self.bases[at] = all_ends.len() as u32;
             let base = all.len() as u32;
-            all.extend_from_slice(&from[..used(part.as_entries())]);
+            all.extend_from_slice(&from[..used(part)]);
             all_ends.extend(ends.iter().map(|&end| base + end));
-            self.joined_from.push(part.id());
+            self.joined_from.push(id);
         }
-        self.held = Held::Joined(DictionaryValues {
-            scope,
-            column,
-            entries: DictEntries::Bytes {
-                ends: Arc::new(all_ends),
-                bytes: Arc::new(all),
-            },
+        self.held = Held::Joined(DictEntries::Bytes {
+            ends: Arc::new(all_ends),
+            bytes: Arc::new(all),
         });
         Ok(())
     }

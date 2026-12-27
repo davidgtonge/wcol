@@ -1,8 +1,9 @@
 use super::*;
 use crate::program::compute::{ArithOp, DateField, MathFn, Ticks};
-use wcol_data::catalog::TimeUnit;
+use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::ErrorClass;
-use wcol_data::{utf8_span, DictionaryId, DictionaryValues, Entry};
+use wcol_data::{utf8_span, DictEntries, Entry, OwnedWcolBatch};
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// Batches of up to `batch_rows` rows, of text and dictionaries far within their room.
 pub(super) fn limits(batch_rows: usize) -> Limits {
@@ -93,7 +94,7 @@ fn columns<'a>(
     int64: &'a [i64],
     ids: &'a [u32],
     present: &'a [u8],
-    words: &'a DictionaryValues,
+    words: &'a DictEntries,
 ) -> [WcolColumn<'a>; 3] {
     [
         WcolColumn::I64 {
@@ -163,11 +164,7 @@ fn computed(id: u32, expr: ColumnExpr) -> Computed {
 /// entry, so equal lengths share no id but are equal values.
 #[test]
 fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
-    let words = DictionaryValues {
-        scope: 7,
-        column: 2,
-        entries: DictEntries::byte_arrays(&[&b"ab"[..], b"", b"xy", b"hello"]),
-    };
+    let words = DictEntries::byte_arrays(&[&b"ab"[..], b"", b"xy", b"hello"]);
     let int32 = [5, -6, 7, 0];
     let int64 = [3_599, -1, 61, 7_260];
     let (ids, present) = ([3, 0, 2, 1], [1, 1, 0, 1]);
@@ -206,28 +203,17 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
         ]
     );
     let derived = computing.with(&batch, |lent| match lent.columns[7] {
-        WcolColumn::DictId { dictionary, .. } => Ok(dictionary.id()),
+        WcolColumn::DictId { dictionary, .. } => Ok(dictionary.entry_count()),
         _ => Err("a text column's length keeps its dictionary's ids".into()),
     });
-    assert_eq!(
-        derived.unwrap(),
-        DictionaryId {
-            scope: 7,
-            column: 14,
-            entries: 4
-        }
-    );
+    assert_eq!(derived.unwrap(), 4);
 }
 
 /// An integer sum is checked at its column's width on the rows a filter keeps, not on the
 /// rows it drops, which the scanner may leave holding anything.
 #[test]
 fn an_overflow_fails_only_on_a_kept_row() {
-    let words = DictionaryValues {
-        scope: 0,
-        column: 2,
-        entries: DictEntries::byte_arrays(&[&b"a"[..]]),
-    };
+    let words = DictEntries::byte_arrays(&[&b"a"[..]]);
     let int32 = [i32::MIN, 5, i32::MIN, 1];
     let int64 = [0; 4];
     let (ids, present) = ([0; 4], [1, 1, 0, 1]);
@@ -255,11 +241,7 @@ fn an_overflow_fails_only_on_a_kept_row() {
 /// other operand is.
 #[test]
 fn a_float_constant_computes_as_a_double() {
-    let words = DictionaryValues {
-        scope: 0,
-        column: 2,
-        entries: DictEntries::byte_arrays(&[&b"a"[..]]),
-    };
+    let words = DictEntries::byte_arrays(&[&b"a"[..]]);
     let int32 = [3, -1, 7];
     let (int64, ids, present) = ([0; 3], [0; 3], [1, 1, 0]);
     let columns = columns(&int32, &int64, &ids, &present, &words);
@@ -304,11 +286,7 @@ fn a_float_constant_computes_as_a_double() {
 /// row; and an integer past INT32 adds in INT64, as DuckDB adds it.
 #[test]
 fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
-    let words = DictionaryValues {
-        scope: 0,
-        column: 2,
-        entries: DictEntries::byte_arrays(&[&b"a"[..]]),
-    };
+    let words = DictEntries::byte_arrays(&[&b"a"[..]]);
     let int32 = [i32::MAX, 0, -1, 0];
     let int64 = [i64::MIN, 0, 61, -61];
     let (ids, present) = ([0; 4], [1; 4]);
@@ -412,11 +390,7 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
     };
     assert_eq!(lengths(lent), expected(in_order));
 
-    let words = DictionaryValues {
-        scope: 0,
-        column: 2,
-        entries: DictEntries::byte_arrays(&texts.map(str::as_bytes)),
-    };
+    let words = DictEntries::byte_arrays(&texts.map(str::as_bytes));
     let ids = [4, 3, 2, 1, 0, 0];
     let dictionary = WcolColumn::DictId {
         column: 2,
@@ -490,11 +464,7 @@ fn a_fingerprint_is_its_texts_two_halves_in_any_layout() {
         nulls: &present,
     };
     assert_eq!(halves(lent, None), expected);
-    let words = DictionaryValues {
-        scope: 0,
-        column: 2,
-        entries: DictEntries::byte_arrays(&["\u{c4}pfel", "apple", ""].map(str::as_bytes)),
-    };
+    let words = DictEntries::byte_arrays(&["\u{c4}pfel", "apple", ""].map(str::as_bytes));
     let ids = [1, 2, 0, 1, 77];
     let dictionary = WcolColumn::DictId {
         column: 2,
@@ -547,6 +517,82 @@ fn row_ids_go_on_through_a_row_group_from_its_first_row() {
     );
 }
 
+/// What an expression keeps of a dictionary it takes for no other's: one of another scope at
+/// the same column number, one renumbered onto that number, or the first again, each of as many
+/// entries, is computed as by an expression that has seen no other.
+#[test]
+fn an_expression_tells_dictionaries_of_one_column_number_apart() {
+    let text = CatalogColumn {
+        name: String::new(),
+        kind: ColumnKind::Text,
+        physical: PhysicalType::ByteArray,
+        type_length: 0,
+        logical: Logical::None,
+        max_def: 1,
+        max_rep: 0,
+        null_free: false,
+    };
+    let catalog = [text];
+    let one = Predicate::Compare {
+        column: 0,
+        op: CmpOp::Eq,
+        value: Literal::Text("one".into()),
+    };
+    let case = ColumnExpr::Case {
+        branches: vec![Branch {
+            when: vec![one],
+            then: 1,
+        }],
+        otherwise: Some(0),
+        of: Type::Text,
+    };
+    let upper = ColumnExpr::MapText {
+        text: 0,
+        map: TextMap::Upper,
+    };
+    let exprs = [
+        computed(1, upper),
+        computed(2, ColumnExpr::ByteLength { text: 0 }),
+        computed(3, ColumnExpr::CharLength { text: 0 }),
+        computed(4, ColumnExpr::Fingerprint { text: 0 }),
+        computed(5, case),
+    ];
+    let open = || Computing::open(&exprs, &catalog, |id| id == 0, limits(3)).unwrap();
+    let rows = |computing: &mut Computing, batch: &WcolBatch<'_>| {
+        computing.fill(batch, None).unwrap();
+        let lent = computing.with(batch, |lent| {
+            let [_, upper, bytes, length, print, case] = lent.columns else {
+                panic!("{} columns", lent.columns.len());
+            };
+            Ok((
+                [strings(upper), strings(case)],
+                [ints(bytes), ints(length), ints(print)],
+            ))
+        });
+        lent.unwrap()
+    };
+    let mut kept = open();
+    for (scope, column, words, upper) in [
+        (1, 0, ["one", "three"], ["ONE", "THREE"]),
+        (2, 0, ["three", "one"], ["THREE", "ONE"]),
+        (3, 7, ["four", "z\u{e9}ro"], ["FOUR", "Z\u{c9}RO"]),
+        (4, 7, ["one", "three"], ["ONE", "THREE"]),
+        (1, 0, ["one", "three"], ["ONE", "THREE"]),
+    ] {
+        let mut batch = OwnedWcolBatch::empty();
+        let dictionary = DictEntries::byte_arrays(&words);
+        batch.push_dict_id_column(column, vec![1, 0, 1], vec![1, 1, 0], dictionary);
+        batch.set_row_count(3).unwrap();
+        batch.renumber(scope, |_| Some(0)).unwrap();
+        let mut columns = Vec::new();
+        let batch = batch.view_with(&mut columns);
+        let got = rows(&mut kept, &batch);
+        assert_eq!(got, rows(&mut open(), &batch), "scope {scope}");
+        let expected = [Some(upper[1].to_string()), Some(upper[0].to_string()), None];
+        assert_eq!(got.0[0], expected, "scope {scope}");
+    }
+}
+
 /// Each filter's stage holds what it tests, and what that reads, that no stage before it does; the
 /// last holds the rest. A row the filter drops fails no column of a later stage.
 #[test]
@@ -575,11 +621,7 @@ fn a_column_is_computed_after_the_filters_that_do_not_test_it() {
     let both = (vec![11, 12, 9, 13, 10], vec![2, 4, 5]);
     assert_eq!(ids(&[&first, &second]), both);
 
-    let words = DictionaryValues {
-        scope: 0,
-        column: 2,
-        entries: DictEntries::byte_arrays(&[&b"a"[..]]),
-    };
+    let words = DictEntries::byte_arrays(&[&b"a"[..]]);
     // Column 10 overflows on row 0, which column 12 says to drop.
     let columns = columns(&[i32::MIN, 5], &[1, 2], &[0; 2], &[1; 2], &words);
     let batch = WcolBatch {

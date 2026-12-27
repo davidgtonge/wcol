@@ -54,14 +54,18 @@ fn put_block(
     spill: &Spill,
     scratch: &mut Scratch,
 ) -> Result<(usize, usize), Error> {
-    let Writing { bytes, widths } = &mut spills.writing;
+    let Writing {
+        bytes,
+        widths,
+        segments,
+    } = &mut spills.writing;
     let schema = &setup.config.schema;
     let form = Form {
         schema,
         shape: schema.run_shape(widths),
         widths,
     };
-    let (run, written, segments) = (spill.run, spill.written, &mut spills.segments);
+    let (run, written) = (spill.run, spill.written);
     let p = partition_at(&segments.bounds, written);
     let at = match written == segments.bounds[p] {
         true => {

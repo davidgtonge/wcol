@@ -190,16 +190,16 @@ pub(crate) struct Spills {
     partitions: Vec<Partition>,
     /// Runs begun, the next one's id.
     runs: u64,
-    segments: Segments,
 }
 
-/// The block a spill writes, which stays until the host has it.
+/// The run a spill writes, from its start until it is sealed, and the block of it that stays
+/// until the host has it.
 pub(crate) struct Writing {
     /// A block, after its segment's header for a segment's first. Empty until the first spill.
     pub bytes: Box<[u8]>,
-    /// The widths of the run's columns, a byte each ([`crate::columns::Columns::gather`]), from
-    /// its first block to its last.
+    /// The widths of the run's columns, a byte each ([`crate::columns::Columns::gather`]).
     pub widths: Box<[u8]>,
+    pub segments: Segments,
 }
 
 /// The block a rebuild reads, at its [`run::Cursor`], which stays until every group of it is in
@@ -222,6 +222,10 @@ impl Spills {
             writing: Writing {
                 bytes: Box::default(),
                 widths: filled(columns, 0)?,
+                segments: Segments {
+                    bounds: [0; PARTS + 1],
+                    starts: [0; PARTS],
+                },
             },
             reading: Reading {
                 bytes: Box::default(),
@@ -230,7 +234,6 @@ impl Spills {
             },
             partitions: Vec::new(),
             runs: 0,
-            segments: Segments::default(),
         })
     }
 
@@ -240,21 +243,11 @@ impl Spills {
     }
 }
 
-/// The segments of the run being written, one a partition: where each partition's groups start
-/// in the resident groups' order, and where its segment starts in the run. Filled as a spill
-/// starts, and read until its run is sealed.
-struct Segments {
-    bounds: [usize; PARTS + 1],
-    starts: [u64; PARTS],
-}
-
-impl Default for Segments {
-    fn default() -> Self {
-        Self {
-            bounds: [0; PARTS + 1],
-            starts: [0; PARTS],
-        }
-    }
+/// The segments of a run, one a partition: where each partition's groups start in the resident
+/// groups' order, and where its segment starts in the run, once its first block is put.
+pub(crate) struct Segments {
+    pub bounds: [usize; PARTS + 1],
+    pub starts: [u64; PARTS],
 }
 
 /// Groups spilled and not yet output, all of one partition: its newest segment, whose header
@@ -410,8 +403,9 @@ pub(crate) fn start(
             open_partitions(s, split, &resident.table, spills)?
         }
     };
-    spills.segments = order_by_partition(resident, s, target);
-    resident.table.states().widths(&mut spills.writing.widths);
+    let writing = &mut spills.writing;
+    writing.segments = order_by_partition(resident, s, target);
+    resident.table.states().widths(&mut writing.widths);
     stats.spilled.runs += 1;
     Ok(Spill {
         run: new_run(spills),
@@ -595,7 +589,7 @@ pub(crate) fn commit(
     table: &mut GroupTable,
     stats: &mut SpillStats,
 ) {
-    let (run, target, segments) = (spill.run, spill.target, &spills.segments);
+    let (run, target, segments) = (spill.run, spill.target, &spills.writing.segments);
     stats.peak_run_bytes += run.bytes - run.memory;
     let (bounds, mut end) = (&segments.bounds, run.bytes);
     for p in (0..target.partitions())

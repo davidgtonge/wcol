@@ -4,6 +4,7 @@
 use super::events::{answer, cases, end_frame, frame_of, Case, Host};
 use super::*;
 use crate::schema::COUNT_DISTINCT;
+use crate::spill::{Segments, Writing};
 
 /// Fill with garbage all that no step may read of the ones before it: the scratch buffers, and
 /// what the buffers with an owner hold while it has nothing in them. Each struct is taken apart
@@ -11,6 +12,7 @@ use crate::schema::COUNT_DISTINCT;
 fn scribble(r: &mut Reducer) {
     let Common {
         decoded,
+        resident,
         scratch,
         spills,
         ..
@@ -60,8 +62,17 @@ fn scribble(r: &mut Reducer) {
         _ => (false, false),
     };
     if !writes {
-        spills.writing.bytes.fill(0xA5);
-        spills.writing.widths.fill(0xA5);
+        let Writing {
+            bytes,
+            widths,
+            segments: Segments { bounds, starts },
+        } = &mut spills.writing;
+        bytes.fill(0xA5);
+        widths.fill(0xA5);
+        bounds.fill(usize::MAX);
+        starts.fill(u64::MAX);
+        // The order of the groups, as a spill writes them.
+        resident.order.fill(u32::MAX);
     }
     if !reads {
         spills.reading.bytes.fill(0xA5);

@@ -53,6 +53,8 @@ mod tracking {
     pub fn reset_peak() {}
 
     pub fn stop_counting() {}
+
+    pub fn clear_zeroed() {}
 }
 
 #[cfg(feature = "alloc-track-native")]
@@ -66,6 +68,8 @@ mod tracking {
     /// Counting from the process's start, until [`stop_counting`]: never again after, since
     /// the frees of what it did not count would make live bytes wrong.
     static COUNTING: AtomicBool = AtomicBool::new(true);
+    /// From [`clear_zeroed`] on.
+    static CLEARING: AtomicBool = AtomicBool::new(false);
     static LIVE: AtomicUsize = AtomicUsize::new(0);
     static PEAK: AtomicUsize = AtomicUsize::new(0);
     static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -113,6 +117,10 @@ mod tracking {
 
     pub fn counting() -> bool {
         COUNTING.load(Ordering::Relaxed)
+    }
+
+    pub fn clear_zeroed() {
+        CLEARING.store(true, Ordering::Relaxed);
     }
 
     fn on_thread(size: isize) {
@@ -168,9 +176,19 @@ mod tracking {
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            let ptr = unsafe { MiMalloc.alloc_zeroed(layout) };
-            if !ptr.is_null() && counting() {
-                add(layout.size());
+            let clearing = CLEARING.load(Ordering::Relaxed);
+            let ptr = if clearing {
+                unsafe { MiMalloc.alloc(layout) }
+            } else {
+                unsafe { MiMalloc.alloc_zeroed(layout) }
+            };
+            if !ptr.is_null() {
+                if clearing {
+                    unsafe { ptr.write_bytes(0, layout.size()) };
+                }
+                if counting() {
+                    add(layout.size());
+                }
             }
             ptr
         }
@@ -227,6 +245,15 @@ pub fn counting() -> bool {
 /// Count nothing more, for the rest of the process: every count then reads as it stood.
 pub fn stop_counting() {
     tracking::stop_counting();
+}
+
+/// Clear every zeroed allocation from here on, for a process whose instructions are counted.
+///
+/// mimalloc clears one only if its memory was used before: fresh memory is zero already. Which
+/// it hands out hangs on where every earlier allocation lies, down to the smallest, so what a
+/// query's zeroed buffers cost would change with a line of a report.
+pub fn clear_zeroed() {
+    tracking::clear_zeroed();
 }
 
 pub fn snapshot() -> MemorySnapshot {

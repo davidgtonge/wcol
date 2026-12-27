@@ -35,6 +35,18 @@ pub enum Outcome {
     Cancelled,
 }
 
+/// Athena's name for a query that it was to start, or the status and the body with which it did not.
+pub type Started = Result<String, (u16, Value)>;
+
+impl From<Started> for Outcome {
+    fn from(started: Started) -> Self {
+        match started {
+            Ok(theirs) => Self::Delegated(theirs),
+            Err((status, why)) => Self::Refused(status, why),
+        }
+    }
+}
+
 /// A query as it is now.
 pub struct Execution {
     /// What started it.

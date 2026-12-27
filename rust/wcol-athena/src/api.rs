@@ -10,6 +10,7 @@
 //!
 //! No signature is checked: nobody but AWS can. Whoever reaches the server asks as the server.
 
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
@@ -28,9 +29,9 @@ use wcol_request::stop::{Stop, Watch, Why};
 
 use crate::beside::{header_text, show_fault, Beside};
 use crate::client::{token, unheard, CATALOG};
-use crate::executions::{Begun, Execution, Outcome};
+use crate::executions::{Begun, Execution, Outcome, Started};
 use crate::output::Output;
-use crate::request::{About, Asked, Batch, Start};
+use crate::request::{About, Asked, Batch, Operation, Question, Start};
 use crate::result_set::ResultSet;
 use crate::Here;
 
@@ -73,30 +74,38 @@ impl Beside {
         target: &str,
         body: &str,
     ) -> serde_json::Result<Reply> {
-        let operation = target.strip_prefix("AmazonAthena.").unwrap_or_default();
-        let wait = match operation {
-            "StartQueryExecution" => return Ok(self.start(here, &Asked::read(body)?)),
-            "BatchGetQueryExecution" => return Ok(batch(self, &read(body)?)),
-            "GetQueryExecution" => self.times.hold,
-            "GetQueryResults" | "StopQueryExecution" => Duration::ZERO,
-            // Those that take no query's name.
-            _ => return Ok(forwarded(self, operation, &read(body)?)),
-        };
+        let name = target.strip_prefix("AmazonAthena.").unwrap_or_default();
+        match Operation::named(name) {
+            Some(Operation::Start) => Ok(self.start(here, &Asked::read(body)?)),
+            Some(Operation::Batch) => Ok(batch(self, &read(body)?)),
+            Some(Operation::About(question)) => self.about(question, name, body),
+            None => Ok(forwarded(self, name, &read(body)?)),
+        }
+    }
+
+    /// The answer to `body`, the request of `operation` that asks `question` of a query.
+    fn about(&self, question: Question, operation: &str, body: &str) -> serde_json::Result<Reply> {
         let about: About = read(body)?;
         let id = &about.query_execution_id;
-        let Some(execution) = self.executions.wait(id, wait) else {
+        let most = match question {
+            Question::Execution => self.times.hold,
+            Question::Results | Question::Statistics | Question::Stop => Duration::ZERO,
+        };
+        let Some(execution) = self.executions.wait(id, most) else {
             return Ok(forwarded(self, operation, &read(body)?));
         };
         if let Some(Outcome::Delegated(theirs)) = execution.outcome() {
             return Ok(renamed(self, operation, read(body)?, theirs, id));
         }
-        Ok(match operation {
-            "GetQueryExecution" => {
+        Ok(match question {
+            Question::Execution => {
                 let described = describe(id, &execution);
                 said(200, &json!({ "QueryExecution": described }))
             }
-            "GetQueryResults" => results(&execution, &about),
-            _ => {
+            Question::Results => results(&execution, &about),
+            // Of one that ran here: Athena says that it knows no such query.
+            Question::Statistics => forwarded(self, operation, &read(body)?),
+            Question::Stop => {
                 self.executions.stop(id);
                 said(200, &json!({}))
             }
@@ -122,7 +131,7 @@ impl Beside {
                 };
                 if thread::Builder::new().spawn(run).is_err() {
                     log(&id, "no thread was free");
-                    ended(self, &id, &stop, delegated(self, asked));
+                    ended(self, &id, &stop, delegated(self, asked).into());
                 }
             }
             Begun::Before => {}
@@ -153,7 +162,7 @@ impl Beside {
             }
             log(id, why.as_str());
             show_fault(why);
-            delegated(self, asked)
+            delegated(self, asked).into()
         };
         ended(self, id, stop, outcome(here, there));
     }
@@ -247,8 +256,8 @@ fn is_ours(start: &Start, database: &str) -> Result<(), String> {
 /// The query that is `asked` for started in Athena, which was not run here, for `why`.
 fn handed_over(beside: &Beside, asked: &Asked, why: &str) -> Reply {
     match delegated(beside, asked) {
-        Outcome::Refused(status, body) => said(status, &body),
-        Outcome::Delegated(theirs) => {
+        Err((status, body)) => said(status, &body),
+        Ok(theirs) => {
             log(&theirs, why);
             let headers = vec![
                 ("x-wcol-engine", "athena".into()),
@@ -257,14 +266,13 @@ fn handed_over(beside: &Beside, asked: &Asked, why: &str) -> Reply {
             let named = json!({ "QueryExecutionId": theirs });
             Reply::Json(200, headers, Box::new(named.to_string()))
         }
-        _ => said(500, &json!({})),
     }
 }
 
 /// The query that is `asked` for started in Athena, asked again where Athena is busy: under a token,
 /// by which it is started once. No watch is over it, so it is wanted to its end, which its attempts
 /// and their time limit bound.
-fn delegated(beside: &Beside, asked: &Asked) -> Outcome {
+fn delegated(beside: &Beside, asked: &Asked) -> Started {
     let start = || {
         let mut request = asked.whole()?;
         if request["ClientRequestToken"].is_null() {
@@ -276,9 +284,9 @@ fn delegated(beside: &Beside, asked: &Asked) -> Outcome {
     match body["QueryExecutionId"].as_str() {
         Some(theirs) if status == 200 => {
             beside.delegated.fetch_add(1, Ordering::Relaxed);
-            Outcome::Delegated(theirs.into())
+            Ok(theirs.into())
         }
-        _ => Outcome::Refused(status, body),
+        _ => Err((status, body)),
     }
 }
 
@@ -313,9 +321,11 @@ fn renamed(
     said(status, &body)
 }
 
-/// Each query's description, from here or from Athena.
+/// Each query's description, from here or from Athena, which is asked once for all that it has.
 fn batch(beside: &Beside, request: &Batch) -> Reply {
-    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    let mut ours = Vec::new();
+    // By Athena's name for each, the names by which its client asks for it.
+    let mut theirs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     let ids = &request.query_execution_ids;
     if ids.len() > BATCH {
         let why = format!("QueryExecutionIds has more than {BATCH} names");
@@ -323,34 +333,46 @@ fn batch(beside: &Beside, request: &Batch) -> Reply {
     }
     for name in ids {
         let Some(execution) = beside.executions.wait(name, Duration::ZERO) else {
-            theirs.push(name);
+            theirs.entry(name.clone()).or_default().push(name);
             continue;
         };
-        let Some(Outcome::Delegated(other)) = execution.outcome() else {
-            ours.push(describe(name, &execution));
-            continue;
-        };
-        let asked = json!({ "QueryExecutionId": other });
-        let (status, mut body) = beside.athena.forward("GetQueryExecution", &asked);
-        if status != 200 {
-            return said(status, &body);
+        match execution.outcome() {
+            Some(Outcome::Delegated(other)) => {
+                theirs.entry(other.clone()).or_default().push(name);
+            }
+            _ => ours.push(describe(name, &execution)),
         }
-        body["QueryExecution"]["QueryExecutionId"] = json!(name);
-        ours.push(body["QueryExecution"].take());
     }
     let mut answer = json!({ "QueryExecutions": [], "UnprocessedQueryExecutionIds": [] });
     if !theirs.is_empty() || ours.is_empty() {
-        let asked = json!({ "QueryExecutionIds": theirs });
+        let asked = json!({ "QueryExecutionIds": theirs.keys().collect::<Vec<_>>() });
         let (status, body) = beside.athena.forward("BatchGetQueryExecution", &asked);
         if status != 200 {
             return said(status, &body);
         }
         answer = body;
+        for list in ["QueryExecutions", "UnprocessedQueryExecutionIds"] {
+            if let Some(all) = answer[list].as_array_mut() {
+                *all = all.iter().flat_map(|one| by_names(one, &theirs)).collect();
+            }
+        }
     }
     if let Some(all) = answer["QueryExecutions"].as_array_mut() {
         all.extend(ours);
     }
     said(200, &answer)
+}
+
+/// `one`, which Athena said of a query by its own name, once for each of the `names` of its client's.
+fn by_names(one: &Value, names: &BTreeMap<String, Vec<&str>>) -> Vec<Value> {
+    let theirs = one["QueryExecutionId"].as_str().unwrap_or_default();
+    let named = |ours: &&str| {
+        let mut one = one.clone();
+        one["QueryExecutionId"] = json!(ours);
+        one
+    };
+    let ours = names.get(theirs).map_or(&[][..], Vec::as_slice);
+    ours.iter().map(named).collect()
 }
 
 fn results(execution: &Execution, about: &About) -> Reply {

@@ -2,6 +2,7 @@
 
 mod fake;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +37,11 @@ impl Here for One {
 
 /// An Athena that keeps answers itself, so that none is written to S3, and what stands beside it.
 fn beside() -> (Arc<fake::Athena>, Arc<Beside>) {
+    beside_for(Duration::from_secs(5))
+}
+
+/// Where a request about a query waits for its end for so long.
+fn beside_for(hold: Duration) -> (Arc<fake::Athena>, Arc<Beside>) {
     let managed = json!({ "ManagedQueryResultsConfiguration": { "Enabled": true } });
     let rows = Says::Rows(vec![("n", "integer")], vec![vec![Some("2".into())]]);
     let athena = Arc::new(fake::Athena::default());
@@ -59,7 +65,7 @@ fn beside() -> (Arc<fake::Athena>, Arc<Beside>) {
     let client = Athena::new(config("athena"), "db".into()).unwrap();
     let s3 = Arc::new(S3::new(config("s3"), 1));
     let times = Times {
-        hold: Duration::from_secs(5),
+        hold,
         work: None,
         room: Duration::ZERO,
     };
@@ -104,6 +110,63 @@ fn a_client_of_athenas_api_gets_either_ones_rows() {
     assert_eq!(*athena.started.lock().unwrap(), [THEIRS]);
     assert_eq!(beside.status()["wcol"], 1);
     assert_eq!(beside.status()["athena"], 1);
+}
+
+/// Queries that ended in Athena, by the names of ours that their clients have, as Athena had not
+/// named them when they were asked for.
+fn renamed<const N: usize>() -> (Arc<fake::Athena>, Arc<Beside>, [String; N]) {
+    let (athena, beside) = beside_for(Duration::from_millis(50));
+    *athena.slow.lock().unwrap() = Duration::from_millis(400);
+    let ids = std::array::from_fn(|at| {
+        let start = json!({
+            "QueryString": THEIRS,
+            "ClientRequestToken": format!("{at:032}"),
+            "QueryExecutionContext": { "Database": "db" },
+        });
+        let (by, started) = asked(&beside, "StartQueryExecution", &start);
+        assert_eq!(by.as_deref(), Some("wcol"), "it has a name already");
+        started["QueryExecutionId"].as_str().unwrap().to_owned()
+    });
+    for id in &ids {
+        let state = || {
+            let (_, body) = asked(&beside, "GetQueryExecution", &named(id));
+            assert_eq!(body["QueryExecution"]["QueryExecutionId"], *id);
+            body["QueryExecution"]["Status"]["State"].clone()
+        };
+        while state() != "SUCCEEDED" {}
+    }
+    athena.asked.lock().unwrap().clear();
+    (athena, beside, ids)
+}
+
+fn named(id: &str) -> Value {
+    json!({ "QueryExecutionId": id })
+}
+
+#[test]
+fn athena_is_asked_once_for_all_the_queries_of_a_batch() {
+    let (athena, beside, ids) = renamed::<3>();
+    let [first, second, third] = &ids;
+    let batch = json!({ "QueryExecutionIds": [first, second, third, "nope"] });
+    let (_, batch) = asked(&beside, "BatchGetQueryExecution", &batch);
+    let of = |list: &str| -> BTreeSet<String> {
+        let all = batch[list].as_array().unwrap().iter();
+        all.map(|one| one["QueryExecutionId"].as_str().unwrap().into())
+            .collect()
+    };
+    assert_eq!(of("QueryExecutions"), ids.into());
+    assert_eq!(of("UnprocessedQueryExecutionIds"), ["nope".into()].into());
+    assert_eq!(*athena.asked.lock().unwrap(), ["BatchGetQueryExecution"]);
+}
+
+#[test]
+fn athena_tells_the_statistics_of_a_query_by_the_name_its_client_has() {
+    let (_athena, beside, [id]) = renamed();
+    let (_, said) = asked(&beside, "GetQueryRuntimeStatistics", &named(&id));
+    assert_eq!(
+        said["QueryRuntimeStatistics"]["Rows"]["OutputRows"], 1,
+        "{said}"
+    );
 }
 
 #[test]

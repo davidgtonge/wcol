@@ -127,7 +127,6 @@ function firstRpcRecorder(ctx: GraphJobContext, jobId: string, attempt: number):
   let firstRpcRecorded = false;
   let firstOverloadRecorded = false;
   return async (info) => {
-    if (!ctx.env.OUTPUT) return;
     const overload = saysOverloaded(info.message);
     if (firstRpcRecorded && (firstOverloadRecorded || !overload)) return;
     const body = JSON.stringify({ ...info, failed: Date.now() });

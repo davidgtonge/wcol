@@ -3,7 +3,7 @@ import type { GraphTaskEnv } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 
 export type GraphJobEnv = GraphTaskEnv & {
-  OUTPUT?: R2OutputBucket;
+  OUTPUT: R2OutputBucket;
   /** Sync budget for `json` jobs, in ms (default 10 000). */
   WCOL_JOB_SYNC_MS?: string;
   /** Upper bound on scan nodes per job (default 32); a request's `maxNodes` is clamped to it. */

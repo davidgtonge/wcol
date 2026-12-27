@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { strict as assert } from "node:assert";
 import { after, before, describe, it, type TestContext } from "node:test";
 import { RENEW_MS } from "../cloudflare/src/coordinator/record.ts";
@@ -34,7 +35,7 @@ const GROUPS = 100_000;
 
 type ClusterOptions = NonNullable<Parameters<typeof inProcessCluster>[1]>;
 
-const cluster = (output: ReturnType<typeof jobBucket>, { env, ...options }: Pick<ClusterOptions, "containers" | "env" | "replaced" | "roundMs"> = {}) =>
+const cluster = (output: ReturnType<typeof jobBucket>, { env, ...options }: Pick<ClusterOptions, "containers" | "env" | "replaced" | "before"> = {}) =>
   inProcessCluster(output, { env: { WCOL_STALL_MS: String(STALL_MS), ...env }, ...options });
 
 /**
@@ -96,7 +97,7 @@ async function endedModel(jobs: ReturnType<typeof cluster>, body: ReturnType<typ
       await jobs.idle();
       return jobs.status(body.jobId);
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await sleep(50);
   }
 }
 
@@ -224,8 +225,10 @@ describe("attempt liveness", () => {
   }
 
   it("lets a model whose rounds each last longer than a stall window finish, as its nodes answer in turn", { timeout: 60_000 }, async () => {
-    const roundMs = 0.7 * STALL_MS;
-    const jobs = cluster(jobBucket(source), { roundMs, env: { WCOL_DISPATCH_CONCURRENCY: "1" } });
+    const before: ClusterOptions["before"] = async ({ method }) => {
+      if (method === "runResidentKMeansRound") await sleep(0.7 * STALL_MS);
+    };
+    const jobs = cluster(jobBucket(source), { before, env: { WCOL_DISPATCH_CONCURRENCY: "1" } });
     const record = await endedModel(jobs, modelBody("slow-rounds", 2));
     assert.equal(record.state, "completed", JSON.stringify(record));
     const rounds = (record.stages as { stage: string; count: number }[] | undefined)?.find((stage) => stage.stage === "iterativeRound");

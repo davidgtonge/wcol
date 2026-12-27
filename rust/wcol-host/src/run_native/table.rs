@@ -183,6 +183,8 @@ impl<U, T, E> Table<U, T, E> {
         let pool = &mut self.pool;
         self.slots[at].ended(|| end(pool.ended(at, freed)))?;
         self.unfinished -= 1;
+        // Each end tries all that wait, and each try goes over the ready queue: the cube of the scans.
+        // A graph has 128 at most (`MAX_SCANS` in `wcol-plan`), as a task takes a stream from each.
         for at in 0..self.slots.len() {
             if self.slots[at].try_again() == Enqueue::Yes {
                 self.queue(at);

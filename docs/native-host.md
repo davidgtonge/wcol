@@ -546,9 +546,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
   same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
-  size, so the host opens each session with `RunParts::Any` (`wiring::Sizes`, which its floor is counted from too): each of
-  the reducer's writes is a part, and there is no 5 MiB part buffer, which R2's equal parts
-  need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers pass). Tested
+  size, so the host opens each session with `RunParts::Any` (`wiring::Sizes`, which its floor
+  is counted from too): each of the reducer's writes is a part, and there is no 5 MiB part
+  buffer, which R2's equal parts need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers pass). Tested
   by `run_native_runs_a_hash_job_to_its_gathers_rows`, `run_native_reads_long_spill_runs_back`
   and `a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part`.
   - Each task that spills appends its runs to one temporary file under `TMPDIR`

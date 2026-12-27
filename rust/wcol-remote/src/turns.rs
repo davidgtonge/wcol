@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use crate::stop::LOOK;
+use wcol_data::stop::LOOK;
 
 pub struct Turns {
     state: Mutex<State>,

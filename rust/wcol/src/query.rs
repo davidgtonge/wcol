@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 use wcol_data::OwnedColumn;
 use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_plan::plan::job::{check_table_names, Job, NamedObject, PlannerHints};
@@ -104,10 +105,38 @@ pub(crate) enum Place {
     )]
     Elsewhere {
         name: String,
-        file: Box<dyn RangeRead>,
+        file: Box<dyn RemoteVersion>,
     },
     /// In memory, which nothing writes to while it is held.
     Memory(Arc<dyn HeldTable>),
+}
+
+/// One version of a file elsewhere.
+pub trait RemoteVersion: RangeRead {
+    /// What no other bytes have: what is kept of it may be kept under this. Not for a message, as
+    /// it may hold a signature.
+    fn identity(&self) -> &str;
+    fn size(&self) -> u64;
+    /// Whether its server, which is asked `until` then, has this version still.
+    fn is_current(&self, until: &Until) -> WcolResult<bool>;
+    /// [`RangeRead::read_exact_at`], waited for `until` then.
+    fn read_until(&self, buf: &mut [u8], offset: u64, until: &Until) -> WcolResult<()>;
+}
+
+/// One of a query's files, while it is read.
+#[derive(Clone, Copy)]
+pub enum Lent<'a> {
+    Here(Source<'a>),
+    Elsewhere(&'a dyn RemoteVersion),
+}
+
+impl<'a> Lent<'a> {
+    fn source(self) -> Source<'a> {
+        match self {
+            Self::Here(source) => source,
+            Self::Elsewhere(file) => Source::Remote(file),
+        }
+    }
 }
 
 /// A query. It may run more than once. Each run ends with an error if one of its files was written
@@ -180,15 +209,21 @@ impl Tables {
     }
 
     /// Whether each file is still the one its path names, with nothing written to it. Of one that
-    /// is elsewhere only its server knows, so that is no.
+    /// is elsewhere only its server knows, so that is no ([`Stores::is_current`] asks).
+    ///
+    /// [`Stores::is_current`]: crate::remote::Stores::is_current
     pub fn current(&self) -> bool {
+        !self.any_elsewhere() && self.current_here()
+    }
+
+    /// [`Self::current`], of the files on this machine alone.
+    pub(crate) fn current_here(&self) -> bool {
         self.files.iter().all(|open| match &open.from {
             Place::Here { path, version, .. } => {
                 let now = std::fs::metadata(path).and_then(|file| FileVersion::of(&file));
                 now.is_ok_and(|now| now == *version)
             }
-            Place::Elsewhere { .. } => false,
-            Place::Memory(_) => true,
+            Place::Elsewhere { .. } | Place::Memory(_) => true,
         })
     }
 
@@ -206,7 +241,8 @@ impl Tables {
         }
     }
 
-    fn any_elsewhere(&self) -> bool {
+    /// Whether any file is not on this machine.
+    pub fn any_elsewhere(&self) -> bool {
         (self.files.iter()).any(|open| matches!(open.from, Place::Elsewhere { .. }))
     }
 
@@ -233,6 +269,15 @@ impl Tables {
     /// What planning reads of each file, table by table.
     pub fn files(&self) -> impl Iterator<Item = &TableFile> {
         self.files.iter().map(|open| &open.read)
+    }
+
+    /// What is open of each file elsewhere.
+    #[cfg(feature = "remote")]
+    pub(crate) fn elsewhere(&self) -> impl Iterator<Item = &dyn RemoteVersion> {
+        self.files.iter().filter_map(|open| match &open.from {
+            Place::Elsewhere { file, .. } => Some(&**file),
+            Place::Here { .. } | Place::Memory(_) => None,
+        })
     }
 
     /// The tables as a job names them.
@@ -282,11 +327,12 @@ impl Query {
         stop: &AtomicBool,
         run: impl FnOnce(&Runner) -> WcolResult<T>,
     ) -> WcolResult<T> {
-        let ran = read(&[&self.tables], |sources| {
+        let ran = read(&[&self.tables], |files| {
+            let sources: Vec<Source> = files.iter().map(|file| file.source()).collect();
             run(&Runner {
                 memory: self.limits.memory,
                 stop,
-                ..Runner::new(sources, executor)
+                ..Runner::new(&sources, executor)
             })
         });
         ran.map_err(|why| self.tables.naming(why))
@@ -331,10 +377,10 @@ impl Query {
 /// another. What was made of a file that was written to since it was opened, answer or failure, is
 /// refused, as some of it may be the old file's and some the new one's: the error is of that source.
 /// Each read of one that is elsewhere has said so itself, in the same words.
-pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Source]) -> WcolResult<T>) -> WcolResult<T> {
+pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Lent]) -> WcolResult<T>) -> WcolResult<T> {
     let files = || tables.iter().flat_map(|tables| &tables.files);
-    let sources: Vec<Source> = files().map(OpenFile::source).collect();
-    let made = read(&sources);
+    let lent: Vec<Lent> = files().map(OpenFile::lent).collect();
+    let made = read(&lent);
     for (at, open) in files().enumerate() {
         if open.is_written_to() {
             let why = WcolError::new(ErrorClass::Retryable, "it changed while a query read it");
@@ -348,11 +394,11 @@ pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Source]) -> WcolResult<T>
 }
 
 impl OpenFile {
-    fn source(&self) -> Source<'_> {
+    fn lent(&self) -> Lent<'_> {
         match &self.from {
-            Place::Here { file, .. } => Source::File(file),
-            Place::Elsewhere { file, .. } => Source::Remote(&**file),
-            Place::Memory(table) => Source::Held(table),
+            Place::Here { file, .. } => Lent::Here(Source::File(file)),
+            Place::Elsewhere { file, .. } => Lent::Elsewhere(&**file),
+            Place::Memory(table) => Lent::Here(Source::Held(table)),
         }
     }
 
@@ -370,7 +416,8 @@ impl OpenFile {
     pub fn here(ToOpen { path, uncut }: ToOpen<'_>) -> WcolResult<Self> {
         if is_elsewhere(path) {
             // Without its name, as a URL's query may be a signature.
-            let why = "only the `wcol` command reads files in S3 and at URLs";
+            let why =
+                "files in S3 and at URLs are read only for one who runs WCOL, not by a library";
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
         let failed = |err| path_failed(path, err);
@@ -438,7 +485,7 @@ pub(crate) fn elsewhere(path: &Path) -> Option<Elsewhere<'_>> {
 }
 
 /// Whether `path` names a file in S3 or at a URL, and not one on this machine.
-pub(crate) fn is_elsewhere(path: &Path) -> bool {
+pub fn is_elsewhere(path: &Path) -> bool {
     elsewhere(path).is_some()
 }
 

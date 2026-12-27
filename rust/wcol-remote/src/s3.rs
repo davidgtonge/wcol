@@ -9,7 +9,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use crate::client::{Client, Method, Patience, Refusal, Store};
 use crate::identity::Identity;
 use crate::sign::{amz_time, authorization, body_hash, Asked};
-use crate::stop::Until;
+use wcol_data::stop::Until;
 
 pub use crate::client::{Headers, Usage};
 pub use crate::sign::Credentials;

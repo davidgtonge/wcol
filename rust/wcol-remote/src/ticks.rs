@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
 use ureq::{Error, Timeout};
 
-use crate::stop::{Until, LOOK};
+use wcol_data::stop::{Until, LOOK};
 
 thread_local! {
     static UNTIL: RefCell<Until> = const { RefCell::new(Until::Never) };

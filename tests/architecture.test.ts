@@ -20,6 +20,7 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-iceberg": [],
   "wcol-http": [],
   "wcol-remote": ["wcol-data"],
+  "wcol-cache": ["wcol-data"],
   "wcol-aggregate": ["wcol-data"],
   "wcol-predicate": ["wcol-data"],
   "wcol-parquet": ["wcol-data", "wcol-predicate"],
@@ -27,13 +28,16 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-plan": ["wcol-aggregate", "wcol-data", "wcol-exec", "wcol-iceberg", "wcol-parquet", "wcol-predicate"],
   "wcol-host": ["wcol-data", "wcol-exec", "wcol-plan"],
   "wcol": ["wcol-data", "wcol-exec", "wcol-host", "wcol-parquet", "wcol-plan", "wcol-remote"],
+  "wcol-request": ["wcol-data", "wcol-http"],
+  "wcol-athena": ["wcol-data", "wcol-http", "wcol-plan", "wcol-remote", "wcol-request"],
+  "wcol-lake": ["wcol-cache", "wcol-data", "wcol-plan", "wcol-remote"],
   "wcol-arrow": ["wcol", "wcol-data"],
   "wcol-node-wasm": ["wcol-exec"],
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
   "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],
   "wcol-python": ["wcol", "wcol-arrow", "wcol-data", "wcol-host"],
   "wcol-reducer-server": ["wcol-data", "wcol-exec", "wcol-host", "wcol-http"],
-  "wcol-server": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-http", "wcol-parquet", "wcol-plan", "wcol-remote"],
+  "wcol-server": ["wcol", "wcol-athena", "wcol-cache", "wcol-data", "wcol-exec", "wcol-host", "wcol-http", "wcol-lake", "wcol-parquet", "wcol-plan", "wcol-remote", "wcol-request"],
 };
 
 /**

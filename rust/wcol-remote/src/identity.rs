@@ -8,13 +8,11 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use ureq::http::Request;
-use ureq::Agent;
 use url::{Host, Url};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
-use crate::client::tls;
 use crate::s3::encoded;
+use crate::service::Services;
 use crate::sign::{seconds_at, Credentials};
 
 /// How long before a role's keys end new ones are asked for. A machine has them this early.
@@ -287,32 +285,16 @@ fn said(
     body: &str,
 ) -> WcolResult<String> {
     let failed = |class, why: String| WcolError::new(class, format!("the keys of {whose}: {why}"));
-    let mut request = Request::builder().method(method).uri(url);
-    if let Some((name, value)) = header {
-        request = request.header(name, value);
-    }
-    let request = (request.body(body))
-        .map_err(|_| failed(ErrorClass::BadInput, "they cannot be asked for".into()))?;
-    let config = Agent::config_builder()
-        .user_agent("wcol")
-        .tls_config(tls())
-        .proxy(None)
-        .timeout_global(Some(TIMEOUT))
-        .http_status_as_error(false)
-        // One would take a token elsewhere.
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .allow_non_standard_methods(true);
-    let mut response = (Agent::from(config.build()).run(request)).map_err(|err| {
+    let headers: Vec<_> = header.into_iter().collect();
+    // Keys last hours, so no connection is kept for them.
+    let answer = Services::new(TIMEOUT, 0).ask(method, url, &headers, body);
+    let (status, text) = answer.map_err(|why| {
         let hint = match url.ends_with("/latest/api/token") {
             true => ". For a container on EC2, the machine's metadata hop limit must be 2",
             false => "",
         };
-        failed(ErrorClass::Retryable, format!("no answer: {err}{hint}"))
+        failed(why.class(), format!("{why}{hint}"))
     })?;
-    let status = response.status().as_u16();
-    let text = (response.body_mut().read_to_string())
-        .map_err(|err| failed(ErrorClass::Retryable, err.to_string()))?;
     if status == 200 {
         return Ok(text);
     }

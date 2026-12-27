@@ -10,10 +10,11 @@ use serde_json::Value;
 use wcol_data::error::WcolResult;
 use wcol_remote::sign::hex;
 
-use super::request::Asked;
-use super::result_set::ResultSet;
-use super::token;
-use crate::stop::{Stop, Why};
+use wcol_request::stop::{Stop, Why};
+
+use crate::client::token;
+use crate::request::Asked;
+use crate::result_set::ResultSet;
 
 /// Queries that run or wait at once.
 const RUNNING: usize = 128;
@@ -258,7 +259,7 @@ mod tests {
     use serde_json::json;
 
     use super::{Asked, Begun, Executions, Outcome, ENDED, RUNNING};
-    use crate::stop::{Stop, Why};
+    use wcol_request::stop::{Stop, Why};
 
     const MOST: usize = 256 << 20;
 

@@ -48,7 +48,7 @@ These names work wherever a file's name does, so `--source` can take several, an
 | Name | File |
 |---|---|
 | `s3://bucket/path/file.parquet` | An object in S3, or in storage that speaks its protocol, such as R2 or MinIO |
-| `https://host/path/file.parquet` | A file on any web server that answers range requests. `http://` works too. In `--source`, write a comma in a URL as `%2C` |
+| `https://host/path/file.parquet` | A file on any web server that answers range requests. `http://` works too. In `--source`, write a comma in a URL as `%2C`, and give files on your machine before a URL with a `?` |
 
 For S3, WCOL finds its settings where the AWS tools do. Environment variables come first:
 
@@ -68,7 +68,7 @@ These are refused, each with a message:
 
 - a CSV file, a pattern such as `*.parquet`, and a bucket or a folder in place of a file
 - `--output` to S3 or a URL
-- a server that sends the whole file when asked for a part of it, or that gives a file neither an `ETag` nor a `Last-Modified` time
+- a server that sends the whole file when asked for a part of it, or that gives a file neither a strong `ETag` nor a `Last-Modified` time
 - a URL with a user name or a password in it
 
 WCOL does not use the proxy that `HTTPS_PROXY` names. It trusts the certificates that Mozilla does, and no others.

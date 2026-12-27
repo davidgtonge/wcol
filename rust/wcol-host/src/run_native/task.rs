@@ -254,13 +254,14 @@ impl<W: Write> Task<W> {
         at: usize,
         host: &mut impl Host,
     ) -> Result<bool, NativeError> {
+        // The clock is read as a pass begins and ends, not at each step: Q13 makes about ninety steps
+        // a pass on 500k rows of hits, and six reads at each took 2.6% of its instructions.
+        let began = Instant::now();
         let mut wakes = Vec::new();
-        loop {
+        let finished = loop {
             let mut progress = self.apply(host.completions(at))?;
             progress |= self.move_edges(&mut wakes)?;
-            let stepped = Instant::now();
             let status = self.measured.heap(|| self.session.step(STEP_WORK));
-            self.measured.step_time += stepped.elapsed();
             if status & STEP_FAILED != 0 {
                 let error = self.session.error().cloned();
                 return Err(task_error(self.id, error.unwrap_or("failed".into())));
@@ -284,12 +285,14 @@ impl<W: Write> Task<W> {
             // A task holds its session until its spill op completes.
             let holds = self.spill.op.pending();
             if status & STEP_FINISHED != 0 && !holds && self.outputs_done() {
-                return Ok(true);
+                break true;
             }
             if !progress || host.cancelled() {
-                return Ok(false);
+                break false;
             }
-        }
+        };
+        self.measured.run_time += began.elapsed();
+        Ok(finished)
     }
 
     /// Apply what has come for the task since its last pass: whether anything had. Most passes find
@@ -337,7 +340,6 @@ impl<W: Write> Task<W> {
     /// `wakes`, and write a sink's output to its writer. Only output ports with news move
     /// ([`StreamPoolSession::changed_output`]): the others have nothing to move.
     fn move_edges(&mut self, wakes: &mut Vec<usize>) -> Result<bool, NativeError> {
-        let moving = Instant::now();
         let mut any = false;
         let id = self.id;
         let fail = |error: WcolError| task_error(id, error);
@@ -364,7 +366,6 @@ impl<W: Write> Task<W> {
                 into.from.tell(wakes);
             }
         }
-        self.measured.edge_time += moving.elapsed();
         Ok(any)
     }
 

@@ -272,11 +272,7 @@ fn report(run: &NativeRun<io::Sink>) -> Report {
         spilled_bytes: run.spilled_bytes,
         input_bytes: run.task_input_bytes.iter().sum(),
         input_copied: run.pipeline.input_copy_bytes,
-        step_ms: run
-            .step_time
-            .iter()
-            .sum::<std::time::Duration>()
-            .as_millis(),
+        run_ms: run.run_time.iter().sum::<std::time::Duration>().as_millis(),
         cpu_ms: usage.cpu.as_millis(),
         peak_rss_kib: usage.resident_peak / 1024,
     }

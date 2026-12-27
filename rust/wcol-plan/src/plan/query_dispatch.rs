@@ -101,8 +101,8 @@ pub(crate) fn row_id_catalog_column() -> CatalogColumn {
 /// the rest INT64 ([`ColumnExpr::ty`]), NULL where its input is, so the reducer proves nothing
 /// of it that its input's entry does not prove. Two numbers' arithmetic or comparison is NULL
 /// where either may be; a `CASE`, a remainder (by zero) and a float's arithmetic (past f64)
-/// may be NULL anywhere, as a `TRY_CAST` to an integer may. It has no logical type: what its integer means is for its result
-/// column's print to say, as an answer and an export read it
+/// may be NULL anywhere, as a `TRY_CAST` may. It has no logical type: what its integer means is
+/// for its result column's print to say, as an answer and an export read it
 /// ([`row_export`](super::result::row_export)).
 pub(crate) fn computed_catalog_column(
     computed: &Computed,
@@ -139,7 +139,7 @@ pub(crate) fn computed_catalog_column(
     let may_be_null = match *expr {
         ColumnExpr::Case { .. }
         | ColumnExpr::Cast {
-            to: CastTo::TryInt32 | CastTo::TryInt64,
+            to: CastTo::TryInt32 | CastTo::TryInt64 | CastTo::TryFloat,
             ..
         }
         | ColumnExpr::Arith {

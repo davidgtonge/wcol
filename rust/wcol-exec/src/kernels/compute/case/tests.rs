@@ -328,7 +328,7 @@ fn text_of_plain_rows_takes_its_bound() {
         panic!("text")
     };
     assert_eq!(text.bytes.capacity(), BYTES.len() + 1);
-    let held = Computing::bytes_for(&exprs, limits);
+    let held = Computing::bytes_for(&exprs, &catalog(), limits);
     assert!(held >= BYTES.len() + 3 + 4 * 4 + 3, "{held}");
     // Forty bytes a row of the dictionary: one row within the bound of its 29 and the plain
     // column's 29, two past it.

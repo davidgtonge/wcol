@@ -207,13 +207,17 @@ impl Number {
             ColumnExpr::Cast { column, to } => {
                 let fit = match to {
                     CastTo::Int32 | CastTo::TryInt32 => Fit::Int32,
-                    CastTo::Int64 | CastTo::TryInt64 | CastTo::Float | CastTo::Date(_) => {
-                        Fit::Int64
-                    }
+                    CastTo::Int64
+                    | CastTo::TryInt64
+                    | CastTo::Float
+                    | CastTo::TryFloat
+                    | CastTo::Date(_) => Fit::Int64,
                 };
                 let tried = matches!(to, CastTo::TryInt32 | CastTo::TryInt64);
                 let kernel = match to {
-                    CastTo::Float => Kernel::Floats(FloatOp::Cast, Buffers::one(batch_rows)),
+                    CastTo::Float | CastTo::TryFloat => {
+                        Kernel::Floats(FloatOp::Cast, Buffers::one(batch_rows))
+                    }
                     _ if float(column) => {
                         let op = match tried {
                             true => FloatToInt::TryCast(fit),

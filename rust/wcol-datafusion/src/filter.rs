@@ -8,7 +8,7 @@ use datafusion_expr::{Between, BinaryExpr, Expr, Like, Operator};
 
 /// The most bytes of SQL that a scan's filters are, and levels one is nested. Both are far within
 /// what WCOL's parser takes, 64 KiB and 64, as the query they are put around has a part of it too.
-const MAX_BYTES: usize = 4 << 10;
+pub const MAX_BYTES: usize = 4 << 10;
 const MAX_DEPTH: usize = 16;
 
 /// A column's SQL and its type, of one that a filter may be over.

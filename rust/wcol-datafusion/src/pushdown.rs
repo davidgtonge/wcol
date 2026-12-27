@@ -92,11 +92,32 @@ fn most(limit: &Limit) -> Option<usize> {
     }
 }
 
+/// A value of a row or a group, as SQL.
+#[derive(Clone)]
+struct Value {
+    sql: String,
+    ty: DataType,
+    /// Whether it is a constant alone, which is no key: a whole number is there the position of a
+    /// column to WCOL.
+    constant: bool,
+}
+
+impl Value {
+    fn new(sql: String, ty: DataType) -> Self {
+        Self {
+            sql,
+            ty,
+            constant: false,
+        }
+    }
+}
+
 /// A `SELECT` of WCOL's over one table.
-struct Select {
+#[derive(Clone)]
+pub struct Select {
     table: WcolTable,
-    /// Each column of the plan it is: its SQL and its type.
-    columns: Vec<(String, DataType)>,
+    /// Each column of the plan it is.
+    columns: Vec<Value>,
     filters: Vec<String>,
     /// Whether it groups, by `keys`, and which groups it keeps.
     grouped: bool,
@@ -115,10 +136,12 @@ impl Select {
                 let table = provider.downcast_ref::<WcolTable>()?;
                 let fields = scan.projected_schema.fields().iter();
                 let columns = fields
-                    .map(|field| (filter::quoted(field.name()), field.data_type().clone()))
+                    .map(|field| {
+                        Value::new(filter::quoted(field.name()), field.data_type().clone())
+                    })
                     .collect();
                 let select = Self {
-                    table: (!table.pushed).then(|| table.clone())?,
+                    table: table.pushed.is_none().then(|| table.clone())?,
                     columns,
                     filters: Vec::new(),
                     grouped: false,
@@ -140,7 +163,7 @@ impl Select {
                 let mut select = Self::of(&kept.input)?;
                 let parts = datafusion_expr::utils::split_conjunction(&kept.predicate);
                 let schema = kept.input.schema();
-                let parts = filter::each(parts, &|column| select.column(column, schema));
+                let parts = filter::each(parts, &|column| select.typed(column, schema));
                 let parts: Vec<String> = parts.into_iter().collect::<Option<_>>()?;
                 let to = match select.grouped {
                     true => &mut select.having,
@@ -157,6 +180,11 @@ impl Select {
             LogicalPlan::Projection(projection) => {
                 let select = Self::of(&projection.input)?;
                 let schema = projection.input.schema();
+                // Of one group, each is of an aggregate: a constant alone would be one of each row.
+                let of_none = |expr: &Expr| expr.column_refs().is_empty();
+                if select.is_one_group() && projection.expr.iter().any(of_none) {
+                    return None;
+                }
                 let columns = projection.expr.iter();
                 let columns = columns.map(|expr| select.value(expr, schema));
                 Some(Self {
@@ -169,6 +197,11 @@ impl Select {
         }
     }
 
+    /// Whether it is of one group, whatever its rows.
+    fn is_one_group(&self) -> bool {
+        self.grouped && self.keys.is_empty()
+    }
+
     fn grouped(self, aggregate: &Aggregate) -> Option<Self> {
         if self.grouped {
             return None;
@@ -179,11 +212,11 @@ impl Select {
         for of in &aggregate.group_expr {
             let key = self.value(of, schema)?;
             // The order of floats that a group may be of, and which are equal, may differ.
-            if key.1.is_floating() {
+            if key.ty.is_floating() {
                 return None;
             }
-            if !is_constant(of) {
-                keys.push(key.0.clone());
+            if !key.constant {
+                keys.push(key.sql.clone());
             }
             columns.push(key);
         }
@@ -203,7 +236,7 @@ impl Select {
     }
 
     /// An aggregate of rows, as SQL.
-    fn aggregated(&self, one: &Expr, schema: &DFSchema) -> Option<(String, DataType)> {
+    fn aggregated(&self, one: &Expr, schema: &DFSchema) -> Option<Value> {
         let AggregateFunction { func, params } = match one {
             Expr::Alias(Alias { expr, .. }) => return self.aggregated(expr, schema),
             Expr::AggregateFunction(function) => function,
@@ -225,18 +258,18 @@ impl Select {
         if *func == count_udaf() {
             let sql = match (arg, distinct) {
                 (Expr::Literal(value, _), false) if !value.is_null() => "COUNT(*)".into(),
-                (arg, false) => format!("COUNT({})", self.value(arg, schema)?.0),
+                (arg, false) => format!("COUNT({})", self.value(arg, schema)?.sql),
                 (arg, true) => {
-                    let (sql, ty) = self.value(arg, schema)?;
+                    let Value { sql, ty, .. } = self.value(arg, schema)?;
                     (!ty.is_floating()).then(|| format!("COUNT(DISTINCT {sql})"))?
                 }
             };
-            return Some((sql, DataType::Int64));
+            return Some(Value::new(sql, DataType::Int64));
         }
         let extreme = [(min_udaf(), "MIN"), (max_udaf(), "MAX")];
         if let Some((_, name)) = extreme.iter().find(|(of, _)| of == func) {
-            let (sql, ty) = self.value(arg, schema)?;
-            return (!ty.is_floating()).then(|| (format!("{name}({sql})"), ty));
+            let Value { sql, ty, .. } = self.value(arg, schema)?;
+            return (!ty.is_floating()).then(|| Value::new(format!("{name}({sql})"), ty));
         }
         // Of whole numbers, which DataFusion widens first.
         let wide = match *func == avg_udaf() {
@@ -247,28 +280,33 @@ impl Select {
             Expr::Cast(Cast { expr, field }) if *field.data_type() == wide => expr,
             arg => arg,
         };
-        let (sql, ty) = self.value(arg, schema)?;
+        let Value { sql, ty, .. } = self.value(arg, schema)?;
         if *distinct || !matches!(ty, DataType::Int32 | DataType::Int64) {
             return None;
         }
         if *func == sum_udaf() {
-            return Some((format!("SUM({sql})"), DataType::Int64));
+            return Some(Value::new(format!("SUM({sql})"), DataType::Int64));
         }
-        (*func == avg_udaf()).then(|| (format!("AVG({sql})"), DataType::Float64))
+        (*func == avg_udaf()).then(|| Value::new(format!("AVG({sql})"), DataType::Float64))
     }
 
-    /// A value of one row, as SQL, with its type.
-    fn value(&self, expr: &Expr, schema: &DFSchema) -> Option<(String, DataType)> {
+    /// `expr` over a plan of `schema`, which this is.
+    fn value(&self, expr: &Expr, schema: &DFSchema) -> Option<Value> {
         match expr {
             Expr::Alias(Alias { expr, .. }) => self.value(expr, schema),
             Expr::Column(column) => self.column(column, schema),
             Expr::Literal(value, _) => {
                 let ty = value.data_type();
-                Some((filter::literal(expr, &ty)?, ty))
+                Some(Value {
+                    sql: filter::literal(expr, &ty)?,
+                    ty,
+                    constant: true,
+                })
             }
             Expr::Cast(Cast { expr, field }) if *field.data_type() == DataType::Int64 => {
-                let (sql, ty) = self.value(expr, schema)?;
-                (ty == DataType::Int32).then(|| (format!("CAST({sql} AS BIGINT)"), DataType::Int64))
+                let Value { sql, ty, .. } = self.value(expr, schema)?;
+                let sql = format!("CAST({sql} AS BIGINT)");
+                (ty == DataType::Int32).then(|| Value::new(sql, DataType::Int64))
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 let op = match op {
@@ -288,7 +326,8 @@ impl Select {
                     return None;
                 }
                 let (left, right) = (self.value(left, schema)?, self.value(right, schema)?);
-                Some((format!("({} {op} {})", left.0, right.0), DataType::Int64))
+                let sql = format!("({} {op} {})", left.sql, right.sql);
+                Some(Value::new(sql, DataType::Int64))
             }
             Expr::Case(case) => self.case(case, schema),
             Expr::ScalarFunction(function) => self.function(function, schema),
@@ -296,34 +335,39 @@ impl Select {
         }
     }
 
-    fn case(&self, case: &Case, schema: &DFSchema) -> Option<(String, DataType)> {
+    fn case(&self, case: &Case, schema: &DFSchema) -> Option<Value> {
         if case.expr.is_some() {
             return None;
         }
         let mut sql = String::from("CASE");
         let mut types = Vec::new();
         for (when, then) in &case.when_then_expr {
-            let when = filter::each([&**when], &|column| self.column(column, schema)).pop()??;
-            let (then, ty) = self.value(then, schema)?;
+            let when = filter::each([&**when], &|column| self.typed(column, schema)).pop()??;
+            let Value { sql: then, ty, .. } = self.value(then, schema)?;
             sql += &format!(" WHEN {when} THEN {then}");
             types.push(ty);
         }
         if let Some(or) = &case.else_expr {
-            let (or, ty) = self.value(or, schema)?;
+            let Value { sql: or, ty, .. } = self.value(or, schema)?;
             sql += &format!(" ELSE {or}");
             types.push(ty);
         }
+        // One over another has the SQL of that in it, as often as it names it.
+        if sql.len() > filter::MAX_BYTES {
+            return None;
+        }
         let ty = types.pop()?;
-        (types.iter().all(|one| *one == ty)).then(|| (sql + " END", ty))
+        (types.iter().all(|one| *one == ty)).then(|| Value::new(sql + " END", ty))
     }
 
-    fn function(&self, call: &ScalarFunction, schema: &DFSchema) -> Option<(String, DataType)> {
+    fn function(&self, call: &ScalarFunction, schema: &DFSchema) -> Option<Value> {
         let is = |function: Arc<ScalarUDF>| call.func == function;
         let value = |expr: &Expr| self.value(expr, schema);
-        let text = |expr: &Expr| value(expr).filter(|(_, ty)| *ty == DataType::Utf8);
+        let text = |expr: &Expr| value(expr).filter(|value| value.ty == DataType::Utf8);
         // Without a time zone, in which DataFusion would take it apart.
-        let time =
-            |expr: &Expr| value(expr).filter(|(_, ty)| matches!(ty, DataType::Timestamp(_, None)));
+        let time = |expr: &Expr| {
+            value(expr).filter(|value| matches!(value.ty, DataType::Timestamp(_, None)))
+        };
         let part = |expr: &Expr| {
             let part = constant(expr)?.to_lowercase();
             let parts = ["year", "quarter", "month", "day", "hour", "minute"];
@@ -331,48 +375,59 @@ impl Select {
         };
         match call.args.as_slice() {
             [of] if is(character_length()) => {
-                Some((format!("LENGTH({})", text(of)?.0), DataType::Int32))
+                let sql = format!("LENGTH({})", text(of)?.sql);
+                Some(Value::new(sql, DataType::Int32))
             }
             [unit, of] if is(date_part()) => {
-                let (unit, (of, _)) = (part(unit)?, time(of)?);
-                Some((format!("EXTRACT({unit} FROM {of})"), DataType::Int32))
+                let sql = format!("EXTRACT({} FROM {})", part(unit)?, time(of)?.sql);
+                Some(Value::new(sql, DataType::Int32))
             }
             [unit, of] if is(date_trunc()) => {
-                let (unit, (of, ty)) = (part(unit)?, time(of)?);
-                Some((format!("DATE_TRUNC('{unit}', {of})"), ty))
+                let (unit, Value { sql, ty, .. }) = (part(unit)?, time(of)?);
+                Some(Value::new(format!("DATE_TRUNC('{unit}', {sql})"), ty))
             }
             [of, pattern, new] if is(regexp_replace()) => {
                 let is_same =
                     is_same_pattern(constant(pattern)?) && is_same_rewrite(constant(new)?);
-                let (of, pattern, new) = (text(of)?.0, value(pattern)?.0, value(new)?.0);
+                let (of, pattern, new) = (text(of)?.sql, value(pattern)?.sql, value(new)?.sql);
                 let sql = format!("REGEXP_REPLACE({of}, {pattern}, {new})");
-                is_same.then_some((sql, DataType::Utf8))
+                is_same.then(|| Value::new(sql, DataType::Utf8))
             }
             _ => None,
         }
     }
 
     /// `column` of a plan of `schema`, which this is.
-    fn column(&self, column: &Column, schema: &DFSchema) -> Option<(String, DataType)> {
+    fn column(&self, column: &Column, schema: &DFSchema) -> Option<Value> {
         let at = schema.maybe_index_of_column(column)?;
         self.columns.get(at).cloned()
     }
 
+    fn typed(&self, column: &Column, schema: &DFSchema) -> Option<(String, DataType)> {
+        let Value { sql, ty, .. } = self.column(column, schema)?;
+        Some((sql, ty))
+    }
+
     /// The `fetch` first of its rows by `order`.
     fn first(self, order: &[SortExpr], fetch: usize, schema: &DFSchema) -> Option<Self> {
-        let by = order.iter().map(|by| {
-            let (sql, ty) = self.value(&by.expr, schema)?;
+        let mut keys = Vec::new();
+        for by in order {
+            let Value { sql, ty, constant } = self.value(&by.expr, schema)?;
             // An AVG here is of whole numbers, so never NaN.
             if ty.is_floating() && !self.grouped {
                 return None;
             }
             let way = if by.asc { "ASC" } else { "DESC" };
             let nulls = if by.nulls_first { "FIRST" } else { "LAST" };
-            Some(format!("{sql} {way} NULLS {nulls}"))
-        });
-        let by = by.collect::<Option<Vec<_>>>()?.join(", ");
+            if !constant {
+                keys.push(format!("{sql} {way} NULLS {nulls}"));
+            }
+        }
+        if keys.is_empty() {
+            return self.limited(fetch);
+        }
         Some(Self {
-            end: format!(" ORDER BY {by} LIMIT {fetch}"),
+            end: format!(" ORDER BY {} LIMIT {fetch}", keys.join(", ")),
             ..self
         })
     }
@@ -396,26 +451,11 @@ impl Select {
             prefix.push('_');
         }
         let name = |at: usize| format!("{prefix}{at}");
-        let items = self.columns.iter().enumerate();
-        let items = items.map(|(at, (sql, _))| format!("{sql} AS {}", name(at)));
-        let clause = |word: &str, parts: &[String], by: &str| match parts {
-            [] => String::new(),
-            parts => format!(" {word} {}", parts.join(by)),
-        };
-        let sql = format!(
-            "SELECT {} FROM ({}\n) AS t{}{}{}{}",
-            items.collect::<Vec<_>>().join(", "),
-            self.table.asked.sql,
-            clause("WHERE", &self.filters, " AND "),
-            clause("GROUP BY", &self.keys, ", "),
-            clause("HAVING", &self.having, " AND "),
-            self.end,
-        );
         let fields = schema.fields().iter().enumerate();
         let fields: Vec<Field> = fields
             .map(|(at, field)| Field::new(name(at), field.data_type().clone(), field.is_nullable()))
             .collect();
-        let Some(table) = self.table.pushed(sql, Schema::new(fields)) else {
+        let Some(table) = self.table.clone().pushed(self, Schema::new(fields)) else {
             return Ok(None);
         };
         let named = schema.iter().enumerate().map(|(at, (qualifier, field))| {
@@ -425,12 +465,30 @@ impl Select {
         let scan = LogicalPlanBuilder::scan("wcol", provider_as_source(Arc::new(table)), None)?;
         scan.project(named)?.build().map(Some)
     }
-}
 
-fn is_constant(expr: &Expr) -> bool {
-    match expr {
-        Expr::Alias(Alias { expr, .. }) => is_constant(expr),
-        expr => matches!(expr, Expr::Literal(..)),
+    /// Its SQL, of the columns at `read` alone, each with its name.
+    pub fn sql<'a>(&self, read: impl IntoIterator<Item = (usize, &'a str)>) -> String {
+        let items = read.into_iter();
+        let items = items.map(|(at, name)| format!("{} AS {name}", self.columns[at].sql));
+        let mut items: Vec<String> = items.collect();
+        if items.is_empty() {
+            // For the count of its rows alone.
+            let any = if self.is_one_group() { "COUNT(*)" } else { "1" };
+            items.push(format!("{any} AS n"));
+        }
+        let clause = |word: &str, parts: &[String], by: &str| match parts {
+            [] => String::new(),
+            parts => format!(" {word} {}", parts.join(by)),
+        };
+        format!(
+            "SELECT {} FROM ({}\n) AS t{}{}{}{}",
+            items.join(", "),
+            self.table.asked.sql,
+            clause("WHERE", &self.filters, " AND "),
+            clause("GROUP BY", &self.keys, ", "),
+            clause("HAVING", &self.having, " AND "),
+            self.end,
+        )
     }
 }
 

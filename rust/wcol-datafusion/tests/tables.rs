@@ -11,6 +11,7 @@ use arrow_array::{
 };
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::streaming::StreamingTableExec;
 use datafusion::prelude::SessionContext;
 use datafusion_catalog::TableProvider;
 use datafusion_common::DataFusionError;
@@ -161,6 +162,16 @@ async fn what_wcol_is_asked_whole_is_what_datafusion_finds() {
         "SELECT \"Long\", s, x FROM t ORDER BY \"Long\" DESC LIMIT 7",
         "SELECT s FROM t WHERE \"Long\" > 0 ORDER BY \"Long\" LIMIT 9",
         "SELECT * FROM t WHERE s LIKE '%a%' ORDER BY \"Long\" DESC NULLS LAST LIMIT 5",
+        // A constant is no key, and to WCOL a whole number there is the position of a column.
+        "SELECT \"Long\", n, 2 AS p FROM t WHERE n > 0 ORDER BY p, \"Long\" DESC NULLS LAST LIMIT 3",
+        "SELECT 2 AS p, n, COUNT(*) AS c FROM t GROUP BY n ORDER BY p, n DESC LIMIT 3",
+        "SELECT p, s, n, COUNT(*) FROM (SELECT 3 AS p, s, n FROM t) GROUP BY p, s, n",
+        "SELECT p, s, COUNT(*) FROM (SELECT 'x' AS p, s FROM t) GROUP BY p, s ORDER BY p, s LIMIT 2",
+        // Of some of its columns.
+        "SELECT s FROM (SELECT s, SUM(n), COUNT(*) AS c FROM t GROUP BY s) ORDER BY c DESC, s LIMIT 2",
+        "SELECT c, s FROM (SELECT s, COUNT(DISTINCT n), COUNT(*) AS c FROM t GROUP BY s) WHERE c > 9",
+        "SELECT a FROM (SELECT SUM(n) AS a, MIN(s) AS b FROM t WHERE n > 1000)",
+        "SELECT a FROM (SELECT \"Long\" AS a, s FROM t ORDER BY s, a LIMIT 9)",
     ] {
         assert!(is_asked_whole(&beside, sql).await, "{sql}");
         assert_eq!(
@@ -217,6 +228,17 @@ async fn what_wcol_may_answer_otherwise_is_not_asked_whole() {
         "SELECT a.s, b.c FROM t a JOIN (SELECT n, COUNT(*) AS c FROM t GROUP BY n) b ON a.n = b.n",
         "SELECT s, COUNT(*) FROM t GROUP BY s UNION ALL SELECT 'all', COUNT(*) FROM t",
         "SELECT COUNT(*) FROM (SELECT s FROM t ORDER BY s LIMIT 11)",
+        "SELECT COUNT(*) FROM (SELECT s, COUNT(*) FROM t GROUP BY s LIMIT 3)",
+        "SELECT COUNT(*) FROM (SELECT s, MAX(n) FROM t GROUP BY s HAVING COUNT(*) > 125)",
+        // One group is a row, though none of it is read.
+        "SELECT 7 FROM (SELECT COUNT(*) FROM t) LIMIT 3",
+        "SELECT 7 FROM (SELECT SUM(n) FROM t WHERE n > 1000) LIMIT 3",
+        "SELECT 7, a.m FROM (SELECT MAX(n) AS m FROM t) a CROSS JOIN (SELECT MIN(n) FROM t) b",
+        "SELECT p, COUNT(*) FROM (SELECT 2 AS p FROM t) GROUP BY p",
+        "(SELECT n, \"Long\", 1 AS p FROM t ORDER BY p, \"Long\" DESC NULLS LAST LIMIT 2) UNION ALL \
+         (SELECT n, \"Long\", 2 AS p FROM t WHERE n > 0 ORDER BY p, \"Long\" LIMIT 2)",
+        "SELECT s FROM (SELECT s, COUNT(*) AS c, SUM(n) AS a FROM t GROUP BY s ORDER BY s LIMIT 4) \
+         WHERE c > 1 AND a <> 3",
     ] {
         assert_eq!(
             answer(&beside, sql).await,
@@ -279,6 +301,76 @@ async fn a_query_answers_as_over_the_rows_themselves() {
     }
 }
 
+/// What WCOL was asked for each scan of `sql`'s plan.
+async fn asked(context: &SessionContext, sql: &str) -> String {
+    let read = context.sql(sql).await.unwrap();
+    let mut plans = vec![read.create_physical_plan().await.unwrap()];
+    let mut asked = String::new();
+    while let Some(plan) = plans.pop() {
+        plans.extend(plan.children().into_iter().cloned());
+        if let Some(scan) = plan.downcast_ref::<StreamingTableExec>() {
+            asked += &format!("{:?}", scan.partitions());
+        }
+    }
+    asked
+}
+
+/// A column of a grouping that nothing reads is not worked out, so cannot fail either.
+#[tokio::test(flavor = "multi_thread")]
+async fn wcol_is_asked_for_the_columns_that_are_read() {
+    let [_, beside] = both(wcol_datafusion::optimizer_rules()).await;
+    let of = "(SELECT s, COUNT(DISTINCT n) AS u, COUNT(*) AS c, MAX(day) AS d FROM t GROUP BY s)";
+    for sql in [
+        format!("SELECT s, c FROM {of}"),
+        format!("SELECT c FROM {of} ORDER BY c LIMIT 2"),
+        format!("SELECT COUNT(*) FROM {of}"),
+    ] {
+        let asked = asked(&beside, &sql).await;
+        assert!(asked.contains("GROUP BY \"s\""), "{asked}");
+        assert!(!asked.contains("DISTINCT"), "{asked}");
+        assert!(!asked.contains("MAX"), "{asked}");
+    }
+}
+
+/// To plan a query runs none of it, so one that WCOL has to run in parts is not asked whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_is_a_grouping_is_grouped_by_datafusion() {
+    let state = SessionStateBuilder::new_with_default_features()
+        .with_optimizer_rules(wcol_datafusion::optimizer_rules());
+    let context = SessionContext::new_with_state(state.build());
+    for (table, sql) in [
+        (
+            "SELECT RegionID AS r, COUNT(*) AS c FROM hits GROUP BY RegionID",
+            "SELECT c, COUNT(*) FROM t GROUP BY c",
+        ),
+        (
+            "SELECT RegionID AS r FROM hits WHERE UserID = (SELECT MAX(UserID) FROM hits WHERE Age > 9)",
+            "SELECT r, COUNT(*) FROM t GROUP BY r",
+        ),
+    ] {
+        let table = wcol_table(&hits(), table).unwrap();
+        context.deregister_table("t").unwrap();
+        context.register_table("t", Arc::new(table)).unwrap();
+        assert!(!is_asked_whole(&context, sql).await, "{sql}");
+        assert!(!answer(&context, sql).await.is_empty());
+    }
+}
+
+/// A `CASE` over another has the SQL of that in it once for each time it names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_case_that_grows_too_large_is_left_to_datafusion() {
+    let [alone, beside] = both(wcol_datafusion::optimizer_rules()).await;
+    let mut from = String::from("t");
+    for _ in 0..6 {
+        from = format!(
+            "(SELECT CASE WHEN n > 3 THEN n WHEN n < 1 THEN n ELSE n END AS n FROM {from})"
+        );
+    }
+    let sql = format!("SELECT n, COUNT(*) FROM {from} GROUP BY n");
+    assert!(!is_asked_whole(&beside, &sql).await);
+    assert_eq!(answer(&beside, &sql).await, answer(&alone, &sql).await);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
     let table = wcol_table(
@@ -293,7 +385,7 @@ async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
     for (filters, rest) in [(&filter[..], " WHERE (\"c\" > 9000)"), (&[], " LIMIT 3")] {
         let plan = table.scan(&state, Some(&[1]), filters, Some(3));
         let plan = plan.await.unwrap();
-        let plan = plan.downcast_ref::<datafusion::physical_plan::streaming::StreamingTableExec>();
+        let plan = plan.downcast_ref::<StreamingTableExec>();
         assert_eq!(
             format!("{:?}", plan.unwrap().partitions()[0]),
             format!(
@@ -305,7 +397,7 @@ async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
     }
 
     let plan = table.scan(&state, None, &[], None).await.unwrap();
-    let plan = plan.downcast_ref::<datafusion::physical_plan::streaming::StreamingTableExec>();
+    let plan = plan.downcast_ref::<StreamingTableExec>();
     let asked = format!("{:?}", plan.unwrap().partitions()[0]);
     assert!(
         asked.starts_with("Scan { asked: WCOL(SELECT RegionID, COUNT(*)"),

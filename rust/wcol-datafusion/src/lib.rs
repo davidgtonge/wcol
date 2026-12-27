@@ -30,6 +30,7 @@ use wcol::Threads;
 use wcol_data::error::WcolError;
 
 pub use pushdown::optimizer_rules;
+use pushdown::Select;
 
 /// The answer of a WCOL query as a table. It is worked out anew by each scan, which asks WCOL for
 /// no more than the columns, the rows and, as far as WCOL has them, the filters that DataFusion
@@ -38,8 +39,8 @@ pub use pushdown::optimizer_rules;
 pub struct WcolTable {
     asked: Asked,
     schema: SchemaRef,
-    /// Whether it is what a rule asked WCOL for part of a plan.
-    pushed: bool,
+    /// Of a part of a plan that a rule has WCOL do: what it asks, for any of its columns.
+    pushed: Option<Arc<Select>>,
 }
 
 /// A query to ask WCOL, and what it may take of the machine.
@@ -97,23 +98,46 @@ impl WcolTable {
         Ok(Self {
             asked,
             schema,
-            pushed: false,
+            pushed: None,
         })
     }
 
-    /// The answer of `sql`, which is over this one, with the columns of `schema`: `None` if WCOL
-    /// refuses it.
-    fn pushed(&self, sql: String, schema: Schema) -> Option<Self> {
+    /// The answer of `select`, which is over this one, with the columns of `schema`: `None` if WCOL
+    /// refuses it, or would have to run a part of it to plan the rest.
+    fn pushed(self, select: Select, schema: Schema) -> Option<Self> {
+        let names = schema.fields().iter().map(|field| field.name().as_str());
         let asked = Asked {
-            sql,
-            ..self.asked.clone()
+            sql: select.sql(names.enumerate()),
+            ..self.asked
         };
-        asked.schema().ok()?;
+        asked.query().columns().ok()??;
         Some(Self {
             asked,
             schema: Arc::new(schema),
-            pushed: true,
+            pushed: Some(Arc::new(select)),
         })
+    }
+
+    /// What to ask for the columns `wanted` and those that `filters` are over, and the columns of
+    /// its answer: of SQL that it was given, all.
+    fn reading(&self, wanted: &[usize], filters: &[Expr]) -> Result<(Asked, SchemaRef)> {
+        let Some(select) = &self.pushed else {
+            return Ok((self.asked.clone(), Arc::clone(&self.schema)));
+        };
+        let mut read = wanted.to_vec();
+        for column in filters.iter().flat_map(Expr::column_refs) {
+            let at = self.schema.index_of(&column.name)?;
+            if !read.contains(&at) {
+                read.push(at);
+            }
+        }
+        let schema = Arc::new(self.schema.project(&read)?);
+        let names = schema.fields().iter().map(|field| field.name().as_str());
+        let asked = Asked {
+            sql: select.sql(read.into_iter().zip(names)),
+            ..self.asked.clone()
+        };
+        Ok((asked, schema))
     }
 }
 
@@ -191,7 +215,9 @@ impl TableProvider for WcolTable {
             Some(columns) => Arc::new(self.schema.project(columns)?),
             None => Arc::clone(&self.schema),
         };
-        let whole = schema == self.schema && filters.is_empty() && limit.is_none();
+        let every: Vec<usize> = (0..self.schema.fields().len()).collect();
+        let (asked, given) = self.reading(projection.unwrap_or(&every), filters)?;
+        let whole = schema == given && filters.is_empty() && limit.is_none();
         // DataFusion filters again, and may drop more than WCOL does: the first rows here need not
         // be the first there.
         let limit = limit.filter(|_| filters.is_empty());
@@ -199,8 +225,8 @@ impl TableProvider for WcolTable {
         let filters: Vec<String> = filters.into_iter().flatten().collect();
         let scan = Scan {
             asked: match whole {
-                true => self.asked.clone(),
-                false => self.asked.part(&columns(&schema), &filters, limit),
+                true => asked,
+                false => asked.part(&columns(&schema), &filters, limit),
             },
             schema: Arc::clone(&schema),
         };

@@ -203,13 +203,8 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
     let JobRequest::Json { sql, .. } = &job.request else {
         return Err("only a JSON job's answer has columns".into());
     };
-    let (nodes, batch_rows) = (host.max_nodes, host.batch_rows);
-    let config = job_config(
-        nodes,
-        host.min_bytes_per_node,
-        host.hash_reducers,
-        &job.hints,
-    )?;
+    let batch_rows = host.batch_rows;
+    let config = job_config(host)?;
     let mut sources = job_tables(&job.request, &host.files, &host.iceberg)?;
     let sql = job.written(sql);
     match next_graph(sql, &mut sources, &[], batch_rows, &config, None)? {

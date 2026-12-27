@@ -94,6 +94,11 @@ WCOL is asked only where its answer is DataFusion's:
 - **What stays with DataFusion:** joins, windows, `ROLLUP`, other functions, and keys, `MIN`, `MAX`
   and orders of floats. So does a grouping whose filter is one that a scan does not take. Patterns
   with `\w`, `\d`, `\s` or `\b` stay too: they match all of Unicode there, and ASCII in WCOL.
+- **A table of SQL that is itself grouped, or has a subquery,** is as without the rule. WCOL would
+  have to run it to plan a query over it.
+- **Text past 16 KiB:** `MIN` and `MAX` of it are an error, where DataFusion answers.
+- **An `AVG` of large `BIGINT`s may differ in its last digits.** WCOL adds them up exactly, and
+  DataFusion as doubles.
 - **Between rows that tie at a `LIMIT`,** either may be given, as with DataFusion alone.
 - **A `SUM` past `BIGINT` is an error,** where DataFusion's wraps around.
 - **`EXPLAIN` shows it.** What WCOL was asked for is one `TableScan` there, with no `Aggregate` or

@@ -6,7 +6,7 @@ use core::ops::Range;
 use super::blocks::{take_block, Blocks};
 use super::{room, Form, Open, Reading, Rebuild, SpillStats, Spills};
 use crate::agg;
-use crate::decoded::Decoded;
+use crate::decoded::{Decoded, Rows};
 use crate::frame::RowsOut;
 use crate::receive::take;
 use crate::run::{self, Next};
@@ -53,21 +53,20 @@ pub(crate) fn rebuild(
             }
         };
         let n = b.cursor.block.n;
-        if n > 0 {
-            if decoded.waiting() {
+        match decoded.next() {
+            Rows::Apply(waiting) => {
                 let block = laid_out(reading, b.cursor);
                 let keys = &block[run::keys(block, shape, n)];
                 let sketches = &block[run::sketch_bytes(block, shape, n)];
-                let batch = decoded.batch(keys, sketches);
+                let batch = waiting.batch(keys, sketches);
                 let (applied, short) = take(batch, table, ids, stats)?;
-                decoded.applied(applied);
+                waiting.applied(applied);
                 if let Some(short) = short {
                     return Ok(Rebuilt::Short(short));
                 }
                 continue;
             }
-            if decoded.end() < n {
-                let (groups, out) = decoded.take(n);
+            Rows::Decode(groups, out) => {
                 stats.spill.read.records += groups.len() as u64;
                 let block = laid_out(reading, b.cursor);
                 let form = Form {
@@ -78,15 +77,18 @@ pub(crate) fn rebuild(
                 decode_block(form, block, n, groups, out);
                 continue;
             }
-            b.cursor.pos += b.cursor.block.len;
-            b.cursor.block = run::Block::default();
+            // The block, if there was one, is in the table.
+            Rows::Done => {
+                b.cursor.pos += b.cursor.block.len;
+                b.cursor.block = run::Block::default();
+            }
         }
         let unread = &reading.bytes[b.cursor.pos..b.cursor.end];
         let (place, more) = (run::place(b.cursor), b.cursor.fetched < b.segment.bytes);
         match run::next(unread, place, more, shape, room, &mut reading.unzipped) {
             Next::Block(block) => {
+                decoded.begin(block.n)?;
                 b.cursor.block = block;
-                decoded.begin();
             }
             Next::Refill => {
                 if let Some(read) = read_segment(io_bytes, b, blocks, reading, &mut stats.spill)? {

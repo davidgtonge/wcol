@@ -11,7 +11,7 @@ use crate::spill::{Blocks, Spills};
 use crate::table::{self, GroupTable, Part, Short, TableSize};
 use crate::{
     pack, spill, Common, Config, ConfigError, Error, Grown, Growth, ReduceStats, Resident, Room,
-    Scratch, Setup, Source,
+    Scratch, Setup, Source, ORDER_OUT,
 };
 
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
@@ -281,8 +281,8 @@ pub(crate) fn refit(
     match shrunk {
         Some(groups) => {
             table::shrink_groups(table, groups).map_err(refused)?;
-            resident.order = Box::default();
-            resident.order = filled(groups * spill::ORDER_WORDS, 0).map_err(refused)?;
+            resident.order = None;
+            resident.order = Some(filled(groups * spill::ORDER_WORDS, 0).map_err(refused)?);
         }
         None => reopen(resident, opening)?,
     }
@@ -327,8 +327,8 @@ pub(crate) fn give_back(
 fn reopen(resident: &mut Resident, size: TableSize) -> Result<(), Error> {
     let Resident { table, order, .. } = resident;
     table::release(table).map_err(refused)?;
-    *order = Box::default();
-    *order = filled(size.groups * spill::ORDER_WORDS, 0).map_err(refused)?;
+    *order = None;
+    *order = Some(filled(size.groups * spill::ORDER_WORDS, 0).map_err(refused)?);
     for (part, to) in [
         (Part::Groups, size.groups),
         (Part::Keys, size.key_bytes),
@@ -446,7 +446,8 @@ fn grow(resident: &mut Resident, part: Part, to: usize) -> Result<(), Error> {
     // `order` first: longer than the table needs is harmless, so a refusal at either leaves
     // the reducer consistent.
     if part == Part::Groups {
-        lengthen(&mut resident.order, to * spill::ORDER_WORDS, 0).map_err(refused)?;
+        let order = resident.order.as_mut().ok_or(ORDER_OUT)?;
+        lengthen(order, to * spill::ORDER_WORDS, 0).map_err(refused)?;
     }
     table::grow(&mut resident.table, part, to).map_err(refused)
 }

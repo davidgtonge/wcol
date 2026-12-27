@@ -63,6 +63,7 @@
 //! match, key or sketch bytes not framed as a segment's, or a segment that ends partway through
 //! a block) fails the job before any of its groups is used.
 
+use core::mem::take;
 use core::ops::Range;
 
 use crate::agg::Agg;
@@ -71,7 +72,9 @@ use crate::pack::MAX_FIXED;
 use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
 use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
-use crate::{filled, oom, Config, ConfigError, Error, Folded, Resident, Run, Scratch, Spill};
+use crate::{
+    filled, oom, Config, ConfigError, Error, Folded, Resident, Run, Scratch, Spill, ORDER_OUT,
+};
 
 pub(crate) mod blocks;
 mod output;
@@ -404,13 +407,15 @@ pub(crate) fn start(
             open_partitions(s, split, &resident.table, spills)?
         }
     };
+    let mut order = resident.order.take().ok_or(ORDER_OUT)?;
     let writing = &mut spills.writing;
-    writing.segments = order_by_partition(resident, s, target);
+    writing.segments = order_by_partition(&resident.table, &mut order, s, target);
     resident.table.states().widths(&mut writing.widths);
     Ok(Spill {
         run: new_run(spills),
         written: 0,
         target,
+        order,
     })
 }
 
@@ -507,11 +512,11 @@ fn group_of<'a>(s: &Schema, stored: &'a [u8], out: &'a mut [u8; MAX_FIXED]) -> &
     &pair[..s.group_layout().len_of(pair)]
 }
 
-/// Put the resident group ids in their order by partition of `target`, each partition's in table
+/// Put the ids of `t`'s groups in `order` by partition of `target`, each partition's in table
 /// order: where each partition's start in it. Each id's partition is held after them meanwhile.
-fn order_by_partition(resident: &mut Resident, s: &Schema, target: Target) -> Segments {
-    let (t, n) = (&resident.table, resident.table.len());
-    let (ids, places) = resident.order[..2 * n].split_at_mut(n);
+fn order_by_partition(t: &GroupTable, order: &mut [u32], s: &Schema, target: Target) -> Segments {
+    let n = t.len();
+    let (ids, places) = order[..2 * n].split_at_mut(n);
     let mut bounds = [0; PARTS + 1];
     for (id, (place, &hash)) in places.iter_mut().zip(t.hashes()).enumerate() {
         let p = partition_of(t, s, id, hash, target);
@@ -581,15 +586,16 @@ fn rehashed(s: &Schema, stored: &[u8], split: Split) -> u64 {
     }
 }
 
-/// `spill`'s run is sealed: make each partition's segment of it the partition's newest, and
-/// release the groups it holds, for the table to find those it takes next as `find` says.
+/// `spill`'s run is sealed: make each partition's segment of it the partition's newest, give the
+/// groups' order back, and release the groups the run holds, for the table to find those it takes next as `find` says.
 pub(crate) fn commit(
-    spill: &Spill,
+    spill: &mut Spill,
     spills: &mut Spills,
-    table: &mut GroupTable,
+    resident: &mut Resident,
     find: Find,
     stats: &mut SpillStats,
 ) -> Result<(), Error> {
+    let Resident { table, order, .. } = resident;
     if spill.written != table.len() {
         return Err(Error::Internal("a spill ended with groups unwritten"));
     }
@@ -617,6 +623,7 @@ pub(crate) fn commit(
         partition.bytes += end - offset;
         end = offset;
     }
+    *order = Some(take(&mut spill.order));
     clear(table, find);
     Ok(())
 }

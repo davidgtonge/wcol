@@ -1,7 +1,7 @@
 //! The input streams' rows: the host lends the streams their bytes, and the frames in them are
 //! taken in turn, checked, decoded a slice at a time and applied to the table.
 
-use crate::decoded::Decoded;
+use crate::decoded::{Decoded, Rows};
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus};
 use crate::table::{upsert, Batch, Consumed, GroupTable, Short};
 use crate::{
@@ -11,6 +11,15 @@ use crate::{
 
 /// A frame came after an output frame carried the passed rows of them all.
 const SENT_EARLY: Error = Error::Internal("a frame was sent before the streams ended");
+
+/// Every stream has ended, before the groups of their rows go on.
+pub(crate) fn all_ended(input: &Input) -> Result<(), Error> {
+    let ended = |s| stream::inspect(s) == StreamStatus::Ended;
+    match input.streams.iter().all(ended) {
+        true => Ok(()),
+        false => Err(Error::Internal("the output began before the streams ended")),
+    }
+}
 
 /// Lend `stream` the host's next `len` bytes, from `origin`, at the start of `buf`, then step
 /// with [`Event::Poll`]. The reducer reads their frames where they lie, and copies only a frame
@@ -79,25 +88,24 @@ pub(crate) fn receive(
             return Ok(Received::Ended);
         };
         let stream = &mut input.streams[f.stream];
-        match (decoded.waiting(), decoded.end() == f.header.rows) {
-            (false, true) => {
+        match decoded.next() {
+            Rows::Done => {
                 stream::consume(stream, f.frame);
                 let passed = input.passed_rows.ok_or(SENT_EARLY)?;
                 let passed = passed.checked_add(f.header.passed_rows);
                 input.passed_rows = Some(passed.ok_or(Error::PassedRowsOverflow)?);
                 from.at = At::Between;
             }
-            (false, false) => {
-                let (rows, out) = decoded.take(f.header.rows);
+            Rows::Decode(rows, out) => {
                 let payload = stream::payload(stream, f.frame);
                 frame::decode_rows(payload, &setup.config.schema, &f.header, rows, out);
             }
-            (true, _) => {
+            Rows::Apply(waiting) => {
                 let payload = stream::payload(stream, f.frame);
-                let batch = decoded.batch(f.header.keys(payload), f.header.sketches(payload));
+                let batch = waiting.batch(f.header.keys(payload), f.header.sketches(payload));
                 let ids = &mut scratch.ids;
                 let (applied, short) = apply_slice(batch, &mut from.intake, table, ids, stats)?;
-                decoded.applied(applied);
+                waiting.applied(applied);
                 if let Some(short) = short {
                     return Ok(Received::Short(short));
                 }
@@ -125,8 +133,9 @@ fn take_frame(
                 match frame.kind {
                     FrameKind::End => stream::consume(s, frame),
                     FrameKind::Partial => {
-                        decoded.begin();
-                        from.at = At::Applying(open_frame(setup, s, stream, frame, stats)?);
+                        let opened = open_frame(setup, s, stream, frame, stats)?;
+                        decoded.begin(opened.header.rows)?;
+                        from.at = At::Applying(opened);
                     }
                     kind => return Err(Error::UnexpectedFrame { stream, kind }),
                 }

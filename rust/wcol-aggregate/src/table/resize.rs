@@ -63,8 +63,9 @@ pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<(), Conf
             t.keys.grow_groups(to)?;
             t.groups = to;
             if slots > t.index.tags.len() {
-                // The old index is freed before the new one is allocated, so growing never
-                // holds two. A refusal leaves the table with no index: it must not be read
+                // The old index is freed before the new one is allocated: the bytes granted for
+                // old buffers do not count it ([`largest_buffer`]), and one its groups do not
+                // fill may be larger than any they do. A refusal leaves the table with no index: it must not be read
                 // again, which holds because `OutOfMemory` ends its reducer.
                 t.index = Index {
                     tags: Vec::new(),
@@ -141,7 +142,7 @@ pub(crate) fn largest_buffer(
 }
 
 /// Index the groups again, unless they are appended, which leaves the index empty.
-pub(crate) fn reindex(t: &mut GroupTable) {
+pub(super) fn reindex(t: &mut GroupTable) {
     let indexed = match t.find {
         Find::ByKey => t.len,
         Find::Append => 0,

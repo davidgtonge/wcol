@@ -22,20 +22,34 @@ const PRESENT: u32 = 1 << 31;
 /// A group's sum in [`held_bound`] whose first sketch is dense.
 const DENSE_FIRST: u32 = u32::MAX;
 
+/// The table's pairs by group, until they fold ([`group_pairs`]): nothing else can write the order
+/// that says it.
+pub(crate) struct Grouped<'a> {
+    /// Each pair's group and whether its value is present, then room for a word a group.
+    order: &'a mut [u32],
+    groups: usize,
+}
+
+impl Grouped<'_> {
+    pub(crate) fn groups(&self) -> usize {
+        self.groups
+    }
+}
+
 /// Find the group of each of the table's pairs, of `s`, and return how many groups there are:
 /// index the first pair of each group by its group part's hash ([`part_hash`]), in place of the
 /// pairs, so that each later pair of a group finds it by its group part. Groups are numbered as
 /// their first pairs come: `order[id]` holds pair `id`'s group's number, and [`PRESENT`] when
-/// its value is. Ungrouped, its pairs are the one group's, and nothing is written. Changes
-/// nothing else: [`reindex`] indexes the pairs again, and [`fold_pairs`] folds them.
-///
-/// [`reindex`]: super::reindex
-pub(crate) fn group_pairs(t: &mut GroupTable, s: &Schema, order: &mut [u32]) -> usize {
+/// its value is. Ungrouped, its pairs are the one group's, and nothing is written. The table then
+/// finds no pair by its key: [`fold_pairs`] folds them, or it is cleared, or its pairs are grouped
+/// again.
+pub(crate) fn group_pairs<'a>(t: &mut GroupTable, s: &Schema, order: &'a mut [u32]) -> Grouped<'a> {
     let n = t.len;
     assert!(n < PRESENT as usize, "{n} pairs");
     if !s.output().grouped() {
         // Every pair is of the one group, which [`crate::spill::fold`] folds alone.
-        return usize::from(n > 0);
+        let groups = usize::from(n > 0);
+        return Grouped { order, groups };
     }
     let pairs = &mut order[..n];
     t.index.tags.fill(EMPTY);
@@ -61,7 +75,8 @@ pub(crate) fn group_pairs(t: &mut GroupTable, s: &Schema, order: &mut [u32]) -> 
         };
         pairs[id] = g | if present { PRESENT } else { 0 };
     }
-    groups as usize
+    let groups = groups as usize;
+    Grouped { order, groups }
 }
 
 /// A hash of pair `key`'s group part, its first `at` bytes, that [`group_pairs`] indexes the
@@ -92,18 +107,16 @@ pub(crate) fn fold_widen(t: &GroupTable, s: &Schema) -> Option<Widen> {
     t.states.fold_widen(t.len, distinct)
 }
 
-/// The room in its arena the table needs past what it has to fold its pairs, of `s`, which
-/// [`group_pairs`] grouped in `order` into `groups` groups: the held states their merges may
-/// take ([`held_bound`]). `row` holds a row; `order` after the pairs is overwritten.
+/// The room in its arena the table needs past what it has to fold its pairs, of `s`, as `grouped`:
+/// the held states their merges may take ([`held_bound`]). `row` holds a row.
 pub(crate) fn fold_room(
     t: &GroupTable,
     s: &Schema,
-    order: &mut [u32],
-    groups: usize,
+    grouped: &mut Grouped,
     row: &mut [u64],
 ) -> Option<usize> {
     let held = agg::spans(s.aggs()).filter(|(agg, _)| agg.held().is_some());
-    let bound = held.map(|(agg, span)| held_bound(t, (agg, span), order, groups, row));
+    let bound = held.map(|(agg, span)| held_bound(t, (agg, span), grouped, row));
     let bound = bound.fold(0, usize::saturating_add);
     (bound > arena::room(&t.sketches)).then_some(bound)
 }
@@ -117,12 +130,11 @@ pub(crate) fn fold_room(
 fn held_bound(
     t: &GroupTable,
     (agg, span): (Agg, Range<usize>),
-    order: &mut [u32],
-    groups: usize,
+    grouped: &mut Grouped,
     row: &mut [u64],
 ) -> usize {
     let (n, empty) = (t.len, [0; 2]);
-    let (pairs, sums) = order[..n + groups].split_at_mut(n);
+    let (pairs, sums) = grouped.order[..n + grouped.groups].split_at_mut(n);
     let (mut copies, sketches, bytes) = (0, agg.held() == Some(Kind::Sketch), t.sketches.bytes());
     sums.fill(0);
     for (id, &pair) in pairs.iter().enumerate() {
@@ -154,8 +166,7 @@ fn held_bound(
     copies + grown.fold(0, usize::saturating_add)
 }
 
-/// Fold the table's pairs, of `s`, which [`group_pairs`] grouped in `order` into `groups`
-/// groups, in place: group `g` becomes group id `g`, its key its first pair's group part
+/// Fold the table's pairs, of `s`, as `grouped`, in place: group `g` becomes group id `g`, its key its first pair's group part
 /// stored as `out` stores keys ([`Schema::output`]'s packing), its hash its group's, and its
 /// states the merge of its pairs' contributions
 /// ([`fold::contribute`]), which `rows`, `ids` and `staged`, a frame's worth of rows, stage a
@@ -168,7 +179,7 @@ fn held_bound(
 pub(crate) fn fold_pairs(
     t: &mut GroupTable,
     s: &Schema,
-    (order, groups): (&mut [u32], usize),
+    Grouped { order, groups }: Grouped,
     out: &Packing,
     (rows, ids, staged): (&mut [u64], &mut [u32], &mut Arena),
 ) -> Result<(), FoldError> {

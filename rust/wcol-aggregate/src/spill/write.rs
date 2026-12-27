@@ -72,7 +72,7 @@ fn put_block(
         }
         false => 0,
     };
-    let left = &resident.order[written..segments.bounds[p + 1]];
+    let left = &spill.order[written..segments.bounds[p + 1]];
     let room = room(&setup.config);
     let groups = first(form, &resident.table, left, room, &mut scratch.record);
     // A block holds a longest group, so every write takes at least one.

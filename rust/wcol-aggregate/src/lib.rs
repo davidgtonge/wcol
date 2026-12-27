@@ -83,6 +83,7 @@ pub mod table;
 mod testutil;
 pub mod text;
 
+use core::num::NonZeroUsize;
 use core::ops::Range;
 
 use agg::AggError;
@@ -95,7 +96,7 @@ pub use combine::CombineStats;
 pub use config::{Config, ConfigError, CountBound, Cut, Emit, Invalid, Limit};
 use decoded::Decoded;
 use frame::DecodeError;
-use grow::opening;
+use grow::{opening, ORDER_BYTES};
 pub use key::{fingerprint, Fold, Layout};
 pub use machine::step;
 pub use receive::{input_carried, input_lend, input_reclaim};
@@ -254,6 +255,9 @@ pub enum Error {
     Internal(&'static str),
 }
 
+/// The room of the groups' order was asked for while a spill had it ([`Resident::order`]).
+const ORDER_OUT: Error = Error::Internal("the groups' order used while a spill has it");
+
 /// [`Error::OutOfMemory`] for an allocation `step` was refused, whatever refused it.
 fn oom<E>(_: E) -> Error {
     Error::OutOfMemory
@@ -304,11 +308,10 @@ struct Input {
 /// The resident groups, and the bytes they may take.
 struct Resident {
     table: GroupTable,
-    /// [`spill::ORDER_WORDS`] words a group the table has room for. While a spill writes them, the
-    /// groups' ids by partition. At any other time room for one call: the ids of the groups an
-    /// output keeps, or each pair's group, then each group's sizes, as pairs fold
-    /// ([`table::group_pairs`]).
-    order: Box<[u32]>,
+    /// [`spill::ORDER_WORDS`] words a group the table has room for, for one call's work: the ids of
+    /// the groups an output keeps, or each pair's group, then each group's sizes, as pairs fold
+    /// ([`table::group_pairs`]). `None` while a spill has it ([`Spill::order`]).
+    order: Option<Box<[u32]>>,
     /// Bytes the table and `order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth, granted by the host or,
     /// in a rebuild, moved from the blocks' grant; less what the first spill gave the blocks
@@ -326,7 +329,8 @@ struct Dims {
     most_held: usize,
     /// The longest key.
     max_key: usize,
-    /// Most rows per decoded slice: what a States frame of the schema holds.
+    /// Most rows per decoded slice: what a States frame of the schema holds
+    /// ([`Reducer::with_slices`]).
     frame_rows: usize,
     /// An output frame's payload bytes at most.
     payload: usize,
@@ -497,6 +501,9 @@ struct Spill {
     run: Run,
     written: usize,
     target: spill::Target,
+    /// The resident groups' ids by partition, in [`Resident::order`]'s room, which has it back once
+    /// the run is sealed.
+    order: Box<[u32]>,
 }
 
 /// A spill run and the bytes written to it.
@@ -530,6 +537,14 @@ enum Then {
     Refold { widen: Option<Widen> },
     /// Rebuild the next partition: the spill took the last of the source's groups.
     Finish,
+}
+
+impl Resident {
+    /// The table, and the room of its groups' order.
+    fn parts(&mut self) -> Result<(&mut GroupTable, &mut [u32]), Error> {
+        let order = self.order.as_deref_mut().ok_or(ORDER_OUT)?;
+        Ok((&mut self.table, order))
+    }
 }
 
 impl Then {
@@ -621,10 +636,18 @@ struct Scratch {
 
 impl Reducer {
     pub fn new(config: Config) -> Result<Self, ConfigError> {
-        let dims = dims(&config)?;
+        Self::with_slices(config, NonZeroUsize::MAX)
+    }
+
+    /// [`Reducer::new`], decoding at most `rows` rows at a time, so that a test's small frames and
+    /// blocks take several slices each, as large ones do.
+    #[doc(hidden)]
+    pub fn with_slices(config: Config, rows: NonZeroUsize) -> Result<Self, ConfigError> {
+        let mut dims = dims(&config)?;
         // Every size below is part of this checked total, so none overflows.
         let growth = growth_bytes(&config)?;
         bytes(&config, &dims, dims.most_held, growth)?;
+        dims.frame_rows = dims.frame_rows.min(rows.get());
         let (s, rw) = (&config.schema, dims.row_words);
         let mut streams = vec_with(config.inputs)?;
         for _ in 0..config.inputs {
@@ -634,7 +657,7 @@ impl Reducer {
         let opening = opening(&config, s);
         let resident = Resident {
             table: GroupTable::new(opening, states, s.packing())?,
-            order: filled(mul(opening.groups, spill::ORDER_WORDS)?, 0)?,
+            order: Some(filled(mul(opening.groups, spill::ORDER_WORDS)?, 0)?),
             held: floor_held(&config)?,
         };
         let scratch = Scratch {
@@ -682,7 +705,7 @@ impl Reducer {
     pub fn stats(&self) -> ReduceStats {
         let mut table = self.table_memory();
         table.order = table::Bytes {
-            allocated: 4 * self.common.resident.order.len() as u64,
+            allocated: (self.common.resident.table.capacity(Part::Groups) * ORDER_BYTES) as u64,
             live: 4 * spill::ORDER_WORDS as u64 * table.groups,
         };
         ReduceStats {

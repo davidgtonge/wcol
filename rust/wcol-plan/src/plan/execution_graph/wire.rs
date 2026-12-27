@@ -69,14 +69,14 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
             out.extend_from_slice(rows);
             out
         }
-        ExecutionPlan::Graph {
+        ExecutionPlan::Graph(ExecutionGraph {
             tasks,
             edges,
             root_task_id,
             root_output,
             output,
             finalizer,
-        } => {
+        }) => {
             let mut out = vec![WIRE_TAG_EXECUTION_GRAPH];
             push_len(&mut out, tasks.len());
             for task in tasks {

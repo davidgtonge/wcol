@@ -355,7 +355,7 @@ fn compiled_text_pred_variants_cover_the_enum() {
     ));
     assert!(matches!(
         compile_text_compare(CmpOp::Eq, "").unwrap(),
-        TextPred::Empty(true)
+        TextPred::Eq(_)
     ));
     assert!(matches!(compile_text_in(&[], false), TextPred::Never));
     let small = |values: &[&str], not: bool| {

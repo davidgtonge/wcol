@@ -19,7 +19,7 @@ use wcol_exec::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
 use wcol_exec::transport::spill::Grant;
 use wcol_parquet::Counters;
 use wcol_plan::plan::job_plan::{job_sources, plan_next, JobPlan, JsonGraph, PlanRequest, Stage};
-use wcol_plan::plan::{ExecutionPlan, TableFile, TaskProgram};
+use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TableFile, TaskProgram};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -81,7 +81,7 @@ fn main() {
                 continue;
             }
         };
-        let ExecutionPlan::Graph { tasks, .. } = exec else {
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
             skip("answered without a graph");
             continue;
         };

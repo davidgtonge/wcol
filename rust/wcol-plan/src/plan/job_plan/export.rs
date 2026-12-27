@@ -3,7 +3,9 @@
 use super::tables::job_tables;
 use super::{next_graph, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
 use crate::plan::distributed::workers_for_target_file;
-use crate::plan::execution_graph::{attach_output_plan, ExecutionPlan, RootOutputKind};
+use crate::plan::execution_graph::{
+    attach_output_plan, parquet_export_shard_task_ids, ExecutionPlan, RootOutputKind,
+};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::job::{ExportTo, JobRequest};
 use crate::plan::output_plan::{
@@ -217,19 +219,13 @@ fn finalizer_for_single_file_layout(
     if !matches!(layout, OutputLayout::SingleFile) {
         return OutputFinalizer::None;
     }
-    let ExecutionPlan::Graph {
-        tasks,
-        edges,
-        root_output,
-        ..
-    } = exec
-    else {
+    let ExecutionPlan::Graph(graph) = exec else {
         return OutputFinalizer::None;
     };
-    if !matches!(root_output, RootOutputKind::Parquet) {
+    if graph.root_output != RootOutputKind::Parquet {
         return OutputFinalizer::None;
     }
-    let shard_ids = crate::plan::execution_graph::parquet_export_shard_task_ids(tasks, edges);
+    let shard_ids = parquet_export_shard_task_ids(graph);
     if shard_ids.len() > 1 {
         return concat_finalizer_for_graph_tasks(&shard_ids);
     }

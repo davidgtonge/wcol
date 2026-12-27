@@ -385,7 +385,7 @@ fn beside_column<'a>(
 ) -> Expr<'a> {
     let named = selected.iter().find(|item| item.expr == *expr);
     let column = named.and_then(|item| item.alias).unwrap_or_else(|| {
-        let name = names.add(format!("#k{}", selected.len()));
+        let name = names.made_up(format!("#k{}", selected.len()));
         selected.push(SelectItem {
             expr: expr.clone(),
             alias: Some(name),
@@ -432,7 +432,7 @@ fn next_name<'a>(query: &Written<'a>, names: &'a Names) -> Ident<'a> {
     }
     match joins {
         0 => BESIDE,
-        joins => names.add(format!("#s{joins}")),
+        joins => names.made_up(format!("#s{joins}")),
     }
 }
 

@@ -238,7 +238,7 @@ fn fused_join<'a>(
     let sides = [left_name, right_name].into_iter().zip(selects);
     for ((side, items), given) in sides.zip(given) {
         for (item, given) in items.into_iter().zip(given) {
-            let joined = names.add(format!("#{}", select.len()));
+            let joined = names.made_up(format!("#{}", select.len()));
             renamed.push((side, item.name(), given.then_some(joined)));
             select.push(SelectItem {
                 expr: item.expr,

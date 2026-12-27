@@ -23,8 +23,8 @@ use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_host::run_native::Order;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::{
-    plan_query_graph, CrossSlot, ExecutionPlan, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
-    TaskProgram, WcolPhysicalPlan,
+    plan_query_graph, CrossSlot, ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, ScanPlan,
+    Shape, Sink, TaskProgram, WcolPhysicalPlan,
 };
 
 const BATCH_ROWS: u32 = 8_192;
@@ -185,7 +185,7 @@ fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
     if sql.contains("ORDER BY EventTime LIMIT 10") && sql.contains("SearchPhrase FROM") {
         assert_sort_key_survives_until_project(&plan, &exec, "EventTime");
     }
-    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
         panic!("{sql}: a graph");
     };
     tasks.iter().for_each(|task| no_sql(&task.program.encode()));
@@ -226,7 +226,7 @@ fn assert_sort_key_survives_until_project(
         !project.contains(&key_id),
         "{key} leaked into the final projection"
     );
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
         panic!("a graph");
     };
     for task in tasks {

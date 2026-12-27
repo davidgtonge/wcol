@@ -149,10 +149,7 @@ impl Columns<'_, '_> {
                 AggFn::Sum | AggFn::Min | AggFn::Max => self.number_kind(arg).computed(),
                 AggFn::Quantile(_) => self.number_kind(arg).between(),
             },
-            Expr::Window(window) => match &window.function {
-                Expr::Call { args, .. } => self.greatest_kind(args),
-                function => self.number_kind(function),
-            },
+            Expr::Window(window) => self.number_kind(&window.function),
             Expr::Cast { expr, to } => self.number_kind(expr).cast(match cast_to(*to) {
                 Some(CastTo::Float) => Double,
                 _ => Integer,
@@ -208,12 +205,11 @@ impl Columns<'_, '_> {
                 | Rtrim | Sign | SplitPart | StartsWith | Strftime | Strpos | Substring
                 | ToDateTime | Trim | Upper,
             ) => Integer,
-            // Of rows, not of a row: a window's are typed with it.
-            Some(
-                CumeDist | DenseRank | FirstValue | Lag | LastValue | Lead | Ntile | PercentRank
-                | Rank | RowNumber,
-            )
-            | None => Integer,
+            Some(DenseRank | Ntile | Rank | RowNumber) => Integer,
+            Some(CumeDist | PercentRank) => Double,
+            // LAG's and LEAD's count of rows is an integer, which any value's kind is at least.
+            Some(FirstValue | Lag | LastValue | Lead) => self.greatest_kind(args),
+            None => Integer,
         }
     }
 

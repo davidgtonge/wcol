@@ -152,6 +152,11 @@ const REFUSED: &[(&str, &[&str])] = &[
             "E479", "E490", "E491", "E492", "E493", "E494", "E495", "T443",
         ],
     ),
+    (
+        "a fraction as the default of a LAG or LEAD of a DECIMAL that a double holds, which DuckDB \
+         rounds to the DECIMAL's places",
+        &["W12", "W13"],
+    ),
 ];
 
 /// Cases WCOL answers other than DuckDB today, and why.

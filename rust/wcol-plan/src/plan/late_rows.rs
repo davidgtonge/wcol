@@ -278,7 +278,7 @@ pub fn plan_late_pick(
         print: Print::Plain,
     }];
     let exec = scan_graph(&plan, &table, batch_rows, config, &columns)?;
-    Ok(Some((exec, plan, columns)))
+    Ok(Some((ExecutionPlan::Graph(exec), plan, columns)))
 }
 
 /// The second graph of a late row query, under its result columns, `items`: scans that read
@@ -330,7 +330,7 @@ pub(crate) fn read_back_graph(
     };
     let steps = std::iter::once(join).chain(then).collect();
     let root = row_root_program(nodes.len() as u32, steps);
-    build_row_graph(nodes, root, config)
+    build_row_graph(nodes, root, config).map(ExecutionPlan::Graph)
 }
 
 /// The scans that read `query`'s `SELECT` list back for the rows `ids` names: one per column

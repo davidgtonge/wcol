@@ -35,7 +35,7 @@ pub(super) fn grouping_sets<'a>(
     let mut groups = query.clone();
     (groups.distinct, groups.offset, groups.limit) = (false, None, None);
     groups.order_by.clear();
-    let column = |at: usize| names.add(format!("#r{at}"));
+    let column = |at: usize| names.made_up(format!("#r{at}"));
     for (at, item) in groups.select.iter_mut().enumerate() {
         item.alias = Some(column(at));
     }

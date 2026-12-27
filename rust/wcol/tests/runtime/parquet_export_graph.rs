@@ -5,7 +5,7 @@ use std::sync::Arc;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
-use wcol_plan::plan::execution_graph::{EdgeStream, ExecutionPlan, RootOutputKind};
+use wcol_plan::plan::execution_graph::{EdgeStream, ExecutionGraph, ExecutionPlan, RootOutputKind};
 use wcol_plan::plan::job::{
     Dialect, ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
@@ -73,12 +73,12 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
 #[test]
 fn hash_parquet_without_order_by_emits_export_shards() {
     let exec = parquet_export("SELECT d, COUNT(*) AS c FROM t GROUP BY d");
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         edges,
         root_output,
         ..
-    } = exec
+    }) = exec
     else {
         panic!("expected graph");
     };
@@ -140,7 +140,7 @@ fn a_distinct_beside_other_aggregates_exported_as_parquet_is_merged_by_one_final
     // Each reducer family holds part of a group's values: no partition's shard holds it whole,
     // so one finaliser merges every reducer's groups, two families of two partitions.
     let exec = parquet_export("SELECT d, COUNT(DISTINCT p) AS u, COUNT(*) AS c FROM t GROUP BY d");
-    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
         panic!("expected graph");
     };
     let finalisers: Vec<(FinaliseInput, u32)> = tasks
@@ -158,7 +158,7 @@ fn a_distinct_beside_other_aggregates_exported_as_parquet_is_merged_by_one_final
 fn an_ungrouped_distinct_exported_as_parquet_is_merged_into_one_count() {
     // Each partition holds part of the one count, so no partition can write it alone.
     let exec = parquet_export("SELECT COUNT(DISTINCT p) AS u FROM t");
-    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
         panic!("expected graph");
     };
     let finalisers: Vec<(FinaliseInput, u32)> = tasks

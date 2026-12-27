@@ -93,10 +93,8 @@ fn rest(r: &Reducer) -> Rest {
         }
         Phase::Folding { growth, .. } => Rest::Folding(of(growth)),
         Phase::Sending { .. } => Rest::Sending,
-        Phase::Closing => match r.common.input.passed_rows {
-            Some(_) => Rest::ClosingUnsent,
-            None => Rest::Closing,
-        },
+        Phase::Closing(Last::PassedRows) => Rest::ClosingUnsent,
+        Phase::Closing(Last::End) => Rest::Closing,
         Phase::Finished => Rest::Finished,
         Phase::Failed(_) => Rest::Failed,
     }
@@ -216,24 +214,37 @@ fn expected(rest: Rest, kind: Kind, op: Op) -> Comes {
 
 /// A run's config and input, and the growth, counted from 0, from which the host refuses all.
 #[derive(Clone)]
-struct Case {
-    config: Config,
-    frames: Vec<Box<[u8]>>,
+pub(super) struct Case {
+    pub(super) config: Config,
+    pub(super) frames: Vec<Box<[u8]>>,
     refuse_from: usize,
 }
 
+impl Case {
+    /// Every growth granted.
+    pub(super) fn granted(config: Config, frames: Vec<Box<[u8]>>) -> Self {
+        Self {
+            config,
+            frames,
+            refuse_from: usize::MAX,
+        }
+    }
+}
+
 /// The host: what it lent and stored, and the growths it was asked for.
-#[derive(Default)]
-struct Host {
+#[derive(Default, PartialEq)]
+pub(super) struct Host {
     lent: usize,
     growths: usize,
     runs: HashMap<u64, Vec<u8>>,
-    /// The groups output.
+    /// The groups output, and their states, read a row at a time; and the frames that held them.
     groups: u64,
+    rows: Vec<u64>,
+    sent: Vec<u8>,
 }
 
 /// Do what `r` asks for, and say so.
-fn answer(case: &Case, host: &mut Host, r: &mut Reducer) -> Event {
+pub(super) fn answer(case: &Case, host: &mut Host, r: &mut Reducer) -> Event {
     match step(r, Event::Poll) {
         Action::NeedInput => {}
         Action::Write { op, run, bytes } => {
@@ -250,10 +261,17 @@ fn answer(case: &Case, host: &mut Host, r: &mut Reducer) -> Event {
             buf.copy_from_slice(&host.runs[&run][offset as usize..][..buf.len()]);
             return Event::Done(op);
         }
-        Action::Output { op, frame } => {
-            host.groups += frame
-                .partial
-                .map_or(0, |p| frame::Rows::count(&p.groups) as u64);
+        Action::Output { op, mut frame } => {
+            let at = host.sent.len();
+            host.sent.resize(at + frame.bytes(), 0);
+            frame.write(&mut host.sent[at..]);
+            let words = case.config.written().row_words();
+            if let Some(mut groups) = frame.groups() {
+                for i in 0..frame::Rows::count(&groups) {
+                    host.rows.extend(frame::Rows::row(&mut groups, i, words).0);
+                    host.groups += 1;
+                }
+            }
             return Event::Done(op);
         }
         Action::Seal { op, .. } => return Event::Done(op),
@@ -307,7 +325,7 @@ fn finish(case: &Case, r: &mut Reducer, host: &mut Host) -> u64 {
 const REGISTERS: u32 = 60;
 
 /// A Partial frame of `groups` rows of `s`, whose keys start at `from` and values are `value`.
-fn frame_of(s: &Schema, groups: usize, from: i64, value: i128) -> Box<[u8]> {
+pub(super) fn frame_of(s: &Schema, groups: usize, from: i64, value: i128) -> Box<[u8]> {
     let mut g = Groups::of(s);
     let mut key = vec![0; s.max_key_bytes()];
     for i in 0..groups as i64 {
@@ -320,7 +338,8 @@ fn frame_of(s: &Schema, groups: usize, from: i64, value: i128) -> Box<[u8]> {
         let value_of = KeyPart::Int(from + i);
         let parts = match s.pairs() {
             true => vec![KeyPart::Int(i % 3), value_of],
-            false => vec![value_of],
+            false if s.grouped() => vec![value_of],
+            false => Vec::new(),
         };
         let len = put_key(s, &parts, &mut key).unwrap();
         let mut row = vec![0; s.row_words()];
@@ -350,13 +369,13 @@ fn frame_of(s: &Schema, groups: usize, from: i64, value: i128) -> Box<[u8]> {
     out[..len].into()
 }
 
-fn end_frame() -> Box<[u8]> {
+pub(super) fn end_frame() -> Box<[u8]> {
     let mut out = vec![0; stream::HEADER_BYTES];
     stream::write_header(&mut out, FrameKind::End, 0);
     out.into()
 }
 
-fn cases() -> Vec<Case> {
+pub(super) fn cases() -> Vec<Case> {
     let plain = Schema::new(1, 0, 0, vec![spec(2, Agg::SumInt)]).unwrap();
     let distinct = [spec(COUNT_DISTINCT, Agg::Count), spec(2, Agg::SumInt)];
     let pairs = Schema::new(2, 0, 0, distinct.to_vec()).unwrap();

@@ -10,13 +10,15 @@ use super::super::{AggFn, Expr, FrameBound, FrameUnit, Function, Window, WindowF
 use super::columns::column_id;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::output::output_name;
-use super::{sort_key, Columns, Miss, PlanError};
+use super::{sort_key, Columns, Miss, NumberKind, PlanError};
 use std::num::NonZeroU64;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortTarget, WindowFunction};
 use wcol_predicate::Literal;
+
+use NumberKind::{Decimal, Integer, Near, Nearest};
 
 const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), \
      PERCENT_RANK(), CUME_DIST(), NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX";
@@ -132,7 +134,17 @@ fn shift(
     let (rows, default) = match rest {
         [] => (Some(1), None),
         [rows] => (whole(rows), None),
-        [rows, default] => (whole(rows), Some(default_for(column, default, cols)?)),
+        [rows, default] => {
+            // DuckDB rounds it to the DECIMAL's places, which a double does not say.
+            let decimal = matches!(cols.number_kind(arg), Decimal | Nearest | Near);
+            if decimal && cols.number_kind(default) != Integer {
+                return Err(PlanError::Unsupported(
+                    "a fraction as the default of a LAG or LEAD of a computed DECIMAL, such as \
+                     x * 0.5: write CAST(x AS DOUBLE) * 0.5",
+                ));
+            }
+            (whole(rows), Some(default_for(column, default, cols)?))
+        }
         _ => return Err(PlanError::Unsupported(FUNCTIONS)),
     };
     let by = (rows.and_then(|rows| rows.checked_mul(by))).ok_or(PlanError::Unsupported(

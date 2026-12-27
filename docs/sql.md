@@ -31,6 +31,7 @@ Refused:
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
 - `t.*` under a name, as `t.* AS x`, in an expression or in an aggregate.
 - `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE` and table functions.
+- A name in quotes such as `"#1"` or `"#k0"`, a `#` with a number or one of a few short words, for a column or anything else: WCOL names its own columns so. Any other name with a `#`, such as `"# of rows"`, is yours to use.
 
 ## Set operations, `WITH` and nested queries
 
@@ -78,6 +79,7 @@ Refused:
 
 - `NTH_VALUE`, and `STDDEV`, `VARIANCE`, `COVAR`, `CORR`, `MEDIAN` and the quantiles over a window.
 - `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
+- A fraction as the default of a `LAG` or `LEAD` of a computed `DECIMAL`, as in `LAG(x * 0.5, 1, 0.35)`, which DuckDB rounds to the places of `x * 0.5`. Write `CAST(x AS DOUBLE) * 0.5`.
 - `NTILE` of anything but a whole number written in the query, at least 1. DuckDB also takes a column, and gives NULL for a NULL; it refuses 0 and less only where there are rows.
 - `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
 - A window in `WHERE`: write `QUALIFY`.

@@ -69,7 +69,7 @@ wcol-exec/src/
 
 ### Programs
 
-**`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files as typed rows (`src/query.rs`) or through Arrow's C interface (`src/arrow_c.rs`), which tables in memory come by too, Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
+**`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files (`src/query.rs`) as typed rows (`src/query/rows.rs`) or through Arrow's C interface (`src/arrow_c.rs`), which tables in memory come by too, Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
 
 **`wcol-arrow`** takes record batches of the `arrow` crates as tables and gives answers as them ([arrow.md](arrow.md)), over that interface. It is a crate of its own so that `wcol` depends on none of Arrow's, whose major versions come often.
 
@@ -90,5 +90,5 @@ wcol-exec/src/
 - To change how Parquet is read or written, start in `rust/wcol-parquet/src/`.
 - To change grouping, aggregates or spill, start in `rust/wcol-aggregate/src/`, and read its `AGENTS.md` first.
 - To change how a graph is run natively (threads, memory, I/O), start in `rust/wcol-host/src/run_native/`, and read its `AGENTS.md` first.
-- To change the command, start in `rust/wcol/src/command.rs`.
+- To change the command, start in `rust/wcol/src/command.rs`; its options are in `command/args.rs`.
 - To see a whole query run, read a test in `rust/wcol/tests/` and follow it down.

@@ -1,6 +1,7 @@
 //! The `wcol` command, run as a process.
 
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// 673 bytes that claim 28 billion rows: 14 row groups that share one run of 2 billion equal
@@ -18,15 +19,16 @@ fn wcol(args: &[&str]) -> Output {
 }
 
 fn timed(sql: &str, timeout: &str) -> Output {
-    let limits = [
-        "--threads",
-        "2",
-        "--memory",
-        "268435456",
-        "--timeout",
-        timeout,
-    ];
-    wcol(&[&[BILLIONS_OF_ROWS, sql], &limits[..]].concat())
+    timed_command(sql, timeout)
+        .output()
+        .expect("the command runs")
+}
+
+fn timed_command(sql: &str, timeout: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wcol"));
+    command.args([BILLIONS_OF_ROWS, sql, "--timeout", timeout]);
+    command.args(["--threads", "2", "--memory", "268435456"]);
+    command
 }
 
 #[test]
@@ -55,6 +57,56 @@ fn a_query_past_its_time_limit_ends_with_an_error() {
     );
     let took = started.elapsed();
     assert!(took >= Duration::from_secs(1), "ended early, at {took:?}");
+}
+
+/// Nothing that is said on standard error is waited for, nor missed where nobody reads it.
+#[test]
+fn a_command_ends_as_it_should_whoever_reads_its_messages() {
+    let billions = "SELECT SUM(v) FROM hits WHERE v + 1 > 0";
+    let count = "SELECT COUNT(*) FROM hits";
+    for (sql, timeout, code) in [
+        (billions, "1", 2),
+        (count, "600", 0),
+        ("SELECT nope FROM hits", "600", 1),
+    ] {
+        let (_, closed) = std::io::pipe().unwrap();
+        let ran = timed_command(sql, timeout).stderr(closed).output();
+        assert_eq!(ran.unwrap().status.code(), Some(code), "{sql}");
+    }
+
+    let (read, full) = std::io::pipe().unwrap();
+    let mut fill = full.try_clone().unwrap();
+    // It waits, once the pipe is full, for the reader to go.
+    let filling = std::thread::spawn(move || while fill.write_all(&[0; 4096]).is_ok() {});
+    let ran = timed_command(billions, "1").stderr(full).output();
+    drop(read);
+    filling.join().unwrap();
+    assert_eq!(ran.unwrap().status.code(), Some(2));
+}
+
+/// As `wcol … | head -0` is.
+#[test]
+fn a_command_whose_answer_nobody_reads_says_nothing() {
+    for args in [
+        &[BILLIONS_OF_ROWS, "SELECT COUNT(*) FROM hits"][..],
+        &["--help"],
+    ] {
+        let (_, closed) = std::io::pipe().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wcol"));
+        let command = command.args(args).stdout(closed).stderr(Stdio::piped());
+        let ran = command.spawn().unwrap().wait_with_output().unwrap();
+        assert_eq!(ran.status.code(), Some(3), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), "", "{args:?}");
+    }
+}
+
+#[test]
+fn a_folder_is_no_file_to_read() {
+    let folder = env!("CARGO_MANIFEST_DIR");
+    let ran = wcol(&[folder, "SELECT COUNT(*) FROM hits"]);
+    assert_eq!(ran.status.code(), Some(1));
+    let why = format!("{folder}: is a directory\n");
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), why);
 }
 
 #[test]

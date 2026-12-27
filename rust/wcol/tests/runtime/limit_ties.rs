@@ -35,7 +35,9 @@ use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_host::run_native::{run_native, Executor, Order, Source};
 use wcol_plan::plan::job_plan::{JobPlan, JsonGraph, Stage};
 use wcol_plan::plan::late_rows::plan_late_pick;
-use wcol_plan::plan::{plan_sql, ExecutionPlan, PhysicalPlannerConfig, Shape, TaskProgram};
+use wcol_plan::plan::{
+    plan_sql, ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, Shape, TaskProgram,
+};
 
 const TIES: &str = "ties/duckdb_ties.parquet";
 
@@ -138,7 +140,7 @@ fn tasks(plan: &JobPlan, program: fn(&TaskProgram) -> bool) -> usize {
     let JobPlan::Json(
         Stage::Last,
         JsonGraph {
-            exec: ExecutionPlan::Graph { tasks, .. },
+            exec: ExecutionPlan::Graph(ExecutionGraph { tasks, .. }),
             ..
         },
     ) = plan
@@ -205,7 +207,7 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
             let JobPlan::Json(
                 Stage::Last,
                 JsonGraph {
-                    exec: ExecutionPlan::Graph { tasks, .. },
+                    exec: ExecutionPlan::Graph(ExecutionGraph { tasks, .. }),
                     ..
                 },
             ) = plan
@@ -315,11 +317,11 @@ fn root_bytes(file: &[u8], plan: &JobPlan, executor: Executor) -> (u64, bool) {
     let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = plan else {
         panic!("expected a json plan");
     };
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         root_task_id,
         ..
-    } = exec
+    }) = exec
     else {
         panic!("expected a graph");
     };

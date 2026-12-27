@@ -1,4 +1,5 @@
 use super::*;
+use crate::plan::execution_graph::ExecutionGraph;
 use crate::plan::job::parse_hints;
 use std::sync::Arc;
 use wcol_data::error::ErrorClass;
@@ -224,11 +225,11 @@ fn root_fetches(plan: &JobPlan) -> Vec<Option<u64>> {
     let JobPlan::Json(_, JsonGraph { exec, .. }) = plan else {
         panic!("not a JSON job's graph");
     };
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         root_task_id,
         ..
-    } = exec
+    }) = exec
     else {
         panic!("a footer answer");
     };
@@ -291,7 +292,7 @@ fn a_partitioned_export_splits_by_the_output_columns_it_names() {
     let Ok(JobPlan::Parquet(
         Stage::Last,
         ParquetGraph {
-            exec: ExecutionPlan::Graph { tasks, .. },
+            exec: ExecutionPlan::Graph(ExecutionGraph { tasks, .. }),
             ..
         },
     )) = plan("part")

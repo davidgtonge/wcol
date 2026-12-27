@@ -179,14 +179,18 @@ impl PlannedJoin<'_> {
         let producers = (0..tasks)
             .map(|task| producer(task, batch_rows, &catalog, joined, stage.clone()))
             .collect();
-        let exec = shape_graph(&plan, producers, config, &result)?;
+        let graph = shape_graph(&plan, producers, config, &result)?;
 
         let side_scans = self.side_scans(roles, tasks, batch_rows, config)?;
         let ports = side_scans.each_ref().map(|scans| scans.len() as u32);
         let join = |stage: ScanProgram| self.program(roles, ports, stage);
-        let exec = build_join_graph(exec, side_scans, join, config)?;
+        let graph = build_join_graph(graph, side_scans, join, config)?;
         let columns = StepColumns::new(result, output);
-        Ok((exec, WcolPhysicalPlan::Scans(plan), columns))
+        Ok((
+            ExecutionPlan::Graph(graph),
+            WcolPhysicalPlan::Scans(plan),
+            columns,
+        ))
     }
 
     /// The joined rows' columns: each table's, those of a side the join pads with NULLs

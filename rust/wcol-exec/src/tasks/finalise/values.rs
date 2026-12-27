@@ -244,52 +244,66 @@ impl FinalValues {
     /// `groups`, of the schema, read where they lie: a decoded frame's, or those of a reducer's
     /// output frame. Their keys are as the schema's tables store them.
     pub(crate) fn push_groups(&mut self, mut groups: impl Rows) -> Result<(), ValuesError> {
-        let (rw, mut canonical) = (self.schema.row_words(), [0; MAX_FIXED]);
+        let (row_words, mut canonical) = (self.schema.row_words(), [0; MAX_FIXED]);
         for row in self.landing(groups.count()) {
-            let schema = &self.schema;
-            let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
-            let key = schema.packing().unpack(groups.key(row), &mut canonical);
-            for (part, column) in read_key(schema, key).zip(keys.iter_mut()) {
-                push_part(column, part)?;
-            }
-            let (words, sketches) = groups.row(row, rw);
-            let (states, computed) = aggregates.split_at_mut(schema.aggs().len());
-            let cells = agg::spans(schema.aggs()).zip(schema.specs());
-            for (((g, span), spec), column) in cells.zip(states.iter_mut()) {
-                push_state(column, g, spec.kind, &words[span], sketches)?;
-            }
-            for (at, &value) in self.computed.iter().enumerate() {
-                let (earlier, rest) = computed.split_at_mut(at);
-                let column = &mut rest[0];
-                match value {
-                    GroupValue::AddMultiple(m) => push_computed(column, m, states)?,
-                    GroupValue::KeyPlus { key, delta } => {
-                        push_key_plus(column, &keys[key as usize], delta)?
-                    }
-                    GroupValue::Constant(value) => push_constant(column, value)?,
-                    GroupValue::Apply(apply) => {
-                        let read = |operand| match operand {
-                            Operand::Key(at) => keys.get(at as usize).and_then(last_number),
-                            Operand::Aggregate(at) => states.get(at as usize).and_then(last_number),
-                            Operand::Computed(at) => earlier.get(at as usize).and_then(last_number),
-                            Operand::Int(_) | Operand::Float(_) => None,
-                        };
-                        let value = apply.eval(read).map_err(ValuesError::Aggregate)?;
-                        push_number(column, value)?;
-                    }
-                }
-            }
-            self.rows += 1;
-            if !self.keeps_last() {
-                self.rows -= 1;
-                for column in &mut self.columns {
-                    truncate(column, self.rows);
-                }
-            }
+            self.push_key(groups.key(row), &mut canonical)?;
+            let (words, sketches) = groups.row(row, row_words);
+            self.push_states(words, sketches)?;
         }
         if let Some(n) = self.kept().filter(|_| !self.streams()) {
             if self.rows >= n.max(HELD_ROWS).saturating_mul(2) {
                 self.keep_best(n);
+            }
+        }
+        Ok(())
+    }
+
+    /// A group's `key`, as the schema's tables store it, onto its columns, by way of `canonical`.
+    fn push_key(&mut self, key: &[u8], canonical: &mut [u8; MAX_FIXED]) -> Result<(), ValuesError> {
+        let schema = &self.schema;
+        let key = schema.packing().unpack(key, canonical);
+        for (part, column) in read_key(schema, key).zip(&mut self.columns) {
+            push_part(column, part)?;
+        }
+        Ok(())
+    }
+
+    /// The states of the group whose key was just pushed onto their columns, and its computed
+    /// values onto theirs; then the group stays or goes ([`Self::keeps_last`]).
+    fn push_states(&mut self, words: &[u64], sketches: &[u8]) -> Result<(), ValuesError> {
+        let schema = &self.schema;
+        let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
+        let (states, computed) = aggregates.split_at_mut(schema.aggs().len());
+        let cells = agg::spans(schema.aggs()).zip(schema.specs());
+        for (((g, span), spec), column) in cells.zip(states.iter_mut()) {
+            push_state(column, g, spec.kind, &words[span], sketches)?;
+        }
+        for (at, &value) in self.computed.iter().enumerate() {
+            let (earlier, rest) = computed.split_at_mut(at);
+            let column = &mut rest[0];
+            match value {
+                GroupValue::AddMultiple(m) => push_computed(column, m, states)?,
+                GroupValue::KeyPlus { key, delta } => {
+                    push_key_plus(column, &keys[key as usize], delta)?
+                }
+                GroupValue::Constant(value) => push_constant(column, value)?,
+                GroupValue::Apply(apply) => {
+                    let read = |operand| match operand {
+                        Operand::Key(at) => keys.get(at as usize).and_then(last_number),
+                        Operand::Aggregate(at) => states.get(at as usize).and_then(last_number),
+                        Operand::Computed(at) => earlier.get(at as usize).and_then(last_number),
+                        Operand::Int(_) | Operand::Float(_) => None,
+                    };
+                    let value = apply.eval(read).map_err(ValuesError::Aggregate)?;
+                    push_number(column, value)?;
+                }
+            }
+        }
+        self.rows += 1;
+        if !self.keeps_last() {
+            self.rows -= 1;
+            for column in &mut self.columns {
+                truncate(column, self.rows);
             }
         }
         Ok(())

@@ -171,15 +171,14 @@ impl PlannedJoin<'_> {
             COMBINER_BYTES,
             &result,
         )?;
-        let producers = (0..tasks)
+        let stages = (0..tasks)
             .map(|task| producer(task, batch_rows, &catalog, joined, stage.clone()))
             .collect();
-        let graph = shape_graph(&plan, producers, config, &result)?;
-
         let side_scans = self.side_scans(roles, tasks, batch_rows, config)?;
         let ports = side_scans.each_ref().map(|scans| scans.len() as u32);
         let join = |stage: ScanProgram| self.program(roles, ports, stage);
-        let graph = build_join_graph(graph, side_scans, join, config)?;
+        let graph_over = |stages| shape_graph(&plan, stages, config, &result);
+        let graph = build_join_graph(stages, graph_over, side_scans, join, config)?;
         let columns = StepColumns::new(result, output);
         Ok((
             ExecutionPlan::Graph(graph),

@@ -19,16 +19,18 @@ use wcol_exec::transport::spill::{
     SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 
-use super::edge::{In, Out};
+use super::edge::{In, Out, Port, Stream};
 use wcol_data::error::{WcolError, WcolResult};
 
 use super::error::task_error;
 use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
+use super::memory::Room;
 use super::run::{Asked, BadTransition, Life};
 use super::spill::{Lent, Spill, SpillOp};
 use super::wiring::TaskPorts;
 use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
+use crate::alloc_track;
 use crate::file_at::storage_failed;
 
 /// What the host does with a spill op a task offers.
@@ -165,8 +167,13 @@ pub(super) enum Opening {
 impl<W> Unopened<W> {
     /// Open the task's session, on the thread that first runs it, and what opening measured:
     /// tasks open in parallel, and a worker starts on its first task as soon as that one is
-    /// open. Every floor was reserved before any task opened ([`prepare`](super::prepare)).
-    pub(super) fn session(&self) -> Result<(StreamPoolSession, Measured), NativeError> {
+    /// open. Its floor is reserved, in `room`: where that is memory other tasks freed, the OS has
+    /// it back first, with no lock held.
+    pub(super) fn session(&self, room: Room) -> Result<(StreamPoolSession, Measured), NativeError> {
+        match room {
+            Room::Freed => alloc_track::give_back_freed(),
+            Room::Reserved => {}
+        }
         let opening = Instant::now();
         let mut measured = Measured::default();
         let session = measured
@@ -527,14 +534,14 @@ impl<W: Write> Task<W> {
     /// its port is done.
     fn outputs_done(&self) -> bool {
         let sunk = self.sink.is_none() || self.session.output_done(0) == 1;
-        sunk && self.outs.iter().all(|out| out.ended)
+        sunk && self.outs.iter().all(|out| out.stream == Stream::Ended)
     }
 
     pub(super) fn wait(&self) -> Wait {
         let filled = (0..self.ports.outputs).any(|port| self.session.output_len(port) > 0);
         if filled || self.outs.iter().any(|out| out.empty) {
             Wait::Output
-        } else if self.ins.iter().any(|into| !into.closed) {
+        } else if self.ins.iter().any(|into| into.state != Port::Closed) {
             Wait::Input
         } else {
             Wait::Nothing

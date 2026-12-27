@@ -255,8 +255,7 @@ fn stands_alone(expr: &Expr<'_>) -> bool {
 
 /// The function `name` of `args`, a pattern's match, or its NOT.
 fn matched<'a>(name: &'a str, args: Vec<Expr<'a>>, negated: bool) -> Expr<'a> {
-    let name = Ident(name);
-    let call = Expr::Call { name, args };
+    let call = Expr::call(name, args);
     match negated {
         true => Expr::Not(Box::new(call)),
         false => call,

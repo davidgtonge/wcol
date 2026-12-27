@@ -37,7 +37,6 @@ use wcol_exec::transport::spill::{Grant, GrowPlan};
 use wcol_plan::plan::physical_plan::ROW_SCAN_EIGHTHS;
 
 use super::NativeError;
-use crate::alloc_track;
 
 /// A task's floor, and the part of it in its output slots.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -190,6 +189,17 @@ fn at_share(
     Ok(sized)
 }
 
+/// Where the room for a task that may open comes from ([`Pool::open`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Room {
+    /// It was reserved before, for a scan that takes turns as it opened, else before any task did.
+    Reserved,
+    /// It is reserved now, of what scans take turns in, so ended ones may have freed it: the
+    /// process gives the OS back what it has freed before the task opens
+    /// ([`give_back_freed`](crate::alloc_track::give_back_freed)).
+    Freed,
+}
+
 /// The pool, and what each task holds of the budget.
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Pool {
@@ -271,17 +281,13 @@ impl Pool {
         })
     }
 
-    /// Whether task `at` may open: its floor is reserved, now if it takes turns and there is
-    /// room ([`Self::left_by`]), which the process then gets back from what ended tasks freed.
-    /// If not, there may be once a task has ended.
-    pub fn open(&mut self, at: usize) -> bool {
+    /// The room task `at` may open in: its floor is reserved, now if it takes turns and there is
+    /// room ([`Self::left_by`]). `None` where there is not, and may be once a task has ended.
+    pub fn open(&mut self, at: usize) -> Option<Room> {
         if !self.tasks[at].waits {
-            return true;
+            return Some(Room::Reserved);
         }
-        let Some(left) = self.left_by(self.tasks[at].floor.bytes) else {
-            return false;
-        };
-        alloc_track::give_back_freed();
+        let left = self.left_by(self.tasks[at].floor.bytes)?;
         self.tasks[at].waits = false;
         self.turns = left;
         if !self.scans_wait() {
@@ -289,7 +295,7 @@ impl Pool {
             self.free += std::mem::take(&mut self.turns);
             self.lent = 0;
         }
-        true
+        Some(Room::Freed)
     }
 
     /// What a scan whose floor is `floor` leaves of the room for turns, if it may open: it is

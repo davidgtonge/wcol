@@ -254,8 +254,8 @@ impl Model {
             Event::Start(index) => {
                 let at = table.ready[index];
                 match table.start(index).unwrap() {
-                    Some((taken, _)) => {
-                        assert_eq!(taken, at);
+                    Some(started) => {
+                        assert_eq!(started.at, at);
                         self.pass(at);
                     }
                     None => self.tasks[at].waits_its_turn = true,

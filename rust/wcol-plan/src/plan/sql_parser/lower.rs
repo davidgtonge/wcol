@@ -549,8 +549,13 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             negated: *negated,
         },
         Expr::Not(negated) => negate(lower(negated)?),
-        Expr::Call { name, args } => Expr::Call {
+        Expr::Call {
+            name,
+            function,
+            args,
+        } => Expr::Call {
             name: *name,
+            function: *function,
             args: all(args)?,
         },
         Expr::In {

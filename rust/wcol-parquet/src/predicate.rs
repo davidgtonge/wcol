@@ -1,10 +1,11 @@
 //! Typed retain helpers composed at dispatch. Not a second compile pipeline.
 
-use wcol_data::{FloatValues, IntValues};
+use wcol_data::IntValues;
 use wcol_predicate::integer::in_range;
-use wcol_predicate::{mask, IntPred};
+use wcol_predicate::{mask, IntPred, TextPred};
 
 use crate::selection::Selection;
+use crate::state::IntTest;
 
 /// Packed dictionary ids → acceptance bytes → mask word. `ids` is at most 32.
 #[inline]
@@ -22,20 +23,16 @@ pub fn and_dict_run(mask: &mut Selection, start: usize, count: u32, pass: bool) 
     }
 }
 
-/// Evaluate every compiled predicate on this page slice. Unfused encodings materialize
-/// only these rows, then AND the result into the shared mask.
-pub fn and_preds_ints(
+/// Evaluate every one of `tests` on this page slice. Unfused encodings materialize only these
+/// rows, then AND the result into the shared mask.
+pub fn and_int_tests(
     mask: &mut Selection,
     start: usize,
     values: IntValues<'_>,
     present: &[u8],
-    preds: &[wcol_predicate::CompiledPredicate],
+    tests: &[IntTest],
 ) {
-    use wcol_predicate::CompiledPredicate::Int;
-    for pred in preds {
-        let Int { pred, negated } = pred else {
-            continue;
-        };
+    for IntTest { pred, negated } in tests {
         match values {
             IntValues::I64(v) => and_ints(mask, start, v, present, pred, *negated),
             IntValues::I32(v) => and_ints(mask, start, v, present, pred, *negated),
@@ -60,9 +57,7 @@ fn and_ints<T: Copy + PartialOrd + Into<i64> + TryFrom<i64>>(
         _ => None,
     };
     let Some((lo, hi)) = range else {
-        return and_each(mask, start, values, present, |v: i64| {
-            pred.test(v) != negated
-        });
+        return and_each(mask, start, values, present, |v| pred.test(v) != negated);
     };
     for (block, (values, present)) in values.chunks(32).zip(present.chunks(32)).enumerate() {
         let passed = mask::filter_word(values, |v| in_range(lo, hi, v));
@@ -72,34 +67,14 @@ fn and_ints<T: Copy + PartialOrd + Into<i64> + TryFrom<i64>>(
     }
 }
 
-pub fn and_preds_floats(
-    mask: &mut Selection,
-    start: usize,
-    values: FloatValues<'_>,
-    present: &[u8],
-    preds: &[wcol_predicate::CompiledPredicate],
-) {
-    use wcol_predicate::CompiledPredicate::Float;
-    for pred in preds {
-        let Float { pred, negated } = pred else {
-            continue;
-        };
-        let test = |v: f64| pred.test(v) != *negated;
-        match values {
-            FloatValues::F64(v) => and_each(mask, start, v, present, test),
-            FloatValues::F32(v) => and_each(mask, start, v, present, test),
-        }
-    }
-}
-
-/// Keep the rows from `start` whose value of `values`, widened to `W`, passes, and that
-/// `present` says are not NULL. Generic over the width, so each width's loop is its own.
-fn and_each<T: Copy + Into<W>, W>(
+/// Keep the rows from `start` whose value of `values`, widened, passes, and that `present` says
+/// are not NULL. Generic over the width, so each width's loop is its own.
+fn and_each<T: Copy + Into<i64>>(
     mask: &mut Selection,
     start: usize,
     values: &[T],
     present: &[u8],
-    pass: impl Fn(W) -> bool,
+    pass: impl Fn(i64) -> bool,
 ) {
     debug_assert_eq!(present.len(), values.len());
     mask::retain_range(&mut mask.words, start, start + values.len(), |row| {
@@ -117,24 +92,20 @@ pub struct ByteValues<'a> {
     pub bytes: &'a [u8],
 }
 
-/// As [`and_preds_ints`], for the byte arrays of rows `start..start + present.len()` of `values`.
-pub fn and_preds_bytes(
+/// As [`and_int_tests`], for the byte arrays of rows `start..start + present.len()` of `values`.
+pub fn and_text_preds(
     mask: &mut Selection,
     start: usize,
     values: ByteValues<'_>,
     present: &[u8],
-    preds: &[wcol_predicate::CompiledPredicate],
+    preds: &[TextPred],
 ) {
-    use wcol_predicate::CompiledPredicate::Text;
     let ByteValues {
         offsets,
         lengths,
         bytes,
     } = values;
     for pred in preds {
-        let Text(pred) = pred else {
-            continue;
-        };
         mask::retain_range(&mut mask.words, start, start + present.len(), |row| {
             let i = row - start;
             present[i] != 0
@@ -146,10 +117,8 @@ pub fn and_preds_bytes(
     }
 }
 
-pub fn bytes_pass(preds: &[wcol_predicate::CompiledPredicate], slice: &[u8]) -> bool {
-    use wcol_predicate::CompiledPredicate::Text;
-    preds.iter().all(|pred| match pred {
-        Text(pred) => wcol_predicate::text::test_bytes(pred, slice),
-        _ => true,
-    })
+pub fn bytes_pass(preds: &[TextPred], slice: &[u8]) -> bool {
+    preds
+        .iter()
+        .all(|pred| wcol_predicate::text::test_bytes(pred, slice))
 }

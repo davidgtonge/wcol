@@ -29,7 +29,7 @@ use crate::codec::Codec;
 
 use dictionary::Dictionary;
 pub use footer::FileFooter;
-use held::{Chunk, Held, Values};
+use held::{Chunk, Held, HeldValues, Values};
 use selected::Selected;
 
 /// One output column of a typed Parquet sink, of any physical type but INT96. The file
@@ -148,11 +148,6 @@ pub struct ParquetEncode {
     rows: usize,
     pages: Vec<Pages>,
     held: Vec<Held>,
-    /// Bytes of the byte-array values held, with their overhead.
-    value_bytes: usize,
-    /// Bytes of the dictionaries held. Kept apart from `value_bytes`: a dictionary is written
-    /// once per row group, so it does not bring the next flush closer.
-    dictionary_bytes: usize,
     out: FileOut,
 }
 
@@ -204,8 +199,6 @@ impl ParquetEncode {
             schema,
             config,
             rows: 0,
-            value_bytes: 0,
-            dictionary_bytes: 0,
             out: FileOut::default(),
         })
     }
@@ -229,7 +222,7 @@ impl ParquetEncode {
         // The row group goes on with these rows when each column is plain in both, or ids of one
         // dictionary. Batches that share a dictionary are told so without reading it.
         let goes_on = (self.held.iter().zip(columns))
-            .all(|(held, column)| held.dictionary == shared_entries(column));
+            .all(|(held, column)| held.dictionary() == shared_entries(column).as_ref());
         // One encoder for every page these rows fill: its room is reused, and freed with it.
         let mut encoder = PageEncoder::new(self.config.codec);
         if !goes_on {
@@ -243,12 +236,12 @@ impl ParquetEncode {
             }
             let now = rows.first(self.rows_until_full(columns, rows));
             for ((held, schema), column) in self.held.iter_mut().zip(&self.schema).zip(columns) {
-                self.value_bytes += held.extend(schema, column, now)?;
+                held.extend(schema, column, now)?;
             }
             self.rows += now.len();
             if self.rows >= self.config.max_row_group_rows {
                 self.end_row_group(&mut encoder)?;
-            } else if self.value_bytes >= MAX_ROW_GROUP_VALUE_BYTES {
+            } else if self.value_bytes() >= MAX_ROW_GROUP_VALUE_BYTES {
                 self.write_held(&mut encoder)?;
             }
             // A row group takes a row at least.
@@ -273,7 +266,7 @@ impl ParquetEncode {
         if texts().next().is_none() {
             return most;
         }
-        let mut bytes = self.value_bytes;
+        let mut bytes = self.value_bytes();
         let filled = rows.first(most).position(|row| {
             let valued = texts().filter(|column| has_value(column.nulls(), row));
             bytes += valued
@@ -287,10 +280,11 @@ impl ParquetEncode {
     /// Begin a row group with the dictionaries `columns`' ids index.
     fn hold_dictionaries(&mut self, columns: &[WcolColumn<'_>]) {
         for (held, column) in self.held.iter_mut().zip(columns) {
-            held.dictionary = shared_entries(column);
+            if let Some(dictionary) = shared_entries(column) {
+                let ids = Vec::new();
+                held.values = HeldValues::Ids { dictionary, ids };
+            }
         }
-        let dictionaries = self.held.iter().filter_map(|held| held.dictionary.as_ref());
-        self.dictionary_bytes = dictionaries.map(DictEntries::byte_len).sum();
     }
 
     /// Encode the plain values held, to release their memory, and end the row group if it then has
@@ -301,7 +295,7 @@ impl ParquetEncode {
     }
 
     fn write_held(&mut self, encoder: &mut PageEncoder) -> WcolResult<()> {
-        self.encode_held(encoder, |held| held.dictionary.is_none())?;
+        self.encode_held(encoder, |held| held.dictionary().is_none())?;
         match self.row_group_bytes() >= self.config.row_group_bytes {
             true => self.end_row_group(encoder),
             false => Ok(()),
@@ -317,7 +311,6 @@ impl ParquetEncode {
         }
         self.encode_held(encoder, |_| true)?;
         self.encode_dictionaries(encoder)?;
-        self.dictionary_bytes = 0;
         let rows = std::mem::take(&mut self.rows);
         let pages = self.pages.iter_mut().map(std::mem::take);
         (self.out).write_group(&self.schema, pages, rows, self.config.codec)
@@ -336,13 +329,13 @@ impl ParquetEncode {
         let columns = self.held.iter_mut().zip(&self.schema).zip(&mut self.pages);
         for ((held, schema), pages) in columns {
             if held.rows > 0 && which(held) {
-                let held = std::mem::replace(held, Held::new(schema));
-                if gathers && held.dictionary.is_none() {
+                let rows = std::mem::replace(held, Held::new(schema)).into_chunk(schema)?;
+                if gathers && rows.ids.is_none() {
                     if pages.encoded.is_empty() && pages.dictionary.is_none() {
                         pages.dictionary = Dictionary::new(schema);
                     }
                     if let Some(mut dictionary) = pages.dictionary.take() {
-                        if dictionary.extend(&held, most) {
+                        if dictionary.extend(&rows, most) {
                             pages.dictionary = Some(dictionary);
                             continue;
                         }
@@ -351,10 +344,9 @@ impl ParquetEncode {
                         }
                     }
                 }
-                pages.push(encoder.encode(schema, held.into_chunk(schema)?)?);
+                pages.push(encoder.encode(schema, rows)?);
             }
         }
-        self.value_bytes = 0;
         Ok(())
     }
 
@@ -394,19 +386,26 @@ impl ParquetEncode {
     /// Bytes the held rows occupy: byte-array values and dictionaries as counted, an id as 4,
     /// every other cell as 8, and its presence as 1.
     pub fn held_bytes(&self) -> usize {
-        let coded = self.held.iter().filter(|held| held.dictionary.is_some());
-        let ids: usize = coded.map(|held| held.rows).sum();
-        self.plain_bytes()
-            .saturating_add(self.dictionary_bytes)
-            .saturating_add(ids.saturating_mul(size_of::<u32>() + 1))
+        let coded = (self.held.iter()).filter_map(|held| Some((held.rows, held.dictionary()?)));
+        coded.fold(self.plain_bytes(), |bytes, (ids, dictionary)| {
+            bytes
+                .saturating_add(dictionary.byte_len())
+                .saturating_add(ids.saturating_mul(size_of::<u32>() + 1))
+        })
     }
 
     /// Those of them that plain values occupy.
     fn plain_bytes(&self) -> usize {
-        let plain = self.held.iter().filter(|held| held.dictionary.is_none());
+        let plain = self.held.iter().filter(|held| held.dictionary().is_none());
         let cells: usize = plain.map(|held| held.rows).sum();
-        self.value_bytes
+        self.value_bytes()
             .saturating_add(cells.saturating_mul(CELL_BYTES))
+    }
+
+    /// Bytes of the byte-array values held, with their overhead. Dictionaries' are apart: one is
+    /// written once per row group, so it does not bring the next flush closer.
+    fn value_bytes(&self) -> usize {
+        self.held.iter().map(Held::value_bytes).sum()
     }
 
     /// Bytes the row group occupies: its pages and dictionaries, and the rows held for more.

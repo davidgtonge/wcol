@@ -6,10 +6,10 @@
 
 use super::columns::{cast_to, column_id};
 use super::exact::number_text;
+use super::function::expression;
 use super::literal::expr_to_literal;
-use super::{function, scaled, Columns, PlanError, Print};
-use crate::plan::sql_parser::quantiles::BETWEEN;
-use crate::plan::sql_parser::{AggFn, BinOp, Expr, Number};
+use super::{scaled, Columns, PlanError, Print};
+use crate::plan::sql_parser::{AggFn, BinOp, Expr, Function, Number};
 use wcol_exec::program::compute::CastTo;
 use wcol_predicate::Literal;
 
@@ -164,31 +164,56 @@ impl Columns<'_, '_> {
                 let values = branches.iter().map(|(_, value)| value);
                 self.greatest_kind(values.chain(otherwise.as_deref()))
             }
-            Expr::Call { name, args } => match (&*name.0.to_ascii_lowercase(), &args[..]) {
-                ("coalesce" | "greatest" | "least", args) => self.greatest_kind(args),
-                ("mod", args) => self.greatest_kind(args).computed(),
-                ("abs" | "floor" | "ceil" | "ceiling" | "nullif" | "try_cast", [value, ..]) => {
-                    self.number_kind(value)
-                }
-                (BETWEEN, [value, ..]) => self.number_kind(value).between(),
-                // Of 0.125, the double nearest 0.13.
-                ("round", [value, ..]) => match self.number_kind(value) {
-                    Decimal => Nearest,
-                    kind => kind,
-                },
-                ("sqrt" | "ln" | "log10" | "exp" | "power" | "pow", _) => Double,
-                ("extract", [Expr::Str(field), _]) if field.eq_ignore_ascii_case("epoch") => Double,
-                (name, args) => match function::expression(name, args) {
-                    Some(expr) => self.number_kind(&expr),
-                    None => Integer,
-                },
-            },
+            Expr::Call { function, args, .. } => self.call_kind(*function, args),
             Expr::Resolved { kind, .. } => *kind,
             Expr::ColumnOr { column, otherwise } => self.greatest_kind([&**column, &**otherwise]),
             Expr::Ident(_) | Expr::Qualified { .. } => {
                 column_id(expr, self.table).map_or(Integer, |id| self.held_as(id))
             }
             _ => Integer,
+        }
+    }
+
+    /// What the numbers `function` of `args` gives are. Of one WCOL has not, any will do:
+    /// planning refuses it.
+    fn call_kind(&self, function: Option<Function>, args: &[Expr<'_>]) -> NumberKind {
+        use Function::*;
+        if let Some(expr) = expression(function, args) {
+            return self.number_kind(&expr);
+        }
+        let first = || {
+            args.first()
+                .map_or(Integer, |value| self.number_kind(value))
+        };
+        match function {
+            Some(Coalesce | Greatest | Least) => self.greatest_kind(args),
+            Some(Mod) => self.greatest_kind(args).computed(),
+            Some(Abs | Floor | Ceil | NullIf | TryCast) => first(),
+            Some(Between) => first().between(),
+            // Of 0.125, the double nearest 0.13.
+            Some(Round) => match first() {
+                Decimal => Nearest,
+                kind => kind,
+            },
+            Some(Sqrt | Ln | Log | Log10 | Exp | Power | Epoch) => Double,
+            Some(Extract) => match args {
+                [Expr::Str(field), _] if field.eq_ignore_ascii_case("epoch") => Double,
+                _ => Integer,
+            },
+            // Whole numbers, dates, times, texts and matches; and High, a count of 2^32s.
+            Some(
+                ByteLength | Concat | ConcatWs | Contains | DateDiff | DateSub | DateTrunc
+                | EndsWith | Field(_) | Glob | Grouping | High | ILike | Left | Length | LikeEscape
+                | Lower | Ltrim | RegexpFullMatch | RegexpMatches | RegexpReplace | Replace | Right
+                | Rtrim | Sign | SplitPart | StartsWith | Strftime | Strpos | Substring
+                | ToDateTime | Trim | Upper,
+            ) => Integer,
+            // Of rows, not of a row: a window's are typed with it.
+            Some(
+                CumeDist | DenseRank | FirstValue | Lag | LastValue | Lead | Ntile | PercentRank
+                | Rank | RowNumber,
+            )
+            | None => Integer,
         }
     }
 

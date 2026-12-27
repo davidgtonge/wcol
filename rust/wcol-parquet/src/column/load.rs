@@ -5,7 +5,7 @@ use super::{ChunkReader, ColumnError, Context, Load, Page, Phase, Problem, Unrea
 use crate::arena::Arena;
 use crate::encoding::Encoding;
 use crate::page::{self, DataPage, Kind};
-use crate::state::{ColumnPlan, PageKernel};
+use crate::state::{ColumnPlan, ColumnPreds, IntTest, PageKernel};
 use crate::Malformed;
 
 impl ChunkReader {
@@ -145,15 +145,13 @@ impl ChunkReader {
     fn fails_every_row(&self, data: page::Data, plan: &ColumnPlan) -> bool {
         let ids =
             data.encoding == Encoding::Dictionary && self.dictionary.is_some_and(|d| d.fails_ids);
-        ids || data.bounds.is_some_and(|(min, max)| {
-            plan.preds.iter().any(|pred| match pred {
-                wcol_predicate::CompiledPredicate::Int {
-                    pred,
-                    negated: false,
-                } => pred.excludes(min, max),
-                _ => false,
-            })
-        })
+        let excludes = |min, max| match &plan.preds {
+            ColumnPreds::Ints(tests) => tests
+                .iter()
+                .any(|IntTest { pred, negated }| !negated && pred.excludes(min, max)),
+            ColumnPreds::None | ColumnPreds::Texts(_) => false,
+        };
+        ids || data.bounds.is_some_and(|(min, max)| excludes(min, max))
     }
 
     /// Take a data page's stored bytes unread, its rows then `unread`. Nothing in them is
@@ -204,7 +202,7 @@ impl ChunkReader {
                 let added = cx.dictionaries.add(page, self.column.physical, entries);
                 cx.arena.free(self.slot);
                 let mut added = added?;
-                if !cx.plan.preds.is_empty() {
+                if !cx.plan.preds.is_none() {
                     let (physical, preds) = (self.column.physical, &cx.plan.preds);
                     let any = cx.dictionaries.accept_entries(added, physical, preds);
                     added.fails_ids = !any && self.filters_ids(cx.plan);

@@ -100,10 +100,18 @@ pub(super) struct Out {
     waiting: Waiting,
     /// The port holds no buffer: its buffers are published, or on their way back.
     pub empty: bool,
-    /// A buffer was published, so the stream ends with `End`, not `Absent`.
-    sent: bool,
-    /// The stream's end is sent.
-    pub ended: bool,
+    pub stream: Stream,
+}
+
+/// How far a producer's stream is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stream {
+    /// Nothing was published: it would end `Absent`.
+    Unsent,
+    /// A buffer was published: it ends with `End`.
+    Sent,
+    /// Its end is sent.
+    Ended,
 }
 
 /// The consumer's end of an edge.
@@ -114,10 +122,18 @@ pub(super) struct In {
     full: Receiver<Item>,
     free: SyncSender<Box<[u8]>>,
     waiting: Waiting,
-    /// The port holds no buffer.
-    empty: bool,
-    /// The consumer has the stream's end.
-    pub closed: bool,
+    pub state: Port,
+}
+
+/// What a consumer's port holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Port {
+    /// A buffer: the next one published, or the port's own, which starts in it.
+    Holds,
+    /// No buffer, and the stream goes on.
+    Empty,
+    /// The stream's end, every buffer before it read.
+    Closed,
 }
 
 /// What one pass over an end did.
@@ -214,8 +230,7 @@ impl Out {
             free,
             waiting,
             empty: false,
-            sent: false,
-            ended: false,
+            stream: Stream::Unsent,
         }
     }
 
@@ -229,15 +244,21 @@ impl Out {
         let took = published.is_some();
         if let Some((buf, len)) = published {
             send(&self.full, Item::Published(buf, len), self.to.gone())?;
-            (self.sent, self.empty, moved.any, moved.wake) = (true, true, true, true);
+            (self.stream, self.empty) = (Stream::Sent, true);
+            (moved.any, moved.wake) = (true, true);
             moved.carried = len;
         }
-        if !self.ended && session.output_done(self.port) == 1 {
-            let end = if self.sent { Item::End } else { Item::Absent };
+        let end = match self.stream {
+            Stream::Unsent => Some(Item::Absent),
+            Stream::Sent => Some(Item::End),
+            Stream::Ended => None,
+        };
+        if let Some(end) = end.filter(|_| session.output_done(self.port) == 1) {
             send(&self.full, end, self.to.gone())?;
-            (self.ended, moved.any, moved.wake) = (true, true, true);
+            self.stream = Stream::Ended;
+            (moved.any, moved.wake) = (true, true);
         }
-        if self.empty && !self.ended {
+        if self.empty && self.stream != Stream::Ended {
             // A port with news that published nothing and has not ended is one its task would
             // write.
             let buf = match receive(&self.free, self.to.gone())? {
@@ -279,8 +300,7 @@ impl In {
             full,
             free,
             waiting,
-            empty: false,
-            closed: false,
+            state: Port::Holds,
         }
     }
 
@@ -288,28 +308,28 @@ impl In {
     /// buffer, or the end once every buffer before it is read.
     pub fn moves(&mut self, session: &mut StreamPoolSession) -> WcolResult<Moved> {
         let mut moved = Moved::default();
-        if !self.empty {
+        if self.state == Port::Holds {
             if let Some(buf) = session.input_take(self.port) {
                 let waited = give_back(&self.free, &self.waiting, buf)?;
                 moved.wake = waited || matches!(self.from, Peer::Remote(_));
-                (self.empty, moved.any) = (true, true);
+                (self.state, moved.any) = (Port::Empty, true);
             }
         }
-        if self.empty && !self.closed {
+        if self.state == Port::Empty {
             let Some(item) = receive(&self.full, self.from.gone())? else {
                 return Ok(moved);
             };
             let given = match item {
                 Item::Published(buf, len) => {
-                    (self.empty, moved.carried) = (false, len);
+                    (self.state, moved.carried) = (Port::Holds, len);
                     session.input_give(self.port, buf, len, self.from.origin())
                 }
                 Item::End => {
-                    self.closed = true;
+                    self.state = Port::Closed;
                     session.input_end(self.port)
                 }
                 Item::Absent => {
-                    self.closed = true;
+                    self.state = Port::Closed;
                     session.input_absent(self.port)
                 }
             };

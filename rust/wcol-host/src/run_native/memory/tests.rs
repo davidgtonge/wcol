@@ -64,18 +64,20 @@ fn scans_of_rows_that_do_not_fit_together_take_turns() {
     // An eighth of the budget, 110, is left to grow in, and 710 for the scans' 1,100 bytes.
     let mut pool = Pool::new(880, 0, rows_graph()).unwrap();
     assert_eq!(pool.memory().floors, 770);
-    assert!(pool.open(0) && pool.open(1));
-    assert!(!pool.open(2));
+    assert_eq!(pool.open(0), Some(Room::Reserved));
+    assert_eq!(pool.open(1), Some(Room::Freed));
+    assert_eq!(pool.open(1), Some(Room::Reserved), "it opened already");
+    assert!(pool.open(2).is_none());
     // The third's floor would fit, with no room for either to grow.
-    assert!(!pool.open(3));
+    assert!(pool.open(3).is_none());
     assert!(!pool.grant(0, plan(111, 0)));
     // What a scan frees goes to those waiting, the second once both others end.
     pool.ended(1);
-    assert!(pool.open(3));
-    assert!(!pool.open(2));
+    assert!(pool.open(3).is_some());
+    assert!(pool.open(2).is_none());
     assert!(!pool.grant(0, plan(111, 0)));
     pool.ended(3);
-    assert!(pool.open(2));
+    assert!(pool.open(2).is_some());
     // None waits now, so the room left over is for growths: 110 and 210.
     assert!(!pool.grant(0, plan(321, 0)));
     assert!(pool.grant(0, plan(320, 0)));
@@ -86,7 +88,7 @@ fn scans_of_rows_that_do_not_fit_together_take_turns() {
 fn scans_of_rows_that_fit_together_are_all_reserved() {
     let mut pool = Pool::new(1_400, 0, rows_graph()).unwrap();
     assert_eq!(pool.memory().floors, 1_160);
-    assert!((0..4).all(|at| pool.open(at)));
+    assert!((0..4).all(|at| pool.open(at) == Some(Room::Reserved)));
     assert!(pool.grant(0, plan(240, 0)));
 }
 
@@ -96,8 +98,8 @@ fn scans_of_rows_that_fit_together_are_all_reserved() {
 fn room_to_grow_is_kept_beside_large_roots() {
     let graph = [vec![floor(500, 0)], rows_graph().split_off(1)].concat();
     let mut pool = Pool::new(1_600, 0, graph).unwrap();
-    assert!(pool.open(1) && pool.open(2));
-    assert!(!pool.open(3));
+    assert!(pool.open(1).is_some() && pool.open(2).is_some());
+    assert!(pool.open(3).is_none());
     assert!(!pool.grant(0, plan(201, 0)));
     assert!(pool.grant(0, plan(200, 0)));
 }
@@ -111,17 +113,17 @@ fn a_scan_opens_beside_another_where_one_could_still_grow() {
     // 350 for turns, and 50 more to grow in.
     let mut pool = Pool::new(400, 0, vec![scan; 5]).unwrap();
     // None has asked, so the third leaves room for half a floor: 50 and 50.
-    assert!((0..3).all(|at| pool.open(at)));
-    assert!(!pool.open(3));
+    assert!((0..3).all(|at| pool.open(at).is_some()));
+    assert!(pool.open(3).is_none());
     pool.ended(1);
     assert_eq!(pool.grow(0, plan(60, 50)), Some(Grant::Granted));
     pool.grown(0);
     pool.ended(0);
     // One asked for 110, which the fourth leaves room for and the fifth, with 100, does not.
-    assert!(pool.open(3));
-    assert!(!pool.open(4));
+    assert!(pool.open(3).is_some());
+    assert!(pool.open(4).is_none());
     pool.ended(2);
-    assert!(pool.open(4));
+    assert!(pool.open(4).is_some());
 }
 
 /// A scan of rows alone waits for what another holds, and is refused only when told that no
@@ -182,24 +184,24 @@ fn a_growth_of_a_scan_beside_a_join_waits_for_another_scan_to_end() {
 #[test]
 fn a_scan_grows_into_the_room_no_other_opened_in() {
     let mut pool = Pool::new(880, 0, rows_graph()).unwrap();
-    assert!(pool.open(1));
+    assert!(pool.open(1).is_some());
     assert_eq!(pool.grow(0, plan(111, 0)), Some(Grant::Refused));
     // 110 are free, and of the 310 left for turns it has 60.
     assert_eq!(pool.grow(1, plan(50, 120)), Some(Grant::Granted));
-    assert!(!pool.open(3));
+    assert!(pool.open(3).is_none());
     pool.grown(1);
     pool.ended(1);
-    assert!(pool.open(3));
+    assert!(pool.open(3).is_some());
     assert_eq!(pool.grow(3, plan(390, 0)), Some(Grant::Granted));
     assert_eq!(pool.ended(3), 690);
-    assert!(pool.open(2));
+    assert!(pool.open(2).is_some());
     assert_eq!(pool.memory().peak, 880);
 
     // 503 left for turns once the first opens, and 137 free.
     let mut pool = Pool::new(1_100, 0, rows_graph()).unwrap();
-    assert!(pool.open(1));
+    assert!(pool.open(1).is_some());
     assert_eq!(pool.grow(1, plan(641, 0)), None);
-    assert!(!pool.open(3));
+    assert!(pool.open(3).is_none());
     assert_eq!(pool.refuse_waiting(), [1]);
 }
 
@@ -209,12 +211,12 @@ fn a_scan_grows_into_the_room_no_other_opened_in() {
 fn what_a_growth_borrowed_is_any_tasks_once_every_scan_has_opened() {
     // 903 for turns and 137 free, and then 103 for turns.
     let mut pool = Pool::new(1_100, 0, rows_graph()).unwrap();
-    assert!(pool.open(1) && pool.open(2));
+    assert!(pool.open(1).is_some() && pool.open(2).is_some());
     // The first scan has 3 of the room for turns. The second leaves 350 there, 300 of which
     // the last takes.
     assert_eq!(pool.grow(1, plan(0, 140)), Some(Grant::Granted));
     pool.ended(2);
-    assert!(pool.open(3));
+    assert!(pool.open(3).is_some());
     pool.grown(1);
     assert_eq!(pool.grow(0, plan(291, 0)), Some(Grant::Refused));
     assert_eq!(pool.grow(0, plan(290, 0)), Some(Grant::Granted));
@@ -290,7 +292,7 @@ fn a_task_that_spills_has_room_for_a_run_whatever_its_neighbours_took() {
 fn scans_of_rows_are_refused_only_if_one_does_not_fit_alone() {
     let mut pool = Pool::new(560, 0, rows_graph()).unwrap();
     for scan in 1..4 {
-        assert!(pool.open(scan), "{scan}");
+        assert!(pool.open(scan).is_some(), "{scan}");
         pool.ended(scan);
     }
     assert!(matches!(

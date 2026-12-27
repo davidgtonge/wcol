@@ -13,6 +13,7 @@ use super::measure::Ended;
 use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
 use super::run::{BadTransition, Idle, Passed, Taken};
+use super::table::Started;
 use super::task::{ended, waiting, Host, Slot, Table};
 use wcol_data::error::WcolResult;
 
@@ -75,13 +76,13 @@ pub(super) fn run<W: Write>(
             continue;
         };
         sched.clock += 1;
-        let Some((at, task)) = sched.table.start(index)? else {
+        let Some(Started { at, task, room }) = sched.table.start(index)? else {
             continue;
         };
         let mut task = match task {
             Taken::Open(task) => task,
             Taken::Unopened(unopened) => {
-                let session = unopened.session()?;
+                let session = unopened.session(room)?;
                 unopened.opened(session)
             }
         };

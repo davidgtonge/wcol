@@ -12,7 +12,7 @@ use super::fuse::conjuncts;
 use super::lower::same_name;
 use super::unnest::source_name;
 use super::walk::{nested_mut, visit_all};
-use super::{Expr, Ident, Join, Query, Source, Window, Written};
+use super::{Expr, Function, Ident, Join, Query, Source, Window, Written};
 use wcol_predicate::CmpOp;
 
 /// The most a WHERE lets a column be, and the table it names it with.
@@ -121,11 +121,12 @@ fn cut<'a>(query: &mut Written<'a>, columns: &[Ident<'a>], bounds: &[Bound<'a>])
 }
 
 fn is_rank(window: &Window<'_>) -> bool {
-    let Expr::Call { name, args } = &window.function else {
-        return false;
-    };
-    let ranks = ["row_number", "rank", "dense_rank"];
-    args.is_empty() && ranks.iter().any(|rank| name.0.eq_ignore_ascii_case(rank))
+    use Function::{DenseRank, Rank, RowNumber};
+    matches!(&window.function, Expr::Call {
+        function: Some(RowNumber | Rank | DenseRank),
+        args,
+        ..
+    } if args.is_empty())
 }
 
 /// Each source `query`'s FROM reads, with the columns its WHERE bounds of it: those it names with

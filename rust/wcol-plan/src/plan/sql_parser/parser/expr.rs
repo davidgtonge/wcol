@@ -114,7 +114,7 @@ impl<'a> Parser<'a> {
                     let to = self.parse_type()?;
                     self.expect(TokKind::RParen)?;
                     let args = vec![Expr::Cast { expr, to }];
-                    return Ok(Expr::Call { name: id, args });
+                    return Ok(Expr::call(id.0, args));
                 }
                 if self.cur.kind == TokKind::LParen {
                     self.bump()?;
@@ -525,7 +525,7 @@ impl<'a> Parser<'a> {
             let unit = Expr::Str(self.parse_ident()?.0.into());
             self.expect(TokKind::KwFrom)?;
             let args = vec![unit, self.parse_expr_bp(0)?];
-            return Ok(Expr::Call { name, args });
+            return Ok(Expr::call(name.0, args));
         }
         if is("trim") {
             return self.parse_trim(name);
@@ -535,13 +535,11 @@ impl<'a> Parser<'a> {
             _ => self.parse_expr_list()?,
         };
         if is("ifnull") && args.len() == 2 {
-            let name = Ident("coalesce");
-            return Ok(Expr::Call { name, args });
+            return Ok(Expr::call("coalesce", args));
         }
         if is("position") && self.eat(TokKind::KwIn)? {
             args.insert(0, self.parse_expr_bp(0)?);
-            let name = Ident("strpos");
-            return Ok(Expr::Call { name, args });
+            return Ok(Expr::call("strpos", args));
         }
         if is("substring") && self.eat(TokKind::KwFrom)? {
             args.push(self.parse_expr_bp(0)?);
@@ -549,7 +547,7 @@ impl<'a> Parser<'a> {
                 args.push(self.parse_expr_bp(0)?);
             }
         }
-        Ok(Expr::Call { name, args })
+        Ok(Expr::call(name.0, args))
     }
 
     pub(super) fn parse_expr_list(&mut self) -> PResult<Vec<Expr<'a>>> {

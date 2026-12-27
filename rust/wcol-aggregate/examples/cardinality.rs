@@ -9,7 +9,9 @@
 use std::time::Instant;
 
 use wcol_aggregate::agg::{write, Agg, Input, IntRows, Runs, State};
-use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Forwarded, Route, Wrote};
+use wcol_aggregate::combine::{
+    CombineMode, Combiner, CombinerConfig, Forwarded, Route, Taking, Wrote,
+};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
 use wcol_aggregate::pack::CANONICAL;
@@ -143,13 +145,19 @@ fn combiner(
             let all: Vec<u32> = (0..n as u32).collect();
             let mut from = Some(0);
             while let Some(at) = from {
-                from = c.forward(&rows, &all[at as usize..]).unwrap();
+                let Taking::Forward(mut to) = c.taking() else {
+                    panic!("a combiner goes back to combining");
+                };
+                from = to.forward(&rows, &all[at as usize..]).unwrap();
                 take(&mut c, Some(&rows), &mut slots, &mut sink);
             }
         } else {
             let mut at = 0;
             while at < n {
-                let given = c
+                let Taking::Local(mut local) = c.taking() else {
+                    panic!("a combiner forwards mid-batch");
+                };
+                let given = local
                     .group_ids(&offsets[at..=n], &key_buf, &hashes[at..n], &mut ids[at..n])
                     .unwrap();
                 if given == 0 {
@@ -181,7 +189,7 @@ fn combiner(
                     start: 0,
                     end: given,
                 };
-                c.update(runs, &inputs).unwrap();
+                local.update(runs, &inputs).unwrap();
                 at += given;
                 if at < n {
                     drain(&mut c, &mut slots, &mut sink);

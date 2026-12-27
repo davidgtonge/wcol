@@ -186,7 +186,7 @@ fn next_frame(
     c: &mut Combiner,
     rows: Option<&Forwarded>,
 ) -> Result<Option<(u32, Vec<u8>)>, CombineError> {
-    let mut out = vec![0; c.config.frame_bytes];
+    let mut out = vec![0; c.common.config.frame_bytes];
     Ok(c.next_frame_into(&mut out, rows)?.map(|wrote| match wrote {
         Wrote::Frame { partition, len } => {
             out.truncate(len);
@@ -213,7 +213,7 @@ fn take_frame(c: &mut Combiner, rows: Option<&Forwarded>, sent: &mut Sent) -> Wr
         slots.resize(p + 1, Vec::new());
     }
     let slot = &mut slots[p];
-    slot.resize(c.config.frame_bytes, 0);
+    slot.resize(c.common.config.frame_bytes, 0);
     let wrote = c.next_frame_into(slot, rows).unwrap().unwrap();
     match wrote {
         Wrote::Frame { partition, len } => {
@@ -301,11 +301,27 @@ fn forwarded<'a>(input: &'a Groups, raw: &'a Raw, inputs: &'a [(Input<'a>, i8)])
     }
 }
 
+/// `c`'s way of taking rows while it combines locally.
+fn locally(c: &mut Combiner) -> Combining<'_> {
+    match c.taking() {
+        Taking::Local(local) => local,
+        Taking::Forward(_) => panic!("the combiner forwards"),
+    }
+}
+
+/// `c`'s way of taking rows once it forwards.
+fn forwarding(c: &mut Combiner) -> Forwarding<'_> {
+    match c.taking() {
+        Taking::Forward(forward) => forward,
+        Taking::Local(_) => panic!("the combiner combines locally"),
+    }
+}
+
 /// Forward `kept` of `rows`, taking each sort's frames before the rest: as a scan resumes.
 fn forward_rows(c: &mut Combiner, rows: &Forwarded, kept: &[u32], sent: &mut Sent) {
     let mut at = 0;
     while at < kept.len() {
-        let stopped = c.forward(rows, &kept[at..]).unwrap();
+        let stopped = forwarding(c).forward(rows, &kept[at..]).unwrap();
         take_frames(c, Some(rows), sent);
         at = match stopped {
             Some(row) => at + kept[at..].iter().position(|&r| r == row).unwrap(),
@@ -318,7 +334,7 @@ fn forward_rows(c: &mut Combiner, rows: &Forwarded, kept: &[u32], sent: &mut Sen
 /// their raw values, each its SUM's (0 without one), which `rows_of` took. Returns how many
 /// leading rows were applied: fewer than all when the table or its sketch arena is full.
 fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, CombineError> {
-    let s = c.config.schema.clone();
+    let s = c.schema().clone();
     let sum = agg::spans(s.aggs()).find(|(g, _)| *g == Agg::SumInt);
     let values: Vec<i64> = rows
         .clone()
@@ -335,7 +351,7 @@ fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, Co
     let stored = input.stored(s.packing());
     let batch = stored.batch(rows.clone());
     let mut ids = vec![0; rows.len()];
-    let n = c.group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut ids)?;
+    let n = locally(c).group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut ids)?;
     let inputs: Vec<(Input, i8)> = s
         .aggs()
         .iter()
@@ -363,14 +379,14 @@ fn add(c: &mut Combiner, input: &Groups, rows: Range<usize>) -> Result<usize, Co
             }
         })
         .collect();
-    c.update(runs_of(&ids[..n]).runs(), &inputs)
+    locally(c).update(runs_of(&ids[..n]).runs(), &inputs)
 }
 
 /// Feed `input` in slices of `slice` rows, flushing whenever the table or its sketch arena
 /// fills, and at the end. Once the combiner forwards, the rest of each slice is forwarded from
 /// its raw values.
 fn combine(c: &mut Combiner, input: &Groups, slice: usize) -> Sent {
-    let stored = input.stored(c.config.schema.packing());
+    let stored = input.stored(c.schema().packing());
     let mut sent = Sent::default();
     let mut raw = None;
     let mut at = 0;
@@ -613,29 +629,29 @@ fn every_combiner_sends_a_group_to_the_same_partition() {
 fn a_batch_with_too_few_ids_or_offsets_out_of_order_is_refused() {
     let input = rows(5, 10, 10);
     let mut c = Combiner::new(config(16, 2)).unwrap();
-    let stored = input.stored(c.config.schema.packing());
+    let stored = input.stored(c.schema().packing());
     let batch = stored.batch(0..10);
     assert_eq!(
-        c.group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut [0; 9]),
+        locally(&mut c).group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut [0; 9]),
         Err(CombineError::Internal("an id for each key"))
     );
     let mut backwards = batch.key_offsets.to_vec();
     backwards.swap(3, 4);
     assert_eq!(
-        c.group_ids(&backwards, batch.keys, batch.hashes, &mut [0; 10]),
+        locally(&mut c).group_ids(&backwards, batch.keys, batch.hashes, &mut [0; 10]),
         Err(CombineError::Internal("key offsets out of order"))
     );
     // Each key as long as it was, so only the bytes they end past tell them from keys.
     let past: Vec<u32> = batch.key_offsets.iter().map(|at| at + 1).collect();
     assert_eq!(
-        c.group_ids(&past, batch.keys, batch.hashes, &mut [0; 10]),
+        locally(&mut c).group_ids(&past, batch.keys, batch.hashes, &mut [0; 10]),
         Err(CombineError::Internal("key offsets past the keys' bytes"))
     );
     // Offsets that pass `u32::MAX` and start again: each step a key's length in 32 bits, and
     // the last within the bytes.
     let around = [u32::MAX - 3, 4];
     assert_eq!(
-        c.group_ids(&around, batch.keys, batch.hashes, &mut [0; 1]),
+        locally(&mut c).group_ids(&around, batch.keys, batch.hashes, &mut [0; 1]),
         Err(CombineError::Internal("key offsets out of order"))
     );
     assert!(c.is_empty());
@@ -664,7 +680,7 @@ fn packed_key_offsets_that_start_again_are_refused() {
     .unwrap();
     let start = u32::MAX - 3;
     assert_eq!(
-        c.group_ids(
+        locally(&mut c).group_ids(
             &[start, start.wrapping_add(len as u32)],
             &vec![0; len],
             &[0],
@@ -873,7 +889,7 @@ fn combine_raw(c: &mut Combiner, input: &Groups, values: &[i64], slice: usize) -
         c.pass((end - at) as u64);
         while at < end {
             let keys = input.batch(at..end);
-            let n = c
+            let n = locally(c)
                 .group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids)
                 .unwrap();
             let ints = Input::Int {
@@ -885,7 +901,9 @@ fn combine_raw(c: &mut Combiner, input: &Groups, values: &[i64], slice: usize) -
                 present: &present[at..at + n],
             };
             let inputs = [(Input::Rows, 0), (ints, 0), (floats, 0), (ints, 0)];
-            at += c.update(runs_of(&ids[..n]).runs(), &inputs).unwrap();
+            at += locally(c)
+                .update(runs_of(&ids[..n]).runs(), &inputs)
+                .unwrap();
             if at < end {
                 drain(c, &mut sent);
             }
@@ -939,16 +957,16 @@ fn ids_and_updates_wait_while_a_flush_is_being_sent() {
     let mut ids = [0; 10];
     let fifth = fifth.unwrap();
     assert_eq!(
-        c.group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
+        locally(&mut c).group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
         Ok(fifth)
     );
     c.flush();
     assert_eq!(
-        c.group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
+        locally(&mut c).group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
         Err(CombineError::Flushing)
     );
     assert_eq!(
-        c.update(runs_of(&ids[..fifth]).runs(), &[(Input::Rows, 0); 4]),
+        locally(&mut c).update(runs_of(&ids[..fifth]).runs(), &[(Input::Rows, 0); 4]),
         Err(CombineError::Flushing)
     );
 }
@@ -961,7 +979,7 @@ fn ids_of_a_batch_resumed_part_way_match_ids_of_the_whole() {
     let mut whole = [0; 40];
     let mut c = Combiner::new(config(64, 1)).unwrap();
     assert_eq!(
-        c.group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut whole),
+        locally(&mut c).group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut whole),
         Ok(40)
     );
     let mut parts = [0; 40];
@@ -969,7 +987,7 @@ fn ids_of_a_batch_resumed_part_way_match_ids_of_the_whole() {
     for (from, to) in [(0, 17), (17, 40)] {
         let offsets = &keys.key_offsets[from..=to];
         assert_eq!(
-            c.group_ids(
+            locally(&mut c).group_ids(
                 offsets,
                 keys.keys,
                 &keys.hashes[from..to],
@@ -979,7 +997,10 @@ fn ids_of_a_batch_resumed_part_way_match_ids_of_the_whole() {
         );
     }
     assert_eq!(parts, whole);
-    assert_eq!(c.group_ids(&[], keys.keys, &[], &mut []), Ok(0));
+    assert_eq!(
+        locally(&mut c).group_ids(&[], keys.keys, &[], &mut []),
+        Ok(0)
+    );
 }
 
 #[test]
@@ -1157,8 +1178,15 @@ fn forwarded_frames_go_out_once_under_backpressure() {
     while (at as usize) < input.len() {
         own.pass(1);
         lent.pass(1);
-        let stopped = own.forward(&rows, &all[at as usize..]).unwrap();
-        assert_eq!(lent.forward(&rows, &all[at as usize..]).unwrap(), stopped);
+        let stopped = forwarding(&mut own)
+            .forward(&rows, &all[at as usize..])
+            .unwrap();
+        assert_eq!(
+            forwarding(&mut lent)
+                .forward(&rows, &all[at as usize..])
+                .unwrap(),
+            stopped
+        );
         take_frames(&mut own, Some(&rows), &mut own_sent);
         while let Some(p) = lent.next_partition() {
             assert_eq!(lent.next_frame_into(&mut short, Some(&rows)), Ok(None));
@@ -1183,14 +1211,13 @@ fn forwarded_frames_go_out_once_under_backpressure() {
     );
     // A forwarded drain needs its rows, and taking more rows waits for it.
     let all: Vec<u32> = (0..20).collect();
-    lent.forward(&rows, &all[..10]).unwrap();
+    forwarding(&mut lent).forward(&rows, &all[..10]).unwrap();
     assert!(matches!(
         next_frame(&mut lent, None),
         Err(CombineError::Internal(_))
     ));
-    assert_eq!(lent.forward(&rows, &all[10..]), Err(CombineError::Flushing));
     assert_eq!(
-        add(&mut lent, &input, 0..input.len()),
+        forwarding(&mut lent).forward(&rows, &all[10..]),
         Err(CombineError::Flushing)
     );
 }
@@ -1330,10 +1357,7 @@ fn mixed_local_and_forward_frames_merge_to_local() {
         ..number_config(64, 4)
     })
     .unwrap();
-    assert!(
-        add(&mut forward, &input, 0..input.len()).is_err(),
-        "add is for local combining"
-    );
+    assert!(forward.forwarding());
     let raw = Raw::of(&input);
     let inputs = raw.inputs();
     forward.pass(300);
@@ -1359,11 +1383,14 @@ fn forwarded_nulls_match_local_update() {
     let mut ids = [0u32; 3];
     let mut local = Combiner::new(number_config(8, 3)).unwrap();
     assert_eq!(
-        local.group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
+        locally(&mut local).group_ids(keys.key_offsets, keys.keys, keys.hashes, &mut ids),
         Ok(3)
     );
     local.pass(3);
-    assert_eq!(local.update(runs_of(&ids).runs(), &raw), Ok(3));
+    assert_eq!(
+        locally(&mut local).update(runs_of(&ids).runs(), &raw),
+        Ok(3)
+    );
     let mut local_sent = Sent::default();
     drain(&mut local, &mut local_sent);
     let mut forward = Combiner::new(CombinerConfig {
@@ -1396,9 +1423,15 @@ fn counted(parts: usize, strings: u32) -> Schema {
     .unwrap()
 }
 
-/// Adaptive over a row of each of `keys`, 50 a batch and a table of 64 groups, until it
-/// switches: whether it did, the groups it sent, and the rows that went into them.
+/// [`adapt_nulls`] of values none of which is NULL.
 fn adapt(s: &Schema, keys: &[Vec<Part>]) -> (bool, u64, u64) {
+    adapt_nulls(s, keys, |_| false)
+}
+
+/// Adaptive over a row of each of `keys`, its value NULL where `null(row)`, 50 a batch and a
+/// table of 64 groups, until it switches: whether it did, the groups it sent, and the rows that
+/// went into them.
+fn adapt_nulls(s: &Schema, keys: &[Vec<Part>], null: impl Fn(usize) -> bool) -> (bool, u64, u64) {
     let mut input = Groups::of(s);
     let mut key = vec![0; s.max_key_bytes()];
     for parts in keys {
@@ -1417,19 +1450,21 @@ fn adapt(s: &Schema, keys: &[Vec<Part>]) -> (bool, u64, u64) {
         mode: CombineMode::Adaptive,
     })
     .unwrap();
-    let (ones, present, mut ids) = (vec![1i32; 50], vec![1u8; 50], vec![0; 50]);
+    let (ones, mut ids) = (vec![1i32; 50], vec![0; 50]);
+    let present: Vec<u8> = (0..keys.len()).map(|row| u8::from(!null(row))).collect();
     let (mut sent, mut at) = (Sent::default(), 0);
     while at < keys.len() && !c.forwarding() {
         let end = (at + 50).min(keys.len());
         let batch = stored.batch(at..end);
-        let n = c
+        let n = locally(&mut c)
             .group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut ids)
             .unwrap();
         let sum = Input::Int {
             values: IntRows::I32(&ones[..n]),
-            present: &present[..n],
+            present: &present[at..at + n],
         };
-        c.update(runs_of(&ids[..n]).runs(), &[(Input::Rows, 0), (sum, 0)])
+        locally(&mut c)
+            .update(runs_of(&ids[..n]).runs(), &[(Input::Rows, 0), (sum, 0)])
             .unwrap();
         at += n;
         if at < end {
@@ -1474,6 +1509,42 @@ fn mixed_number_keys_forward_once_states_outweigh_rows() {
         assert!(forwarding, "{groups} groups of {rows} rows");
         assert!(5 * groups < 4 * rows, "{groups} groups of {rows} rows");
     }
+}
+
+/// The row each input switches after, as the first version of the rule gave them: a change of how
+/// the rule counts must not move one. `None` stays local to its end.
+#[test]
+fn adaptive_switches_after_the_same_row_as_ever() {
+    let int = |k: i64| vec![Part::Int(k)];
+    // Rows that fold four to a group, then none that do.
+    let folding = |rows: i64| -> Vec<Vec<Part>> {
+        let key = |i| if i < rows { i / 4 } else { i };
+        (0..20_000).map(|i| int(key(i))).collect()
+    };
+    let never = |_| false;
+    let switched = |keys: &[Vec<Part>], null: fn(usize) -> bool| {
+        let (forwarding, _, rows) = adapt_nulls(&counted(1, 0), keys, null);
+        forwarding.then_some(rows)
+    };
+    let rows = [
+        // Early: the first flush past the window.
+        switched(&folding(0), never),
+        switched(&mixed(20_000, 2, int), never),
+        // Late: what the rows that fold saved is spent first.
+        switched(&folding(200), never),
+        switched(&folding(460), never),
+        switched(&folding(5_000), never),
+        // A NULL in a filling's first update adds a byte to each of its rows, one after none.
+        switched(&folding(600), |row| row % 100 < 50),
+        switched(&folding(600), |row| row % 100 >= 50),
+        // Never.
+        switched(&folding(20_000), never),
+        switched(&mixed(20_000, 1, int), never),
+    ];
+    assert_eq!(rows[..2], [64, 113].map(Some), "early");
+    let late = [342, 729, 7_270, 962, 898].map(Some);
+    assert_eq!(rows[2..7], late, "late");
+    assert_eq!(rows[7..], [None, None], "never");
 }
 
 /// Keys in runs fold to few groups, and a long text key costs a Raw row as much as a group:

@@ -100,32 +100,13 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
         "byte_stream_split.parquet",
     ),
     // Valid, or as a known writer writes them, and refused all the same: these are WCOL's to mend.
-    // Older DuckDB versions gave each chunk a decompressed size of 0, which leaves its pages no
-    // room; Parquet.Net does not say that a chunk has a dictionary; fastparquet writes an empty
-    // list's element type as 0; an empty table's chunks start at 0; a gzip page may be of several
+    // Parquet.Net does not say that a chunk has a dictionary; fastparquet writes an empty list's
+    // element type as 0; an empty table's chunks start at 0; a gzip page may be of several
     // members; and a flat column may still have repetition levels.
     (
         ErrorClass::Refused,
-        "and the scan has 0 for pages",
-        "arrow/uuid-arrow.parquet boolean_stats.parquet broken/internal_6129.parquet \
-         bug4859.parquet cache/cache1.parquet candidate.parquet glob/t1.parquet glob/t2.parquet \
-         glob2/t1.parquet glob3/a/dir/x.parquet glob3/b/y.parquet glob3/c/dir/z.parquet \
-         hive-partitioning/different_order/date=2012-01-01/part=a/test.parquet \
-         hive-partitioning/different_order/part=b/date=2013-01-01/test.parquet \
-         hive-partitioning/duplicate_names/x=1/x=2/test.parquet \
-         hive-partitioning/mismatching_count/folder1/date=2012-01-01/test.parquet \
-         hive-partitioning/mismatching_count/part=b/date=2013-01-01/test.parquet \
-         hive-partitioning/mismatching_names/date=2012-01-01/partition=a/test.parquet \
-         hive-partitioning/mismatching_names/part=b/date=2013-01-01/test.parquet \
-         hive-partitioning/simple/part=a/date=2012-01-01/test.parquet \
-         hive-partitioning/simple/part=b/date=2013-01-01/test.parquet internal_6129.parquet \
-         manyrowgroups.parquet manyrowgroups2.parquet nullbyte.parquet nullbyte_multiple.parquet \
-         orders_small_parquet.test",
-    ),
-    (
-        ErrorClass::Refused,
         "and the scan has 0 left for dictionaries",
-        "bug3734.parquet candidate.parquet corrupt_stats.parquet",
+        "corrupt_stats.parquet",
     ),
     (
         ErrorClass::BadInput,
@@ -148,12 +129,6 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
         "rle_boolean_encoding.parquet",
     ),
     // Damaged, or at odds with its own footer, where DuckDB is more lenient.
-    (
-        // Its chunks of a dictionary end 15 bytes into their last page, and list no encodings.
-        ErrorClass::Refused,
-        "and the scan has 0 left for dictionaries",
-        "arrow/nation.dict-malformed.parquet",
-    ),
     (
         ErrorClass::Refused,
         "and the scan has 8027 for pages",
@@ -184,7 +159,8 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
     (
         ErrorClass::BadInput,
         "its data ends before all the values it says it holds",
-        "corrupt/boolean_plain_truncated.parquet corrupt/rle_truncated_literal_run.parquet",
+        "arrow/nation.dict-malformed.parquet corrupt/boolean_plain_truncated.parquet \
+         corrupt/rle_truncated_literal_run.parquet",
     ),
     (
         ErrorClass::BadInput,

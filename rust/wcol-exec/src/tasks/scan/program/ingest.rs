@@ -1,5 +1,6 @@
 //! The row groups and column chunks a node's scan reads, from its fragment.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use wcol_parquet::footer::Chunk;
 
@@ -11,9 +12,10 @@ pub struct IngestGroupChunk {
     pub length: u32,
     /// Parquet column chunk includes a dictionary page (preserve `DictId` in decode).
     pub dict_encoded: bool,
-    /// The column chunk's pages once decompressed, headers included: the same on every read of
-    /// the chunk. The scanner sizes its page arena from it.
-    pub uncompressed: u64,
+    /// The column chunk's pages once decompressed, headers included, if its footer says
+    /// ([`Chunk::uncompressed`]): the same on every read of the chunk. The scanner sizes its page
+    /// arena from it.
+    pub uncompressed: Option<NonZeroU64>,
     /// The encodings the chunk's data pages may use, as the scanner's footer has them
     /// (`wcol_parquet::footer::Chunk::encodings`): the same on every read of the chunk.
     pub encodings: Option<u64>,

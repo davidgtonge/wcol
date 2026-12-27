@@ -217,7 +217,7 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
     let pages = footer::Chunk {
         start: 4,
         len: 10,
-        uncompressed: 10,
+        uncompressed: std::num::NonZeroU64::new(10),
         dictionary: None,
         codec: 0,
         encodings: None,

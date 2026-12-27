@@ -373,7 +373,7 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
         let longest = goldens.longest(leaf);
         let largest = order
             .iter()
-            .map(|&g| footer.chunk(g, leaf).uncompressed)
+            .map(|&g| footer.chunk(g, leaf).largest_page())
             .max();
         let largest = largest.unwrap_or(0) as usize;
         let strings = longest.max(1) + rng.below(4 * longest as u64 + 64) as usize;
@@ -466,7 +466,7 @@ fn truncated_files_end_in_rows_or_an_error() {
         };
         let largest = |c| {
             (0..groups)
-                .map(|g| footer.chunk(g, c).uncompressed as usize)
+                .map(|g| footer.chunk(g, c).largest_page() as usize)
                 .max()
         };
         let largest = |c| largest(c).unwrap();

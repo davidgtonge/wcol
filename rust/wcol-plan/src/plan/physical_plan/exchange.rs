@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::plan::{range_sample, range_sort};
+use std::num::NonZeroU64;
 use wcol_exec::tasks::scan::program::{distinct_columns, scan_computations, RowSend};
 
 /// How a hash exchange lays rows out over the tasks after it: each key of columns `keys` in
@@ -107,8 +108,9 @@ fn held_columns(plan: &WcolLogicalPlan, project: Option<&[u32]>) -> Vec<u32> {
 
 /// The bytes a sort of `rows` rows of `columns` holds, as the footer tells: each value as a word,
 /// and a text's bytes besides, the size of all its pages once decompressed. That is too little
-/// where a dictionary holds a repeated text once, and for a computed text, of which it says
-/// nothing; and too much where a filter skips row groups.
+/// where a dictionary holds a repeated text once, where the footer gives no size, so that the
+/// pages' bytes in the file stand for it, and for a computed text, of which it says nothing; and
+/// too much where a filter skips row groups.
 fn sorted_bytes(columns: &[u32], rows: u64, metadata: &ParquetMetadataCatalog) -> u64 {
     let text = |column: &u32| {
         let leaf = metadata.leaf(*column).and_then(|leaf| leaf.physical);
@@ -118,7 +120,9 @@ fn sorted_bytes(columns: &[u32], rows: u64, metadata: &ParquetMetadataCatalog) -
     let texts = chunks.filter(|chunk| text(&chunk.column));
     texts.fold(
         rows.saturating_mul(window_row_bytes(columns.len(), &[])),
-        |bytes, chunk| bytes.saturating_add(chunk.uncompressed),
+        |bytes, chunk| {
+            bytes.saturating_add(chunk.uncompressed.map_or(chunk.length, NonZeroU64::get))
+        },
     )
 }
 

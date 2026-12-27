@@ -492,16 +492,22 @@ pub fn size_scan(
     })
 }
 
-/// `bounds` with its dictionaries at what they likely need ([`likely`]) where that is less:
-/// the most a scan reserves for them. The footer bounds a dictionary by what its page could
-/// decompress to, three to ten times what ClickBench's dictionaries take, and a scan's
-/// computed columns charge their dictionaries again, so the bound took room from every
-/// reducer while it stayed empty. A dictionary past it, twice the size at which writers close a
-/// dictionary page, asks the host for the rest when it comes.
+/// `bounds` with its dictionaries at what they likely need ([`likely`]) where that is less, and
+/// its pages too where the footer gives no size of a chunk: the most a scan reserves for them. The
+/// footer bounds a dictionary by what its page could decompress to, three to ten times what
+/// ClickBench's dictionaries take, and a scan's computed columns charge their dictionaries again,
+/// so the bound took room from every reducer while it stayed empty. A dictionary past it, twice
+/// the size at which writers close a dictionary page, asks the host for the rest when it comes.
+/// Without a chunk's size the pages' bound is as loose, up to 2 GiB for ZSTD, and a larger page
+/// asks too.
 fn wanted(footer: &ScanFooter, bounds: ScannerSettings) -> Result<ScannerSettings, Unscannable> {
-    Ok(ScannerSettings {
-        dictionary_bytes: likely(footer, bounds)?.dictionary_bytes,
-        ..bounds
+    let likely = likely(footer, bounds)?;
+    Ok(match footer.footer.sizes_every_chunk() {
+        true => ScannerSettings {
+            dictionary_bytes: likely.dictionary_bytes,
+            ..bounds
+        },
+        false => likely,
     })
 }
 

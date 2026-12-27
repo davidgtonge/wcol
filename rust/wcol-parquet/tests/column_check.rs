@@ -11,6 +11,7 @@ mod rows;
 mod support;
 
 use oracle::first_difference;
+use std::num::NonZeroU64;
 use support::{Rng, Value};
 use wcol_data::{DictRef, WcolColumn};
 use wcol_parquet::arena::Arena;
@@ -126,7 +127,7 @@ fn bad_chunk_case(dictionary: bool) -> (ColumnType, Vec<Value>, support::Chunk, 
     let at = Chunk {
         start: 4,
         len: chunk.bytes.len() as u64,
-        uncompressed: chunk.uncompressed as u64,
+        uncompressed: NonZeroU64::new(chunk.uncompressed as u64),
         dictionary: None,
         codec: column.codec.code(),
         encodings: None,
@@ -387,7 +388,7 @@ fn a_read_page_gives_its_room_back_at_once() {
     let chunk = |start| Chunk {
         start,
         len: page.len() as u64,
-        uncompressed: page.len() as u64,
+        uncompressed: NonZeroU64::new(page.len() as u64),
         dictionary: None,
         codec: Codec::Uncompressed.code(),
         encodings: None,
@@ -437,7 +438,7 @@ fn dictionary_chunk(
     let at = Chunk {
         start: 4,
         len: chunk.bytes.len() as u64,
-        uncompressed: chunk.uncompressed as u64,
+        uncompressed: NonZeroU64::new(chunk.uncompressed as u64),
         dictionary: None,
         codec: column.codec.code(),
         encodings: None,

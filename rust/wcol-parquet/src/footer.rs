@@ -11,6 +11,7 @@
 mod schema;
 
 use std::cell::{Cell, OnceCell};
+use std::num::NonZeroU64;
 use std::ops::Range;
 
 use compact_parquet_thrift::parquet::{footer_range, scan_footer_with, ColumnChunkInfo};
@@ -201,8 +202,9 @@ pub struct Chunk {
     pub start: u64,
     /// Its pages' bytes in the file, headers included.
     pub len: u64,
-    /// Its pages' bytes once decompressed, headers included.
-    pub uncompressed: u64,
+    /// Its pages' bytes once decompressed, headers included: `None` where the footer gives 0,
+    /// which no page takes, as early versions of DuckDB do.
+    pub uncompressed: Option<NonZeroU64>,
     /// Its dictionary page's bytes in the file, header included: from `start` to its first data
     /// page. `None` when the footer places no dictionary page before its data pages.
     pub dictionary: Option<u64>,
@@ -211,7 +213,8 @@ pub struct Chunk {
     /// The encodings its data pages may use, as a set: bit `n` for code `n`, and bit 63 for any
     /// code past 62. From the footer's `encoding_stats`, which count data pages' encodings,
     /// where it has them; else from its `encodings`, which some writers fill with the
-    /// dictionary page's encoding too. `None` when the footer has neither.
+    /// dictionary page's encoding too. `None` when the footer names none, as early versions of
+    /// DuckDB do: pages have an encoding, so a list of none says nothing.
     pub encodings: Option<u64>,
 }
 
@@ -221,7 +224,7 @@ impl Chunk {
     pub const ABSENT: Self = Self {
         start: FIRST_PAGE,
         len: 0,
-        uncompressed: 0,
+        uncompressed: None,
         dictionary: None,
         codec: 0,
         encodings: None,
@@ -230,6 +233,29 @@ impl Chunk {
     /// Whether its data pages may use `encoding`: they may when the footer does not say.
     pub fn may_use(&self, encoding: Encoding) -> bool {
         self.encodings.is_none_or(|set| set & encoding.codes() != 0)
+    }
+
+    /// The most bytes one of its pages can take once decompressed. Where the footer gives no
+    /// size, what its bytes in the file can decompress to, and what a page's header can say.
+    pub fn largest_page(&self) -> u64 {
+        match self.uncompressed {
+            Some(size) => size.get(),
+            None => self.most_decompressed(),
+        }
+    }
+
+    /// Out of line, as a scan's budgets ask for each chunk's largest page many times over.
+    #[cold]
+    fn most_decompressed(&self) -> u64 {
+        Codec::from_code(self.codec)
+            .and_then(|codec| codec.most_decompressed(self.len))
+            .map_or(MAX_PAGE, |most| most.min(MAX_PAGE))
+    }
+
+    /// About its pages' bytes once decompressed, to weigh it by: where the footer gives no size,
+    /// its bytes in the file. A bound on nothing.
+    pub fn weight(&self) -> u64 {
+        self.uncompressed.map_or(self.len, NonZeroU64::get)
     }
 }
 
@@ -244,6 +270,8 @@ pub struct Footer {
     pub row_groups: Vec<u64>,
     /// Row group `g`'s chunk of column `c` is at `g * leaves.len() + c`.
     chunks: Vec<Chunk>,
+    /// Whether each of `chunks` has its decompressed size.
+    sizes_every_chunk: bool,
 }
 
 impl Footer {
@@ -279,9 +307,13 @@ impl Footer {
                     .dictionary
                     .is_none_or(|dictionary| dictionary < chunk.len)
         };
-        if let Some(at) = chunks.iter().position(|chunk| !placed(chunk)) {
-            let (row_group, column) = (at / n, at % n);
-            return Err(FooterError::Chunk { row_group, column });
+        let mut sizes_every_chunk = true;
+        for (at, chunk) in chunks.iter().enumerate() {
+            if !placed(chunk) {
+                let (row_group, column) = (at / n, at % n);
+                return Err(FooterError::Chunk { row_group, column });
+            }
+            sizes_every_chunk &= chunk.uncompressed.is_some();
         }
         let rows = row_groups
             .iter()
@@ -294,6 +326,7 @@ impl Footer {
             layouts,
             row_groups,
             chunks,
+            sizes_every_chunk,
         })
     }
 
@@ -318,9 +351,14 @@ impl Footer {
     }
 
     /// Row group `row_group`'s chunk of column `column`. Panics if either is out of range.
-    pub fn chunk(&self, row_group: usize, column: usize) -> Chunk {
+    pub fn chunk(&self, row_group: usize, column: usize) -> &Chunk {
         assert!(column < self.leaves.len(), "column {column} out of range");
-        self.chunks[row_group * self.leaves.len() + column]
+        &self.chunks[row_group * self.leaves.len() + column]
+    }
+
+    /// Whether it gives every chunk's decompressed size ([`Chunk::uncompressed`]).
+    pub fn sizes_every_chunk(&self) -> bool {
+        self.sizes_every_chunk
     }
 
     /// What decoding a chunk's pages needs, or why the scanner cannot. Panics if either index is
@@ -362,19 +400,13 @@ pub fn read_each(
         each(info, &chunk);
         chunk
     })?;
-    Ok(Footer {
-        leaves: parsed.leaves,
-        layouts: parsed.layouts,
-        row_groups: parsed.row_groups,
-        chunks: parsed.chunks,
-    })
+    Footer::new(parsed.leaves, parsed.row_groups, parsed.chunks)
 }
 
 pub(crate) struct ParsedFooter<C> {
     pub leaves: Vec<Leaf>,
     /// Each leaf's `field_id`, by which a table format names its column.
     pub field_ids: Vec<Option<i32>>,
-    layouts: Vec<Result<Layout, Unsupported>>,
     pub row_groups: Vec<u64>,
     pub rows: u64,
     pub chunks: Vec<C>,
@@ -433,11 +465,10 @@ pub(crate) fn map_chunks<C>(
     if summary.num_rows.and_then(|n| u64::try_from(n).ok()) != Some(rows) {
         return Err(FooterError::Rows);
     }
-    let layouts = leaves.iter().map(layout).collect::<Result<Vec<_>, _>>()?;
+    leaves.iter().try_for_each(|leaf| layout(leaf).map(drop))?;
     Ok(ParsedFooter {
         leaves,
         field_ids,
-        layouts,
         row_groups,
         rows,
         chunks,
@@ -468,6 +499,9 @@ fn add(
     chunk(info, leaves[column].physical, data_end).ok_or(FooterError::Chunk { row_group, column })
 }
 
+/// The most a page header, whose sizes are of 32 bits, gives a page.
+const MAX_PAGE: u64 = i32::MAX as u64;
+
 /// The file's magic comes before any page.
 const FIRST_PAGE: u64 = 4;
 
@@ -484,7 +518,7 @@ fn chunk_start(data: u64, dictionary: Option<u64>) -> u64 {
 /// The encodings a column chunk's data pages may use ([`Chunk::encodings`]): the footer's page
 /// encoding stats where it has them, else the chunk's encodings.
 fn chunk_encodings(info: &ColumnChunkInfo<'_>) -> Option<u64> {
-    info.data_page_encodings.or(info.encodings)
+    (info.data_page_encodings.or(info.encodings)).filter(|&listed| listed != 0)
 }
 
 fn chunk(info: &ColumnChunkInfo<'_>, physical: PhysicalType, data_end: u64) -> Option<Chunk> {
@@ -500,7 +534,7 @@ fn chunk(info: &ColumnChunkInfo<'_>, physical: PhysicalType, data_end: u64) -> O
     Some(Chunk {
         start,
         len,
-        uncompressed: offset(info.uncompressed_size)?,
+        uncompressed: NonZeroU64::new(offset(info.uncompressed_size)?),
         dictionary: (start < data).then(|| data - start),
         codec: info.codec?,
         encodings: chunk_encodings(info),

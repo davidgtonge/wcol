@@ -3,6 +3,7 @@
 
 use crate::plan::refusal::bad_input;
 use compact_parquet_thrift::encode::{ChunkStats, ValueRange};
+use std::num::NonZeroU64;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{ColumnKind, Logical};
@@ -141,7 +142,7 @@ fn copy_row_group(plan: &Plan, input: u16, row_group: u32) -> WcolResult<CopiedR
                 start: chunk.pages.start,
                 dictionary: chunk.pages.dictionary.unwrap_or(0),
                 compressed: chunk.pages.len,
-                uncompressed: chunk.pages.uncompressed,
+                uncompressed: chunk.pages.uncompressed.map_or(0, NonZeroU64::get),
             })
         })
         .collect::<WcolResult<_>>()?;

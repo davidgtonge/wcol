@@ -33,7 +33,7 @@ pub fn two_row_groups() -> Vec<IngestGroup> {
         codec: SNAPPY,
         length,
         dict_encoded: column == 2,
-        uncompressed: u64::from(row_group) * 1000 + u64::from(column),
+        uncompressed: std::num::NonZeroU64::new(u64::from(row_group) * 1000 + u64::from(column)),
         encodings: Some(1),
         dictionary_bytes: (column == 2).then_some(100),
         int_range: None,

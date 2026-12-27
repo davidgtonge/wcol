@@ -1,6 +1,7 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
 use std::borrow::Cow;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use wcol_data::catalog::{PhysicalType, TimeUnit};
 use wcol_exec::program::compute::{
@@ -19,8 +20,8 @@ pub struct ChunkMeta {
     pub dictionary_in_span: bool,
     /// Parquet compression codec of the column chunk (a decoder input).
     pub codec: i32,
-    /// Its pages' bytes once decompressed, headers included.
-    pub uncompressed: u64,
+    /// Its pages' bytes once decompressed ([`wcol_parquet::footer_plan::Chunk::uncompressed`]).
+    pub uncompressed: Option<NonZeroU64>,
     /// The encodings its data pages may use ([`wcol_parquet::footer_plan::Chunk::encodings`]).
     pub encodings: Option<u64>,
     /// Its dictionary page's bytes on disk ([`wcol_parquet::footer_plan::Chunk::dictionary_bytes`]).

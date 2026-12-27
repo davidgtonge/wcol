@@ -1,7 +1,6 @@
+use super::dictionary::{DictEntries, Entries};
 use super::values::{gather, FloatVec, IntVec};
-use super::wcol_batch::{
-    pack_utf8, text_end, utf8_span, DictEntries, Entries, WcolBatch, WcolColumn,
-};
+use super::wcol_batch::{pack_utf8, text_end, utf8_span, WcolBatch, WcolColumn};
 use crate::error::{WcolError, WcolResult};
 use crate::mask::{for_each_set, SelectionMask};
 

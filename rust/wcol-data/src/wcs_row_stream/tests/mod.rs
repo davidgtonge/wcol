@@ -1,5 +1,6 @@
 use super::*;
-use crate::{utf8_span, DictEntries, Entry, OwnedColumn, WcolColumn};
+use crate::wcs::{WCS_HEADER_BYTES, WCS_MAX_PAYLOAD};
+use crate::{utf8_span, DictEntries, Entry, OwnedColumn, OwnedWcolBatch, WcolColumn};
 
 mod codec;
 mod frames;

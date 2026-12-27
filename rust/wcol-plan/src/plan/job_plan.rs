@@ -65,43 +65,44 @@ pub enum JobPlan {
         name: String,
         options: KMeansOptions,
     },
-    /// Rows back to the caller. `row_cap` bounds the response.
-    Json {
-        exec: ExecutionPlan,
-        columns: Vec<ResultColumn>,
-        row_cap: u32,
-        /// What the aggregate's groups take ([`WcolPhysicalPlan::estimated_group_bytes`]).
-        group_bytes: GroupBytes,
-    },
-    /// A step of a JSON job, from which [`plan_next`] plans the job's next graph: a graph whose
-    /// root prints rows, under `columns`, a subquery's values ([`crate::plan::subquery`]) or the
-    /// ids of the rows a late read picks ([`crate::plan::late_rows`]); or one that writes
-    /// Parquet (`RootOutputKind::Parquet`), a CTE's or derived table's rows, which the host keeps
-    /// as sources after the job's and hands back as their footers. `row_cap` is the job's.
-    StepJson {
-        exec: ExecutionPlan,
-        columns: Vec<ResultColumn>,
-        row_cap: u32,
-        group_bytes: GroupBytes,
-    },
-    /// Parquet objects under `prefix`. With no edges every task writes one object; otherwise
-    /// the root writes the only object.
-    Parquet {
-        exec: ExecutionPlan,
-        columns: Vec<ResultColumn>,
-        bucket: String,
-        prefix: String,
-        group_bytes: GroupBytes,
-    },
-    /// A step of a Parquet export to `prefix`, as [`JobPlan::StepJson`] is of a JSON job. A
-    /// late read's pick carries the export's output plan.
-    StepParquet {
-        exec: ExecutionPlan,
-        columns: Vec<ResultColumn>,
-        bucket: String,
-        prefix: String,
-        group_bytes: GroupBytes,
-    },
+    /// A graph of a JSON job.
+    Json(Stage, JsonGraph),
+    /// A graph of a Parquet export.
+    Parquet(Stage, ParquetGraph),
+}
+
+/// Where a graph comes among its job's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Before the last: from what it gives, [`plan_next`] plans the job's next graph. Its root
+    /// prints rows, under its columns, a subquery's values ([`crate::plan::subquery`]) or the
+    /// ids of the rows a late read picks ([`crate::plan::late_rows`]); or it writes Parquet
+    /// (`RootOutputKind::Parquet`), a CTE's or derived table's rows, which the host keeps as
+    /// sources after the job's and hands back as their footers.
+    Step,
+    /// The one that gives the job's result.
+    Last,
+}
+
+/// Rows back to the caller, from the job's last graph.
+pub struct JsonGraph {
+    pub exec: ExecutionPlan,
+    pub columns: Vec<ResultColumn>,
+    /// The job's bound on the response.
+    pub row_cap: u32,
+    /// What the aggregate's groups take ([`WcolPhysicalPlan::estimated_group_bytes`]).
+    pub group_bytes: GroupBytes,
+}
+
+/// Parquet objects under `prefix`, from the job's last graph: with no edges every task writes
+/// one object, otherwise the root writes the only one. A late read's pick, a step, carries the
+/// export's output plan.
+pub struct ParquetGraph {
+    pub exec: ExecutionPlan,
+    pub columns: Vec<ResultColumn>,
+    pub bucket: String,
+    pub prefix: String,
+    pub group_bytes: GroupBytes,
 }
 
 /// The parsed job and the objects whose footers [`plan_next`] needs, in order. An Iceberg table's
@@ -135,23 +136,16 @@ fn needs_iceberg(request: &JobRequest) -> bool {
 }
 
 /// The graph of the job `host` asks for that runs after `steps`, what its step graphs
-/// ([`JobPlan::StepJson`], [`JobPlan::StepParquet`]) gave in the order they ran: root rows, or
-/// a table's footers. Planned again from the job alone, as each was: a new attempt runs every
-/// step again.
+/// ([`Stage::Step`]) gave in the order they ran: root rows, or a table's footers. Planned again
+/// from the job alone, as each was: a new attempt runs every step again.
 pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     json_at_root(plan_graph(host, steps)?)
 }
 
 /// `plan`, a JSON job's last graph made to write the client JSON where its root can.
 fn json_at_root(mut plan: JobPlan) -> WcolResult<JobPlan> {
-    if let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = &mut plan
-    {
-        write_json_at_root(exec, columns, *row_cap)?;
+    if let JobPlan::Json(Stage::Last, graph) = &mut plan {
+        write_json_at_root(&mut graph.exec, &graph.columns, graph.row_cap)?;
     }
     Ok(plan)
 }
@@ -189,8 +183,8 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
 #[cfg(feature = "native")]
 pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     let mut plan = plan_graph(host, steps)?;
-    if let JobPlan::Json { exec, .. } = &mut plan {
-        crate::plan::execution_graph::write_rows_at_producers(exec);
+    if let JobPlan::Json(Stage::Last, graph) = &mut plan {
+        crate::plan::execution_graph::write_rows_at_producers(&mut graph.exec);
     }
     Ok(plan)
 }
@@ -241,13 +235,7 @@ fn plan_json(
         ..config
     };
     let late = Some(config.sink);
-    let step = |exec, columns, group_bytes| JobPlan::StepJson {
-        exec,
-        columns,
-        row_cap,
-        group_bytes,
-    };
-    let answer = |exec, columns, group_bytes| JobPlan::Json {
+    let graph = |exec, columns, group_bytes| JsonGraph {
         exec,
         columns,
         row_cap,
@@ -263,13 +251,18 @@ fn plan_json(
     )? {
         Next::Subquery(exec, columns, group_bytes)
         | Next::Groups(exec, columns, group_bytes)
-        | Next::Pick(exec, columns, group_bytes) => Ok(step(exec, columns, group_bytes)),
+        | Next::Pick(exec, columns, group_bytes) => Ok(JobPlan::Json(
+            Stage::Step,
+            graph(exec, columns, group_bytes),
+        )),
         Next::ReadBack(exec, columns) | Next::OneRow(exec, columns) => {
-            Ok(answer(exec, columns, GroupBytes::NONE))
+            let last = graph(exec, columns, GroupBytes::NONE);
+            Ok(JobPlan::Json(Stage::Last, last))
         }
         Next::Query(planned) => {
             let (exec, plan, columns) = planned.place(batch_rows, &config)?;
-            Ok(answer(exec, columns, plan.estimated_group_bytes()))
+            let last = graph(exec, columns, plan.estimated_group_bytes());
+            Ok(JobPlan::Json(Stage::Last, last))
         }
     }
 }

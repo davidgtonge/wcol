@@ -9,7 +9,7 @@ use wcol_plan::plan::execution_graph::{EdgeStream, ExecutionPlan, RootOutputKind
 use wcol_plan::plan::job::{
     Dialect, ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
-use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{plan_next, JobPlan, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::{
     PhysicalPlannerConfig, ScanPlan, Shape, TableFile, TaskProgram, WcolPhysicalPlan,
 };
@@ -64,7 +64,7 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         hash_reducers: Some(2),
     };
     let planned = plan_next(&host, &[]).unwrap();
-    let JobPlan::Parquet { exec, .. } = planned else {
+    let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = planned else {
         panic!("expected parquet job plan");
     };
     exec

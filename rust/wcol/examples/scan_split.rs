@@ -18,7 +18,7 @@ use wcol_exec::tasks::scan::timings::Timings;
 use wcol_exec::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
 use wcol_exec::transport::spill::Grant;
 use wcol_parquet::Counters;
-use wcol_plan::plan::job_plan::{job_sources, plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{job_sources, plan_next, JobPlan, JsonGraph, PlanRequest, Stage};
 use wcol_plan::plan::{ExecutionPlan, TableFile, TaskProgram};
 
 fn main() {
@@ -68,10 +68,10 @@ fn main() {
             hash_reducers: None,
         };
         let (exec, late) = match plan_next(&host, &[]) {
-            Ok(JobPlan::Json { exec, .. }) => (exec, false),
+            Ok(JobPlan::Json(Stage::Last, JsonGraph { exec, .. })) => (exec, false),
             // A first step, such as rows picked by id then read back: only it is planned here,
             // since the next graph is planned from the rows it prints.
-            Ok(JobPlan::StepJson { exec, .. }) => (exec, true),
+            Ok(JobPlan::Json(Stage::Step, JsonGraph { exec, .. })) => (exec, true),
             Ok(_) => {
                 skip("not a rows plan");
                 continue;

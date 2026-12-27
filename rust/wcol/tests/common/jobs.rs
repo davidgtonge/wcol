@@ -24,7 +24,7 @@ use wcol_host::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job::{source_type, PlannerHints};
-use wcol_plan::plan::job_plan::{job_sources, plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{job_sources, plan_next, JobPlan, JsonGraph, PlanRequest, Stage};
 use wcol_plan::plan::{ExecutionPlan, TableFile};
 
 /// The rows of a scan's batch, as jobs read them unless a test says otherwise.
@@ -125,7 +125,9 @@ pub fn last_json_job(
     loop {
         let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
         match plan_next(&request, &ran).unwrap_or_else(|err| panic!("{sql}: {err}")) {
-            JobPlan::StepJson { exec, .. } => steps.push(native(file, &exec, executor).remove(0)),
+            JobPlan::Json(Stage::Step, JsonGraph { exec, .. }) => {
+                steps.push(native(file, &exec, executor).remove(0))
+            }
             last => return last,
         }
     }
@@ -146,12 +148,15 @@ pub fn native(file: &[u8], exec: &ExecutionPlan, executor: impl Into<Executor>) 
 
 /// A JSON job's answer over `file`, its tasks run natively on `executor`.
 pub fn native_answer(file: &[u8], plan: &JobPlan, executor: impl Into<Executor>) -> String {
-    let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = plan
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec,
+            columns,
+            row_cap,
+            ..
+        },
+    ) = plan
     else {
         panic!("expected a json plan");
     };

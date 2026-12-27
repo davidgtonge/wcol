@@ -27,7 +27,7 @@
 
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::late_rows::{fits_row_ids, read_back_graph, LateQuery, LATE_MAX_ROWS};
-use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
+use crate::plan::logical::{Body, Having, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     few_valued_key, rows_read, ParquetMetadataCatalog, PhysicalPlannerConfig,
 };
@@ -113,7 +113,7 @@ pub(crate) fn top_counts(logical: &WcolLogicalPlan) -> Option<(u64, u64, u32)> {
         return None;
     };
     let ranked = few && most_first && logical.sort.iter().all(by_counts);
-    (ranked && counts && agg.having.is_none() && agg.keep.is_none()).then_some((skip, fetch, key))
+    (ranked && counts && agg.having == Having::Every).then_some((skip, fetch, key))
 }
 
 /// `planned` over a table of `catalog`'s columns and `metadata` as a fingerprint query, or

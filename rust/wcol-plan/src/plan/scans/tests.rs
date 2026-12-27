@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
+use crate::plan::logical::{Aggregate, Body, Having, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
     PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, Writers,
@@ -72,8 +72,7 @@ fn grouped_plan(nodes: u32) -> ScanPlan {
             group_by: vec![1],
             aggregates: vec![agg(AggKind::CountStar, None)],
             computed: Vec::new(),
-            having: None,
-            keep: None,
+            having: Having::Every,
         }),
         sort: vec![SortKey {
             target: SortTarget::Aggregate(0),
@@ -304,8 +303,7 @@ fn hashed(keys: HashKeys, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape
                 group_by,
                 aggregates,
                 computed: Vec::new(),
-                having: None,
-                keep: None,
+                having: Having::Every,
             },
             sort: Vec::new(),
             limit: None,

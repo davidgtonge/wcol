@@ -2,7 +2,7 @@
 
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::Computed;
-use wcol_exec::program::types::{AggExpr, GroupValue, SortKey, Window};
+use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, SortKey, Window};
 use wcol_predicate::Predicate;
 
 /// What a query asks of one table: a scan, its filter, its rows' windows and projection or an
@@ -42,17 +42,47 @@ pub struct Aggregate {
     pub aggregates: Vec<AggExpr>,
     /// Values computed for each group from its final values, numbered after the aggregates.
     pub computed: Vec<GroupValue>,
-    /// The groups HAVING keeps, before any order or limit, when it bounds one count.
-    pub having: Option<CountBound>,
-    /// The computed value, a truth, by which HAVING keeps a group once its values are final: when
-    /// it bounds no count, or beside a COUNT(DISTINCT), whose partials are pairs no bound is for.
-    pub keep: Option<u32>,
+    /// The groups it keeps, before any order or limit.
+    pub having: Having,
+}
+
+/// The groups an aggregate keeps, and what tells them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Having {
+    /// Every group: the query has no HAVING.
+    Every,
+    /// Those one of whose counts is in the bound: a task of whole groups may drop the others.
+    Count(CountBound),
+    /// Those whose computed value of this index is true, once their values are final.
+    Truth(u32),
+    /// A bound on a count beside a COUNT(DISTINCT), whose partials are pairs that no bound is
+    /// for: the truth of it, `truth`, keeps their groups, and `bound` those of the reducers'
+    /// output, where each group is one row ([`Aggregate::folded`]).
+    CountOfPairs { bound: CountBound, truth: u32 },
+}
+
+impl Having {
+    /// The bound a group's partials are held to.
+    pub fn bound(self) -> Option<CountBound> {
+        match self {
+            Self::Count(bound) => Some(bound),
+            Self::Every | Self::Truth(_) | Self::CountOfPairs { .. } => None,
+        }
+    }
+
+    /// The computed value that keeps a group once its values are final.
+    pub fn truth(self) -> Option<u32> {
+        match self {
+            Self::Truth(truth) | Self::CountOfPairs { truth, .. } => Some(truth),
+            Self::Every | Self::Count(_) => None,
+        }
+    }
 }
 
 impl Aggregate {
-    /// The bound HAVING puts on the groups of partials.
-    pub fn bound(&self) -> Option<CountBound> {
-        self.having.filter(|_| self.keep.is_none())
+    /// Whether it has a COUNT(DISTINCT), whose partials are pairs of a group and a value.
+    pub fn has_distinct(&self) -> bool {
+        (self.aggregates.iter()).any(|agg| agg.kind == AggKind::CountDistinct)
     }
 
     /// The aggregate of its reducers' output: each COUNT(DISTINCT) folded to a COUNT, so that a
@@ -60,7 +90,10 @@ impl Aggregate {
     pub fn folded(&self) -> Self {
         Self {
             aggregates: wcol_exec::tasks::reduce::folded(&self.aggregates),
-            keep: self.keep.filter(|_| self.having.is_none()),
+            having: match self.having {
+                Having::CountOfPairs { bound, .. } => Having::Count(bound),
+                having => having,
+            },
             ..self.clone()
         }
     }

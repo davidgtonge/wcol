@@ -112,11 +112,14 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
         column,
         offset: 0,
     };
-    let kept = |keep| match grouped(vec![0], vec![0], vec![count(None)]) {
+    let kept = |truth| match grouped(vec![0], vec![0], vec![count(None)]) {
         WcolLogicalPlan {
             body: Body::Aggregate(aggregate),
             ..
-        } => Body::Aggregate(Aggregate { keep, ..aggregate }),
+        } => Body::Aggregate(Aggregate {
+            having: Having::Truth(truth),
+            ..aggregate
+        }),
         plan => plan.body,
     };
     let rows = |project, windows| Body::Rows { project, windows };
@@ -159,7 +162,7 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
         ),
         (
             WcolLogicalPlan {
-                body: kept(Some(0)),
+                body: kept(0),
                 ..scan(vec![0])
             },
             "a computed value reads no aggregate or key",

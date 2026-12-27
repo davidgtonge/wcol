@@ -69,17 +69,12 @@ pub(crate) struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
-    /// Table `name`, backed by `files`, which share one schema: the job's only objects.
-    pub fn new(name: &str, files: TableFiles<'a>) -> WcolResult<Self> {
-        Self::among(name, files, 0)
-    }
-
-    /// Table `name`, backed by `files`, which share one schema, the first of them
-    /// `first_source` among its job's sources.
-    pub fn among(name: &str, files: TableFiles<'a>, first_source: usize) -> WcolResult<Self> {
+    /// The table of `files`, which share one schema, the first of them `first_source` among its
+    /// job's sources.
+    pub fn new(files: TableFiles<'a>, first_source: usize) -> WcolResult<Self> {
         Ok(Self {
             catalog: files.catalog()?,
-            metadata: files.statistics(name),
+            metadata: files.statistics(),
             files,
             first_source,
         })
@@ -203,7 +198,7 @@ pub fn plan_query_job(
 ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
     let files = TableFiles::Parquet(objects.to_vec());
     let planned = plan_leaves(sql, files.leaves()?).map_err(|err| err.context("sql"))?;
-    let table = Table::new(&planned.0.table, files)?;
+    let table = Table::new(files, 0)?;
     plan_logical_job(planned, &table, node_count, batch_rows, config)
 }
 
@@ -235,23 +230,22 @@ pub(crate) fn plan_logical_job(
     Ok((exec, plan, columns))
 }
 
-/// `logical` placed on slots `0..node_count` over `table`.
+/// `logical` placed on slots `0..nodes` over `table`.
 pub(crate) fn lower(
     logical: &WcolLogicalPlan,
     table: &Table<'_>,
-    node_count: u32,
+    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<WcolPhysicalPlan> {
-    let nodes: Vec<NodeId> = (0..node_count).map(NodeId).collect();
     let metadata = &table.metadata;
     Ok(match &table.files {
-        TableFiles::Parquet(_) => lower_to_physical(logical, metadata, &nodes, config)?,
+        TableFiles::Parquet(_) => lower_to_physical(logical, metadata, nodes, config)?,
         #[cfg(feature = "csv")]
         TableFiles::Csv(csv) => WcolPhysicalPlan::Scans(lower_splits(
             logical,
             csv.splits(),
             metadata,
-            split_nodes(logical, &nodes),
+            split_nodes(logical, nodes),
             config,
         )?),
         #[cfg(feature = "native")]
@@ -259,7 +253,7 @@ pub(crate) fn lower(
             logical,
             held.splits(),
             metadata,
-            &nodes,
+            nodes,
             config,
         )?),
     })

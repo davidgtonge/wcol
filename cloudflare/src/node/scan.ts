@@ -10,7 +10,7 @@ import { reducerStub, type ReducerRuntime } from "./session.ts";
 import { type GraphTaskEnv, type RunTaskHandle, type RunTaskOnNodeOptions } from "./types.ts";
 import type { EdgeAdmit, ScanReceipt } from "./receipts.ts";
 import { traceObjectKey } from "./records.ts";
-import { eventLoopYield, nextUnitFromCoordinator, sourceReader, streamed } from "./program.ts";
+import { eventLoopYield, nextUnitFromCoordinator, readSources, streamed } from "./program.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** Partition id is the port. An array index is never a fallback. */
@@ -84,7 +84,6 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
   const runScan = async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
     const rpcAt = Date.now();
     if (params.trace) {
-      if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing for a dispatch trace");
       const programSha256 = await sha256Hex(params.program);
       await env.OUTPUT.put(
         traceObjectKey(params.jobId, params.taskId),
@@ -102,7 +101,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       hostBytes: edges.pool.used,
     }));
     const isolatePeak = createIsolatePeak();
-    const readers = params.sources.map((source) => sourceReader(env, source));
+    const readAt = readSources(env, params.sources);
     const claims = { asked: 0, granted: 0 };
     let pool: PoolStats | undefined;
     let poolDoneAt = 0;
@@ -113,11 +112,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
         program: params.program,
         partitionCount,
         readAt: claimingReadAt(
-          async (source, offset, length) => {
-            const reader = readers[source];
-            if (!reader) throw new WcolError("bug", `ReadAt source ${source} out of range`);
-            return reader.read(Number(offset), length);
-          },
+          readAt,
           async () => {
             claims.asked += 1;
             const unit = await nextUnitFromCoordinator(env, params.jobId, params.executionAttempt, params.taskId);

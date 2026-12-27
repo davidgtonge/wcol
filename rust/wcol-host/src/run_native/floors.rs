@@ -16,7 +16,7 @@ use super::wiring::{TaskPorts, Wiring};
 use super::{Executor, NativeError, BUDGET_SHARE, RUN_PARTS};
 
 /// What the host holds for a task besides its program, at most: its slot, run state,
-/// completion and claim queues, spill directory and share of the I/O submission queue. About
+/// completion and claim queues, spill file and share of the I/O submission queue. About
 /// 1 KiB measured.
 const TASK_HOST_BYTES: u64 = 2 << 10;
 /// What an edge's two bounded channels and their ends take, at most. About 1.5 KiB measured.
@@ -33,7 +33,7 @@ const PORT_BYTES: usize = 64;
 fn io_places(executor: Executor) -> usize {
     match executor {
         Executor::Single(_) => 0,
-        Executor::Threads(threads) => threads.io_places.max(1),
+        Executor::Threads(threads) => threads.places(),
     }
 }
 
@@ -178,10 +178,10 @@ fn scan_floor(bytes: u64, turns: Turns) -> ScanFloor {
 }
 
 /// The config of the table `program`'s task holds, which the host sizes to a share: a
-/// reducer's that spills, or a merging finaliser's; `None` for any other task.
+/// reducer's, or a merging finaliser's; `None` for any other task.
 fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Config>, WcolError> {
     match program {
-        TaskProgram::Reducer(reducer) if reducer.spill.is_some() => {
+        TaskProgram::Reducer(reducer) => {
             reduce::config(reducer, BUDGET_SHARE, frame_bytes(slots.output))
                 .map(Some)
                 .map_err(WcolError::from)
@@ -194,7 +194,7 @@ fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Co
             }
             finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => Ok(None),
         },
-        TaskProgram::Reducer(_) | TaskProgram::Scan(_) | TaskProgram::Join(_) => Ok(None),
+        TaskProgram::Scan(_) | TaskProgram::Join(_) => Ok(None),
     }
 }
 
@@ -203,9 +203,7 @@ fn with_target(program: &TaskProgram, target: u64) -> TaskProgram {
     match program {
         TaskProgram::Reducer(reducer) => {
             TaskProgram::Reducer(reduce::program::HashReducerProgram {
-                spill: reducer
-                    .spill
-                    .map(|(_, partition)| (SpillTarget::Bytes(target), partition)),
+                spill: (SpillTarget::Bytes(target), reducer.spill.1),
                 ..reducer.clone()
             })
         }

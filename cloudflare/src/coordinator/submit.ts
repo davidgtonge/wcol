@@ -7,8 +7,7 @@
 import { chooseReducers, type ReducerChoice } from "./reducer-choice.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { jobSources, type JobSources } from "../../../src/runtime/coordinator/plan-dispatch.ts";
-import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/stage-timeline.ts";
-import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
+import type { StageSpan } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import { sinkTaskIds, sinksToReplay } from "../../../src/runtime/coordinator/job-replay.ts";
 import { classOf, messageOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
@@ -20,7 +19,6 @@ import {
   graphOf,
   loadDescriptor,
   loadPrepared,
-  outputBucket,
   pinSources,
   pinsMatch,
   planPinned,
@@ -35,6 +33,7 @@ import { beginPublication, completeIfPublished, finishPublication, publicationOf
 import { type Committed, finishPrepared, readResult, resultFields, SUPERSEDED } from "./finish.ts";
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
+import { type AttemptTiming, readAttemptTiming } from "./attempt-timing.ts";
 import { type GraphRun, runPrepared } from "./run.ts";
 import type { GraphJobContext } from "./context.ts";
 import {
@@ -79,7 +78,7 @@ async function claimAttempt(ctx: GraphJobContext, jobId: string, attempt: number
     if (jobHasEnded(current) || current.executionAttempt !== attempt - 1 || current.publishing !== undefined) return false;
     const now = Date.now();
     await txn.put(jobKey(jobId), { ...current, executionAttempt: attempt, state: "running", leaseUntil: now + LEASE_MS, updatedAt: now } satisfies OpenJob);
-    await txn.setAlarm?.(now + ALARM_MS);
+    await txn.setAlarm(now + ALARM_MS);
     return true;
   });
 }
@@ -133,7 +132,7 @@ async function storedJob(ctx: GraphJobContext): Promise<GraphJobRecord | undefin
 async function durableOutputs(ctx: GraphJobContext, job: OpenJob): Promise<Map<number, CommittedObject[]>> {
   const byTask = new Map<number, CommittedObject[]>();
   if (!job.durableOutputs) return byTask;
-  const list = await outputBucket(ctx.env).get(outputsKey(job.jobId, job.durableOutputs.attempt));
+  const list = await ctx.env.OUTPUT.get(outputsKey(job.jobId, job.durableOutputs.attempt));
   for (const object of list?.body ? committedObjects(await list.text()) : []) {
     const objects = byTask.get(object.taskId);
     if (objects) objects.push(object);
@@ -148,7 +147,7 @@ async function verifiedOutputs(bucket: R2OutputBucket, outputs: ReadonlyMap<numb
   const limit = createLimiter(16);
   const present = (object: CommittedObject) =>
     limit(async () => {
-      const found = bucket.head ? await bucket.head(object.objectKey) : await bucket.get(object.objectKey, { range: { suffix: 1 } });
+      const found = await bucket.head(object.objectKey);
       return found != null && (found.size == null || found.size === object.bytes);
     });
   const verified = new Map<number, CommittedObject[]>();
@@ -257,35 +256,6 @@ async function recoveryFailed(ctx: GraphJobContext, jobId: string, attempt: numb
 }
 
 // --- submission --------------------------------------------------------------------------------
-
-/**
- * What a job's status reports of `timing.json`: schedule counters and a per-stage summary, of
- * the attempt that wrote the file last. Each attempt writes it after it ends, so `timingAttempt`
- * is an earlier attempt than the job's until that one's lands: a failed one's, after a retry.
- */
-type AttemptTiming = {
-  timingAttempt: number;
-  schedule?: { openedEdges?: number };
-  stages?: StageSummary[];
-  usage?: AttemptUsage;
-};
-
-async function readAttemptTiming(ctx: GraphJobContext, jobId: string): Promise<AttemptTiming | undefined> {
-  const object = await ctx.env.OUTPUT?.get(`_jobs/${jobId}/timing.json`);
-  if (!object || object.body === null) return undefined;
-  try {
-    const { attempt, schedule, stages, usage } = JSON.parse(await object.text()) as Omit<AttemptTiming, "timingAttempt"> & { attempt?: unknown };
-    if (typeof attempt !== "number") return undefined;
-    return {
-      timingAttempt: attempt,
-      ...(schedule ? { schedule: { openedEdges: schedule.openedEdges } } : {}),
-      ...(stages ? { stages } : {}),
-      ...(usage ? { usage } : {}),
-    };
-  } catch {
-    return undefined;
-  }
-}
 
 /**
  * Plan the job and decide where its reducers run, reading each footer once. `auto` plans
@@ -406,7 +376,7 @@ async function insertJob(ctx: GraphJobContext, record: GraphJobRecord, claim: { 
     if (named != null) return { by: "job id", jobId, fingerprint: requireJobRecord(named).requestFingerprint };
     await txn.put(jobKey(jobId), record);
     if (key) await txn.put(idempotencyKey(key), { jobId, fingerprint } satisfies IdempotencyRow);
-    await txn.setAlarm?.(record.createdAt + ALARM_MS);
+    await txn.setAlarm(record.createdAt + ALARM_MS);
     return undefined;
   });
 }
@@ -426,7 +396,7 @@ async function admitJob(ctx: GraphJobContext, request: JobRequest): Promise<Admi
     const keyed = key ? readIdempotencyRow(await ctx.store.get(idempotencyKey(key))) : undefined;
     if (keyed) return repeatOf({ by: "idempotency key", ...keyed }, fingerprint);
     const { prepared, reducers, planSpan } = await planSubmission(ctx, request, sources);
-    if (prepared.plan.kind === "model" && (await ctx.env.OUTPUT?.get(modelKey(prepared.plan.name)))) {
+    if (prepared.plan.kind === "model" && (await ctx.env.OUTPUT.get(modelKey(prepared.plan.name)))) {
       return { kind: "conflict", error: `model ${prepared.plan.name} already exists` };
     }
     if (unpinned(prepared.descriptor) && !allowUnpinned(prepared.plan, ctx.settings)) {

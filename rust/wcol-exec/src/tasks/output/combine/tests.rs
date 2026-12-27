@@ -797,7 +797,10 @@ fn equal_dictionary_values_share_a_group() {
     // (1,10,0), (2,20,1), (1,10,0), (1,10,0) by entry 2, (2,20,1), (1,10,0), (1,10,0) by
     // entry 2, (2,20,1): every row's ids differ from the row's before.
     assert_eq!(keyed.n_keys, 8);
-    keyed.look_up(&mut combiner).unwrap();
+    let Taking::Local(mut local) = combiner.taking() else {
+        panic!("a combiner that forwards from open");
+    };
+    keyed.look_up(&mut local).unwrap();
     let groups: Vec<u32> = (0..8).map(|r| keyed.ids[keyed.refs[r] as usize]).collect();
     let (a, b) = (groups[0], groups[1]);
     assert_ne!(a, b);
@@ -960,12 +963,15 @@ fn run(
             assert!(output
                 .take_words(batch, selection.words(), selection.selected_count())
                 .is_err());
+            assert!(output.end().is_err(), "rows of the batch are left");
             output.resume(batch).unwrap();
             takes += 1;
             drain(output, Some(batch));
         }
     }
-    output.end();
+    output.end().unwrap();
+    let late = output.take_words(batch, selection.words(), selection.selected_count());
+    assert!(late.is_err(), "the last batch has gone");
     drain(output, None);
     // Then each port's End frame, in port order.
     let mut ended = Vec::new();
@@ -1546,7 +1552,7 @@ fn two_keyless_partials_merge_to_the_full_fold() {
             2,
         )
         .unwrap();
-    output.end();
+    output.end().unwrap();
     let mut frames = Vec::new();
     let mut slot = vec![0; SLOT];
     while let Some(port) = output.combiner.next_partition() {
@@ -1608,7 +1614,7 @@ fn run_tiny(
             drain(output, Some(batch));
         }
     }
-    output.end();
+    output.end().unwrap();
     drain(output, None);
     (frames, takes)
 }

@@ -20,7 +20,7 @@ use super::program::{ScanOutput, ScanProgram};
 use super::source::Next;
 use super::timings::{since, tick, Timings};
 pub use crate::tasks::output::Written;
-use crate::tasks::output::{combine, with_computed, OpenError, Output, Sizes};
+use crate::tasks::output::{combine, compute_and_filter, with_computed, OpenError, Output, Sizes};
 use crate::tasks::reduce::Unsupported;
 use crate::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
 use crate::transport::spill::Grant;
@@ -150,7 +150,10 @@ fn bounded_column(program: &ScanProgram, planned: &[u32]) -> Option<u32> {
 }
 
 /// The columns `program` computes besides its row ids, if any.
-fn open_computing(program: &ScanProgram) -> Result<Option<Box<Computing>>, ScanTaskError> {
+fn open_computing(
+    program: &ScanProgram,
+    late: &[Predicate],
+) -> Result<Option<Box<Computing>>, ScanTaskError> {
     let after = computed_after_filter(program);
     if after.is_empty() {
         return Ok(None);
@@ -158,8 +161,8 @@ fn open_computing(program: &ScanProgram) -> Result<Option<Box<Computing>>, ScanT
     let (columns, row_id) = (program.source.input.columns(), program.row_id());
     let read = |id: u32| columns.contains(&id) || row_id == Some(id);
     let limits = computed_limits(program);
-    let computing =
-        Computing::open(&after, &program.catalog, read, limits).map_err(ScanTaskError::open)?;
+    let computing = Computing::staged(&after, &[late], &program.catalog, read, limits)
+        .map_err(ScanTaskError::open)?;
     Ok(Some(Box::new(computing)))
 }
 
@@ -270,10 +273,11 @@ impl ScanTask {
             bounded_column(program, planned),
         )
         .map_err(ScanTaskError::output)?;
-        let computing = open_computing(program)?;
         let remaining = fuse(program, planned, &mut source)?;
-        let [filter, late] = early_and_late(program, remaining)
-            .map(|predicates| residual_filter(&predicates, catalog, batch_rows));
+        let predicates = early_and_late(program, remaining);
+        let computing = open_computing(program, &predicates[1])?;
+        let [filter, late] =
+            predicates.map(|predicates| residual_filter(&predicates, catalog, batch_rows));
         let (filter, late) = (filter?, late?);
         Ok(Self {
             source,
@@ -575,9 +579,9 @@ fn early_and_late(program: &ScanProgram, remaining: Vec<Predicate>) -> [Vec<Pred
 }
 
 /// `batch`'s rows that the filters keep, to `output`: the residual filter's, then the late
-/// one's of the columns computed for them. A row output's time counts as build; a combine
-/// counts its own. Fused bits are borrowed from the scanner; a filter marks the AND of the
-/// rows before it and its predicates in its own mask.
+/// one's of the columns it tests, computed for them, with the other columns computed for its. A
+/// row output's time counts as build; a combine counts its own. Fused bits are borrowed from the
+/// scanner; a filter marks the AND of the rows before it and its predicates in its own mask.
 fn take(
     batch: &WcolBatch<'_>,
     fused_words: Option<&[u32]>,
@@ -597,18 +601,9 @@ fn take(
     };
     timings.filter += since(started);
     let started = tick();
-    if let Some(computing) = computing.as_mut() {
-        computing
-            .fill(batch, selected)
-            .map_err(ScanTaskError::scan)?;
-    }
-    let taken = with_computed(batch, computing, |batch| {
-        let selected = match late {
-            None => selected,
-            Some(late) => Some(late.select(batch, selected)?),
-        };
-        output.take(batch, selected)
-    });
+    let taken = compute_and_filter(batch, computing, 0, late, selected)
+        .and_then(|selected| compute_and_filter(batch, computing, 1, None, selected))
+        .and_then(|selected| with_computed(batch, computing, |batch| output.take(batch, selected)));
     timings.build += since(started);
     taken.map_err(ScanTaskError::scan)
 }

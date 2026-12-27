@@ -16,7 +16,6 @@ use crate::program::error::{unknown, Malformed};
 const ROW_ID: u8 = 0;
 const CONSTANT: u8 = 1;
 const ARITH: u8 = 2;
-const TRUNC_MINUTE: u8 = 3;
 const MINUTE_OF_HOUR: u8 = 4;
 const BYTE_LENGTH: u8 = 5;
 const CASE: u8 = 6;
@@ -191,10 +190,6 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             encode_cmp(op, out);
             push_var(out, u64::from(left));
             push_var(out, u64::from(right));
-        }
-        &ColumnExpr::TruncMinute { seconds } => {
-            out.push(TRUNC_MINUTE);
-            push_var(out, u64::from(seconds));
         }
         &ColumnExpr::MinuteOfHour { seconds } => {
             out.push(MINUTE_OF_HOUR);
@@ -371,9 +366,6 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
             op: decode_cmp(cur)?,
             left: cur.var_u32()?,
             right: cur.var_u32()?,
-        },
-        TRUNC_MINUTE => ColumnExpr::TruncMinute {
-            seconds: cur.var_u32()?,
         },
         MINUTE_OF_HOUR => ColumnExpr::MinuteOfHour {
             seconds: cur.var_u32()?,

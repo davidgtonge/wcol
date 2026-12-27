@@ -1,5 +1,6 @@
 //! Syntax tree of the hand-written SQL subset.
 
+use super::Function;
 use super::NumberKind;
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -375,7 +376,10 @@ pub enum Expr<'a> {
 
     /// Function call: name(args...), e.g. length(URL), DATE_TRUNC('minute', EventTime)
     Call {
+        /// As written, which names its column.
         name: Ident<'a>,
+        /// The one of that name, if WCOL knows one.
+        function: Option<Function>,
         args: Vec<Expr<'a>>,
     },
 
@@ -454,6 +458,57 @@ pub enum Expr<'a> {
     Window(Box<Window<'a>>),
 }
 
+/// The expressions the parser, the rewrites and planning make.
+impl<'a> Expr<'a> {
+    pub(super) fn binary(op: BinOp, left: Self, right: Self) -> Self {
+        let (left, right) = (Box::new(left), Box::new(right));
+        Self::Binary { op, left, right }
+    }
+
+    pub(super) fn compare(op: CmpOp, left: Self, right: Self) -> Self {
+        let (left, right) = (Box::new(left), Box::new(right));
+        Self::Compare { op, left, right }
+    }
+
+    /// `func(arg)`, of all its values.
+    pub(super) fn aggregate(func: AggFn, arg: Self) -> Self {
+        Self::Agg {
+            func,
+            distinct: false,
+            arg: Box::new(arg),
+        }
+    }
+
+    pub(super) fn call(name: &'a str, args: impl Into<Vec<Self>>) -> Self {
+        Self::Call {
+            name: Ident(name),
+            function: Function::named(name),
+            args: args.into(),
+        }
+    }
+
+    pub(super) fn cast(expr: Self, to: &'a str) -> Self {
+        Self::Cast {
+            expr: Box::new(expr),
+            to: Ident(to),
+        }
+    }
+
+    pub(super) fn is_null(expr: Self) -> Self {
+        Self::IsNull {
+            left: Box::new(expr),
+            negated: false,
+        }
+    }
+
+    pub(super) fn not_null(expr: Self) -> Self {
+        Self::IsNull {
+            left: Box::new(expr),
+            negated: true,
+        }
+    }
+}
+
 /// `function OVER ([PARTITION BY ...] [ORDER BY ...] [frame])`: `function` a call, such as
 /// `row_number()`, or an aggregate.
 #[derive(Debug, Clone, PartialEq)]
@@ -470,12 +525,36 @@ pub struct Window<'a> {
     pub alias: Option<Expr<'a>>,
 }
 
+impl<'a> Window<'a> {
+    /// `function OVER (PARTITION BY partition ORDER BY order)`.
+    pub(super) fn new(
+        function: Expr<'a>,
+        partition: Vec<Expr<'a>>,
+        order: Vec<OrderItem<'a>>,
+    ) -> Self {
+        Self {
+            function,
+            partition,
+            order,
+            frame: None,
+            at_most: None,
+            alias: None,
+        }
+    }
+}
+
 /// `ROWS` or `RANGE` `BETWEEN start AND end`; `start` alone ends at the current row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFrame {
-    pub rows: bool,
+    pub unit: FrameUnit,
     pub start: FrameBound,
     pub end: FrameBound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameUnit {
+    Rows,
+    Range,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,6 +576,16 @@ pub struct Subquery<'a> {
     pub query: Box<Written<'a>>,
 }
 
+impl<'a> Subquery<'a> {
+    /// One a rewrite makes, without a number until [`super::unnest()`] gives every query one.
+    pub(super) fn made(query: Written<'a>) -> Self {
+        Self {
+            id: 0,
+            query: Box::new(query),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggFn {
     Count,
@@ -507,6 +596,24 @@ pub enum AggFn {
     ApproxDistinct,
     Spread(Spread),
     Quantile(Quantile),
+}
+
+impl AggFn {
+    /// The one a call of `name` is, if any but a quantile, which takes other arguments.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        const ALL: [(&str, AggFn); 6] = [
+            ("count", AggFn::Count),
+            ("sum", AggFn::Sum),
+            ("avg", AggFn::Avg),
+            ("min", AggFn::Min),
+            ("max", AggFn::Max),
+            ("approx_count_distinct", AggFn::ApproxDistinct),
+        ];
+        (ALL.into_iter())
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .map(|(_, func)| func)
+            .or_else(|| Spread::named(name).map(Self::Spread))
+    }
 }
 
 /// An aggregate of how far numbers lie from their mean, or pairs of numbers from both means,
@@ -535,8 +642,7 @@ pub enum Over {
 }
 
 impl Spread {
-    /// The one a call of `name` is, if any.
-    pub(super) fn named(name: &str) -> Option<Self> {
+    fn named(name: &str) -> Option<Self> {
         use {Over::*, SpreadOf::*};
         const ALL: [(&str, SpreadOf); 9] = [
             ("stddev", Deviation(Sample)),

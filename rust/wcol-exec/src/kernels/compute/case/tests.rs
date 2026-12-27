@@ -268,7 +268,14 @@ fn text_of_dictionaries_stays_a_dictionary() {
     };
     assert_eq!(
         (*id, &rows[..]),
-        ((4, 6, 4), &[s("c"), s("none"), None, s("bb")][..])
+        (
+            DictionaryId {
+                scope: 4,
+                column: 6,
+                entries: 4
+            },
+            &[s("c"), s("none"), None, s("bb")][..]
+        )
     );
     assert_eq!(got[1][0].1, *at, "kept while its dictionaries last");
     let [(id, _, rows)] = &got[2][..] else {
@@ -276,7 +283,14 @@ fn text_of_dictionaries_stays_a_dictionary() {
     };
     assert_eq!(
         (*id, &rows[..]),
-        ((5, 6, 4), &[s("z"), s("none"), None, s("y")][..])
+        (
+            DictionaryId {
+                scope: 5,
+                column: 6,
+                entries: 4
+            },
+            &[s("z"), s("none"), None, s("y")][..]
+        )
     );
 }
 
@@ -297,7 +311,7 @@ fn text_of_nulls_alone_is_under_each_batchs_scope() {
         };
         computing.fill(&batch, None).unwrap();
         let held = computing.with(&batch, |lent| match lent.columns[0] {
-            WcolColumn::DictId { dictionary, .. } => Ok(dictionary.id().0),
+            WcolColumn::DictId { dictionary, .. } => Ok(dictionary.id().scope),
             other => panic!("{other:?}"),
         });
         assert_eq!(held.unwrap(), scope);

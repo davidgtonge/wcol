@@ -44,6 +44,9 @@ function reducerFailure(answer: string): WcolError | undefined {
 
 type Step = AttemptGraph["step"];
 
+/** What a reducer's container runs on, and how long it took to answer, from `start`. */
+type Placed = { readonly instance: ContainerInstance; readonly readyMs: number };
+
 /**
  * What a container reducer object is doing. One container at a time, for one graph of its
  * attempt (`step`):
@@ -54,16 +57,24 @@ type Step = AttemptGraph["step"];
 export type Reducer =
   /** Nothing was prepared here yet. */
   | { readonly kind: "idle" }
-  /** `step`'s container is coming up. */
-  | { readonly kind: "starting"; readonly step: Step }
+  /** `step`'s container is coming up, for the task at plan slot `slot`. */
+  | { readonly kind: "starting"; readonly step: Step; readonly slot: number }
   /**
    * `step`'s reducer takes its edges and sends its output. `taken`: the inputs given an edge or
    * marked absent; a finished scan that sent none is marked absent. `stopBeating` stops its
    * heartbeat (`beatWhileRunning`).
    */
-  | { readonly kind: "running"; readonly step: Step; readonly inputs: number; readonly taken: Set<number>; readonly stopBeating: () => void }
+  | {
+      readonly kind: "running";
+      readonly step: Step;
+      readonly slot: number;
+      readonly placed: Placed;
+      readonly inputs: number;
+      readonly taken: Set<number>;
+      readonly stopBeating: () => void;
+    }
   /** `step`'s reader has had its output, and its container is stopped. */
-  | { readonly kind: "done"; readonly step: Step }
+  | { readonly kind: "done"; readonly step: Step; readonly placed: Placed }
   /** The attempt ended here, for `cause`: aborted, failed, or past its deadline. Nothing starts again. */
   | { readonly kind: "ended"; readonly cause: unknown };
 
@@ -76,11 +87,11 @@ const graphName = (step: Step): string => (step === undefined ? "the last graph"
 const runsBefore = (step: Step, other: Step): boolean => (step ?? Infinity) < (other ?? Infinity);
 
 /** `reducer` as `step`'s prepare begins. Only an object with no container to run takes one. Pure. */
-export function startStep(reducer: Reducer, step: Step): Starting {
+export function startStep(reducer: Reducer, { step, slot }: Pick<PrepareTaskParams, "step" | "slot">): Starting {
   switch (reducer.kind) {
     case "idle":
     case "done":
-      return { kind: "starting", step };
+      return { kind: "starting", step, slot };
     case "starting":
     case "running":
       throw new WcolError("retryable", `container reducer is busy with ${graphName(reducer.step)}; asked to prepare ${graphName(step)}`);
@@ -111,6 +122,12 @@ export function reducerOf(reducer: Reducer, step: Step): Running | "wait" | "ove
   }
 }
 
+/** Where the reducer that runs here, or last had its output read, is. Pure. */
+export function placedOf(reducer: Reducer): Placed {
+  if (reducer.kind === "running" || reducer.kind === "done") return reducer.placed;
+  throw new WcolError("retryable", `container reducer is ${reducer.kind}: it has no container to place`);
+}
+
 export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerNode {
   /** Every change of it goes through `become`. */
   private reducer: Reducer = { kind: "idle" };
@@ -118,10 +135,6 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
   private changed = deferred();
   /** This attempt's first failure here, for the abort that follows it. */
   private failure: ErrorReceipt | undefined;
-  private slot = -1;
-  private instance: ContainerInstance = DEFAULT_CONTAINER_INSTANCE;
-  /** How long the container took to answer, from `start`. */
-  private readyMs = 0;
 
   private become(next: Reducer): void {
     this.reducer = next;
@@ -140,13 +153,14 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
   }
 
   async prepareTask(params: PrepareTaskParams): Promise<PrepareTaskHandle> {
-    const starting = startStep(this.reducer, params.step);
+    const { step, slot, inputs } = params;
+    const starting = startStep(this.reducer, params);
     this.become(starting);
-    this.slot = params.slot;
+    let placed: Placed;
     try {
       await this.ctx.storage.setAlarm(Date.now() + DEADLINE_MS);
-      await this.startContainer(starting, params.containerInstance ?? DEFAULT_CONTAINER_INSTANCE);
-      await this.reducerCall(`/start?inputs=${params.inputs}`, {
+      placed = await this.startContainer(starting, params.containerInstance ?? DEFAULT_CONTAINER_INSTANCE);
+      await this.reducerCall(`/start?inputs=${inputs}`, {
         method: "POST",
         // The program arrived over RPC, so it owns its buffer.
         body: params.program as Uint8Array<ArrayBuffer>,
@@ -159,12 +173,12 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
       await this.stopContainer();
       throw cause;
     }
-    const running: Running = { kind: "running", step: params.step, inputs: params.inputs, taken: new Set(), stopBeating: this.beatWhileRunning(params) };
+    const running: Running = { kind: "running", step, slot, placed, inputs, taken: new Set(), stopBeating: this.beatWhileRunning(params) };
     // The output request is opened before scans are let in, so it is waiting when they send.
     const output = this.output(running);
     const body = params.output.kind === "parquet" ? this.exported(output, params.taskId, params.output) : output;
     this.become(running);
-    return { ready: true, invokedSlots: [params.slot], body };
+    return { ready: true, invokedSlots: [slot], body };
   }
 
   /**
@@ -203,7 +217,9 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
   }
 
   async placement(): Promise<ReducerPlacementFacts> {
-    return { colo: await coloOnce(), runtime: "container", instance: this.instance, readyMs: this.readyMs };
+    // Read before the wait: the reducer may end meanwhile.
+    const placed = placedOf(this.reducer);
+    return { colo: await coloOnce(), runtime: "container", ...placed };
   }
 
   async acceptEdge(params: AcceptEdgeParams): Promise<{ accepted: true }> {
@@ -258,10 +274,13 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
    * graph's is prepared as if the alarm had not fired.
    */
   async alarm(): Promise<void> {
+    const { reducer } = this;
     if (this.ctx.container?.running) {
-      console.warn(JSON.stringify({ event: "container_reducer_deadline", slot: this.slot, ms: DEADLINE_MS }));
+      // No slot is known of a container that an earlier instance of this object left.
+      const slot = reducer.kind === "starting" || reducer.kind === "running" ? reducer.slot : undefined;
+      console.warn(JSON.stringify({ event: "container_reducer_deadline", slot, ms: DEADLINE_MS }));
     }
-    switch (this.reducer.kind) {
+    switch (reducer.kind) {
       // Only a prepare sets the alarm: one that finds nothing prepared is an earlier instance's
       // of this object, whose reducer went with it. The edges that wait here wait for nothing.
       case "idle":
@@ -301,7 +320,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
   }
 
   /** Start a fresh container for `starting`, and wait until the reducer answers on its port. */
-  private async startContainer(starting: Starting, instance: ContainerInstance): Promise<void> {
+  private async startContainer(starting: Starting, instance: ContainerInstance): Promise<Placed> {
     const container = this.container();
     // A container still running here is one this object stops, or an earlier instance's.
     if (container.running) await container.destroy();
@@ -327,9 +346,9 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
       if (Date.now() - startedAt > READY_TIMEOUT_MS) throw new WcolError("retryable", `container reducer not ready after ${READY_TIMEOUT_MS} ms`);
       await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
     }
-    this.instance = instance;
-    this.readyMs = Date.now() - startedAt;
-    console.log(JSON.stringify({ event: "container_reducer_ready", slot: this.slot, instance, ms: this.readyMs }));
+    const readyMs = Date.now() - startedAt;
+    console.log(JSON.stringify({ event: "container_reducer_ready", slot: starting.slot, instance, ms: readyMs }));
+    return { instance, readyMs };
   }
 
   /**
@@ -388,7 +407,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
             }
             const status = await this.reducerCall("/status");
             if (!status.startsWith("ok")) throw reducerFailure(status) ?? new WcolError("retryable", `container reducer: ${status}`);
-            console.log(JSON.stringify({ event: "container_reducer_done", slot: this.slot, status }));
+            console.log(JSON.stringify({ event: "container_reducer_done", slot: running.slot, status }));
             controller.close();
             await this.stop(running);
           } catch (error) {
@@ -431,7 +450,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerN
    * `running`'s output is over: it stops as `next`, its reader having had its output unless told
    * otherwise, and its container with it. Nothing, if it was stopped before.
    */
-  private async stop(running: Running, next: Reducer = { kind: "done", step: running.step }): Promise<void> {
+  private async stop(running: Running, next: Reducer = { kind: "done", step: running.step, placed: running.placed }): Promise<void> {
     if (this.reducer !== running) return;
     running.stopBeating();
     this.become(next);

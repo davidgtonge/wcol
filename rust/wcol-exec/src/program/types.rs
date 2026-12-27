@@ -23,6 +23,29 @@ pub enum AggKind {
     VarSamp,
 }
 
+/// What an aggregate's value is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggValue {
+    /// A whole number, and never NULL.
+    Count,
+    /// A float, or NULL.
+    Float,
+    /// Of its column's type, or NULL.
+    OfColumn,
+}
+
+impl AggKind {
+    pub fn value(self) -> AggValue {
+        match self {
+            Self::CountStar | Self::Count | Self::CountDistinct | Self::ApproxDistinct => {
+                AggValue::Count
+            }
+            Self::Avg | Self::VarPop | Self::VarSamp => AggValue::Float,
+            Self::Sum | Self::Min | Self::Max => AggValue::OfColumn,
+        }
+    }
+}
+
 /// Its name in SQL.
 impl std::fmt::Display for AggKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -464,8 +487,17 @@ pub struct ClaimUnit {
 /// unit's id (`u32`, little endian) for this scan, or [`NO_UNIT`] when none is left.
 pub const CLAIM_SOURCE: u16 = u16::MAX;
 pub const NO_UNIT: u32 = u32::MAX;
-/// A scan's claim tickets, apart from its read tickets.
+/// A scan's claim tickets, and those of its reads, apart from them.
 pub const CLAIM_TICKETS: std::ops::Range<u32> = 0x2000_0000..0x4000_0000;
+pub const READ_TICKETS: std::ops::Range<u32> = 0x6000_0000..0x8000_0000;
+
+/// The ticket of `tickets` after `ticket`: the first again after the last.
+pub(crate) fn ticket_after(ticket: u32, tickets: std::ops::Range<u32>) -> u32 {
+    match ticket + 1 {
+        next if next < tickets.end => next,
+        _ => tickets.start,
+    }
+}
 
 #[cfg(test)]
 mod tests {

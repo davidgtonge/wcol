@@ -20,7 +20,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::run_native::{check_budget, Executor, Order, RangeRead, Source, Threads, IO_PLACES};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
-use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{JobPlan, JsonGraph, PlanRequest, Stage};
 use wcol_plan::plan::physical_plan::WINDOW_BUFFERS;
 use wcol_plan::plan::TableFile;
 
@@ -84,7 +84,7 @@ fn a_limit_without_order_ends_its_producers_cleanly() {
         let sql = format!("{GROUPS}{limit}");
         let request = request(&sql, &footer);
         let job = plan(&request).unwrap();
-        let JobPlan::Json { exec, .. } = &job else {
+        let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = &job else {
             panic!("{sql}: expected a JSON job");
         };
         let budget = check_budget(exec, threads(), u64::MAX).unwrap() + (64 << 20);

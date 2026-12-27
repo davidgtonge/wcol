@@ -356,10 +356,7 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
     });
     let filter = Expr::InQuery {
         left: Box::new(key),
-        query: Subquery {
-            id: 0,
-            query: Box::new(keys),
-        },
+        query: Subquery::made(keys),
         negated: false,
     };
     let others = query.where_.take().map_or_else(Vec::new, conjuncts);

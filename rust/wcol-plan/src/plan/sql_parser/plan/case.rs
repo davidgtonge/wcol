@@ -114,7 +114,7 @@ pub(super) fn null_if<'a>(value: &Expr<'a>, other: &Expr<'a>) -> Expr<'a> {
     };
     let when = match expr_to_literal(other) {
         Some(_) => differs,
-        None => Expr::Or(Box::new(differs), Box::new(is_null(other, false))),
+        None => Expr::Or(Box::new(differs), Box::new(Expr::is_null(other.clone()))),
     };
     Expr::Case {
         branches: vec![(when, value.clone())],
@@ -127,17 +127,10 @@ pub(super) fn null_if<'a>(value: &Expr<'a>, other: &Expr<'a>) -> Expr<'a> {
 pub(super) fn coalesce<'a>(values: &[Expr<'a>], last: &Expr<'a>) -> Expr<'a> {
     let branches = values
         .iter()
-        .map(|value| (is_null(value, true), value.clone()));
+        .map(|value| (Expr::not_null(value.clone()), value.clone()));
     let otherwise = Some(Box::new(last.clone()));
     Expr::Case {
         branches: branches.collect(),
         otherwise,
-    }
-}
-
-pub(super) fn is_null<'a>(value: &Expr<'a>, negated: bool) -> Expr<'a> {
-    Expr::IsNull {
-        left: Box::new(value.clone()),
-        negated,
     }
 }

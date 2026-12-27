@@ -69,7 +69,7 @@ export type ResidentKMeansReleaseParams = {
 
 export type RunParquetShardParams = TaskParams & {
   objectKey: string;
-  /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
+  /** The bucket it writes to, as the coordinator names it (`sinkTarget`): `output`, or that of a table appended to. */
   outputBucket: string;
   /** The plan's output layout: `hive` splits the task's rows by `partitionBy` values. */
   layout: OutputLayout;
@@ -107,7 +107,7 @@ export type PreparedOutput =
   | {
       kind: "parquet";
       objectKey: string;
-      /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
+      /** The bucket it writes to, as the coordinator names it (`sinkTarget`): `output`, or that of a table appended to. */
       outputBucket: string;
       layout: OutputLayout;
       exportProgram?: Uint8Array;
@@ -167,7 +167,7 @@ export type GraphTaskEnv = R2Env & {
   WCOL_NODE: DurableObjectNamespace;
   /** Container-backed hash reducers (`reducer-container.ts`), for jobs that ask for them. */
   WCOL_REDUCER_CONTAINER?: DurableObjectNamespace;
-  WCOL_COORDINATOR?: DurableObjectNamespace;
+  WCOL_COORDINATOR: DurableObjectNamespace;
   WCOL_DISPATCH_TRACE?: string;
   /** Maximum peak bytes for resident feature storage; default 40 MiB. */
   WCOL_RESIDENT_MEMORY_BYTES?: string;

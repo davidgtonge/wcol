@@ -6,6 +6,7 @@
 
 use std::fs::File;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::page_copy::{program::CopiedChunk, CopiedFooter};
@@ -58,11 +59,12 @@ pub(super) fn join(
         return Err("the first part's pages do not lie together".into());
     }
     let end = runs.last().map_or(PAGES_START, |run| run.to + run.len);
-    let pieces = (runs.into_iter().filter(|run| run.input > 0)).flat_map(pieces);
-    let pieces = Mutex::new(pieces);
+    let copied = || runs.iter().filter(|run| run.input > 0);
+    let to_copy: u64 = copied().map(piece_count).sum();
+    let pieces = Mutex::new(copied().flat_map(pieces));
     let workers = match executor {
         Executor::Single(_) => 1,
-        Executor::Threads(threads) => threads.workers.max(1),
+        Executor::Threads(threads) => threads.workers as u64,
     };
     let next = || pieces.lock().unwrap_or_else(PoisonError::into_inner).next();
     let copy = || {
@@ -74,9 +76,13 @@ pub(super) fn join(
         }
         std::io::Result::Ok(())
     };
-    let copied = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..workers).map(|_| scope.spawn(copy)).collect();
-        let mut ends = workers.into_iter().map(|worker| worker.join());
+    let copied = thread::scope(|scope| {
+        // Beside this thread, no more than have a piece each.
+        let others = (1..workers.min(to_copy))
+            .map(|_| thread::Builder::new().spawn_scoped(scope, copy))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        copy()?;
+        let mut ends = others.into_iter().map(|other| other.join());
         ends.try_for_each(|end| end.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
     });
     let written = copied.and_then(|()| {
@@ -146,9 +152,15 @@ impl Joined {
     }
 }
 
+/// How many [`pieces`] `run` is cut into.
+fn piece_count(run: &Run) -> u64 {
+    run.len.div_ceil(COPY_BYTES)
+}
+
 /// `run` cut into pieces of at most [`COPY_BYTES`].
-fn pieces(run: Run) -> impl Iterator<Item = Run> {
-    (0..run.len.div_ceil(COPY_BYTES)).map(move |piece| {
+fn pieces(run: &Run) -> impl Iterator<Item = Run> {
+    let run = *run;
+    (0..piece_count(&run)).map(move |piece| {
         let at = piece * COPY_BYTES;
         Run {
             from: run.from + at,
@@ -161,16 +173,83 @@ fn pieces(run: Run) -> impl Iterator<Item = Run> {
 
 #[cfg(test)]
 mod tests {
+    use wcol_host::file_at::temp_file;
+    use wcol_host::run_native::{run_native, Order, Source, Threads};
+    use wcol_plan::plan::job::PlannerHints;
+    use wcol_plan::plan::job_plan::{JobPlan, ParquetGraph, PlanRequest};
+    use wcol_plan::plan::TableFile;
+
+    use super::super::{parquet_job, Options, Target, BATCH_ROWS};
     use super::*;
-    use wcol_host::run_native::Order;
+    use crate::native_job::{plan, NativeTable};
+
+    fn open() -> File {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/ranges/duckdb_ranges.parquet"
+        );
+        File::open(path).unwrap()
+    }
+
+    /// A Parquet file as a part is, one that WCOL wrote: a new one at each call.
+    fn part() -> File {
+        let job = parquet_job(
+            &[NativeTable::one("t")],
+            "SELECT n, s FROM t",
+            &Target::File("part.parquet".into()),
+            &Options::default(),
+            PlannerHints::native(None),
+        );
+        let source = open();
+        let request = PlanRequest {
+            max_nodes: 1,
+            batch_rows: BATCH_ROWS,
+            job,
+            files: vec![TableFile::Parquet(footer(&source).unwrap())],
+            iceberg: Vec::new(),
+            append: None,
+            min_bytes_per_node: None,
+            hash_reducers: None,
+        };
+        let JobPlan::Parquet(_, ParquetGraph { exec, .. }) = plan(&request).unwrap() else {
+            panic!("not an export");
+        };
+        let part = temp_file().unwrap();
+        let to = |_| part.try_clone().unwrap();
+        run_native(&exec, &[Source::File(&source)], Order::Tiers, u64::MAX, to).unwrap();
+        part
+    }
+
+    /// Run in a process of its own by the test below, where no thread can start.
+    #[test]
+    #[ignore = "where threads start, as they do here, it fails"]
+    fn a_join_without_threads() {
+        let joined =
+            |parts: &[File]| join(&part(), parts, Executor::Threads(Threads::new(8)), None);
+        // One piece, which takes no thread but this.
+        assert_eq!(joined(&[part()]), Ok(()));
+        let why = joined(&[part(), part()]).unwrap_err();
+        assert_eq!(why.class(), ErrorClass::Retryable);
+        let said = why.as_str();
+        assert!(said.starts_with("joining the export's parts: "), "{said}");
+    }
+
+    /// The OS gives no thread a stack of 2^60 bytes, which is one it refuses to start.
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_that_does_not_start_fails_the_join() {
+        let test = "export::join::tests::a_join_without_threads";
+        let mut tests = std::process::Command::new(std::env::current_exe().unwrap());
+        tests.args([test, "--exact", "--ignored", "--test-threads=1"]);
+        let ran = tests.env("RUST_MIN_STACK", (1u64 << 60).to_string());
+        let ran = ran.output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+    }
 
     #[test]
     fn a_join_past_its_budget_is_refused() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/flat.parquet"
-        );
-        let open = || File::open(path).unwrap();
         let executor = Executor::Single(Order::Tiers);
         let refused = join(&open(), &[open()], executor, Some(1)).unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused);
@@ -185,7 +264,9 @@ mod tests {
             to: 100,
             len: 2 * COPY_BYTES + 5,
         };
-        let cut: Vec<_> = pieces(run).map(|run| (run.from, run.to, run.len)).collect();
+        let cut: Vec<_> = pieces(&run)
+            .map(|run| (run.from, run.to, run.len))
+            .collect();
         assert_eq!(
             cut,
             [

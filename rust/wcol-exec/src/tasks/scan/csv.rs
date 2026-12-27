@@ -23,6 +23,7 @@ use super::claims::{more, Claims, More};
 use super::program::csv::{batch_bytes, CsvInput, Dialect, Split, ROW_BYTES, WINDOW_BYTES};
 use super::program::ScanProgram;
 use super::source::{Lent, Next};
+use crate::program::types::{ticket_after, READ_TICKETS};
 use lines::{find_rows, Malformed, Spans, QUOTE};
 use values::{Kind, Mistyped, Values};
 
@@ -31,11 +32,6 @@ const WINDOWS: usize = 2;
 
 /// A window's buffer, with room after its bytes for the rest of the row it ends in.
 const BUFFER_BYTES: usize = WINDOW_BYTES + ROW_BYTES;
-
-/// The first of a scan's read tickets, apart from claim tickets, and how many there are: more
-/// than its windows, so no two in flight share one.
-const READ_TICKETS: u32 = 0x6000_0000;
-const TICKETS: u32 = 1 << 16;
 
 /// The bytes first copied from the next window to finish a row.
 const FINISH_BYTES: usize = 4 << 10;
@@ -153,7 +149,7 @@ impl CsvScan {
             free: (0..WINDOWS)
                 .map(|_| vec![0; BUFFER_BYTES].into_boxed_slice())
                 .collect(),
-            next_ticket: 0,
+            next_ticket: READ_TICKETS.start,
             batch: BatchRoom {
                 most,
                 rows: 0,
@@ -186,7 +182,9 @@ impl CsvScan {
             return Ok(next);
         }
         match self.windows.front().map(|front| &front.bytes) {
-            None if more(self.claims.as_ref()) == More::Claiming => return Ok(Next::Claiming),
+            None if matches!(more(self.claims.as_ref()), More::Claiming(_)) => {
+                return Ok(Next::Claiming)
+            }
             None => return Ok(Next::Done),
             Some(Bytes::Landed(Landed { spent: false, .. })) => {}
             // Spent, it waits for the next, which its last row goes on in.
@@ -251,14 +249,14 @@ impl CsvScan {
         });
         let Some((split, start)) = next else {
             let claims = self.claims.as_mut()?;
-            return (more(Some(claims)) == More::Claimable).then(|| claims.ask());
+            return (claims.more == More::Claimable).then(|| claims.ask());
         };
         let end = self.splits[split].end;
         let len = (end - start).min(WINDOW_BYTES as u64);
         let last = start + len == end;
         self.reading = (!last).then_some((split, start + len));
-        let ticket = READ_TICKETS + self.next_ticket;
-        self.next_ticket = (self.next_ticket + 1) % TICKETS;
+        let ticket = self.next_ticket;
+        self.next_ticket = ticket_after(ticket, READ_TICKETS);
         self.windows.push_back(Window {
             source: self.source,
             ticket,

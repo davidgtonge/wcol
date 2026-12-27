@@ -68,7 +68,7 @@ fn over_parses_partition_order_and_frame() {
     assert_eq!(window.partition.len(), 2);
     assert!(window.order[0].desc);
     let frame = window.frame.unwrap();
-    assert!(frame.rows);
+    assert_eq!(frame.unit, FrameUnit::Rows);
     assert_eq!(
         (frame.start, frame.end),
         (FrameBound::Preceding(6), FrameBound::UnboundedFollowing)
@@ -81,9 +81,9 @@ fn over_parses_partition_order_and_frame() {
     };
     let frame = window.frame.unwrap();
     assert_eq!(
-        (frame.rows, frame.start, frame.end),
+        (frame.unit, frame.start, frame.end),
         (
-            false,
+            FrameUnit::Range,
             FrameBound::UnboundedPreceding,
             FrameBound::CurrentRow
         )

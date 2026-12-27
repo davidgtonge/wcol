@@ -5,14 +5,15 @@
 #![warn(clippy::unwrap_used)]
 
 mod filter;
+mod pushdown;
 
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader};
-use arrow_cast::cast;
+use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchOptions};
+use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion_catalog::{Session, TableProvider};
@@ -28,6 +29,9 @@ use wcol::query::{Limits, Query, Tables};
 use wcol::Threads;
 use wcol_data::error::WcolError;
 
+pub use pushdown::optimizer_rules;
+use pushdown::Select;
+
 /// The answer of a WCOL query as a table. It is worked out anew by each scan, which asks WCOL for
 /// no more than the columns, the rows and, as far as WCOL has them, the filters that DataFusion
 /// wants of it.
@@ -35,6 +39,8 @@ use wcol_data::error::WcolError;
 pub struct WcolTable {
     asked: Asked,
     schema: SchemaRef,
+    /// Of a part of a plan that a rule has WCOL do: what it asks, for any of its columns.
+    pushed: Option<Arc<Select>>,
 }
 
 /// A query to ask WCOL, and what it may take of the machine.
@@ -81,8 +87,7 @@ impl WcolTable {
             sql: format!("{}\n;", asked.sql),
             ..asked.clone()
         };
-        // An answer's columns are known before its rows are made, and dropped it makes no more.
-        let schema = RecordBatchReader::schema(&ended.answer(Arc::default())?);
+        let schema = ended.schema()?;
         let mut names = HashSet::new();
         for field in schema.fields() {
             if !names.insert(field.name().to_lowercase()) {
@@ -90,7 +95,49 @@ impl WcolTable {
                 return plan_err!("a WCOL query has two columns called {name}: rename one with AS");
             }
         }
-        Ok(Self { asked, schema })
+        Ok(Self {
+            asked,
+            schema,
+            pushed: None,
+        })
+    }
+
+    /// The answer of `select`, which is over this one, with the columns of `schema`: `None` if WCOL
+    /// refuses it, or would have to run a part of it to plan the rest.
+    fn pushed(self, select: Select, schema: Schema) -> Option<Self> {
+        let names = schema.fields().iter().map(|field| field.name().as_str());
+        let asked = Asked {
+            sql: select.sql(names.enumerate()),
+            ..self.asked
+        };
+        asked.query().columns().ok()??;
+        Some(Self {
+            asked,
+            schema: Arc::new(schema),
+            pushed: Some(Arc::new(select)),
+        })
+    }
+
+    /// What to ask for the columns `wanted` and those that `filters` are over, and the columns of
+    /// its answer: of SQL that it was given, all.
+    fn reading(&self, wanted: &[usize], filters: &[Expr]) -> Result<(Asked, SchemaRef)> {
+        let Some(select) = &self.pushed else {
+            return Ok((self.asked.clone(), Arc::clone(&self.schema)));
+        };
+        let mut read = wanted.to_vec();
+        for column in filters.iter().flat_map(Expr::column_refs) {
+            let at = self.schema.index_of(&column.name)?;
+            if !read.contains(&at) {
+                read.push(at);
+            }
+        }
+        let schema = Arc::new(self.schema.project(&read)?);
+        let names = schema.fields().iter().map(|field| field.name().as_str());
+        let asked = Asked {
+            sql: select.sql(read.into_iter().zip(names)),
+            ..self.asked.clone()
+        };
+        Ok((asked, schema))
     }
 }
 
@@ -112,13 +159,20 @@ impl Asked {
         }
     }
 
-    fn answer(&self, stop: Arc<AtomicBool>) -> Result<wcol_arrow::RecordBatches> {
-        let query = Query {
+    fn query(&self) -> Query {
+        Query {
             tables: Arc::clone(&self.tables),
             sql: self.sql.clone(),
             limits: self.limits,
-        };
-        wcol_arrow::record_batches(query, self.threads, stop).map_err(failed)
+        }
+    }
+
+    fn schema(&self) -> Result<SchemaRef> {
+        wcol_arrow::answer_schema(self.query(), self.threads).map_err(failed)
+    }
+
+    fn answer(&self, stop: Arc<AtomicBool>) -> Result<wcol_arrow::RecordBatches> {
+        wcol_arrow::record_batches(self.query(), self.threads, stop).map_err(failed)
     }
 }
 
@@ -146,7 +200,7 @@ impl TableProvider for WcolTable {
             Some(_) => TableProviderFilterPushDown::Inexact,
             None => TableProviderFilterPushDown::Unsupported,
         };
-        let filters = filter::each(filters.iter().copied(), &self.schema);
+        let filters = filter::each(filters.iter().copied(), &filter::columns_of(&self.schema));
         Ok(filters.into_iter().map(support).collect())
     }
 
@@ -161,16 +215,18 @@ impl TableProvider for WcolTable {
             Some(columns) => Arc::new(self.schema.project(columns)?),
             None => Arc::clone(&self.schema),
         };
-        let whole = schema == self.schema && filters.is_empty() && limit.is_none();
+        let every: Vec<usize> = (0..self.schema.fields().len()).collect();
+        let (asked, given) = self.reading(projection.unwrap_or(&every), filters)?;
+        let whole = schema == given && filters.is_empty() && limit.is_none();
         // DataFusion filters again, and may drop more than WCOL does: the first rows here need not
         // be the first there.
         let limit = limit.filter(|_| filters.is_empty());
-        let filters = filter::each(filters, &self.schema);
+        let filters = filter::each(filters, &filter::columns_of(&self.schema));
         let filters: Vec<String> = filters.into_iter().flatten().collect();
         let scan = Scan {
             asked: match whole {
-                true => self.asked.clone(),
-                false => self.asked.part(&columns(&schema), &filters, limit),
+                true => asked,
+                false => asked.part(&columns(&schema), &filters, limit),
             },
             schema: Arc::clone(&schema),
         };
@@ -246,7 +302,13 @@ fn as_table(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
         return Ok(none?);
     }
     let columns = batch.columns().iter().zip(schema.fields());
-    let columns = columns.map(|(column, field)| cast(column, field.data_type()));
+    // A sum past `BIGINT` is an error, not NULL.
+    let exact = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    let columns =
+        columns.map(|(column, field)| cast_with_options(column, field.data_type(), &exact));
     let columns = columns.collect::<Result<_, _>>()?;
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }

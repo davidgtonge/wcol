@@ -20,6 +20,7 @@ use wcol_data::{
 use crate::kernels::filter::BatchFilter;
 use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value};
 use crate::program::row_id::{row_id, RowPosition};
+use wcol_predicate::Predicate;
 
 mod case;
 mod compare;
@@ -60,9 +61,13 @@ fn format_of(id: u32, format: &str) -> WcolResult<Format> {
 /// An `Arc<Vec<u8>>`'s block: its counts and the vector.
 const ARC_BYTES: usize = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
 
-/// A scan's computed columns, in the order each may read the ones before it.
+/// A task's computed columns, in the order each may read the ones before it, and in stages: those
+/// each of its filters tests, computed before it, and at last the others. So a column is computed
+/// for the rows kept so far alone, and one that fails for another row fails nothing.
 pub(crate) struct Computing {
     columns: Vec<Column>,
+    /// Where each stage ends in `columns`.
+    ends: Vec<usize>,
     /// Room for a batch's views with the computed ones, kept across batches.
     room: Vec<WcolColumn<'static>>,
 }
@@ -73,6 +78,30 @@ pub(crate) struct Computing {
 struct Bound {
     rows: usize,
     dictionary: usize,
+}
+
+/// `computed` in stages, and where each ends: for each of `filters` what it tests that none before
+/// it does, with what that reads, and then the rest.
+fn staged(computed: &[Computed], filters: &[&[Predicate]]) -> (Vec<Computed>, Vec<usize>) {
+    let mut rest = computed.to_vec();
+    let mut columns = Vec::with_capacity(rest.len());
+    let mut ends = Vec::with_capacity(filters.len() + 1);
+    for filter in filters {
+        let mut tested: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
+        // A column reads only those before it.
+        for column in rest.iter().rev() {
+            if tested.contains(&column.id) {
+                tested.extend(column.expr.inputs());
+            }
+        }
+        let (now, later) = (rest.into_iter()).partition(|column| tested.contains(&column.id));
+        columns.extend::<Vec<_>>(now);
+        ends.push(columns.len());
+        rest = later;
+    }
+    columns.append(&mut rest);
+    ends.push(columns.len());
+    (columns, ends)
 }
 
 /// Each of `computed`'s [`Bound`]s, in order; a column the scan reads has `limits`'.
@@ -263,7 +292,6 @@ impl Kind {
             | ColumnExpr::Math { .. }
             | ColumnExpr::Round { .. }
             | ColumnExpr::Compare { .. }
-            | ColumnExpr::TruncMinute { .. }
             | ColumnExpr::DatePart { .. }
             | ColumnExpr::DateTrunc { .. }
             | ColumnExpr::DateSub { .. }
@@ -312,8 +340,8 @@ impl Kind {
 
 impl Computing {
     /// Open `computed` over a scan of `catalog` that reads the columns `read` says, in
-    /// `limits`: each column it reads must be a read column or a computed column before it,
-    /// and each id new.
+    /// `limits`, all in one stage: each column it reads must be a read column or a computed
+    /// column before it, and each id new.
     pub(crate) fn open(
         computed: &[Computed],
         catalog: &[CatalogColumn],
@@ -345,9 +373,23 @@ impl Computing {
             });
         }
         Ok(Self {
+            ends: vec![columns.len()],
             columns,
             room: Vec::new(),
         })
+    }
+
+    /// [`Self::open`], with a stage for what each of `filters` tests before the last.
+    pub(crate) fn staged(
+        computed: &[Computed],
+        filters: &[&[Predicate]],
+        catalog: &[CatalogColumn],
+        read: impl Fn(u32) -> bool,
+        limits: Limits,
+    ) -> WcolResult<Self> {
+        let (computed, ends) = staged(computed, filters);
+        let opened = Self::open(&computed, catalog, read, limits)?;
+        Ok(Self { ends, ..opened })
     }
 
     /// What `computed` holds at most in `limits`: each column's rows, and the dictionary it
@@ -402,7 +444,6 @@ impl Computing {
                 | ColumnExpr::Math { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
-                | ColumnExpr::TruncMinute { .. }
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
                 | ColumnExpr::DateSub { .. }
@@ -441,16 +482,18 @@ impl Computing {
             .fold(0, usize::saturating_add)
     }
 
-    /// Compute every column for `batch`'s rows that `selected` keeps (mask words; all
+    /// Compute the columns of `stage` for `batch`'s rows that `selected` keeps (mask words; all
     /// without). An expression that can fail is checked on those rows alone: others may hold
     /// whatever the scanner left in them.
-    pub(crate) fn fill(
+    pub(crate) fn fill_stage(
         &mut self,
+        stage: usize,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
     ) -> WcolResult<()> {
         let rows = batch.row_count;
-        for at in 0..self.columns.len() {
+        let first = stage.checked_sub(1).map_or(0, |before| self.ends[before]);
+        for at in first..self.ends[stage] {
             let (done, rest) = self.columns.split_at_mut(at);
             let column = &mut rest[0];
             let input = match column.input {
@@ -511,13 +554,23 @@ impl Computing {
         Ok(())
     }
 
-    /// `f` of `batch` with the computed columns [`Self::fill`] last wrote for it after its own.
+    /// `f` of `batch` with every computed column after its own, their stages filled for it.
     pub(crate) fn with<T>(
         &mut self,
         batch: &WcolBatch<'_>,
         f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
     ) -> WcolResult<T> {
-        with_lent(&mut self.room, &self.columns, batch, f)
+        self.with_stage(self.ends.len() - 1, batch, f)
+    }
+
+    /// [`Self::with`] the columns of `stage` and those before it alone.
+    pub(crate) fn with_stage<T>(
+        &mut self,
+        stage: usize,
+        batch: &WcolBatch<'_>,
+        f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
+    ) -> WcolResult<T> {
+        with_lent(&mut self.room, &self.columns[..self.ends[stage]], batch, f)
     }
 }
 

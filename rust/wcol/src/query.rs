@@ -5,7 +5,7 @@
 //! ([`Query::rows`]).
 
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
@@ -17,11 +17,11 @@ use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::json::check_time_of_day;
 use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
-use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
+use wcol_plan::plan::job_plan::{answer_columns, answer_types, plan_rows, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
 use crate::arrow_c::ArrowTable;
-use crate::export::{self, parquet_job, run_export, Exported, Options, Target, Unfinished};
+use crate::export::{self, parquet_job, write_export, Exported, Options, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
     self, default_scans, graph_run, json_job, last_graph, plan, remote_scans, run_job, run_steps,
@@ -117,7 +117,8 @@ pub(crate) enum Place {
     Memory(Arc<dyn HeldTable>),
 }
 
-/// A query. It may run more than once.
+/// A query. It may run more than once. Each run ends with an error if one of its files was written
+/// to since it was opened ([`ErrorClass::Retryable`]).
 pub struct Query {
     pub tables: Arc<Tables>,
     pub sql: String,
@@ -198,8 +199,23 @@ impl Tables {
         })
     }
 
-    /// Refuse what was read of files that were written to while they were open. Each read of one
-    /// that is elsewhere has said so itself.
+    /// What `read` made of the files, which are given as sources nowhere else: what was read of
+    /// one that was written to since it was opened, answer or failure, is refused, as some of it
+    /// may be the old file's and some the new one's.
+    fn read<T>(&self, read: impl FnOnce(&[Source]) -> WcolResult<T>) -> WcolResult<T> {
+        let sources: Vec<Source> = (self.files.iter())
+            .map(|open| match &open.from {
+                Place::Here { file, .. } => Source::File(file),
+                Place::Elsewhere { file, .. } => Source::Remote(&**file),
+                Place::Memory(table) => Source::Held(table),
+            })
+            .collect();
+        let made = read(&sources);
+        self.check_unwritten().and(made)
+    }
+
+    /// Refuse files that were written to since they were opened. Each read of one that is
+    /// elsewhere has said so itself, in the same words.
     fn check_unwritten(&self) -> WcolResult<()> {
         self.files.iter().try_for_each(|open| match &open.from {
             Place::Here {
@@ -211,7 +227,7 @@ impl Tables {
                 if now.is_ok_and(|now| now.same_bytes(version)) {
                     return Ok(());
                 }
-                let why = "it was written to while a query read it";
+                let why = "it changed while a query read it";
                 Err(WcolError::new(ErrorClass::Retryable, why).context(path.display()))
             }
             Place::Elsewhere { .. } | Place::Memory(_) => Ok(()),
@@ -292,22 +308,14 @@ impl Query {
         }
     }
 
-    fn sources(&self) -> impl Iterator<Item = Source<'_>> {
-        self.tables.files.iter().map(|open| match &open.from {
-            Place::Here { file, .. } => Source::File(file),
-            Place::Elsewhere { file, .. } => Source::Remote(&**file),
-            Place::Memory(table) => Source::Held(table),
-        })
-    }
-
     /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them).
     pub fn json(&self, row_cap: u32, executor: Executor) -> WcolResult<JobRun> {
         let request = self.request(self.rows_job(row_cap), BATCH_ROWS);
-        let sources: Vec<Source> = self.sources().collect();
+        let naming = |why| self.tables.naming(why);
+        let job = plan(&request).map_err(naming)?;
         let memory = Some(self.limits.memory);
-        plan(&request)
-            .and_then(|job| run_job(&sources, &request, &job, executor, memory))
-            .map_err(|why| self.tables.naming(why))
+        self.tables
+            .read(|sources| run_job(sources, &request, &job, executor, memory).map_err(naming))
     }
 
     /// Run it on `executor`, writing its rows as Parquet to `target`, as `options` say. Once it
@@ -331,17 +339,30 @@ impl Query {
         let naming = |why| self.tables.naming(why);
         let job = plan(&request).map_err(naming)?;
         let to = begin()?;
-        let sources: Vec<Source> = self.sources().collect();
         let memory = Some(self.limits.memory);
-        run_export(&sources, &request, &job, executor, memory, to).map_err(naming)
+        let whole = self.tables.read(|sources| {
+            write_export(sources, &request, &job, executor, memory, to).map_err(naming)
+        })?;
+        // Not before the files it read are known not to have changed.
+        whole.name()
+    }
+
+    /// The columns of its answer, planning it but running none of it: `None` where a subquery
+    /// runs before the rest can be planned. [`Self::rows`] gives those too.
+    pub fn columns(&self) -> WcolResult<Option<Vec<Column>>> {
+        let request = self.request(self.rows_job(0), BATCH_ROWS);
+        let Some(columns) = answer_columns(&request)? else {
+            return Ok(None);
+        };
+        let types = answer_types(&request, &columns)?;
+        Ok(Some(named(&columns, &types)))
     }
 
     /// Run it on `threads`. `begin` is given the answer's columns, once they are known, and what
     /// it returns each batch of its rows as it is made: in order, from one thread at a time, if
     /// the query orders them, else from several at once. A thread waits while its call does, the
     /// run holding no more than its memory, and it ends early, with an error, once `stop` is set
-    /// or a call fails. As it may last, it ends with an error too if one of its files was written
-    /// to since it was opened.
+    /// or a call fails.
     pub fn rows<To: Fn(Batch) -> WcolResult<()> + Sync>(
         &self,
         threads: Threads,
@@ -353,47 +374,50 @@ impl Query {
         let naming = |why| self.tables.naming(why);
         let next = |steps: &[&[u8]]| plan_rows(&request, steps).map_err(naming);
         let job = next(&[])?;
-        let steps = run_steps(&job, next, |exec, tables| {
-            let outs = tables.outs(exec)?;
-            let sources: Vec<Source> = self.sources().chain(tables.sources()).collect();
-            let run = run_until_stopped(exec, &sources, threads, memory, stop, outs);
-            graph_run(exec, run.map_err(|why| naming(why.into()))?)
-        })?;
-        let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
-        let types = answer_types(&request, last.columns)?;
-        let batch_bytes = answer_batch_bytes(memory, sinks(last.exec));
-        let answer = Reader {
-            batch_bytes: batch_bytes as usize,
-            to: begin(named(last.columns, &types))?,
-            ids: last.columns.iter().map(|column| column.column).collect(),
-            types: (types.into_iter().zip(last.columns))
-                .map(|(ty, column)| (ty, column.print))
-                .collect(),
-            failed: OnceLock::new(),
-        };
-        let rows = || Rows {
-            frames: RowBatchWcsIngress::new(),
-            filling: None,
-            answer: &answer,
-        };
-        let ran = match last.exec {
-            ExecutionPlan::Footer(frames) => {
-                let mut rows = rows();
-                rows.take(frames).and_then(|()| rows.hand_over())
-            }
-            graph => {
-                let sources: Vec<Source> = self.sources().chain(steps.tables.sources()).collect();
-                let memory = memory - 2 * batch_bytes * sinks(graph);
-                run_until_stopped(graph, &sources, threads, memory, stop, |_| rows())
-                    .map(drop)
-                    .map_err(|why| naming(why.into()))
-            }
-        };
-        match answer.failed.into_inner() {
-            Some(why) => Err(why),
-            // First, as it is why what was read of such a file made no sense.
-            None => self.tables.check_unwritten().and(ran),
-        }
+        self.tables.read(|files| {
+            let steps = run_steps(&job, next, |exec, tables| {
+                let outs = tables.outs(exec)?;
+                let sources: Vec<Source> = files.iter().copied().chain(tables.sources()).collect();
+                let run = run_until_stopped(exec, &sources, threads, memory, stop, outs);
+                graph_run(exec, run.map_err(|why| naming(why.into()))?)
+            })?;
+            let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
+            let types = answer_types(&request, &last.columns)?;
+            let batch_bytes = answer_batch_bytes(memory, sinks(&last.exec));
+            let answer = Reader {
+                batch_bytes: batch_bytes as usize,
+                to: begin(named(&last.columns, &types))?,
+                ids: last.columns.iter().map(|column| column.column).collect(),
+                types: (types.into_iter().zip(&last.columns))
+                    .map(|(ty, column)| (ty, column.print))
+                    .collect(),
+                failed: OnceLock::new(),
+            };
+            let rows = || Rows {
+                frames: RowBatchWcsIngress::new(),
+                filling: None,
+                answer: &answer,
+            };
+            let ran = match &last.exec {
+                ExecutionPlan::Footer(frames) => {
+                    let mut rows = rows();
+                    rows.take(frames).and_then(|()| rows.hand_over())
+                }
+                graph => {
+                    let sources: Vec<Source> = files
+                        .iter()
+                        .copied()
+                        .chain(steps.tables.sources())
+                        .collect();
+                    let memory = memory - 2 * batch_bytes * sinks(graph);
+                    run_until_stopped(graph, &sources, threads, memory, stop, |_| rows())
+                        .map(drop)
+                        .map_err(|why| naming(why.into()))
+                }
+            };
+            // Why it took no more, which the run's own error says only in words.
+            answer.failed.into_inner().map_or(ran, Err)
+        })
     }
 }
 
@@ -404,13 +428,11 @@ impl OpenFile {
             let why = "only the `wcol` command reads files in S3 and at URLs";
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
-        let bad = |err: io::Error| {
-            WcolError::new(ErrorClass::BadInput, err.to_string()).context(path.display())
-        };
-        let file = File::open(path).map_err(bad)?;
+        let failed = |err| path_failed(path, err);
+        let file = File::open(path).map_err(failed)?;
         // Before it is read: a file written to in between is then not current.
         let version = file.metadata().and_then(|file| FileVersion::of(&file));
-        let version = version.map_err(bad)?;
+        let version = version.map_err(failed)?;
         let read = table_file(path, &file).map_err(|why| why.context(path.display()))?;
         Ok(Self {
             read: if uncut { read.uncut() } else { read },
@@ -421,6 +443,25 @@ impl OpenFile {
             },
         })
     }
+}
+
+/// Why nothing was opened or made at `path`, which the user named: their mistake if `err` is of
+/// that name or of what they may do there, and otherwise the system's, as where too many files are
+/// open, which may pass.
+pub(crate) fn path_failed(path: &Path, err: io::Error) -> WcolError {
+    let class = match err.kind() {
+        ErrorKind::NotFound
+        | ErrorKind::PermissionDenied
+        | ErrorKind::ReadOnlyFilesystem
+        | ErrorKind::IsADirectory
+        | ErrorKind::NotADirectory
+        | ErrorKind::InvalidFilename
+        | ErrorKind::InvalidInput => ErrorClass::BadInput,
+        // A name in bytes that a file system of text, as macOS's is, does not take.
+        _ if cfg!(unix) && err.raw_os_error() == Some(libc::EILSEQ) => ErrorClass::BadInput,
+        _ => ErrorClass::Retryable,
+    };
+    WcolError::new(class, err.to_string()).context(path.display())
 }
 
 /// The name of a file that is not on this machine, by what its scheme says reads it.

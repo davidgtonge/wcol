@@ -142,7 +142,7 @@ pub(crate) fn build_aggregate_graph(
     let input = FinaliseInput::Merge {
         spill_target: SpillTarget::Bytes(config.hash_aggregate.target_group_bytes),
         partition: 0,
-        having: aggregate.bound(),
+        having: aggregate.having.bound(),
     };
     let program = finaliser_program(
         producer_count,

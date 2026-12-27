@@ -214,7 +214,7 @@ pub enum ExecutionPlan {
         edges: Vec<ExecutionEdge>,
         root_task_id: u32,
         root_output: RootOutputKind,
-        /// Present for parquet/json jobs planned through `plan_job`.
+        /// Present for parquet/json jobs planned through `plan_next`.
         output: Option<OutputPlan>,
         finalizer: OutputFinalizer,
     },

@@ -103,10 +103,7 @@ fn a_quoted_word_is_a_name() {
     assert_eq!(query.alias, Some(Ident("fetch")));
     for word in ["both", "leading", "trailing"] {
         let sql = format!(r#"SELECT TRIM("{word}") FROM hits"#);
-        let trimmed = Expr::Call {
-            name: Ident("TRIM"),
-            args: vec![Expr::Ident(Ident(word))],
-        };
+        let trimmed = Expr::call("TRIM", [Expr::Ident(Ident(word))]);
         assert_eq!(parse_query(&sql).unwrap().select[0].expr, trimmed);
     }
 }
@@ -178,7 +175,7 @@ fn parse_function_call() {
     let q = parse_query("SELECT length(URL) FROM hits").unwrap();
     assert_eq!(q.select.len(), 1);
     match &q.select[0].expr {
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             assert_eq!(name.0, "length");
             assert_eq!(args.len(), 1);
             assert!(matches!(args[0], Expr::Ident(_)));
@@ -193,7 +190,7 @@ fn parse_agg_of_call() {
     assert_eq!(q.select.len(), 1);
     match &q.select[0].expr {
         Expr::Agg { arg, .. } => match arg.as_ref() {
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 assert_eq!(name.0, "length");
                 assert_eq!(args.len(), 1);
             }
@@ -557,6 +554,60 @@ fn a_quoted_identifier_is_a_name_and_never_a_keyword() {
     }
 }
 
+/// Every word the parser reads as part of SQL is a name in quotes, wherever a name may stand, as
+/// in DuckDB.
+#[test]
+fn every_word_of_sql_is_a_name_in_quotes() {
+    let words = "all and anti approx_count_distinct as asc asof avg between both by case cast corr \
+                 count create cross cube current date desc distinct else end escape except exists \
+                 extract false fetch filter first following for from full glob group grouping \
+                 having if ifnull ilike in inner intersect interval is join last leading left like \
+                 limit max median min natural next not null nulls offset on only or order outer \
+                 over partition position positional preceding precision qualify quantile_cont range \
+                 recursive right rollup row rows select semi sets similar stddev substring sum then \
+                 timestamp timestamptz to trailing trim true try_cast unbounded union using when \
+                 where with within";
+    for word in words.split_whitespace() {
+        let column = Expr::Ident(Ident(word));
+        let sql = format!(
+            r#"WITH "{word}" AS (SELECT 1 AS k)
+               SELECT "{word}", COUNT(*) "{word}", SUM("{word}") OVER () "{word}", 'x' "{word}"
+               FROM "{word}" "{word}" JOIN u "{word}" ON "{word}" = 1
+               WHERE "{word}" = 1 AND ("{word}" + 1) = 2 AND a LIKE 'x' AND NOT "{word}" IN (1)
+               GROUP BY "{word}", ("{word}")
+               HAVING "{word}" > 1
+               ORDER BY "{word}", "{word}".a"#
+        );
+        let query = parse_query(&sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        assert_eq!(query.from.with[0].name, Ident(word));
+        assert_eq!(query.select[0].expr, column);
+        for item in &query.select[1..] {
+            assert_eq!(item.alias, Some(Ident(word)));
+        }
+        let Source::Join(join) = &query.from.source else {
+            panic!("{word}: no join")
+        };
+        assert_eq!(join.left.source, Source::Named(Ident(word)));
+        for side in [&join.left, &join.right] {
+            assert_eq!(side.alias, Some(Ident(word)));
+        }
+        assert_eq!(query.group_by, [column.clone(), column]);
+    }
+}
+
+/// An aggregate is a function, not a word of SQL: its name calls it in quotes too, and alone is
+/// a column's, as in DuckDB.
+#[test]
+fn an_aggregate_is_called_by_its_name() {
+    let query = parse_query(r#"SELECT "count"(*), "SUM"(a), max, "min" FROM t"#).unwrap();
+    let items: Vec<_> = query.select.iter().map(|item| &item.expr).collect();
+    assert_eq!(*items[0], Expr::aggregate(AggFn::Count, Expr::Star));
+    let a = Expr::Ident(Ident("a"));
+    assert_eq!(*items[1], Expr::aggregate(AggFn::Sum, a));
+    assert_eq!(*items[2], Expr::Ident(Ident("max")));
+    assert_eq!(*items[3], Expr::Ident(Ident("min")));
+}
+
 /// A set operation reaches no plan as written: it is refused by name ([`super::unnest`]
 /// rewrites those it can first). An INNER JOIN reads both its tables, each by its name.
 #[test]
@@ -739,7 +790,7 @@ fn pattern_operators_are_calls() {
             (other, _) => panic!("{sql}: {other:?}"),
         };
         assert!(
-            matches!(&call, Expr::Call { name, args } if name.0 == function && args.len() > 1),
+            matches!(&call, Expr::Call { name, args, .. } if name.0 == function && args.len() > 1),
             "{sql}"
         );
     }
@@ -1092,6 +1143,31 @@ fn parse_grouping_sets() {
         let sql = format!("SELECT COUNT(*) FROM t GROUP BY {keys}");
         let refused = parse_query(&sql).unwrap_err();
         assert!(refused.msg.contains("more than 32 sets"), "{sql}");
+    }
+}
+
+/// A bracket tried as one thing, then read as another, counts the queries in it once.
+#[test]
+fn a_bracket_read_twice_counts_its_queries_once() {
+    let largest = |queries: usize| {
+        let union = vec!["SELECT x FROM u"; queries].join(" UNION ALL ");
+        format!("(a + (SELECT MAX(x) FROM ({union})))")
+    };
+    let condition = |queries| format!("SELECT a FROM t WHERE {} > 1", largest(queries));
+    // A ROLLUP of one key is two sets, each an operand too.
+    let key = |queries| {
+        let largest = largest(queries);
+        format!("SELECT COUNT(*) FROM t GROUP BY ROLLUP ({largest} * 2)")
+    };
+    for sql in [condition(32), key(31)] {
+        assert!(parse_query(&sql).is_ok(), "{sql}");
+    }
+    for sql in [condition(33), key(32)] {
+        let refused = parse_query(&sql).map(|_| ()).map_err(|err| err.msg);
+        assert!(
+            refused.is_err_and(|msg| msg.contains("more than 32")),
+            "{sql}"
+        );
     }
 }
 

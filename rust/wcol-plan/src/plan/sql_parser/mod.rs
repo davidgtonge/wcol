@@ -17,6 +17,7 @@ mod constants;
 mod cut;
 mod exists;
 mod fold;
+mod functions;
 mod fuse;
 mod grouping_sets;
 mod inline;
@@ -46,6 +47,7 @@ mod walk;
 
 pub use ast::*;
 pub use beside::{excluded, set_joined};
+pub use functions::Function;
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
@@ -116,7 +118,7 @@ pub fn parse_query(input: &str) -> PResult<Written<'_>> {
 
 pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {
     let mut parser = Parser::new(input)?;
-    if parser.cur.kind == TokKind::Ident && parser.cur.lex.eq_ignore_ascii_case("CREATE") {
+    if parser.cur.is("CREATE") {
         parser.parse_create_model()
     } else {
         parser

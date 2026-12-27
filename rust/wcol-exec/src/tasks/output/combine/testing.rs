@@ -52,7 +52,7 @@ pub(crate) fn scan_stream(
             drain(&mut output, Some(&view), &mut slot, &mut stream);
         }
     }
-    output.end();
+    output.end().unwrap();
     drain(&mut output, None, &mut slot, &mut stream);
     while let Some(port) = output.pending_port() {
         send(&mut output, port, None, &mut slot, &mut stream);

@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { WcolCoordinator } from "../../cloudflare/src/coordinator/coordinator.ts";
+import { jobKey } from "../../cloudflare/src/coordinator/record.ts";
 import { WcolNode } from "../../cloudflare/src/node/node.ts";
 import { WcolReducer } from "../../cloudflare/src/node/reducer-container.ts";
 import { installCoordinatorWasm, installNodeWasm, instantiateWorkerWasm } from "../../cloudflare/src/wasm.ts";
@@ -79,13 +80,6 @@ export function jobBucket(source: Uint8Array, slow: Slow = { readMs: 0 }) {
       const put = await memory.put(key, value);
       return put && { ...put, etag };
     },
-    async list(options: { prefix?: string }) {
-      const prefix = options.prefix ?? "";
-      return { objects: [...memory.objects.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })), truncated: false };
-    },
-    async delete(keys: string | string[]) {
-      for (const key of [keys].flat()) memory.objects.delete(key);
-    },
   };
 }
 
@@ -150,6 +144,35 @@ export function nativeContainers(spillRoot: string) {
 
 type WaitUntil = (work: Promise<unknown>) => void;
 
+/**
+ * A coordinator whose object can die: while `gone`, it records nothing of its job. `record` and
+ * `expire` read the job's stored record and end its lease, as time would; `transactions` counts
+ * its writes, as each write of a job's record is one.
+ */
+export function mortalCoordinator(jobId: string) {
+  const life = { gone: false, transactions: 0 };
+  let stored: DurableObjectStorage | undefined;
+  const storage = (): DurableObjectStorage => {
+    if (!stored) throw new Error("the coordinator has not started");
+    return stored;
+  };
+  class Mortal extends WcolCoordinator {
+    constructor(state: DurableObjectState, env: never) {
+      const transaction = state.storage.transaction.bind(state.storage);
+      state.storage.transaction = ((run: Parameters<typeof transaction>[0]) => {
+        if (life.gone) return Promise.reject(new Error("this object is gone"));
+        life.transactions += 1;
+        return transaction(run);
+      }) as typeof transaction;
+      stored = state.storage;
+      super(state, env);
+    }
+  }
+  const record = async (): Promise<Record<string, unknown>> => ((await storage().get(jobKey(jobId))) as Record<string, unknown> | undefined) ?? {};
+  const expire = async () => storage().put(jobKey(jobId), { ...(await record()), leaseUntil: 0 });
+  return { life, Mortal, record, expire };
+}
+
 /** A coordinator object's storage: rows and an alarm that never fires (no recovery here). */
 function coordinatorState(waitUntil: WaitUntil): DurableObjectState {
   const rows = new Map<string, unknown>();
@@ -194,13 +217,16 @@ function taskState(name: string, alarms: Alarms, waitUntil: WaitUntil, container
   } as unknown as DurableObjectState;
 }
 
+/** A call on its way to a node object, `prepareTask` apart. */
+export type BeforeCall = (call: { name: string; method: string; params: unknown }) => Promise<void> | void;
+
 /**
  * Node objects by name. A stub's calls reach the object's current instance, a `prepareTask`
- * after `prepareMs` and a K-means round after `roundMs`. When `replaced` says so of an object whose `prepareTask` has returned, a
+ * after `prepareMs`, and any call once `before` it has settled, or not at all if that fails. When `replaced` says so of an object whose `prepareTask` has returned, a
  * new instance on the same storage takes its later calls, and the one that was prepared runs
  * on: nothing tells its caller.
  */
-function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string) => boolean, prepareMs: number, roundMs: number) {
+function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string) => boolean, prepareMs: number, before: BeforeCall | undefined) {
   const instances = new Map<string, WcolNode>();
   const current = (name: string): WcolNode => {
     const instance = instances.get(name) ?? make(name);
@@ -220,11 +246,13 @@ function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string
         get(_, method) {
           if (method === "prepareTask") return (params: Parameters<WcolNode["prepareTask"]>[0]) => prepareTask(name, params);
           const instance = current(name);
-          if (method === "runResidentKMeansRound") {
-            return (params: Parameters<WcolNode["runResidentKMeansRound"]>[0]) => sleep(roundMs).then(() => instance.runResidentKMeansRound(params));
-          }
           const call: unknown = Reflect.get(instance, method);
-          return typeof call === "function" ? call.bind(instance) : call;
+          if (typeof call !== "function") return call;
+          if (!before) return call.bind(instance);
+          return async (params: unknown) => {
+            await before({ name, method: String(method), params });
+            return call.call(instance, params);
+          };
         },
       }),
   };
@@ -243,8 +271,8 @@ export function inProcessCluster(
     replaced?: (name: string) => boolean;
     /** How long each node's `prepareTask` is on its way; edges can overtake it. */
     prepareMs?: number;
-    /** How long each node takes over a K-means round. */
-    roundMs?: number;
+    /** What each call of a node waits for on its way (see `nodeNamespace`). */
+    before?: BeforeCall;
   } = {},
 ) {
   // A test deployment: its jobs may ask for a task to fail (`failFirstAttemptTaskId`).
@@ -266,18 +294,22 @@ export function inProcessCluster(
       }),
   });
   env.WCOL_COORDINATOR = coordinators;
+  // Apart: a slot's node and its container reducer have one name.
   const alarms: Alarms = new Map();
+  const reducerAlarms: Alarms = new Map();
   env.WCOL_NODE = nodeNamespace(
     (name) => new WcolNode(taskState(name, alarms, waitUntil), { ...env, WCOL_COORDINATOR: beatingAs("node") } as never),
     options.replaced ?? (() => false),
     options.prepareMs ?? 0,
-    options.roundMs ?? 0,
+    options.before,
   );
   env.WCOL_REDUCER_CONTAINER = namespace(
-    (name) => new WcolReducer(taskState(name, alarms, waitUntil, options.containers?.container()), { ...env, WCOL_COORDINATOR: beatingAs("reducer") } as never),
+    (name) => new WcolReducer(taskState(name, reducerAlarms, waitUntil, options.containers?.container()), { ...env, WCOL_COORDINATOR: beatingAs("reducer") } as never),
   );
   return {
     beats,
+    /** The node and container-reducer objects that hold a task: each has its alarm set until it lets go. */
+    holding: () => [...alarms.keys(), ...reducerAlarms.keys()].sort(),
     /** Resolves once everything the objects gave `waitUntil` has settled, and what that started. */
     async idle() {
       for (let work = kept.splice(0); work.length > 0; work = kept.splice(0)) await Promise.allSettled(work);

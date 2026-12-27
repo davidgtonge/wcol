@@ -12,26 +12,26 @@ import {
   sinkObjects,
 } from "../../../src/runtime/coordinator/run-graph.ts";
 import { createStageTimeline, type StageSpan } from "../../../src/runtime/coordinator/stage-timeline.ts";
-import { r2Bucket } from "../node/node.ts";
+import { r2Bucket, readSources } from "../node/program.ts";
 import { attemptKey, forgetWork, nextUnit, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { coloOnce } from "../colo.ts";
-import { FOOTER_READS, graphOf, planNext, type Prepared, readSources, writtenFooter } from "./plan.ts";
+import { FOOTER_READS, graphOf, planNext, type Prepared, writtenFooter } from "./plan.ts";
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { createInProcessRemote, type TaskSink } from "../../../src/runtime/coordinator/in-process.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sinkTarget } from "./iceberg-append.ts";
 import { r2BindingSession } from "../r2.ts";
 import type { GraphJobContext, LiveAttempt } from "./context.ts";
-import type { GraphJobRecord, ModelTrainingSummary } from "./record.ts";
+import { type GraphJobRecord, jobBucket, type ModelTrainingSummary, taskSources } from "./record.ts";
 import type { ModelArtifact } from "./publish.ts";
 import { liveGraph } from "./live.ts";
 import { takesEdges } from "../../../src/runtime/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
-import { residentTasks, runKMeansModel } from "./kmeans.ts";
+import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";
 import { recordFailure } from "./ledger.ts";
 import { beatingYield, watchStall } from "./renewal.ts";
-import { rememberSlots } from "./slots.ts";
+import { knownNodes, nodesReached, rememberSlots } from "./slots.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** What one execution of a prepared graph produced, for `finishPrepared` to commit. */
@@ -75,7 +75,7 @@ export async function runPrepared(
 ): Promise<GraphRun> {
   const graph = graphOf(prepared.plan);
   // Retry and recovery both arrive here: stop the attempt this one supersedes first.
-  if (attempt > 1 && graph) await abortAttempt(ctx.env, job, graph, attempt - 1, `superseded by attempt ${attempt}`);
+  if (attempt > 1) await abortAttempt(ctx.env, job, prepared.plan, attempt - 1, `superseded by attempt ${attempt}`);
   const timeline = createStageTimeline();
   if (planSpan) timeline.record(planSpan);
   // Queue each balancing scan's planned units for this attempt before any scan asks.
@@ -122,7 +122,6 @@ function coordinatorRemote(
   const target = sinkTarget(ctx.env, prepared.descriptor, job.jobId, attempt, step);
   const layout = graph.output?.layout ?? "single_file";
   const work = attemptKey(job.jobId, attempt);
-  const spillBucket = ctx.env.OUTPUT;
   const parquetSink = (task: RunnableTask): TaskSink => {
     const sink = exportSink(layout, (key) => r2BindingSession(target.store, key), target.key(task.taskId));
     return {
@@ -133,10 +132,10 @@ function coordinatorRemote(
   };
   return createInProcessRemote({
     instance: async () => wasm,
-    readAt: readSources(ctx.env, prepared.descriptor.sources),
+    readAt: readSources(ctx.env, taskSources(prepared.descriptor)),
     nextUnit: (taskId) => nextUnit(ctx.work, work, taskId),
     openSink: graph.rootOutput === "parquet" ? parquetSink : undefined,
-    spill: spillBucket ? (task) => ({ bucket: spillBucket, keyPrefix: `_jobs/${job.jobId}/a${attempt}/t${task.taskId}/` }) : undefined,
+    spill: (task) => ({ bucket: ctx.env.OUTPUT, keyPrefix: `_jobs/${job.jobId}/a${attempt}/t${task.taskId}/` }),
     yieldToEventLoop: beatingYield(ctx.liveness, job.jobId, attempt),
   });
 }
@@ -151,7 +150,7 @@ async function keptTable(
   prepared: Prepared,
   table: GraphResult,
 ): Promise<{ prepared: Prepared; footers: Uint8Array }> {
-  const bucketName = prepared.descriptor.bucket || "output";
+  const bucketName = jobBucket(prepared.descriptor);
   const bucket = r2Bucket(ctx.env, bucketName);
   const limit = createLimiter(FOOTER_READS);
   const objects = await Promise.all(
@@ -180,7 +179,6 @@ async function runModel(
   ctx: GraphJobContext,
   job: GraphJobRecord,
   prepared: Prepared,
-  graph: GraphPlan,
   attempt: number,
   report: AttemptReport,
   wasm: WcolStreamWasm,
@@ -191,7 +189,7 @@ async function runModel(
     const ended = await Promise.race([training, watch.stalled]);
     if (!(ended instanceof WcolError)) return ended;
     await recordFailure(ctx, job.jobId, attempt, ended).catch(() => undefined);
-    await abortAttempt(ctx.env, job, { tasks: residentTasks(graph) }, attempt, ended.message);
+    await abortAttempt(ctx.env, job, prepared.plan, attempt, ended.message);
     throw ended;
   } finally {
     watch.stop();
@@ -210,7 +208,7 @@ async function runAttempt(
   const plan = prepared.plan;
   if (plan.kind === "model") {
     if (plan.graph.kind !== "graph") throw new WcolError("bug", "CREATE MODEL requires a row execution graph");
-    return await runModel(ctx, job, prepared, plan.graph, attempt, report, wasm);
+    return await runModel(ctx, job, prepared, attempt, report, wasm);
   }
   const limits = {
     openingConcurrency: ctx.settings.dispatchConcurrency,
@@ -219,6 +217,7 @@ async function runAttempt(
     maxActiveScans: ctx.settings.maxActiveScans,
   };
   const invoked: number[] = [];
+  let known = knownNodes(job, plan);
   let graphsRun = 0;
   /** The job with the tables its steps wrote so far as sources after its own. */
   let current = prepared;
@@ -226,6 +225,12 @@ async function runAttempt(
     // A job's later graphs run under the same attempt once its steps have finished: their
     // scans' units take over the attempt's queues, and a test failure is the first graph's.
     if (graphsRun > 0) registerWork(ctx.work, attemptKey(job.jobId, attempt), graph.tasks);
+    // Before it opens a node that the attempt after this one would not know to stop.
+    const slots = graph.tasks.map((task) => task.slot);
+    if (nodesReached(slots) > known) {
+      if (!(await rememberSlots(ctx, job.jobId, attempt, slots))) throw new WcolError("retryable", "the job's attempt was superseded between its graphs");
+      known = nodesReached(slots);
+    }
     const failing = graphsRun === 0 ? failTaskId : undefined;
     graphsRun += 1;
     const watch = watchStall(ctx, job.jobId, attempt);

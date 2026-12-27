@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use wcol_exec::transport::spill::GrowPlan;
 
-use super::super::memory::tests::{PoolKey, Turn};
+use super::super::memory::tests::{PoolKey, Standing};
 use super::super::memory::{Floor, ScanFloor, Turns};
 use super::super::run::{Idle, State};
 use super::*;
@@ -121,6 +121,7 @@ impl Clone for Table<(), (), ()> {
             slots: self.slots.clone(),
             refused: self.refused.clone(),
             ready: self.ready.clone(),
+            turned_away: self.turned_away.clone(),
             completions: self.completions.clone(),
             pending: self.pending.iter().map(flag).collect(),
             claims: self.claims.clone(),
@@ -253,8 +254,8 @@ impl Model {
             Event::Start(index) => {
                 let at = table.ready[index];
                 match table.start(index).unwrap() {
-                    Some((taken, _)) => {
-                        assert_eq!(taken, at);
+                    Some(started) => {
+                        assert_eq!(started.at, at);
                         self.pass(at);
                     }
                     None => self.tasks[at].waits_its_turn = true,
@@ -270,15 +271,16 @@ impl Model {
                     or_spill_rows: !self.shape.scans(at),
                     ..GROWTH
                 };
-                if let Some(ok) = table.pool.grow(at, plan) {
-                    self.answer(at, Grant::of(ok));
+                if let Some(grant) = table.grow(at, plan) {
+                    self.answer(at, grant);
                 }
             }
             Event::Grown(at) => {
                 self.tasks[at].growth = Growth::None;
                 self.tasks[at].grown -= GROWTH.temporary_bytes;
-                table.pool.grown(at);
-                table.grant_growths().unwrap();
+                let before = table.ready.len();
+                let queued = table.grown(at).unwrap();
+                assert_eq!(table.ready.len(), before + queued, "{:?}", self.trace);
             }
             Event::Read(at) => self.tasks[at].read_out = true,
             Event::Land(at) => {
@@ -297,7 +299,9 @@ impl Model {
                 assert_eq!(table.passed(at, (), true).unwrap().0, Passed::End(()));
             }
             Event::Freed(at) => {
-                table.ended(at, drop).unwrap();
+                let before = table.ready.len();
+                let queued = table.ended(at, drop).unwrap();
+                assert_eq!(table.ready.len(), before + queued, "{:?}", self.trace);
                 self.tasks[at].grown = 0;
                 (self.tasks.iter_mut()).for_each(|asked| asked.waits_its_turn = false);
             }
@@ -308,7 +312,8 @@ impl Model {
                 match idle {
                     Idle::Wait => {}
                     Idle::RefuseGrowths => {
-                        assert!(table.refuse_growths().unwrap() > 0);
+                        table.refuse_growths().unwrap();
+                        assert!(!table.ready.is_empty(), "{:?}", self.trace);
                     }
                     Idle::Done => self.over = Some(Idle::Done),
                     Idle::Stalled => {
@@ -347,6 +352,8 @@ impl Model {
             assert!(ready <= 1, "{at} is queued twice: {trace:?}");
             let turned_away = life == Life::Unopened(()) && ready == 0;
             assert_eq!(turned_away, asked.waits_its_turn, "{at}'s turn: {trace:?}");
+            let listed = table.turned_away.iter().filter(|&&away| away == at);
+            assert_eq!(listed.count(), usize::from(turned_away), "{at}: {trace:?}");
             let lost = life == BLOCKED && asked.unseen;
             assert!(!lost, "{at} lost a wake: {trace:?}");
 
@@ -470,8 +477,8 @@ fn lives() -> [State; 7] {
 
 /// Check every state the model reaches, and that from each the run can still end, unless it
 /// has stalled, every task blocked with nothing out. Gives where each task was to `places`,
-/// and what the pool held for it to `turns`.
-fn explore(shape: Shape, places: &mut HashSet<Place>, turns: &mut HashSet<Turn>) {
+/// and what the pool held for it to `standings`.
+fn explore(shape: Shape, places: &mut HashSet<Place>, standings: &mut HashSet<Standing>) {
     let first = Model::new(shape);
     let mut seen = HashMap::from([(first.key(), 0)]);
     // Each state's way there, and the states one event before it.
@@ -483,7 +490,7 @@ fn explore(shape: Shape, places: &mut HashSet<Place>, turns: &mut HashSet<Turn>)
     while let Some(model) = next.pop_front() {
         model.check();
         places.extend((0..shape.tasks).map(|at| model.place(at)));
-        turns.extend((0..shape.tasks).map(|at| model.table.pool.turn(at)));
+        standings.extend((0..shape.tasks).map(|at| model.table.pool.standing(at)));
         if model.over == Some(Idle::Done) {
             ends.push(from);
         }
@@ -533,9 +540,9 @@ fn no_sequence_of_events_breaks_the_table_of_two_tasks_or_three() {
         shape(3, 1, 1, Turns::Allowed, 28),
         shape(3, 0, 2, Turns::Never, 54),
     ];
-    let (mut places, mut turns) = (HashSet::new(), HashSet::new());
+    let (mut places, mut standings) = (HashSet::new(), HashSet::new());
     for shape in shapes {
-        explore(shape, &mut places, &mut turns);
+        explore(shape, &mut places, &mut standings);
     }
     let legal: HashSet<Place> = Place::all().filter(|place| place.legal()).collect();
     assert_eq!((Place::all().count(), legal.len()), (56, 10));
@@ -543,7 +550,7 @@ fn no_sequence_of_events_breaks_the_table_of_two_tasks_or_three() {
         places, legal,
         "a task was where it may not be, or never where it may"
     );
-    assert_eq!(turns, Turn::legal(), "as much, of the pool");
+    assert_eq!(standings, Standing::legal(), "as much, of the pool");
 }
 
 /// A completion that lands waits for a task that will apply it, and wakes it, so that none is

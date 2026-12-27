@@ -17,7 +17,7 @@ impl<'a> Parser<'a> {
             self.bump()?;
             self.expect(TokKind::KwBy)?;
             let at = self.cur.start;
-            query.order_by = match self.eat_keyword("all")? {
+            query.order_by = match self.eat_ident_word("all")? {
                 true => {
                     let (desc, nulls_first) = self.parse_direction()?;
                     by_all::order(&query, desc, nulls_first)
@@ -158,7 +158,7 @@ impl<'a> Parser<'a> {
             self.bump()?;
             self.expect(TokKind::KwBy)?;
             let at = self.cur.start;
-            if self.eat_keyword("all")? {
+            if self.eat_ident_word("all")? {
                 grouped_all = Some(at);
             } else {
                 sets = self.parse_group_by(&mut group_by)?;
@@ -242,7 +242,7 @@ impl<'a> Parser<'a> {
     fn parse_sets(&mut self, keys: &mut Vec<Expr<'a>>) -> PResult<Option<Vec<Vec<usize>>>> {
         let follows = self.peek();
         let opens = follows.is_some_and(|next| next.kind == TokKind::LParen);
-        let sets_of = follows.is_some_and(|next| next.lex.eq_ignore_ascii_case("sets"));
+        let sets_of = follows.is_some_and(|next| next.is("sets"));
         if opens && (self.cur_is("rollup") || self.cur_is("cube")) {
             let cube = self.cur_is("cube");
             self.bump()?;
@@ -290,7 +290,7 @@ impl<'a> Parser<'a> {
     /// `key`, `(key, ...)` or `()`, onto `keys`: their places there.
     fn parse_set(&mut self, keys: &mut Vec<Expr<'a>>) -> PResult<Vec<usize>> {
         let from = keys.len();
-        let (at, cur, nodes, subqueries) = (self.lx.i, self.cur, self.nodes, self.subqueries);
+        let before = self.clone();
         if self.eat(TokKind::LParen)? {
             if self.eat(TokKind::RParen)? {
                 return Ok(Vec::new());
@@ -305,8 +305,7 @@ impl<'a> Parser<'a> {
                 return Ok((from..keys.len()).collect());
             }
             // The bracket opened an expression, `(a + 1) * 2`.
-            (self.lx.i, self.cur) = (at, cur);
-            (self.nodes, self.subqueries) = (nodes, subqueries);
+            *self = before;
         }
         keys.push(self.parse_expr_bp(0)?);
         Ok(vec![from])
@@ -454,7 +453,7 @@ impl<'a> Parser<'a> {
         if !self.eat_ident_word("with")? {
             return Ok(with);
         }
-        if self.cur.kind == TokKind::Ident && self.cur.lex.eq_ignore_ascii_case("recursive") {
+        if self.cur_is("recursive") {
             return Err(ParseError::unsupported(
                 "WITH RECURSIVE is not supported",
                 self.cur.start,
@@ -570,10 +569,7 @@ fn operands<'a>(op: SetOpKind, query: Written<'a>) -> Vec<Subquery<'a>> {
                 source,
                 ..query.from
             };
-            vec![Subquery {
-                id: 0,
-                query: Box::new(Query { from, ..query }),
-            }]
+            vec![Subquery::made(Query { from, ..query })]
         }
     }
 }

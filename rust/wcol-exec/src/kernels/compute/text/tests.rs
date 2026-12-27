@@ -270,7 +270,18 @@ fn a_replacement_derives_a_dictionary_once() {
     let (len, id, ids, first, got) = derived(&mut computing);
     let s = |text: &str| Some(text.to_string());
     assert_eq!(got, [s("a.com"), s("a.com"), s("plain"), None]);
-    assert_eq!((len, id, ids), (3, (4, 10, 3), vec![1, 0, 2, 2]));
+    assert_eq!(
+        (len, id, ids),
+        (
+            3,
+            DictionaryId {
+                scope: 4,
+                column: 10,
+                entries: 3
+            },
+            vec![1, 0, 2, 2]
+        )
+    );
     // The next batch of the same dictionary keeps the derived one.
     computing.fill(&batch, None).unwrap();
     assert_eq!(derived(&mut computing).3, first);

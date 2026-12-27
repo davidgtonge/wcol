@@ -44,17 +44,16 @@ use wcol_exec::transport::spill::GrowPlan;
 
 use crate::alloc_track;
 
-use super::claims::Claims;
 use super::error::task_error;
 use super::events::{Event, Message, Outside};
-use super::io::{grown, run_io, Completion, Io};
+use super::io::{run_io, Completion, Io};
 use super::measure::{Ended, Waited};
-use super::memory::{Memory, Pool};
+use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
 use super::run::{BadTransition, Enqueue, Idle, Passed, Taken};
-use super::table::Landed;
+use super::table::{Landed, Started};
 use super::task::{ended, waiting, Host, Slot, Table, Task};
-use super::{NativeError, Source};
+use super::{NativeError, Prepared, Source};
 
 /// Places in the I/O submission queue by default: sixty-four reads in flight, eight scans'
 /// widest read windows (`WINDOW_BUFFERS`).
@@ -97,6 +96,11 @@ impl Threads {
         }
     }
 
+    /// The places of the submission queue, at least one.
+    pub(super) fn places(&self) -> usize {
+        self.io_places.max(1)
+    }
+
     /// What delays the ops of I/O thread `thread`, if a test asks for it: each thread's from its
     /// own seed.
     #[cfg(feature = "test-support")]
@@ -111,17 +115,20 @@ impl Threads {
     }
 }
 
-/// Run `tasks`, each unopened or parked, to their end, granting growths from `pool`, with
-/// events from `outside`: the tasks, the time threads waited, and what the pool did.
+/// Run the tasks of `prepared`, each unopened or parked, to their end, with events from
+/// `outside`: the tasks, the time threads waited, and what the pool did.
 pub(super) fn run<W: Write + Send>(
-    tasks: Vec<Slot<W>>,
-    claims: Claims,
-    pool: Pool,
+    prepared: Prepared<W, Threads>,
     sources: &[Source],
-    threads: Threads,
     outside: Option<Outside>,
     stop: &AtomicBool,
 ) -> Result<(Vec<Ended<W>>, Waited, Memory), NativeError> {
+    let Prepared {
+        tasks,
+        claims,
+        pool,
+        executor: threads,
+    } = prepared;
     let count = tasks.len();
     let (events, own, held, passes) = match outside {
         Some(Outside {
@@ -217,8 +224,9 @@ struct Shared<'a, W> {
     io: Condvar,
     /// [`Table::pending`], read without the lock.
     pending: Arc<[AtomicBool]>,
-    /// The run is over: a running task stops at its next pass.
-    cancelled: AtomicBool,
+    /// [`State::over`], for a running task to read without the lock, and stop at its next pass:
+    /// only [`Self::end`] sets it, under the lock.
+    over: AtomicBool,
     /// Its caller wants no answer: the next task to stop fails the run with
     /// [`NativeError::Cancelled`].
     stop: &'a AtomicBool,
@@ -261,11 +269,17 @@ struct State<W> {
     io: IoThreads,
     /// Crossing ends that may still wake a task: the run is not stalled while any is held.
     held: usize,
-    /// Every task finished, or the run failed: each thread leaves.
-    over: bool,
+    /// What the run failed with first.
     failed: Option<NativeError>,
     /// Time workers waited for a task, summed.
     idle: Duration,
+}
+
+impl<W> State<W> {
+    /// Whether every task has ended, or the run failed: each thread leaves.
+    fn over(&self) -> bool {
+        self.failed.is_some() || self.table.unfinished() == 0
+    }
 }
 
 impl<'a, W> Shared<'a, W> {
@@ -278,7 +292,7 @@ impl<'a, W> Shared<'a, W> {
         threads: Threads,
         stop: &'a AtomicBool,
     ) -> Self {
-        let places = threads.io_places.max(1);
+        let places = threads.places();
         Self {
             tiers: table.slots().iter().map(Slot::tier).collect(),
             pending: table.pending(),
@@ -288,14 +302,13 @@ impl<'a, W> Shared<'a, W> {
                 waiting_for_room: Vec::new(),
                 io: IoThreads::default(),
                 held,
-                over: table.unfinished() == 0,
                 failed: None,
                 idle: Duration::ZERO,
                 table,
             }),
             workers: Condvar::new(),
             io: Condvar::new(),
-            cancelled: AtomicBool::new(false),
+            over: AtomicBool::new(false),
             stop,
             lock_wait: AtomicU64::new(0),
             passes: Arc::default(),
@@ -338,9 +351,10 @@ impl<'a, W> Shared<'a, W> {
         self.end(state);
     }
 
-    fn end(&self, state: &mut State<W>) {
-        state.over = true;
-        self.cancelled.store(true, Ordering::Relaxed);
+    /// The run is over: stop every thread.
+    fn end(&self, state: &State<W>) {
+        debug_assert!(state.over(), "threads stopped as the run goes on");
+        self.over.store(true, Ordering::Relaxed);
         self.workers.notify_all();
         self.io.notify_all();
         // A full channel needs no message: its reader sees the run is over at its next event.
@@ -355,7 +369,7 @@ impl<'a, W> Shared<'a, W> {
 fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'scope Shared<W>) {
     let mut state = shared.lock();
     loop {
-        if state.over {
+        if state.over() {
             return;
         }
         let Some(index) = earliest_tier(state.table.ready(), &shared.tiers) else {
@@ -363,10 +377,13 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             match state.table.idle(out, state.held) {
                 // The worker that ended the last task has stopped the run.
                 Idle::Done => return,
-                Idle::RefuseGrowths => match state.table.refuse_growths() {
-                    Ok(queued) => shared.notify(queued),
-                    Err(bad) => shared.fail(&mut state, bad.into()),
-                },
+                // This worker takes the first scan refused, which fails the run and so wakes the
+                // others: only a scan's growth waits, and it has nowhere to spill.
+                Idle::RefuseGrowths => {
+                    if let Err(bad) = state.table.refuse_growths() {
+                        shared.fail(&mut state, bad.into());
+                    }
+                }
                 // Some task is parked, or waits its turn for room that no scan holds any more:
                 // a pool bug.
                 Idle::Stalled => {
@@ -385,7 +402,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             }
             continue;
         };
-        let (at, task) = match state.table.start(index) {
+        let Started { at, task, room } = match state.table.start(index) {
             Ok(Some(taken)) => taken,
             Ok(None) => continue,
             Err(bad) => {
@@ -397,7 +414,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
         // Opened here if it never ran, outside the lock.
         let task = match task {
             Taken::Open(task) => task,
-            Taken::Unopened(unopened) => match caught(unopened.id, || unopened.session()) {
+            Taken::Unopened(unopened) => match caught(unopened.id, || unopened.session(room)) {
                 Ok(session) => unopened.opened(session),
                 Err(error) => {
                     state = shared.lock();
@@ -451,14 +468,13 @@ fn run_task<'scope, W: Write + Send>(
                 drop(late);
                 let end = caught(task.id, || task.end());
                 state = shared.lock();
-                let ended =
-                    end.and_then(|end| Ok(state.table.ended(at, |held| Ended { held, ..end })?));
+                let ended = end.and_then(|end| Ok(state.table.ended(at, end)?));
                 match ended {
                     Ok(queued) => shared.notify(queued),
                     Err(error) => shared.fail(&mut state, error),
                 }
                 if state.table.unfinished() == 0 {
-                    shared.end(&mut state);
+                    shared.end(&state);
                 }
                 return state;
             }
@@ -490,7 +506,7 @@ fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
 fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
     let mut state = shared.lock();
     loop {
-        if state.over {
+        if state.over() {
             return;
         }
         let Some((at, job)) = state.submitted.pop_front() else {
@@ -549,7 +565,7 @@ fn from_outside<W>(shared: &Shared<W>, events: Receiver<Message>) {
             return;
         };
         let mut state = shared.lock();
-        if state.over {
+        if state.over() {
             return;
         }
         match event {
@@ -599,7 +615,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     }
 
     fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
-        self.shared.lock().table.claims.next(task)
+        self.shared.lock().table.claim(task)
     }
 
     fn progressed(&mut self) {
@@ -638,18 +654,18 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
-        self.shared.lock().table.pool.grow(at, plan).map(grown)
+        let grant = self.shared.lock().table.grow(at, plan);
+        grant.map(Completion::Grown)
     }
 
     fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
-        let table = &mut self.shared.lock().table;
-        table.pool.grown(at);
-        self.shared.notify(table.grant_growths()?);
+        let mut state = self.shared.lock();
+        self.shared.notify(state.table.grown(at)?);
         Ok(())
     }
 
     fn cancelled(&self) -> bool {
-        self.shared.cancelled.load(Ordering::Relaxed) || self.shared.stop.load(Ordering::Relaxed)
+        self.shared.over.load(Ordering::Relaxed) || self.shared.stop.load(Ordering::Relaxed)
     }
 }
 

@@ -1,11 +1,13 @@
 use super::*;
-use crate::plan::logical::Aggregate;
+use crate::plan::logical::{Aggregate, Having};
 use crate::plan::sql_parser::parse_query;
 use wcol_aggregate::CountBound;
+use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::compute::MathFn;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, Ends, Matches, TextMap, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, TextMap, Ticks, Type,
+    Value,
 };
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, Apply, GroupValue, ValueOp};
 use wcol_predicate::Literal;
@@ -315,7 +317,14 @@ fn expressions_become_computed_columns_once_each() {
                     of: Type::Int,
                 }
             ),
-            computed(6, ColumnExpr::TruncMinute { seconds: 0 }),
+            computed(
+                6,
+                ColumnExpr::DateTrunc {
+                    column: 0,
+                    field: DateField::Minute,
+                    ticks: Ticks::Of(TimeUnit::Seconds),
+                }
+            ),
             computed(7, ColumnExpr::CharLength { text: 2 }),
             computed(8, ColumnExpr::ByteLength { text: 2 }),
         ]
@@ -364,7 +373,7 @@ fn having_bounds_one_count() {
         format!("SELECT CounterID, COUNT(*) FROM hits GROUP BY CounterID HAVING {having}")
     };
     let bound = |aggregate, min, max| {
-        Some(CountBound {
+        Having::Count(CountBound {
             aggregate,
             min,
             max,
@@ -393,12 +402,23 @@ fn having_bounds_one_count() {
     ] {
         let plan = plan(&q(condition)).unwrap();
         let agg = plan.aggregate().unwrap();
-        assert_eq!(
-            (agg.having, agg.keep.is_some()),
-            (None, true),
-            "{condition}"
-        );
+        assert!(matches!(agg.having, Having::Truth(_)), "{condition}");
     }
+    // Beside a COUNT(DISTINCT) the bound waits for the reducers' output, and a truth says the same.
+    let sql = "SELECT CounterID, COUNT(DISTINCT Income) FROM hits GROUP BY CounterID \
+               HAVING COUNT(*) > 1";
+    let pairs = plan(sql).unwrap().aggregate().unwrap().clone();
+    let of = CountBound {
+        aggregate: 1,
+        min: 2,
+        max: u64::MAX,
+    };
+    let beside = Having::CountOfPairs {
+        bound: of,
+        truth: 0,
+    };
+    assert_eq!(pairs.having, beside);
+    assert_eq!(pairs.folded().having, Having::Count(of));
     let refused = [
         q("COUNT(*) IN (1, 2)"),
         q("MIN(URL) > 1"),
@@ -1327,8 +1347,7 @@ fn plans_a_sum_from_names_and_types() {
                 offset: 0,
             }],
             computed: Vec::new(),
-            having: None,
-            keep: None,
+            having: Having::Every,
         })
     );
 }
@@ -1492,7 +1511,7 @@ fn expressions_over_aggregates_are_values_of_each_group() {
         apply(ValueOp::Sub, a(3), a(4)),
     ];
     assert_eq!(agg.computed, computed);
-    assert_eq!((agg.having, agg.keep), (None, Some(5)));
+    assert_eq!(agg.having, Having::Truth(5));
     let targets: Vec<_> = logical
         .sort
         .iter()

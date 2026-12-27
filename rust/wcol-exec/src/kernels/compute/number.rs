@@ -239,9 +239,6 @@ impl Number {
                 let kernel = Kernel::Floats(FloatOp::Round(places), Buffers::one(batch_rows));
                 (column, None, kernel)
             }
-            ColumnExpr::TruncMinute { seconds } => {
-                (seconds, None, part(IntOp::Trunc(DateField::Minute, 86_400)))
-            }
             ColumnExpr::DatePart {
                 column,
                 field,

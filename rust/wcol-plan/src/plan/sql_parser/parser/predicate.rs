@@ -48,7 +48,7 @@ impl<'a> Parser<'a> {
             });
         }
         if self.cur.kind == TokKind::LParen {
-            if let Some(nested) = self.parse_nested_predicate()? {
+            if let Some(nested) = self.parse_nested_predicate() {
                 return Ok(nested);
             }
         }
@@ -171,46 +171,33 @@ impl<'a> Parser<'a> {
         };
         self.bump()?;
         let right = self.parse_expr_bp(0)?;
-        Ok(Expr::Compare {
-            op,
-            left: Box::new(left),
-            right: Box::new(right),
-        })
+        Ok(Expr::compare(op, left, right))
     }
 
     /// `( p AND ... )` as a predicate, or `None`, with the parser where it was, when the
     /// parenthesis opens an expression instead (`(a + 1) = 2`). An expression parsed after a
     /// failed attempt tries none of its own, so nesting costs at most its depth in passes.
-    fn parse_nested_predicate(&mut self) -> PResult<Option<Expr<'a>>> {
-        let (at, cur, depth, nodes) = (self.lx.i, self.cur, self.depth, self.nodes);
-        let subqueries = self.subqueries;
-        self.depth += 1;
-        let nested = if self.depth > MAX_EXPR_DEPTH {
-            None
-        } else {
-            self.bump()?;
-            self.parse_or_predicate()
-                .and_then(|predicate| self.expect(TokKind::RParen).map(|_| predicate))
-                .ok()
-                // A value alone may be an operand, as in `(length(URL)) > 2`: it is read as an
-                // expression, a predicate where no operator follows it.
-                .filter(|predicate| !stands_alone(predicate))
-        };
-        self.depth = depth;
+    fn parse_nested_predicate(&mut self) -> Option<Expr<'a>> {
+        let before = self.clone();
+        let nested = self.deeper(|parser| {
+            parser.bump()?;
+            let predicate = parser.parse_or_predicate()?;
+            parser.expect(TokKind::RParen)?;
+            Ok(predicate)
+        });
+        // A value alone may be an operand, as in `(length(URL)) > 2`: it is read as an
+        // expression, a predicate where no operator follows it.
+        let nested = nested.ok().filter(|predicate| !stands_alone(predicate));
         if nested.is_none() {
-            (self.lx.i, self.cur, self.nodes) = (at, cur, nodes);
-            self.subqueries = subqueries;
+            *self = before;
         }
-        Ok(nested)
+        nested
     }
 
     /// Whether what follows a `(` is a query through its `)`, which may begin with queries in
     /// brackets of their own: `(SELECT 1) EXCEPT SELECT 2`, but not `(SELECT 1) + 1`.
-    pub(super) fn opens_query(&mut self) -> PResult<bool> {
-        let (at, cur) = (self.lx.i, self.cur);
-        let opens = self.skip_query();
-        (self.lx.i, self.cur) = (at, cur);
-        opens
+    pub(super) fn opens_query(&self) -> PResult<bool> {
+        self.clone().skip_query()
     }
 
     /// Whether a query begins here, its leading brackets each closed where a query goes on or
@@ -268,8 +255,7 @@ fn stands_alone(expr: &Expr<'_>) -> bool {
 
 /// The function `name` of `args`, a pattern's match, or its NOT.
 fn matched<'a>(name: &'a str, args: Vec<Expr<'a>>, negated: bool) -> Expr<'a> {
-    let name = Ident(name);
-    let call = Expr::Call { name, args };
+    let call = Expr::call(name, args);
     match negated {
         true => Expr::Not(Box::new(call)),
         false => call,

@@ -123,19 +123,37 @@ impl Table {
 }
 
 fn current_schema(json: &Value) -> Result<&Value, Error> {
-    let Some(schemas) = json["schemas"].as_array() else {
+    if !json["schemas"].is_array() {
         // Version 1 may hold its one schema alone.
         return Some(&json["schema"])
             .filter(|schema| schema.is_object())
             .ok_or(Malformed("no schema"));
-    };
+    }
     let id = json["current-schema-id"]
         .as_i64()
         .ok_or(Malformed("no current schema"))?;
-    schemas
-        .iter()
-        .find(|schema| schema["schema-id"].as_i64() == Some(id))
+    schema(json, id)
+}
+
+/// The item of `json`'s list `list` whose `key` is `id`.
+pub(crate) fn item<'a>(json: &'a Value, list: &str, key: &str, id: i64) -> Option<&'a Value> {
+    let mut items = json[list].as_array()?.iter();
+    items.find(|item| item[key].as_i64() == Some(id))
+}
+
+/// The schema `id`, the current one.
+pub(crate) fn schema(json: &Value, id: i64) -> Result<&Value, Error> {
+    item(json, "schemas", "schema-id", id)
         .ok_or(Malformed("the current schema is not among the schemas"))
+}
+
+/// The snapshot `id`, the current one, and its manifest list.
+pub(crate) fn snapshot(json: &Value, id: i64) -> Result<(&Value, &str), Error> {
+    let snapshot = item(json, "snapshots", "snapshot-id", id)
+        .ok_or(Malformed("the current snapshot is not among the snapshots"))?;
+    let list = snapshot["manifest-list"].as_str();
+    let list = list.ok_or_else(|| Unsupported("a snapshot without a manifest list".into()))?;
+    Ok((snapshot, list))
 }
 
 /// A schema's top-level columns, in order.
@@ -224,20 +242,10 @@ fn sized_type(name: &str) -> Result<ColumnType, Error> {
 
 fn manifest_list(json: &Value) -> Result<Option<String>, Error> {
     // No snapshot is an absent id, a null, or, from older writers, -1.
-    let Some(id) = json["current-snapshot-id"].as_i64().filter(|&id| id != -1) else {
-        return Ok(None);
-    };
-    let snapshot = json["snapshots"]
-        .as_array()
-        .and_then(|all| {
-            all.iter()
-                .find(|one| one["snapshot-id"].as_i64() == Some(id))
-        })
-        .ok_or(Malformed("the current snapshot is not among the snapshots"))?;
-    match snapshot["manifest-list"].as_str() {
-        Some(path) => Ok(Some(path.to_owned())),
-        None => Err(Unsupported("a snapshot without a manifest list".into())),
-    }
+    let current = json["current-snapshot-id"].as_i64().filter(|&id| id != -1);
+    current
+        .map(|id| Ok(snapshot(json, id)?.1.to_owned()))
+        .transpose()
 }
 
 #[cfg(test)]

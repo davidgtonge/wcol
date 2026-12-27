@@ -61,6 +61,9 @@ pub struct Data {
     /// The least and greatest of its values, if its header's statistics give them.
     pub bounds: Option<(i64, i64)>,
     physical: Physical,
+    /// The bytes of a V2 page's repetition levels, before its definition levels. A flat column
+    /// needs none, but some writers give them, each 0.
+    repetition: usize,
     levels: Levels,
 }
 
@@ -72,6 +75,7 @@ impl Data {
             encoding: Encoding::Plain,
             bounds: None,
             physical: Physical::Int32,
+            repetition: 0,
             levels: Levels::None,
         }
     }
@@ -84,7 +88,7 @@ enum Levels {
     None,
     /// A V1 page's: a 4-byte length, then the levels, before the values.
     V1,
-    /// A V2 page's: its first `bytes`, holding exactly `nulls` NULLs.
+    /// A V2 page's: `bytes` after its repetition levels, holding exactly `nulls` NULLs.
     V2 { bytes: usize, nulls: u32 },
 }
 
@@ -177,12 +181,13 @@ fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
             .filter(|&e| supported(column.physical, e))
             .ok_or(unread(code))
     };
-    let data = |rows, encoding, levels| {
+    let data = |rows, encoding, repetition, levels| {
         Kind::Data(Data {
             rows,
             encoding,
             bounds: None,
             physical: column.physical,
+            repetition,
             levels,
         })
     };
@@ -206,17 +211,20 @@ fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
                 (true, code) => return Err(unread(code.ok_or(Malformed::Header)?)),
             };
             let rows = count(h.data_v1_num_values)?;
-            (data(rows, encoding(h.data_v1_encoding)?, levels), 0, true)
+            let encoding = encoding(h.data_v1_encoding)?;
+            (data(rows, encoding, 0, levels), 0, true)
         }
         Some(3) => {
             let v2 = h.data_v2.ok_or(Malformed::Header)?;
             let (rows, nulls) = (count(v2.num_rows)?, count(v2.num_nulls)?);
             let defs = count(v2.definition_levels_bytes)? as usize;
-            // A flat column has one value per row and no repetition levels; a required one has
-            // no NULLs and no definition levels either.
-            let flat = count(v2.num_values)? == rows && count(v2.repetition_levels_bytes)? == 0;
+            let repetition = count(v2.repetition_levels_bytes)? as usize;
+            let raw = repetition.saturating_add(defs);
+            // A flat column has one value per row, whatever its repetition levels; a required one
+            // has no NULLs and no definition levels.
+            let flat = count(v2.num_values)? == rows;
             let required = nulls == 0 && defs == 0;
-            if !flat || nulls > rows || defs > stored.min(size) || !(column.optional || required) {
+            if !flat || nulls > rows || raw > stored.min(size) || !(column.optional || required) {
                 return Err(Malformed::Header);
             }
             let levels = match column.optional {
@@ -224,8 +232,8 @@ fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
                 false => Levels::None,
             };
             (
-                data(rows, encoding(v2.encoding)?, levels),
-                defs,
+                data(rows, encoding(v2.encoding)?, repetition, levels),
+                raw,
                 v2.is_compressed,
             )
         }

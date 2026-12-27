@@ -101,8 +101,7 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
     ),
     // Valid, or as a known writer writes them, and refused all the same: these are WCOL's to mend.
     // Parquet.Net does not say that a chunk has a dictionary; fastparquet writes an empty list's
-    // element type as 0; an empty table's chunks start at 0; a gzip page may be of several
-    // members; and a flat column may still have repetition levels.
+    // element type as 0; and an empty table's chunks start at 0.
     (
         ErrorClass::Refused,
         "and the scan has 0 left for dictionaries",
@@ -117,16 +116,6 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
         ErrorClass::BadInput,
         "the chunk of column ",
         "empty.parquet",
-    ),
-    (
-        ErrorClass::BadInput,
-        "its data is not of the size its header gives",
-        "concatenated_gzip_members.parquet",
-    ),
-    (
-        ErrorClass::BadInput,
-        "its header is damaged, or does not fit the column",
-        "rle_boolean_encoding.parquet",
     ),
     // Damaged, or at odds with its own footer, where DuckDB is more lenient.
     (

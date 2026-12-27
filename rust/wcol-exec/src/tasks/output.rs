@@ -10,7 +10,6 @@ use crate::kernels::compute::Computing;
 use crate::kernels::filter::BatchFilter;
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
-use crate::kernels::topk::{Offered, TopKOp};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::program::{Combine, Keep, Rows, ScanOutput};
@@ -23,9 +22,11 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use combine::CombineOutput;
 pub(crate) use memory::{output_bytes, rows_bytes, views_bytes};
+use topk::{Offered, TopKOp};
 
 pub(crate) mod combine;
 mod memory;
+mod topk;
 
 /// What a task's write put in a port's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

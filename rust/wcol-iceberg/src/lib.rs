@@ -15,6 +15,7 @@ use std::fmt;
 pub mod append;
 mod avro;
 mod avro_write;
+mod crc32;
 mod field_ids;
 mod inflate;
 mod manifest;

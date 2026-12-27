@@ -7,14 +7,11 @@
 use std::borrow::Cow;
 
 use super::lower::same_name;
-use super::plan::{
-    cast_to, casts_to_text, decimal_literal, expr_to_literal, expression, output_name, result_scale,
-};
+use super::plan::{decimal_literal, expr_to_literal, expression, output_name, result_scale};
 use super::{
-    AggFn, BinOp, Expr, Function, Ident, JoinKind, PlanError, QuantileOf, Source, Written,
+    AggFn, BinOp, CastKind, Expr, Function, Ident, JoinKind, PlanError, QuantileOf, Source, Written,
 };
 use wcol_data::catalog::TimeUnit;
-use wcol_exec::program::compute::CastTo;
 use wcol_exec::program::result_columns::Print;
 use wcol_predicate::Literal;
 
@@ -262,8 +259,8 @@ impl<'a> Scope<'_, 'a> {
                 return self.common(values.chain(otherwise.as_deref()));
             }
             // An INTERVAL adds no type to the time it moves, whose TIMESTAMP the plan prints.
-            Expr::Cast { to, .. } if to.0.eq_ignore_ascii_case("interval") => return Ok(None),
-            Expr::Cast { to, .. } => cast(*to)?,
+            Expr::Cast { to, .. } if to.kind == CastKind::Interval => return Ok(None),
+            Expr::Cast { to, .. } => cast(to.kind)?,
             Expr::Subquery(subquery) => {
                 let columns = query_columns(&subquery.query, self.tables, self.reads)?;
                 let first = columns.into_iter().next();
@@ -412,16 +409,15 @@ fn sum(of: ResultType) -> ResultType {
     }
 }
 
-fn cast(to: Ident<'_>) -> Result<ResultType, PlanError> {
-    let named = |name: &str| to.0.eq_ignore_ascii_case(name);
-    Ok(match cast_to(to) {
-        Some(CastTo::Int32) => Int32,
-        Some(CastTo::Int64) => Int64,
-        Some(CastTo::Float) => Float64,
-        _ if casts_to_text(to) => Text,
-        _ if named("date") => ResultType::Date,
-        _ if named("boolean") => Boolean,
-        _ => {
+fn cast(to: CastKind) -> Result<ResultType, PlanError> {
+    Ok(match to {
+        CastKind::Int32 => Int32,
+        CastKind::Int64 => Int64,
+        CastKind::Double => Float64,
+        CastKind::Text => Text,
+        CastKind::Date => ResultType::Date,
+        CastKind::Boolean => Boolean,
+        CastKind::Timestamp { .. } | CastKind::Interval | CastKind::Other => {
             return Err(PlanError::Unsupported(
                 "the type of a cast WCOL does not make",
             ))

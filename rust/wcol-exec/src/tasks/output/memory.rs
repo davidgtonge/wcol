@@ -6,8 +6,8 @@ use wcol_data::error::{ErrorClass, WcolError};
 use wcol_data::WcolColumn;
 
 use super::combine::{self, RowHashes};
+use super::topk::TopKOp;
 use super::{top_k_room, OpenError};
-use crate::kernels::topk::TopKOp;
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
 use crate::tasks::scan::program::{RowSend, Rows, ScanOutput};

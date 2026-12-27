@@ -1,6 +1,5 @@
 use super::RowSortKey;
 use super::*;
-use crate::kernels::topk::TopKOp;
 use std::collections::HashSet;
 use std::sync::Arc;
 use wcol_data::error::ErrorClass;
@@ -220,56 +219,6 @@ fn float_nan_and_signed_zero_follow_float_key() {
     assert_eq!(float_key(-0.0), float_key(0.0));
     assert_eq!(&got[..2], &[0, 3]);
     assert_eq!(got[3], 1);
-}
-
-#[test]
-fn topk_matches_sort_then_limit_for_every_n() {
-    let keys = [Some(5i64), None, Some(1), Some(5), Some(-2), Some(1), None];
-    let batch = i64_batch(&[0, 1, 2, 3, 4, 5, 6], &keys);
-    let sorted = sort_rows(
-        std::slice::from_ref(&batch),
-        &[RowSortKey {
-            column: 1,
-            order: KeyOrder::DESCENDING,
-        }],
-    )
-    .unwrap();
-    let sorted_ids = ids_of(&sorted);
-    for n in 0..=keys.len() {
-        let top = TopKOp::take(
-            vec![RowSortKey {
-                column: 1,
-                order: KeyOrder::DESCENDING,
-            }],
-            n,
-            std::slice::from_ref(&batch),
-        )
-        .unwrap();
-        assert_eq!(ids_of(&top), sorted_ids[..n]);
-    }
-}
-
-#[test]
-fn topk_orders_strings_as_sort_does_across_batches() {
-    // Bytes order ('ab' before 'b', 'Å' after 'z'), NULLs last, equal keys in arrival order.
-    let text = |s: &'static str| Some(s.as_bytes());
-    let batches = [
-        utf8_batch(&[0, 1, 2], &[text("b"), None, text("ab")]),
-        utf8_batch(
-            &[3, 4, 5, 6],
-            &[text("Ålpha"), text(""), text("ab"), text("z")],
-        ),
-    ];
-    let key = RowSortKey {
-        column: 1,
-        order: KeyOrder::ASCENDING,
-    };
-    let sorted = ids_of(&sort_rows(&batches, &[key]).unwrap());
-    assert_eq!(sorted, vec![4, 2, 5, 0, 6, 3, 1]);
-    for n in 0..=sorted.len() {
-        let top = TopKOp::take(vec![key], n, &batches).unwrap();
-        assert_eq!(ids_of(&top), sorted[..n], "top {n}");
-    }
 }
 
 /// `batches`' rows by column 1, the plan's integer sum, as one batch.

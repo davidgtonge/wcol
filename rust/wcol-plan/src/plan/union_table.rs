@@ -4,7 +4,7 @@
 
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::refusal::{bad_input, refused};
-use crate::plan::sql_parser::{Expr, Ident, Query};
+use crate::plan::sql_parser::{Expr, Query};
 use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
@@ -85,11 +85,7 @@ pub(crate) fn cast_floats(
         ));
     }
     for (item, _) in (query.select.iter_mut().zip(casts)).filter(|(_, cast)| *cast) {
-        let expr = Box::new(std::mem::replace(&mut item.expr, Expr::Null));
-        item.expr = Expr::Cast {
-            expr,
-            to: Ident("DOUBLE"),
-        };
+        item.expr = Expr::cast(std::mem::replace(&mut item.expr, Expr::Null), "double");
     }
     Ok(())
 }

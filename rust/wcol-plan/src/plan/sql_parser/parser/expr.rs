@@ -144,10 +144,15 @@ impl<'a> Parser<'a> {
             return self.parse_interval();
         }
         // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
-        let typed = ["date", "timestamp", "timestamptz"];
-        if self.cur.kind == TokKind::Str && typed.iter().any(|ty| id.0.eq_ignore_ascii_case(ty)) {
-            let expr = Box::new(self.parse_primary()?);
-            return Ok(Expr::Cast { expr, to: id });
+        let zoned = id.0.eq_ignore_ascii_case("timestamp")
+            && (self.cur_is("with") || self.cur_is("without"));
+        if zoned || self.cur.kind == TokKind::Str {
+            let to = self.type_named(id)?;
+            if matches!(to.kind, CastKind::Date | CastKind::Timestamp { .. }) {
+                let text = self.expect(TokKind::Str)?;
+                let expr = Box::new(Expr::Str(string_value(text.lex)));
+                return Ok(Expr::Cast { expr, to });
+            }
         }
         if id.0.eq_ignore_ascii_case("cast") && self.eat(TokKind::LParen)? {
             return self.parse_cast();
@@ -431,13 +436,31 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// A type's name, its first word: `DOUBLE PRECISION` is `DOUBLE`.
-    fn parse_type(&mut self) -> PResult<Ident<'a>> {
+    fn parse_type(&mut self) -> PResult<CastType<'a>> {
         let name = self.parse_ident()?;
-        if name.0.eq_ignore_ascii_case("double") {
-            self.eat_ident_word("precision")?;
+        self.type_named(name)
+    }
+
+    /// The type `name` begins, whose other words are read: `DOUBLE PRECISION` is `DOUBLE`.
+    fn type_named(&mut self, Ident(name): Ident<'a>) -> PResult<CastType<'a>> {
+        let mut to = CastType::named(name);
+        match to.kind {
+            CastKind::Double if name.eq_ignore_ascii_case("double") => {
+                self.eat_ident_word("precision")?;
+            }
+            CastKind::Timestamp { utc: false } if name.eq_ignore_ascii_case("timestamp") => {
+                let with = self.eat_ident_word("with")?;
+                if with || self.eat_ident_word("without")? {
+                    self.expect_ident_word("time")?;
+                    self.expect_ident_word("zone")?;
+                }
+                if with {
+                    to = CastType::named("timestamp with time zone");
+                }
+            }
+            _ => {}
         }
-        Ok(name)
+        Ok(to)
     }
 
     /// `CASE WHEN p THEN x ... [ELSE y] END`, from its `CASE`. `CASE value WHEN x THEN ...` is

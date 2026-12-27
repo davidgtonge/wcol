@@ -180,6 +180,22 @@ fn names_columns_by_their_places() {
 }
 
 #[test]
+fn a_cast_names_its_type_as_trino_does() {
+    for to in [
+        "float8",
+        "int4",
+        "text",
+        "datetime",
+        "timestamptz",
+        "TIMESTAMP WITH TIME ZONE",
+    ] {
+        let sql = format!("SELECT CAST('2020-01-01' AS {to}) AS c FROM t");
+        let why = "a cast but to INTEGER, BIGINT, DOUBLE, VARCHAR, DATE or TIMESTAMP";
+        assert_eq!(refused(&sql, &COLUMNS), Err(why), "{to}");
+    }
+}
+
+#[test]
 fn says_what_may_differ() {
     for (sql, why) in [
         ("SELECT id / 2 AS h FROM t", "a division"),

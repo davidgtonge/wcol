@@ -267,12 +267,12 @@ fn a_flat_file_is_read() {
     let chunk = Chunk {
         start: 354,
         len: 50,
-        uncompressed: 100,
+        uncompressed: std::num::NonZeroU64::new(100),
         dictionary: None,
         codec: Codec::Snappy.code(),
         encodings: Some(1 | 1 << 3),
     };
-    assert_eq!(footer.chunk(1, 1), chunk);
+    assert_eq!(*footer.chunk(1, 1), chunk);
     let column = ColumnType {
         physical: Physical::ByteArray,
         optional: true,
@@ -297,7 +297,7 @@ fn a_chunk_may_use_the_encodings_its_footer_lists_or_any_if_none() {
     let may_use = |g, c, e| footer.chunk(g, c).may_use(e);
     assert!(may_use(0, 1, Encoding::Dictionary) && may_use(0, 1, Encoding::DeltaByteArray));
     assert!(!may_use(0, 1, Encoding::Rle) && !may_use(0, 1, Encoding::DeltaLengthByteArray));
-    assert!(!may_use(0, 2, Encoding::Plain));
+    assert!(may_use(0, 2, Encoding::Dictionary) && may_use(0, 2, Encoding::Plain));
     assert!(may_use(1, 1, Encoding::DeltaByteArray) && may_use(1, 1, Encoding::Plain));
     assert!(may_use(1, 2, Encoding::Dictionary) && !may_use(1, 2, Encoding::Plain));
     assert!(may_use(1, 0, Encoding::DeltaByteArray) && !may_use(1, 0, Encoding::Plain));
@@ -394,6 +394,48 @@ fn a_dictionary_offset_counts_only_before_the_data_page() {
         (chunk.start, chunk.len, chunk.dictionary),
         (104, 100, Some(46))
     );
+}
+
+/// parquet-cpp gives an empty table's chunks a data page at 0, before its dictionary page. None
+/// of their pages is read, where those of a row group of some rows must lie in the file.
+#[test]
+fn a_chunk_of_no_rows_may_lie_anywhere() {
+    let placed = |rows| {
+        let (schema, mut groups) = flat();
+        groups[1].0 = Some(rows);
+        let name = &mut groups[1].1[1];
+        (name.data, name.dictionary) = (Some(0), Some(354));
+        read(&metadata(&schema, &groups, Some(10 + rows)), END)
+    };
+    let footer = placed(0).unwrap();
+    let none = Chunk {
+        codec: Codec::Snappy.code(),
+        ..Chunk::ABSENT
+    };
+    assert_eq!((footer.rows(), *footer.chunk(1, 1)), (10, none));
+    // One in its place is kept as it is.
+    assert_eq!(
+        (footer.chunk(1, 2).start, footer.chunk(1, 2).len),
+        (404, 50)
+    );
+    let (row_group, column) = (1, 1);
+    assert_eq!(placed(5), Err(FooterError::Chunk { row_group, column }));
+}
+
+/// No page takes 0 bytes, so a footer that says a chunk's do says nothing: the chunk may still be
+/// read, and is weighed by its bytes in the file.
+#[test]
+fn a_chunk_said_to_decompress_to_nothing_has_no_size() {
+    let footer = read_flat(|_, groups| groups[1].1[1].uncompressed = Some(0)).unwrap();
+    let chunk = footer.chunk(1, 1);
+    assert_eq!((chunk.uncompressed, chunk.weight()), (None, 50));
+    let sized = footer.chunk(0, 1);
+    assert_eq!(
+        sized.uncompressed.map(|size| size.get()),
+        Some(sized.weight())
+    );
+    assert!(!footer.sizes_every_chunk());
+    assert!(read_flat(|_, _| {}).unwrap().sizes_every_chunk());
 }
 
 #[test]
@@ -667,6 +709,7 @@ fn every_converted_type_is_read() {
         (20, L::Bson),
         (21, L::Interval),
         (22, L::Other(0)),
+        (24, L::Null),
     ];
     for (code, want) in expected {
         assert_eq!(logical(|w| w.field_i32(6, code)), want, "{code}");

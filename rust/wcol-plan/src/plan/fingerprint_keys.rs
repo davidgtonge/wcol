@@ -404,7 +404,7 @@ mod tests {
             rows,
             dictionary_in_span: false,
             codec: 0,
-            uncompressed: 1,
+            uncompressed: std::num::NonZeroU64::new(1),
             encodings: None,
             dictionary_bytes: None,
             int_range,
@@ -416,11 +416,7 @@ mod tests {
                 chunk(row_group, rows[1], 1, None),
             ]
         });
-        let hits = ParquetObject {
-            object_id: "hits.parquet".to_string(),
-            chunks: chunks.collect(),
-            deleted: Vec::new(),
-        };
+        let hits = ParquetObject::of_chunks("hits.parquet", chunks.collect());
         let metadata = ParquetMetadataCatalog {
             objects: vec![hits],
             leaves: (columns.iter())

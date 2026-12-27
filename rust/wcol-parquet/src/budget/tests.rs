@@ -1,4 +1,5 @@
 use super::*;
+use std::num::NonZeroU64;
 
 fn regions(bytes: usize, shares: &[Option<u64>]) -> Vec<Range<usize>> {
     let mut regions = Vec::with_capacity(shares.len());
@@ -52,7 +53,7 @@ fn sized(sizes: [u64; 4]) -> Footer {
     let chunk = |(uncompressed, encodings)| footer::Chunk {
         start: 4,
         len: 1,
-        uncompressed,
+        uncompressed: NonZeroU64::new(uncompressed),
         dictionary: None,
         codec: codec::Codec::Uncompressed.code(),
         encodings,
@@ -102,13 +103,47 @@ fn footer_budgets_hold_the_row_group_that_needs_the_most() {
     );
 }
 
+/// Where the footer gives no size, a page is bound by what its chunk's bytes on disk can
+/// decompress to, or by the most a page header can say: never by 0, which no page fits.
+#[test]
+fn a_chunk_of_no_size_bounds_its_pages_by_its_bytes_on_disk() {
+    let budgets = |codec: codec::Codec, len, encoding: Encoding| {
+        let chunk = footer::Chunk {
+            start: 4,
+            len,
+            uncompressed: None,
+            dictionary: Some(30),
+            codec: codec.code(),
+            encodings: Some(encoding.codes()),
+        };
+        let column = footer::Leaf::flat("c", Physical::ByteArray, true);
+        let footer = Footer::new(vec![column], vec![1], vec![chunk]).unwrap();
+        let budgets = footer_budgets(&footer, &[0]).unwrap();
+        let share = string_share(&footer, 0, 0);
+        (budgets.page_bytes, budgets.dictionary_bytes, share)
+    };
+    use codec::Codec as C;
+    use Encoding as E;
+    let most = i32::MAX as usize;
+    assert_eq!(budgets(C::Uncompressed, 300, E::Plain), (300, 30, None));
+    // Snappy decompresses at most 64 bytes from 3.
+    assert_eq!(budgets(C::Snappy, 300, E::Plain), (6400, 640, None));
+    assert_eq!(budgets(C::Snappy, 1 << 40, E::Plain), (most, 640, None));
+    assert_eq!(budgets(C::Zstd, 300, E::Plain), (most, most, None));
+    // DELTA_BYTE_ARRAY's values take a page's size again, and room among the strings.
+    assert_eq!(
+        budgets(C::Snappy, 300, E::DeltaByteArray),
+        (12_800, 640, Some(6400))
+    );
+}
+
 /// Two INT64 columns whose chunks lie at `spans`, row group by row group, of `rows` each.
 fn placed(rows: &[u64], spans: &[(u64, u64)]) -> Footer {
     let column = |i| footer::Leaf::flat(&format!("c{i}"), Physical::Int64, false);
     let chunk = |&(start, len): &(u64, u64)| footer::Chunk {
         start,
         len,
-        uncompressed: len,
+        uncompressed: NonZeroU64::new(len),
         dictionary: None,
         codec: codec::Codec::Uncompressed.code(),
         encodings: Some(Encoding::Plain.codes()),
@@ -165,7 +200,7 @@ fn string_room_is_claimed_only_where_values_are_packed() {
         let chunk = footer::Chunk {
             start: 4,
             len: 10,
-            uncompressed: 77,
+            uncompressed: NonZeroU64::new(77),
             dictionary: None,
             codec: codec::Codec::Uncompressed.code(),
             encodings: codes,
@@ -193,7 +228,7 @@ fn a_dictionary_is_bound_by_its_page_on_disk() {
     let chunk = |codec, dictionary| footer::Chunk {
         start: 4,
         len: 100,
-        uncompressed: 1000,
+        uncompressed: NonZeroU64::new(1000),
         dictionary,
         codec,
         encodings: Some(Encoding::Plain.codes()),

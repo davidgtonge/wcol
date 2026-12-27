@@ -482,7 +482,7 @@ impl Scanner {
                 };
                 self.current
                     .columns
-                    .push(ChunkReader::new(place, column, chunk, rows));
+                    .push(ChunkReader::new(place, column, *chunk, rows));
             }
             debug_assert!(self.outputs.iter().all(|o| o.rows() == 0), "rows kept");
             let shares = self

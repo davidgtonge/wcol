@@ -42,6 +42,7 @@ pub struct CopiedChunk {
     /// The bytes its dictionary page takes before its data pages, or 0 where it has none.
     pub dictionary: u64,
     pub compressed: u64,
+    /// 0 where its input's footer does not say, as the copy's then does not either.
     pub uncompressed: u64,
 }
 

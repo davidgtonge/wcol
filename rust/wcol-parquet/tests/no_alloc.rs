@@ -356,7 +356,7 @@ fn scanning_fixture_columns_allocates_only_when_built() {
         let largest = order
             .iter()
             .flat_map(|&g| (0..footer.leaves().len()).map(move |c| (g, c)))
-            .map(|(g, c)| footer.chunk(g, c).uncompressed as usize)
+            .map(|(g, c)| footer.chunk(g, c).largest_page() as usize)
             .max()
             .unwrap();
         for leaf in 0..footer.leaves().len() {

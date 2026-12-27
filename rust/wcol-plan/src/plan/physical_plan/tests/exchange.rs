@@ -215,7 +215,7 @@ fn sorted_export(
     let chunks = (0..2).flat_map(|row_group| {
         [0, 1].map(|column| ChunkMeta {
             rows: rows / 2,
-            uncompressed: if column == 1 { text_bytes / 2 } else { 4_000 },
+            uncompressed: NonZeroU64::new(if column == 1 { text_bytes / 2 } else { 4_000 }),
             ..chunk(
                 column,
                 row_group,

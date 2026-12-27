@@ -23,6 +23,7 @@ fn iceberg_answer(table: &str, data: &[Vec<u8>], sql: &str, nodes: u32) -> serde
             .collect(),
         iceberg: vec![IcebergTable::parse(table.as_bytes()).unwrap()],
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

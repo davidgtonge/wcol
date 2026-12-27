@@ -1,4 +1,4 @@
-{#- A table is a Parquet export (`session.build`). Its relation is replaced by one object write. -#}
+{#- A table is a Parquet export (`session.build`). Its relation is replaced in one step. -#}
 {% materialization table, adapter='wcol' %}
   {%- set target_relation = this.incorporate(type='table') -%}
   {% do wcol__check_table_config() %}
@@ -43,7 +43,7 @@
 {% endmaterialization %}
 
 {% materialization seed, adapter='wcol' %}
-  {% do wcol__unsupported("seeds", "the adapter does not upload files. Put the data in the bucket as Parquet and declare it as a source") %}
+  {% do wcol__unsupported("seeds", "the adapter does not copy files. Declare the data as a source: Parquet, or on this machine a CSV file too") %}
 {% endmaterialization %}
 
 {% materialization clone, adapter='wcol' %}

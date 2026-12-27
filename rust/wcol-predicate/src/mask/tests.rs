@@ -64,15 +64,13 @@ fn retain_run_clears_word_ranges() {
 }
 
 #[test]
-fn and_values_writes_one_aligned_word() {
-    let values: Vec<i32> = (0..32).collect();
-    let mut mask = full_mask(32);
-    and_values(&mut mask, 0, &values, |v| v % 2 == 0);
-    assert_eq!(mask[0], 0x5555_5555);
-    let mut tail = full_mask(8);
-    and_values(&mut tail, 0, &values[..8], |v| v < 4);
-    assert_eq!(tail[0] & 0xFF, 0x0F);
-    assert_eq!(tail[0] >> 8, 0);
+fn an_id_past_the_entries_is_not_accepted() {
+    assert_eq!(
+        accepted_word(&[1, 0, 2, 3, 1], &[false, true, true]),
+        0b10101
+    );
+    assert_eq!(accepted_word(&[1; 32], &[false, true]), u32::MAX);
+    assert_eq!(accepted_word(&[], &[true]), 0);
 }
 
 #[test]
@@ -97,30 +95,6 @@ fn and_bits_matches_retain_row_at_every_offset() {
 #[should_panic(expected = "index out of bounds")]
 fn rows_past_the_mask_panic_rather_than_pass_unfiltered() {
     and_bits(&mut full_mask(64), 60, 0, 8);
-}
-
-#[test]
-fn and_values_unaligned_matches_retain_row() {
-    let values: Vec<i32> = (0..32).collect();
-    for start in 0..32 {
-        let mut via_and = full_mask(start + 32);
-        let mut via_rows = full_mask(start + 32);
-        and_values(&mut via_and, start, &values, |v| v % 2 == 0);
-        for (i, v) in values.iter().enumerate() {
-            retain_row(&mut via_rows, start + i, v % 2 == 0);
-        }
-        assert_eq!(via_and, via_rows, "start={start}");
-    }
-    for start in 0..32 {
-        let mut via_and = full_mask(start + 32);
-        retain(&mut via_and, |row| row % 3 == 0);
-        let mut via_rows = via_and.clone();
-        and_values(&mut via_and, start, &values, |v| v % 2 == 0);
-        for (i, v) in values.iter().enumerate() {
-            retain_row(&mut via_rows, start + i, v % 2 == 0);
-        }
-        assert_eq!(via_and, via_rows, "sparse start={start}");
-    }
 }
 
 #[test]

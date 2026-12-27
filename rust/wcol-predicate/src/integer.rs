@@ -1,7 +1,9 @@
 //! Compiled integer predicates.
 
 use rustc_hash::FxHashSet;
+use wcol_data::IntValues;
 
+use crate::mask;
 use crate::spec::{CmpOp, Literal};
 
 /// Exclusive `f64` magnitude of values that are not `i64` (`2^63`).
@@ -304,6 +306,78 @@ fn listed(list: IntList, negated: bool) -> IntPred {
     } else {
         IntPred::In { list, negated }
     }
+}
+
+/// Clear the rows from `start` whose value of `values` fails `pred`, or that `present` says are
+/// NULL. The scanner's rows and the executor's both come here, and it may be inlined in both: one
+/// compiled copy for the two saved 2.6 KB of the Node module, gzipped, and cost a scan's `=` on
+/// an id 1.7% more instructions (2026-12-27).
+#[inline]
+pub fn retain_ints(
+    mask: &mut [u32],
+    start: usize,
+    values: IntValues<'_>,
+    present: &[u8],
+    pred: &IntPred,
+) {
+    match values {
+        IntValues::I64(v) => retain_values(mask, start, v, present, pred),
+        IntValues::I32(v) => retain_values(mask, start, v, present, pred),
+        IntValues::Bools(v) => retain_values(mask, start, v, present, pred),
+    }
+}
+
+/// [`retain_ints`] from the mask's first row, testing only the rows selected: for a caller that
+/// knows them to be few.
+pub fn retain_few_ints(mask: &mut [u32], values: IntValues<'_>, present: &[u8], pred: &IntPred) {
+    let test = |v| pred.test(v);
+    match values {
+        IntValues::I64(v) => retain_selected(mask, 0, v, present, test),
+        IntValues::I32(v) => retain_selected(mask, 0, v, present, test),
+        IntValues::Bools(v) => retain_selected(mask, 0, v, present, test),
+    }
+}
+
+/// [`retain_ints`] of one width. A range, as `=`, `<` and BETWEEN compile to, is matched once
+/// for all the values and tested at their width, 32 rows at a time, so that its test has no
+/// branch and runs in vector lanes.
+fn retain_values<T: Copy + PartialOrd + Into<i64> + TryFrom<i64>>(
+    mask: &mut [u32],
+    start: usize,
+    values: &[T],
+    present: &[u8],
+    pred: &IntPred,
+) {
+    let range = match *pred {
+        IntPred::Range { lo, hi } => T::try_from(lo).ok().zip(T::try_from(hi).ok()),
+        _ => None,
+    };
+    let Some((lo, hi)) = range else {
+        return retain_selected(mask, start, values, present, |v| pred.test(v));
+    };
+    for (block, (values, present)) in values.chunks(32).zip(present.chunks(32)).enumerate() {
+        let passed = mask::filter_word(values, |v| in_range(lo, hi, v));
+        let valued = mask::filter_word(present, |p| p != 0);
+        let n = values.len() as u32;
+        mask::and_bits(mask, start + block * 32, passed & valued, n);
+    }
+}
+
+/// [`retain_ints`] of one width, a selected row at a time. Generic over the test so that each
+/// caller has a compiled loop of its own: ranges, which [`retain_values`] tests otherwise, come
+/// here from [`retain_few_ints`], and one loop for both cost an `IN` 3% to 5% (2026-12-27).
+fn retain_selected<T: Copy + Into<i64>>(
+    mask: &mut [u32],
+    start: usize,
+    values: &[T],
+    present: &[u8],
+    test: impl Fn(i64) -> bool,
+) {
+    debug_assert_eq!(present.len(), values.len());
+    mask::retain_range(mask, start, start + values.len(), |row| {
+        let i = row - start;
+        present[i] != 0 && test(values[i].into())
+    });
 }
 
 #[cfg(test)]

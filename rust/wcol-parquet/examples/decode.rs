@@ -200,7 +200,7 @@ fn main() {
         .plan
         .chunks
         .iter()
-        .map(|c| c.pages.uncompressed)
+        .map(|c| c.pages.largest_page())
         .max()
         .unwrap();
     let mut buffers = Buffers::new(largest as usize);

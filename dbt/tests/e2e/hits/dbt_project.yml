@@ -1,0 +1,10 @@
+name: wcol_hits
+version: "1.0"
+profile: wcol_shop
+
+flags:
+  send_anonymous_usage_stats: false
+
+models:
+  wcol_hits:
+    +materialized: table

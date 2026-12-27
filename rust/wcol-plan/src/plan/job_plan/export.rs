@@ -43,7 +43,7 @@ pub(super) fn plan_export(
     };
     let destination = Destination::of(to, layout, host.append.as_ref())?;
     let batch_rows = host.batch_rows;
-    let mut sources = job_tables(request, &host.files, &host.iceberg)?;
+    let mut sources = job_tables(host)?;
     let sql = export_sql(sql, &request.sources()[0].table);
     // A top-k a JSON answer reads late is exported from the same two graphs. A
     // partitioned export of a top-k is refused below, as one pass refuses it.

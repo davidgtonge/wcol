@@ -40,7 +40,8 @@ impl ArrowTable {
     pub fn read(mut stream: ArrowArrayStream) -> WcolResult<Self> {
         let mut table = Self::empty(&stream.schema()?)?;
         while let Some(chunk) = stream.next_array()? {
-            table.add(chunk)?;
+            // SAFETY: whoever made the stream has each of its arrays be of its schema.
+            unsafe { table.add(chunk)? };
         }
         Ok(table)
     }
@@ -55,13 +56,14 @@ impl ArrowTable {
     ) -> WcolResult<Self> {
         let mut table = Self::empty(schema)?;
         for chunk in chunks {
-            table.add(chunk?)?;
+            // SAFETY: the caller's.
+            unsafe { table.add(chunk?)? };
         }
         Ok(table)
     }
 
     fn empty(schema: &ArrowSchema) -> WcolResult<Self> {
-        if schema.text(schema.format)? != "+s" {
+        if schema.format()? != "+s" {
             return Err(bad("a stream of no record batches"));
         }
         let fields = schema.children()?;
@@ -77,14 +79,16 @@ impl ArrowTable {
     }
 
     /// Hold `chunk` too, once each of its columns is seen to be what its scans rely on.
-    fn add(&mut self, chunk: ArrowArray) -> WcolResult<()> {
+    ///
+    /// # Safety
+    /// It is a batch of the schema that the table was made of ([`Self::empty`]).
+    unsafe fn add(&mut self, chunk: ArrowArray) -> WcolResult<()> {
         let rows = u32::try_from(chunk.length)
             .map_err(|_| bad("a batch of more than 4,294,967,295 rows"))?;
         if chunk.n_children != self.columns.len() as i64 {
             return Err(bad("a batch without a column for each field"));
         }
-        let whole = chunk.valid(chunk.offset, rows as usize)?;
-        if whole.is_some_and(|valid| !(0..rows as usize).all(|row| valid.get(row))) {
+        if chunk.has_null_rows()? {
             return Err(bad("a batch that is NULL in some rows as a whole"));
         }
         for (at, column) in self.columns.iter_mut().enumerate() {
@@ -96,9 +100,9 @@ impl ArrowTable {
             else {
                 continue;
             };
-            let known = chunk
-                .column(at, *layout)
-                .and_then(|column| facts_of(&column, rows as usize));
+            // SAFETY: the layout is of the schema's type for the column, which is the caller's.
+            let column = unsafe { chunk.column(at, *layout) };
+            let known = column.and_then(|column| facts_of(&column, rows as usize));
             // Planning proves from the schema that a column has no NULL, and what runs relies on it.
             let known = known.and_then(|known| match known.nulls && leaf.max_def == 0 {
                 true => Err(bad("NULLs in a column that its schema says has none")),
@@ -148,9 +152,9 @@ impl HeldTable for Held {
     fn column(&self, chunk: u32, column: u32) -> HeldColumn<'_> {
         let read = || {
             let layout = (*self.layouts.get(column as usize)?)?;
-            self.chunks[chunk as usize]
-                .column(column as usize, layout)
-                .ok()
+            let chunk = &self.chunks[chunk as usize];
+            // SAFETY: as `add` had it when it took the chunk.
+            unsafe { chunk.column(column as usize, layout) }.ok()
         };
         // Each column of each chunk was made once before, as the table was.
         read().expect("a column that was read as its table was made")

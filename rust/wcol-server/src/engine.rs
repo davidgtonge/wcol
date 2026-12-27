@@ -228,6 +228,11 @@ impl Engine {
                 .map(|file| TableFile::Parquet(Arc::clone(&file.plan)))
                 .collect::<Vec<_>>(),
         });
+        // An Iceberg table's files are chosen for each query.
+        let statistics = tables.iter().flat_map(|open| match open {
+            Open::Files(files) => files.statistics().collect(),
+            Open::Lake(_) => vec![None],
+        });
         let request = PlanRequest {
             max_nodes: match tables.iter().any(Open::any_elsewhere) {
                 true => remote_scans(limits.workers, limits.memory),
@@ -246,6 +251,7 @@ impl Engine {
             },
             files: files.collect(),
             iceberg,
+            statistics: statistics.collect(),
             min_bytes_per_node: None,
             hash_reducers: None,
             append: None,

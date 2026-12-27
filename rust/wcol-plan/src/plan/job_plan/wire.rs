@@ -144,6 +144,8 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
         files,
         iceberg,
         append,
+        // What a request brings is planned over once.
+        statistics: Vec::new(),
         min_bytes_per_node,
         hash_reducers: hash_raw.filter(|&count| count > 0),
     })

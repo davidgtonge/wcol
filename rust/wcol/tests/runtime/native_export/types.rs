@@ -304,6 +304,7 @@ fn export_tables(
         files: read.collect::<WcolResult<_>>()?,
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: reducers,
     };

@@ -153,6 +153,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 | Logical type | Physical types | Printed |
 |---|---|---|
 | none, or an integer of any width ([unsigned ones](#columns-it-cannot-read) with a limit) | BOOLEAN, INT32, INT64, FLOAT, DOUBLE | a number; a whole number past ±(2⁵³ − 1) as text |
+| UNKNOWN, of a column of NULLs alone | any but INT96 | `null`; its type is the physical one's, as in DuckDB: a whole number for the INT32 that pyarrow writes |
 | none, STRING, ENUM, JSON | BYTE_ARRAY | text |
 | DATE | INT32 | `"2020-01-02"` |
 | TIME (MILLIS in INT32; MICROS or NANOS in INT64) | INT32, INT64 | `"12:30:00.5"`, or `"12:30:00.5+00"` in UTC |

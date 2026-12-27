@@ -47,6 +47,8 @@ fn each_annotation_is_read_or_refused_on_its_physical_type() {
         (P::Int64, decimal(4, 2)),
         (P::Int64, decimal(18, 3)),
         (P::FixedLenByteArray(16), L::Uuid),
+        (P::Int32, L::Null),
+        (P::ByteArray, L::Null),
     ];
     for (physical, logical) in read {
         let leaf = leaf(physical, logical);
@@ -59,7 +61,6 @@ fn each_annotation_is_read_or_refused_on_its_physical_type() {
         (P::FixedLenByteArray(2), L::Float16),
         (P::FixedLenByteArray(12), L::Interval),
         (P::ByteArray, L::Bson),
-        (P::Int32, L::Null),
         (P::ByteArray, L::Other(17)),
         (P::Int32, L::Other(0)),
         // Annotations their physical type cannot carry.
@@ -217,7 +218,7 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
     let pages = footer::Chunk {
         start: 4,
         len: 10,
-        uncompressed: 10,
+        uncompressed: std::num::NonZeroU64::new(10),
         dictionary: None,
         codec: 0,
         encodings: None,

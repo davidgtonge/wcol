@@ -29,6 +29,9 @@ use wcol_server::remote::STORE_REQUESTS;
 use wcol_server::server::{Mode, Server, Settings, Tables};
 use wcol_server::tables::Table;
 
+/// Longer than any test. One that is about a limit sets its own, so that no other fails where it
+/// only runs slowly.
+const NEVER: Duration = Duration::from_secs(3600);
 const SETTINGS: Settings = Settings {
     dialect: Dialect::DuckDb,
     at_once: 2,
@@ -38,13 +41,13 @@ const SETTINGS: Settings = Settings {
         row_cap: 0,
         answer: 64 << 20,
         ahead: 32 << 20,
-        time: Some(Duration::from_secs(20)),
+        time: None,
     },
     heavy: 1 << 30,
-    wait: Duration::from_secs(20),
+    wait: NEVER,
     hold: Duration::from_secs(2),
     refresh: Duration::from_millis(20),
-    stale: Duration::from_secs(20),
+    stale: NEVER,
 };
 const COUNT: &str = "SELECT COUNT(*) FROM events";
 /// It reads rows, where the count is in the metadata.
@@ -479,17 +482,11 @@ fn slow_readers_hold_up_nobody() {
     for (_, status) in &slow {
         assert_eq!(status, "200");
     }
-    let asked = Instant::now();
+    // It would never come if it waited for room.
     let crowded = ask(&address, &large());
     assert_eq!(crowded.status, 503);
     assert_eq!(crowded.retry_after.as_deref(), Some("1"));
     assert_eq!(ask(&address, COUNT).status, 200);
-    // Not as long as one waits for a turn.
-    assert!(
-        asked.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        asked.elapsed()
-    );
     drop(slow);
     until(&address, &large(), |got| got.status == 200);
 }
@@ -508,29 +505,35 @@ fn a_web_page_from_elsewhere_is_not_heard() {
     assert_eq!(health.call().unwrap().status(), 200);
 }
 
-/// Of heavy queries half as many run at once, so others are not turned away with them.
+/// Of heavy queries half as many run at once, and those that wait for one hold no turn of others.
 #[test]
 fn heavy_queries_leave_turns_for_others() {
-    let served = Arc::new(Served {
-        latency: Duration::from_millis(400),
-        ..warehouse()
-    });
+    let served = Arc::new(warehouse());
     let settings = Settings {
         heavy: 0,
-        wait: Duration::from_millis(100),
         ..SETTINGS
     };
     let address = start(&served, settings);
+    // From here on it is answered from metadata that is kept, and asks the store for nothing.
+    assert_eq!(ask(&address, COUNT).status, 200);
+    let ids = (100..400).filter(|id| *id != 150).sum::<i64>();
     thread::scope(|scope| {
-        let heavy: Vec<_> = (0..4).map(|_| scope.spawn(|| ask(&address, SUM))).collect();
-        thread::sleep(Duration::from_millis(50));
-        // It is answered from the metadata, and scans nothing.
+        let silent = served.failures.lock().unwrap();
+        let heavy = [(); 4].map(|()| scope.spawn(|| ask(&address, SUM)));
+        let began = Instant::now();
+        // The other one runs, until the store answers it.
+        while got(get(&format!("{address}/status")).call()).body["waiting"] != 3 {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "never one alone runs"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(ask(&address, COUNT).status, 200);
-        let asked = heavy.into_iter().map(|asked| asked.join().unwrap());
-        let answered: Vec<_> = asked.filter(|got| got.status == 200).collect();
-        assert_eq!(answered.len(), 1);
-        let ids = (100..400).filter(|id| *id != 150).sum::<i64>();
-        assert_eq!(answered[0].body["rows"], json!([[ids]]));
+        drop(silent);
+        for asked in heavy {
+            assert_eq!(asked.join().unwrap().body["rows"], json!([[ids]]));
+        }
     });
 }
 

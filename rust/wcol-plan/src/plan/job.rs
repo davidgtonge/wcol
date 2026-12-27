@@ -42,6 +42,9 @@ pub enum TableLocation {
     /// The data files of its current snapshot, which the host finds
     /// ([`read_table`](crate::plan::iceberg_table::read_table)).
     Iceberg(IcebergName),
+    /// So many files, or a table in memory as one, that the host holds and opens itself. No
+    /// request can ask for them: [`parse_job`] never makes one.
+    Host { files: usize },
 }
 
 /// Where an export's Parquet files go.

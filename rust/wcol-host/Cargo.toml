@@ -26,8 +26,8 @@ wcol-aggregate = { path = "../wcol-aggregate" }
 wcol-host = { path = ".", features = ["test-support"] }
 
 [features]
-# mimalloc is the process's allocator: its options and each thread's heap are set through it
-# (`alloc_track`). The reducer server, built for musl, leaves it off.
+# mimalloc is the process's allocator, whose options are set through it (`alloc_track`). The reducer
+# server, built for musl, leaves it off.
 native = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # The counting allocator, which wraps mimalloc, is the process's global one (`alloc_track`).
 alloc-track-native = ["dep:mimalloc"]

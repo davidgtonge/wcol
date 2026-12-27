@@ -154,7 +154,7 @@ A third has the [dbt adapter](../dbt/README.md), on x86-64 Linux and Windows. It
 small projects with dbt, on files of the machine. `check` in `ci.yml` builds one of them on the
 coordinator and nodes, and both hold it to the same answers.
 
-As for npm, it also runs on glibc 2.28, and under an emulated CPU without AVX2 where it must say so.
+As for npm, it also runs on glibc 2.28.
 On a PR, `python/tests/cost.py` measures what an answer of a million rows costs each way.
 
 On your machine, in a virtual environment with `maturin` and what `python/tests/requirements.txt`

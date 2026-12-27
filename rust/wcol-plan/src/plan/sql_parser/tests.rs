@@ -557,6 +557,47 @@ fn a_quoted_identifier_is_a_name_and_never_a_keyword() {
     }
 }
 
+/// Every word the parser reads as part of SQL is a name in quotes, wherever a name may stand, as
+/// in DuckDB.
+#[test]
+fn every_word_of_sql_is_a_name_in_quotes() {
+    let words = "all and anti approx_count_distinct as asc asof avg between both by case cast corr \
+                 count create cross cube current date desc distinct else end escape except exists \
+                 extract false fetch filter first following for from full glob group grouping \
+                 having if ifnull ilike in inner intersect interval is join last leading left like \
+                 limit max median min natural next not null nulls offset on only or order outer \
+                 over partition position positional preceding precision qualify quantile_cont range \
+                 recursive right rollup row rows select semi sets similar stddev substring sum then \
+                 timestamp timestamptz to trailing trim true try_cast unbounded union using when \
+                 where with within";
+    for word in words.split_whitespace() {
+        let column = Expr::Ident(Ident(word));
+        let sql = format!(
+            r#"WITH "{word}" AS (SELECT 1 AS k)
+               SELECT "{word}", COUNT(*) "{word}", SUM("{word}") OVER () "{word}", 'x' "{word}"
+               FROM "{word}" "{word}" JOIN u "{word}" ON "{word}" = 1
+               WHERE "{word}" = 1 AND ("{word}" + 1) = 2 AND a LIKE 'x' AND NOT "{word}" IN (1)
+               GROUP BY "{word}", ("{word}")
+               HAVING "{word}" > 1
+               ORDER BY "{word}", "{word}".a"#
+        );
+        let query = parse_query(&sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        assert_eq!(query.from.with[0].name, Ident(word));
+        assert_eq!(query.select[0].expr, column);
+        for item in &query.select[1..] {
+            assert_eq!(item.alias, Some(Ident(word)));
+        }
+        let Source::Join(join) = &query.from.source else {
+            panic!("{word}: no join")
+        };
+        assert_eq!(join.left.source, Source::Named(Ident(word)));
+        for side in [&join.left, &join.right] {
+            assert_eq!(side.alias, Some(Ident(word)));
+        }
+        assert_eq!(query.group_by, [column.clone(), column]);
+    }
+}
+
 /// A set operation reaches no plan as written: it is refused by name ([`super::unnest`]
 /// rewrites those it can first). An INNER JOIN reads both its tables, each by its name.
 #[test]

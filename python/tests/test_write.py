@@ -75,8 +75,11 @@ held = threading.Lock()
 held.acquire()
 gc.callbacks.append(lambda *_, held=held: held.acquire(timeout=0.2))
 """
-    command = [sys.executable, "-c", program, HITS, tmp_path, GROUPED]
-    for _ in range(4):
+    for run in range(4):
+        # Of its own, as an answer may be written before the end, and is not replaced.
+        to = tmp_path / str(run)
+        to.mkdir()
+        command = [sys.executable, "-c", program, HITS, to, GROUPED]
         ran = subprocess.run(command, capture_output=True, text=True, timeout=60)
         assert (ran.returncode, ran.stderr) == (0, "")
 

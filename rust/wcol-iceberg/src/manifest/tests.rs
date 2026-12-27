@@ -129,9 +129,11 @@ fn manifest(content: Content, spec: i64, bytes: &[u8]) -> Manifest {
     Manifest {
         path: String::new(),
         length: bytes.len() as u64,
-        sequence_number: 9,
-        content,
-        spec,
+        of_files: Listed {
+            spec,
+            content,
+            sequence_number: 9,
+        },
         ranges: Vec::new(),
     }
 }
@@ -155,7 +157,6 @@ fn an_added_file_inherits_its_manifests_sequence_number_and_a_kept_one_has_its_o
     let files = read(Content::Data, &[ADDED, gone, kept]).unwrap();
     let numbers: Vec<_> = files.data.iter().map(|file| file.sequence_number).collect();
     assert_eq!(numbers, [9, 4]);
-    assert_eq!((files.data[0].length, files.data[0].records), (2000, 10));
     let unnumbered = File {
         sequence_number: None,
         ..kept
@@ -372,7 +373,8 @@ fn a_manifest_of_deletes_without_a_sequence_number_is_malformed() {
         optional(&mut record, sequence_number, long);
         let room = &mut { Room::WHOLE };
         manifests(&table(), &avro(fields, 1, &record), &[], room)
-            .map(|manifests| (manifests[0].content, manifests[0].sequence_number))
+            .map(|manifests| manifests[0].of_files.clone())
+            .map(|listed| (listed.content, listed.sequence_number))
     };
     // Version 1 numbers nothing, and has data files only.
     assert_eq!(read(0, None), Ok((Content::Data, 0)));

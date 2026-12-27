@@ -24,7 +24,9 @@ mod room;
 mod table;
 mod vector;
 
-pub use manifest::{manifests, Content, DataFile, DeleteFile, Deletes, Manifest, TableFiles};
+pub use manifest::{
+    manifests, Content, DataFile, DeleteFile, Deletes, Listed, Manifest, TableFiles,
+};
 pub use partition::{Bounds, Ranges};
 pub use room::Room;
 pub use table::{columns, Column, ColumnType, Table};

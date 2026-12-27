@@ -139,6 +139,11 @@ fn a_result_the_table_cannot_take_is_refused() {
     }
     let long = || column("c", PhysicalType::Int64, Logical::None);
     let table = |more: Value| json!([field(1, "c", false, "long"), more]);
+    let with_default = |key: &str| {
+        let mut column = field(2, "d", false, "long");
+        column[key] = 1.into();
+        table(column)
+    };
     for (fields, file, why) in [
         (
             table(field(2, "d", true, "long")),
@@ -146,12 +151,12 @@ fn a_result_the_table_cannot_take_is_refused() {
             "requires column d",
         ),
         (
-            table(json!({"id": 2, "name": "d", "type": "long", "write-default": 1})),
+            with_default("write-default"),
             vec![long()],
             "column d has a default",
         ),
         (
-            table(json!({"id": 2, "name": "d", "type": "long", "initial-default": 1})),
+            with_default("initial-default"),
             vec![long()],
             "column d has a default",
         ),

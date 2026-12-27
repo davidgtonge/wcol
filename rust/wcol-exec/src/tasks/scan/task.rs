@@ -216,12 +216,13 @@ fn residual_filter(
 }
 
 /// Where the task is: the source sends batches until it has no more or the output is full, then
-/// the output ends, then its last bytes go.
+/// the output ends, then its last bytes go, and it has finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Scanning,
     Scanned,
     Ended,
+    Finished,
 }
 
 // A worker thread of the native host may run the task next (`docs/native-host.md`).
@@ -300,7 +301,10 @@ impl ScanTask {
             return Ok(Action::Write { port });
         }
         match self.phase {
-            Phase::Ended => Ok(Action::Finished),
+            Phase::Ended | Phase::Finished => {
+                self.phase = Phase::Finished;
+                Ok(Action::Finished)
+            }
             // Its reads in flight are for rows nobody wants: the host drops what lands late.
             Phase::Scanning if self.output.full() => {
                 self.phase = Phase::Scanned;
@@ -400,9 +404,9 @@ impl ScanTask {
         }
     }
 
-    /// Whether every byte the task sends has been taken.
+    /// Whether its last bytes have gone ([`Action::Finished`]).
     pub(crate) fn finished(&self) -> bool {
-        matches!(self.phase, Phase::Ended) && self.output.pending_port().is_none()
+        matches!(self.phase, Phase::Finished)
     }
 
     /// The growth the task waits on its host for, encoded ([`crate::transport::spill`]): room

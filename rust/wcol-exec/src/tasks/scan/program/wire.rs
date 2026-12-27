@@ -26,7 +26,7 @@ use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scanner_settings};
 use wcol_aggregate::combine::Route;
 
-pub(super) const SCAN_WIRE_VERSION: u8 = 13;
+pub(super) const SCAN_WIRE_VERSION: u8 = 14;
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
     let mut body = vec![SCAN_WIRE_VERSION];

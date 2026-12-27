@@ -103,6 +103,8 @@ enum Stage {
     Probing(Box<Probing>),
     /// Every row is joined or sent: only the output's bytes are left to take.
     Ended,
+    /// Its last bytes have gone.
+    Finished,
 }
 
 struct Probing {
@@ -238,7 +240,10 @@ impl JoinTask {
             return Ok(JoinAction::Progress);
         }
         match &mut self.stage {
-            Stage::Ended => return Ok(JoinAction::Finished),
+            Stage::Ended | Stage::Finished => {
+                self.stage = Stage::Finished;
+                return Ok(JoinAction::Finished);
+            }
             Stage::Probing(probing) if probing.probe.is_some() => {
                 return self.join_next().map(|()| JoinAction::Progress);
             }
@@ -266,14 +271,16 @@ impl JoinTask {
             (Step::SpillRest, _) => self.next_rows()?,
             (Step::Send, Stage::Holding(_)) => self.build_table()?,
             (Step::Send, Stage::Probing(_)) => self.finish_probe()?,
-            (Step::Send, Stage::Ended) => return Err("a join's rows past its end".into()),
+            (Step::Send, Stage::Ended | Stage::Finished) => {
+                return Err("a join's rows past its end".into())
+            }
         }
         Ok(JoinAction::Progress)
     }
 
-    /// Whether every byte the task sends has been taken.
+    /// Whether its last bytes have gone ([`JoinAction::Finished`]).
     pub(crate) fn finished(&self) -> bool {
-        matches!(self.stage, Stage::Ended) && self.sending.output.pending_port().is_none()
+        matches!(self.stage, Stage::Finished)
     }
 
     /// The next bytes of input `port`'s stream: its rows, decoded, held for the build or
@@ -394,7 +401,7 @@ impl JoinTask {
                 }
                 probing.probes.push_back(rows);
             }
-            Stage::Ended => return Err("a join's rows past its end".into()),
+            Stage::Ended | Stage::Finished => return Err("a join's rows past its end".into()),
             Stage::Holding(_) if selected.is_empty() => {}
             Stage::Holding(held) => {
                 kept.refill_resolved(&rows.view_with(&mut views), &selected)?;

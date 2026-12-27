@@ -391,6 +391,14 @@ mod tests {
         assert_eq!(delay, 1000);
     }
 
+    /// Nothing else says so if a build does not read `.cargo/config.toml`.
+    #[test]
+    fn the_build_set_what_mimalloc_does_with_huge_pages() {
+        // SAFETY: any thread may read an option.
+        let allow = unsafe { libmimalloc_sys::mi_option_get(libmimalloc_sys::mi_option_allow_thp) };
+        assert_eq!(allow, 1);
+    }
+
     #[test]
     fn huge_pages_go_only_where_faults_scan_far_more_than_they_make() {
         // Pages scanned in all and in the background, each as (migrate, free), and huge pages

@@ -24,3 +24,8 @@ rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+crt-static"]
 [env]
 CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64 -mno-sse3"
 CXXFLAGS_x86_64_pc_windows_msvc = "/arch:SSE2"
+# On Linux mimalloc would keep freed memory of less than 2 MiB together, so as not to split huge
+# pages: 34 to 72 MiB of a package at rest, which 1 brings to 17 at most. `alloc_track::fit_pages`
+# may turn huge pages off once mimalloc has looked, and it would then keep that for pages that are
+# not there.
+MIMALLOC_DEFINES = "MI_DEFAULT_ALLOW_THP=1"

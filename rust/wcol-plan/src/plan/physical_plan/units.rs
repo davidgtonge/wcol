@@ -245,40 +245,6 @@ pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlaceError> {
 /// with many tiny chunks from piling onto one node.
 pub const REQUEST_COST_BYTES: u64 = 1024 * 1024;
 
-/// Fetches one unit will need: its reads merged the way `coalesce` merges them
-/// (gap at most [`MAX_GAP_BYTES`], size at most [`MAX_REQUEST_BYTES`]), then split at that cap.
-pub(super) fn estimated_requests(chunks: &[IngestGroupChunk]) -> u64 {
-    let mut spans: Vec<(u64, u64)> = chunks
-        .iter()
-        .filter(|chunk| !chunk.is_absent())
-        .map(|chunk| (chunk.offset, u64::from(chunk.length)))
-        .collect();
-    spans.sort_unstable();
-    let mut requests = 0u64;
-    let mut current: Option<(u64, u64)> = None;
-    for (offset, length) in spans {
-        let end = offset.saturating_add(length);
-        current = match current {
-            Some((start, cur_end))
-                if offset <= cur_end.saturating_add(MAX_GAP_BYTES)
-                    && end.max(cur_end) - start <= MAX_REQUEST_BYTES =>
-            {
-                Some((start, end.max(cur_end)))
-            }
-            Some((start, cur_end)) => {
-                requests =
-                    requests.saturating_add((cur_end - start).div_ceil(MAX_REQUEST_BYTES).max(1));
-                Some((offset, end))
-            }
-            None => Some((offset, end)),
-        };
-    }
-    if let Some((start, end)) = current {
-        requests = requests.saturating_add((end - start).div_ceil(MAX_REQUEST_BYTES).max(1));
-    }
-    requests
-}
-
 /// Scan cost of one unit: its bytes plus its requests at [`REQUEST_COST_BYTES`] each.
 pub(super) fn unit_cost(chunks: &[IngestGroupChunk]) -> u64 {
     let bytes = chunks.iter().fold(0u64, |sum, chunk| {

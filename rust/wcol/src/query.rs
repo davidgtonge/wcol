@@ -14,7 +14,8 @@ use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedColumn;
 use wcol_plan::plan::job::{check_table_names, Job, NamedObject, PlannerHints};
-use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::job_plan::{table_statistics, PlanRequest};
+use wcol_plan::plan::physical_plan::ParquetMetadataCatalog;
 use wcol_plan::plan::{ResultType, TableFile};
 
 use crate::arrow_c::ArrowTable;
@@ -73,6 +74,8 @@ struct Named {
     /// How many of [`Tables::files`] are its own.
     files: usize,
     types: Vec<(String, Logical)>,
+    /// Of files of Parquet, what planning would else derive from their footers for each query.
+    statistics: Option<Arc<ParquetMetadataCatalog>>,
 }
 
 /// A query. It may run more than once. Each run ends with an error if one of its files was written
@@ -116,15 +119,18 @@ impl Tables {
             let uncut = table.uncut;
             (table.files.iter()).map(move |path| ToOpen { path, uncut })
         }))?;
-        let named = |table: Table| Named {
-            name: table.name,
-            files: table.files.len(),
-            types: table.types,
+        let mut rest = files.iter().map(|open| open.read.clone());
+        let named = |table: Table| {
+            let own: Vec<TableFile> = rest.by_ref().take(table.files.len()).collect();
+            Named {
+                statistics: table_statistics(&table.name, &own),
+                files: table.files.len(),
+                name: table.name,
+                types: table.types,
+            }
         };
-        Ok(Self {
-            files,
-            tables: tables.into_iter().map(named).collect(),
-        })
+        let tables = tables.into_iter().map(named).collect();
+        Ok(Self { files, tables })
     }
 
     /// These and `table`, as `name`: an Arrow table, whose columns queries read where they lie.
@@ -134,6 +140,7 @@ impl Tables {
             name: name.into(),
             files: 1,
             types: Vec::new(),
+            statistics: None,
         });
         check_table_names(self.tables.iter().map(|table| table.name.as_str()))?;
         let (file, held) = table.into_parts();
@@ -207,6 +214,11 @@ impl Tables {
         self.files.iter().map(|open| &open.read)
     }
 
+    /// What planning keeps of each table's files ([`table_statistics`]), table by table.
+    pub fn statistics(&self) -> impl Iterator<Item = Option<Arc<ParquetMetadataCatalog>>> + '_ {
+        self.tables.iter().map(|table| table.statistics.clone())
+    }
+
     /// What is open of each file elsewhere.
     #[cfg(feature = "remote")]
     pub(crate) fn elsewhere(&self) -> impl Iterator<Item = &dyn RemoteVersion> {
@@ -248,6 +260,7 @@ impl Query {
             batch_rows,
             job,
             files: self.tables.files().cloned().collect(),
+            statistics: self.tables.statistics().collect(),
             iceberg: Vec::new(),
             append: None,
             min_bytes_per_node: None,
@@ -283,28 +296,28 @@ impl Query {
     }
 
     /// Run it on `executor` until `stop` is set, writing its rows as Parquet to `target`, as
-    /// `options` say. Once it is planned `begin` gives the place to write them, one
-    /// [`Unfinished::begin`] of `target`: a caller may have to see that nothing is left of it
-    /// should the process stop.
+    /// `options` say. Once it is planned `begin` is given `target`, and gives the place to write
+    /// them ([`Unfinished::begin`]): a caller may have to see that nothing is left of it should the
+    /// process stop.
     pub fn export(
         &self,
-        target: &Target,
+        target: Target,
         options: &Options,
         executor: Executor,
         stop: &AtomicBool,
-        begin: impl FnOnce() -> WcolResult<Unfinished>,
+        begin: impl FnOnce(Target) -> WcolResult<Unfinished>,
     ) -> WcolResult<Exported> {
         let job = parquet_job(
             &self.tables.named(),
             &self.sql,
-            target,
+            &target,
             options,
             self.hints(),
         );
         let request = self.request(job, export::BATCH_ROWS);
         let whole = self.run(executor, stop, |on| {
             let job = plan(&request)?;
-            write_export(on, &request, &job, begin()?)
+            write_export(on, &request, &job, begin(target)?)
         })?;
         // Not before the files it read are known not to have changed.
         whole.name()

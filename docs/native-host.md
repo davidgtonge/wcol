@@ -512,6 +512,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - Each published output buffer is written and released at once, so no sink grows a buffer of
     its own. The writer moves with its task, is flushed when the task ends, and comes back in
     `SinkOutput { task, out }`.
+  - A writer that fails with a `WcolError` in its `io::Error` ends the run with that, whole
+    (`NativeError::Sink`). Any other `io::Error` is storage that failed, which may be tried again.
   - It writes on the worker. `native_job` gives a `Vec`, since a JSON root is decoded whole.
 - **Parquet files** (`wcol::export`, `wcol --output`): the last graph of a job whose output is
   `parquet`, planned as Workers plan it, each of its sinks writing to a file.

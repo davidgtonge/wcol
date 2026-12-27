@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use wcol_data::catalog::{ColumnKind, PhysicalType};
+use wcol_data::error::ErrorClass;
 use wcol_data::mask::{count, for_each_set, full_mask, is_set};
 use wcol_data::{
     DictEntries, DictRef, FloatValues, IntValues, OwnedColumn, OwnedWcolBatch, WcolBatch,
@@ -13,7 +14,7 @@ use wcol_predicate::float::FloatPred;
 use wcol_predicate::integer::{retain_ints, IntList, IntPred};
 use wcol_predicate::mask::{retain, retain_range};
 use wcol_predicate::text::TextPred;
-use wcol_predicate::{compile, evaluate_conjunction, scratch_for, CompiledPredicate, Filter};
+use wcol_predicate::{compile, CompiledPredicate, Conjunction, Filter};
 use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
 
 fn int_meta() -> ColumnMeta {
@@ -36,8 +37,8 @@ fn apply(filters: &[wcol_predicate::Filter], column: WcolColumn<'_>, mask: &mut 
         dict_scope: 0,
         columns: &[column],
     };
-    let mut scratch = scratch_for(filters);
-    evaluate_conjunction(filters, &mut scratch, &batch, mask).unwrap();
+    let mut filters = Conjunction::new(filters.to_vec());
+    filters.retain(&batch, mask).unwrap();
 }
 
 fn float_meta() -> ColumnMeta {
@@ -581,7 +582,7 @@ fn a_filter_tells_dictionaries_of_one_column_number_apart() {
     ];
     for (kind, spec) in specs.into_iter().enumerate() {
         let filters = compile(&[spec], &[of([0, 0])[kind].0]).unwrap();
-        let mut scratch = scratch_for(&filters);
+        let mut filters = Conjunction::new(filters);
         for (scope, column, values, kept) in batches {
             let (_, dictionary) = of(values)[kind].clone();
             let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
@@ -595,8 +596,79 @@ fn a_filter_tells_dictionaries_of_one_column_number_apart() {
             let mut mask = full_mask(4);
             let mut columns = Vec::new();
             let view = batch.view_with(&mut columns);
-            evaluate_conjunction(&filters, &mut scratch, &view, &mut mask).unwrap();
+            filters.retain(&view, &mut mask).unwrap();
             assert_eq!(selected(&mask), kept, "kind {kind}, scope {scope}");
+        }
+    }
+}
+
+/// Tests run from the cheapest: a number's, a whole text's, then a LIKE's.
+#[test]
+fn a_like_is_compiled_last() {
+    let compare = |column, op, value| Predicate::Compare { column, op, value };
+    let specs = [
+        Predicate::Like {
+            column: 1,
+            pattern: "%a%".into(),
+            negated: false,
+        },
+        compare(1, CmpOp::NotEq, Literal::Text(String::new())),
+        compare(0, CmpOp::Gt, Literal::Int(1)),
+    ];
+    let compiled = compile(&specs, &[int_meta(), text_meta()]).unwrap();
+    let preds: Vec<&CompiledPredicate> = compiled.iter().map(|filter| &filter.pred).collect();
+    assert!(matches!(
+        preds[..],
+        [
+            CompiledPredicate::Int(_),
+            CompiledPredicate::Text(TextPred::Ne(_)),
+            CompiledPredicate::Text(TextPred::Like { .. }),
+        ]
+    ));
+}
+
+/// A batch whose column is not of the type its filter was compiled for breaks an invariant, plain
+/// or as dictionary ids, whichever the types.
+#[test]
+fn a_column_of_another_type_than_the_catalogs_is_a_bug() {
+    let equal = |value| Predicate::Compare {
+        column: 0,
+        op: CmpOp::Eq,
+        value,
+    };
+    let filters = [
+        (equal(Literal::Int(7)), int_meta()),
+        (equal(Literal::float(7.0)), float_meta()),
+        (equal(Literal::Text("7".into())), text_meta()),
+    ];
+    let dictionary = |entries| OwnedColumn::dict_id(0, vec![0], vec![1], entries);
+    let columns = [
+        vec![
+            OwnedColumn::i64(0, vec![7], vec![1]),
+            dictionary(DictEntries::int64(&[7])),
+        ],
+        vec![
+            OwnedColumn::f64(0, vec![7.0], vec![1]),
+            dictionary(DictEntries::double(&[7.0])),
+        ],
+        vec![
+            OwnedColumn::utf8(0, vec![0, 1], b"7".to_vec(), vec![1]),
+            dictionary(DictEntries::byte_arrays(&["7"])),
+        ],
+    ];
+    for (of_filter, (spec, meta)) in filters.into_iter().enumerate() {
+        let mut filter = Conjunction::new(compile(&[spec], &[meta]).unwrap());
+        for (of_column, column) in columns.iter().enumerate() {
+            for column in column {
+                let batch = OwnedWcolBatch::of_columns(vec![column.clone()]).unwrap();
+                let mut views = Vec::new();
+                let mut mask = full_mask(1);
+                let result = filter.retain(&batch.view_with(&mut views), &mut mask);
+                match of_filter == of_column {
+                    true => assert_eq!((result, mask), (Ok(()), vec![1])),
+                    false => assert_eq!(result.unwrap_err().class(), ErrorClass::Bug),
+                }
+            }
         }
     }
 }

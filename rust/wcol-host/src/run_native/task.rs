@@ -4,7 +4,7 @@
 //! differs between executors ([`Host`]).
 
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -213,6 +213,15 @@ pub(super) fn waiting<W: Write>(slots: &[Slot<W>]) -> Vec<(u32, Wait)> {
         .collect()
 }
 
+/// How the run fails where the sink of task `id` did with `err`: with the sink's own error if it
+/// holds one, and else as storage that failed.
+fn sink_failed(id: u32, err: io::Error) -> NativeError {
+    match err.downcast::<WcolError>() {
+        Ok(own) => NativeError::Sink(own),
+        Err(err) => task_error(id, storage_failed("sink", err)),
+    }
+}
+
 impl<W: Write> Task<W> {
     /// End the finished task: keep what it measured and its sink's writer, flushed, and free
     /// the rest now. Its spill ops are completed and the ends of its edges sent, but reads may
@@ -234,8 +243,7 @@ impl<W: Write> Task<W> {
         let freed = Freed::by_dropping(session);
         let sink = match sink {
             Some(mut out) => {
-                out.flush()
-                    .map_err(|err| task_error(id, storage_failed("sink", err)))?;
+                out.flush().map_err(|err| sink_failed(id, err))?;
                 Some(out)
             }
             None => None,
@@ -391,7 +399,7 @@ impl<W: Write> Task<W> {
             return Ok(false);
         }
         sink.write_all(bytes)
-            .map_err(|err| task_error(self.id, storage_failed("sink", err)))?;
+            .map_err(|err| sink_failed(self.id, err))?;
         self.session
             .output_release(port)
             .map_err(|err| task_error(self.id, err))?;

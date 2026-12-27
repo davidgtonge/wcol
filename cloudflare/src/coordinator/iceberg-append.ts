@@ -21,7 +21,7 @@ import { type CatalogTable, catalogError, catalogTable, fileLocation, icebergCat
 import { FOOTER_READS, outputBucket, writtenFooter } from "./plan.ts";
 import type { GraphJobContext } from "./context.ts";
 import type { GraphJobEnv } from "./env.ts";
-import type { IcebergAppend, JobDescriptor } from "./record.ts";
+import { type IcebergAppend, jobBucket, type JobDescriptor } from "./record.ts";
 
 /**
  * Where the target's text says its files go. Only the planner reads the rest: parsed and written
@@ -74,11 +74,12 @@ export type SinkTarget = { readonly bucket: string; readonly store: R2OutputBuck
  * steps' tables included, goes in its own bucket under `_jobs/`.
  */
 export function sinkTarget(env: GraphJobEnv, descriptor: JobDescriptor, jobId: string, attempt: number, step: number | undefined): SinkTarget {
-  const { append, bucket } = descriptor;
-  if (!append || step !== undefined) {
+  const append = descriptor.kind === "parquet" && step === undefined ? descriptor.append : undefined;
+  if (!append) {
+    const bucket = jobBucket(descriptor);
     return {
-      bucket: bucket ?? "",
-      store: bucket ? r2Bucket(env, bucket) : outputBucket(env),
+      bucket,
+      store: r2Bucket(env, bucket),
       key: (taskId) => attemptObjectKeyJobs(jobId, taskId, attempt, step),
     };
   }

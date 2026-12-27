@@ -28,5 +28,6 @@ pub use batch::{
 };
 pub use mask::SelectionMask;
 pub use wcs_row_stream::{
-    RowBatchWcsEgress, RowBatchWcsIngress, RowFrameForward, DECODED_PER_FRAME_BYTE,
+    RowBatchWcsEgress, RowBatchWcsIngress, RowFrameForward, SendDictionaries,
+    DECODED_PER_FRAME_BYTE,
 };

@@ -18,11 +18,11 @@ fn a_partition_stream_sends_only_the_entries_its_rows_reference() {
         // The next row group starts its own local numbering.
         batch(5, vec![0, 0], vec![0, 1]),
     ];
-    let mut egress = RowBatchWcsEgress::new();
+    let mut egress = partition_egress(1);
     for batch in &sent {
-        egress.push_batch_partition(batch.clone(), 1).unwrap();
+        egress.push_batch(batch.clone()).unwrap();
     }
-    egress.push_end_partition(1).unwrap();
+    egress.push_end().unwrap();
     let wire = egress.drain_to_vec().unwrap();
 
     let back = decode_partition(&wire);
@@ -162,7 +162,8 @@ fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
         egress.push_batch(batch.clone()).unwrap();
     }
     assert_eq!(egress.scope, Some(1));
-    assert_eq!(egress.sent_dict_entries, HashMap::from([(0, 2)]));
+    let sent_entries = HashMap::from([(0, Sent::Entries(2))]);
+    assert_eq!(egress.dictionaries, SentDictionaries::Whole(sent_entries));
     egress.push_end().unwrap();
     let wire = egress.drain_to_vec().unwrap();
     let mut dictionaries = 0;
@@ -184,11 +185,11 @@ fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
         assert_same_batch(sent, back);
     }
 
-    let mut egress = RowBatchWcsEgress::new();
+    let mut egress = partition_egress(0);
     for batch in &sent {
-        egress.push_batch_partition(batch.clone(), 0).unwrap();
+        egress.push_batch(batch.clone()).unwrap();
     }
-    egress.push_end_partition(0).unwrap();
+    egress.push_end().unwrap();
     let back = decode_partition(&egress.drain_to_vec().unwrap());
     for (sent, back) in sent.iter().zip(&back) {
         assert_eq!(dict_values(back), dict_values(sent));
@@ -231,11 +232,11 @@ fn an_empty_dictionary_goes_as_a_frame_of_no_entries() {
         assert_same_batch(sent, back);
     }
 
-    let mut egress = RowBatchWcsEgress::new();
+    let mut egress = partition_egress(0);
     for batch in &sent {
-        egress.push_batch_partition(batch.clone(), 0).unwrap();
+        egress.push_batch(batch.clone()).unwrap();
     }
-    egress.push_end_partition(0).unwrap();
+    egress.push_end().unwrap();
     let back = decode_partition(&egress.drain_to_vec().unwrap());
     assert_eq!(back.len(), sent.len());
     for (sent, back) in sent.iter().zip(&back) {
@@ -428,11 +429,11 @@ fn dictionaries_of_one_column_number_stay_apart_on_a_stream() {
     for (sent, back) in sent.iter().zip(&round_trip(&sent)) {
         assert_same_batch(sent, back);
     }
-    let mut egress = RowBatchWcsEgress::new();
+    let mut egress = partition_egress(0);
     for batch in &sent {
-        egress.push_batch_partition(batch.clone(), 0).unwrap();
+        egress.push_batch(batch.clone()).unwrap();
     }
-    egress.push_end_partition(0).unwrap();
+    egress.push_end().unwrap();
     let back = decode_partition(&egress.drain_to_vec().unwrap());
     assert_eq!(back.len(), sent.len());
     for (sent, back) in sent.iter().zip(&back) {

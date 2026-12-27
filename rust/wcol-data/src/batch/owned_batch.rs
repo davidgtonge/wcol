@@ -85,10 +85,10 @@ impl OwnedWcolBatch {
     }
 
     /// Rewrite each dictionary-id column in place: `remap(column, ids, nulls, dictionary)`.
-    pub(crate) fn remap_dict_ids<E>(
+    pub(crate) fn remap_dict_ids(
         &mut self,
-        mut remap: impl FnMut(u32, &mut [u32], &[u8], &DictEntries) -> Result<(), E>,
-    ) -> Result<(), E> {
+        mut remap: impl FnMut(u32, &mut [u32], &[u8], &DictEntries) -> WcolResult<()>,
+    ) -> WcolResult<()> {
         for col in &mut self.columns {
             if let OwnedData::DictId { ids, dict } = &mut col.data {
                 remap(col.column, ids, &col.nulls, dict)?;

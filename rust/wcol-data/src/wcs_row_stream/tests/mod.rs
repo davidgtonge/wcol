@@ -13,6 +13,12 @@ pub(super) fn decode_partition(wire: &[u8]) -> Vec<OwnedWcolBatch> {
     ingress.take_batches()
 }
 
+/// The egress of partition `partition`, its frames as long as they come.
+pub(super) fn partition_egress(partition: u32) -> RowBatchWcsEgress {
+    let frame_bytes = WCS_HEADER_BYTES + WCS_MAX_PAYLOAD;
+    RowBatchWcsEgress::of_partition(partition, frame_bytes, SendDictionaries::Referenced)
+}
+
 /// Each row's dictionary value, `None` for a null row.
 pub(super) fn dict_values(batch: &OwnedWcolBatch) -> Vec<Option<Vec<u8>>> {
     let mut cols = Vec::new();

@@ -21,6 +21,7 @@ mod api;
 pub(crate) mod beside;
 mod executions;
 mod output;
+mod request;
 mod result_set;
 
 /// Between asking whether a query has ended: longer each time, as a long one's end is no nearer.

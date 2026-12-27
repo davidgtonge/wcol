@@ -783,6 +783,30 @@ fn athenas_clients_are_told_no_more_than_there_is_room_for() {
     assert!(athena.started.lock().unwrap().is_empty());
 }
 
+/// Nothing is started for it, here or in Athena, so nothing is there to be said again.
+#[test]
+fn what_is_not_athenas_request_is_refused() {
+    let athena = Arc::new(athena::Athena::default());
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+    let refused = |operation: &str, request: Value| {
+        let (status, body) = call(&address, operation, request);
+        assert_eq!(status, 400, "{operation}: {body}");
+        assert_eq!(body["__type"], "InvalidRequestException");
+    };
+    let mut large = request(COUNT, "a");
+    large["QueryExecutionContext"]["Database"] = json!(vec![0; 100_000]);
+    refused("StartQueryExecution", large);
+    let mut no_text = request(COUNT, "b");
+    no_text["QueryString"] = json!([COUNT]);
+    refused("StartQueryExecution", no_text);
+    refused("GetQueryExecution", json!({ "QueryExecutionId": 1 }));
+    refused(
+        "BatchGetQueryExecution",
+        json!({ "QueryExecutionIds": [[]] }),
+    );
+    assert!(athena.started.lock().unwrap().is_empty());
+}
+
 /// A client asks again by the same token, which stands for one query.
 #[test]
 fn athenas_clients_may_ask_again() {

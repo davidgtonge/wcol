@@ -4,11 +4,13 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_remote::s3::{Headers, Object};
 use wcol_remote::stop::Until;
 
+use super::request::{ResultConfiguration, Start};
 use super::Athena;
 
 /// How long a workgroup's settings are used before they are asked for again.
@@ -16,10 +18,33 @@ const FRESH: Duration = Duration::from_secs(60);
 
 /// The workgroups' settings, as Athena last gave them.
 #[derive(Default)]
-pub struct Workgroups(Mutex<HashMap<String, (Instant, Value)>>);
+pub struct Workgroups(Mutex<HashMap<String, (Instant, Workgroup)>>);
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Workgroup {
+    state: Option<String>,
+    #[serde(default)]
+    configuration: Settings,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Settings {
+    #[serde(default)]
+    result_configuration: ResultConfiguration,
+    enforce_work_group_configuration: Option<bool>,
+    managed_query_results_configuration: Option<Managed>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Managed {
+    enabled: bool,
+}
 
 impl Workgroups {
-    fn get(&self, athena: &Athena, name: &str, until: &Until) -> WcolResult<Value> {
+    fn get(&self, athena: &Athena, name: &str, until: &Until) -> WcolResult<Workgroup> {
         let lock = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((asked, settings)) = lock().get(name) {
             if asked.elapsed() < FRESH {
@@ -29,9 +54,18 @@ impl Workgroups {
         let mut answer = athena
             .api
             .ask("GetWorkGroup", &json!({ "WorkGroup": name }), until)?;
-        let settings = answer["WorkGroup"].take();
+        let settings = Workgroup::read(answer["WorkGroup"].take())?;
         lock().insert(name.into(), (Instant::now(), settings.clone()));
         Ok(settings)
+    }
+}
+
+impl Workgroup {
+    fn read(settings: Value) -> WcolResult<Self> {
+        serde_json::from_value(settings).map_err(|why| {
+            WcolError::new(ErrorClass::BadInput, why.to_string())
+                .context("its workgroup's settings")
+        })
     }
 }
 
@@ -43,55 +77,60 @@ pub struct Output {
 }
 
 impl Output {
-    /// Where the answer of query `id`, which `request` started, goes: `None` where Athena keeps
+    /// Where the answer of query `id`, which `start` started, goes: `None` where Athena keeps
     /// answers itself.
     pub fn of(
         workgroups: &Workgroups,
         athena: &Athena,
-        request: &Value,
+        start: &Start,
         id: &str,
         until: &Until,
     ) -> WcolResult<Option<Self>> {
-        let name = request["WorkGroup"].as_str().unwrap_or("primary");
-        output(&workgroups.get(athena, name, until)?, request, id)
+        let workgroup = workgroups.get(athena, start.work_group(), until)?;
+        output(&workgroup, start.result_configuration.as_ref(), id)
     }
 }
 
-fn output(workgroup: &Value, request: &Value, id: &str) -> WcolResult<Option<Output>> {
+/// `theirs` is what the query's client asks for.
+fn output(
+    workgroup: &Workgroup,
+    theirs: Option<&ResultConfiguration>,
+    id: &str,
+) -> WcolResult<Option<Output>> {
     let refused = |why: &'static str| Err(WcolError::new(ErrorClass::Refused, why));
-    if workgroup["State"] == "DISABLED" {
+    if workgroup.state.as_deref() == Some("DISABLED") {
         return refused("its workgroup is disabled");
     }
-    let settings = &workgroup["Configuration"];
-    if settings["ManagedQueryResultsConfiguration"]["Enabled"] == true {
+    let settings = &workgroup.configuration;
+    let managed = settings.managed_query_results_configuration.as_ref();
+    if managed.is_some_and(|managed| managed.enabled) {
         return Ok(None);
     }
-    let theirs = &request["ResultConfiguration"];
-    let enforced = settings["EnforceWorkGroupConfiguration"] == true;
-    let chosen = match enforced || theirs["OutputLocation"].is_null() {
-        true => &settings["ResultConfiguration"],
-        false => theirs,
+    let chosen = match (settings.enforce_work_group_configuration, theirs) {
+        (None | Some(false), Some(theirs)) if theirs.output_location.is_some() => theirs,
+        _ => &settings.result_configuration,
     };
-    let Some(location) = chosen["OutputLocation"].as_str() else {
+    let Some(location) = &chosen.output_location else {
         return refused("no place is given for its answer");
     };
     let mut headers: Headers = Vec::new();
-    let encryption = &chosen["EncryptionConfiguration"];
-    match encryption["EncryptionOption"].as_str() {
+    let encryption = chosen.encryption_configuration.as_ref();
+    match encryption.map(|encryption| encryption.encryption_option.as_str()) {
         None => {}
         Some("SSE_S3") => headers.push(("x-amz-server-side-encryption", "AES256".into())),
         Some("SSE_KMS") => {
             headers.push(("x-amz-server-side-encryption", "aws:kms".into()));
-            let key = encryption["KmsKey"].as_str();
+            let key = encryption.and_then(|encryption| encryption.kms_key.clone());
             let header = "x-amz-server-side-encryption-aws-kms-key-id";
-            headers.extend(key.map(|key| (header, key.into())));
+            headers.extend(key.map(|key| (header, key)));
         }
         Some(_) => return refused("its answer is to be encrypted before it is written"),
     }
-    if let Some(owner) = chosen["ExpectedBucketOwner"].as_str() {
-        headers.push(("x-amz-expected-bucket-owner", owner.into()));
+    if let Some(owner) = &chosen.expected_bucket_owner {
+        headers.push(("x-amz-expected-bucket-owner", owner.clone()));
     }
-    match chosen["AclConfiguration"]["S3AclOption"].as_str() {
+    let acl = chosen.acl_configuration.as_ref();
+    match acl.map(|acl| acl.s3_acl_option.as_str()) {
         None => {}
         Some("BUCKET_OWNER_FULL_CONTROL") => {
             headers.push(("x-amz-acl", "bucket-owner-full-control".into()));
@@ -107,12 +146,15 @@ fn output(workgroup: &Value, request: &Value, id: &str) -> WcolResult<Option<Out
 mod tests {
     use serde_json::{json, Value};
 
-    use super::output;
+    use super::{output, Workgroup};
 
     /// Where it goes, and with which headers.
     fn chosen(settings: Value, request: Value) -> Result<Option<(String, usize)>, String> {
         let workgroup = json!({ "State": "ENABLED", "Configuration": settings });
-        let output = output(&workgroup, &request, "id").map_err(|why| why.to_string())?;
+        let workgroup = Workgroup::read(workgroup).unwrap();
+        let theirs = serde_json::from_value(request["ResultConfiguration"].clone()).unwrap();
+        let theirs: Option<_> = theirs;
+        let output = output(&workgroup, theirs.as_ref(), "id").map_err(|why| why.to_string())?;
         Ok(output.map(|output| (output.object.to_string(), output.headers.len())))
     }
 

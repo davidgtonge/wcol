@@ -9,29 +9,34 @@
 //!
 //! No signature is checked: nobody but AWS can. Whoever reaches the server asks as the server.
 
+use std::ops::RangeInclusive;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_http::Reply;
 use wcol_remote::stop::Until;
 
 use super::beside::{header_text, Beside};
-use super::executions::{Asked, Begun, Execution, Outcome};
+use super::executions::{Begun, Execution, Outcome};
 use super::output::Output;
+use super::request::{About, Asked, Batch, Start};
 use super::result_set::ResultSet;
 use super::CATALOG;
 use crate::aws::{message, unheard};
 use crate::server::{held, Failed, Server};
 use crate::stop::{Stop, Watch, Why};
 
-/// Athena's own limits. The characters of a query, and of the workgroup's name:
+/// Athena's own limits. The characters of a query, of its workgroup's name, and of a token, a shorter
+/// one of which may be another client's too:
 const SQL_CHARS: usize = 262_144;
 const WORKGROUP_CHARS: usize = 128;
+const TOKEN_CHARS: RangeInclusive<usize> = 32..=128;
 /// Queries that one request may ask after.
 const BATCH: usize = 50;
 
@@ -43,7 +48,12 @@ impl Server {
         target: &str,
         body: &str,
     ) -> Reply {
-        let reply = self.athena_reply(beside, target, body);
+        let reply = self
+            .athena_reply(beside, target, body)
+            .unwrap_or_else(|why| {
+                let why = format!("the request is not one of Athena's: {why}");
+                said(400, &invalid(&why))
+            });
         let Reply::Json(status, headers, body) = reply else {
             return reply;
         };
@@ -59,62 +69,63 @@ impl Server {
         }
     }
 
-    fn athena_reply(self: &Arc<Self>, beside: &Arc<Beside>, target: &str, body: &str) -> Reply {
+    /// An error if `body` is not a request of `target`'s.
+    fn athena_reply(
+        self: &Arc<Self>,
+        beside: &Arc<Beside>,
+        target: &str,
+        body: &str,
+    ) -> serde_json::Result<Reply> {
         let operation = target.strip_prefix("AmazonAthena.").unwrap_or_default();
-        let Ok(request) = serde_json::from_str::<Value>(body) else {
-            return said(400, &invalid("the request is not JSON"));
-        };
-        if operation == "StartQueryExecution" {
-            return self.start(beside, request, body);
-        }
-        if operation == "BatchGetQueryExecution" {
-            return batch(beside, &request);
-        }
-        let id = request["QueryExecutionId"].as_str().unwrap_or_default();
-        // Those that take a query's name, and know ours.
         let wait = match operation {
+            "StartQueryExecution" => return Ok(self.start(beside, &Asked::read(body)?)),
+            "BatchGetQueryExecution" => return Ok(batch(beside, &read(body)?)),
             "GetQueryExecution" => self.settings.hold,
             "GetQueryResults" | "StopQueryExecution" => Duration::ZERO,
-            _ => return forwarded(beside, operation, &request),
+            // Those that take no query's name.
+            _ => return Ok(forwarded(beside, operation, &read(body)?)),
         };
+        let about: About = read(body)?;
+        let id = &about.query_execution_id;
         let Some(execution) = beside.executions.wait(id, wait) else {
-            return forwarded(beside, operation, &request);
+            return Ok(forwarded(beside, operation, &read(body)?));
         };
         if let Some(Outcome::Delegated(theirs)) = execution.outcome() {
-            return renamed(beside, operation, request.clone(), theirs, id);
+            return Ok(renamed(beside, operation, read(body)?, theirs, id));
         }
-        match operation {
+        Ok(match operation {
             "GetQueryExecution" => {
                 let described = describe(id, &execution);
                 said(200, &json!({ "QueryExecution": described }))
             }
-            "GetQueryResults" => results(&execution, &request),
+            "GetQueryResults" => results(&execution, &about),
             _ => {
                 beside.executions.stop(id);
                 said(200, &json!({}))
             }
-        }
+        })
     }
 
-    /// Start the query of `request`, whose text is `body`.
-    fn start(self: &Arc<Self>, beside: &Arc<Beside>, request: Value, body: &str) -> Reply {
-        if let Err(why) = is_ours(&request, &beside.athena.database) {
-            return handed_over(beside, &request, &why);
+    /// Start the query that is `asked` for.
+    fn start(self: &Arc<Self>, beside: &Arc<Beside>, asked: &Asked) -> Reply {
+        if let Err(why) = is_ours(&asked.start, &beside.athena.database) {
+            return handed_over(beside, asked, &why);
         }
-        let id = match (beside.executions).name(request["ClientRequestToken"].as_str()) {
+        let token = asked.start.client_request_token.as_deref();
+        let id = match beside.executions.name(token) {
             Ok(id) => id,
-            Err(why) => return handed_over(beside, &request, why.as_str()),
+            Err(why) => return handed_over(beside, asked, why.as_str()),
         };
-        match (beside.executions).begin(&id, Asked::new(body)) {
+        match beside.executions.begin(&id, asked.clone()) {
             Begun::New(stop) => {
                 let run = {
                     let (server, beside) = (Arc::clone(self), Arc::clone(beside));
-                    let (id, request, stop) = (id.clone(), request.clone(), Arc::clone(&stop));
-                    move || server.execute(&beside, &id, &request, &stop)
+                    let (id, asked, stop) = (id.clone(), asked.clone(), Arc::clone(&stop));
+                    move || server.execute(&beside, &id, &asked, &stop)
                 };
                 if thread::Builder::new().spawn(run).is_err() {
                     log(&id, "no thread was free");
-                    ended(beside, &id, &stop, delegated(beside, &request));
+                    ended(beside, &id, &stop, delegated(beside, asked));
                 }
             }
             Begun::Before => {}
@@ -122,7 +133,7 @@ impl Server {
                 let why = "ClientRequestToken is another query's: the requests do not match";
                 return said(400, &invalid(why));
             }
-            Begun::Full => return handed_over(beside, &request, "too many queries run"),
+            Begun::Full => return handed_over(beside, asked, "too many queries run"),
         }
         let execution = beside.executions.wait(&id, self.settings.hold);
         match execution.as_ref().and_then(Execution::outcome) {
@@ -132,10 +143,10 @@ impl Server {
         }
     }
 
-    /// Run query `id`, which `request` started, here or else in Athena.
-    fn execute(&self, beside: &Beside, id: &str, request: &Value, stop: &Stop) {
+    /// Run query `id`, which was `asked` for, here or else in Athena.
+    fn execute(&self, beside: &Beside, id: &str, asked: &Asked, stop: &Stop) {
         let here = || {
-            let outcome = self.answered(beside, id, request, stop)?;
+            let outcome = self.answered(beside, id, &asked.start, stop)?;
             beside.kept.fetch_add(1, Ordering::Relaxed);
             Ok(outcome)
         };
@@ -145,7 +156,7 @@ impl Server {
             }
             log(id, why.reason());
             why.show_fault();
-            delegated(beside, request)
+            delegated(beside, asked)
         };
         ended(beside, id, stop, outcome(here, there));
     }
@@ -154,15 +165,14 @@ impl Server {
         &self,
         beside: &Beside,
         id: &str,
-        request: &Value,
+        start: &Start,
         stop: &Stop,
     ) -> Result<Outcome, Failed> {
         // Whoever asked has its name, and may come for it on another connection.
         let mut watch = Watch::new(stop, self.settings.limits.time, &|| false);
-        let output = watch
-            .over(|until| Output::of(&beside.workgroups, &beside.athena, request, id, until))?;
-        let sql = request["QueryString"].as_str().unwrap_or_default();
-        let mut answered = self.answer(sql, &mut watch)?;
+        let output =
+            watch.over(|until| Output::of(&beside.workgroups, &beside.athena, start, id, until))?;
+        let mut answered = self.answer(&start.query_string, &mut watch)?;
         let json = &answered.answer.json;
         (answered.share).grow(ResultSet::bytes_of(json), self.settings.wait)?;
         let rows = ResultSet::new(json, answered.answer.types)?;
@@ -211,34 +221,36 @@ fn ended(beside: &Beside, id: &str, stop: &Stop, outcome: Outcome) {
     }
 }
 
-/// Whether the query that `request` starts may be run here, whose tables are `database`'s; else why
+/// Whether the query that `start` starts may be run here, whose tables are `database`'s; else why
 /// not.
-fn is_ours(request: &Value, database: &str) -> Result<(), String> {
-    let context = &request["QueryExecutionContext"];
-    let other = |name: &str, ours: &str| {
-        let theirs = context[name].as_str().unwrap_or(ours);
-        !theirs.eq_ignore_ascii_case(ours)
+fn is_ours(start: &Start, database: &str) -> Result<(), String> {
+    let context = &start.query_execution_context;
+    let is = |theirs: &Option<String>, ours: &str| {
+        (theirs.as_ref()).map(|theirs| theirs.eq_ignore_ascii_case(ours))
     };
-    if context["Database"].is_null() || other("Database", database) {
+    if is(&context.database, database) != Some(true) {
         return Err(format!("its database is not {database}"));
     }
-    if other("Catalog", CATALOG) {
+    if is(&context.catalog, CATALOG) == Some(false) {
         return Err("it is of another catalog".into());
     }
-    let sql = request["QueryString"].as_str().unwrap_or_default();
-    let workgroup = request["WorkGroup"].as_str().unwrap_or_default();
-    if sql.chars().count() > SQL_CHARS || workgroup.len() > WORKGROUP_CHARS {
+    let long = start.query_string.chars().count() > SQL_CHARS;
+    if long || start.work_group().len() > WORKGROUP_CHARS {
         return Err("it is longer than Athena takes".into());
     }
-    match request["ExecutionParameters"].as_array() {
+    let token = start.client_request_token.as_ref();
+    if token.is_some_and(|token| !TOKEN_CHARS.contains(&token.len())) {
+        return Err("its token is not as long as Athena's are".into());
+    }
+    match &start.execution_parameters {
         Some(given) if !given.is_empty() => Err("it has parameters".into()),
         _ => Ok(()),
     }
 }
 
-/// `request`'s query started in Athena, which was not run here, for `why`.
-fn handed_over(beside: &Beside, request: &Value, why: &str) -> Reply {
-    match delegated(beside, request) {
+/// The query that is `asked` for started in Athena, which was not run here, for `why`.
+fn handed_over(beside: &Beside, asked: &Asked, why: &str) -> Reply {
+    match delegated(beside, asked) {
         Outcome::Refused(status, body) => said(status, &body),
         Outcome::Delegated(theirs) => {
             log(&theirs, why);
@@ -253,12 +265,12 @@ fn handed_over(beside: &Beside, request: &Value, why: &str) -> Reply {
     }
 }
 
-/// `request`'s query started in Athena, asked again where Athena is busy: under a token, by which it
+/// The query that is `asked` for started in Athena, asked again where Athena is busy: under a token, by which it
 /// is started once. No watch is over it, so it is wanted to its end, which its attempts and their time
 /// limit bound.
-fn delegated(beside: &Beside, request: &Value) -> Outcome {
+fn delegated(beside: &Beside, asked: &Asked) -> Outcome {
     let start = || {
-        let mut request = request.clone();
+        let mut request = asked.whole()?;
         if request["ClientRequestToken"].is_null() {
             request["ClientRequestToken"] = json!(super::token()?);
         }
@@ -306,17 +318,16 @@ fn renamed(
 }
 
 /// Each query's description, from here or from Athena.
-fn batch(beside: &Beside, request: &Value) -> Reply {
+fn batch(beside: &Beside, request: &Batch) -> Reply {
     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
-    let ids = (request["QueryExecutionIds"].as_array()).map_or(&[][..], Vec::as_slice);
+    let ids = &request.query_execution_ids;
     if ids.len() > BATCH {
         let why = format!("QueryExecutionIds has more than {BATCH} names");
         return said(400, &invalid(&why));
     }
-    for id in ids {
-        let name = id.as_str().unwrap_or_default();
+    for name in ids {
         let Some(execution) = beside.executions.wait(name, Duration::ZERO) else {
-            theirs.push(id.clone());
+            theirs.push(name);
             continue;
         };
         let Some(Outcome::Delegated(other)) = execution.outcome() else {
@@ -346,14 +357,13 @@ fn batch(beside: &Beside, request: &Value) -> Reply {
     said(200, &answer)
 }
 
-fn results(execution: &Execution, request: &Value) -> Reply {
+fn results(execution: &Execution, about: &About) -> Reply {
     let Some(Outcome::Answered { rows, .. }) = execution.outcome() else {
         let state = state(execution);
         let why = format!("Query has not yet finished. Current state: {state}");
         return said(400, &invalid(&why));
     };
-    let next = request["NextToken"].as_str();
-    match rows.page(next, request["MaxResults"].as_u64()) {
+    match rows.page(about.next_token.as_deref(), about.max_results) {
         Ok(page) => said(200, &page),
         Err(why) => said(400, &invalid(why.as_str())),
     }
@@ -370,13 +380,13 @@ fn state(execution: &Execution) -> &'static str {
 
 /// `execution`, named `id`, as `GetQueryExecution` describes one.
 fn describe(id: &str, execution: &Execution) -> Value {
-    let request = execution.asked.read();
+    let start = &execution.asked.start;
     let seconds = |time: SystemTime| {
         let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
         since.as_millis() as f64 / 1000.0
     };
     let ended = execution.ended.as_ref().map(|(at, _)| *at);
-    let context = &request["QueryExecutionContext"];
+    let context = &start.query_execution_context;
     let end = ended.unwrap_or_else(SystemTime::now);
     let took = end.duration_since(execution.started).unwrap_or_default();
     let mut status = json!({
@@ -388,14 +398,14 @@ fn describe(id: &str, execution: &Execution) -> Value {
     }
     let mut described = json!({
         "QueryExecutionId": id,
-        "Query": request["QueryString"],
+        "Query": start.query_string,
         "StatementType": "DML",
         "SubstatementType": "SELECT",
         "QueryExecutionContext": {
-            "Database": context["Database"],
-            "Catalog": context["Catalog"].as_str().unwrap_or(CATALOG),
+            "Database": context.database,
+            "Catalog": context.catalog.as_deref().unwrap_or(CATALOG),
         },
-        "WorkGroup": request["WorkGroup"].as_str().unwrap_or("primary"),
+        "WorkGroup": start.work_group(),
         "EngineVersion": {
             "SelectedEngineVersion": "AUTO",
             "EffectiveEngineVersion": "Athena engine version 3",
@@ -422,6 +432,10 @@ fn describe(id: &str, execution: &Execution) -> Value {
     described
 }
 
+fn read<T: DeserializeOwned>(body: &str) -> serde_json::Result<T> {
+    serde_json::from_str(body)
+}
+
 fn invalid(why: &str) -> Value {
     json!({ "__type": "InvalidRequestException", "Message": why })
 }
@@ -435,7 +449,7 @@ mod tests {
     use serde_json::json;
     use wcol_data::error::WcolError;
 
-    use super::{is_ours, outcome, Outcome, SQL_CHARS};
+    use super::{is_ours, outcome, Asked, Outcome, SQL_CHARS};
 
     #[test]
     fn a_fault_is_an_outcome() {
@@ -448,15 +462,18 @@ mod tests {
 
     #[test]
     fn what_athena_would_not_take_is_not_ours() {
-        let ours = |sql: usize, workgroup: usize| {
+        let ours = |sql: usize, workgroup: usize, token: usize| {
             let request = json!({
                 "QueryString": "x".repeat(sql),
                 "WorkGroup": "w".repeat(workgroup),
+                "ClientRequestToken": "t".repeat(token),
                 "QueryExecutionContext": { "Database": "DB" },
             });
-            is_ours(&request, "db").is_ok()
+            let asked = Asked::read(&request.to_string()).unwrap();
+            is_ours(&asked.start, "db").is_ok()
         };
-        assert!(ours(SQL_CHARS, 128));
-        assert!(!ours(SQL_CHARS + 1, 1) && !ours(1, 129));
+        assert!(ours(SQL_CHARS, 128, 32) && ours(1, 1, 128));
+        assert!(!ours(SQL_CHARS + 1, 1, 32) && !ours(1, 129, 32));
+        assert!(!ours(1, 1, 0) && !ours(1, 1, 31) && !ours(1, 1, 129));
     }
 }

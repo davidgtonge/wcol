@@ -10,6 +10,7 @@ use serde_json::Value;
 use wcol_data::error::WcolResult;
 use wcol_remote::sign::hex;
 
+use super::request::Asked;
 use super::result_set::ResultSet;
 use super::token;
 use crate::stop::{Stop, Why};
@@ -18,21 +19,6 @@ use crate::stop::{Stop, Why};
 const RUNNING: usize = 128;
 /// Of those that ended, the most that are kept. The oldest go first.
 const ENDED: usize = 10_000;
-
-/// A query's request, as it came: read again when it is asked for, as what was read of it may take
-/// many times its bytes.
-#[derive(Clone)]
-pub struct Asked(Arc<str>);
-
-impl Asked {
-    pub fn new(request: &str) -> Self {
-        Self(request.into())
-    }
-
-    pub fn read(&self) -> Value {
-        serde_json::from_str(&self.0).unwrap_or_default()
-    }
-}
 
 #[derive(Clone)]
 pub enum Outcome {
@@ -190,8 +176,7 @@ impl All {
 
     fn begin(&mut self, id: &str, asked: Asked) -> Begun {
         if let Some(before) = self.get(id) {
-            // A client may write the same request in another order.
-            if before.asked.0 != asked.0 && before.asked.read() != asked.read() {
+            if !before.asked.is_same(&asked) {
                 return Begun::Other;
             }
             if !matches!(before.outcome(), Some(Outcome::Refused(..))) {
@@ -261,7 +246,7 @@ impl Ended {
             Outcome::Answered { rows, .. } => rows.bytes(),
             Outcome::Delegated(_) | Outcome::Refused(..) | Outcome::Cancelled => 0,
         };
-        size_of::<Self>() + self.asked.0.len() + came
+        size_of::<Self>() + self.asked.bytes() + came
     }
 }
 
@@ -277,15 +262,19 @@ mod tests {
 
     const MOST: usize = 256 << 20;
 
-    fn new(all: &Executions, id: &str, request: &str) -> Arc<Stop> {
-        match all.begin(id, Asked::new(request)) {
+    fn asked(sql: &str) -> Asked {
+        Asked::read(&json!({ "QueryString": sql }).to_string()).unwrap()
+    }
+
+    fn new(all: &Executions, id: &str, sql: &str) -> Arc<Stop> {
+        match all.begin(id, asked(sql)) {
             Begun::New(stop) => stop,
             _ => panic!("{id} is not new"),
         }
     }
 
     fn end(all: &Executions, id: &str, outcome: Outcome) {
-        let stop = new(all, id, "{}");
+        let stop = new(all, id, "");
         assert!(all.end(id, &stop, outcome), "{id}");
     }
 
@@ -305,10 +294,16 @@ mod tests {
     #[test]
     fn one_that_is_asked_for_again_is_the_same() {
         let all = Executions::new(MOST).unwrap();
-        let ask = |request| all.begin("a", Asked::new(request));
-        assert!(matches!(ask(r#"{"a": 1, "b": 2}"#), Begun::New(_)));
-        assert!(matches!(ask(r#"{"b": 2, "a": 1}"#), Begun::Before));
-        assert!(matches!(ask(r#"{"a": 1}"#), Begun::Other));
+        let ask = |request| all.begin("a", Asked::read(request).unwrap());
+        assert!(matches!(
+            ask(r#"{"QueryString": "1", "b": 2}"#),
+            Begun::New(_)
+        ));
+        assert!(matches!(
+            ask(r#"{"b": 2, "QueryString": "1"}"#),
+            Begun::Before
+        ));
+        assert!(matches!(ask(r#"{"QueryString": "1"}"#), Begun::Other));
     }
 
     #[test]
@@ -317,13 +312,13 @@ mod tests {
         end(&all, "a", Outcome::Refused(400, json!({})));
         end(&all, "a", Outcome::Cancelled);
         assert_eq!(all.lock().ended.len(), 1);
-        assert!(matches!(all.begin("a", Asked::new("{}")), Begun::Before));
+        assert!(matches!(all.begin("a", asked("")), Begun::Before));
     }
 
     #[test]
     fn what_comes_of_one_that_was_stopped_is_not_heard() {
         let all = Executions::new(MOST).unwrap();
-        let stop = new(&all, "a", "{}");
+        let stop = new(&all, "a", "");
         all.stop("a");
         assert_eq!(stop.why(), Some(Why::Cancelled));
         assert!(!all.end("a", &stop, Outcome::Delegated("x".into())));
@@ -331,7 +326,7 @@ mod tests {
         assert!(matches!(ended.outcome(), Some(Outcome::Cancelled)));
         // Nor of one that has its name since.
         all.lock().forget_oldest();
-        new(&all, "a", "{}");
+        new(&all, "a", "");
         assert!(!all.end("a", &stop, Outcome::Delegated("x".into())));
     }
 
@@ -339,9 +334,9 @@ mod tests {
     fn so_many_run_and_so_many_are_kept() {
         let all = Executions::new(MOST).unwrap();
         let stops: Vec<_> = (0..RUNNING)
-            .map(|id| new(&all, &id.to_string(), "{}"))
+            .map(|id| new(&all, &id.to_string(), ""))
             .collect();
-        assert!(matches!(all.begin("more", Asked::new("{}")), Begun::Full));
+        assert!(matches!(all.begin("more", asked("")), Begun::Full));
         for (id, stop) in stops.iter().enumerate() {
             assert!(all.end(&id.to_string(), stop, Outcome::Cancelled));
         }
@@ -356,7 +351,7 @@ mod tests {
     fn their_requests_count_among_what_is_kept() {
         let all = Executions::new(10_000).unwrap();
         for id in ["a", "b", "c"] {
-            let stop = new(&all, id, &"x".repeat(4000));
+            let stop = new(&all, id, &"x".repeat(2000));
             all.end(id, &stop, Outcome::Cancelled);
         }
         let kept = |id| all.wait(id, Duration::ZERO).is_some();

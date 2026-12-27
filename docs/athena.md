@@ -88,6 +88,7 @@ A query goes to Athena if WCOL refuses it or fails, if it is the first of its ta
 - of a table that is not Iceberg, or that Lake Formation governs, since its rules may hide rows or columns
 - with `ExecutionParameters`
 - longer than Athena takes, 262,144 characters
+- with a token that is not of 32 to 128 characters, which Athena refuses
 - whose answer has more rows than `--row-cap`, or needs over 64 MiB of memory, or a 32nd of the server's if that is less
 - with a `SUM` of integers past 64 bits, which fails in Athena, or a column of a type that is not given here, such as `UUID`
 - whose workgroup is disabled, has its answers encrypted by the client (`CSE_KMS`), or has no place for them
@@ -99,6 +100,8 @@ A table may be named alone, with its database, or with its catalog too: `orders`
 ## Where answers go
 
 An answer is written to S3 as Athena would write it, as `<query>.csv`, since some clients read it there. The workgroup and the request say where, how it is encrypted and who owns it, by Athena's rules. If it cannot be written, Athena runs the query. If the workgroup keeps its answers in Athena, nothing is written.
+
+A request that is not as Athena's own model has it, with a list where a name belongs say, is refused with `InvalidRequestException` and not sent on.
 
 What is sent of answers has [room for four of the largest](server.md#asking) at once. A client that finds none is told `TooManyRequestsException`, after which AWS's SDKs ask again.
 

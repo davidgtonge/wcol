@@ -150,6 +150,8 @@ pub enum Left {
     Filter(String),
     /// Of a kind that WCOL is not known to do faster.
     Kind(Kind),
+    /// Over a table of only so many rows, which WCOL is not known to do faster.
+    Small(usize),
     /// Over a table that it does not read, for this reason.
     Table(&'static str),
     /// Over this column, by whose name or type the two may read other values.
@@ -167,6 +169,12 @@ impl fmt::Display for Left {
             Self::Expression(what) => write!(f, "WCOL may not have the same {what}"),
             Self::Filter(what) => write!(f, "WCOL may not filter the same by {what}"),
             Self::Kind(kind) => write!(f, "WCOL is not known to be faster at {kind:?}"),
+            Self::Small(rows) => {
+                write!(
+                    f,
+                    "WCOL is not known to be faster at a table of {rows} rows"
+                )
+            }
             Self::Table(why) | Self::Session(why) => f.write_str(why),
             Self::Column(name) => {
                 write!(f, "WCOL may read the column {name} otherwise")

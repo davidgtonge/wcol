@@ -20,9 +20,13 @@ use wcol::package::part_of_memory;
 use wcol::query::{Limits, Planned};
 
 use crate::exec::{For, WcolExec, LEAST_MEMORY};
-use crate::files::{self, Files};
+use crate::files::{self, Files, Listed};
 use crate::select::{self, Aggregates, Kind, Left, Part};
 use crate::Asked;
+
+/// The rows of the smallest table that WCOL is given, as measured (`docs/datafusion.md`): of fewer,
+/// opening its scans takes longer than it wins.
+const LEAST_ROWS: usize = 3_000_000;
 
 /// `context` with an [`Accelerator`] around its planner: the same catalogs, configuration and
 /// functions.
@@ -42,6 +46,8 @@ pub struct Accelerator {
     files: Arc<Files>,
     /// Which kinds of query WCOL is given: those it [`is_faster`] at, but where a test asks for all.
     takes: fn(Kind) -> bool,
+    /// [`LEAST_ROWS`], but where a test asks for less.
+    least_rows: usize,
 }
 
 impl fmt::Debug for Accelerator {
@@ -77,8 +83,8 @@ fn is_faster(kind: Kind) -> bool {
     }
 }
 
-/// The parts of `plan` that WCOL can do, of the kinds that it `takes`, each with its place among the plan's
-/// nodes from the top, or why there is none.
+/// The parts of `plan` that WCOL can do, of the kinds that it `takes`, each with its place among
+/// the plan's nodes from the top, or why there is none.
 fn parts(
     plan: &LogicalPlan,
     takes: fn(Kind) -> bool,
@@ -110,6 +116,7 @@ impl Accelerator {
             rest,
             files: Arc::default(),
             takes: is_faster,
+            least_rows: LEAST_ROWS,
         }
     }
 
@@ -188,7 +195,10 @@ impl Accelerator {
         if memory < LEAST_MEMORY {
             return Err(Left::Session("the session's memory pool is too small"));
         }
-        let paths = files::listed(&part.scan, session).await?;
+        let Listed { paths, rows } = files::listed(&part.scan, session).await?;
+        if let Some(rows) = rows.filter(|rows| *rows < self.least_rows) {
+            return Err(Left::Small(rows));
+        }
         let workers = session.config().target_partitions();
         let files = Arc::clone(&self.files);
         // It reads files that are not open yet.

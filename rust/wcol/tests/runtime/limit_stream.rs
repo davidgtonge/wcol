@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use jobs::{hits_subset_path, BATCH_ROWS};
 use serde_json::Value;
-use wcol::native_job::{footer, json_job, plan, run_job, NativeTable};
+use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Runner};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::run_native::{check_budget, Executor, Order, RangeRead, Source, Threads, IO_PLACES};
 use wcol_parquet::Plan;
@@ -70,14 +70,9 @@ fn a_limit_without_order_ends_its_producers_cleanly() {
     let footer = footer(&file).unwrap();
     let every_request = request(GROUPS, &footer);
     let every_job = plan(&every_request).unwrap();
-    let every = run_job(
-        &[Source::File(&file)],
-        &every_request,
-        &every_job,
-        threads(),
-        None,
-    )
-    .unwrap();
+    let sources = [Source::File(&file)];
+    let on = Runner::new(&sources, threads());
+    let every = run_job(&on, &every_request, &every_job).unwrap();
     let every: HashSet<String> = rows(&every.json).into_iter().collect();
     assert!(every.len() > 1000, "{} groups", every.len());
     for (limit, want) in [(" LIMIT 5", 5), (" LIMIT 7 OFFSET 3", 7)] {
@@ -88,14 +83,11 @@ fn a_limit_without_order_ends_its_producers_cleanly() {
             panic!("{sql}: expected a JSON job");
         };
         let budget = check_budget(exec, threads(), u64::MAX).unwrap() + (64 << 20);
-        let ran = run_job(
-            &[Source::File(&file)],
-            &request,
-            &job,
-            threads(),
-            Some(budget),
-        )
-        .unwrap();
+        let on = Runner {
+            memory: budget,
+            ..on
+        };
+        let ran = run_job(&on, &request, &job).unwrap();
         for graph in &ran.graphs {
             let memory = graph.run.memory;
             assert!(memory.peak <= memory.budget, "{sql}: {memory:?}");
@@ -126,7 +118,7 @@ fn answer_from(
 ) -> (Vec<String>, u64) {
     let request = request(sql, footer);
     let job = plan(&request).unwrap();
-    let ran = run_job(&[source], &request, &job, executor, None).unwrap();
+    let ran = run_job(&Runner::new(&[source], executor), &request, &job).unwrap();
     let scanned = |run: &wcol::native_job::GraphRun| run.run.pipeline.scanner.batch_rows;
     (rows(&ran.json), ran.graphs.iter().map(scanned).sum())
 }

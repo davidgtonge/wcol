@@ -24,10 +24,10 @@ use crate::arrow_c::ArrowTable;
 use crate::export::{self, parquet_job, write_export, Exported, Options, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
-    default_scans, graph_run, json_job, last_graph, plan, remote_scans, run_job, run_steps,
-    table_file, JobRun, NativeTable,
+    default_scans, json_job, last_graph, plan, remote_scans, run_job, run_steps, table_file,
+    JobRun, NativeTable, Runner, NEVER,
 };
-use wcol_host::run_native::{run_until_stopped, Executor, RangeRead, Source, Threads, IO_PLACES};
+use wcol_host::run_native::{Executor, RangeRead, Source, Threads, IO_PLACES};
 
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
 const BATCH_ROWS: u32 = 32_768;
@@ -199,21 +199,6 @@ impl Tables {
         })
     }
 
-    /// What `read` made of the files, which are given as sources nowhere else: what was read of
-    /// one that was written to since it was opened, answer or failure, is refused, as some of it
-    /// may be the old file's and some the new one's.
-    fn read<T>(&self, read: impl FnOnce(&[Source]) -> WcolResult<T>) -> WcolResult<T> {
-        let sources: Vec<Source> = (self.files.iter())
-            .map(|open| match &open.from {
-                Place::Here { file, .. } => Source::File(file),
-                Place::Elsewhere { file, .. } => Source::Remote(&**file),
-                Place::Memory(table) => Source::Held(table),
-            })
-            .collect();
-        let made = read(&sources);
-        self.check_unwritten().and(made)
-    }
-
     /// Refuse files that were written to since they were opened. Each read of one that is
     /// elsewhere has said so itself, in the same words.
     fn check_unwritten(&self) -> WcolResult<()> {
@@ -308,14 +293,40 @@ impl Query {
         }
     }
 
+    /// What `run` plans and gives of its files, which are given as sources nowhere else, on
+    /// `executor` until `stop` is set. A failure is led by the name of the file it is about. What
+    /// was read of a file that was written to since it was opened, answer or failure, is refused:
+    /// some of it may be the old file's and some the new one's.
+    fn run<T>(
+        &self,
+        executor: Executor,
+        stop: &AtomicBool,
+        run: impl FnOnce(&Runner) -> WcolResult<T>,
+    ) -> WcolResult<T> {
+        let sources: Vec<Source> = (self.tables.files.iter())
+            .map(|open| match &open.from {
+                Place::Here { file, .. } => Source::File(file),
+                Place::Elsewhere { file, .. } => Source::Remote(&**file),
+                Place::Memory(table) => Source::Held(table),
+            })
+            .collect();
+        let ran = run(&Runner {
+            sources: &sources,
+            executor,
+            memory: self.limits.memory,
+            stop,
+        });
+        self.tables
+            .check_unwritten()
+            .and(ran.map_err(|why| self.tables.naming(why)))
+    }
+
     /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them).
     pub fn json(&self, row_cap: u32, executor: Executor) -> WcolResult<JobRun> {
         let request = self.request(self.rows_job(row_cap), BATCH_ROWS);
-        let naming = |why| self.tables.naming(why);
-        let job = plan(&request).map_err(naming)?;
-        let memory = Some(self.limits.memory);
-        self.tables
-            .read(|sources| run_job(sources, &request, &job, executor, memory).map_err(naming))
+        self.run(executor, &NEVER, |on| {
+            run_job(on, &request, &plan(&request)?)
+        })
     }
 
     /// Run it on `executor`, writing its rows as Parquet to `target`, as `options` say. Once it
@@ -336,12 +347,9 @@ impl Query {
             self.hints(),
         );
         let request = self.request(job, export::BATCH_ROWS);
-        let naming = |why| self.tables.naming(why);
-        let job = plan(&request).map_err(naming)?;
-        let to = begin()?;
-        let memory = Some(self.limits.memory);
-        let whole = self.tables.read(|sources| {
-            write_export(sources, &request, &job, executor, memory, to).map_err(naming)
+        let whole = self.run(executor, &NEVER, |on| {
+            let job = plan(&request)?;
+            write_export(on, &request, &job, begin()?)
         })?;
         // Not before the files it read are known not to have changed.
         whole.name()
@@ -359,20 +367,13 @@ impl Query {
         begin: impl FnOnce(Vec<Column>) -> WcolResult<To>,
     ) -> WcolResult<()> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
-        let memory = self.limits.memory;
-        let naming = |why| self.tables.naming(why);
-        let next = |steps: &[&[u8]]| plan_rows(&request, steps).map_err(naming);
-        let job = next(&[])?;
-        self.tables.read(|files| {
-            let steps = run_steps(&job, next, |exec, tables| {
-                let outs = tables.outs(exec)?;
-                let sources: Vec<Source> = files.iter().copied().chain(tables.sources()).collect();
-                let run = run_until_stopped(exec, &sources, threads, memory, stop, outs);
-                graph_run(exec, run.map_err(|why| naming(why.into()))?)
-            })?;
+        let next = |steps: &[&[u8]]| plan_rows(&request, steps);
+        self.run(threads.into(), stop, |on| {
+            let job = next(&[])?;
+            let steps = run_steps(&job, next, |exec, tables| on.run_graph(exec, tables))?;
             let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
             let types = answer_types(&request, &last.columns)?;
-            let batch_bytes = answer_batch_bytes(memory, sinks(&last.exec));
+            let batch_bytes = answer_batch_bytes(on.memory, sinks(&last.exec));
             let answer = Reader {
                 batch_bytes: batch_bytes as usize,
                 to: begin(named(&last.columns, &types))?,
@@ -393,15 +394,8 @@ impl Query {
                     rows.take(frames).and_then(|()| rows.hand_over())
                 }
                 graph => {
-                    let sources: Vec<Source> = files
-                        .iter()
-                        .copied()
-                        .chain(steps.tables.sources())
-                        .collect();
-                    let memory = memory - 2 * batch_bytes * sinks(graph);
-                    run_until_stopped(graph, &sources, threads, memory, stop, |_| rows())
-                        .map(drop)
-                        .map_err(|why| naming(why.into()))
+                    let memory = on.memory - 2 * batch_bytes * sinks(graph);
+                    (Runner { memory, ..*on }.run(graph, &steps.tables, |_| rows())).map(drop)
                 }
             };
             // Why it took no more, which the run's own error says only in words.

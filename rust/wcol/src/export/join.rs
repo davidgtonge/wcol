@@ -33,20 +33,15 @@ struct Run {
 }
 
 /// Put the rows of `parts` after those of `file`, on as many threads as `executor` has workers,
-/// within `budget` (none: no limit). Copying holds less than the tasks that wrote the parts did.
-pub(super) fn join(
-    file: &File,
-    parts: &[File],
-    executor: Executor,
-    budget: Option<u64>,
-) -> WcolResult<()> {
+/// within `budget` bytes. Copying holds less than the tasks that wrote the parts did.
+pub(super) fn join(file: &File, parts: &[File], executor: Executor, budget: u64) -> WcolResult<()> {
     let files = || std::iter::once(file).chain(parts);
     let counts = (files().map(footer_counts)).collect::<WcolResult<Vec<_>>>()?;
     if counts[1..].iter().all(|part| part.chunks == 0) {
         return Ok(());
     }
     let takes = joining_bytes(&counts);
-    if let Some(budget) = budget.filter(|&budget| takes > budget) {
+    if takes > budget {
         let why = format!(
             "joining the export's parts takes {takes} bytes for their footers, over the host's \
              budget of {budget}"
@@ -225,7 +220,7 @@ mod tests {
     #[ignore = "where threads start, as they do here, it fails"]
     fn a_join_without_threads() {
         let joined =
-            |parts: &[File]| join(&part(), parts, Executor::Threads(Threads::new(8)), None);
+            |parts: &[File]| join(&part(), parts, Executor::Threads(Threads::new(8)), u64::MAX);
         // One piece, which takes no thread but this.
         assert_eq!(joined(&[part()]), Ok(()));
         let why = joined(&[part(), part()]).unwrap_err();
@@ -251,7 +246,7 @@ mod tests {
     #[test]
     fn a_join_past_its_budget_is_refused() {
         let executor = Executor::Single(Order::Tiers);
-        let refused = join(&open(), &[open()], executor, Some(1)).unwrap_err();
+        let refused = join(&open(), &[open()], executor, 1).unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused);
         assert!(refused.to_string().ends_with("budget of 1"), "{refused}");
     }

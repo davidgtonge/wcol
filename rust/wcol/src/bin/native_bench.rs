@@ -57,7 +57,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Out};
+use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Out, Runner};
 use wcol_data::error::ErrorClass;
 use wcol_host::alloc_track;
 use wcol_host::run_native::{Executor, NativeRun, Order, Source, Threads};
@@ -102,6 +102,16 @@ struct Args {
     hints: PlannerHints,
     budget: Option<u64>,
     reread_footer: bool,
+}
+
+impl Args {
+    /// What a query of `sources` runs on.
+    fn runner<'a>(&self, sources: &'a [Source<'a>]) -> Runner<'a> {
+        Runner {
+            memory: self.budget.unwrap_or(u64::MAX),
+            ..Runner::new(sources, self.executor)
+        }
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -280,13 +290,7 @@ fn counted(
     let ((ran, before, after), process) = sampled(|| {
         alloc_track::reset_peak();
         let before = alloc_track::snapshot();
-        let ran = run_job(
-            &[Source::File(file)],
-            &request,
-            &job,
-            args.executor,
-            args.budget,
-        );
+        let ran = run_job(&args.runner(&[Source::File(file)]), &request, &job);
         (ran, before, alloc_track::snapshot())
     });
     let ran = ran.map_err(|why| report("run failed", why.to_string()))?;
@@ -341,13 +345,7 @@ fn timed(
             Err(why) => return (report("plan failed", why.to_string()), None),
         };
         let planned = started.elapsed();
-        let ran = match run_job(
-            &[Source::File(file)],
-            &request,
-            &job,
-            args.executor,
-            args.budget,
-        ) {
+        let ran = match run_job(&args.runner(&[Source::File(file)]), &request, &job) {
             Ok(ran) => ran,
             Err(why) => return (report("run failed", why.to_string()), None),
         };

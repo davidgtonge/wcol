@@ -18,7 +18,7 @@ use jobs::{
     hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, native_orders,
     plan, query, request, same_answer, table_answer, thread_counts, FileRun, BATCH_ROWS,
 };
-use wcol::native_job::run_job;
+use wcol::native_job::{run_job, Runner};
 use wcol_data::error::ErrorClass;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::stream_pool::{
@@ -3841,8 +3841,10 @@ fn files_answer(files: &[(&[u8], Arc<Plan>)], sql: &str, nodes: u32) -> String {
         ..late_request(files[0].0, &body, nodes)
     };
     let job = plan_next(&request, &[]).unwrap();
-    let [tiers, threads] = [Order::Tiers.into(), Threads::new(3).into()]
-        .map(|on| run_job(&sources, &request, &job, on, None).unwrap().json);
+    let [tiers, threads] = [Order::Tiers.into(), Threads::new(3).into()].map(|executor| {
+        let on = Runner::new(&sources, executor);
+        run_job(&on, &request, &job).unwrap().json
+    });
     assert!(same_answer(&tiers, &threads, true), "{sql}");
     tiers
 }
@@ -3916,8 +3918,9 @@ fn with_deleted(bytes: &[u8], whole: &Plan, column: &str, gone: impl Fn(i64) -> 
     let body = for_native(&capped_json_body(&sql, 0));
     let request = late_request(bytes, &body, 1);
     let job = plan_next(&request, &[]).unwrap();
-    let on = Order::Tiers.into();
-    let answer = run_job(&[Source::Memory(bytes)], &request, &job, on, None).unwrap();
+    let sources = [Source::Memory(bytes)];
+    let on = Runner::new(&sources, Order::Tiers.into());
+    let answer = run_job(&on, &request, &job).unwrap();
     let answer: serde_json::Value = serde_json::from_str(&answer.json).unwrap();
     let mut rows = answer["rows"].as_array().unwrap().iter();
     let deleted = whole.row_groups.iter().map(|&n| {
@@ -4094,7 +4097,7 @@ mod iceberg {
         };
         let sources: Vec<Source<'_>> = data.iter().map(|file| Source::Memory(file)).collect();
         let job = plan_next(&request, &[]).unwrap_or_else(|err| panic!("{sql}: {err}"));
-        let ran = run_job(&sources, &request, &job, Order::Tiers.into(), None);
+        let ran = run_job(&Runner::new(&sources, Order::Tiers.into()), &request, &job);
         let json = ran.unwrap_or_else(|err| panic!("{sql}: {err}")).json;
         serde_json::from_str::<serde_json::Value>(&json).unwrap()["rows"].clone()
     }

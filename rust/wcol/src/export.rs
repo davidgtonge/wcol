@@ -23,11 +23,10 @@ use wcol_plan::plan::job_plan::{self, plan_next, JobPlan, ParquetGraph, PlanRequ
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
-use crate::native_job::{footer_counts, run_graph, run_steps, NativeTable};
+use crate::native_job::{footer_counts, run_steps, NativeTable, Runner};
 use crate::query::path_failed;
 use split::SplitFiles;
 use wcol_host::file_at::{storage_failed, write_next};
-use wcol_host::run_native::{run_native, Executor, Source};
 
 /// Rows of a scan's batches, a quarter of a JSON job's: a scan that writes Parquet holds five
 /// batches' room from the start (`parquet_sink_bytes`), so they decide how little memory a wide
@@ -306,33 +305,28 @@ impl Whole {
     }
 }
 
-/// Run `job`, which `request` planned of a [`parquet_job`], over `sources` on `executor`, each
-/// graph within `budget` (none: no limit), and write its rows to `to`, which then has its
-/// target's name. If it fails, nothing is left of it.
+/// Run `job`, which `request` planned of a [`parquet_job`], and write its rows to `to`, which then
+/// has its target's name. If it fails, nothing is left of it.
 pub fn run_export(
-    sources: &[Source],
+    on: &Runner,
     request: &PlanRequest,
     job: &JobPlan,
-    executor: Executor,
-    budget: Option<u64>,
     to: Unfinished,
 ) -> WcolResult<Exported> {
-    write_export(sources, request, job, executor, budget, to)?.name()
+    write_export(on, request, job, to)?.name()
 }
 
 /// [`run_export`], but for its target's name.
 pub(crate) fn write_export(
-    sources: &[Source],
+    on: &Runner,
     request: &PlanRequest,
     job: &JobPlan,
-    executor: Executor,
-    budget: Option<u64>,
     to: Unfinished,
 ) -> WcolResult<Whole> {
     let steps = run_steps(
         job,
         |steps| plan_next(request, steps),
-        |exec, tables| run_graph(sources, exec, executor, budget, tables),
+        |exec, tables| on.run_graph(exec, tables),
     )?;
     let JobPlan::Parquet(job_plan::Stage::Last, ParquetGraph { exec, .. }) =
         steps.last.as_ref().unwrap_or(job)
@@ -350,16 +344,9 @@ pub(crate) fn write_export(
     let outs =
         (writers.iter().enumerate()).map(|(at, &task)| Ok((task, to.out(&output.layout, at)?)));
     let mut outs: BTreeMap<u32, Out> = outs.collect::<io::Result<_>>().map_err(failed)?;
-    let sources: Vec<Source> = (sources.iter().copied())
-        .chain(steps.tables.sources())
-        .collect();
-    let mut run = run_native(
-        exec,
-        &sources,
-        executor,
-        budget.unwrap_or(u64::MAX),
-        |task| outs.remove(&task).expect("each sink is a writer"),
-    )?;
+    let mut run = on.run(exec, &steps.tables, |task| {
+        outs.remove(&task).expect("each sink is a writer")
+    })?;
     run.sinks.sort_unstable_by_key(|sink| sink.task);
     let outs = run.sinks.into_iter().map(|sink| sink.out);
     let written = match &to.target {
@@ -368,7 +355,7 @@ pub(crate) fn write_export(
             let [file, parts @ ..] = &files[..] else {
                 return Err("an export that no task writes".into());
             };
-            join::join(file, parts, executor, budget)?;
+            join::join(file, parts, on.executor, on.memory)?;
             Written::file(file)?
         }
         // Each file is closed once counted: Windows renames no folder that has one open.

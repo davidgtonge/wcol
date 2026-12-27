@@ -40,6 +40,7 @@ mod state;
 mod test_support;
 #[cfg(test)]
 mod testing;
+mod window;
 mod writer;
 
 use std::collections::TryReserveError;

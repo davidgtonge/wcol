@@ -15,7 +15,7 @@ use super::plan::{cast_to, output_name};
 use super::quantiles::{is_between, BETWEEN, HIGH};
 use super::split::{is_alias, nest};
 use super::walk::{children, children_mut, nested_mut, visit_mut};
-use super::{BinOp, Expr, Ident, Names, OrderItem, Query, SelectItem, Source, Written};
+use super::{AggFn, BinOp, Expr, Ident, Names, OrderItem, Query, SelectItem, Source, Written};
 use wcol_exec::program::compute::CastTo;
 
 /// `query`, and each query nested in it, with its groups [`apart`] where they must be.
@@ -141,7 +141,20 @@ impl<'q, 'a> Groups<'q, 'a> {
                 | Expr::Or(..)
                 | Expr::Not(_)
                 | Expr::Between { .. } => parts(expr),
-                Expr::Cast { to, .. } => cast_to(*to) == Some(CastTo::Float) && parts(expr),
+                // A key, or the least or most of a column, may be text, which the finaliser reads
+                // no number from: only the table says.
+                Expr::Cast { expr: value, to } => {
+                    let extreme = matches!(
+                        **value,
+                        Expr::Agg {
+                            func: AggFn::Min | AggFn::Max,
+                            ..
+                        }
+                    );
+                    cast_to(*to) == Some(CastTo::Float)
+                        && !(self.is_key(value) || extreme)
+                        && self.finalised(value)
+                }
                 Expr::Call { name, .. } => {
                     let finalised = ["round", "nullif", "coalesce", BETWEEN, HIGH];
                     finalised.iter().any(|f| name.0.eq_ignore_ascii_case(f)) && parts(expr)

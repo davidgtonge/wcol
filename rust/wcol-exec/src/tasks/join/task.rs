@@ -583,7 +583,11 @@ pub fn task_bytes(
     let held = [
         slots.output.checked_mul(outputs),
         Some(output),
-        Some(Computing::bytes_for(&program.computed, limits)),
+        Some(Computing::bytes_for(
+            &program.computed,
+            &program.catalog,
+            limits,
+        )),
         Some(filter(&program.filter) + filter(&program.residual)),
         // Its kept mask, a probe batch's matched flags and a batch's pairs' probe rows.
         Some(words_for(batch_rows) * size_of::<u32>() + batch_rows * (1 + size_of::<usize>())),

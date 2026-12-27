@@ -29,12 +29,8 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
         ("date_part" | "datepart", [field, value]) => {
             call("extract", [field.clone(), value.clone()])
         }
-        // A cast that never fails is its own TRY_CAST.
-        ("try_cast", [cast @ Expr::Cast { to, .. }])
-            if !matches!(cast_to(*to), Some(CastTo::Int32 | CastTo::Int64)) =>
-        {
-            cast.clone()
-        }
+        // A cast that never fails, whatever it is of, is its own TRY_CAST.
+        ("try_cast", [cast @ Expr::Cast { to, .. }]) if cast_to(*to).is_none() => cast.clone(),
         ("datetrunc", [field, value]) => call("date_trunc", [field.clone(), value.clone()]),
         // `YEAR(x)` is EXTRACT(YEAR FROM x), and so for each field.
         (field, [value]) if field == "epoch" || day::field(field).is_some() => {

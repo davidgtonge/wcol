@@ -1,5 +1,6 @@
 //! A condition as the predicates the scan tests.
 
+use super::guard::Guard;
 use super::literal::{column_literal, ColumnLiteral};
 use super::pattern::{like, matching};
 use super::{Columns, PlanError};
@@ -41,7 +42,14 @@ pub(super) fn collect_filters(
     let terms = terms(pred);
     let mut out = Vec::with_capacity(terms.len());
     for term in terms {
-        collect_filter(term, cols, &mut out)?;
+        let guard = || Guard {
+            when: out.clone(),
+            ..Guard::default()
+        };
+        out.extend(cols.within(term, guard, |cols| {
+            let mut found = Vec::new();
+            collect_filter(term, cols, &mut found).map(|()| found)
+        })?);
     }
     Ok(out)
 }
@@ -147,7 +155,11 @@ fn disjunction(
     });
     let mut branches = Vec::with_capacity(terms.len());
     for term in terms {
-        let mut branch = collect_filters(term, cols)?;
+        let guard = || Guard {
+            taken: branches.clone(),
+            ..Guard::default()
+        };
+        let mut branch = cols.within(term, guard, |cols| collect_filters(term, cols))?;
         match branch.as_mut_slice() {
             [] => return Ok(None),
             [Predicate::Or(inner)] => branches.append(inner),

@@ -298,7 +298,7 @@ fn a_batch_of_replaced_text_takes_its_bound() {
         .most(BYTES.len(), 2)
         .unwrap();
     assert_eq!(text.bytes.capacity(), most);
-    let bound = Computing::bytes_for(&exprs, bytes_limits(BYTES.len()));
+    let bound = Computing::bytes_for(&exprs, &catalog(), bytes_limits(BYTES.len()));
     assert!(bound >= most + 3 * 4 + 2, "{bound}");
 }
 

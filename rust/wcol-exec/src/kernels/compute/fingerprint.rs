@@ -5,6 +5,8 @@ use wcol_data::error::WcolResult;
 use wcol_data::mask::for_each_set;
 use wcol_data::{DictionaryId, WcolColumn};
 
+use super::row_text;
+
 /// A text column's fingerprints, a batch's rows: each row's low half, its own column, and
 /// its high half, which the column after it lends ([`super::Kind::FingerprintHigh`]). So a
 /// row's text is hashed once for both.
@@ -52,13 +54,7 @@ impl Fingerprints {
                 nulls: present,
                 ..
             } => {
-                let span = |row: usize| match lengths {
-                    Some(lengths) => {
-                        let rest = bytes.get(*offsets.get(row)? as usize..)?;
-                        rest.get(..*lengths.get(row)? as usize)
-                    }
-                    None => bytes.get(*offsets.get(row)? as usize..*offsets.get(row + 1)? as usize),
-                };
+                let span = |row: usize| row_text(offsets, lengths, bytes, row);
                 let (low, high) = (&mut self.low[..rows], &mut self.high[..rows]);
                 let mut hash =
                     |row: usize| (low[row], high[row]) = halves(span(row).unwrap_or(&[]));

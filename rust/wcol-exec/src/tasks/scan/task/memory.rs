@@ -64,7 +64,7 @@ fn computed_bytes(program: &ScanProgram, lent: usize) -> usize {
     if after.is_empty() {
         return 0;
     }
-    let held = Computing::bytes_for(&after, computed_limits(program));
+    let held = Computing::bytes_for(&after, &program.catalog, computed_limits(program));
     held.saturating_add(views_bytes(lent + after.len()))
 }
 

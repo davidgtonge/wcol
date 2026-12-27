@@ -577,6 +577,23 @@ fn a_number_past_doubles_range_compares_as_infinity_and_is_no_value() {
     }
 }
 
+/// A cast is read of its branch's rows alone only where it can fail on others.
+#[test]
+fn a_cast_that_cannot_fail_is_not_guarded() {
+    for cast in [
+        "CAST(Income AS BIGINT)",
+        "CAST(Income AS DOUBLE)",
+        "TRY_CAST(Income * 2 AS INTEGER)",
+        "TRY_CAST(URL AS INTEGER)",
+        "TRY_CAST(URL AS DOUBLE)",
+    ] {
+        let sql = format!("SELECT CASE WHEN Income > 1 THEN {cast} END AS k FROM hits");
+        let computed = plan(&sql).unwrap().computed;
+        let cases = (computed.iter()).filter(|c| matches!(c.expr, ColumnExpr::Case { .. }));
+        assert_eq!(cases.count(), 1, "{sql}: {computed:?}");
+    }
+}
+
 /// Arithmetic, casts, FLOOR and comparisons of numbers are number columns the scan
 /// computes, a literal a constant column, a negated literal still one; `/` and a float
 /// operand make a float. A comparison of two expressions in a branch tests its column for
@@ -599,7 +616,7 @@ fn arithmetic_and_casts_become_number_columns() {
     let cast = |column, to| ColumnExpr::Cast { column, to };
     let exprs: Vec<_> = planned.computed.iter().map(|c| c.expr.clone()).collect();
     assert_eq!(
-        exprs[..8],
+        exprs[..10],
         [
             ColumnExpr::CharLength { text: 2 },
             cast(4, CastTo::Float),
@@ -609,12 +626,25 @@ fn arithmetic_and_casts_become_number_columns() {
                 column: 7,
                 f: MathFn::Floor,
             },
-            cast(8, CastTo::Int32),
-            arith(ArithOp::Mul, 9, 6, Type::Int),
+            // The cast can fail, so it reads NULL where the branch before its own holds.
+            ColumnExpr::null(Type::Float),
+            ColumnExpr::Case {
+                branches: vec![Branch {
+                    when: vec![compare(2, CmpOp::Eq, Literal::Text(String::new()))],
+                    then: 9,
+                }],
+                otherwise: Some(8),
+                of: Type::Float,
+            },
+            cast(10, CastTo::Int32),
+            arith(ArithOp::Mul, 11, 6, Type::Int),
             int(-1),
         ]
     );
-    assert_eq!(exprs[9..], [int(10), arith(ArithOp::Rem, 1, 13, Type::Int)]);
+    assert_eq!(
+        exprs[11..],
+        [int(10), arith(ArithOp::Rem, 1, 15, Type::Int)]
+    );
 
     let padded = plan(
         "SELECT CounterID, SUM(CASE WHEN length(URL) <> length(TRIM(URL)) THEN 1 ELSE 0 END), \
@@ -639,7 +669,6 @@ fn arithmetic_and_casts_become_number_columns() {
     ));
 
     for sql in [
-        "SELECT CAST(URL AS INTEGER), COUNT(*) FROM hits GROUP BY 1",
         "SELECT CAST(Income AS SMALLINT), COUNT(*) FROM hits GROUP BY 1",
         "SELECT CAST(SUM(Income) AS BIGINT) FROM hits",
         "SELECT SUM(Income) % 2 FROM hits",

@@ -55,7 +55,7 @@ const MATH_FNS: [MathFn; 5] = [
     MathFn::Log10,
     MathFn::Exp,
 ];
-const CASTS: [CastTo; 9] = [
+const CASTS: [CastTo; 10] = [
     CastTo::Int32,
     CastTo::Int64,
     CastTo::Float,
@@ -65,6 +65,7 @@ const CASTS: [CastTo; 9] = [
     CastTo::Date(TimeUnit::Nanos),
     CastTo::TryInt32,
     CastTo::TryInt64,
+    CastTo::TryFloat,
 ];
 const FIELDS: [DateField; 12] = [
     DateField::Year,

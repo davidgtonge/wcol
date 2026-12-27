@@ -90,5 +90,5 @@ wcol-exec/src/
 - To change how Parquet is read or written, start in `rust/wcol-parquet/src/`.
 - To change grouping, aggregates or spill, start in `rust/wcol-aggregate/src/`, and read its `AGENTS.md` first.
 - To change how a graph is run natively (threads, memory, I/O), start in `rust/wcol-host/src/run_native/`, and read its `AGENTS.md` first.
-- To change the command, start in `rust/wcol/src/command.rs`.
+- To change the command, start in `rust/wcol/src/command.rs`; its options are in `command/args.rs`.
 - To see a whole query run, read a test in `rust/wcol/tests/` and follow it down.

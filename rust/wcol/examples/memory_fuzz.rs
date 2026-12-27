@@ -35,13 +35,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol::native_job::{json_job, plan, run_job, NativeTable, Out, Runner};
-use wcol_data::error::{ErrorClass, WcolResult};
+use wcol::{
+    ErrorClass, Executor, Order, ParquetPlan, PlanRequest, PlannerHints, Source, TableFile,
+    Threads, WcolResult,
+};
 use wcol_host::alloc_track;
-use wcol_host::run_native::{Executor, Order, Source, Threads};
-use wcol_parquet::Plan;
-use wcol_plan::plan::job::PlannerHints;
-use wcol_plan::plan::job_plan::PlanRequest;
-use wcol_plan::plan::TableFile;
 
 use case::{query, Rng, Table};
 
@@ -251,7 +249,7 @@ struct SetUp {
     budget: Option<u64>,
 }
 
-fn answer(file: &[u8], footer: &Arc<Plan>, sql: &str, set_up: SetUp) -> WcolResult<Ran> {
+fn answer(file: &[u8], footer: &Arc<ParquetPlan>, sql: &str, set_up: SetUp) -> WcolResult<Ran> {
     let SetUp {
         nodes,
         batch_rows,

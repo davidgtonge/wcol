@@ -26,7 +26,9 @@ use crate::answer::Answer;
 use crate::query::{Batch, Column, Query};
 use wcol_host::run_native::Threads;
 
+mod reader;
 mod table;
+mod types;
 
 pub use table::ArrowTable;
 

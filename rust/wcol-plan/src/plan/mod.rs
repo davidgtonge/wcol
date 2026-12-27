@@ -4,7 +4,6 @@ mod column_types;
 #[cfg(feature = "csv")]
 pub mod csv;
 mod derived_keys;
-mod distributed;
 pub mod execution_graph;
 mod fingerprint_keys;
 #[cfg(feature = "native")]

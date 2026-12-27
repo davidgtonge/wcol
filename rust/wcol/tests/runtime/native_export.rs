@@ -19,6 +19,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::sync_channel;
+use std::thread;
 use std::time::Duration;
 
 use duckdb::duckdb_answers;
@@ -27,7 +29,7 @@ use jobs::{
     table_answer, thread_counts, FileRun,
 };
 use wcol::export::{
-    parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Work, Written,
+    parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Written,
 };
 use wcol::native_job::{footer, plan, table_file, NativeTable, Runner};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};

@@ -11,6 +11,7 @@
 mod join;
 mod split;
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
@@ -95,21 +96,21 @@ pub fn parquet_job(
     }
 }
 
-/// How far a command's work is, shared with a thread that may end the process before that is done.
-/// One lock is held both as an export gets its target's name, which makes the work done, and as it
-/// is said to be ending. So an export that has its name is not ended, and a folder that such a
-/// thread removes is never one that gets the name meanwhile: Windows renames no folder that has a
-/// file open, and there the thread removes it in place.
+/// How far a command's work is, shared with the threads that may end the process before that is
+/// done. One lock is held as an export gets its target's name, which makes the work done, and as
+/// such a thread removes its hidden folder. So an export that has its name is not ended, the folder
+/// gets no name as it is removed, and no other thread ends the process with half of it there.
 #[derive(Clone, Default)]
 pub struct Progress(Arc<Mutex<Work>>);
 
 /// A command's work, by how far it is.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub enum Work {
+enum Work {
     /// It has no export, or none that has begun.
     #[default]
     Running,
-    /// It has an export, whose hidden folder is there.
+    /// It has an export, whose hidden folder is there: what removes the folder says otherwise
+    /// first, as the folder's name may then be another run's.
     Unfinished(PathBuf),
     /// An export has its target's name, or the work ended otherwise: with an answer or a failure.
     Done,
@@ -122,13 +123,17 @@ impl Progress {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Have it be ending unless it is done: what it was, whose folder is the caller's to remove.
-    pub fn end(&self) -> Work {
+    /// Have it be ending unless it is done, and `remove` the hidden folder of an export that is
+    /// unfinished: whether it is ending. A second thread waits here until the folder is gone.
+    pub fn end(&self, remove: impl FnOnce(&Path)) -> bool {
         let mut work = self.work();
-        match *work {
-            Work::Done => Work::Done,
-            _ => std::mem::replace(&mut *work, Work::Ending),
+        if *work == Work::Done {
+            return false;
         }
+        if let Work::Unfinished(folder) = std::mem::replace(&mut *work, Work::Ending) {
+            remove(&folder);
+        }
+        true
     }
 
     /// Have it be done, unless a thread is ending the process: whether it is.
@@ -171,10 +176,13 @@ impl Unfinished {
         if to.with_file_name(name).symlink_metadata().is_ok() {
             return Err(bad("exists, and an export replaces nothing"));
         }
-        let hidden = format!(".{}.wcol-{}", name.to_string_lossy(), std::process::id());
-        let folder = to.with_file_name(hidden);
-        fs::create_dir(&folder).map_err(|err| match err.kind() {
+        let folder = hidden_folder(to, name).map_err(|err| match err.kind() {
             ErrorKind::NotFound => bad("the folder it goes in does not exist"),
+            ErrorKind::AlreadyExists => bad(&format!(
+                "{MOST_HIDDEN} hidden folders of other exports are in the way, such as {}: \
+                 delete those that no export writes to",
+                to.with_file_name(hidden_name(name)).display()
+            )),
             _ => path_failed(to, err),
         })?;
         *work = Work::Unfinished(folder.clone());
@@ -211,20 +219,21 @@ impl Unfinished {
         }
         let named = match &self.target {
             // A link fails on a name taken, where a rename would replace the file that has it.
-            Target::File(to) => fs::hard_link(self.file(0), to).or_else(|err| {
-                match err.kind() == ErrorKind::AlreadyExists || to.symlink_metadata().is_ok() {
-                    true => Err(err),
-                    // A file system with no links.
-                    false => fs::rename(self.file(0), to),
-                }
-            }),
+            Target::File(to) => fs::hard_link(self.file(0), to)
+                .or_else(|err| {
+                    match err.kind() == ErrorKind::AlreadyExists || to.symlink_metadata().is_ok() {
+                        true => Err(err),
+                        // A file system with no links.
+                        false => fs::rename(self.file(0), to),
+                    }
+                })
+                // Before it is done, as a process that ends then leaves what is there.
+                .inspect(|()| remove(&self.folder)),
             // A folder replaces no file, and no folder that holds any.
             Target::Folder(to) => fs::rename(&self.folder, to),
         };
         let (Target::File(to) | Target::Folder(to)) = &self.target;
         named.map_err(|err| storage_failed(to.display(), err))?;
-        // First, as a process that ends once it is done leaves what is there.
-        let _ = fs::remove_dir_all(&self.folder);
         *work = Work::Done;
         Ok(())
     }
@@ -232,9 +241,44 @@ impl Unfinished {
 
 impl Drop for Unfinished {
     fn drop(&mut self) {
-        // One that has its target's name is not there.
-        let _ = fs::remove_dir_all(&self.folder);
+        let mut work = self.progress.work();
+        if let Work::Unfinished(folder) = &*work {
+            remove(folder);
+            *work = Work::Running;
+        }
     }
+}
+
+/// What a hidden folder's name begins with, for the export to `name` by this process.
+fn hidden_name(name: &OsStr) -> String {
+    format!(".{}.wcol-{}", name.to_string_lossy(), std::process::id())
+}
+
+/// The most hidden folders that exports to one target have. Each may be as large as an export, so
+/// where every run is killed they must not fill the disk unsaid.
+const MOST_HIDDEN: u32 = 10;
+
+/// A new hidden folder beside `to`, which is to be `name`. An export that was killed left its own,
+/// and may have had this process's id, as in a container: that is kept, and this gets a number.
+fn hidden_folder(to: &Path, name: &OsStr) -> io::Result<PathBuf> {
+    let first = hidden_name(name);
+    let made = |at: u32| {
+        let folder = to.with_file_name(match at {
+            0 => first.clone(),
+            _ => format!("{first}-{at}"),
+        });
+        match fs::create_dir(&folder) {
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => None,
+            made => Some(made.map(|()| folder)),
+        }
+    };
+    let taken = || Err(ErrorKind::AlreadyExists.into());
+    (0..MOST_HIDDEN).find_map(made).unwrap_or_else(taken)
+}
+
+/// Remove a hidden folder, with what is left in it.
+fn remove(folder: &Path) {
+    let _ = fs::remove_dir_all(folder);
 }
 
 /// A new file at `path`, to write and to read back.
@@ -328,7 +372,10 @@ impl Whole {
 }
 
 /// Run `job`, which `request` planned of a [`parquet_job`], and write its rows to `to`, which then
-/// has its target's name. If it fails, nothing is left of it.
+/// has its target's name. For tests that plan a job of their own: programs have [`Query::export`].
+///
+/// [`Query::export`]: crate::query::Query::export
+#[cfg(feature = "test-support")]
 pub fn run_export(
     on: &Runner,
     request: &PlanRequest,
@@ -338,7 +385,8 @@ pub fn run_export(
     write_export(on, request, job, to)?.name()
 }
 
-/// [`run_export`], but for its target's name.
+/// Run `job`, which `request` planned of a [`parquet_job`], and write its rows to `to`, which has
+/// yet to get its target's name. If it fails, nothing is left of it.
 pub(crate) fn write_export(
     on: &Runner,
     request: &PlanRequest,

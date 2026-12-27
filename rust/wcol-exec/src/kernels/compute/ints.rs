@@ -5,10 +5,18 @@ use std::sync::Arc;
 use wcol_data::error::WcolResult;
 use wcol_data::{DictEntries, DictRef, DictionaryId, Entries, IntValues, WcolBatch, WcolColumn};
 
-use crate::program::compute::ColumnExpr;
+/// What an integer column holds of its input's rows.
+#[derive(Clone, Copy)]
+pub(super) enum IntOf {
+    /// Nothing: its rows are a constant's, written once.
+    Nothing,
+    MinuteOfHour,
+    ByteLength,
+    CharLength,
+}
 
 pub(super) struct Ints {
-    expr: ColumnExpr,
+    of: IntOf,
     /// The last batch's rows, when they are plain ([`Held::Plain`]).
     pub(super) values: Vec<i64>,
     pub(super) held: Held,
@@ -27,9 +35,9 @@ pub(super) enum Held {
 }
 
 impl Ints {
-    pub(super) fn new(expr: &ColumnExpr, value: i64, batch_rows: usize) -> Self {
+    pub(super) fn new(of: IntOf, value: i64, batch_rows: usize) -> Self {
         Self {
-            expr: expr.clone(),
+            of,
             values: vec![value; batch_rows],
             held: Held::Plain,
         }
@@ -43,36 +51,14 @@ impl Ints {
         nulls: &mut [u8],
     ) -> WcolResult<()> {
         let column = Out { id, nulls };
-        match (&self.expr, input) {
-            (ColumnExpr::Constant(_), _) => Ok(()),
-            (ColumnExpr::RowId, _) => Err(format!("row id {id} is the source's to fill").into()),
-            (ColumnExpr::MinuteOfHour { .. }, Some(input)) => {
-                self.map_int(column, input, batch, |seconds| {
-                    seconds.rem_euclid(3600) / 60
-                })
-            }
-            (ColumnExpr::ByteLength { .. }, Some(input)) => self.byte_length(column, input, batch),
-            (ColumnExpr::CharLength { .. }, Some(input)) => self.char_length(column, input, batch),
-            (
-                ColumnExpr::MapText { .. }
-                | ColumnExpr::Case { .. }
-                | ColumnExpr::Arith { .. }
-                | ColumnExpr::Cast { .. }
-                | ColumnExpr::Math { .. }
-                | ColumnExpr::Round { .. }
-                | ColumnExpr::Compare { .. }
-                | ColumnExpr::Day { .. }
-                | ColumnExpr::DatePart { .. }
-                | ColumnExpr::DateTrunc { .. }
-                | ColumnExpr::DateSub { .. }
-                | ColumnExpr::AddInterval { .. }
-                | ColumnExpr::Strftime { .. }
-                | ColumnExpr::Fingerprint { .. }
-                | ColumnExpr::FingerprintHigh { .. }
-                | ColumnExpr::Concat { .. },
-                _,
-            ) => Err(format!("computed column {id} is not an integer expression").into()),
-            (_, None) => Err(format!("computed column {id} has no input").into()),
+        let input = || input.ok_or_else(|| format!("computed column {id} has no input"));
+        match self.of {
+            IntOf::Nothing => Ok(()),
+            IntOf::MinuteOfHour => self.map_int(column, input()?, batch, |seconds| {
+                seconds.rem_euclid(3600) / 60
+            }),
+            IntOf::ByteLength => self.byte_length(column, input()?, batch),
+            IntOf::CharLength => self.char_length(column, input()?, batch),
         }
     }
 

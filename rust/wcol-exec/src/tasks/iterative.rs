@@ -196,8 +196,9 @@ impl ResidentExec {
 
     /// Hold at most the `u64` of `bytes`: asked before any row loads.
     fn limit_memory(&mut self, bytes: &[u8]) -> WcolResult<()> {
+        let unloaded = matches!(&self.data, Data::Loading(raw) if raw.capacity() == 0);
         let limit = match bytes.try_into() {
-            Ok(limit) if self.loading() && self.load_peak == 0 => u64::from_le_bytes(limit),
+            Ok(limit) if unloaded => u64::from_le_bytes(limit),
             _ => return Err("resident memory limit must be configured before loading".into()),
         };
         let limit = usize::try_from(limit).map_err(|_| "resident memory limit out of range")?;

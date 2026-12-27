@@ -19,12 +19,8 @@ pub struct PhysicalPlannerConfig {
     /// Where set, a scan's window is split into a buffer for each column it reads and this many
     /// more, its reads ahead, at most [`WINDOW_BUFFERS`] in all; else `fetch_depth` buffers.
     pub reads_ahead: Option<usize>,
-    /// The most a graph's scans' floors may take in all, evenly between them, when its host
-    /// runs it within a memory budget ([`Self::within`]): a scanner holds less than its own
-    /// limit if its scan's floor must.
-    pub scans_memory: Option<usize>,
     /// The memory its host runs each graph within ([`Self::within`]), if it has a budget.
-    pub memory: Option<usize>,
+    pub memory: Option<GraphMemory>,
     /// How edges between different slots move.
     pub cross_slot: CrossSlot,
     /// What takes the plan's rows. A Parquet sink's placement follows the query: scan,
@@ -47,6 +43,24 @@ pub struct PhysicalPlannerConfig {
     /// bounds, for a text key to be grouped by its fingerprint
     /// ([`crate::plan::fingerprint_keys`]).
     pub fingerprint_rows: u64,
+}
+
+/// The memory a host runs a graph within.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphMemory {
+    /// All its tasks'.
+    pub graph: usize,
+    /// The most its scans' floors may take of it in all, evenly between them: a scanner holds
+    /// less than its own limit if its scan's floor must.
+    pub scans: usize,
+}
+
+impl GraphMemory {
+    /// What each scan of a graph of rows alone may take, as such scans take turns
+    /// ([`ROW_SCAN_EIGHTHS`]): no scan is refused its floor for the scans beside it.
+    pub fn row_scan(&self) -> usize {
+        self.graph / 8 * ROW_SCAN_EIGHTHS as usize
+    }
 }
 
 /// The fewest rows a fingerprint query reads, unless a job says
@@ -129,7 +143,6 @@ impl Default for PhysicalPlannerConfig {
             // buffering at 32 MiB.
             fetch_depth: 8,
             reads_ahead: None,
-            scans_memory: None,
             memory: None,
             cross_slot: CrossSlot::DoRpcWcs,
             sink: Sink::ROWS,
@@ -211,15 +224,11 @@ impl PhysicalPlannerConfig {
         let sinks = (memory - scans) / shard_bytes();
         let shards = largest_reducer_count(u32::try_from(sinks).unwrap_or(u32::MAX));
         hash.max_shards = hash.max_shards.min(shards);
-        self.scans_memory = Some(usize::try_from(scans).unwrap_or(usize::MAX));
-        self.memory = Some(usize::try_from(memory).unwrap_or(usize::MAX));
-    }
-
-    /// What each scan of a graph of rows alone may take, as such scans take turns
-    /// ([`ROW_SCAN_EIGHTHS`]): no scan is refused its floor for the scans beside it.
-    pub fn row_scan_memory(&self) -> Option<usize> {
-        self.memory
-            .map(|memory| memory / 8 * ROW_SCAN_EIGHTHS as usize)
+        let held = |bytes| usize::try_from(bytes).unwrap_or(usize::MAX);
+        self.memory = Some(GraphMemory {
+            graph: held(memory),
+            scans: held(scans),
+        });
     }
 
     /// Size the plan to write its share of one table's files, `plans` writing it in turn: a graph

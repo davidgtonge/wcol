@@ -234,12 +234,9 @@ pub(super) fn metadata_answer(
     }
     let mut rows = 0u64;
     for object in &metadata.objects {
-        let mut seen = BTreeMap::<u32, u64>::new();
-        for chunk in &object.chunks {
-            seen.entry(chunk.row_group).or_insert(chunk.rows);
-        }
-        for (&row_group, count) in &seen {
-            let live = count - object.deleted(row_group).len() as u64;
+        // A footer's chunks are in row group order.
+        for group in object.chunks.chunk_by(|a, b| a.row_group == b.row_group) {
+            let live = group[0].rows - object.deleted(group[0].row_group).len() as u64;
             rows = rows.checked_add(live).ok_or(PlaceError::Overflow)?;
         }
     }
@@ -481,9 +478,8 @@ pub(super) fn plan_shape(
             partition_columns: config.partition_columns.clone(),
         });
     }
-    let bytes = rows.source.saturating_mul(16);
     Ok(
-        match range_exchange_for(plan, node_count, bytes, metadata)? {
+        match range_exchange_for(plan, project.as_deref(), node_count, rows, config, metadata)? {
             Some(splits) => Shape::RangeSort {
                 sort,
                 splits,

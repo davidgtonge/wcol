@@ -255,6 +255,53 @@ fn an_engine_of_files_here_reads_no_url() {
     assert_eq!(site.asked(), 0);
 }
 
+/// The command with room for few files, as `limit` sets it, and what it says up to its address.
+#[cfg(unix)]
+fn with_few_files(test: &str, limit: &str) -> (Running, Vec<String>) {
+    let path = folder(test).join("ids.csv");
+    std::fs::write(&path, "id\n1\n").unwrap();
+    let run = format!("{limit}; exec \"$@\"");
+    let served = Command::new("/bin/sh")
+        .args(["-c", &run, "sh", env!("CARGO_BIN_EXE_wcol-server")])
+        .args(["--source", &format!("ids={}", path.display())])
+        .args(["--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut served = Running(served.unwrap());
+    let mut said = Vec::new();
+    for line in BufReader::new(served.0.stderr.take().unwrap()).lines() {
+        said.push(line.unwrap());
+        if said[said.len() - 1].starts_with("listening on ") {
+            break;
+        }
+    }
+    (served, said)
+}
+
+/// Each of its connections is one.
+#[cfg(unix)]
+#[test]
+fn the_command_makes_room_for_its_connections() {
+    let (_served, said) = with_few_files("soft", "ulimit -S -n 40");
+    let [listening] = &said[..] else {
+        panic!("{said:?}")
+    };
+    let address = listening.strip_prefix("listening on ").unwrap();
+    let open = || std::net::TcpStream::connect(address).unwrap();
+    let _held: Vec<_> = (0..100).map(|_| open()).collect();
+    let most = Some(std::time::Duration::from_secs(10));
+    let agent = ureq::Agent::config_builder().timeout_global(most).build();
+    let asked = ureq::Agent::from(agent)
+        .post(&format!("http://{address}/query"))
+        .send("SELECT id FROM ids");
+    let answer: Value = serde_json::from_reader(asked.unwrap().into_body().into_reader()).unwrap();
+    assert_eq!(answer["rows"], json!([[1]]));
+
+    let (_served, said) = with_few_files("hard", "ulimit -n 40");
+    let few = "this process may open 40 files, and its connections may need 256:";
+    assert!(said[0].starts_with(few), "{said:?}");
+}
+
 struct Running(std::process::Child);
 
 impl Drop for Running {

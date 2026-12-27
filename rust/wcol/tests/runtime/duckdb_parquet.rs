@@ -32,7 +32,7 @@ fn fixture(name: &str) -> PathBuf {
 
 /// WCOL's rows for `sql` over fixture `name`, read in batches of `batch_rows`, or why it refused.
 fn rows(name: &str, sql: &str, batch_rows: u32) -> Result<Value, String> {
-    let json = jobs::file_answer(&fixture(name), sql, batch_rows)?;
+    let json = jobs::file_answer(&fixture(name), sql, batch_rows).map_err(|err| err.to_string())?;
     Ok(serde_json::from_str::<Value>(&json).unwrap()["rows"].take())
 }
 

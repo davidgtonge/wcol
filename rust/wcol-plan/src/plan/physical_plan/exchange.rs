@@ -1,6 +1,7 @@
 //! Hash and range exchanges between the scans and the tasks after them.
 
 use super::*;
+use crate::plan::{range_sample, range_sort};
 use wcol_exec::tasks::scan::program::{distinct_columns, scan_computations, RowSend};
 
 /// How a hash exchange lays rows out over the tasks after it: each key of columns `keys` in
@@ -32,26 +33,93 @@ impl Partitioning {
 /// The split points of the range exchange of a sorted Parquet export of rows on two or more
 /// nodes. Each range worker sorts and writes one slice of the answer. Not for a LIMIT or
 /// OFFSET, which counts rows from the start of the whole answer, which no range worker sees:
-/// such an export sorts at one root, as a row top-k does.
+/// such an export sorts at one root, as a row top-k does. So does one by a number without footer
+/// bounds, which has no split points: on the native host, whose tasks share its memory, and
+/// elsewhere where its rows fit one worker.
+///
+/// A range worker holds all its rows, for a sort does not spill.
 pub(super) fn range_exchange_for(
     plan: &WcolLogicalPlan,
+    project: Option<&[u32]>,
     node_count: usize,
-    estimated_sort_bytes: u64,
+    rows: Rows,
+    config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Option<Vec<Vec<Literal>>>, PlaceError> {
     if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
-    let partitions = crate::plan::range_sort::sort_partitions(
-        estimated_sort_bytes,
-        wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
+    // On Workers, whose range workers each have an isolate's memory.
+    let isolated = (config.cross_slot == CrossSlot::DoRpcWcs)
+        .then(|| sorted_bytes(&held_columns(plan, project), rows.source, metadata));
+    let Some(samples) = range_sample::samples_from_catalog(&plan.sort, metadata)? else {
+        return match isolated.is_none_or(range_sort::fits_one) {
+            true => Ok(None),
+            false => Err(PlaceError::Unsupported(
+                "a sorted export of more rows than one worker holds, by a number whose least and \
+                 greatest values the footer does not give: sort by another column, or add a LIMIT",
+            )),
+        };
+    };
+    // Range workers that share their host's memory need no more to fit it.
+    let by_count = range_sort::sort_partitions(rows.source.saturating_mul(16));
+    let partitions = match isolated {
+        None => by_count,
+        Some(bytes) => isolated_partitions(plan, by_count, bytes, metadata)?,
+    };
+    range_sample::boundaries_from_samples(&plan.sort, partitions, samples).map(Some)
+}
+
+/// The range workers, an isolate each, that hold `bytes` of `plan`'s rows, where `by_count` are
+/// what the rows' count alone asks. Nothing says how many rows a filter keeps, or a join gives,
+/// which reads no object: such a plan is never refused, and takes more than `by_count` only
+/// where those could not hold every row.
+fn isolated_partitions(
+    plan: &WcolLogicalPlan,
+    by_count: u32,
+    bytes: u64,
+    metadata: &ParquetMetadataCatalog,
+) -> Result<u32, PlaceError> {
+    let all_rows = plan.filter.is_empty() && !metadata.objects.is_empty();
+    if all_rows && !range_sort::fits_isolates(bytes, range_sort::MOST) {
+        return Err(PlaceError::Unsupported(
+            "a sorted export of more bytes than the most range workers hold: select fewer \
+             columns, or add a filter or a LIMIT",
+        ));
+    }
+    if !all_rows && range_sort::fits_isolates(bytes, by_count) {
+        return Ok(by_count);
+    }
+    Ok(range_sort::sort_partitions(bytes))
+}
+
+/// The columns a sort's worker holds of `plan`'s rows: those it writes, and those it sorts by.
+fn held_columns(plan: &WcolLogicalPlan, project: Option<&[u32]>) -> Vec<u32> {
+    let mut columns = project.unwrap_or(&plan.columns).to_vec();
+    columns.extend(plan.sort.iter().filter_map(|key| match key.target {
+        SortTarget::Column(column) => Some(column),
+        _ => None,
+    }));
+    columns.sort_unstable();
+    columns.dedup();
+    columns
+}
+
+/// The bytes a sort of `rows` rows of `columns` holds, as the footer tells: each value as a word,
+/// and a text's bytes besides, the size of all its pages once decompressed. That is too little
+/// where a dictionary holds a repeated text once, and for a computed text, of which it says
+/// nothing; and too much where a filter skips row groups.
+fn sorted_bytes(columns: &[u32], rows: u64, metadata: &ParquetMetadataCatalog) -> u64 {
+    let text = |column: &u32| {
+        let leaf = metadata.leaf(*column).and_then(|leaf| leaf.physical);
+        columns.contains(column) && leaf.is_some_and(PhysicalType::is_bytes)
+    };
+    let chunks = metadata.objects.iter().flat_map(|object| &object.chunks);
+    let texts = chunks.filter(|chunk| text(&chunk.column));
+    texts.fold(
+        rows.saturating_mul(window_row_bytes(columns.len(), &[])),
+        |bytes, chunk| bytes.saturating_add(chunk.uncompressed),
     )
-    .ok_or(PlaceError::Unsupported(
-        "sort working set exceeds partition memory budget",
-    ))?;
-    let splits =
-        crate::plan::range_sample::boundaries_from_catalog(&plan.sort, partitions, metadata)?;
-    Ok(Some(splits))
 }
 
 /// The hash exchange of a row query's windows: the columns every one partitions by, at least

@@ -25,7 +25,7 @@ use wcol_data::mask::words_for;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_predicate::Predicate;
 
-use super::program::{JoinKind, JoinProgram, KeyPair, Renamed};
+use super::program::{JoinKind, JoinProgram, KeyPair, Renamed, Sides};
 use super::table::{key_text, no_rows, table_bytes, BuildTable, JOINED_TEXT_BYTES, KEY_PART_BYTES};
 use crate::kernels::compute::{Computing, Limits};
 use crate::kernels::filter::BatchFilter;
@@ -65,8 +65,8 @@ pub enum JoinAction {
 pub struct JoinTask {
     kind: JoinKind,
     key: Vec<KeyPair>,
-    /// Each side's columns, numbered in the joined rows: build, probe.
-    sides: [Vec<Renamed>; 2],
+    /// Each side's columns, numbered in the joined rows.
+    sides: Sides<Vec<Renamed>>,
     batch_rows: usize,
     build_ports: usize,
     ports: Vec<Port>,
@@ -76,9 +76,9 @@ pub struct JoinTask {
     stage: Stage,
     /// Its rows its host has no room for, build side then probe side.
     spill: RowSpill,
-    /// Each side's columns, no rows, build, probe: its table's rows if no build row arrives,
-    /// and what a FULL join's build rows of no match have NULL.
-    no_rows: [OwnedWcolBatch; 2],
+    /// Each side's columns, no rows: its table's rows if no build row arrives, and what a FULL
+    /// join's build rows of no match have NULL.
+    no_rows: Sides<OwnedWcolBatch>,
     build_hashes: RowHashes,
     probe_hashes: RowHashes,
     sending: Sending,
@@ -131,7 +131,7 @@ impl Held {
     }
 }
 
-/// The side whose rows a table holds, which come first.
+/// The build side's number to its spill, whose sides come in order; the probe side's follows.
 const BUILD: usize = 0;
 
 /// What a join gives the columns it computes: its joined batches, of the probe side's
@@ -192,8 +192,10 @@ impl JoinTask {
                 )?))
             }
         };
-        let [build, probe] = &program.sides;
-        let no_rows = [no_rows(build, catalog)?, no_rows(probe, catalog)?];
+        let no_rows = Sides {
+            build: no_rows(&program.sides.build, catalog)?,
+            probe: no_rows(&program.sides.probe, catalog)?,
+        };
         Ok(Self {
             kind: program.kind,
             build_hashes: RowHashes::new(&build_key, catalog)?,
@@ -357,7 +359,10 @@ impl JoinTask {
 
     /// Take `rows`, arrived on `port`, by their columns' numbers in the joined rows.
     fn take_arrived(&mut self, port: usize, mut rows: OwnedWcolBatch) -> WcolResult<()> {
-        let side = &self.sides[self.spill.side()];
+        let side = match self.spill.side() {
+            BUILD => &self.sides.build,
+            _ => &self.sides.probe,
+        };
         let scope = self.scopes.leaving(port, rows.dict_scope())?;
         rows.renumber(scope, |from| {
             side.iter().find(|r| r.from == from).map(|r| r.to)
@@ -444,7 +449,7 @@ impl JoinTask {
         }
         let mut chunks = mem::take(held).rows;
         if chunks.is_empty() {
-            chunks.push(self.no_rows[BUILD].clone());
+            chunks.push(self.no_rows.build.clone());
         }
         // The NULL row goes with the last chunk: pushed to them all in one batch, it would
         // double that batch's vectors.
@@ -511,9 +516,9 @@ pub fn task_bytes(
     let too_large = || ScanTaskError::past_memory("the join's floor is larger than memory");
     let batch_rows = (program.batch_rows as usize).max(1);
     // A joined batch holds what both sides send and what the join computes over it.
-    let sent: usize = program.sides.iter().map(Vec::len).sum();
-    let columns = sent + program.computed.len();
-    let has_text = (program.sides.iter().flatten())
+    let Sides { build, probe } = &program.sides;
+    let columns = build.len() + probe.len() + program.computed.len();
+    let has_text = (build.iter().chain(probe))
         .filter_map(|column| program.catalog.get(column.to as usize))
         .any(|column| column.kind == ColumnKind::Text);
     let limits = COMPUTED_LIMITS(batch_rows);

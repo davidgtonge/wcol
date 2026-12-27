@@ -231,11 +231,14 @@ fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
         }
         _ => return Err(Malformed::Header),
     };
+    // A part of no bytes that holds none was never compressed, whatever the header says: no codec
+    // writes nothing for nothing. Spark writes a V2 page of NULLs alone so.
+    let empty = stored == raw && size == raw;
     Ok(Header {
         stored,
         size,
         raw,
-        codec: if compressed {
+        codec: if compressed && !empty {
             column.codec
         } else {
             Codec::Uncompressed

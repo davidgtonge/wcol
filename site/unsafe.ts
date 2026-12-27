@@ -54,6 +54,11 @@ const USES: readonly Use[] = [
     files: ["wcol-server/src/main.rs"],
   },
   {
+    what: "How many files the server may open",
+    why: "Each connection is one. Asks the system for its limit, in a struct of WCOL's own, and raises it. Only WCOL's server has this",
+    files: ["wcol-server/src/open_files.rs"],
+  },
+  {
     what: "Calls to and from Node.js",
     why: "Its interface is C. Only the Node.js package has these",
     files: ["wcol-nodejs/src/napi.rs"],

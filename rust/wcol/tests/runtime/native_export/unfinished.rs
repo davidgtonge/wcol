@@ -93,17 +93,20 @@ fn a_name_taken_meanwhile_is_kept() {
 fn an_export_gets_no_name_once_the_process_is_ending() {
     let ending = WcolError::new(ErrorClass::Retryable, "the process is ending");
     let hidden = |_: &Path, progress: &Progress| {
-        assert!(matches!(progress.end(), Work::Unfinished(folder) if folder.is_dir()));
+        let mut there = false;
+        assert!(progress.end(|folder| there = folder.is_dir()));
+        assert!(there);
     };
     let (folder, why) = export_after("ending", hidden);
     assert_eq!(why, ending);
-    assert!(folder.names().is_empty());
+    // What ends the process removes that, and here did not.
+    assert_eq!(folder.names().len(), 1);
 
     let progress = Progress::default();
-    assert_eq!(progress.end(), Work::Running);
+    assert!(progress.end(|_| panic!("no export has begun")));
     let begun = Unfinished::begin(Target::File(folder.join("out.parquet")), &progress);
     assert_eq!(begun.err(), Some(ending));
-    assert!(folder.names().is_empty());
+    assert_eq!(folder.names().len(), 1);
 }
 
 /// An export that fails as it runs leaves nothing: here, pages of the source are not what they
@@ -181,4 +184,67 @@ fn a_stopped_export_leaves_nothing() {
         assert_eq!(ran.unwrap_err(), NativeError::Cancelled.into());
         assert!(folder.names().is_empty());
     }
+}
+
+/// An export that was killed leaves its hidden folder, and a later run may have its process id, as
+/// in a container: that takes another name, and leaves the folder as it is.
+#[test]
+fn what_a_killed_export_left_is_kept_and_in_no_ones_way() {
+    let folder = Folder::new("killed");
+    let left = format!(".out.parquet.wcol-{}", std::process::id());
+    fs::create_dir(folder.join(&left)).unwrap();
+    let part = folder.join(&left).join("part-00000.parquet");
+    fs::write(&part, "another's").unwrap();
+    let target = || Target::File(folder.join("out.parquet"));
+
+    let begun = Unfinished::begin(target(), &Progress::default()).unwrap();
+    assert_eq!(folder.names().len(), 2);
+    drop(begun);
+    assert_eq!(folder.names(), std::slice::from_ref(&left));
+
+    let (sql, options) = ("SELECT * FROM t", Options::default());
+    let source = fixture_path(RANGES);
+    export(&source, sql, target(), &options, threads(), BUDGET).unwrap();
+    assert_eq!(folder.names(), [left.clone(), "out.parquet".into()]);
+    assert_eq!(fs::read(part).unwrap(), b"another's");
+
+    // Where every run is killed they do not fill the disk: one more is refused, and says why.
+    fs::remove_file(folder.join("out.parquet")).unwrap();
+    for number in 1..10 {
+        fs::create_dir(folder.join(&format!("{left}-{number}"))).unwrap();
+    }
+    let begun = Unfinished::begin(target(), &Progress::default());
+    let refused = begun.err().unwrap();
+    assert_eq!(refused.class(), ErrorClass::BadInput);
+    let first = folder.join(&left).display().to_string();
+    assert!(refused.to_string().contains(&first), "{refused}");
+    assert_eq!(folder.names().len(), 10);
+}
+
+/// Two threads may end the process, one out of time and one told by a signal: the second waits
+/// until the first has removed the folder, as it would else end the process with half of it there.
+#[test]
+fn a_second_end_waits_until_the_folder_is_removed() {
+    let folder = Folder::new("two-ends");
+    let progress = Progress::default();
+    let begun = Unfinished::begin(Target::Folder(folder.join("out")), &progress).unwrap();
+    let (removing, begins) = sync_channel(1);
+    let first = progress.clone();
+    let first = thread::spawn(move || {
+        first.end(|hidden| {
+            removing.send(()).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            fs::remove_dir(hidden).unwrap();
+        })
+    });
+    begins.recv().unwrap();
+    assert!(progress.end(|_| panic!("its folder is the first's to remove")));
+    assert!(folder.names().is_empty());
+    assert!(first.join().unwrap());
+
+    // Its name may be another run's by now.
+    let another = folder.join(&format!(".out.wcol-{}", std::process::id()));
+    fs::create_dir(&another).unwrap();
+    drop(begun);
+    assert!(another.is_dir());
 }

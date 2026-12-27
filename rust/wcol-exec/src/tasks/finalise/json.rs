@@ -119,8 +119,18 @@ pub(crate) struct JsonSink {
     /// Printed, and sent up to `sent`.
     text: String,
     sent: usize,
-    ended: bool,
-    closed: bool,
+    body: Body,
+}
+
+/// How far a sink's body has come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Body {
+    /// More rows may be pushed.
+    Open,
+    /// The rows have all been pushed.
+    Ended,
+    /// Its close is printed too.
+    Closed,
 }
 
 impl JsonSink {
@@ -133,8 +143,7 @@ impl JsonSink {
             staged: VecDeque::new(),
             text,
             sent: 0,
-            ended: false,
-            closed: false,
+            body: Body::Open,
         }
     }
 
@@ -145,12 +154,12 @@ impl JsonSink {
     }
 
     pub(crate) fn end(&mut self) {
-        self.ended = true;
+        self.body = Body::Ended;
     }
 
     /// Whether bytes are still to go, the body's close among them.
     pub(crate) fn pending(&self) -> bool {
-        self.sent < self.text.len() || !self.staged.is_empty() || (self.ended && !self.closed)
+        self.sent < self.text.len() || !self.staged.is_empty() || self.body == Body::Ended
     }
 
     /// Send what fits in `out`, printing more once what was printed has gone: how many bytes.
@@ -171,9 +180,9 @@ impl JsonSink {
     fn print(&mut self, budget: usize) -> WcolResult<()> {
         while self.text.len() < budget {
             let Some((batch, from)) = self.staged.front_mut() else {
-                if self.ended && !self.closed {
+                if self.body == Body::Ended {
                     self.rows.end(&mut self.text);
-                    self.closed = true;
+                    self.body = Body::Closed;
                 }
                 return Ok(());
             };

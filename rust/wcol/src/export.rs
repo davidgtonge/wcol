@@ -85,39 +85,49 @@ pub fn parquet_job(
     }
 }
 
-/// How far an export is, shared with a thread that may end the process before the export is
-/// whole. One lock is held both as the export gets its target's name and as it is said to be
-/// ending, so a folder that such a thread removes is never one that gets the name meanwhile:
-/// Windows renames no folder that has a file open, and there the thread removes it in place.
+/// How far a command's work is, shared with a thread that may end the process before that is done.
+/// One lock is held both as an export gets its target's name, which makes the work done, and as it
+/// is said to be ending. So an export that has its name is not ended, and a folder that such a
+/// thread removes is never one that gets the name meanwhile: Windows renames no folder that has a
+/// file open, and there the thread removes it in place.
 #[derive(Clone, Default)]
-pub struct Progress(Arc<Mutex<Stage>>);
+pub struct Progress(Arc<Mutex<Work>>);
 
-#[derive(Default)]
-enum Stage {
+/// A command's work, by how far it is.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum Work {
+    /// It has no export, or none that has begun.
     #[default]
-    NotBegun,
-    /// Its hidden folder is there.
+    Running,
+    /// It has an export, whose hidden folder is there.
     Unfinished(PathBuf),
+    /// An export has its target's name, or the work ended otherwise: with an answer or a failure.
+    Done,
     /// A thread is ending the process: no export begins, and none gets its name.
     Ending,
 }
 
 impl Progress {
-    fn stage(&self) -> MutexGuard<'_, Stage> {
+    fn work(&self) -> MutexGuard<'_, Work> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Have it be ending: the hidden folder of an export that is unfinished, for the caller to
-    /// remove.
-    pub fn end(&self) -> Option<PathBuf> {
-        match std::mem::replace(&mut *self.stage(), Stage::Ending) {
-            Stage::Unfinished(folder) => Some(folder),
-            Stage::NotBegun | Stage::Ending => None,
+    /// Have it be ending unless it is done: what it was, whose folder is the caller's to remove.
+    pub fn end(&self) -> Work {
+        let mut work = self.work();
+        match *work {
+            Work::Done => Work::Done,
+            _ => std::mem::replace(&mut *work, Work::Ending),
         }
     }
 
-    pub fn is_ending(&self) -> bool {
-        matches!(*self.stage(), Stage::Ending)
+    /// Have it be done, unless a thread is ending the process: whether it is.
+    pub fn done(&self) -> bool {
+        let mut work = self.work();
+        if *work != Work::Ending {
+            *work = Work::Done;
+        }
+        *work == Work::Done
     }
 }
 
@@ -137,8 +147,8 @@ impl Unfinished {
     /// Begin the export to `target`: refused if anything has its name, or its folder is not
     /// there. `progress` has its hidden folder from when that is there.
     pub fn begin(target: Target, progress: &Progress) -> WcolResult<Self> {
-        let mut stage = progress.stage();
-        if matches!(*stage, Stage::Ending) {
+        let mut work = progress.work();
+        if matches!(*work, Work::Ending) {
             return Err(ending());
         }
         let (Target::File(to) | Target::Folder(to)) = &target;
@@ -157,8 +167,8 @@ impl Unfinished {
             ErrorKind::NotFound => bad("the folder it goes in does not exist"),
             _ => path_failed(to, err),
         })?;
-        *stage = Stage::Unfinished(folder.clone());
-        drop(stage);
+        *work = Work::Unfinished(folder.clone());
+        drop(work);
         Ok(Self {
             folder,
             target,
@@ -185,8 +195,8 @@ impl Unfinished {
     /// process is ending: the folder, or its first file.
     fn finish(self) -> WcolResult<()> {
         // Held until it has the name: what ends the process then finds no folder to remove.
-        let stage = self.progress.stage();
-        if matches!(*stage, Stage::Ending) {
+        let mut work = self.progress.work();
+        if matches!(*work, Work::Ending) {
             return Err(ending());
         }
         let named = match &self.target {
@@ -202,7 +212,11 @@ impl Unfinished {
             Target::Folder(to) => fs::rename(&self.folder, to),
         };
         let (Target::File(to) | Target::Folder(to)) = &self.target;
-        named.map_err(|err| storage_failed(to.display(), err))
+        named.map_err(|err| storage_failed(to.display(), err))?;
+        // First, as a process that ends once it is done leaves what is there.
+        let _ = fs::remove_dir_all(&self.folder);
+        *work = Work::Done;
+        Ok(())
     }
 }
 

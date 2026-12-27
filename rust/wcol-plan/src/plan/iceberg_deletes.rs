@@ -2,7 +2,6 @@
 //! their deleted rows.
 
 use crate::plan::refusal::bad_input;
-use std::collections::HashMap;
 
 use wcol_data::batch::WcolColumn;
 use wcol_data::catalog::PhysicalType;
@@ -22,11 +21,12 @@ const BATCH_ROWS: usize = 8192;
 const READ_BYTES: usize = 256 << 10;
 
 /// Add the rows the position-delete file `bytes`, of `records` of them, deletes of the data
-/// files `paths` to `deleted`, at the index `paths` gives each. Reading it takes from `room`.
+/// files `paths`, sorted, to `deleted`, at each index `paths` gives them: a table may name a file
+/// twice. Reading it takes from `room`.
 pub fn position_rows(
     bytes: &[u8],
     records: u64,
-    paths: &HashMap<&[u8], usize>,
+    paths: &[(&[u8], usize)],
     room: Room,
     deleted: &mut [Vec<u64>],
 ) -> WcolResult<()> {
@@ -125,13 +125,13 @@ fn add_rows(
     batch: &Batch<'_>,
     path: usize,
     position: usize,
-    paths: &HashMap<&[u8], usize>,
+    paths: &[(&[u8], usize)],
     deleted: &mut [Vec<u64>],
 ) -> WcolResult<()> {
     let files = batch.column(path, 0);
     let positions = batch.column(position, 1);
     // Rows are sorted by path, so most are of the file before's.
-    let mut last: (&[u8], Option<usize>) = (&[], None);
+    let mut last: (&[u8], &[(&[u8], usize)]) = (&[], &[]);
     for row in 0..batch.rows {
         if positions.nulls()[row] == 0 || files.nulls()[row] == 0 {
             return Err(malformed("has a row without its path or position"));
@@ -147,9 +147,11 @@ fn add_rows(
         let position = position.ok_or_else(|| malformed("has a position that is not a row's"))?;
         let file = files.text(row);
         if last.0 != file {
-            last = (file, paths.get(file).copied());
+            let from = paths.partition_point(|(path, _)| *path < file);
+            let named = paths[from..].partition_point(|(path, _)| *path == file);
+            last = (file, &paths[from..][..named]);
         }
-        if let Some(at) = last.1 {
+        for &(_, at) in last.1 {
             deleted[at].push(position);
         }
     }
@@ -176,7 +178,7 @@ mod tests {
     fn a_delete_file_that_cannot_be_read_says_whose_fault_it_is() {
         let file = include_bytes!("../../../../tests/fixtures/iceberg/deletes/positions.parquet");
         let read = |file: &[u8]| {
-            position_rows(file, 7, &HashMap::new(), Room::WHOLE, &mut [])
+            position_rows(file, 7, &[], Room::WHOLE, &mut [])
                 .map_err(|error| (error.class(), error.to_string()))
         };
         assert_eq!(read(file), Ok(()));

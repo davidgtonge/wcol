@@ -101,7 +101,7 @@ impl Loaded {
     }
 
     fn number(&self, key: &str) -> Result<i64, Error> {
-        let number = self.0[key].as_i64();
+        let number = self.0[key].as_i64().filter(|&number| number >= 0);
         number.ok_or(Malformed("table metadata lacks a number it must have"))
     }
 

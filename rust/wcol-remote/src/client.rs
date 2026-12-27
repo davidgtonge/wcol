@@ -16,7 +16,8 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::addresses::Addresses;
 use crate::concurrent;
-use crate::ticks::{is_tick, Ticks};
+use crate::stop::Until;
+use crate::ticks::{is_tick, wanted, Ticks};
 use crate::traffic::{Next, Open, Progress, Traffic};
 use crate::turns::Turns;
 
@@ -41,12 +42,19 @@ pub trait Store: Send + Sync {
 
     fn url(&self, file: &Self::File) -> WcolResult<Url>;
 
-    /// All the headers of a request of `url`, of which `headers`, in order of name, are those
-    /// that say what is asked for.
-    fn headers(&self, url: &Url, headers: Headers) -> Headers;
+    /// All the headers of a request of `url`, of which `headers` are those that say what is asked
+    /// for.
+    fn headers(&self, method: Method<'_>, url: &Url, headers: Headers) -> WcolResult<Headers>;
 
     /// What a user could do about `refusal`, if this store knows.
     fn advice(&self, refusal: &Refusal) -> Option<String>;
+}
+
+#[derive(Clone, Copy)]
+pub enum Method<'a> {
+    Get,
+    /// These bytes.
+    Put(&'a [u8]),
 }
 
 /// Lowercase names, each with its value.
@@ -177,17 +185,9 @@ enum Failed {
 impl<S: Store> Client<S> {
     /// Asks for at most `at_once` things at a time, and keeps as many connections open.
     pub(crate) fn with(store: S, at_once: usize, patience: Patience) -> Self {
-        #[expect(
-            deprecated,
-            reason = "it lacks post-quantum key exchange, and what has it is a second, larger library"
-        )]
-        let ring = rustls::crypto::ring::default_provider();
-        let tls = TlsConfig::builder()
-            .unversioned_rustls_crypto_provider(Arc::new(ring))
-            .root_certs(RootCerts::WebPki);
         let config = Agent::config_builder()
             .user_agent("wcol")
-            .tls_config(tls.build())
+            .tls_config(tls())
             .proxy(None)
             .max_idle_connections(at_once)
             .max_idle_connections_per_host(at_once)
@@ -223,8 +223,8 @@ impl<S: Store> Client<S> {
     }
 
     /// All of `file`, which may have at most `most` bytes.
-    pub fn whole(&self, file: &S::File, most: u64) -> WcolResult<Vec<u8>> {
-        let bytes = self.attempts(file, |_| {
+    pub fn whole(&self, file: &S::File, most: u64, until: &Until) -> WcolResult<Vec<u8>> {
+        let bytes = self.attempts(file, until, |_| {
             let mut body = self.get(file, Part::Whole, None)?.body;
             let (mut bytes, mut piece) = (Vec::new(), [0; RECEIVE_BYTES]);
             while bytes.len() as u64 <= most {
@@ -243,8 +243,14 @@ impl<S: Store> Client<S> {
     }
 
     /// Fill `buf` with `file`'s bytes from `offset`.
-    pub fn range(&self, file: &S::File, offset: u64, buf: &mut [u8]) -> WcolResult<()> {
-        self.range_of(file, None, offset, buf)
+    pub fn range(
+        &self,
+        file: &S::File,
+        offset: u64,
+        buf: &mut [u8],
+        until: &Until,
+    ) -> WcolResult<()> {
+        self.range_of(file, None, offset, buf, until)
     }
 
     /// As [`Self::range`], of `version` if one is given.
@@ -254,13 +260,14 @@ impl<S: Store> Client<S> {
         version: Option<&Version>,
         offset: u64,
         buf: &mut [u8],
+        until: &Until,
     ) -> WcolResult<()> {
         if buf.is_empty() {
             return Ok(());
         }
         // What has come of it, and of which version: an attempt asks for the rest of that one.
         let (mut arrived, mut seen) = (0, None);
-        self.attempts(file, |repeats| {
+        self.attempts(file, until, |repeats| {
             let part = Part::Range {
                 offset: offset + arrived as u64,
                 length: (buf.len() - arrived) as u64,
@@ -278,12 +285,18 @@ impl<S: Store> Client<S> {
     /// Have `count` connections open, by as many requests at once for a byte of `file`: each takes
     /// one that is open, or opens one.
     pub fn connect(&self, file: &S::File, count: usize) -> WcolResult<()> {
-        concurrent::map(&vec![(); count], count, |()| self.range(file, 0, &mut [0])).map(drop)
+        let one = |(): &()| self.range(file, 0, &mut [0], &Until::Never);
+        concurrent::map(&vec![(); count], count, one).map(drop)
     }
 
     /// `file`'s version, and its last `length` bytes, or all of them if it has fewer.
-    pub fn last(&self, file: &S::File, length: u64) -> WcolResult<(Version, Vec<u8>)> {
-        self.attempts(file, |repeats| {
+    pub fn last(
+        &self,
+        file: &S::File,
+        length: u64,
+        until: &Until,
+    ) -> WcolResult<(Version, Vec<u8>)> {
+        self.attempts(file, until, |repeats| {
             let mut answer = self.get(file, Part::Last(length), None)?;
             let version = answer.version.ok_or_else(sizeless)?;
             let mut bytes = vec![0; length.min(version.size) as usize];
@@ -292,18 +305,53 @@ impl<S: Store> Client<S> {
         })
     }
 
-    /// `ask` for something of `file` until it has it or asking again would not help. It is told how
-    /// often it was asked again as an answer was slow.
+    /// Have `file` hold `bytes`, as `headers` say.
+    pub(crate) fn write(
+        &self,
+        file: &S::File,
+        bytes: &[u8],
+        headers: Headers,
+        until: &Until,
+    ) -> WcolResult<()> {
+        self.attempts(file, until, |_| {
+            let url = self.store.url(file)?;
+            let mut headers = headers.clone();
+            headers.push(("host", host(&url)));
+            let headers = self.store.headers(Method::Put(bytes), &url, headers)?;
+            let request = (headers.iter()).fold(self.agent.put(url.as_str()), |request, header| {
+                request.header(header.0, header.1.as_str())
+            });
+            let response = request.send(bytes);
+            let response = response.map_err(|err| unanswered(err, &self.patience))?;
+            if response.status().is_success() {
+                return Ok(());
+            }
+            let refusal = Refusal::of(response);
+            Err(refusal.failed(self.store.advice(&refusal)))
+        })
+    }
+
+    /// `ask` for something of `file` until it has it, asking again would not help, or it is wanted no
+    /// longer than `until`. It is told how often it was asked again as an answer was slow.
     fn attempts<T>(
         &self,
         file: &S::File,
+        until: &Until,
         mut ask: impl FnMut(u32) -> Result<T, Failed>,
     ) -> WcolResult<T> {
         let mut wait = self.patience.backoff;
         let (mut attempt, mut repeats) = (1, 0);
         loop {
-            let turn = self.turns.wait();
-            let got = ask(repeats);
+            let turn = match until {
+                Until::Never => self.turns.wait_for(Duration::MAX),
+                Until::Set(_) => self.turns.wait_unless(Duration::MAX, || until.is_over()),
+            };
+            // One may come as its query stops.
+            let Some(turn) = turn.filter(|_| !until.is_over()) else {
+                let why = format!("{file}: it is no longer wanted");
+                return Err(WcolError::new(ErrorClass::Retryable, why));
+            };
+            let got = wanted(until, || ask(repeats));
             drop(turn);
             let (class, why) = match got {
                 Ok(got) => return Ok(got),
@@ -345,7 +393,7 @@ impl<S: Store> Client<S> {
             let etag = version.and_then(Version::strong_etag);
             headers.extend(etag.map(|etag| ("if-match", etag.to_owned())));
             headers.extend(range.clone().map(|range| ("range", range)));
-            let headers = self.store.headers(&url, headers);
+            let headers = self.store.headers(Method::Get, &url, headers)?;
             let open = self.traffic.open(host(&url));
             let response = self.send(&url, &headers)?;
             if S::REDIRECTS > 0 && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
@@ -401,6 +449,11 @@ impl<S: Store> Client<S> {
             (200, Part::Range { .. } | Part::Last(_)) => Err(Failed::WholeFile),
             // A store that compares no `ETag` may say 416, of a version that is shorter.
             (412, _) | (416, Part::Range { .. }) if version.is_some() => Err(changed()),
+            // As a table's old files are, once newer ones are in their place.
+            (404 | 410, _) if version.is_some() => {
+                let why = "it was removed while a query read it";
+                Err(Failed::Lasting(ErrorClass::Retryable, why.into()))
+            }
             (416, _) if refused_size(&response) == Some(0) => {
                 Err(Failed::Lasting(ErrorClass::BadInput, "it is empty".into()))
             }
@@ -639,8 +692,21 @@ pub(crate) fn has_user(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
-/// The `Host` of a request of `url`.
-fn host(url: &Url) -> String {
+/// How any server is known to be itself.
+pub(crate) fn tls() -> TlsConfig {
+    #[expect(
+        deprecated,
+        reason = "it lacks post-quantum key exchange, and what has it is a second, larger library"
+    )]
+    let ring = rustls::crypto::ring::default_provider();
+    TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(Arc::new(ring))
+        .root_certs(RootCerts::WebPki)
+        .build()
+}
+
+/// The `host` header of a request of `url`.
+pub fn host(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
     match url.port() {
         Some(port) => format!("{host}:{port}"),

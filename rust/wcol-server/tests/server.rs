@@ -1,0 +1,1100 @@
+//! Queries over HTTP, from a server in this process over `warehouse`'s tables.
+
+#[path = "common/athena.rs"]
+mod athena;
+mod common;
+mod warehouse;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use athena::Says;
+use common::TOKEN;
+use serde_json::{json, Value};
+use warehouse::{client, table, warehouse};
+use wcol_plan::plan::job::Dialect;
+use wcol_remote::s3::{Config, Credentials};
+use wcol_server::athena::Athena;
+use wcol_server::aws::Api;
+use wcol_server::callers::Callers;
+use wcol_server::engine::Limits;
+use wcol_server::server::{Mode, Server, Settings, Tables};
+use wcol_server::tables::Table;
+
+const SETTINGS: Settings = Settings {
+    dialect: Dialect::DuckDb,
+    at_once: 2,
+    limits: Limits {
+        workers: 2,
+        memory: 1 << 30,
+        row_cap: 0,
+        answer: 64 << 20,
+        ahead: 32 << 20,
+        time: Some(Duration::from_secs(20)),
+    },
+    heavy: 1 << 30,
+    wait: Duration::from_secs(20),
+    hold: Duration::from_secs(2),
+    refresh: Duration::from_millis(20),
+    stale: Duration::from_secs(20),
+};
+const COUNT: &str = "SELECT COUNT(*) FROM events";
+/// It reads rows, where the count is in the metadata.
+const SUM: &str = "SELECT SUM(id) FROM events WHERE id <> 7";
+
+/// The Athena at `endpoint`.
+fn beside(endpoint: &str) -> Athena {
+    let key = Credentials {
+        access_key_id: "test".into(),
+        secret_access_key: "test".into(),
+        session_token: None,
+    };
+    let config = Config {
+        endpoint: endpoint.into(),
+        service: "athena",
+        region: "eu-west-1".into(),
+        identity: Some(key.into()),
+    };
+    Athena {
+        api: Api::athena(config).unwrap(),
+        database: "db".into(),
+    }
+}
+
+/// The address of a server of `events` and `trimmed`.
+fn start(served: &Arc<common::Lake>, settings: Settings) -> String {
+    start_beside(served, settings, None)
+}
+
+/// The address of one that hands `athena`, if there is one, what it does not answer.
+fn start_beside(
+    served: &Arc<common::Lake>,
+    settings: Settings,
+    athena: Option<&Arc<athena::Athena>>,
+) -> String {
+    let dialect = match athena {
+        Some(_) => Dialect::Trino,
+        None => settings.dialect,
+    };
+    let settings = Settings {
+        dialect,
+        ..settings
+    };
+    let tables = vec![table("events", "events"), table("trimmed", "trimmed")];
+    let mode = match athena {
+        Some(athena) => {
+            let endpoint = format!("http://{}", athena::serve(Arc::clone(athena)));
+            Mode::Beside(Box::new(beside(&endpoint)), Tables::Named(tables))
+        }
+        None => Mode::Alone(tables),
+    };
+    start_of(served, mode, settings)
+}
+
+fn start_of(served: &Arc<common::Lake>, mode: Mode, settings: Settings) -> String {
+    let server = Server::new(client(served, TOKEN), mode, settings).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let callers = Callers::of(vec!["wcol.internal".into()]).unwrap();
+    thread::spawn(move || server.serve(listener, callers));
+    address
+}
+
+struct Got {
+    status: u16,
+    retry_after: Option<String>,
+    timing: Option<String>,
+    engine: Option<String>,
+    reason: Option<String>,
+    body: Value,
+}
+
+fn got(sent: Result<ureq::Response, ureq::Error>) -> Got {
+    let response = match sent {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(why) => panic!("{why}"),
+    };
+    Got {
+        status: response.status(),
+        retry_after: response.header("retry-after").map(str::to_owned),
+        timing: response.header("server-timing").map(str::to_owned),
+        engine: response.header("x-wcol-engine").map(str::to_owned),
+        reason: response.header("x-wcol-reason").map(str::to_owned),
+        body: serde_json::from_reader(response.into_reader()).unwrap(),
+    }
+}
+
+fn ask(address: &str, sql: &str) -> Got {
+    got(ureq::post(&format!("{address}/query")).send_string(sql))
+}
+
+/// Wait until `sql` is answered as `wanted` says.
+fn until(address: &str, sql: &str, wanted: impl Fn(&Got) -> bool) -> Got {
+    let started = Instant::now();
+    loop {
+        let got = ask(address, sql);
+        if wanted(&got) {
+            return got;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{}", got.body);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn answers_and_says_what_is_wrong() {
+    let address = start(&Arc::new(warehouse()), SETTINGS);
+    let count = ask(&address, COUNT);
+    assert_eq!((count.status, &count.body["rows"]), (200, &json!([[299]])));
+    assert!(count.timing.unwrap().contains("run;dur="));
+    let sql = "SELECT COUNT(*) FROM events e JOIN trimmed t ON e.id = t.id";
+    let joined = ask(&address, sql);
+    assert_eq!(joined.status, 200, "{}", joined.body);
+
+    let refused = [
+        ("SELECT COUNT(*) FROM nope", "none of the tables here"),
+        ("SELECT COUNT(*) FROM events, nope", "nope"),
+        ("SELECT nope FROM events", "unknown column"),
+        ("SELEC", "not supported"),
+        ("", "not supported"),
+        ("SELECT 1", "none of the tables here"),
+    ];
+    for (sql, why) in refused {
+        let got = ask(&address, sql);
+        assert_eq!(got.status, 400, "{sql}: {}", got.body);
+        assert!(
+            got.body["error"].as_str().unwrap().contains(why),
+            "{sql}: {}",
+            got.body
+        );
+    }
+    // Neither is a query's SQL without bound.
+    let long = format!(
+        "SELECT COUNT(*) FROM events WHERE id > 0{}",
+        " ".repeat(1 << 20)
+    );
+    assert_eq!(ask(&address, &long).status, 413);
+    let deep = format!(
+        "SELECT {}1{} FROM events",
+        "(".repeat(100_000),
+        ")".repeat(100_000)
+    );
+    assert_eq!(ask(&address, &deep).status, 400);
+    assert_eq!(
+        got(ureq::get(&format!("{address}/query")).call()).status,
+        404
+    );
+    // And it still answers.
+    assert_eq!(ask(&address, COUNT).status, 200);
+    let status = got(ureq::get(&format!("{address}/status")).call()).body;
+    assert!(status["tables"]["events"]["age"].is_number(), "{status}");
+    assert!(status["tables"]["events"]["error"].is_null(), "{status}");
+}
+
+/// A query reads what a table is now a moment after it moves, asks S3 for none of its metadata,
+/// and keeps its answer while the catalog is gone, but not for ever.
+#[test]
+fn follows_a_table_beside_its_queries() {
+    let served = Arc::new(warehouse());
+    let settings = Settings {
+        stale: Duration::from_secs(1),
+        ..SETTINGS
+    };
+    let address = start(&served, settings);
+    served.asked.lock().unwrap().clear();
+    assert_eq!(ask(&address, COUNT).body["rows"], json!([[299]]));
+    assert!(served.asked.lock().unwrap().is_empty());
+
+    let before = served.tables.lock().unwrap().clone();
+    let trimmed = before["db/tables/trimmed"].clone();
+    served
+        .tables
+        .lock()
+        .unwrap()
+        .insert("db/tables/events".into(), trimmed);
+    until(&address, COUNT, |got| got.body["rows"] != json!([[299]]));
+
+    served.tables.lock().unwrap().clear();
+    assert_eq!(ask(&address, COUNT).status, 200);
+    let lost = until(&address, COUNT, |got| got.status != 200);
+    assert_eq!(lost.status, 503);
+    assert!(
+        lost.body["error"].as_str().unwrap().contains("404"),
+        "{}",
+        lost.body
+    );
+    *served.tables.lock().unwrap() = before;
+    until(&address, COUNT, |got| got.body["rows"] == json!([[299]]));
+}
+
+#[test]
+fn turns_a_crowd_away_and_stops_what_takes_too_long() {
+    let slow = || {
+        Arc::new(common::Lake {
+            latency: Duration::from_millis(400),
+            ..warehouse()
+        })
+    };
+    let one = Settings {
+        at_once: 1,
+        wait: Duration::from_millis(30),
+        ..SETTINGS
+    };
+    let address = start(&slow(), one);
+    let answers: Vec<Got> = thread::scope(|scope| {
+        let asked: Vec<_> = (0..4).map(|_| scope.spawn(|| ask(&address, SUM))).collect();
+        asked
+            .into_iter()
+            .map(|asked| asked.join().unwrap())
+            .collect()
+    });
+    let (answered, away): (Vec<_>, Vec<_>) = answers.iter().partition(|got| got.status == 200);
+    assert_eq!((answered.len(), away.len()), (1, 3));
+    assert!(away
+        .iter()
+        .all(|got| got.status == 503 && got.retry_after.is_some()));
+
+    let mut hasty = SETTINGS;
+    hasty.limits.time = Some(Duration::from_millis(50));
+    let got = ask(&start(&slow(), hasty), SUM);
+    assert_eq!(got.status, 400);
+    assert!(
+        got.body["error"].as_str().unwrap().contains("time limit"),
+        "{}",
+        got.body
+    );
+}
+
+/// However long the store says nothing.
+#[test]
+fn a_time_limit_holds_while_the_store_is_silent() {
+    let served = Arc::new(warehouse());
+    let mut settings = SETTINGS;
+    settings.limits.time = Some(Duration::from_millis(500));
+    let address = start(&served, settings);
+    let silent = served.failures.lock().unwrap();
+    let asked = Instant::now();
+    let got = ask(&address, SUM);
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(got.status, 400, "{}", got.body);
+    assert!(got.body["error"].as_str().unwrap().contains("time limit"));
+    drop(silent);
+    assert_eq!(ask(&address, SUM).status, 200);
+}
+
+/// It leaves its turn to others, and Athena is not paid for it.
+#[test]
+fn a_query_whose_client_left_stops() {
+    let served = Arc::new(warehouse());
+    let athena = Arc::new(athena::Athena::default());
+    let one = Settings {
+        at_once: 1,
+        ..SETTINGS
+    };
+    let address = start_beside(&served, one, Some(&athena));
+    let silent = served.failures.lock().unwrap();
+    let mut client = TcpStream::connect(address.strip_prefix("http://").unwrap()).unwrap();
+    let length = SUM.len();
+    let head = format!("POST /query HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {length}");
+    write!(client, "{head}\r\n\r\n{SUM}").unwrap();
+    // It runs, and has the one turn.
+    thread::sleep(Duration::from_millis(200));
+    let asked = Instant::now();
+    drop(client);
+    by(ask(&address, COUNT), "wcol", "");
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(athena.started.lock().unwrap().is_empty());
+    drop(silent);
+}
+
+/// One whose new version nothing is heard of holds up no other.
+#[test]
+fn each_table_is_looked_at_by_itself() {
+    let served = Arc::new(warehouse());
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("beside-a-silent-one.csv");
+    let write = |rows: &str| {
+        let next = path.with_extension("next");
+        std::fs::write(&next, format!("id\n{rows}")).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+    };
+    write("1\n");
+    let here = Table::Files(wcol::query::Table {
+        name: "here".into(),
+        files: vec![path.clone()],
+        types: Vec::new(),
+        uncut: false,
+    });
+    let mode = Mode::Alone(vec![table("events", "events"), here]);
+    let address = start_of(&served, mode, SETTINGS);
+    let silent = served.failures.lock().unwrap();
+    let mut tables = served.tables.lock().unwrap();
+    let other = tables["db/tables/trimmed"].clone();
+    tables.insert("db/tables/events".into(), other);
+    drop(tables);
+    thread::sleep(Duration::from_millis(200));
+    for rows in 2..5 {
+        write(&"1\n".repeat(rows));
+        let wanted = json!([[rows]]);
+        let sql = "SELECT COUNT(*) FROM here";
+        until(&address, sql, |got| got.body["rows"] == wanted);
+    }
+    drop(silent);
+}
+
+#[test]
+fn an_answer_over_the_limit_is_refused() {
+    let mut settings = SETTINGS;
+    settings.limits.answer = 1000;
+    let address = start(&Arc::new(warehouse()), settings);
+    let got = ask(&address, "SELECT id FROM events");
+    assert_eq!(got.status, 400, "{}", got.body);
+    assert!(got.body["error"].as_str().unwrap().contains("1000 bytes"));
+    assert_eq!(ask(&address, "SELECT id FROM events LIMIT 9").status, 200);
+}
+
+/// Some 4 MB, which is more than a connection holds that nobody reads.
+fn large() -> String {
+    format!("SELECT '{}' AS t FROM events", "x".repeat(14_000))
+}
+
+/// `request`'s connection once its answer has begun, of which no more is read: its status.
+fn unread(address: &str, head: &str, body: &str) -> (TcpStream, String) {
+    let mut client = TcpStream::connect(address.strip_prefix("http://").unwrap()).unwrap();
+    let length = body.len();
+    let head = format!("POST {head}\r\nHost: 127.0.0.1\r\nContent-Length: {length}");
+    write!(client, "{head}\r\n\r\n{body}").unwrap();
+    let mut line = [0; 12];
+    client.read_exact(&mut line).unwrap();
+    (client, String::from_utf8_lossy(&line[9..]).into_owned())
+}
+
+/// They are told to come back, at once, and small answers find room beside them.
+#[test]
+fn slow_readers_hold_up_nobody() {
+    let mut settings = SETTINGS;
+    settings.limits.answer = 5 << 20;
+    let address = start(&Arc::new(warehouse()), settings);
+    let slow: Vec<_> = (0..5)
+        .map(|_| unread(&address, "/query HTTP/1.1", &large()))
+        .collect();
+    for (_, status) in &slow {
+        assert_eq!(status, "200");
+    }
+    let asked = Instant::now();
+    let crowded = ask(&address, &large());
+    assert_eq!(crowded.status, 503);
+    assert_eq!(crowded.retry_after.as_deref(), Some("1"));
+    assert_eq!(ask(&address, COUNT).status, 200);
+    // Not as long as one waits for a turn.
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        asked.elapsed()
+    );
+    drop(slow);
+    until(&address, &large(), |got| got.status == 200);
+}
+
+#[test]
+fn a_web_page_from_elsewhere_is_not_heard() {
+    let address = start(&Arc::new(warehouse()), SETTINGS);
+    let asked = |header, value| {
+        let asked = ureq::post(&format!("{address}/query")).set(header, value);
+        got(asked.send_string(COUNT)).status
+    };
+    assert_eq!(asked("Origin", "https://evil.example"), 403);
+    assert_eq!(asked("Host", "evil.example"), 403);
+    assert_eq!(asked("Host", "wcol.internal:8080"), 200);
+    let health = ureq::get(&format!("{address}/health")).set("Host", "a-probe");
+    assert_eq!(health.call().unwrap().status(), 200);
+}
+
+/// Of heavy queries half as many run at once, so others are not turned away with them.
+#[test]
+fn heavy_queries_leave_turns_for_others() {
+    let served = Arc::new(common::Lake {
+        latency: Duration::from_millis(400),
+        ..warehouse()
+    });
+    let settings = Settings {
+        heavy: 0,
+        wait: Duration::from_millis(100),
+        ..SETTINGS
+    };
+    let address = start(&served, settings);
+    thread::scope(|scope| {
+        let heavy: Vec<_> = (0..4).map(|_| scope.spawn(|| ask(&address, SUM))).collect();
+        thread::sleep(Duration::from_millis(50));
+        // It is answered from the metadata, and scans nothing.
+        assert_eq!(ask(&address, COUNT).status, 200);
+        let asked = heavy.into_iter().map(|asked| asked.join().unwrap());
+        let answered: Vec<_> = asked.filter(|got| got.status == 200).collect();
+        assert_eq!(answered.len(), 1);
+        let ids = (100..400).filter(|id| *id != 150).sum::<i64>();
+        assert_eq!(answered[0].body["rows"], json!([[ids]]));
+    });
+}
+
+fn some(cells: &[&str]) -> Vec<Option<String>> {
+    cells.iter().map(|cell| Some((*cell).into())).collect()
+}
+
+/// The answer of the engine named `engine`, for a reason that holds `why`.
+fn by(got: Got, engine: &str, why: &str) -> Value {
+    assert_eq!(
+        got.engine.as_deref(),
+        Some(engine),
+        "{:?}: {}",
+        got.reason,
+        got.body
+    );
+    assert!(got.reason.unwrap_or_default().contains(why), "{why}");
+    got.body
+}
+
+#[test]
+fn athena_answers_what_is_not_answered_here() {
+    let halves = "SELECT id / 2 AS half FROM events WHERE id = 105";
+    let shown = "SHOW TABLES";
+    let athena = Arc::new(athena::Athena::default());
+    athena.answers.lock().unwrap().extend([
+        (
+            halves.to_owned(),
+            Says::Rows(vec![("half", "bigint")], vec![some(&["52"])]),
+        ),
+        (
+            "SELECT * FROM other".to_owned(),
+            Says::Rows(
+                vec![("Name", "varchar"), ("n", "double")],
+                vec![some(&["", "1.50"]), vec![None, None]],
+            ),
+        ),
+        (
+            "SELECT nope FROM events".to_owned(),
+            Says::Fails("COLUMN_NOT_FOUND: nope"),
+        ),
+        (
+            shown.to_owned(),
+            Says::Rows(vec![("tab_name", "string")], Vec::new()),
+        ),
+    ]);
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+
+    // Its columns are named as Athena would.
+    let body = by(ask(&address, COUNT), "wcol", "");
+    assert_eq!(body, json!({ "columns": ["_col0"], "rows": [[299]] }));
+    assert!(athena.started.lock().unwrap().is_empty());
+
+    let body = by(ask(&address, halves), "athena", "a division");
+    assert_eq!(body, json!({ "columns": ["half"], "rows": [[52]] }));
+    let body = by(
+        ask(&address, "SELECT * FROM other"),
+        "athena",
+        "none of the tables here",
+    );
+    assert_eq!(
+        body,
+        json!({ "columns": ["name", "n"], "rows": [["", 1.5], [null, null]] })
+    );
+    let body = by(ask(&address, shown), "athena", "not supported");
+    assert_eq!(body["rows"], json!([]));
+
+    // What is wrong with a query, Athena says.
+    let wrong = ask(&address, "SELECT nope FROM events");
+    assert_eq!(wrong.status, 400);
+    let body = by(wrong, "athena", "unknown column");
+    assert!(body["error"].as_str().unwrap().contains("COLUMN_NOT_FOUND"));
+
+    let status = got(ureq::get(&format!("{address}/status")).call()).body;
+    let answered = json!({ "wcol": 1, "athena": 4, "athena_scanned": 3000 });
+    assert_eq!(status["answered"], answered);
+}
+
+#[test]
+fn a_query_runs_once_in_athena() {
+    let sql = "INSERT INTO events SELECT * FROM events";
+    let athena = Arc::new(athena::Athena::default());
+    let says = Says::Rows(vec![("rows", "bigint")], Vec::new());
+    athena.answers.lock().unwrap().insert(sql.into(), says);
+    *athena.lost.lock().unwrap() = 1;
+    *athena.running.lock().unwrap() = 2;
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+    assert_eq!(ask(&address, sql).status, 200);
+    *athena.busy.lock().unwrap() = 2;
+    assert_eq!(ask(&address, sql).status, 200);
+    assert_eq!(athena.started.lock().unwrap().len(), 2);
+
+    *athena.busy.lock().unwrap() = 4;
+    assert_eq!(ask(&address, sql).status, 503);
+    assert_eq!(athena.started.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn athena_takes_a_crowd_and_what_takes_too_long() {
+    let served = || {
+        Arc::new(common::Lake {
+            latency: Duration::from_millis(400),
+            ..warehouse()
+        })
+    };
+    let ids = (100..400).filter(|id| *id != 150).sum::<i64>();
+    let athena = Arc::new(athena::Athena::default());
+    let says = Says::Rows(vec![("_col0", "bigint")], vec![some(&[&ids.to_string()])]);
+    athena.answers.lock().unwrap().insert(SUM.into(), says);
+    let one = Settings {
+        at_once: 1,
+        wait: Duration::from_millis(30),
+        ..SETTINGS
+    };
+    let address = start_beside(&served(), one, Some(&athena));
+    let answers: Vec<Got> = thread::scope(|scope| {
+        let asked: Vec<_> = (0..4).map(|_| scope.spawn(|| ask(&address, SUM))).collect();
+        asked
+            .into_iter()
+            .map(|asked| asked.join().unwrap())
+            .collect()
+    });
+    let wanted = json!({ "columns": ["_col0"], "rows": [[ids]] });
+    assert!(answers.iter().all(|got| got.body == wanted));
+    let here = answers
+        .iter()
+        .filter(|got| got.engine.as_deref() == Some("wcol"));
+    assert_eq!(here.count(), 1);
+
+    let mut hasty = SETTINGS;
+    hasty.limits.time = Some(Duration::from_millis(50));
+    let address = start_beside(&served(), hasty, Some(&athena));
+    assert_eq!(by(ask(&address, SUM), "athena", "time limit"), wanted);
+}
+
+#[test]
+fn reads_athenas_pages_up_to_the_row_cap() {
+    let sql = "SELECT id / 1 AS n FROM events";
+    let rows = |count: usize| (0..count).map(|n| some(&[&n.to_string()])).collect();
+    let athena = Arc::new(athena::Athena::default());
+    let answer = |count| {
+        let says = Says::Rows(vec![("n", "bigint")], rows(count));
+        athena.answers.lock().unwrap().insert(sql.into(), says);
+    };
+    let mut capped = SETTINGS;
+    capped.limits.row_cap = 1500;
+    let address = start_beside(&Arc::new(warehouse()), capped, Some(&athena));
+    for (count, read, truncated) in [
+        (999, 999, false),
+        (1000, 1000, false),
+        (1500, 1500, false),
+        (2500, 1500, true),
+    ] {
+        answer(count);
+        let body = ask(&address, sql).body;
+        let numbers: Vec<Value> = (0..read).map(|n| json!([n])).collect();
+        assert_eq!(body["rows"], json!(numbers));
+        assert_eq!(body["truncated"] == true, truncated, "{count}");
+    }
+}
+
+/// Athena's `operation` of the server, as its clients ask: the status and the answer.
+fn call(address: &str, operation: &str, request: Value) -> (u16, Value) {
+    let sent = ureq::post(&format!("{address}/"))
+        .set("Content-Type", "application/x-amz-json-1.1")
+        .set("X-Amz-Target", &format!("AmazonAthena.{operation}"))
+        .send_string(&request.to_string());
+    let got = got(sent);
+    (got.status, got.body)
+}
+
+fn token(of: &str) -> String {
+    format!("{of:-<32}")
+}
+
+fn request(sql: &str, token_of: &str) -> Value {
+    json!({
+        "QueryString": sql,
+        "ClientRequestToken": token(token_of),
+        "QueryExecutionContext": { "Database": "db" },
+    })
+}
+
+/// The name of the query that `sql` starts, whose request has its own token.
+fn begin(address: &str, sql: &str, token_of: &str) -> String {
+    let (status, body) = call(address, "StartQueryExecution", request(sql, token_of));
+    assert_eq!(status, 200, "{body}");
+    body["QueryExecutionId"].as_str().unwrap().into()
+}
+
+fn named(id: &str) -> Value {
+    json!({ "QueryExecutionId": id })
+}
+
+/// Query `id` as it is described once it has ended.
+fn finished(address: &str, id: &str) -> Value {
+    let started = Instant::now();
+    loop {
+        let (status, body) = call(address, "GetQueryExecution", named(id));
+        assert_eq!(status, 200, "{body}");
+        let state = &body["QueryExecution"]["Status"]["State"];
+        if state != "RUNNING" && state != "QUEUED" {
+            return body["QueryExecution"].clone();
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{body}");
+    }
+}
+
+fn cells(answer: &Value) -> Vec<Vec<Value>> {
+    let rows = answer["ResultSet"]["Rows"].as_array().unwrap();
+    let cell = |cell: &Value| cell["VarCharValue"].clone();
+    (rows.iter())
+        .map(|row| row["Data"].as_array().unwrap().iter().map(cell).collect())
+        .collect()
+}
+
+#[test]
+fn answers_athenas_clients() {
+    let served = Arc::new(warehouse());
+    let athena = Arc::new(athena::Athena::default());
+    let address = start_beside(&served, SETTINGS, Some(&athena));
+    let sql = "SELECT country, COUNT(*) AS n, AVG(id) AS mean FROM events
+               WHERE id IN (299, 300) GROUP BY 1 ORDER BY 1";
+    let id = begin(&address, sql, "a");
+    let described = finished(&address, &id);
+    let output = format!("s3://results/{id}.csv");
+    assert_eq!(described["Status"]["State"], "SUCCEEDED", "{described}");
+    assert_eq!(described["ResultConfiguration"]["OutputLocation"], output);
+    assert_eq!(described["Query"], sql);
+
+    let (status, answer) = call(&address, "GetQueryResults", named(&id));
+    assert_eq!(status, 200, "{answer}");
+    let columns = &answer["ResultSet"]["ResultSetMetadata"]["ColumnInfo"];
+    let types = columns.as_array().unwrap().iter();
+    let types: Vec<&Value> = types.map(|column| &column["Type"]).collect();
+    assert_eq!(types, ["varchar", "bigint", "double"]);
+    let rows = [
+        [json!("country"), json!("n"), json!("mean")],
+        [json!("GB"), json!("1"), json!("300.0")],
+        [Value::Null, json!("1"), json!("299.0")],
+    ];
+    assert_eq!(cells(&answer), rows);
+    let csv = "\"country\",\"n\",\"mean\"\n\"GB\",\"1\",\"300.0\"\n,\"1\",\"299.0\"\n";
+    assert_eq!(served.written.lock().unwrap()[&output], csv);
+
+    // Its client did not hear the first answer, and asks again.
+    assert_eq!(begin(&address, sql, "a"), id);
+    let ids = json!({ "QueryExecutionIds": [id, "nope"] });
+    let (_, batch) = call(&address, "BatchGetQueryExecution", ids);
+    assert_eq!(batch["QueryExecutions"][0]["QueryExecutionId"], id);
+    assert_eq!(
+        batch["UnprocessedQueryExecutionIds"],
+        json!([named("nope")])
+    );
+    assert_eq!(call(&address, "StopQueryExecution", named(&id)).0, 200);
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+
+    // None of it was Athena's, and what is not about a query is.
+    assert!(athena.started.lock().unwrap().is_empty());
+    let (_, listed) = call(&address, "ListDatabases", json!({}));
+    assert_eq!(listed["DatabaseList"][0]["Name"], "db");
+    let (status, _) = call(&address, "GetQueryExecution", named("nope"));
+    assert_eq!(status, 400);
+}
+
+/// Its clients hear of a query in Athena by Athena's own name for it.
+#[test]
+fn athenas_clients_reach_athena_with_what_is_not_answered_here() {
+    let athena = Arc::new(athena::Athena::default());
+    let halves = "SELECT id / 2 AS half FROM events WHERE id = 105";
+    let says = || Says::Rows(vec![("half", "bigint")], vec![some(&["52"])]);
+    let mut answers = athena.answers.lock().unwrap();
+    answers.insert(halves.into(), says());
+    answers.insert(COUNT.into(), says());
+    drop(answers);
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+    assert_eq!(begin(&address, halves, "a"), "0");
+    assert_eq!(finished(&address, "0")["Status"]["State"], "SUCCEEDED");
+    let (_, answer) = call(&address, "GetQueryResults", named("0"));
+    assert_eq!(cells(&answer), [["half"], ["52"]]);
+
+    // A query of ours, but for one thing each.
+    for (at, (key, value)) in [
+        ("ExecutionParameters", json!(["1"])),
+        ("QueryExecutionContext", json!({ "Database": "other" })),
+        (
+            "QueryExecutionContext",
+            json!({ "Database": "db", "Catalog": "theirs" }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = request(COUNT, &format!("b{at}"));
+        request[key] = value;
+        *athena.any_database.lock().unwrap() = true;
+        let (_, body) = call(&address, "StartQueryExecution", request);
+        assert_eq!(body["QueryExecutionId"], (at + 1).to_string());
+    }
+}
+
+/// What is said of a query and of its rows is held only while there is room for it.
+#[test]
+fn athenas_clients_are_told_no_more_than_there_is_room_for() {
+    let mut settings = SETTINGS;
+    settings.limits.answer = 14 << 20;
+    let athena = Arc::new(athena::Athena::default());
+    let address = start_beside(&Arc::new(warehouse()), settings, Some(&athena));
+    let id = begin(&address, &large(), "a");
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+    let head = "/ HTTP/1.1\r\nX-Amz-Target: AmazonAthena.GetQueryResults";
+    let page = named(&id).to_string();
+    let slow: Vec<_> = (0..16).map(|_| unread(&address, head, &page)).collect();
+    let told = slow.iter().filter(|(_, status)| status == "200").count();
+    assert!((12..16).contains(&told), "{told}");
+    let (status, busy) = call(&address, "GetQueryResults", named(&id));
+    assert_eq!(
+        (status, &busy["__type"]),
+        (400, &json!("TooManyRequestsException"))
+    );
+    drop(slow);
+
+    // As many as Athena takes in one request, and nothing that it would not say.
+    let mut request = request(COUNT, "b");
+    request["QueryExecutionContext"]["More"] = json!("x");
+    let (_, body) = call(&address, "StartQueryExecution", request);
+    let id = body["QueryExecutionId"].as_str().unwrap();
+    let of = |count: usize| json!({ "QueryExecutionIds": vec![id; count] });
+    let (status, batch) = call(&address, "BatchGetQueryExecution", of(50));
+    assert_eq!(status, 200, "{batch}");
+    let context = json!({ "Database": "db", "Catalog": "AwsDataCatalog" });
+    let described = batch["QueryExecutions"].as_array().unwrap();
+    assert_eq!(described.len(), 50);
+    assert_eq!(described[0]["QueryExecutionContext"], context);
+    assert_eq!(call(&address, "BatchGetQueryExecution", of(51)).0, 400);
+    assert!(athena.started.lock().unwrap().is_empty());
+}
+
+/// Athena's answer would need the room that there is not, and be paid for. An answer to a client of
+/// Athena's own API stays there until it is fetched.
+#[test]
+fn athena_is_not_paid_for_what_finds_no_room() {
+    let athena = Arc::new(athena::Athena::default());
+    let says = Says::Rows(vec![("id", "bigint")], vec![some(&["1"])]);
+    athena.answers.lock().unwrap().insert(large(), says);
+    let mut settings = SETTINGS;
+    settings.limits.answer = 5 << 20;
+    let address = start_beside(&Arc::new(warehouse()), settings, Some(&athena));
+    let slow: Vec<_> = (0..5)
+        .map(|_| unread(&address, "/query HTTP/1.1", &large()))
+        .collect();
+    let crowded = ask(&address, &large());
+    assert_eq!(crowded.status, 503);
+    assert_eq!(crowded.retry_after.as_deref(), Some("1"));
+    assert!(athena.started.lock().unwrap().is_empty());
+
+    let id = begin(&address, &large(), "a");
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+    assert_eq!(athena.started.lock().unwrap().len(), 1);
+    drop(slow);
+    let got = until(&address, &large(), |got| got.status == 200);
+    assert_eq!(got.engine.as_deref(), Some("wcol"));
+    assert_eq!(athena.started.lock().unwrap().len(), 1);
+}
+
+/// Nor for an answer that would be over the limit from there too. A subquery's rows are no answer:
+/// what is made of them may be small.
+#[test]
+fn athena_is_not_paid_for_an_answer_over_the_limit() {
+    let athena = Arc::new(athena::Athena::default());
+    let all = "SELECT id FROM events";
+    let long = format!("CONCAT('{}', CAST(id AS VARCHAR))", "x".repeat(1100));
+    let part = format!(
+        "SELECT COUNT(*) AS n FROM events WHERE CAST(id AS VARCHAR) <> (SELECT MAX({long}) FROM events)"
+    );
+    let part = part.as_str();
+    let mut settings = SETTINGS;
+    settings.limits.answer = 1000;
+    for sql in [all, part] {
+        let says = Says::Rows(vec![("id", "bigint")], vec![some(&["1"])]);
+        athena.answers.lock().unwrap().insert(sql.into(), says);
+    }
+    let address = start_beside(&Arc::new(warehouse()), settings, Some(&athena));
+    let got = ask(&address, all);
+    assert_eq!(got.status, 400, "{}", got.body);
+    assert_eq!(
+        got.body["error"],
+        "the answer is over the limit of 1000 bytes"
+    );
+    assert!(athena.started.lock().unwrap().is_empty());
+    by(ask(&address, part), "athena", "a subquery");
+
+    let id = begin(&address, all, "a");
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+    assert_eq!(*athena.started.lock().unwrap(), [part, all]);
+}
+
+/// Nothing is started for it, here or in Athena, so nothing is there to be said again.
+#[test]
+fn what_is_not_athenas_request_is_refused() {
+    let athena = Arc::new(athena::Athena::default());
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+    let refused = |operation: &str, request: Value| {
+        let (status, body) = call(&address, operation, request);
+        assert_eq!(status, 400, "{operation}: {body}");
+        assert_eq!(body["__type"], "InvalidRequestException");
+    };
+    let mut large = request(COUNT, "a");
+    large["QueryExecutionContext"]["Database"] = json!(vec![0; 100_000]);
+    refused("StartQueryExecution", large);
+    let mut no_text = request(COUNT, "b");
+    no_text["QueryString"] = json!([COUNT]);
+    refused("StartQueryExecution", no_text);
+    refused("GetQueryExecution", json!({ "QueryExecutionId": 1 }));
+    refused(
+        "BatchGetQueryExecution",
+        json!({ "QueryExecutionIds": [[]] }),
+    );
+    assert!(athena.started.lock().unwrap().is_empty());
+}
+
+/// A client asks again by the same token, which stands for one query.
+#[test]
+fn athenas_clients_may_ask_again() {
+    let athena = Arc::new(athena::Athena::default());
+    let halves = "SELECT id / 2 AS half FROM events WHERE id = 105";
+    let says = Says::Rows(vec![("half", "bigint")], vec![some(&["52"])]);
+    athena.answers.lock().unwrap().insert(halves.into(), says);
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+    // The workgroup's settings are known from here on.
+    let id = begin(&address, COUNT, "a");
+
+    // As often as the server itself asks again.
+    *athena.busy.lock().unwrap() = 4;
+    let (status, busy) = call(&address, "StartQueryExecution", request(halves, "b"));
+    assert_eq!(status, 400, "{busy}");
+    let kind = busy["__type"].as_str().unwrap();
+    assert!(kind.ends_with("TooManyRequestsException"), "{busy}");
+    assert_eq!(begin(&address, halves, "b"), "0");
+    *athena.busy.lock().unwrap() = 1;
+    assert_eq!(begin(&address, halves, "c"), "1");
+
+    let (status, other) = call(&address, "StartQueryExecution", request(halves, "a"));
+    assert_eq!(status, 400, "{other}");
+    assert!(other["Message"].as_str().unwrap().contains("do not match"));
+
+    let mut page = named(&id);
+    page["NextToken"] = json!(u64::MAX.to_string());
+    let (status, page) = call(&address, "GetQueryResults", page);
+    assert_eq!((status, &page["ResultSet"]["Rows"]), (200, &json!([])));
+}
+
+/// An answer that cannot be left in S3 is none: some clients read it there alone.
+#[test]
+fn athena_answers_where_nothing_may_be_written() {
+    let served = Arc::new(common::Lake {
+        read_only: true,
+        ..warehouse()
+    });
+    let athena = Arc::new(athena::Athena::default());
+    let says = Says::Rows(vec![("_col0", "bigint")], vec![some(&["299"])]);
+    athena.answers.lock().unwrap().insert(COUNT.into(), says);
+    let address = start_beside(&served, SETTINGS, Some(&athena));
+    assert_eq!(begin(&address, COUNT, "a"), "0");
+
+    // Where Athena keeps answers itself, nothing is written.
+    let managed = json!({ "ManagedQueryResultsConfiguration": { "Enabled": true } });
+    let athena = Arc::new(athena::Athena::default());
+    *athena.workgroup.lock().unwrap() = Some(managed);
+    let address = start_beside(&served, SETTINGS, Some(&athena));
+    let id = begin(&address, COUNT, "a");
+    let described = finished(&address, &id);
+    assert!(described["ResultConfiguration"].is_null(), "{described}");
+    assert!(athena.started.lock().unwrap().is_empty());
+}
+
+/// A query whose client has gone on to ask after it by our name, when it goes to Athena or stops.
+#[test]
+fn a_long_query_is_stopped_or_goes_on_in_athena() {
+    let served = || {
+        Arc::new(common::Lake {
+            latency: Duration::from_millis(400),
+            ..warehouse()
+        })
+    };
+    let athena = Arc::new(athena::Athena::default());
+    let says = Says::Rows(vec![("_col0", "bigint")], vec![some(&["1"])]);
+    athena.answers.lock().unwrap().insert(SUM.into(), says);
+    let mut settings = Settings {
+        hold: Duration::from_millis(50),
+        ..SETTINGS
+    };
+    settings.limits.time = Some(Duration::from_millis(200));
+    let address = start_beside(&served(), settings, Some(&athena));
+
+    let stopped = begin(&address, SUM, "a");
+    let (status, early) = call(&address, "GetQueryResults", named(&stopped));
+    assert_eq!(status, 400, "{early}");
+    assert_eq!(call(&address, "StopQueryExecution", named(&stopped)).0, 200);
+    assert_eq!(finished(&address, &stopped)["Status"]["State"], "CANCELLED");
+
+    // Another server, whose cache has nothing of the first query's.
+    let address = start_beside(&served(), settings, Some(&athena));
+    let id = begin(&address, SUM, "b");
+    assert!(id.len() == 36, "{id}");
+    let described = finished(&address, &id);
+    assert_eq!(described["QueryExecutionId"], id);
+    assert_eq!(described["Status"]["State"], "SUCCEEDED");
+    let (_, answer) = call(&address, "GetQueryResults", named(&id));
+    assert_eq!(cells(&answer), [["_col0"], ["1"]]);
+    assert_eq!(athena.started.lock().unwrap().len(), 1);
+}
+
+/// Of another dialect, or of a name that is another table in Athena, a query would have either's
+/// answer.
+#[test]
+fn athena_must_read_the_queries_alike() {
+    let refused = |name, dialect| {
+        let athena = beside("http://127.0.0.1:1");
+        let settings = Settings {
+            dialect,
+            ..SETTINGS
+        };
+        let lake = client(&Arc::new(warehouse()), TOKEN);
+        let tables = Tables::Named(vec![table(name, "events")]);
+        let server = Server::new(lake, Mode::Beside(Box::new(athena), tables), settings);
+        server.err().expect("it is refused").to_string()
+    };
+    let why = refused("e", Dialect::Trino);
+    assert!(why.contains("Athena would read db.e"), "{why}");
+    let why = refused("events", Dialect::DuckDb);
+    assert!(why.contains("Trino's SQL"), "{why}");
+}
+
+/// The `wcol-server` command, ended with the test.
+struct Command(std::process::Child);
+
+impl Drop for Command {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `wcol-server --athena db` as a container on EKS has it, but that AWS is this process: the
+/// command, and its address.
+fn command(served: &Arc<common::Lake>, athena: &Arc<athena::Athena>) -> (Command, String) {
+    let s3 = common::serve(Arc::clone(served), "127.0.0.1:0").unwrap();
+    let aws = format!("http://{}", athena::serve(Arc::clone(athena)));
+    let token = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pod-token");
+    std::fs::write(&token, athena::POD_TOKEN).unwrap();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_wcol-server"))
+        .args(["--listen", "127.0.0.1:0"])
+        .env_clear()
+        .env("WCOL_ATHENA", "db")
+        .env("WCOL_MEMORY", "1000000000")
+        // The flag goes before it.
+        .env("WCOL_LISTEN", "nowhere")
+        .env("WCOL_CACHE", "")
+        .env("AWS_REGION", "eu-west-1")
+        .env("AWS_ENDPOINT_URL_S3", format!("http://{s3}"))
+        .env("AWS_ENDPOINT_URL_ATHENA", &aws)
+        .env("AWS_ENDPOINT_URL_GLUE", &aws)
+        .env("AWS_CONTAINER_CREDENTIALS_FULL_URI", format!("{aws}/keys"))
+        .env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", &token)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut command = Command(child);
+    let mut said = BufReader::new(command.0.stderr.take().unwrap()).lines();
+    let address = (said.by_ref().map(Result::unwrap))
+        .inspect(|line| println!("{line}"))
+        .find_map(|line| Some(format!("http://{}", line.strip_prefix("listening on ")?)))
+        .expect("it listens");
+    // Whoever stops reading ends a process that writes.
+    thread::spawn(move || {
+        said.map(Result::unwrap)
+            .for_each(|line| eprintln!("{line}"))
+    });
+    (command, address)
+}
+
+/// The first query of a table goes to Athena, and once Glue has said where the table is, the next
+/// ones run here; one that Lake Formation governs stays Athena's.
+#[test]
+fn the_command_learns_athenas_tables_with_a_containers_role() {
+    let served = Arc::new(warehouse());
+    let location = served.tables.lock().unwrap()["db/tables/events"].clone();
+    let described = |governed: bool| {
+        json!({
+            "IsRegisteredWithLakeFormation": governed,
+            "Parameters": { "table_type": "ICEBERG", "metadata_location": location },
+        })
+    };
+    let athena = Arc::new(athena::Athena::default());
+    athena.tables.lock().unwrap().extend([
+        ("events".to_owned(), described(false)),
+        ("salaries".to_owned(), described(true)),
+    ]);
+    let (_command, address) = command(&served, &athena);
+    let healthy = |address: &str| {
+        let asked = std::process::Command::new(env!("CARGO_BIN_EXE_wcol-server"))
+            .arg("--health")
+            .env("WCOL_LISTEN", address)
+            .output();
+        asked.unwrap().status.success()
+    };
+    assert!(healthy(address.strip_prefix("http://").unwrap()));
+    assert!(!healthy("127.0.0.1:1"));
+    // A query of a WITH is no table, and needs none of its name.
+    let sql =
+        r#"WITH big AS (SELECT id FROM "db"."Events" WHERE id > 397) SELECT COUNT(*) FROM big"#;
+    let theirs = |id: &str| id.len() < 36;
+    let first = begin(&address, sql, "0");
+    assert!(theirs(&first), "{first}");
+    let governed = begin(&address, "SELECT COUNT(*) FROM salaries", "governed");
+    assert!(theirs(&governed), "{governed}");
+    let began = Instant::now();
+    let ours = (1..)
+        .find_map(|n: u32| {
+            assert!(
+                began.elapsed() < Duration::from_secs(30),
+                "it was never learned"
+            );
+            thread::sleep(Duration::from_millis(500));
+            let id = begin(&address, sql, &n.to_string());
+            (!theirs(&id)).then_some(id)
+        })
+        .unwrap();
+    let (_, answer) = call(&address, "GetQueryResults", named(&ours));
+    assert_eq!(cells(&answer), [["_col0"], ["2"]]);
+    let written = served.written.lock().unwrap();
+    assert!(written.contains_key(&format!("s3://results/{ours}.csv")));
+    let governed = begin(&address, "SELECT COUNT(*) FROM salaries", "governed again");
+    assert!(theirs(&governed), "{governed}");
+    let status = ureq::get(&format!("{address}/status")).call().unwrap();
+    let status: Value = serde_json::from_reader(status.into_reader()).unwrap();
+    let why = status["tables"]["salaries"]["error"].as_str().unwrap();
+    assert!(why.contains("Lake Formation"), "{why}");
+}
+
+/// Its connections are opened once at the start, not again at the first refresh.
+#[test]
+fn opens_its_connections_once() {
+    let served = Arc::new(warehouse());
+    let address = start(&served, SETTINGS);
+    served.asked.lock().unwrap().clear();
+    // Many refreshes.
+    thread::sleep(SETTINGS.refresh * 20);
+    assert_eq!(ask(&address, COUNT).status, 200);
+    let asked = served.asked.lock().unwrap().len();
+    assert_eq!(asked, 0, "requests to S3 after the start");
+}

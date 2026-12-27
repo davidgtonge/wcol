@@ -16,7 +16,7 @@ use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedColumn;
 use wcol_exec::tasks::scan::held::HeldTable;
-use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
+use wcol_plan::plan::job::{check_table_names, Job, NamedObject, PlannerHints};
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::{ResultType, TableFile};
 
@@ -192,26 +192,6 @@ impl Tables {
         })
     }
 
-    /// Refuse files that were written to since they were opened. Each read of one that is
-    /// elsewhere has said so itself, in the same words.
-    fn check_unwritten(&self) -> WcolResult<()> {
-        self.files.iter().try_for_each(|open| match &open.from {
-            Place::Here {
-                path,
-                file,
-                version,
-            } => {
-                let now = file.metadata().and_then(|file| FileVersion::of(&file));
-                if now.is_ok_and(|now| now.same_bytes(version)) {
-                    return Ok(());
-                }
-                let why = "it changed while a query read it";
-                Err(WcolError::new(ErrorClass::Retryable, why).context(path.display()))
-            }
-            Place::Elsewhere { .. } | Place::Memory(_) => Ok(()),
-        })
-    }
-
     /// `why` a query of these failed, led by the name of the file it is about, if it is about one:
     /// the tables a job's steps wrote come after these, and have none.
     fn naming(&self, why: WcolError) -> WcolError {
@@ -250,6 +230,16 @@ impl Tables {
         }
     }
 
+    /// What planning reads of each file, table by table.
+    pub fn files(&self) -> impl Iterator<Item = &TableFile> {
+        self.files.iter().map(|open| &open.read)
+    }
+
+    /// The tables as a job names them.
+    pub fn named_objects(&self) -> impl Iterator<Item = NamedObject> + '_ {
+        self.named().into_iter().map(|table| table.source())
+    }
+
     fn named(&self) -> Vec<NativeTable<'_>> {
         let tables = self.tables.iter().map(|table| NativeTable {
             name: &table.name,
@@ -276,9 +266,7 @@ impl Query {
             max_nodes: self.limits.scans,
             batch_rows,
             job,
-            files: (self.tables.files.iter())
-                .map(|open| open.read.clone())
-                .collect(),
+            files: self.tables.files().cloned().collect(),
             iceberg: Vec::new(),
             append: None,
             min_bytes_per_node: None,
@@ -286,32 +274,22 @@ impl Query {
         }
     }
 
-    /// What `run` plans and gives of its files, which are given as sources nowhere else, on
-    /// `executor` until `stop` is set. A failure is led by the name of the file it is about. What
-    /// was read of a file that was written to since it was opened, answer or failure, is refused:
-    /// some of it may be the old file's and some the new one's.
+    /// What `run` plans and gives of its files, [`read`] on `executor` until `stop` is set. A
+    /// failure is led by the name of the file it is about.
     fn run<T>(
         &self,
         executor: Executor,
         stop: &AtomicBool,
         run: impl FnOnce(&Runner) -> WcolResult<T>,
     ) -> WcolResult<T> {
-        let sources: Vec<Source> = (self.tables.files.iter())
-            .map(|open| match &open.from {
-                Place::Here { file, .. } => Source::File(file),
-                Place::Elsewhere { file, .. } => Source::Remote(&**file),
-                Place::Memory(table) => Source::Held(table),
+        let ran = read(&[&self.tables], |sources| {
+            run(&Runner {
+                memory: self.limits.memory,
+                stop,
+                ..Runner::new(sources, executor)
             })
-            .collect();
-        let ran = run(&Runner {
-            sources: &sources,
-            executor,
-            memory: self.limits.memory,
-            stop,
         });
-        self.tables
-            .check_unwritten()
-            .and(ran.map_err(|why| self.tables.naming(why)))
+        ran.map_err(|why| self.tables.naming(why))
     }
 
     /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them).
@@ -349,7 +327,46 @@ impl Query {
     }
 }
 
+/// What `read` makes of the files of `tables`, which are given as sources here alone, one after
+/// another. What was made of a file that was written to since it was opened, answer or failure, is
+/// refused, as some of it may be the old file's and some the new one's: the error is of that source.
+/// Each read of one that is elsewhere has said so itself, in the same words.
+pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Source]) -> WcolResult<T>) -> WcolResult<T> {
+    let files = || tables.iter().flat_map(|tables| &tables.files);
+    let sources: Vec<Source> = files().map(OpenFile::source).collect();
+    let made = read(&sources);
+    for (at, open) in files().enumerate() {
+        if open.is_written_to() {
+            let why = WcolError::new(ErrorClass::Retryable, "it changed while a query read it");
+            return Err(match u16::try_from(at) {
+                Ok(at) => why.of_source(at),
+                Err(_) => why,
+            });
+        }
+    }
+    made
+}
+
 impl OpenFile {
+    fn source(&self) -> Source<'_> {
+        match &self.from {
+            Place::Here { file, .. } => Source::File(file),
+            Place::Elsewhere { file, .. } => Source::Remote(&**file),
+            Place::Memory(table) => Source::Held(table),
+        }
+    }
+
+    /// Whether it was written to since it was opened, as far as this machine knows.
+    fn is_written_to(&self) -> bool {
+        match &self.from {
+            Place::Here { file, version, .. } => {
+                let now = file.metadata().and_then(|file| FileVersion::of(&file));
+                !now.is_ok_and(|now| now.same_bytes(version))
+            }
+            Place::Elsewhere { .. } | Place::Memory(_) => false,
+        }
+    }
+
     pub fn here(ToOpen { path, uncut }: ToOpen<'_>) -> WcolResult<Self> {
         if is_elsewhere(path) {
             // Without its name, as a URL's query may be a signature.

@@ -137,6 +137,7 @@ impl<'a> Parser<'a> {
 
     /// What begins with a name: a literal of the type it names, a cast, a call, or a column.
     fn parse_named(&mut self) -> PResult<Expr<'a>> {
+        let start = self.cur.start;
         let id = self.parse_ident()?;
         if id.0.eq_ignore_ascii_case("interval")
             && matches!(self.cur.kind, TokKind::Str | TokKind::Int)
@@ -170,9 +171,18 @@ impl<'a> Parser<'a> {
             if self.eat(TokKind::Star)? {
                 return Ok(Expr::StarOf(id));
             }
+            let (mut within, mut table) = (Vec::new(), (start, id));
+            let mut column = self.parse_part()?;
+            while self.eat(TokKind::Dot)? {
+                let next = self.parse_part()?;
+                within.push(std::mem::replace(
+                    &mut table,
+                    std::mem::replace(&mut column, next),
+                ));
+            }
             Ok(Expr::Qualified {
-                table: id,
-                column: self.parse_ident()?,
+                table: self.table_in(&within, table),
+                column: column.1,
             })
         } else {
             Ok(Expr::Ident(id))

@@ -3,7 +3,7 @@
 
 use super::index::{slot_count, Index, EMPTY};
 use super::keys::{Keys, Store};
-use super::{GroupTable, Part};
+use super::{Find, GroupTable, Part};
 use crate::arena::Arena;
 use crate::pack::Packing;
 use crate::{ConfigError, Invalid};
@@ -304,14 +304,16 @@ pub(crate) fn memory(t: &GroupTable, key_fixed: usize) -> TableMemory {
     }
 }
 
-/// Drop every group, keeping the buffers. Arena bytes stay but are unreachable.
-pub(crate) fn clear(t: &mut GroupTable) {
+/// Drop every group, keeping the buffers, for the groups to come to be found as `find` says.
+/// Arena bytes stay but are unreachable.
+pub(crate) fn clear(t: &mut GroupTable, find: Find) {
     note_fullest(t);
     t.index.tags.fill(EMPTY);
     t.sketches.clear();
     t.keys.truncate(0);
     t.states.truncate(0);
     t.len = 0;
+    t.find = find;
 }
 
 /// Free every buffer of an empty table, and return the bytes it held, as [`bytes_for`] counts

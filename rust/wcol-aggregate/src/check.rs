@@ -72,7 +72,6 @@ pub(crate) fn after(r: &Reducer, before: Before) {
         }
         Phase::Closing(_) | Phase::Finished => {
             assert!(c.resident.table.is_empty(), "groups left unsent");
-            assert!(c.folded.key_len.is_none(), "a folded group left unsent");
             let read = c.owed == Some(0) || !spill::unread(&c.spills);
             assert!(read, "partitions left unread");
             let sends = matches!(r.phase, Phase::Closing(Last::PassedRows));

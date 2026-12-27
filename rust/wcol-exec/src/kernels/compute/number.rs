@@ -193,6 +193,9 @@ impl Number {
                 let kernel = Kernel::Floats(FloatOp::Round(places), Buffers::one(batch_rows));
                 (column, None, kernel)
             }
+            ColumnExpr::Day { column, unit } => {
+                (column, None, part(IntOp::Day(Ticks::Of(unit).per_day())))
+            }
             ColumnExpr::DatePart {
                 column,
                 field,
@@ -449,14 +452,13 @@ impl Kernel {
                 Self::Floats(FloatOp::Cast, Buffers::one(batch_rows))
             }
             (CastTo::Int32, true) => floats(FloatToInt::Cast(Fit::Int32)),
-            (CastTo::Int64 | CastTo::Date(_), true) => floats(FloatToInt::Cast(Fit::Int64)),
+            (CastTo::Int64, true) => floats(FloatToInt::Cast(Fit::Int64)),
             (CastTo::TryInt32, true) => floats(FloatToInt::TryCast(Fit::Int32)),
             (CastTo::TryInt64, true) => floats(FloatToInt::TryCast(Fit::Int64)),
             (CastTo::Int32, false) => ints(IntOp::Cast(Fit::Int32)),
             (CastTo::Int64, false) => ints(IntOp::Cast(Fit::Int64)),
             (CastTo::TryInt32, false) => ints(IntOp::TryCast(Fit::Int32)),
             (CastTo::TryInt64, false) => ints(IntOp::TryCast(Fit::Int64)),
-            (CastTo::Date(unit), false) => ints(IntOp::Day(Ticks::Of(unit).per_day())),
         }
     }
 }

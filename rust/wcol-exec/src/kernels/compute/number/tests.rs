@@ -430,10 +430,7 @@ fn dates_and_times_give_their_fields_and_starts() {
         };
     }
     let day = |column, ticks| match ticks {
-        Ticks::Of(unit) => ColumnExpr::Cast {
-            column,
-            to: CastTo::Date(unit),
-        },
+        Ticks::Of(unit) => ColumnExpr::Day { column, unit },
         Ticks::Days => unreachable!("a DATE is its own"),
     };
     let time = of(0, seconds);

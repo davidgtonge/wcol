@@ -314,10 +314,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 unit,
                 utc: matches!(self.print(column), Print::Timestamp { utc: true, .. }),
             },
-            Some(ColumnExpr::Cast {
-                to: CastTo::Date(_),
-                ..
-            }) => Print::Date,
+            Some(ColumnExpr::Day { .. }) => Print::Date,
             Some(ColumnExpr::Case {
                 branches,
                 otherwise,

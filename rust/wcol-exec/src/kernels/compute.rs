@@ -289,6 +289,7 @@ impl Kind {
             | ColumnExpr::Math { .. }
             | ColumnExpr::Round { .. }
             | ColumnExpr::Compare { .. }
+            | ColumnExpr::Day { .. }
             | ColumnExpr::DatePart { .. }
             | ColumnExpr::DateTrunc { .. }
             | ColumnExpr::DateSub { .. }
@@ -342,6 +343,7 @@ fn boxed_bytes(expr: &ColumnExpr) -> usize {
         ColumnExpr::Arith { .. }
         | ColumnExpr::Math { .. }
         | ColumnExpr::Round { .. }
+        | ColumnExpr::Day { .. }
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }
         | ColumnExpr::DateSub { .. }
@@ -466,6 +468,7 @@ impl Computing {
                 | ColumnExpr::Math { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
+                | ColumnExpr::Day { .. }
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
                 | ColumnExpr::DateSub { .. }

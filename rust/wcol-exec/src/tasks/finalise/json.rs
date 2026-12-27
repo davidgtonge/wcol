@@ -1,6 +1,6 @@
 //! Client JSON: the finaliser's other output, beside Parquet (`tail.rs`). The coordinator
-//! build alone links it. A root on the coordinator's slot writes it as its sink, as its rows
-//! arrive ([`JsonSink`]). A root on a node sends row frames instead, and the coordinator prints
+//! build and the native host link it. There a root writes it as its sink, as its rows arrive
+//! ([`JsonSink`]). A root on a Workers node sends row frames instead, and the coordinator prints
 //! them through the same writer ([`rows_json`]), decoding them as every row-frame reader does
 //! ([`RowBatchWcsIngress`]). The planner names the columns and says how each prints
 //! ([`ResultColumn`]); the graph has already sorted and limited the rows.

@@ -146,13 +146,13 @@ fn needs_iceberg(request: &JobRequest) -> bool {
 /// ([`Stage::Step`]) gave in the order they ran: root rows, or a table's footers. Planned again
 /// from the job alone, as each was: a new attempt runs every step again.
 pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
-    json_at_root(plan_graph(host, steps)?)
+    json_at_root(plan_graph(host, steps)?, host.job.hints.host)
 }
 
 /// `plan`, a JSON job's last graph made to write the client JSON where its root can.
-fn json_at_root(mut plan: JobPlan) -> WcolResult<JobPlan> {
+fn json_at_root(mut plan: JobPlan, host: Host) -> WcolResult<JobPlan> {
     if let JobPlan::Json(Stage::Last, graph) = &mut plan {
-        write_json_at_root(&mut graph.exec, &graph.columns, graph.row_cap)?;
+        write_json_at_root(&mut graph.exec, &graph.columns, graph.row_cap, host)?;
     }
     Ok(plan)
 }

@@ -2,17 +2,13 @@
 //! to the host.
 
 use super::blocks::{keep, place, Place};
-use super::{room, Form, Spills, Writing, PARTS};
+use super::{room, Form, Spills, Writing};
 use crate::agg;
+use crate::partitions;
 use crate::run::{self, Segment};
 use crate::state::{Resident, Setup, Spill, SpillScratch, SpillWait};
 use crate::table::GroupTable;
 use crate::Error;
-
-/// The partition of the group at `written` in the resident groups' order.
-fn partition_at(bounds: &[usize; PARTS + 1], written: usize) -> usize {
-    bounds.partition_point(|&start| start <= written) - 1
-}
 
 /// Keep blocks of `spill` in memory until its next step is the host's, and say what: to write a
 /// block, to grant room to keep one, or to seal the run once all are written. None when the host
@@ -65,8 +61,9 @@ fn put_block(
         widths,
     };
     let (run, written) = (spill.run, spill.written);
-    let p = partition_at(&segments.bounds, written);
-    let at = match written == segments.bounds[p] {
+    let p = partitions::at(&segments.ends, written) as usize;
+    let of_p = partitions::run(&segments.ends, p);
+    let at = match written == of_p.start {
         true => {
             segments.starts[p] = run.bytes;
             let previous = spills.partitions[spill.target.first() + p].newest;
@@ -74,7 +71,7 @@ fn put_block(
         }
         false => 0,
     };
-    let left = &order[written..segments.bounds[p + 1]];
+    let left = &order[written..of_p.end];
     let room = room(&setup.config);
     let groups = first(form, &resident.table, left, room, &mut scratch.row);
     // A block holds a longest group, so every write takes at least one.

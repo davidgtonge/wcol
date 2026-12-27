@@ -37,48 +37,65 @@ use wcol_host::file_at::{storage_failed, write_next};
 pub const BATCH_ROWS: u32 = 8192;
 
 /// Where an export goes: a name that nothing has yet.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     File(PathBuf),
-    Folder(PathBuf),
+    Folder {
+        path: PathBuf,
+        /// The result's columns its files are split by, each value in a folder of its own.
+        partition_by: Vec<String>,
+        /// The bytes its files are planned to have. Without it every scan writes one.
+        file_bytes: Option<NonZeroU64>,
+    },
 }
 
 impl Target {
+    /// A folder of a file for each scan, or other task that writes.
+    pub fn folder(path: PathBuf) -> Self {
+        Self::Folder {
+            path,
+            partition_by: Vec::new(),
+            file_bytes: None,
+        }
+    }
+
     /// What `name` asks for: a folder if it ends in a separator, else one file.
     pub fn named(name: PathBuf) -> Self {
         let end = name.as_os_str().as_encoded_bytes().last();
         match end.is_some_and(|&end| end == b'/' || char::from(end) == MAIN_SEPARATOR) {
-            true => Self::Folder(name),
+            true => Self::folder(name),
             false => Self::File(name),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::File(path) | Self::Folder { path, .. } => path,
         }
     }
 }
 
-/// The rows a row group has at most without `target_row_group_rows`: as DuckDB's, which reads a
-/// file a row group to a thread.
+/// The rows a row group has at most unless its export says: as DuckDB's, which reads a file a row
+/// group to a thread.
 const ROW_GROUP_ROWS: u32 = 122_880;
 
-/// The options of a job's `parquet` output, by its names for them.
-#[derive(Clone, Debug, Default)]
-pub struct Options {
-    pub partition_by: Vec<String>,
-    /// The bytes a folder's files are planned to have. Without it every scan writes one.
-    pub target_file_bytes: Option<NonZeroU64>,
-    pub target_row_group_rows: Option<NonZeroU32>,
-}
-
-/// The job that exports `sql` over `tables` to `target`: as [`json_job`](crate::native_job::json_job)
-/// asks for one that answers in JSON.
+/// The job that exports `sql` over `tables` to `target`, in row groups of at most `row_group_rows`,
+/// or as large as DuckDB's: as [`json_job`](crate::native_job::json_job) asks for one that answers
+/// in JSON.
 pub fn parquet_job(
     tables: &[NativeTable<'_>],
     sql: &str,
     target: &Target,
-    options: &Options,
+    row_group_rows: Option<NonZeroU32>,
     hints: PlannerHints,
 ) -> Job {
-    let layout = match target {
-        Target::File(_) => OutputLayout::SingleFile,
-        Target::Folder(_) => OutputLayout::Partitioned,
+    let (layout, partition_by, file_bytes) = match target {
+        Target::File(_) => (OutputLayout::SingleFile, Vec::new(), None),
+        Target::Folder {
+            partition_by,
+            file_bytes,
+            ..
+        } => (OutputLayout::Partitioned, partition_by.clone(), *file_bytes),
     };
     Job {
         request: JobRequest::Parquet {
@@ -86,12 +103,11 @@ pub fn parquet_job(
             sources: tables.iter().map(NativeTable::source).collect(),
             sql: Some(sql.into()),
             to: ExportTo::Host,
-            partition_by: options.partition_by.clone(),
+            partition_by,
             layout: Some(layout),
             // The planner takes as many scans as files of this size need. One byte needs them all.
-            target_file_bytes: options.target_file_bytes.map_or(1, NonZeroU64::get),
-            target_row_group_rows: (options.target_row_group_rows)
-                .map_or(ROW_GROUP_ROWS, NonZeroU32::get),
+            target_file_bytes: file_bytes.map_or(1, NonZeroU64::get),
+            target_row_group_rows: row_group_rows.map_or(ROW_GROUP_ROWS, NonZeroU32::get),
         },
         dialect: Dialect::default(),
         hints,
@@ -181,7 +197,7 @@ impl Unfinished {
         if matches!(*work, Work::Ending) {
             return Err(ending());
         }
-        let (Target::File(to) | Target::Folder(to)) = &target;
+        let to = target.path();
         let bad = |why: &str| bad(to, why);
         let name = to.file_name().ok_or_else(|| bad("names no file"))?;
         if let Some(why) = taken(to) {
@@ -242,12 +258,12 @@ impl Unfinished {
                 .inspect(|()| remove(&self.folder)),
             // A rename replaces an empty folder, and on Windows a file: std has none that never
             // does. So the name is looked for first, which leaves the instant between.
-            Target::Folder(to) => match taken(to) {
+            Target::Folder { path: to, .. } => match taken(to) {
                 Some(_) => Err(ErrorKind::AlreadyExists.into()),
                 None => fs::rename(&self.folder, to),
             },
         };
-        let (Target::File(to) | Target::Folder(to)) = &self.target;
+        let to = self.target.path();
         // The system has many errors for a name taken: what counts is whether it is.
         named.map_err(|err| taken(to).unwrap_or_else(|| storage_failed(to.display(), err)))?;
         *work = Work::Done;
@@ -311,11 +327,12 @@ enum Out {
 }
 
 impl Out {
-    /// Its one file.
+    /// Its one file. The plan of an export to one file ([`Target::File`]) has nothing to split its
+    /// rows by, so a split here is a fault of ours.
     fn whole(self) -> WcolResult<File> {
         match self {
             Self::File(file) => Ok(file),
-            Self::Split(_) => Err("partitionBy writes a folder of files, not one".into()),
+            Self::Split(_) => Err("an export to one file that is split".into()),
         }
     }
 }
@@ -443,7 +460,7 @@ pub(crate) fn write_export(
             Written::file(file)?
         }
         // Each file is closed once counted: Windows renames no folder that has one open.
-        Target::Folder(_) => outs
+        Target::Folder { .. } => outs
             .map(|out| match out {
                 Out::File(file) => Written::file(&file),
                 Out::Split(files) => files.written(),

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use wcol_data::catalog::PhysicalType;
 use wcol_predicate::integer::IntPred;
-use wcol_predicate::{CmpOp, ColumnMeta, CompiledPredicate, Literal, Predicate, TextPred};
+use wcol_predicate::{CmpOp, CompiledPredicate, Literal, Predicate, TextPred};
 
 use crate::encoding::{Encoding, Physical};
 
@@ -116,8 +116,8 @@ pub struct FusionPlan {
 }
 
 /// Split `specs` into those this scanner evaluates and those it leaves to the caller.
-/// `columns` is planned-column metadata; each spec's `column` is a planned index.
-pub fn plan_fusion(specs: &[Predicate], columns: &[ColumnMeta]) -> FusionPlan {
+/// `columns` is the planned columns' types; each spec's `column` is a planned index.
+pub fn plan_fusion(specs: &[Predicate], columns: &[PhysicalType]) -> FusionPlan {
     let mut accepted = Vec::new();
     let mut residual = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
@@ -130,7 +130,7 @@ pub fn plan_fusion(specs: &[Predicate], columns: &[ColumnMeta]) -> FusionPlan {
     FusionPlan { accepted, residual }
 }
 
-fn fusable(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
+fn fusable(spec: &Predicate, columns: &[PhysicalType]) -> bool {
     evaluates(spec, columns)
         && wcol_predicate::compile(std::slice::from_ref(spec), columns).is_some()
 }
@@ -138,14 +138,14 @@ fn fusable(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
 /// Whether the scanner evaluates `spec` on every page of its column, whatever the encoding.
 /// An integer `IN` takes the paths `<>` does: a dictionary page's acceptance, or another
 /// page's decoded values.
-pub(crate) fn evaluates(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
+pub(crate) fn evaluates(spec: &Predicate, columns: &[PhysicalType]) -> bool {
     let column = spec
         .column()
         .and_then(|column| columns.get(column as usize));
-    let Some(meta) = column else {
+    let Some(physical) = column else {
         return false;
     };
-    match meta.physical {
+    match physical {
         PhysicalType::Int32 | PhysicalType::Int64 => matches!(
             spec,
             Predicate::Compare {

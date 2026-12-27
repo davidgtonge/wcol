@@ -14,7 +14,7 @@ use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
-use crate::export::{Options, Target};
+use crate::export::Target;
 use crate::open_file::{check_written_here, is_elsewhere};
 use crate::query::Table;
 use wcol_host::usable_memory::{budget_of, usable_memory};
@@ -39,7 +39,13 @@ pub(super) struct Args {
     pub sql: String,
     pub settings: Settings,
     /// Where the answer goes as Parquet; none prints it as JSON.
-    pub output: Option<(Target, Options)>,
+    pub output: Option<Output>,
+}
+
+/// What `--output` and the options that go with it ask for.
+pub(super) struct Output {
+    pub target: Target,
+    pub row_group_rows: Option<NonZeroU32>,
 }
 
 /// How a query runs, whatever it is.
@@ -78,8 +84,16 @@ struct Given {
     table: Option<String>,
     types: BTreeMap<String, Logical>,
     settings: Settings,
-    output: Option<OsString>,
-    options: Options,
+    output: GivenOutput,
+}
+
+/// What they say of the answer's files.
+#[derive(Default, PartialEq, Eq)]
+struct GivenOutput {
+    name: Option<OsString>,
+    partition_by: Vec<String>,
+    file_bytes: Option<NonZeroU64>,
+    row_group_rows: Option<NonZeroU32>,
 }
 
 /// The threads a query's tasks run on.
@@ -162,7 +176,7 @@ pub(super) fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Args, S
 
 fn given(mut args: impl Iterator<Item = OsString>) -> Result<Given, String> {
     let mut given = Given::default();
-    let (settings, options) = (&mut given.settings, &mut given.options);
+    let (settings, output) = (&mut given.settings, &mut given.output);
     while let Some(arg) = args.next() {
         let flag = arg.to_str().unwrap_or_default();
         match flag {
@@ -187,17 +201,17 @@ fn given(mut args: impl Iterator<Item = OsString>) -> Result<Given, String> {
                 given.types = parse_types(&text(args.next().ok_or("--types needs a list")?)?)?;
             }
             "--output" => {
-                given.output = Some(args.next().ok_or("--output needs a file or folder")?);
+                output.name = Some(args.next().ok_or("--output needs a file or folder")?);
             }
             "--partition-by" => {
                 let list = text(args.next().ok_or("--partition-by needs a list")?)?;
-                options.partition_by = list.split(',').map(str::to_string).collect();
+                output.partition_by = list.split(',').map(str::to_string).collect();
             }
             "--target-file-bytes" => {
-                options.target_file_bytes = Some(number(args.next(), flag)?);
+                output.file_bytes = Some(number(args.next(), flag)?);
             }
             "--target-row-group-rows" => {
-                options.target_row_group_rows = Some(number(args.next(), flag)?);
+                output.row_group_rows = Some(number(args.next(), flag)?);
             }
             "--help" | "-h" | "--version" => return Err(USAGE.into()),
             _ => match unknown_option(&arg) {
@@ -248,7 +262,7 @@ fn checked(given: Given) -> Result<Args, String> {
         tables,
         sql,
         settings: given.settings,
-        output: parse_output(given.output, given.options)?,
+        output: parse_output(given.output)?,
     })
 }
 
@@ -329,31 +343,33 @@ pub fn parse_source(source: &OsStr) -> Result<(String, Vec<PathBuf>), String> {
 
 /// Where `--output` sends the answer: a folder if its name ends in a separator or its files are
 /// split by `--partition-by`, else one file.
-fn parse_output(
-    output: Option<OsString>,
-    options: Options,
-) -> Result<Option<(Target, Options)>, String> {
-    let Some(name) = output else {
-        return match options {
-            Options {
-                target_file_bytes: None,
-                target_row_group_rows: None,
-                partition_by,
-            } if partition_by.is_empty() => Ok(None),
-            _ => Err("--partition-by and the --target options are --output's".into()),
+fn parse_output(given: GivenOutput) -> Result<Option<Output>, String> {
+    let Some(name) = given.name else {
+        return match given == GivenOutput::default() {
+            true => Ok(None),
+            false => Err("--partition-by and the --target options are --output's".into()),
         };
     };
     check_written_here(Path::new(&name)).map_err(|why| format!("--output: {why}"))?;
     let target = match Target::named(name.into()) {
-        Target::File(name) if !options.partition_by.is_empty() => Target::Folder(name),
-        Target::File(_) if options.target_file_bytes.is_some() => {
-            return Err(
-                "--target-file-bytes is for a folder of files: end --output's name in /".into(),
-            );
-        }
-        target => target,
+        Target::File(path) if given.partition_by.is_empty() => match given.file_bytes {
+            None => Target::File(path),
+            Some(_) => {
+                return Err(
+                    "--target-file-bytes is for a folder of files: end --output's name in /".into(),
+                )
+            }
+        },
+        Target::File(path) | Target::Folder { path, .. } => Target::Folder {
+            path,
+            partition_by: given.partition_by,
+            file_bytes: given.file_bytes,
+        },
     };
-    Ok(Some((target, options)))
+    Ok(Some(Output {
+        target,
+        row_group_rows: given.row_group_rows,
+    }))
 }
 
 /// `EventDate=DATE,EventTime=TIMESTAMP_S` as a source's `types`.
@@ -444,6 +460,38 @@ mod tests {
             let why = parse_args(args.into_iter()).err().unwrap();
             let expected = "--output: answers are written to this machine only, not to S3 or a URL";
             assert_eq!(why, expected);
+        }
+    }
+
+    #[test]
+    fn a_folder_is_named_so_or_is_split_and_only_it_has_files_of_a_size() {
+        let parse = |more: &[&str]| {
+            let args = [&["a.parquet", "SELECT 1"], more].concat();
+            let args = parse_args(args.into_iter().map(OsString::from))?;
+            Ok::<_, String>(args.output.map(|output| output.target))
+        };
+        let folder = |path: &str, by: &[&str], bytes| Target::Folder {
+            path: path.into(),
+            partition_by: by.iter().map(|&column| column.into()).collect(),
+            file_bytes: NonZeroU64::new(bytes),
+        };
+        let (by, bytes) = (["--partition-by", "a,b"], ["--target-file-bytes", "9"]);
+        let to = |name, more: &[&str]| parse(&[&["--output", name], more].concat());
+        assert_eq!(to("x", &[]), Ok(Some(Target::File("x".into()))));
+        assert_eq!(to("x/", &[]), Ok(Some(folder("x/", &[], 0))));
+        assert_eq!(to("x/", &bytes), Ok(Some(folder("x/", &[], 9))));
+        for name in ["x", "x/"] {
+            assert_eq!(to(name, &by), Ok(Some(folder(name, &["a", "b"], 0))));
+            let both = to(name, &[by, bytes].concat());
+            assert_eq!(both, Ok(Some(folder(name, &["a", "b"], 9))));
+        }
+        let why = "--target-file-bytes is for a folder of files: end --output's name in /";
+        assert_eq!(to("x", &bytes), Err(why.into()));
+
+        assert_eq!(parse(&[]), Ok(None));
+        let why = "--partition-by and the --target options are --output's";
+        for alone in [by, bytes, ["--target-row-group-rows", "9"]] {
+            assert_eq!(parse(&alone), Err(why.into()));
         }
     }
 

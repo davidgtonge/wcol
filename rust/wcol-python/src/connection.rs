@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use wcol::export::{Options, Progress, Target, Unfinished, Written};
+use wcol::export::{Progress, Target, Unfinished, Written};
 use wcol::package::{self, part_of_memory, Named, CLOSED, PANICKED};
 use wcol::query::{check_written_here, Query};
 use wcol::{Executor, Threads};
@@ -68,7 +68,7 @@ impl Connection {
         let exported = self.run(py, sql, &stop, |query, threads| {
             let begin = |target| Unfinished::begin(target, &Progress::default());
             let on = Executor::Threads(threads);
-            Ok(query.export(Target::named(to), &Options::default(), on, &stop, begin)?)
+            Ok(query.export(Target::named(to), None, on, &stop, begin)?)
         })?;
         let Written { rows, bytes, files } = exported.written;
         Ok((rows, bytes, files))

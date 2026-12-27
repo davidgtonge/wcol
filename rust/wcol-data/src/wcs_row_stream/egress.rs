@@ -19,13 +19,7 @@ use crate::{DictEntries, OwnedWcolBatch, WcolBatch, WcolColumn};
 
 /// Work that has not been written yet, in frame order.
 enum Staged {
-    Dictionary {
-        of: ScopedColumn,
-        dictionary: DictEntries,
-        next_entry: usize,
-        /// Index of `dictionary`'s first entry on the wire: non-zero for a sparse chunk.
-        base: usize,
-    },
+    Dictionary(StagedDictionary),
     Rows {
         rows: StreamRows,
         next_row: usize,
@@ -37,6 +31,16 @@ enum Staged {
         at: usize,
     },
     End,
+}
+
+/// A column's dictionary entries to write into frames.
+struct StagedDictionary {
+    of: ScopedColumn,
+    dictionary: DictEntries,
+    /// The first of `dictionary` still to write: the receiver has those before it.
+    next_entry: usize,
+    /// Index of `dictionary`'s first entry on the wire: non-zero for a sparse chunk.
+    base: usize,
 }
 
 /// Rows to write into frames, and nothing else: their dictionary ids are the ones their stream
@@ -188,16 +192,11 @@ impl RowBatchWcsEgress {
             self.dictionaries.clear();
         }
         let (staged, payload) = (&mut self.staged, self.payload);
-        let stage = |column, dictionary, next_entry, base| -> WcolResult<()> {
-            let of = ScopedColumn { scope, column };
+        let stage = |to_send: StagedDictionary| -> WcolResult<()> {
             // Fail before queueing if the next entry cannot fit in one frame.
-            dictionary_chunk(of, &dictionary, next_entry, payload)?;
-            staged.push_back(Staged::Dictionary {
-                of,
-                dictionary,
-                next_entry,
-                base,
-            });
+            let next_entry = to_send.next_entry;
+            dictionary_chunk(to_send.of, &to_send.dictionary, next_entry, payload)?;
+            staged.push_back(Staged::Dictionary(to_send));
             Ok(())
         };
         let rows = match &mut self.dictionaries {
@@ -252,12 +251,12 @@ impl RowBatchWcsEgress {
                         end: at + header.whole(),
                     }
                 }
-                Staged::Dictionary {
+                Staged::Dictionary(StagedDictionary {
                     of,
                     dictionary,
                     next_entry,
                     ..
-                } => {
+                }) => {
                     let chunk = dictionary_chunk(*of, dictionary, *next_entry, self.payload)?;
                     Next {
                         payload: chunk.bytes,
@@ -285,12 +284,12 @@ impl RowBatchWcsEgress {
                 *at = next.end;
                 (passed.frame_type, passed.partition, next.end == wire.len())
             }
-            Some(Staged::Dictionary {
+            Some(Staged::Dictionary(StagedDictionary {
                 of,
                 dictionary,
                 next_entry,
                 base,
-            }) => {
+            })) => {
                 write_dictionary_chunk(*of, dictionary, *next_entry..next.end, *base, payload)?;
                 *next_entry = next.end;
                 let done = next.end == dictionary.as_entries().len();
@@ -349,8 +348,9 @@ fn send_whole(
     columns: &mut HashMap<u32, Sent>,
     mut batch: OwnedWcolBatch,
     views: &mut Vec<WcolColumn<'static>>,
-    mut stage: impl FnMut(u32, DictEntries, usize, usize) -> WcolResult<()>,
+    mut stage: impl FnMut(StagedDictionary) -> WcolResult<()>,
 ) -> WcolResult<StreamRows> {
+    let scope = batch.dict_scope();
     let mut plain = Vec::new();
     let mut held = mem::take(views);
     let view = batch.view_with(&mut held);
@@ -374,7 +374,12 @@ fn send_whole(
             Sent::PlainRows(_) => 0,
             Sent::Entries(entries) => *entries,
         };
-        stage(column, dictionary.keep(), next_entry, 0)?;
+        stage(StagedDictionary {
+            of: ScopedColumn { scope, column },
+            dictionary: dictionary.keep(),
+            next_entry,
+            base: 0,
+        })?;
         *sent = Sent::Entries(count);
     }
     *views = emptied_views(held);
@@ -389,8 +394,9 @@ fn send_whole(
 fn send_referenced(
     columns: &mut HashMap<u32, HashMap<u32, u32>>,
     mut batch: OwnedWcolBatch,
-    mut stage: impl FnMut(u32, DictEntries, usize, usize) -> WcolResult<()>,
+    mut stage: impl FnMut(StagedDictionary) -> WcolResult<()>,
 ) -> WcolResult<StreamRows> {
+    let scope = batch.dict_scope();
     batch.remap_dict_ids(|column, ids, nulls, dictionary| {
         // The receiver decodes ids against the column's dictionary, so its first rows of the
         // scope bring one, even with no entries.
@@ -409,7 +415,12 @@ fn send_referenced(
             };
         }
         match first || !added.is_empty() {
-            true => stage(column, dictionary.as_entries().subset(&added)?, 0, base),
+            true => stage(StagedDictionary {
+                of: ScopedColumn { scope, column },
+                dictionary: dictionary.as_entries().subset(&added)?,
+                next_entry: 0,
+                base,
+            }),
             false => Ok(()),
         }
     })?;

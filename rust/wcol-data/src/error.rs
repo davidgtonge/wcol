@@ -103,6 +103,8 @@ impl WcolError {
     }
 }
 
+/// A bare message is a [`ErrorClass::Bug`] on purpose, as is a `String`: whoever means another
+/// class has to say it ([`WcolError::new`]).
 impl From<&'static str> for WcolError {
     fn from(value: &'static str) -> Self {
         Self::new(ErrorClass::Bug, value)

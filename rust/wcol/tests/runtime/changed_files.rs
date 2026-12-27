@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use wcol::export::{Options, Progress, Target, Unfinished};
+use wcol::export::{Progress, Target, Unfinished};
 use wcol::query::{Batch, Limits, Query, Table, Tables};
 use wcol::{ErrorClass, Executor, Order, Threads, WcolError, WcolResult};
 
@@ -29,7 +29,7 @@ const WAYS: [(&str, Way); 5] = [
         export(query, Target::File(folder.join("out.parquet")))
     }),
     ("export to a folder", |query, folder| {
-        export(query, Target::Folder(folder.join("out")))
+        export(query, Target::folder(folder.join("out")))
     }),
 ];
 
@@ -46,7 +46,7 @@ fn threads() -> Threads {
 fn export(query: &Query, target: Target) -> WcolResult<()> {
     let begin = |target| Unfinished::begin(target, &Progress::default());
     let never = AtomicBool::new(false);
-    let ran = query.export(target, &Options::default(), threads().into(), &never, begin);
+    let ran = query.export(target, None, threads().into(), &never, begin);
     ran.map(drop)
 }
 

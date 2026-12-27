@@ -29,9 +29,7 @@ use jobs::{
     fixture_path, hits_subset_path, json_rows, same_answer, staged_answer, staged_tables_answer,
     table_answer, thread_counts, FileRun,
 };
-use wcol::export::{
-    parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Written,
-};
+use wcol::export::{parquet_job, run_export, Exported, Progress, Target, Unfinished, Written};
 use wcol::native_job::{footer, plan, table_file, NativeTable, Runner};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -93,17 +91,26 @@ fn files(path: &Path) -> Vec<PathBuf> {
     entries.flat_map(|entry| files(&entry)).collect()
 }
 
+/// The folder `path`, of files split by the values of `column`.
+fn split_by(column: &str, path: PathBuf) -> Target {
+    Target::Folder {
+        path,
+        partition_by: vec![column.into()],
+        file_bytes: None,
+    }
+}
+
 /// The request to export `sql` over the file `source`, as table `t`, by at most three scans.
 fn export_request(
     source: &Path,
     file: &File,
     sql: &str,
     target: &Target,
-    options: &Options,
+    row_group_rows: Option<NonZeroU32>,
     budget: u64,
 ) -> WcolResult<PlanRequest> {
     let hints = PlannerHints::native(Some(budget));
-    let job = parquet_job(&[NativeTable::one("t")], sql, target, options, hints);
+    let job = parquet_job(&[NativeTable::one("t")], sql, target, row_group_rows, hints);
     Ok(PlanRequest {
         max_nodes: 3,
         batch_rows: 1024,
@@ -122,12 +129,12 @@ fn export(
     source: &Path,
     sql: &str,
     target: Target,
-    options: &Options,
+    row_group_rows: Option<NonZeroU32>,
     executor: Executor,
     budget: u64,
 ) -> WcolResult<Exported> {
     let file = File::open(source).unwrap();
-    let request = export_request(source, &file, sql, &target, options, budget)?;
+    let request = export_request(source, &file, sql, &target, row_group_rows, budget)?;
     let job = plan(&request)?;
     let to = Unfinished::begin(target, &Progress::default())?;
     let sources = [Source::File(&file)];

@@ -16,23 +16,15 @@ fn a_name_taken_is_refused() {
     fs::copy(fixture_path(RANGES), &source).unwrap();
     let before = fs::read(&source).unwrap();
     let refused = |target: Target| {
-        let options = Options::default();
-        let exported = export(
-            &source,
-            "SELECT * FROM t",
-            target,
-            &options,
-            threads(),
-            BUDGET,
-        );
+        let exported = export(&source, "SELECT * FROM t", target, None, threads(), BUDGET);
         exported.unwrap_err().to_string()
     };
     // The file it reads too.
     assert!(refused(Target::File(source.clone())).contains("exists"));
-    assert!(refused(Target::Folder(source.join(""))).contains("exists"));
+    assert!(refused(Target::folder(source.join(""))).contains("exists"));
     let empty = folder.join("empty");
     fs::create_dir(&empty).unwrap();
-    assert!(refused(Target::Folder(empty.clone())).contains("exists"));
+    assert!(refused(Target::folder(empty.clone())).contains("exists"));
     assert!(refused(Target::File(empty.clone())).contains("exists"));
     #[cfg(unix)]
     {
@@ -60,8 +52,7 @@ fn export_after(
     let target = target(path.clone());
     let sql = "SELECT * FROM t";
     let hints = PlannerHints::native(None);
-    let options = Options::default();
-    let job = parquet_job(&[NativeTable::one("t")], sql, &target, &options, hints);
+    let job = parquet_job(&[NativeTable::one("t")], sql, &target, None, hints);
     let request = PlanRequest {
         max_nodes: 3,
         batch_rows: 1024,
@@ -97,7 +88,7 @@ fn a_name_taken_meanwhile_is_kept() {
         ("folder", &full),
         ("empty", &empty),
     ];
-    let targets: [fn(PathBuf) -> Target; 2] = [Target::File, Target::Folder];
+    let targets: [fn(PathBuf) -> Target; 2] = [Target::File, Target::folder];
     for (at, target) in targets.into_iter().enumerate() {
         for (kind, take) in kinds {
             let raced = format!("raced-{at}-{kind}");
@@ -128,7 +119,7 @@ fn a_name_the_system_does_not_give_is_its_failure() {
     let allow = |folder: &Path, mode| {
         fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
     };
-    for target in [Target::File, Target::Folder] {
+    for target in [Target::File, Target::folder] {
         let shut = |path: &Path, _: &Progress| allow(path.parent().unwrap(), 0o555);
         let (folder, why) = export_after("shut", target, shut);
         allow(&folder.0, 0o755);
@@ -170,25 +161,13 @@ fn a_failed_export_leaves_nothing() {
     let last = plan.chunks.last().unwrap().pages.start as usize;
     bytes[last..last + 64].fill(0xff);
     fs::write(&source, bytes).unwrap();
-    let by = Options {
-        partition_by: vec!["s".into()],
-        ..Options::default()
-    };
     for executor in executors() {
-        for (target, options) in [
-            (Target::File(folder.join("out.parquet")), Options::default()),
-            (Target::Folder(folder.join("out")), Options::default()),
-            (Target::Folder(folder.join("out")), by.clone()),
+        for target in [
+            Target::File(folder.join("out.parquet")),
+            Target::folder(folder.join("out")),
+            split_by("s", folder.join("out")),
         ] {
-            export(
-                &source,
-                "SELECT * FROM t",
-                target,
-                &options,
-                executor,
-                BUDGET,
-            )
-            .unwrap_err();
+            export(&source, "SELECT * FROM t", target, None, executor, BUDGET).unwrap_err();
             assert_eq!(folder.names(), ["source.parquet"]);
         }
     }
@@ -209,11 +188,10 @@ fn a_stopped_export_leaves_nothing() {
     };
     for target in [
         Target::File(folder.join("out.parquet")),
-        Target::Folder(folder.join("out")),
+        Target::folder(folder.join("out")),
     ] {
         let sql = "SELECT * FROM t";
-        let request =
-            export_request(&source, &file, sql, &target, &Options::default(), BUDGET).unwrap();
+        let request = export_request(&source, &file, sql, &target, None, BUDGET).unwrap();
         let job = plan(&request).unwrap();
         let to = Unfinished::begin(target, &Progress::default()).unwrap();
         let hidden = folder.join(&folder.names()[0]);
@@ -252,9 +230,9 @@ fn what_a_killed_export_left_is_kept_and_in_no_ones_way() {
     drop(begun);
     assert_eq!(folder.names(), std::slice::from_ref(&left));
 
-    let (sql, options) = ("SELECT * FROM t", Options::default());
+    let sql = "SELECT * FROM t";
     let source = fixture_path(RANGES);
-    export(&source, sql, target(), &options, threads(), BUDGET).unwrap();
+    export(&source, sql, target(), None, threads(), BUDGET).unwrap();
     assert_eq!(folder.names(), [left.clone(), "out.parquet".into()]);
     assert_eq!(fs::read(part).unwrap(), b"another's");
 
@@ -277,7 +255,7 @@ fn what_a_killed_export_left_is_kept_and_in_no_ones_way() {
 fn a_second_end_waits_until_the_folder_is_removed() {
     let folder = Folder::new("two-ends");
     let progress = Progress::default();
-    let begun = Unfinished::begin(Target::Folder(folder.join("out")), &progress).unwrap();
+    let begun = Unfinished::begin(Target::folder(folder.join("out")), &progress).unwrap();
     let (removing, begins) = sync_channel(1);
     let first = progress.clone();
     let first = thread::spawn(move || {

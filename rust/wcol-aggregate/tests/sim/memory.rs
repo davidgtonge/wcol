@@ -437,8 +437,11 @@ fn a_table_that_opens_again_holds_no_more_than_it_gave_up() {
     let mut rng = Rng(41);
     for keys in [Keys::Numeric, Keys::Strings] {
         let schema = keys.schema();
-        let (bytes, _) = input(&mut rng, keys, 6, 400, 1_000_000);
+        // Frames of fewer groups than the table opens again for, lent one at a time: the step that
+        // opens it ends before it spills again, which would keep blocks in memory.
+        let (bytes, _) = input(&mut rng, keys, 200, 10, 1_000_000);
         let c = Config {
+            key_bytes: schema.max_key_bytes(),
             block_memory: 1 << 17,
             ..config(schema, 1, 64, 1 << 10)
         };
@@ -448,22 +451,23 @@ fn a_table_that_opens_again_holds_no_more_than_it_gave_up() {
             ended: vec![false],
             inputs: vec![bytes],
             rng: Rng(1),
-            max_chunk: 1 << 20,
+            max_chunk: 1,
             cut: false,
             carries: 0,
         };
-        let (mut event, mut written) = (Event::Poll, 0);
+        let (mut event, mut written, mut granted) = (Event::Poll, 0, 0);
         let sealed = loop {
             event = match step(&mut r, event) {
                 Action::NeedInput => host.feed(&mut r).expect("input for the reducer"),
-                // A block kept in memory needs no old buffer, and nor do some growths: refused,
-                // the table spills, and to the host.
+                // Well past the config's size, whatever it asks for is refused: the table's growth,
+                // so it spills, and room to keep the blocks, so the host has them all.
+                Action::Grow { op, .. } if granted > 1 << 15 => Event::Refused(op),
                 Action::Grow {
-                    op,
-                    temporary_bytes: 0,
-                    ..
-                } => Event::Refused(op),
-                Action::Grow { op, .. } => Event::Done(op),
+                    op, extra_bytes, ..
+                } => {
+                    granted += extra_bytes;
+                    Event::Done(op)
+                }
                 Action::Write { op, .. } => {
                     written += 1;
                     Event::Done(op)

@@ -135,10 +135,6 @@ pub fn evaluate_conjunction(
     Ok(())
 }
 
-fn keep_row(pass: bool, negated: bool, valid: bool) -> bool {
-    valid && if negated { !pass } else { pass }
-}
-
 /// Clear the rows of `mask` whose value of `values`, widened to `W`, fails `test`, or that
 /// `nulls` says are NULL. Generic over the width, so each width's loop is its own.
 fn retain_values<T: Copy + Into<W>, W>(
@@ -149,7 +145,16 @@ fn retain_values<T: Copy + Into<W>, W>(
     test: impl Fn(W) -> bool,
 ) {
     mask::retain(mask, |row| {
-        keep_row(test(values[row].into()), negated, nulls[row] != 0)
+        let pass = test(values[row].into()) != negated;
+        nulls[row] != 0 && pass
+    });
+}
+
+/// Clear the rows of `mask` whose dictionary entry `accepted` does not hold, or that `nulls`
+/// says are NULL: a NULL row's id may be any the scanner left.
+fn retain_ids(mask: &mut [u32], ids: &[u32], nulls: &[u8], accepted: &[u8]) {
+    mask::retain(mask, |row| {
+        nulls[row] != 0 && accepted[ids[row] as usize] != 0
     });
 }
 
@@ -182,15 +187,10 @@ fn retain_int(
             if entries.kind() != EntryKind::Int {
                 return Err("integer filter on a non-integer column".into());
             }
-            let table = scratch.fill(dictionary, |id| {
-                entries.int(id).is_some_and(|v| pred.test(v))
+            let accepted = scratch.fill(dictionary, |id| {
+                entries.int(id).is_some_and(|v| pred.test(v) != negated)
             });
-            mask::retain(mask, |row| {
-                if nulls[row] == 0 {
-                    return false;
-                }
-                keep_row(table[ids[row] as usize] != 0, negated, true)
-            });
+            retain_ids(mask, ids, nulls, accepted);
         }
         WcolColumn::F64 { .. } => return Err("integer filter on float column".into()),
         WcolColumn::Utf8 { .. } => return Err("integer filter on string column".into()),
@@ -223,15 +223,10 @@ fn retain_float(
             if entries.kind() != EntryKind::Float {
                 return Err("float filter on a non-float column".into());
             }
-            let table = scratch.fill(dictionary, |id| {
-                entries.float(id).is_some_and(|v| pred.test(v))
+            let accepted = scratch.fill(dictionary, |id| {
+                entries.float(id).is_some_and(|v| pred.test(v) != negated)
             });
-            mask::retain(mask, |row| {
-                if nulls[row] == 0 {
-                    return false;
-                }
-                keep_row(table[ids[row] as usize] != 0, negated, true)
-            });
+            retain_ids(mask, ids, nulls, accepted);
         }
         WcolColumn::I64 { .. } | WcolColumn::Utf8 { .. } => {
             return Err("float filter on a non-float column".into());
@@ -304,11 +299,19 @@ pub fn retain_text_by(
         }
         let id = ids[row] as usize;
         if table[id] == 0xFF {
-            table[id] = u8::from(test(entries.bytes(id).unwrap_or_default()));
+            table[id] = first_tested(entries.bytes(id), &mut test);
         }
         table[id] != 0
     });
     Ok(())
+}
+
+/// Whether a dictionary's `text` passes `test`. Its own function, as a row seldom comes to it:
+/// inlined, it would have the loop over the rows call its body for each.
+#[cold]
+#[inline(never)]
+fn first_tested(text: Option<&[u8]>, test: &mut impl FnMut(&[u8]) -> bool) -> u8 {
+    u8::from(test(text.unwrap_or_default()))
 }
 
 #[cfg(test)]

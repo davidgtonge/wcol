@@ -137,49 +137,7 @@ pub(super) fn fuse<'a>(
     if apart || !parts.iter().all(|(branch, _)| alike(branch)) {
         return None;
     }
-    let in_all = |conjunct: &Expr<'a>| parts.iter().all(|(part, _)| part.filter.contains(conjunct));
-    // A part each group must have rows of keeps none of a group whose keys fail its filter.
-    let mut where_: Vec<Expr<'a>> = Vec::new();
-    for (part, keep) in &parts {
-        let of_group = |conjunct: &&Expr<'a>| {
-            in_all(conjunct) || *keep == Keep::Present && of_keys(conjunct, &keys)
-        };
-        for conjunct in part.filter.iter().filter(of_group) {
-            if !where_.contains(conjunct) {
-                where_.push(conjunct.clone());
-            }
-        }
-    }
-    let mut owns: Vec<Vec<_>> = (parts.iter())
-        .map(|(part, _)| {
-            (part.filter.iter())
-                .filter(|c| !where_.contains(c))
-                .cloned()
-                .collect()
-        })
-        .collect();
-    let not_null: Vec<_> = match nulls {
-        Nulls::Equal => Vec::new(),
-        Nulls::Unmatched => (keys.iter())
-            .map(|key| Expr::not_null(key.clone()))
-            .collect(),
-    };
-    // A NULL key matches nothing: no group of one holds a row of a part that must match it,
-    // and none of another part's rows is counted as matching it.
-    let all_present = parts.iter().all(|(_, keep)| *keep == Keep::Present);
-    if !all_present {
-        owns[1..]
-            .iter_mut()
-            .for_each(|own| own.extend(not_null.iter().cloned()));
-    }
-    // A part of no filter of its own reads every row the others' share.
-    if owns.iter().all(|own| !own.is_empty()) {
-        let each = owns.iter().filter_map(|own| conjunction(own.clone()));
-        where_.extend(each.reduce(|left, right| Expr::Or(Box::new(left), Box::new(right))));
-    }
-    if all_present {
-        where_.extend(not_null);
-    }
+    let (where_, owns) = filters(&parts, &keys, nulls);
     let mut having = Vec::new();
     let mut selects = Vec::with_capacity(parts.len());
     let mut order_by = Vec::new();
@@ -233,6 +191,59 @@ pub(super) fn fuse<'a>(
         ..Written::plain(Vec::new(), Source::Named(source))
     };
     Some((query, selects))
+}
+
+/// The WHERE of `parts` fused by `keys`, and the filter of each's own rows, which its aggregates
+/// count alone: together, for each part, all that it asks of a row.
+fn filters<'a>(
+    parts: &[(Branch<'a>, Keep)],
+    keys: &[Expr<'a>],
+    nulls: Nulls,
+) -> (Vec<Expr<'a>>, Vec<Vec<Expr<'a>>>) {
+    let in_all = |conjunct: &Expr<'a>| parts.iter().all(|(part, _)| part.filter.contains(conjunct));
+    // A part each group must have rows of keeps none of a group whose keys fail its filter.
+    let mut where_: Vec<Expr<'a>> = Vec::new();
+    for (part, keep) in parts {
+        let of_group = |conjunct: &&Expr<'a>| {
+            in_all(conjunct) || *keep == Keep::Present && of_keys(conjunct, keys)
+        };
+        for conjunct in part.filter.iter().filter(of_group) {
+            if !where_.contains(conjunct) {
+                where_.push(conjunct.clone());
+            }
+        }
+    }
+    let mut owns: Vec<Vec<_>> = (parts.iter())
+        .map(|(part, _)| {
+            (part.filter.iter())
+                .filter(|c| !where_.contains(c))
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let not_null: Vec<_> = match nulls {
+        Nulls::Equal => Vec::new(),
+        Nulls::Unmatched => (keys.iter())
+            .map(|key| Expr::not_null(key.clone()))
+            .collect(),
+    };
+    // A NULL key matches nothing: no group of one holds a row of a part that must match it,
+    // and none of another part's rows is counted as matching it.
+    let all_present = parts.iter().all(|(_, keep)| *keep == Keep::Present);
+    if !all_present {
+        owns[1..]
+            .iter_mut()
+            .for_each(|own| own.extend(not_null.iter().cloned()));
+    }
+    // A part of no filter of its own reads every row the others' share.
+    if owns.iter().all(|own| !own.is_empty()) {
+        let each = owns.iter().filter_map(|own| conjunction(own.clone()));
+        where_.extend(each.reduce(|left, right| Expr::Or(Box::new(left), Box::new(right))));
+    }
+    if all_present {
+        where_.extend(not_null);
+    }
+    (where_, owns)
 }
 
 /// `predicate`'s conjuncts, its ANDs flattened.

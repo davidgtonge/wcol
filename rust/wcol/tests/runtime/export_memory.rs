@@ -11,12 +11,12 @@ mod jobs;
 
 use jobs::footer;
 use wcol::export::{parquet_job, run_export, Options, Progress, Target, Unfinished};
-use wcol::native_job::{plan, NativeTable};
+use wcol::native_job::{plan, NativeTable, Runner};
 use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
-use wcol_host::run_native::{check_budget, run_native, Executor, Order, Source};
+use wcol_host::run_native::{check_budget, run_native, Order, Source};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::{JobPlan, ParquetGraph, PlanRequest, Stage};
@@ -173,9 +173,9 @@ fn exported(file: &[u8], rows: u32, scans: u32) -> WcolResult<(usize, usize)> {
     };
     let (writing, _) = peak_and_floors(exec, file);
     let to = Unfinished::begin(target, &Progress::default())?;
-    let executor = Executor::Single(Order::Tiers);
     let sources = [Source::Memory(file)];
-    let (run, all) = counting::peak_of(|| run_export(&sources, &request, &job, executor, None, to));
+    let on = Runner::new(&sources, Order::Tiers.into());
+    let (run, all) = counting::peak_of(|| run_export(&on, &request, &job, to));
     let written = run?.written;
     std::fs::remove_file(path).unwrap();
     assert_eq!(written.rows, ROWS as u64);

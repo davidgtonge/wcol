@@ -11,7 +11,7 @@ use std::fs::File;
 
 use jobs::{executors, fixture_path, hits_subset_path};
 use serde_json::Value;
-use wcol::native_job::{footer, json_job, plan, run_job, NativeTable};
+use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Runner};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_host::run_native::{Executor, Order, Source, Threads};
 use wcol_plan::plan::job::PlannerHints;
@@ -43,13 +43,12 @@ fn run(
         min_bytes_per_node: None,
         hash_reducers: None,
     };
-    let ran = run_job(
-        &[Source::File(file)],
-        &request,
-        &plan(&request)?,
-        executor,
-        budget,
-    )?;
+    let sources = [Source::File(file)];
+    let on = Runner {
+        memory: budget.unwrap_or(u64::MAX),
+        ..Runner::new(&sources, executor)
+    };
+    let ran = run_job(&on, &request, &plan(&request)?)?;
     let json: Value = serde_json::from_str(&ran.json).unwrap();
     let runs = || ran.graphs.iter().map(|graph| &graph.run);
     Ok(Ran {

@@ -85,54 +85,7 @@ impl<'a> Parser<'a> {
                 let aggregate = self.parse_aggregate()?;
                 self.parse_over(aggregate)
             }
-            TokKind::Ident | TokKind::Quoted => {
-                let id = self.parse_ident()?;
-                if id.0.eq_ignore_ascii_case("interval")
-                    && matches!(self.cur.kind, TokKind::Str | TokKind::Int)
-                {
-                    return self.parse_interval();
-                }
-                // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
-                let typed = ["date", "timestamp", "timestamptz"];
-                if self.cur.kind == TokKind::Str
-                    && typed.iter().any(|ty| id.0.eq_ignore_ascii_case(ty))
-                {
-                    let expr = Box::new(self.parse_primary()?);
-                    return Ok(Expr::Cast { expr, to: id });
-                }
-                if id.0.eq_ignore_ascii_case("cast") && self.eat(TokKind::LParen)? {
-                    let expr = Box::new(self.parse_expr_bp(0)?);
-                    self.expect(TokKind::KwAs)?;
-                    let to = self.parse_type()?;
-                    self.expect(TokKind::RParen)?;
-                    return Ok(Expr::Cast { expr, to });
-                }
-                // `TRY_CAST(x AS t)` is a call of the cast.
-                if id.0.eq_ignore_ascii_case("try_cast") && self.eat(TokKind::LParen)? {
-                    let expr = Box::new(self.parse_expr_bp(0)?);
-                    self.expect(TokKind::KwAs)?;
-                    let to = self.parse_type()?;
-                    self.expect(TokKind::RParen)?;
-                    let args = vec![Expr::Cast { expr, to }];
-                    return Ok(Expr::call(id.0, args));
-                }
-                if self.cur.kind == TokKind::LParen {
-                    self.bump()?;
-                    let call = self.parse_call(id)?;
-                    self.expect(TokKind::RParen)?;
-                    self.parse_over(call)
-                } else if self.eat(TokKind::Dot)? {
-                    if self.eat(TokKind::Star)? {
-                        return Ok(Expr::StarOf(id));
-                    }
-                    Ok(Expr::Qualified {
-                        table: id,
-                        column: self.parse_ident()?,
-                    })
-                } else {
-                    Ok(Expr::Ident(id))
-                }
-            }
+            TokKind::Ident | TokKind::Quoted => self.parse_named(),
             TokKind::Int => {
                 let t = self.cur;
                 self.bump()?;
@@ -180,6 +133,54 @@ impl<'a> Parser<'a> {
                 self.cur.start,
             )),
         }
+    }
+
+    /// What begins with a name: a literal of the type it names, a cast, a call, or a column.
+    fn parse_named(&mut self) -> PResult<Expr<'a>> {
+        let id = self.parse_ident()?;
+        if id.0.eq_ignore_ascii_case("interval")
+            && matches!(self.cur.kind, TokKind::Str | TokKind::Int)
+        {
+            return self.parse_interval();
+        }
+        // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
+        let typed = ["date", "timestamp", "timestamptz"];
+        if self.cur.kind == TokKind::Str && typed.iter().any(|ty| id.0.eq_ignore_ascii_case(ty)) {
+            let expr = Box::new(self.parse_primary()?);
+            return Ok(Expr::Cast { expr, to: id });
+        }
+        if id.0.eq_ignore_ascii_case("cast") && self.eat(TokKind::LParen)? {
+            return self.parse_cast();
+        }
+        // `TRY_CAST(x AS t)` is a call of the cast.
+        if id.0.eq_ignore_ascii_case("try_cast") && self.eat(TokKind::LParen)? {
+            return Ok(Expr::call(id.0, vec![self.parse_cast()?]));
+        }
+        if self.cur.kind == TokKind::LParen {
+            self.bump()?;
+            let call = self.parse_call(id)?;
+            self.expect(TokKind::RParen)?;
+            self.parse_over(call)
+        } else if self.eat(TokKind::Dot)? {
+            if self.eat(TokKind::Star)? {
+                return Ok(Expr::StarOf(id));
+            }
+            Ok(Expr::Qualified {
+                table: id,
+                column: self.parse_ident()?,
+            })
+        } else {
+            Ok(Expr::Ident(id))
+        }
+    }
+
+    /// `x AS t)`, of a cast whose bracket is open.
+    fn parse_cast(&mut self) -> PResult<Expr<'a>> {
+        let expr = Box::new(self.parse_expr_bp(0)?);
+        self.expect(TokKind::KwAs)?;
+        let to = self.parse_type()?;
+        self.expect(TokKind::RParen)?;
+        Ok(Expr::Cast { expr, to })
     }
 
     /// What follows `INTERVAL`, `'1 year'`, `5 DAY` or `'3' MONTH`, as that text cast to an

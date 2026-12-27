@@ -68,21 +68,16 @@ fn keep_scans_resident(
     exec: &mut ExecutionPlan,
     kmeans: wcol_exec::kernels::kmeans::KMeansConfig,
 ) -> WcolResult<()> {
-    let ExecutionPlan::Graph {
-        tasks,
-        edges,
-        root_task_id,
-        ..
-    } = exec
-    else {
+    let ExecutionPlan::Graph(graph) = exec else {
         return Ok(());
     };
+    let edges = std::mem::take(&mut graph.edges);
+    let tasks = &mut graph.tasks;
     tasks.retain(|task| !edges.iter().any(|edge| edge.to == task.id));
     for task in tasks.iter_mut() {
         keep_resident(&mut task.program, kmeans.clone())?;
     }
-    edges.clear();
-    *root_task_id = tasks.first().ok_or("model has no resident tasks")?.id;
+    graph.root_task_id = tasks.first().ok_or("model has no resident tasks")?.id;
     Ok(())
 }
 

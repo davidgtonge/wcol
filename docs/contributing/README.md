@@ -27,7 +27,7 @@ The longer design notes ([native-host.md](../native-host.md), [scan-task.md](../
 | Parquet reading or writing | `rust/wcol-parquet/src/` | `rust/wcol-parquet/tests/` |
 | Grouping, aggregates, spill | `rust/wcol-aggregate/src/` | `rust/wcol-aggregate/tests/`, `src/tests.rs` |
 | CSV reading | `rust/wcol-plan/src/plan/csv.rs` (dialect, types, splits), `rust/wcol-exec/src/tasks/scan/csv/` (decoding), [csv.md](../csv.md) | `plan/csv/tests.rs`, and beside the decoder |
-| The `wcol` command's options | `rust/wcol/src/command.rs` | `rust/wcol/tests/runtime/command.rs` |
+| The `wcol` command's options | `rust/wcol/src/command/args.rs` | `rust/wcol/tests/runtime/command.rs` |
 | The native host (threads, memory) | `rust/wcol-host/src/run_native/` | `run_native/tests.rs` |
 | Running a graph on Workers or in the browser | `src/runtime/` | `tests/*.test.ts` |
 | Cloudflare jobs, attempts, publication | `cloudflare/src/coordinator/` | `tests/*.test.ts` |

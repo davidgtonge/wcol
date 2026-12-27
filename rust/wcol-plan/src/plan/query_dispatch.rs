@@ -6,7 +6,8 @@ use crate::plan::column_types::{check_read, narrowest, print};
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_hash_window_graph, build_parquet_parts,
-    build_range_sort_graph, build_row_graph, row_root_program, ExecutionPlan, TaskWork,
+    build_range_sort_graph, build_row_graph, row_root_program, ExecutionGraph, ExecutionPlan,
+    TaskWork,
 };
 use crate::plan::logical::WcolLogicalPlan;
 #[cfg(any(feature = "csv", feature = "native"))]
@@ -376,7 +377,9 @@ fn plan_graph(
                 values, computed, rows,
             )?)?))
         }
-        WcolPhysicalPlan::Scans(plan) => scan_graph(plan, table, batch_rows, config, columns),
+        WcolPhysicalPlan::Scans(plan) => {
+            scan_graph(plan, table, batch_rows, config, columns).map(ExecutionPlan::Graph)
+        }
     }
 }
 
@@ -390,7 +393,7 @@ pub(crate) fn scan_graph(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     columns: &[ResultColumn],
-) -> WcolResult<ExecutionPlan> {
+) -> WcolResult<ExecutionGraph> {
     let programs = node_programs(plan, table, batch_rows, config, columns)?;
     shape_graph(plan, programs, config, columns)
 }
@@ -402,7 +405,7 @@ pub(crate) fn shape_graph(
     programs: Vec<NodeProgram>,
     config: &PhysicalPlannerConfig,
     columns: &[ResultColumn],
-) -> WcolResult<ExecutionPlan> {
+) -> WcolResult<ExecutionGraph> {
     match &plan.shape {
         Shape::Parts { .. } => build_parquet_parts(programs),
         // Each range worker sorts the rows its range holds, projects them, then writes them.

@@ -57,7 +57,7 @@ use std::sync::Arc;
 use wcol_exec::tasks::scan::program::ScanInput;
 use wcol_exec::transport::spill::RunParts;
 use wcol_plan::plan::execution_graph::{
-    decode_task_program, ExecutionPlan, ExecutionTask, SlotId, TaskProgram,
+    decode_task_program, ExecutionGraph, ExecutionPlan, ExecutionTask, SlotId, TaskProgram,
 };
 
 use claims::Claims;
@@ -170,7 +170,7 @@ pub fn check_budget(
     executor: impl Into<Executor>,
     budget: u64,
 ) -> Result<u64, NativeError> {
-    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
@@ -206,7 +206,7 @@ fn prepare<W: Write, E: Copy + Into<Executor>>(
     executor: E,
     mut sink: impl FnMut(u32) -> W,
 ) -> Result<Prepared<W, E>, NativeError> {
-    let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;

@@ -30,27 +30,24 @@ fn join_slots(joined: &mut [ExecutionTask], edges: &[ExecutionEdge], side_scans:
     false
 }
 
-/// `exec`, the graph that runs what a join's tasks feed, built over them as producers in
+/// `graph`, which runs what a join's tasks feed, built over them as producers in
 /// scans' places, its producers made join tasks by `join`, after each side's `scans`, the
 /// build side's first: each sends its rows to every join task, one port a task, by its key's
 /// hash. A join task's input ports are the build side's scans', then the probe side's. Workers
 /// place its tasks their own way ([`join_slots`]).
 pub(crate) fn build_join_graph(
-    exec: ExecutionPlan,
+    graph: ExecutionGraph,
     scans: [Vec<NodeProgram>; 2],
     join: impl Fn(ScanProgram) -> JoinProgram,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<ExecutionPlan> {
-    let ExecutionPlan::Graph {
+) -> WcolResult<ExecutionGraph> {
+    let ExecutionGraph {
         tasks: mut joined,
         edges: after,
         root_task_id,
         root_output,
         ..
-    } = exec
-    else {
-        return Err("a join's tasks run in a graph".into());
-    };
+    } = graph;
     let scan_count = (scans.iter().map(Vec::len).sum::<usize>()) as u32;
     let on_workers = config.cross_slot != CrossSlot::Thread;
     let colocated = on_workers && join_slots(&mut joined, &after, scan_count);
@@ -101,7 +98,7 @@ pub(crate) fn build_join_graph(
         };
         tasks.push(ExecutionTask { program, ..task });
     }
-    Ok(execution_graph(
+    Ok(ExecutionGraph::new(
         tasks,
         edges,
         scan_count + root_task_id,

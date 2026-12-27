@@ -79,7 +79,7 @@ impl<'a> Parser<'a> {
             )),
             TokKind::Ident | TokKind::Quoted
                 if (quantile_named(self.cur.lex).is_some()
-                    || Spread::named(self.cur.lex).is_some())
+                    || AggFn::named(self.cur.lex).is_some())
                     && self.calls() =>
             {
                 let aggregate = self.parse_aggregate()?;
@@ -163,22 +163,6 @@ impl<'a> Parser<'a> {
                 Ok(Expr::cast(value, "BOOLEAN"))
             }
 
-            // Aggregates as keywords
-            TokKind::KwCount
-            | TokKind::KwSum
-            | TokKind::KwAvg
-            | TokKind::KwMin
-            | TokKind::KwMax
-            | TokKind::KwApproxCountDistinct => {
-                let name = self.cur.lex;
-                if !self.calls() {
-                    self.bump()?;
-                    return Ok(Expr::Ident(Ident(name)));
-                }
-                let aggregate = self.parse_aggregate()?;
-                self.parse_over(aggregate)
-            }
-
             TokKind::LParen => {
                 self.bump()?;
                 if self.opens_query()? {
@@ -226,18 +210,10 @@ impl<'a> Parser<'a> {
         if let Some((of, written)) = quantile_named(self.cur.lex) {
             return self.parse_quantile(of, written);
         }
-        let func = match self.cur.kind {
-            TokKind::KwCount => AggFn::Count,
-            TokKind::KwSum => AggFn::Sum,
-            TokKind::KwAvg => AggFn::Avg,
-            TokKind::KwMin => AggFn::Min,
-            TokKind::KwMax => AggFn::Max,
-            TokKind::KwApproxCountDistinct => AggFn::ApproxDistinct,
-            _ => AggFn::Spread(Spread::named(self.cur.lex).ok_or(ParseError::unsupported(
-                "expected aggregate",
-                self.cur.start,
-            ))?),
-        };
+        let func = AggFn::named(self.cur.lex).ok_or(ParseError::unsupported(
+            "expected aggregate",
+            self.cur.start,
+        ))?;
         self.bump()?;
         self.expect(TokKind::LParen)?;
 
@@ -401,8 +377,14 @@ impl<'a> Parser<'a> {
             }
             false => Vec::new(),
         };
-        let rows = self.eat_ident_word("ROWS")?;
-        let frame = if rows || self.eat_ident_word("RANGE")? {
+        let unit = if self.eat_ident_word("ROWS")? {
+            Some(FrameUnit::Rows)
+        } else if self.eat_ident_word("RANGE")? {
+            Some(FrameUnit::Range)
+        } else {
+            None
+        };
+        let frame = if let Some(unit) = unit {
             let (start, end) = match self.eat(TokKind::KwBetween)? {
                 true => {
                     let start = self.parse_frame_bound()?;
@@ -411,7 +393,7 @@ impl<'a> Parser<'a> {
                 }
                 false => (self.parse_frame_bound()?, FrameBound::CurrentRow),
             };
-            Some(WindowFrame { rows, start, end })
+            Some(WindowFrame { unit, start, end })
         } else {
             None
         };

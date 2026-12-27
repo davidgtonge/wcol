@@ -300,19 +300,8 @@ impl<'a> Parser<'a> {
         self.lx.clone().next().ok()
     }
 
-    /// Whether the token is a name: an aggregate's too, which SQL keeps for no other use.
     fn is_name(&self) -> bool {
-        let names = [
-            TokKind::Ident,
-            TokKind::Quoted,
-            TokKind::KwCount,
-            TokKind::KwSum,
-            TokKind::KwAvg,
-            TokKind::KwMin,
-            TokKind::KwMax,
-            TokKind::KwApproxCountDistinct,
-        ];
-        names.contains(&self.cur.kind)
+        matches!(self.cur.kind, TokKind::Ident | TokKind::Quoted)
     }
 
     /// A name after a SELECT item's `AS`, where any word is one.

@@ -523,9 +523,15 @@ pub struct Window<'a> {
 /// `ROWS` or `RANGE` `BETWEEN start AND end`; `start` alone ends at the current row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFrame {
-    pub rows: bool,
+    pub unit: FrameUnit,
     pub start: FrameBound,
     pub end: FrameBound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameUnit {
+    Rows,
+    Range,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,6 +565,24 @@ pub enum AggFn {
     Quantile(Quantile),
 }
 
+impl AggFn {
+    /// The one a call of `name` is, if any but a quantile, which takes other arguments.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        const ALL: [(&str, AggFn); 6] = [
+            ("count", AggFn::Count),
+            ("sum", AggFn::Sum),
+            ("avg", AggFn::Avg),
+            ("min", AggFn::Min),
+            ("max", AggFn::Max),
+            ("approx_count_distinct", AggFn::ApproxDistinct),
+        ];
+        (ALL.into_iter())
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .map(|(_, func)| func)
+            .or_else(|| Spread::named(name).map(Self::Spread))
+    }
+}
+
 /// An aggregate of how far numbers lie from their mean, or pairs of numbers from both means,
 /// computed in doubles as DuckDB does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -585,8 +609,7 @@ pub enum Over {
 }
 
 impl Spread {
-    /// The one a call of `name` is, if any.
-    pub(super) fn named(name: &str) -> Option<Self> {
+    fn named(name: &str) -> Option<Self> {
         use {Over::*, SpreadOf::*};
         const ALL: [(&str, SpreadOf); 9] = [
             ("stddev", Deviation(Sample)),

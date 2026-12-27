@@ -71,14 +71,6 @@ pub(super) enum TokKind {
     KwThen,
     KwElse,
     KwEnd,
-
-    // aggregate names treated as keywords for speed
-    KwCount,
-    KwSum,
-    KwAvg,
-    KwMin,
-    KwMax,
-    KwApproxCountDistinct,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -417,18 +409,6 @@ pub(super) fn keyword_kind(lex: &str) -> Option<TokKind> {
         TokKind::KwElse
     } else if eq_kw(lex, "end") {
         TokKind::KwEnd
-    } else if eq_kw(lex, "count") {
-        TokKind::KwCount
-    } else if eq_kw(lex, "sum") {
-        TokKind::KwSum
-    } else if eq_kw(lex, "avg") {
-        TokKind::KwAvg
-    } else if eq_kw(lex, "min") {
-        TokKind::KwMin
-    } else if eq_kw(lex, "max") {
-        TokKind::KwMax
-    } else if eq_kw(lex, "approx_count_distinct") {
-        TokKind::KwApproxCountDistinct
     } else {
         return None;
     })

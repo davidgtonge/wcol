@@ -11,6 +11,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::panic;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -849,8 +851,9 @@ fn run_tampered(
     tamper: Tamper,
     read_at: ReadAt,
 ) -> Result<(Vec<u8>, Stats), Error> {
-    on_host_thread(move || {
+    on_host_thread(WATCHDOG, move |steps| {
         host_run(
+            steps,
             c,
             inputs,
             seed,
@@ -871,22 +874,75 @@ fn run_granting(
     pool: isize,
 ) -> (Vec<u8>, Stats) {
     let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::Pool(pool));
-    on_host_thread(move || host_run(c, inputs, seed, max_chunk, store, grants)).unwrap()
+    on_host_thread(WATCHDOG, move |steps| {
+        host_run(steps, c, inputs, seed, max_chunk, store, grants)
+    })
+    .unwrap()
 }
 
-/// Run `host` on its own thread with a deadline: a reducer that loops inside one `step` never
-/// returns to the host, so [`MAX_STEPS`] cannot catch it. A panic on the host's thread is
-/// raised again here.
-fn on_host_thread(
-    host: impl FnOnce() -> Result<(Vec<u8>, Stats), Error> + Send + 'static,
-) -> Result<(Vec<u8>, Stats), Error> {
-    let host = thread::spawn(host);
-    let deadline = Instant::now() + WATCHDOG;
+/// The steps a host was last seen to have taken, and when it was first seen at them.
+struct Watch {
+    steps: usize,
+    since: Instant,
+}
+
+impl Watch {
+    fn start(now: Instant) -> Self {
+        Self {
+            steps: 0,
+            since: now,
+        }
+    }
+
+    /// How long the host, seen at `steps` `now`, has been there.
+    fn still(&mut self, steps: usize, now: Instant) -> Duration {
+        if steps != self.steps {
+            (self.steps, self.since) = (steps, now);
+        }
+        now - self.since
+    }
+}
+
+/// A run of any length goes on while it steps, one step however late; one that stops stepping
+/// has been still since its last.
+#[test]
+fn a_watched_run_is_still_only_since_its_last_step() {
+    let (start, minute) = (Instant::now(), Duration::from_secs(60));
+    let mut watch = Watch::start(start);
+    for step in 1..100 {
+        let now = start + minute * step;
+        assert_eq!(watch.still(step as usize, now), Duration::ZERO);
+    }
+    assert_eq!(watch.still(99, start + minute * 101), 2 * minute);
+}
+
+/// A run that takes a step and hangs in the next fails.
+#[test]
+#[should_panic(expected = "the reducer made no progress for 100ms")]
+fn a_run_that_hangs_inside_a_step_fails() {
+    on_host_thread(Duration::from_millis(100), |steps| {
+        steps.fetch_add(1, Ordering::Relaxed);
+        loop {
+            thread::park();
+        }
+    })
+}
+
+/// Run `host` on its own thread, watched for `limit` without progress: a reducer that loops
+/// inside one `step` never returns to the host, so [`MAX_STEPS`] cannot catch it. `host` counts
+/// its steps in what it is given. However long the run takes, on however busy a machine, it goes
+/// on while they do. A panic on the host's thread is raised again here.
+fn on_host_thread<T: Send + 'static>(
+    limit: Duration,
+    host: impl FnOnce(&AtomicUsize) -> T + Send + 'static,
+) -> T {
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&steps);
+    let host = thread::spawn(move || host(&counted));
+    let mut watch = Watch::start(Instant::now());
     while !host.is_finished() {
-        assert!(
-            Instant::now() < deadline,
-            "the reducer made no progress for {WATCHDOG:?}"
-        );
+        let still = watch.still(steps.load(Ordering::Relaxed), Instant::now());
+        assert!(still < limit, "the reducer made no progress for {limit:?}");
         thread::sleep(Duration::from_millis(1));
     }
     host.join()
@@ -932,7 +988,7 @@ fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (V
     grown
 }
 
-/// Far longer than any simulated run takes, even unoptimised.
+/// Far longer than any step takes, even unoptimised on a busy machine.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
 /// The host's store: which requests it fails, what it does to a run it seals, and where it
@@ -969,7 +1025,9 @@ fn check_step(s: StepBytes, most: isize) {
 /// Asserts, beside what [`run`] says, that the reducer holds at most its floor, the growths
 /// granted by `grants`, and a carry an input when the host cuts frames; and, within the step a
 /// growth is granted to, its temporary bytes too, which are free again once that step returns.
+/// Counts the steps that return in `steps`, for [`on_host_thread`].
 fn host_run(
+    steps: &AtomicUsize,
     c: Config,
     inputs: Vec<Vec<u8>>,
     seed: u64,
@@ -1025,6 +1083,7 @@ fn host_run(
         reset_peak();
         let mut action = step(&mut r, event);
         let peak = held + peak_bytes() - before;
+        steps.fetch_add(1, Ordering::Relaxed);
         let budget = floor + granted + std::mem::take(&mut lent);
         held += live_bytes() - before;
         let kept = floor + granted;
@@ -4497,7 +4556,9 @@ fn any_one_growth_refused_changes_no_group() {
             // Another seed a run: other stale answers, and other cuts of the input.
             let seed = nth as u64;
             let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::AllBut(nth));
-            let ran = on_host_thread(move || host_run(c, inputs, seed, 2_000, store, grants));
+            let ran = on_host_thread(WATCHDOG, move |steps| {
+                host_run(steps, c, inputs, seed, 2_000, store, grants)
+            });
             let (out, stats) = ran.unwrap();
             let case = format!("case {i}, growth {nth} refused: {stats:?}");
             assert_same(&read_output(&schema, &out).0, &expect, &case);

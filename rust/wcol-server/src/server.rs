@@ -40,6 +40,7 @@ use wcol_request::stop::{Stop, Watch, Why};
 use crate::background;
 use crate::callers::Callers;
 use crate::engine::{Answer, Engine, Limits};
+use crate::rest::Rest;
 use crate::tables::Table;
 use crate::versions::Versions;
 
@@ -101,6 +102,7 @@ pub struct Server {
     turns: Turns,
     /// The heavy queries' own, each taken before one of `turns`.
     heavy: Turns,
+    rest: Rest,
     room: Arc<Room>,
     settings: Settings,
     athena: Option<Arc<Beside>>,
@@ -191,6 +193,7 @@ impl Server {
             connected,
             turns: Turns::new(settings.at_once),
             heavy: Turns::new(settings.at_once.div_ceil(2)),
+            rest: Rest::default(),
             room,
             settings,
         })
@@ -212,6 +215,8 @@ impl Server {
                 connected = connect(&connecting.engine, &connecting.versions);
             }
         });
+        let resting = Arc::clone(&server);
+        thread::spawn(move || resting.rest.keep());
         wcol_http::serve(&listener, CONNECTIONS, move |request| {
             server.handle(&callers, request)
         });
@@ -314,6 +319,7 @@ impl Server {
         drop(turn);
         let _heavy = self.turn(&self.heavy, &mut waited, watch)?;
         let _turn = self.turn(&self.turns, &mut waited, watch)?;
+        let _running = self.rest.begin();
         let answer = watch.over(|_| {
             let ran = background::run(|| planned.run(background::workers(limits.workers)));
             ran.map_err(|why| {
@@ -463,4 +469,62 @@ fn server_timing(answered: &Answered) -> String {
     let part =
         |(name, time): (&str, Duration)| format!("{name};dur={:.1}", time.as_secs_f64() * 1000.0);
     parts.map(part).join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use wcol::query;
+
+    use super::*;
+
+    const SETTINGS: Settings = Settings {
+        dialect: Dialect::DuckDb,
+        at_once: 2,
+        limits: Limits {
+            workers: 1,
+            memory: 1 << 30,
+            row_cap: 0,
+            answer: 1 << 20,
+            ahead: 0,
+            time: None,
+        },
+        // Any that reads a column.
+        heavy: 0,
+        wait: Duration::from_secs(3600),
+        hold: Duration::ZERO,
+        refresh: Duration::from_secs(3600),
+        stale: Duration::from_secs(3600),
+    };
+
+    #[test]
+    fn memory_goes_back_after_a_heavy_query_that_was_answered_or_failed_and_no_light_one() {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/ranges/duckdb_ranges.parquet"
+        );
+        let table = Table::Files(query::Table {
+            name: "t".into(),
+            files: vec![file.into()],
+            types: Vec::new(),
+            uncut: false,
+        });
+        let server = Server::new(Engine { remote: None }, Mode::Alone(vec![table]), SETTINGS);
+        let server = server.unwrap();
+        let gives_back = |sql: &str, is_answered: bool| {
+            let stop = Stop::default();
+            let answered = server.answer(sql, &mut Watch::new(&stop, None, &|| false));
+            assert_eq!(answered.is_ok(), is_answered, "{sql}");
+            let later = Instant::now() + Duration::from_secs(60);
+            [server.rest.is_over(later), server.rest.is_over(later)]
+        };
+        assert_eq!(gives_back("SELECT COUNT(*) FROM t", true), [false, false]);
+        assert_eq!(
+            gives_back("SELECT SUM(e) FROM t WHERE n <> 7", true),
+            [true, false]
+        );
+        assert_eq!(
+            gives_back("SELECT CAST(s AS INTEGER) FROM t", false),
+            [true, false]
+        );
+    }
 }

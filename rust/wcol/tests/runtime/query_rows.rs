@@ -366,6 +366,26 @@ fn a_stopped_query_ends_with_an_error() {
     assert!(taken < 10, "{taken} batches after the stop");
 }
 
+/// The one task that hands ordered rows over has room kept for two batches, whatever the threads:
+/// one that waits for the reader, and one in its hands.
+#[test]
+fn an_unread_answer_is_made_no_further_ahead_than_its_memory_has_room_for() {
+    let query = open(HITS, &format!("{EVERY_ROW} ORDER BY WatchID")).unwrap();
+    let made = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&made);
+    let answer = query.answer(Threads::new(16), Arc::default(), move |_, batch| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(batch)
+    });
+    let answer = answer.unwrap();
+    while made.load(Ordering::Relaxed) < 2 {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(made.load(Ordering::Relaxed), 2);
+    assert!(answer.map(Result::unwrap).count() > 2);
+}
+
 /// What the caller's own failure says reaches it whole, with its class.
 #[test]
 fn a_reader_that_fails_ends_the_query_with_its_own_error() {

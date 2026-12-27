@@ -98,9 +98,10 @@ However you ask:
 - **A query may join tables.** Give `Tables::open` each of them, and each all its files. Later
   queries can share the same `Tables`, which keeps the files open and their footers read.
 - **It streams.** Batches come as they are made, each of at most 65,536 rows or about 4 MiB, less
-  if `memory` is small. Only the last of each scan is much smaller. The query makes at most two a
-  thread ahead of you, then waits. What it holds, those batches included, stays within `memory`.
-  The ones you keep are on top.
+  if `memory` is small. Only the last of each scan is much smaller. Each task that
+  hands them over, which is one if the rows have an order, gets at most two ahead of you, then
+  waits. What the query holds, those batches included, stays within `memory`. The ones you keep
+  are on top.
 - **Rows have an order only if the query gives them one.** Without an `ORDER BY`, several threads
   hand over batches as they finish them.
 - **Each of them returns once the columns are known.** A query with a subquery runs that

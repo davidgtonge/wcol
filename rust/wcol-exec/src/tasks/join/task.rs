@@ -2,9 +2,10 @@
 //! row frames to their ends, holding the rows plain, builds its table over them, then reads
 //! its probe ports, pairing each probe batch's rows with the build rows of an equal key. Each
 //! batch of pairs, the probe row's columns then the build row's, is sifted by the residual and
-//! the join's kind (`sift`); a LEFT, FULL or ANTI join then sends each probe row no pair matched,
-//! paired with the table's NULL row, and a FULL join, once its probe side ends, each build row
-//! no pair matched, its probe columns NULL. What it keeps passes the program's filter and goes to
+//! the join's kind ([`Sift`](sending::Sift)); a LEFT, FULL or ANTI join then sends each probe
+//! row no pair matched, paired with the table's NULL row, and a FULL join, once its probe side
+//! ends, each build row no pair matched, its probe columns NULL. What it keeps passes the
+//! program's filter and goes to
 //! the same output stage a scan ends in ([`Output`]). No I/O: [`JoinTask::step`] says what it
 //! needs, and its host feeds or drains a port and calls again. While it reads the build side its
 //! probe ports' slots stay full, which holds the probe producers back.
@@ -21,7 +22,7 @@ use std::ops::Range;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::WcolResult;
 use wcol_data::mask::words_for;
-use wcol_data::{emptied_views, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
+use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_predicate::Predicate;
 
 use super::program::{JoinKind, JoinProgram, KeyPair, Renamed};
@@ -32,16 +33,16 @@ use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::compute::Computed;
 use crate::tasks::finalise::Scopes;
 use crate::tasks::output::combine::{self, RowHashes};
-use crate::tasks::output::{
-    output_bytes, rows_bytes, with_computed, OpenError, Output, Sizes, Written,
-};
+use crate::tasks::output::{output_bytes, rows_bytes, OpenError, Output, Sizes, Written};
 use crate::tasks::row_spill::{self, Holding, Needs, RowSpill, Step};
 use crate::tasks::scan::task::ScanTaskError;
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{Grant, HostAnswer, Room, RunParts};
 use probe::Probe;
+use sending::Sending;
 
 mod probe;
+mod sending;
 
 /// What the task needs of its host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,20 +76,12 @@ pub struct JoinTask {
     /// Each side's columns, no rows, build, probe: its table's rows if no build row arrives,
     /// and what a FULL join's build rows of no match have NULL.
     no_rows: [OwnedWcolBatch; 2],
-    /// The batch lent to the output, which it may stop in and go on in, whatever the stage: the
-    /// output may hold a part's last batch while the next part's rows are read.
-    joined: Option<Joined>,
     build_hashes: RowHashes,
     probe_hashes: RowHashes,
-    computing: Option<Box<Computing>>,
-    residual: Option<BatchFilter>,
-    filter: Option<BatchFilter>,
-    output: Output,
+    sending: Sending,
     /// What the rows it holds, its table and its spill may take, which grows as its host grants
     /// it.
     room: Room,
-    /// Room for a joined batch's column views, kept across batches.
-    views: Vec<WcolColumn<'static>>,
 }
 
 /// An input port's stream.
@@ -137,12 +130,6 @@ impl Held {
 
 /// The side whose rows a table holds, which come first.
 const BUILD: usize = 0;
-
-/// A batch of joined rows, and which of them the output takes (mask words; all without).
-struct Joined {
-    rows: OwnedWcolBatch,
-    kept: Option<Vec<u32>>,
-}
 
 /// What a join gives the columns it computes: its joined batches, of the probe side's
 /// dictionaries and the build side's plain text.
@@ -214,13 +201,8 @@ impl JoinTask {
             stage: Stage::Holding(Held::default()),
             spill: RowSpill::new(vec![build_key, probe_key], run_parts),
             no_rows: program.sides.each_ref().map(|side| no_rows(side, catalog)),
-            joined: None,
-            computing,
-            residual,
-            filter,
-            output,
+            sending: Sending::new(output, computing, residual, filter),
             room: Room::new(BUILD_FLOOR_BYTES + row_spill::FLOOR_BYTES),
-            views: Vec::new(),
         })
     }
 
@@ -235,7 +217,7 @@ impl JoinTask {
     /// Make one step: output waiting for a port goes first, then a joined batch the output
     /// stopped in, then the next joined batch.
     pub fn step(&mut self) -> WcolResult<JoinAction> {
-        if let Some(port) = self.output.pending_port() {
+        if let Some(port) = self.sending.output.pending_port() {
             return Ok(JoinAction::Write { port });
         }
         if self.growth().is_some() || self.spilling().is_some() {
@@ -244,8 +226,8 @@ impl JoinTask {
         if self.spill.write()? {
             return Ok(JoinAction::Progress);
         }
-        if self.output.holding() {
-            return self.resume().map(|()| JoinAction::Progress);
+        if self.sending.go_on()? {
+            return Ok(JoinAction::Progress);
         }
         match &mut self.stage {
             Stage::Ended => return Ok(JoinAction::Finished),
@@ -315,39 +297,22 @@ impl JoinTask {
         }
     }
 
-    /// Write what waits for `port` into `out`: a combine's forwarded rows are read where they
-    /// lie in the joined batch.
+    /// Write what waits for `port` into `out`.
     pub fn write(&mut self, port: u32, out: &mut [u8]) -> WcolResult<Written> {
-        let Self {
-            output,
-            joined,
-            computing,
-            views: room,
-            ..
-        } = self;
-        let mut views = emptied_views(mem::take(room));
-        let written = match (output.needs_rows(port), joined.as_ref()) {
-            (true, Some(joined)) => {
-                let view = joined.rows.view_with(&mut views);
-                with_computed(&view, computing, |view| output.write(port, out, Some(view)))
-            }
-            _ => output.write(port, out, None),
-        };
-        *room = emptied_views(views);
-        written
+        self.sending.write(port, out)
     }
 
     /// The growth it waits on its host for, encoded: room for the rows it holds or their table,
     /// or for the rows its output holds.
     pub fn growth(&self) -> Option<&[u8]> {
-        self.room.asking().or_else(|| self.output.growing())
+        self.room.asking().or_else(|| self.sending.output.growing())
     }
 
     /// The host granted the growth asked for, or refused it: then the rows it holds spill, or, if
     /// that would not part them, the task fails.
     fn grown(&mut self, grant: Grant) -> WcolResult<()> {
         match self.room.asking() {
-            None => self.output.grown(grant),
+            None => self.sending.output.grown(grant),
             Some(_) => match (self.room.answer(grant), &mut self.stage) {
                 (Ok(()), Stage::Holding(held)) if !held.asked => {
                     self.ask_to_hold();
@@ -381,7 +346,7 @@ impl JoinTask {
 
     /// The output ports it writes, as its output stage's.
     pub fn ports(&self) -> u32 {
-        self.output.ports()
+        self.sending.output.ports()
     }
 
     /// Take `rows`, arrived on `port`, by their columns' numbers in the joined rows.
@@ -497,34 +462,12 @@ impl JoinTask {
     fn next_rows(&mut self) -> WcolResult<()> {
         if !self.spill.next_part()? {
             self.stage = Stage::Ended;
-            return self.output.end();
+            return self.sending.output.end();
         }
         if self.spill.side() == BUILD {
             self.stage = Stage::Holding(Held::default());
         }
         Ok(())
-    }
-
-    /// The joined batch the output stopped in to it again, by the same mask.
-    fn resume(&mut self) -> WcolResult<()> {
-        let Self {
-            joined,
-            computing,
-            filter,
-            output,
-            views: room,
-            ..
-        } = self;
-        let Joined { rows, kept } = joined.as_ref().ok_or("no joined batch to go on in")?;
-        let mut views = emptied_views(mem::take(room));
-        let view = rows.view_with(&mut views);
-        let mask = match filter {
-            Some(filter) => Some(filter.mask()),
-            None => kept.as_deref(),
-        };
-        let resumed = with_computed(&view, computing, |view| output.resume(view, mask));
-        *room = emptied_views(views);
-        resumed
     }
 }
 

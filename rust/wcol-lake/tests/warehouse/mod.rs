@@ -13,7 +13,8 @@ use serde_json::Value;
 use wcol_lake::catalog::{self, Catalog, Rest};
 use wcol_lake::Lake;
 use wcol_plan::plan::job::IcebergName;
-use wcol_remote::s3::{Config, Credentials, S3};
+use wcol_remote::config::{Config, Credentials};
+use wcol_remote::s3::S3;
 
 pub use server::{serve, Served, TOKEN};
 

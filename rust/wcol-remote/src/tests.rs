@@ -11,8 +11,9 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::aws::Api;
 use crate::client::{Patience, Usage};
+use crate::config::Config;
 use crate::identity::{Identity, Role, Token};
-use crate::s3::{Config, Object, S3};
+use crate::s3::{Buckets, Object, S3};
 use crate::service::Services;
 use crate::sign::{authorization, body_hash, Asked, Credentials};
 use crate::web::{Address, Servers, Web};
@@ -54,7 +55,7 @@ fn s3(signed: bool, reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -
         region: "eu-west-1".into(),
         identity: signed.then(|| credentials().into()),
     };
-    Arc::new(S3::with(config, 4, QUICK))
+    Arc::new(S3::with(Buckets(config), 4, QUICK))
 }
 
 fn web() -> Arc<Web> {
@@ -427,7 +428,7 @@ fn what_is_no_longer_wanted_is_waited_for_no_longer() {
             identity: None,
         };
         // One at a time, so that the other waits for its turn.
-        stopped(&Arc::new(S3::with(config, 1, Patience::default())));
+        stopped(&Arc::new(S3::with(Buckets(config), 1, Patience::default())));
     }
     assert_eq!(asked.load(Ordering::Relaxed), 2);
 }

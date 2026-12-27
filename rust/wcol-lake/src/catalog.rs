@@ -10,6 +10,7 @@ use wcol_data::stop::Until;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::aws::Api;
 use wcol_remote::client::is_passing;
+use wcol_remote::config;
 use wcol_remote::s3;
 use wcol_remote::service::Services;
 
@@ -46,7 +47,7 @@ pub struct Glue(Api);
 impl Glue {
     /// The Glue of `config`. An error if it has no `database`, so that a wrong role, region or name
     /// shows before a query comes.
-    pub fn with(config: s3::Config, database: &str) -> WcolResult<Self> {
+    pub fn with(config: config::Config, database: &str) -> WcolResult<Self> {
         let api = Api::new(config, "AWSGlue")?;
         api.ask("GetDatabase", &json!({ "Name": database }), &Until::Never)?;
         Ok(Self(api))

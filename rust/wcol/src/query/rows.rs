@@ -122,7 +122,8 @@ impl Query {
                 graph => {
                     let memory = on.memory - 2 * batch_bytes * sinks;
                     let on = Runner { memory, ..*on };
-                    on.run(graph, &steps.tables, |_| Ok(rows())).map(drop)
+                    on.run(graph, &steps.tables, |_| Ok(rows()))?;
+                    Ok(())
                 }
             }
         })

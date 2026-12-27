@@ -396,6 +396,32 @@ fn a_dictionary_offset_counts_only_before_the_data_page() {
     );
 }
 
+/// parquet-cpp gives an empty table's chunks a data page at 0, before its dictionary page. None
+/// of their pages is read, where those of a row group of some rows must lie in the file.
+#[test]
+fn a_chunk_of_no_rows_may_lie_anywhere() {
+    let placed = |rows| {
+        let (schema, mut groups) = flat();
+        groups[1].0 = Some(rows);
+        let name = &mut groups[1].1[1];
+        (name.data, name.dictionary) = (Some(0), Some(354));
+        read(&metadata(&schema, &groups, Some(10 + rows)), END)
+    };
+    let footer = placed(0).unwrap();
+    let none = Chunk {
+        codec: Codec::Snappy.code(),
+        ..Chunk::ABSENT
+    };
+    assert_eq!((footer.rows(), *footer.chunk(1, 1)), (10, none));
+    // One in its place is kept as it is.
+    assert_eq!(
+        (footer.chunk(1, 2).start, footer.chunk(1, 2).len),
+        (404, 50)
+    );
+    let (row_group, column) = (1, 1);
+    assert_eq!(placed(5), Err(FooterError::Chunk { row_group, column }));
+}
+
 /// No page takes 0 bytes, so a footer that says a chunk's do says nothing: the chunk may still be
 /// read, and is weighed by its bytes in the file.
 #[test]

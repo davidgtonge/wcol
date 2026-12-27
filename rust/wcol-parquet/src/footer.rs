@@ -220,7 +220,7 @@ pub struct Chunk {
 
 impl Chunk {
     /// The chunk of a column its file lacks, whose every row is NULL. It has no bytes, as no
-    /// chunk of a file does: [`read`] refuses one.
+    /// chunk of a file's rows does: [`read`] refuses one.
     pub const ABSENT: Self = Self {
         start: FIRST_PAGE,
         len: 0,
@@ -496,7 +496,10 @@ fn add(
         let rows = info.row_group_rows.and_then(|n| u64::try_from(n).ok());
         row_groups.push(rows.ok_or(FooterError::RowGroup(row_group))?);
     }
-    chunk(info, leaves[column].physical, data_end).ok_or(FooterError::Chunk { row_group, column })
+    let physical = leaves[column].physical;
+    chunk(info, physical, data_end)
+        .or_else(|| (row_groups.last() == Some(&0)).then(|| unread_chunk(info, physical))?)
+        .ok_or(FooterError::Chunk { row_group, column })
 }
 
 /// The most a page header, whose sizes are of 32 bits, gives a page.
@@ -519,6 +522,17 @@ fn chunk_start(data: u64, dictionary: Option<u64>) -> u64 {
 /// encoding stats where it has them, else the chunk's encodings.
 fn chunk_encodings(info: &ColumnChunkInfo<'_>) -> Option<u64> {
     (info.data_page_encodings.or(info.encodings)).filter(|&listed| listed != 0)
+}
+
+/// A column chunk out of place in a row group of no rows, as a chunk of no bytes. No page of it is
+/// read, so it may be placed anywhere: parquet-cpp gives a data page it never wrote offset 0.
+#[cold]
+fn unread_chunk(info: &ColumnChunkInfo<'_>, physical: PhysicalType) -> Option<Chunk> {
+    let codec = info.codec?;
+    (info.physical_type == Some(physical.code())).then_some(Chunk {
+        codec,
+        ..Chunk::ABSENT
+    })
 }
 
 fn chunk(info: &ColumnChunkInfo<'_>, physical: PhysicalType, data_end: u64) -> Option<Chunk> {

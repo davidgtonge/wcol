@@ -101,7 +101,7 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
     ),
     // Valid, or as a known writer writes them, and refused all the same: these are WCOL's to mend.
     // Parquet.Net does not say that a chunk has a dictionary; fastparquet writes an empty list's
-    // element type as 0; and an empty table's chunks start at 0.
+    // element type as 0; and parquet-cpp once had a type of its own for a column of NULLs.
     (
         ErrorClass::Refused,
         "and the scan has 0 left for dictionaries",
@@ -113,8 +113,8 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
         "internal_5994.parquet",
     ),
     (
-        ErrorClass::BadInput,
-        "the chunk of column ",
+        ErrorClass::Refused,
+        "is an unknown converted type in INT32, which WCOL does not read",
         "empty.parquet",
     ),
     // Damaged, or at odds with its own footer, where DuckDB is more lenient.

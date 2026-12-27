@@ -37,7 +37,7 @@ use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 
 /// Largest `OFFSET + LIMIT` read late: the second graph filters by a list of this many ids.
-pub const LATE_MAX_ROWS: u64 = 1024;
+pub(crate) const LATE_MAX_ROWS: u64 = 1024;
 /// Rows in a read-back scan's batches under the scanner, which holds a batch of every column it
 /// reads. A read-back keeps at most [`LATE_MAX_ROWS`] rows, so a larger batch only holds more
 /// of the rows it drops.

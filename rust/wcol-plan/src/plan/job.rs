@@ -180,7 +180,7 @@ impl JobRequest {
     }
 
     /// Output ordinals for a parquet `partitionBy`. Empty means one file per task.
-    pub fn bind_partition_by(&self, output_fields: &[String]) -> WcolResult<Vec<u32>> {
+    pub(crate) fn bind_partition_by(&self, output_fields: &[String]) -> WcolResult<Vec<u32>> {
         match self {
             JobRequest::Parquet { partition_by, .. } => {
                 bind_partition_columns(partition_by, output_fields)
@@ -305,7 +305,7 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
 }
 
 /// Bind `partitionBy` names to the final output schema. Names are exact, including aliases.
-pub fn bind_partition_columns(
+pub(crate) fn bind_partition_columns(
     requested: &[String],
     output_fields: &[String],
 ) -> WcolResult<Vec<u32>> {

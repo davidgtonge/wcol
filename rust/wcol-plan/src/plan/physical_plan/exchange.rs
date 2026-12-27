@@ -23,7 +23,7 @@ impl Partitioning {
     }
 
     /// What a producer sends its rows by to land laid out this way ([`RowSend::Hash`]).
-    pub fn row_send(&self) -> RowSend {
+    pub(crate) fn row_send(&self) -> RowSend {
         RowSend::Hash {
             keys: self.keys.clone(),
             partitions: self.partitions,
@@ -183,7 +183,7 @@ pub(super) fn window_row_bytes(columns: usize, windows: &[Window]) -> u64 {
 /// ([`ROWS_PER_REDUCER`]) and, where the plan sizes each task's memory, to hold a reducer's
 /// target; a power of two, within the reducers the plan may have. Tasks that share their host's
 /// memory, as the native host's do, need no more to fit it: more cost floors, not peak.
-pub fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) -> u32 {
+pub(crate) fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) -> u32 {
     let bytes = rows.saturating_mul(row_bytes);
     if bytes <= GATHER_GROUP_BYTES {
         return 1;
@@ -205,7 +205,7 @@ pub fn window_task_count(rows: u64, row_bytes: u64, hash: &HashAggregateConfig) 
 /// a large group on one reducer. `COUNT(DISTINCT)`s of several columns are a computation each
 /// ([`scan_computations`]), partitioned on its own value: the first past the group stands for
 /// them here.
-pub fn exchange_keys(group_by: &[u32], aggregates: &[AggExpr]) -> Vec<u32> {
+pub(crate) fn exchange_keys(group_by: &[u32], aggregates: &[AggExpr]) -> Vec<u32> {
     let value = distinct_columns(aggregates)
         .into_iter()
         .find(|column| !group_by.contains(column));

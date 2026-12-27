@@ -12,7 +12,7 @@ mod tables;
 mod wire;
 
 pub(crate) use wire::take_footers;
-pub use wire::{concat_program_wire, encode_graph_with_columns, encode_job_plan, plan_job_wire};
+pub(crate) use wire::{concat_program_wire, plan_job_wire};
 #[cfg(feature = "iceberg")]
 pub(crate) use wire::{take_byte_list, take_job, take_u32};
 
@@ -527,7 +527,7 @@ fn one_table<'a>(query: &Query<'a>) -> WcolResult<&'a str> {
 
 /// `{"kind":..,"sources":[{"bucket":..,"key":..} | {"url":..} | {"iceberg":..}]}` for the host, in
 /// the tables' order: where a catalog names a table, its data files are the sources there.
-pub fn job_sources_json(request: &JobRequest) -> WcolResult<String> {
+pub(crate) fn job_sources_json(request: &JobRequest) -> WcolResult<String> {
     let kind = match request {
         JobRequest::Json { .. } => "json",
         JobRequest::Parquet { .. } => "parquet",

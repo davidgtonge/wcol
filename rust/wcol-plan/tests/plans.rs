@@ -186,6 +186,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
                     .iter()
                     .find(|c| c.row_group == group.row_group && c.leaf as usize == leaf)
                     .unwrap();
+                assert_eq!(read.page_ranges, chunk.pages.page_ranges);
                 let fields = (read.uncompressed, read.encodings, read.dictionary_bytes);
                 assert_eq!(
                     fields,

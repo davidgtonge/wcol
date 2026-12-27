@@ -337,6 +337,7 @@ pub(crate) fn node_programs(
 mod tests {
     use super::*;
     use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
+    use wcol_parquet::footer::PageRanges;
 
     const MIB: usize = 1 << 20;
 
@@ -365,6 +366,7 @@ mod tests {
             dict_encoded: false,
             uncompressed: std::num::NonZeroU64::new(1),
             encodings: None,
+            page_ranges: PageRanges::Believed,
             dictionary_bytes: None,
             int_range: None,
         };

@@ -7,6 +7,7 @@ use super::{
 use crate::arena::Arena;
 use crate::codec::Decompressor;
 use crate::encoding::Encoding;
+use crate::footer::PageRanges;
 use crate::page::{self, DataPage, Kind};
 use crate::state::{ColumnPlan, ColumnPreds, PageKernel};
 use crate::Malformed;
@@ -168,7 +169,7 @@ impl ChunkReader {
     /// Whether every row of a data page of `data` fails the column's predicates `plan`, a NULL
     /// failing too: it holds ids of a dictionary that fails them all ([`Dictionary::fails_ids`]),
     /// or its header bounds its values where one of them passes none
-    /// ([`wcol_predicate::IntPred::excludes`]).
+    /// ([`wcol_predicate::IntPred::excludes`]), if its chunk's pages are believed of them.
     fn fails_every_row(&self, data: page::Data, plan: &ColumnPlan) -> bool {
         let ids =
             data.encoding == Encoding::Dictionary && self.dictionary.is_some_and(|d| d.fails_ids);
@@ -176,7 +177,8 @@ impl ChunkReader {
             ColumnPreds::Ints(preds) => preds.iter().any(|pred| pred.excludes(min, max)),
             ColumnPreds::None | ColumnPreds::Texts(_) => false,
         };
-        ids || data.bounds.is_some_and(|(min, max)| excludes(min, max))
+        let believed = self.chunk.page_ranges == PageRanges::Believed;
+        ids || believed && data.bounds.is_some_and(|(min, max)| excludes(min, max))
     }
 
     /// Take a data page's stored bytes unread, its rows then `unread`. Nothing in them is

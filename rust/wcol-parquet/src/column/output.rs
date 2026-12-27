@@ -65,6 +65,20 @@ pub(super) enum Layout {
     Lent,
 }
 
+impl Layout {
+    /// Where the batch's next rows go, `fresh` when they are its first, from a page that `lends`
+    /// its values or not. A page that lends gives a batch its first rows, or more rows lent; any
+    /// other packs. Lent rows hold none of the string region, so packing after them begins at
+    /// its start.
+    pub fn next(self, lends: bool, fresh: bool) -> Self {
+        match self {
+            _ if lends && (self == Self::Lent || fresh) => Self::Lent,
+            Self::Lent => Self::Packed { used: 0 },
+            Self::Packed { .. } => self,
+        }
+    }
+}
+
 impl Output {
     /// Room for `rows` rows of a column of `physical` type, and for their dictionary ids as
     /// `ids` says. Byte arrays' values go in the column's string region, which is not the

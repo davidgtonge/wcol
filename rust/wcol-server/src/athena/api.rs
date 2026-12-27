@@ -208,7 +208,8 @@ fn handed_over(beside: &Beside, request: &Value, why: &str) -> Reply {
 }
 
 /// `request`'s query started in Athena, asked again where Athena is busy: under a token, by which it
-/// is started once.
+/// is started once. No watch is over it, so it is wanted to its end, which its attempts and their time
+/// limit bound.
 fn delegated(beside: &Beside, request: &Value) -> Outcome {
     let start = || {
         let mut request = request.clone();

@@ -1,8 +1,7 @@
 //! Text joined with `||`.
 
-use super::columns::casts_to_text;
 use super::{Columns, PlanError};
-use crate::plan::sql_parser::{BinOp, Expr};
+use crate::plan::sql_parser::{BinOp, CastKind, Expr};
 use wcol_exec::program::compute::{ColumnExpr, TextMap, Type, Value};
 
 /// A part of a `||`: constant text, or a column of text or integers.
@@ -66,7 +65,7 @@ impl Columns<'_, '_> {
                 self.parts(left, parts)?;
                 self.parts(right, parts)
             }
-            Expr::Cast { expr: value, to } if casts_to_text(*to) => self.parts(value, parts),
+            Expr::Cast { expr: value, to } if to.kind == CastKind::Text => self.parts(value, parts),
             Expr::Str(text) => {
                 match parts.last_mut() {
                     Some(Part::Text(last)) => last.push_str(text),

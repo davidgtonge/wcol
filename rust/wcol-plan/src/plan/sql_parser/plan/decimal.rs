@@ -4,13 +4,12 @@
 //! are exact there, such as `x * 0.5`, but `3 * 0.35` lies just short of 1.05, a tie. A jump of
 //! such a one is refused, never answered wrong. `CAST(x AS DOUBLE) * 0.35` is a DOUBLE in both.
 
-use super::columns::{cast_to, column_id};
+use super::columns::column_id;
 use super::exact::number_text;
 use super::function::expression;
 use super::literal::expr_to_literal;
 use super::{scaled, Columns, PlanError, Print};
-use crate::plan::sql_parser::{AggFn, BinOp, Expr, Function, Number};
-use wcol_exec::program::compute::CastTo;
+use crate::plan::sql_parser::{AggFn, BinOp, CastKind, Expr, Function, Number};
 use wcol_predicate::Literal;
 
 /// Why a jump of a DECIMAL is refused, and what to write instead.
@@ -150,8 +149,8 @@ impl Columns<'_, '_> {
                 AggFn::Quantile(_) => self.number_kind(arg).between(),
             },
             Expr::Window(window) => self.number_kind(&window.function),
-            Expr::Cast { expr, to } => self.number_kind(expr).cast(match cast_to(*to) {
-                Some(CastTo::Float) => Double,
+            Expr::Cast { expr, to } => self.number_kind(expr).cast(match to.kind {
+                CastKind::Double => Double,
                 _ => Integer,
             }),
             Expr::Case {

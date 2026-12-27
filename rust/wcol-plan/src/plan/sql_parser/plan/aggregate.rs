@@ -1,16 +1,15 @@
 //! What a grouped or aggregate query reads of each group: its aggregates, the values computed
 //! from them, and its HAVING.
 
-use super::columns::{cast_to, find_column};
+use super::columns::find_column;
 use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::scaled::{literal, Groups, Held};
 use super::{Column, Columns, Numbers, PlanError, TYPED};
 use crate::plan::logical::Having;
 use crate::plan::sql_parser::walk::{children, visit_mut};
-use crate::plan::sql_parser::{AggFn, BinOp, Expr, Function, Ident, Over, SpreadOf};
+use crate::plan::sql_parser::{AggFn, BinOp, CastKind, Expr, Function, Ident, Over, SpreadOf};
 use wcol_aggregate::CountBound;
-use wcol_exec::program::compute::CastTo;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, GroupValue, Operand, ValueOp};
 use wcol_predicate::{CmpOp, Literal};
@@ -189,7 +188,7 @@ pub(super) fn group_operand(
             (op, left, right)
         }
         Expr::Cast { expr: value, to } => {
-            if cast_to(*to) != Some(CastTo::Float) {
+            if to.kind != CastKind::Double {
                 return Err(PlanError::Unsupported(
                     "a cast over aggregates but to DOUBLE",
                 ));

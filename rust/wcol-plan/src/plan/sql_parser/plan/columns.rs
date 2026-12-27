@@ -7,7 +7,7 @@ use super::literal::expr_to_literal;
 use super::{interval, scaled, Column, Miss, NumberKind, Numbers, PlanError, TYPED};
 use crate::plan::sql_parser::fold::is_constant;
 use crate::plan::sql_parser::lower::same_name;
-use crate::plan::sql_parser::{BinOp, Expr, Ident, Number};
+use crate::plan::sql_parser::{BinOp, CastKind, Expr, Ident, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type, Value};
 use wcol_exec::program::result_columns::Print;
@@ -77,7 +77,9 @@ impl<'q, 'a> Columns<'q, 'a> {
                 let (op, (left, right)) = (*op, self.comparands(left, right)?);
                 self.add(ColumnExpr::Compare { op, left, right })
             }
-            Expr::Cast { expr: value, to } => self.cast(expr, value, *to, std::convert::identity),
+            Expr::Cast { expr: value, to } => {
+                self.cast(expr, value, to.kind, std::convert::identity)
+            }
             Expr::Call { function, args, .. } => self.call(*function, args),
             Expr::Case {
                 branches,
@@ -106,7 +108,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 left,
                 right,
             } => Expr::binary(*op, self.once(left)?, self.once(right)?),
-            Expr::Cast { expr, to } if casts_to_text(*to) => Expr::Cast {
+            Expr::Cast { expr, to } if to.kind == CastKind::Text => Expr::Cast {
                 expr: Box::new(self.once(expr)?),
                 to: *to,
             },
@@ -153,11 +155,11 @@ impl<'q, 'a> Columns<'q, 'a> {
         &mut self,
         cast: &Expr<'_>,
         value: &Expr<'_>,
-        to: Ident<'_>,
+        to: CastKind,
         failing: fn(CastTo) -> CastTo,
     ) -> Result<u32, PlanError> {
         // DuckDB writes an integer's digits, and text is itself.
-        if casts_to_text(to) {
+        if to == CastKind::Text {
             let id = self.resolve(value)?;
             return match self.ty(id) {
                 Some(Type::Text) => Ok(id),
@@ -167,10 +169,10 @@ impl<'q, 'a> Columns<'q, 'a> {
                 )),
             };
         }
-        if to.0.eq_ignore_ascii_case("date") {
+        if to == CastKind::Date {
             return self.day(cast, value);
         }
-        if to.0.eq_ignore_ascii_case("interval") {
+        if to == CastKind::Interval {
             return Err(interval::refusal(cast));
         }
         let to = cast_to(to).ok_or(PlanError::Unsupported(
@@ -334,19 +336,12 @@ impl<'q, 'a> Columns<'q, 'a> {
     }
 }
 
-/// Whether a cast to type `to` is DuckDB's VARCHAR, by one of its names.
-pub(in crate::plan::sql_parser) fn casts_to_text(Ident(to): Ident<'_>) -> bool {
-    ["varchar", "text", "string", "char", "bpchar"]
-        .iter()
-        .any(|name| to.eq_ignore_ascii_case(name))
-}
-
-/// What DuckDB's type `to` is, of those a cast of a number makes.
-pub(in crate::plan::sql_parser) fn cast_to(Ident(to): Ident<'_>) -> Option<CastTo> {
-    match to.to_ascii_lowercase().as_str() {
-        "integer" | "int" | "int4" | "signed" => Some(CastTo::Int32),
-        "bigint" | "int8" | "long" => Some(CastTo::Int64),
-        "double" | "float8" => Some(CastTo::Float),
+/// What a cast to a number of type `to` makes, if it is one.
+pub(super) fn cast_to(to: CastKind) -> Option<CastTo> {
+    match to {
+        CastKind::Int32 => Some(CastTo::Int32),
+        CastKind::Int64 => Some(CastTo::Int64),
+        CastKind::Double => Some(CastTo::Float),
         _ => None,
     }
 }

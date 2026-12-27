@@ -432,10 +432,7 @@ fn casts_bind_tighter_than_arithmetic() {
     fn item(sql: &str) -> Expr<'_> {
         parse_query(sql).unwrap().select.remove(0).expr
     }
-    let cast = |expr: Expr<'static>, to| Expr::Cast {
-        expr: Box::new(expr),
-        to: Ident(to),
-    };
+    let cast = |expr: Expr<'static>, to| Expr::cast(expr, to);
     let binary = |op, left, right| Expr::Binary {
         op,
         left: Box::new(left),
@@ -487,14 +484,53 @@ fn concat_binds_looser_than_arithmetic() {
 }
 
 #[test]
+fn a_type_has_every_name_of_duckdb_s() {
+    use CastKind::*;
+    for (kind, names) in [
+        (
+            Int32,
+            "INTEGER, int, Int4, INT32, INTEGRAL, SIGNED, \"integer\"",
+        ),
+        (Int64, "BIGINT, int8, INT64, LONG, OID, \"Long\""),
+        (Double, "DOUBLE, double precision, FLOAT8, \"double\""),
+        (Text, "VARCHAR, text, STRING, CHAR, BPCHAR, NVARCHAR"),
+        (Boolean, "BOOLEAN, bool, LOGICAL"),
+        (Date, "DATE, \"date\""),
+        (
+            Timestamp { utc: false },
+            "TIMESTAMP, datetime, TIMESTAMP_US, timestamp without time zone",
+        ),
+        (
+            Timestamp { utc: true },
+            "TIMESTAMPTZ, TIMESTAMP WITH TIME ZONE, \"timestamp with time zone\"",
+        ),
+        (Interval, "INTERVAL"),
+        (Other, "TINYINT, FLOAT, UUID, TIMESTAMP_S, nothing"),
+    ] {
+        for name in names.split(", ") {
+            for sql in [
+                format!("SELECT CAST(a AS {name}) FROM t"),
+                format!("SELECT a::{name} FROM t"),
+            ] {
+                let query = parse_query(&sql).unwrap();
+                let Expr::Cast { to, .. } = query.select[0].expr else {
+                    panic!("expected a cast: {sql}")
+                };
+                assert_eq!(to.kind, kind, "{sql}");
+            }
+        }
+    }
+    assert!(parse_query("SELECT CAST(a AS TIMESTAMP WITH ZONE) FROM t").is_err());
+}
+
+#[test]
 fn a_date_literal_is_its_string_cast() {
     let q = parse_query("SELECT COUNT(*) FROM t WHERE EventDate >= DATE '2013-07-01'").unwrap();
     let Some(Expr::Compare { right, .. }) = &q.where_ else {
         panic!("expected comparison")
     };
-    let day = Box::new(Expr::Str("2013-07-01".into()));
-    let to = Ident("DATE");
-    assert_eq!(right.as_ref(), &Expr::Cast { expr: day, to });
+    let day = Expr::Str("2013-07-01".into());
+    assert_eq!(right.as_ref(), &Expr::cast(day, "DATE"));
 }
 
 #[test]

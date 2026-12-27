@@ -62,6 +62,7 @@ use wcol::query::{self, is_elsewhere};
 use wcol_athena::Athena;
 use wcol_cache::Blocks;
 use wcol_data::error::WcolError;
+use wcol_data::stop::Until;
 use wcol_host::alloc_track;
 use wcol_host::file_at::temp_file_in;
 use wcol_host::usable_memory::{budget_of, usable_memory};
@@ -260,7 +261,7 @@ fn run() -> Result<(), String> {
 /// An error unless the server at `address` answers queries.
 fn health(address: &str) -> Result<(), String> {
     let url = format!("http://{address}/health");
-    match Services::new(HEALTH_LIMIT, 0).ask("GET", &url, &[], "") {
+    match Services::new(HEALTH_LIMIT, 0).ask("GET", &url, &[], "", &Until::Never) {
         Ok((200, _)) => Ok(()),
         Err(why) => Err(why.to_string()),
         Ok((status, _)) => Err(format!("it answered {status}")),
@@ -300,6 +301,10 @@ fn one(engine: &Engine, tables: &[Table], sql: Sql<'_>, limits: Limits) -> Resul
         match blocks.unwritten {
             0 => {}
             blocks => eprintln!("{blocks} blocks were not cached: the disk did not take them"),
+        }
+        match blocks.unread {
+            0 => {}
+            blocks => eprintln!("{blocks} blocks were fetched again: the disk did not give them"),
         }
     }
     Ok(())

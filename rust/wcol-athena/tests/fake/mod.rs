@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -29,6 +30,8 @@ pub struct Athena {
     tokens: Mutex<BTreeMap<String, usize>>,
     /// Requests yet to be told to come back.
     pub busy: Mutex<u32>,
+    /// How long it takes to say that a query is started.
+    pub slow: Mutex<Duration>,
     /// Queries started whose client is not told so.
     pub lost: Mutex<u32>,
     /// Times yet to say of any query that it runs.
@@ -119,8 +122,12 @@ fn connection(athena: &Athena, mut to: TcpStream) -> io::Result<()> {
             ),
             false => answer(athena, action, &serde_json::from_slice(&body).unwrap()),
         };
-        if action == "StartQueryExecution" && status == 200 && took(&athena.lost) {
-            return Ok(());
+        if action == "StartQueryExecution" && status == 200 {
+            if took(&athena.lost) {
+                return Ok(());
+            }
+            let slow = *athena.slow.lock().unwrap();
+            thread::sleep(slow);
         }
         let answer = answer.to_string();
         let length = answer.len();

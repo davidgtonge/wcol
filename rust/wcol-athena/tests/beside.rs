@@ -12,7 +12,8 @@ use wcol_athena::{Answer, Athena, Beside, Here, Times};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::Reply;
 use wcol_plan::plan::ResultType;
-use wcol_remote::s3::{Config, Credentials, S3};
+use wcol_remote::config::{Config, Credentials};
+use wcol_remote::s3::S3;
 use wcol_request::room::Room;
 use wcol_request::stop::Watch;
 

@@ -9,7 +9,7 @@ use serde_json::{json, Number, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 use wcol_remote::aws::Api;
-use wcol_remote::s3::Config;
+use wcol_remote::config::Config;
 use wcol_remote::sign::hex;
 
 use wcol_request::room::Share;

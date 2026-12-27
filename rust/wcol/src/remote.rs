@@ -13,7 +13,8 @@ use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::TableFile;
 use wcol_remote::client::{Client, Store, Usage};
 use wcol_remote::concurrent;
-use wcol_remote::s3::{Config, Object, S3};
+use wcol_remote::config::Config;
+use wcol_remote::s3::{Object, S3};
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 

@@ -22,7 +22,7 @@ use warehouse::{client, table, warehouse};
 use warehouse::{Served, TOKEN};
 use wcol_athena::Athena;
 use wcol_plan::plan::job::Dialect;
-use wcol_remote::s3::{Config, Credentials};
+use wcol_remote::config::{Config, Credentials};
 use wcol_server::callers::Callers;
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::remote::STORE_REQUESTS;

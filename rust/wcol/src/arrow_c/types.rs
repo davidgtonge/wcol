@@ -61,12 +61,12 @@ type Typed<T> = (T, Physical, Logical);
 
 /// What `field` is as a column.
 pub(super) fn column(field: &ArrowSchema) -> WcolResult<Column> {
-    let name = field.text(field.name)?;
-    let format = field.text(field.format)?;
+    let name = field.name()?;
+    let format = field.format()?;
     let read = match field.dictionary() {
         None => plain(field, format),
         Some(entries) => {
-            let entries = texts(entries, entries.text(entries.format)?);
+            let entries = texts(entries, entries.format()?);
             ints(format).zip(entries).map(|(keys, entries)| {
                 let (entries, physical, logical) = entries;
                 let keys = keys.0;

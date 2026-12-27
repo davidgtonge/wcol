@@ -77,12 +77,14 @@ use crate::{
 };
 
 pub(crate) mod blocks;
+mod decoded;
 mod output;
 mod rebuild;
 mod stats;
 mod write;
 
 pub(crate) use blocks::{block_budget, blocks_bytes, unused_grant, Blocks};
+pub(crate) use decoded::Decoded;
 use output::hold;
 pub(crate) use output::{cut_groups, fold, fold_one, output_done, send, unfold};
 pub(crate) use rebuild::{projected, read_done, rebuild, Read, Rebuilt};
@@ -204,6 +206,10 @@ pub(crate) struct Writing {
     /// The widths of the run's columns, a byte each ([`crate::columns::Columns::gather`]).
     pub widths: Box<[u8]>,
     pub segments: Segments,
+    /// The resident groups' ids by partition, in the room [`Resident::order`] lends a spill from
+    /// its start until its run is sealed. Empty at any other time. Not in [`Spill`]: a phase
+    /// holds that, and every step moves a phase.
+    pub order: Box<[u32]>,
 }
 
 /// The block a rebuild reads, at its [`run::Cursor`], which stays until every group of it is in
@@ -230,6 +236,7 @@ impl Spills {
                     bounds: [0; PARTS + 1],
                     starts: [0; PARTS],
                 },
+                order: Box::default(),
             },
             reading: Reading {
                 bytes: Box::default(),
@@ -407,15 +414,14 @@ pub(crate) fn start(
             open_partitions(s, split, &resident.table, spills)?
         }
     };
-    let mut order = resident.order.take().ok_or(ORDER_OUT)?;
     let writing = &mut spills.writing;
-    writing.segments = order_by_partition(&resident.table, &mut order, s, target);
+    writing.order = resident.order.take().ok_or(ORDER_OUT)?;
+    writing.segments = order_by_partition(&resident.table, &mut writing.order, s, target);
     resident.table.states().widths(&mut writing.widths);
     Ok(Spill {
         run: new_run(spills),
         written: 0,
         target,
-        order,
     })
 }
 
@@ -587,9 +593,10 @@ fn rehashed(s: &Schema, stored: &[u8], split: Split) -> u64 {
 }
 
 /// `spill`'s run is sealed: make each partition's segment of it the partition's newest, give the
-/// groups' order back, and release the groups the run holds, for the table to find those it takes next as `find` says.
+/// groups' order back, and release the groups the run holds, for the table to find those it takes
+/// next as `find` says.
 pub(crate) fn commit(
-    spill: &mut Spill,
+    spill: &Spill,
     spills: &mut Spills,
     resident: &mut Resident,
     find: Find,
@@ -623,7 +630,7 @@ pub(crate) fn commit(
         partition.bytes += end - offset;
         end = offset;
     }
-    *order = Some(take(&mut spill.order));
+    *order = Some(take(&mut spills.writing.order));
     clear(table, find);
     Ok(())
 }

@@ -3,7 +3,6 @@
 
 use super::events::{answer, cases, end_frame, frame_of, Case, Host};
 use super::*;
-use crate::decoded::Rows;
 use crate::schema::COUNT_DISTINCT;
 use crate::spill::{Segments, Writing};
 
@@ -51,16 +50,14 @@ fn scribble(r: &mut Reducer) {
     if !decoded.waiting() {
         // A slice of garbage, every row of it applied.
         decoded.begin(usize::MAX).unwrap();
-        let Rows::Decode(rows, out) = decoded.next() else {
-            panic!("no slice to decode");
-        };
-        out.key_offsets.fill(u32::MAX);
-        out.hashes.fill(0xA5A5_A5A5_A5A5_A5A5);
-        out.states.fill(0xA5A5_A5A5_A5A5_A5A5);
-        let Rows::Apply(waiting) = decoded.next() else {
-            panic!("no slice to apply");
-        };
-        waiting.applied(rows.len());
+        let waiting = decoded.next(|_, out| {
+            out.key_offsets.fill(u32::MAX);
+            out.hashes.fill(0xA5A5_A5A5_A5A5_A5A5);
+            out.states.fill(0xA5A5_A5A5_A5A5_A5A5);
+        });
+        let waiting = waiting.unwrap();
+        let rows = waiting.batch(&[], &[]).hashes.len();
+        waiting.applied(rows);
         decoded.begin(0).unwrap();
     }
     // A spill has it while it writes the groups in it.
@@ -77,11 +74,13 @@ fn scribble(r: &mut Reducer) {
             bytes,
             widths,
             segments: Segments { bounds, starts },
+            order,
         } = &mut spills.writing;
         bytes.fill(0xA5);
         widths.fill(0xA5);
         bounds.fill(usize::MAX);
         starts.fill(u64::MAX);
+        order.fill(u32::MAX);
     }
     if !reads {
         spills.reading.bytes.fill(0xA5);

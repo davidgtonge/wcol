@@ -1,7 +1,7 @@
 //! The input streams' rows: the host lends the streams their bytes, and the frames in them are
 //! taken in turn, checked, decoded a slice at a time and applied to the table.
 
-use crate::decoded::{Decoded, Rows};
+use crate::spill::Decoded;
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus};
 use crate::table::{upsert, Batch, Consumed, GroupTable, Short};
 use crate::{
@@ -88,28 +88,25 @@ pub(crate) fn receive(
             return Ok(Received::Ended);
         };
         let stream = &mut input.streams[f.stream];
-        match decoded.next() {
-            Rows::Done => {
-                stream::consume(stream, f.frame);
-                let passed = input.passed_rows.ok_or(SENT_EARLY)?;
-                let passed = passed.checked_add(f.header.passed_rows);
-                input.passed_rows = Some(passed.ok_or(Error::PassedRowsOverflow)?);
-                from.at = At::Between;
-            }
-            Rows::Decode(rows, out) => {
-                let payload = stream::payload(stream, f.frame);
-                frame::decode_rows(payload, &setup.config.schema, &f.header, rows, out);
-            }
-            Rows::Apply(waiting) => {
-                let payload = stream::payload(stream, f.frame);
-                let batch = waiting.batch(f.header.keys(payload), f.header.sketches(payload));
-                let ids = &mut scratch.ids;
-                let (applied, short) = apply_slice(batch, &mut from.intake, table, ids, stats)?;
-                waiting.applied(applied);
-                if let Some(short) = short {
-                    return Ok(Received::Short(short));
-                }
-            }
+        let waiting = decoded.next(|rows, out| {
+            let payload = stream::payload(stream, f.frame);
+            frame::decode_rows(payload, &setup.config.schema, &f.header, rows, out);
+        });
+        let Some(waiting) = waiting else {
+            stream::consume(stream, f.frame);
+            let passed = input.passed_rows.ok_or(SENT_EARLY)?;
+            let passed = passed.checked_add(f.header.passed_rows);
+            input.passed_rows = Some(passed.ok_or(Error::PassedRowsOverflow)?);
+            from.at = At::Between;
+            continue;
+        };
+        let payload = stream::payload(stream, f.frame);
+        let batch = waiting.batch(f.header.keys(payload), f.header.sketches(payload));
+        let ids = &mut scratch.ids;
+        let (applied, short) = apply_slice(batch, &mut from.intake, table, ids, stats)?;
+        waiting.applied(applied);
+        if let Some(short) = short {
+            return Ok(Received::Short(short));
         }
     }
 }

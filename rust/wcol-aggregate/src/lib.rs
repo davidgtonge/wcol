@@ -19,9 +19,9 @@
 //!   frame being applied; while rebuilding, the place of the partition's reader
 //!   ([`spill::Rebuild`]).
 //! - `decoded`: the rows of that frame, or of the reader's block, copied out and not yet
-//!   applied ([`decoded`]): nothing else tracks a source's progress by rows. A frame is checked
-//!   whole when it is taken, then copied a slice of rows at a time, its keys and sketches left
-//!   where they are.
+//!   applied ([`spill::Decoded`]): nothing else tracks a source's progress by rows. A frame is
+//!   checked whole when it is taken, then copied a slice of rows at a time, its keys and sketches
+//!   left where they are.
 //! - `owed` and `folded`: what the output of one partition leaves for the next's.
 //! - `setup`: what is fixed at open. `stats`: what is counted.
 //! - `scratch`: room for a call's own work. What a step leaves in it, no later one reads
@@ -61,7 +61,6 @@ mod checked;
 mod columns;
 pub mod combine;
 mod config;
-mod decoded;
 mod fold;
 pub mod frame;
 mod grow;
@@ -94,7 +93,6 @@ use columns::Widen;
 pub use columns::Widths;
 pub use combine::CombineStats;
 pub use config::{Config, ConfigError, CountBound, Cut, Emit, Invalid, Limit};
-use decoded::Decoded;
 use frame::DecodeError;
 use grow::{opening, ORDER_BYTES};
 pub use key::{fingerprint, Fold, Layout};
@@ -102,6 +100,7 @@ pub use machine::step;
 pub use receive::{input_carried, input_lend, input_reclaim};
 use schema::Schema;
 pub use schema::{canonical_key_hash, key_hash};
+use spill::Decoded;
 pub use spill::{SpillStats, Volume};
 pub use stats::ReduceStats;
 use stream::{Frame, FrameKind, StreamError, StreamState};
@@ -310,7 +309,7 @@ struct Resident {
     table: GroupTable,
     /// [`spill::ORDER_WORDS`] words a group the table has room for, for one call's work: the ids of
     /// the groups an output keeps, or each pair's group, then each group's sizes, as pairs fold
-    /// ([`table::group_pairs`]). `None` while a spill has it ([`Spill::order`]).
+    /// ([`table::group_pairs`]). `None` while a spill has it ([`spill::Writing::order`]).
     order: Option<Box<[u32]>>,
     /// Bytes the table and `order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth, granted by the host or,
@@ -501,9 +500,6 @@ struct Spill {
     run: Run,
     written: usize,
     target: spill::Target,
-    /// The resident groups' ids by partition, in [`Resident::order`]'s room, which has it back once
-    /// the run is sealed.
-    order: Box<[u32]>,
 }
 
 /// A spill run and the bytes written to it.

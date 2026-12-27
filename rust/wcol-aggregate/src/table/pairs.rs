@@ -166,9 +166,9 @@ fn held_bound(
     copies + grown.fold(0, usize::saturating_add)
 }
 
-/// Fold the table's pairs, of `s`, as `grouped`, in place: group `g` becomes group id `g`, its key its first pair's group part
-/// stored as `out` stores keys ([`Schema::output`]'s packing), its hash its group's, and its
-/// states the merge of its pairs' contributions
+/// Fold the table's pairs, of `s`, as `grouped`, in place: group `g` becomes group id `g`, its
+/// key its first pair's group part stored as `out` stores keys ([`Schema::output`]'s packing),
+/// its hash its group's, and its states the merge of its pairs' contributions
 /// ([`fold::contribute`]), which `rows`, `ids` and `staged`, a frame's worth of rows, stage a
 /// slice of pairs at a time. A group's first pair comes no later than its id, so every slot a
 /// group takes was read first. The index keeps its slots, each now naming its group.

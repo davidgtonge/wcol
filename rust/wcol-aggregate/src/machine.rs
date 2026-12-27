@@ -397,7 +397,7 @@ fn start_spill(c: &mut Common, parts: Parts, then: Then) -> Result<Phase, Error>
     let mut spill = spill::start(s, &mut c.resident, &mut c.spills, parts, stats)?;
     match write(c, &mut spill)? {
         Some(wait) => Ok(Phase::Spilling { spill, then, wait }),
-        None => sealed(c, &mut spill, &then),
+        None => sealed(c, &spill, &then),
     }
 }
 
@@ -407,7 +407,7 @@ fn write(c: &mut Common, spill: &mut Spill) -> Result<Option<SpillWait>, Error> 
 }
 
 /// `spill`'s run is sealed, so its groups are the partitions': go on as `then`.
-fn sealed(c: &mut Common, spill: &mut Spill, then: &Then) -> Result<Phase, Error> {
+fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
     let (resident, stats) = (&mut c.resident, &mut c.stats.spill);
     spill::commit(spill, &mut c.spills, resident, then.find(), stats)?;
     // Only the receiving reducer's first spill gives anything back: from it on, a receiving

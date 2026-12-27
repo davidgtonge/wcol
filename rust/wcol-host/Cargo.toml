@@ -16,8 +16,8 @@ wcol-plan = { path = "../wcol-plan", features = ["native"] }
 # The process's CPU time and resident peak (`getrusage`), and the machine's memory.
 libc = "0.2"
 # The native binaries' allocator (`alloc_track`), C built by `cc` as libzstd is.
-mimalloc = { version = "0.1.52", optional = true }
-libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true }
+mimalloc = { version = "3.7.3", optional = true }
+libmimalloc-sys = { version = "3.7.3", optional = true }
 
 [dev-dependencies]
 # The floors' tests build a reducer.

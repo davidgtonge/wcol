@@ -123,6 +123,22 @@ pub trait RemoteVersion: RangeRead {
     fn read_until(&self, buf: &mut [u8], offset: u64, until: &Until) -> WcolResult<()>;
 }
 
+/// One of a query's files, while it is read.
+#[derive(Clone, Copy)]
+pub enum Lent<'a> {
+    Here(Source<'a>),
+    Elsewhere(&'a dyn RemoteVersion),
+}
+
+impl<'a> Lent<'a> {
+    fn source(self) -> Source<'a> {
+        match self {
+            Self::Here(source) => source,
+            Self::Elsewhere(file) => Source::Remote(file),
+        }
+    }
+}
+
 /// A query. It may run more than once. Each run ends with an error if one of its files was written
 /// to since it was opened ([`ErrorClass::Retryable`]).
 pub struct Query {
@@ -255,9 +271,9 @@ impl Tables {
         self.files.iter().map(|open| &open.read)
     }
 
-    /// Each file, table by table: what is open of it if it is elsewhere, `None` if it is here.
-    pub fn elsewhere(&self) -> impl Iterator<Item = Option<&dyn RemoteVersion>> {
-        self.files.iter().map(|open| match &open.from {
+    /// What is open of each file elsewhere.
+    pub(crate) fn elsewhere(&self) -> impl Iterator<Item = &dyn RemoteVersion> {
+        self.files.iter().filter_map(|open| match &open.from {
             Place::Elsewhere { file, .. } => Some(&**file),
             Place::Here { .. } | Place::Memory(_) => None,
         })
@@ -310,11 +326,12 @@ impl Query {
         stop: &AtomicBool,
         run: impl FnOnce(&Runner) -> WcolResult<T>,
     ) -> WcolResult<T> {
-        let ran = read(&[&self.tables], |sources| {
+        let ran = read(&[&self.tables], |files| {
+            let sources: Vec<Source> = files.iter().map(|file| file.source()).collect();
             run(&Runner {
                 memory: self.limits.memory,
                 stop,
-                ..Runner::new(sources, executor)
+                ..Runner::new(&sources, executor)
             })
         });
         ran.map_err(|why| self.tables.naming(why))
@@ -359,10 +376,10 @@ impl Query {
 /// another. What was made of a file that was written to since it was opened, answer or failure, is
 /// refused, as some of it may be the old file's and some the new one's: the error is of that source.
 /// Each read of one that is elsewhere has said so itself, in the same words.
-pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Source]) -> WcolResult<T>) -> WcolResult<T> {
+pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Lent]) -> WcolResult<T>) -> WcolResult<T> {
     let files = || tables.iter().flat_map(|tables| &tables.files);
-    let sources: Vec<Source> = files().map(OpenFile::source).collect();
-    let made = read(&sources);
+    let lent: Vec<Lent> = files().map(OpenFile::lent).collect();
+    let made = read(&lent);
     for (at, open) in files().enumerate() {
         if open.is_written_to() {
             let why = WcolError::new(ErrorClass::Retryable, "it changed while a query read it");
@@ -376,11 +393,11 @@ pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Source]) -> WcolResult<T>
 }
 
 impl OpenFile {
-    fn source(&self) -> Source<'_> {
+    fn lent(&self) -> Lent<'_> {
         match &self.from {
-            Place::Here { file, .. } => Source::File(file),
-            Place::Elsewhere { file, .. } => Source::Remote(&**file),
-            Place::Memory(table) => Source::Held(table),
+            Place::Here { file, .. } => Lent::Here(Source::File(file)),
+            Place::Elsewhere { file, .. } => Lent::Elsewhere(&**file),
+            Place::Memory(table) => Lent::Here(Source::Held(table)),
         }
     }
 

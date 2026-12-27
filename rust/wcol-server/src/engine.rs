@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use wcol::native_job::{
     default_scans, plan, remote_scans, run_job_on, GraphRun, Runner, StepTables,
 };
-use wcol::query::{self, RemoteVersion};
+use wcol::query::{self, Lent, RemoteVersion};
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
 use wcol_data::stop::Until;
 use wcol_host::run_native::{Source, Threads};
@@ -40,28 +40,32 @@ enum Open {
 }
 
 impl Open {
-    /// How many files it has.
-    fn count(&self) -> usize {
-        match self {
-            Self::Files(tables) => tables.files().count(),
-            Self::Lake(files) => files.len(),
-        }
-    }
-
-    /// Each of its files: as it is read if it is elsewhere, `None` if it is here.
-    fn elsewhere(&self) -> Vec<Option<&dyn RemoteVersion>> {
-        match self {
-            Self::Files(tables) => tables.elsewhere().collect(),
-            Self::Lake(files) => (files.iter())
-                .map(|data| Some(&data.file as &dyn RemoteVersion))
-                .collect(),
-        }
-    }
-
     fn any_elsewhere(&self) -> bool {
         match self {
             Self::Files(tables) => tables.any_elsewhere(),
             Self::Lake(_) => true,
+        }
+    }
+}
+
+/// A file as a run reads it.
+enum Input<'a> {
+    Here(Source<'a>),
+    Elsewhere(CachedFile<'a>),
+}
+
+impl Input<'_> {
+    fn source(&self) -> Source<'_> {
+        match self {
+            Self::Here(source) => *source,
+            Self::Elsewhere(file) => Source::Remote(file),
+        }
+    }
+
+    fn cached(&self) -> Option<&CachedFile<'_>> {
+        match self {
+            Self::Here(_) => None,
+            Self::Elsewhere(file) => Some(file),
         }
     }
 }
@@ -214,10 +218,10 @@ impl Engine {
 
         let tables: Vec<Open> = (tables.iter())
             .map(|version| match version {
-                Version::Files(files) => Open::Files(Arc::clone(files)),
-                Version::Snapshot(_) => Open::Lake(lakes.next().unwrap_or_default()),
+                Version::Files(files) => Ok(Open::Files(Arc::clone(files))),
+                Version::Snapshot(_) => lakes.next().map(Open::Lake).ok_or_else(misplaced),
             })
-            .collect();
+            .collect::<WcolResult<_>>()?;
         let files = tables.iter().flat_map(|open| match open {
             Open::Files(files) => files.files().cloned().collect(),
             Open::Lake(files) => (files.iter())
@@ -280,15 +284,13 @@ impl Planned<'_> {
         let (JobPlan::Json(_, JsonGraph { exec, .. })
         | JobPlan::Parquet(_, ParquetGraph { exec, .. })
         | JobPlan::CreateModel { exec, .. }) = &self.job;
-        let own = self.tables.iter().map(|open| open.count()).sum();
-        prefetch::scanned(exec, own)
+        prefetch::scanned(exec, self.request.files.len())
     }
 
     /// Run it on `workers`.
     pub fn run(&self, workers: usize) -> WcolResult<Result<Answer, TooLarge>> {
         let started = Instant::now();
-        let cached = self.cached()?;
-        let threads = match cached.iter().any(Option::is_some) {
+        let threads = match self.tables.iter().any(Open::any_elsewhere) {
             true => Threads {
                 io: REQUESTS,
                 io_places: REQUESTS,
@@ -302,16 +304,18 @@ impl Planned<'_> {
                 Open::Lake(_) => None,
             })
             .collect();
-        let ran = query::read(&files, |files| {
+        let ran = query::read(&files, |lent| {
+            let inputs = self.inputs(lent)?;
+            let sources: Vec<Source> = inputs.iter().map(Input::source).collect();
             let on = Runner {
-                sources: &self.sources(files, &cached),
+                sources: &sources,
                 executor: threads.into(),
                 memory: self.limits.memory,
                 answer: self.limits.answer,
                 stop: self.until.flag(),
             };
             run_job_on(&self.request, &self.job, |exec, tables| {
-                self.run_graph(&on, &cached, exec, tables)
+                self.run_graph(&on, &inputs, exec, tables)
             })
         });
         let ran = ran.map_err(|why| match why.source() {
@@ -340,48 +344,49 @@ impl Planned<'_> {
         }))
     }
 
-    /// Each file of its tables: as one query reads it if it is elsewhere, `None` if it is here.
-    fn cached(&self) -> WcolResult<Vec<Option<CachedFile<'_>>>> {
+    /// Its files in the order it was planned over, `lent` being those that are of no lake.
+    fn inputs<'a>(&'a self, lent: &[Lent<'a>]) -> WcolResult<Vec<Input<'a>>> {
         let query = self.engine.remote.as_ref().map_or(0, Remote::begin);
-        let cached = |file: Option<_>| {
-            file.map(|file| Ok((self.engine.remote()?).cached(file, query, &self.until)))
-                .transpose()
+        let elsewhere = |file: &'a dyn RemoteVersion| -> WcolResult<Input<'a>> {
+            let remote = self.engine.remote()?;
+            Ok(Input::Elsewhere(remote.cached(file, query, &self.until)))
         };
-        (self.tables.iter().flat_map(Open::elsewhere))
-            .map(cached)
-            .collect()
-    }
-
-    /// The files of its tables as a run's sources, `files` being those that are of no lake: each that
-    /// is elsewhere is read as it is `cached`.
-    fn sources<'a>(
-        &self,
-        files: &[Source<'a>],
-        cached: &'a [Option<CachedFile<'_>>],
-    ) -> Vec<Source<'a>> {
-        let mut files = files.iter().copied();
-        let own = |open: &Open| match open {
-            Open::Files(_) => files.by_ref().take(open.count()).map(Some).collect(),
-            Open::Lake(files) => vec![None; files.len()],
-        };
-        let own: Vec<Option<Source>> = self.tables.iter().flat_map(own).collect();
-        let source = |(own, cached): (_, &'a Option<CachedFile<'_>>)| {
-            let cached = cached.as_ref().map(|file| Source::Remote(file));
-            cached.or(own)
-        };
-        own.into_iter().zip(cached).filter_map(source).collect()
+        let mut lent = lent.iter();
+        let mut inputs = Vec::with_capacity(self.request.files.len());
+        for open in &self.tables {
+            match open {
+                Open::Files(tables) => {
+                    for _ in tables.files() {
+                        inputs.push(match lent.next().ok_or_else(misplaced)? {
+                            Lent::Here(source) => Input::Here(*source),
+                            Lent::Elsewhere(file) => elsewhere(*file)?,
+                        });
+                    }
+                }
+                Open::Lake(files) => {
+                    for data in files {
+                        inputs.push(elsewhere(&data.file)?);
+                    }
+                }
+            }
+        }
+        // A plan names its files by their place alone, so one too few would have others read as it.
+        match lent.next().is_none() && inputs.len() == self.request.files.len() {
+            true => Ok(inputs),
+            false => Err(misplaced()),
+        }
     }
 
     /// Run `exec`, a graph over its files and then `tables`, fetching ahead what its scans may read
-    /// of those that are `cached`.
+    /// of those of `inputs` that are elsewhere.
     fn run_graph(
         &self,
         on: &Runner,
-        cached: &[Option<CachedFile>],
+        inputs: &[Input],
         exec: &ExecutionPlan,
         tables: &mut StepTables,
     ) -> WcolResult<Result<GraphRun, TooLarge>> {
-        let file = |source: usize| cached.get(source)?.as_ref();
+        let file = |source: usize| inputs.get(source)?.cached();
         let ahead = prefetch::requests(exec, |source| file(source).is_some(), self.limits.ahead);
         let requests: Vec<(&CachedFile, Range<u64>)> = (ahead.into_iter())
             .filter_map(|request| Some((file(request.source)?, request.blocks)))
@@ -407,6 +412,11 @@ impl Planned<'_> {
             ran
         })
     }
+}
+
+fn misplaced() -> WcolError {
+    let why = "a query's files are not those it was planned over";
+    WcolError::new(ErrorClass::Bug, why)
 }
 
 /// `answer` with its columns named in lower case, as Trino names them.
@@ -436,7 +446,56 @@ impl Clock {
 
 #[cfg(test)]
 mod tests {
-    use super::in_lower_case;
+    use wcol::query;
+    use wcol_data::error::ErrorClass;
+    use wcol_data::stop::Until;
+
+    use super::{in_lower_case, Engine, Limits, Open};
+    use crate::tables::Table;
+
+    /// Files that are not those of the plan are a fault, and never read as each other.
+    #[test]
+    fn a_query_whose_files_are_out_of_step_fails() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/flat.parquet"
+        );
+        let table = Table::Files(query::Table {
+            name: "t".into(),
+            files: vec![path.into()],
+            types: Vec::new(),
+            uncut: false,
+        });
+        let limits = Limits {
+            workers: 1,
+            memory: 1 << 30,
+            row_cap: 0,
+            answer: u64::MAX,
+            ahead: 0,
+            time: None,
+        };
+        let engine = Engine { remote: None };
+        let version = engine.locate(&table, None, &Until::Never).unwrap();
+        let sql = "SELECT COUNT(*) FROM t";
+        let planned = || {
+            let planned = engine.plan(
+                std::slice::from_ref(&version),
+                sql.into(),
+                limits,
+                &Until::Never,
+            );
+            planned.unwrap()
+        };
+        assert!(planned().run(1).unwrap().is_ok());
+
+        let (mut fewer, mut more) = (planned(), planned());
+        fewer.tables = vec![Open::Lake(Vec::new())];
+        more.request.files.push(more.request.files[0].clone());
+        for planned in [fewer, more] {
+            let failed = planned.run(1).err().unwrap();
+            assert_eq!(failed.class(), ErrorClass::Bug, "{failed}");
+        }
+    }
 
     #[test]
     fn names_columns_in_lower_case() {

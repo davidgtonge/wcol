@@ -83,7 +83,7 @@ impl Stores {
         if !tables.current_here() {
             return Ok(false);
         }
-        let elsewhere: Vec<_> = tables.elsewhere().flatten().collect();
+        let elsewhere: Vec<_> = tables.elsewhere().collect();
         let current = concurrent::map(&elsewhere, REMOTE_READS, |file| file.is_current(until))?;
         Ok(current.into_iter().all(|current| current))
     }

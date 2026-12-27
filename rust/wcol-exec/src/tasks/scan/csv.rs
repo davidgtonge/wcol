@@ -75,6 +75,7 @@ struct Column {
 
 /// A read of part of a split.
 struct Window {
+    source: u16,
     ticket: u32,
     split: usize,
     /// Where in the file it starts.
@@ -259,6 +260,7 @@ impl CsvScan {
         let ticket = READ_TICKETS + self.next_ticket;
         self.next_ticket = (self.next_ticket + 1) % TICKETS;
         self.windows.push_back(Window {
+            source: self.source,
             ticket,
             split,
             start,
@@ -484,7 +486,7 @@ impl Window {
         let place = self.start + (parsed + at) as u64;
         let help = if self.alone { "" } else { ONE_SPLIT };
         let message = format!("CSV: byte {place} of the file: {what}{help}");
-        WcolError::new(ErrorClass::BadInput, message)
+        WcolError::new(ErrorClass::BadInput, message).of_source(self.source)
     }
 
     fn malformed(&self, why: Malformed, dialect: &Dialect) -> WcolError {

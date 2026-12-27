@@ -22,8 +22,8 @@ pub use values::ValuesError;
 use crate::program::codec::{
     decode_count_bound, decode_schema_inputs, encode_count_bound, encode_schema_inputs,
 };
+use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
-use crate::program::stream_program::PlanCursor;
 use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE};
 use crate::program::types::{
     check_values, AddMultiple, AggExpr, Apply, GroupValue, Operand, ValueOp,
@@ -154,7 +154,7 @@ fn encode_value(value: GroupValue, out: &mut Vec<u8>) {
     out.extend_from_slice(&c.to_le_bytes());
 }
 
-fn decode_value(cur: &mut PlanCursor<'_>) -> Result<GroupValue, Malformed> {
+fn decode_value(cur: &mut Cursor<'_>) -> Result<GroupValue, Malformed> {
     let tag = cur.u8()?;
     if tag == APPLY {
         let tag = cur.u8()?;
@@ -219,7 +219,7 @@ pub fn decode_finalise_program(program: &[u8]) -> Result<FinaliseProgram, WireEr
     read_program(op, &mut cur).map_err(|why| ProgramKind::Finalise.malformed(why))
 }
 
-fn read_program(op: u8, cur: &mut PlanCursor<'_>) -> Result<FinaliseProgram, Malformed> {
+fn read_program(op: u8, cur: &mut Cursor<'_>) -> Result<FinaliseProgram, Malformed> {
     if op != OP_FINALISE {
         return Err(Malformed::Invalid("not a finaliser program"));
     }
@@ -255,8 +255,7 @@ fn read_program(op: u8, cur: &mut PlanCursor<'_>) -> Result<FinaliseProgram, Mal
     if input == FinaliseInput::Rows && grouped {
         return Err(Malformed::Invalid("a row finaliser has no groups"));
     }
-    let steps_bytes = cur.u32()? as usize;
-    let steps = decode_coordinator_steps(cur.bytes(steps_bytes)?)?;
+    let steps = decode_coordinator_steps(cur.bytes()?)?;
     cur.end()?;
     Ok(FinaliseProgram {
         producer_count,

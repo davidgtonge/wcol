@@ -26,7 +26,8 @@ use wcol_aggregate::stream::StreamError;
 use wcol_aggregate::text::MAX_TEXT;
 use wcol_aggregate::{Action, Event, Invalid, Op, Reducer};
 
-use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
+use crate::program::cursor::Cursor;
+use crate::program::stream_program::{plan_header, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
 };
@@ -118,7 +119,7 @@ impl ReduceTask {
     /// Open the hash reducer program whose body `cur` is at, one input port per scan, its output
     /// slot `slot_bytes`, its runs' parts as the host takes them.
     pub(crate) fn open(
-        cur: &mut PlanCursor<'_>,
+        cur: &mut Cursor<'_>,
         input_ports: u32,
         budget_share: u32,
         slot_bytes: usize,
@@ -217,11 +218,9 @@ pub fn aggregate_error(error: AggError) -> WcolError {
             ErrorClass::BadInput,
             "a SUM, or an integer computed from the aggregates, does not fit in 128 bits".into(),
         ),
-        AggError::Unproven => (
-            ErrorClass::BadInput,
-            "a value it groups by is NULL, or wider, where the file says no value is".into(),
-        ),
-        AggError::Mismatch | AggError::Full => {
+        // `Unproven`: a REQUIRED column's aggregate that does not count every row. Such a column
+        // has no way to say NULL in its file, so the plan or the engine is wrong.
+        AggError::Unproven | AggError::Mismatch | AggError::Full => {
             (ErrorClass::Bug, format!("an aggregate failed: {error:?}"))
         }
     };
@@ -251,25 +250,17 @@ pub fn stream_error(error: StreamError) -> WcolError {
     WcolError::new(ErrorClass::Retryable, what)
 }
 
-/// A config the reducer refuses is the plan's bug, unless the allocator refused it or its
-/// sizes pass what `usize` counts: those are a valid plan's, as a budget's table or a LIMIT
-/// and OFFSET's groups where `usize` is 32 bits, so WCOL's limit on it.
-pub fn config_class(error: ConfigError) -> ErrorClass {
-    match error {
-        ConfigError::OutOfMemory => ErrorClass::Retryable,
-        ConfigError::TooLarge => ErrorClass::Refused,
-        ConfigError::Invalid(_) => ErrorClass::Bug,
-    }
-}
-
 impl Unsupported {
     /// At run time: the planner refuses what the reducer cannot run, so a program that reaches
-    /// it unsupported is the plan's bug, unless the allocator refused its tables or they are
-    /// past what the machine counts ([`config_class`]).
+    /// it unsupported is the plan's bug, unless the allocator refused its tables or their sizes
+    /// pass what `usize` counts: those are a valid plan's, as a budget's table or a LIMIT and
+    /// OFFSET's groups where `usize` is 32 bits, so WCOL's limit on it.
     pub fn class(&self) -> ErrorClass {
         match self {
-            Self::Config(error) => config_class(*error),
-            Self::NoSuchColumn(_)
+            Self::Config(ConfigError::OutOfMemory) => ErrorClass::Retryable,
+            Self::Config(ConfigError::TooLarge) => ErrorClass::Refused,
+            Self::Config(ConfigError::Invalid(_))
+            | Self::NoSuchColumn(_)
             | Self::NotANumber(_)
             | Self::SpillOff
             | Self::Unsized

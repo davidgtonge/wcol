@@ -13,7 +13,7 @@ use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::Cut;
 use wcol_data::error::{ErrorClass, WcolError};
 
-use crate::program::error::tests::assert_refuses_damage;
+use crate::program::error::tests::{assert_refuses_damage, changed};
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
 use crate::stream_pool::{PoolPorts, StreamPoolSession, STEP_FAILED};
@@ -85,9 +85,17 @@ fn a_damaged_reducer_program_is_refused() {
     // The aggregates sent, where they are not its own, end the program: without them it is whole.
     let mut sending = decode(&bytes).unwrap();
     sending.emit_aggregates = Some(sending.aggregates.clone());
-    let sending = super::encode_program(&sending);
-    for len in bytes.len() + 1..sending.len() {
-        assert!(decode(&sending[..len]).is_err(), "cut at {len}");
+    let sent = super::encode_program(&sending);
+    for len in bytes.len() + 1..sent.len() {
+        assert!(decode(&sent[..len]).is_err(), "cut at {len}");
+    }
+    // Damaged, they are refused or read as others: never as none, nor as the rest of it changed.
+    for damaged in changed(&sent, bytes.len()) {
+        if let Ok(mut read) = decode(&damaged) {
+            assert!(read.emit_aggregates.is_some());
+            read.emit_aggregates.clone_from(&sending.emit_aggregates);
+            assert_eq!(read, sending);
+        }
     }
 }
 
@@ -535,6 +543,8 @@ fn a_reducer_failure_takes_its_class_from_where_it_started() {
         class(Error::Aggregate(AggError::Overflow)),
         ErrorClass::BadInput
     );
+    // A column that is REQUIRED has no NULL in any file, so one that lacks a value is WCOL's.
+    assert_eq!(class(Error::Aggregate(AggError::Unproven)), ErrorClass::Bug);
     assert_eq!(class(Error::Internal("broken")), ErrorClass::Bug);
 }
 
@@ -560,14 +570,13 @@ fn an_input_the_reducer_refuses_is_a_reducer_failure() {
 /// allocator refuses may fit another time; any other config the planner should not have made.
 #[test]
 fn a_config_s_failure_takes_its_class_from_what_refused_it() {
-    use crate::tasks::reduce::{config_class, ConfigError, Unsupported};
+    use crate::tasks::reduce::{ConfigError, Unsupported};
     use wcol_aggregate::Invalid;
-    let class = |error| (config_class(error), Unsupported::Config(error).class());
-    let both = |class| (class, class);
-    assert_eq!(class(ConfigError::TooLarge), both(ErrorClass::Refused));
-    assert_eq!(class(ConfigError::OutOfMemory), both(ErrorClass::Retryable));
+    let class = |error| Unsupported::Config(error).class();
+    assert_eq!(class(ConfigError::TooLarge), ErrorClass::Refused);
+    assert_eq!(class(ConfigError::OutOfMemory), ErrorClass::Retryable);
     let invalid = ConfigError::Invalid(Invalid::KeyParts);
-    assert_eq!(class(invalid), both(ErrorClass::Bug));
+    assert_eq!(class(invalid), ErrorClass::Bug);
 }
 
 /// What a query's writer can act on is said in words; a bug keeps its name in the code.

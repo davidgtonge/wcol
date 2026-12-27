@@ -9,7 +9,8 @@ use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
 use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Budgets, Config, Error, HEADER_BYTES};
 
-use crate::program::codec::{push_var, read_var, read_var_u32};
+use crate::program::codec::push_var;
+use crate::program::cursor::Cursor;
 use crate::program::error::Malformed;
 use crate::tasks::scan::program::absent;
 use crate::tasks::scan::program::ingest::IngestGroup;
@@ -45,15 +46,15 @@ pub fn encode_scanner_settings(settings: &ScannerSettings, out: &mut Vec<u8>) {
     push_var(out, u64::from(settings.reads));
 }
 
-pub fn decode_scanner_settings(cur: &mut &[u8]) -> Result<ScannerSettings, Malformed> {
+pub fn decode_scanner_settings(cur: &mut Cursor<'_>) -> Result<ScannerSettings, Malformed> {
     Ok(ScannerSettings {
-        page_bytes: read_var(cur)?,
-        dictionary_bytes: read_var(cur)?,
-        string_bytes: read_var(cur)?,
-        window: read_var_u32(cur)?,
-        read_bytes: read_var(cur)?,
-        gap_bytes: read_var(cur)?,
-        reads: read_var_u32(cur)?,
+        page_bytes: cur.var()?,
+        dictionary_bytes: cur.var()?,
+        string_bytes: cur.var()?,
+        window: cur.var_u32()?,
+        read_bytes: cur.var()?,
+        gap_bytes: cur.var()?,
+        reads: cur.var_u32()?,
     })
 }
 
@@ -209,7 +210,8 @@ fn error_class(error: Error) -> ErrorClass {
             Problem::PageTooLarge(_)
             | Problem::DictionaryTooLarge { .. }
             | Problem::HeaderTooLarge
-            | Problem::ValueTooLong => ErrorClass::Refused,
+            | Problem::ValueTooLong
+            | Problem::Malformed(wcol_parquet::Malformed::Encoding(_)) => ErrorClass::Refused,
             Problem::Malformed(_)
             | Problem::UndeclaredIds
             | Problem::Rows
@@ -221,38 +223,41 @@ fn error_class(error: Error) -> ErrorClass {
 }
 
 /// The scanner's `error` for whoever has the file: its class ([`error_class`]), and what is wrong
-/// and where, the column by its name in `names` and the row group by its number in the file.
+/// and where, the column by its name in `names` and the row group by its number in the file, which
+/// is the error's source.
 pub fn describe(error: Error, names: &[String], row_groups: &[RowGroupAt]) -> WcolError {
-    let class = error_class(error);
-    let place = |column: usize, row_group: Option<usize>| {
+    let row_group = match error {
+        Error::Column(ColumnError { row_group, .. }) => row_groups.get(row_group),
+        Error::Unsupported { row_group, .. } => row_group.and_then(|at| row_groups.get(at)),
+        Error::OutOfMemory | Error::Config(_) | Error::RowGroups => None,
+    };
+    let place = |column: usize| {
         let name = names.get(column).map_or("?", String::as_str);
-        match row_group.and_then(|at| row_groups.get(at)) {
-            Some(RowGroupAt { row_group, .. }) => {
-                format!("column '{name}' in row group {row_group}")
-            }
+        match row_group {
+            Some(at) => format!("column '{name}' in row group {}", at.row_group),
             None => format!("column '{name}'"),
         }
     };
     let message = match error {
         Error::Column(ColumnError {
             column,
-            row_group,
             page,
             problem,
+            ..
         }) => {
             let (_, page) = source_offset(page);
-            let place = place(column, Some(row_group));
+            let place = place(column);
             format!("{place}, page at byte {page} of the file: {problem}")
         }
-        Error::Unsupported {
-            column,
-            row_group,
-            why,
-        } => format!("{}: {why}", place(column, row_group)),
+        Error::Unsupported { column, why, .. } => format!("{}: {why}", place(column)),
         Error::OutOfMemory => "there is not enough memory to read the file".into(),
         Error::Config(_) | Error::RowGroups => format!("scanner: {error:?}"),
     };
-    WcolError::new(class, message)
+    let described = WcolError::new(error_class(error), message);
+    match row_group {
+        Some(at) => described.of_source(at.source),
+        None => described,
+    }
 }
 
 /// What the scanner does not scan of a valid file is refused, and its own errors keep their
@@ -261,7 +266,7 @@ pub fn describe(error: Error, names: &[String], row_groups: &[RowGroupAt]) -> Wc
 impl From<Unscannable> for WcolError {
     fn from(err: Unscannable) -> Self {
         let class = match err {
-            Unscannable::Scanner(ref error) => error.class(),
+            Unscannable::Scanner(error) => return error,
             Unscannable::TooLarge { .. } | Unscannable::TooFar { .. } => ErrorClass::Refused,
             Unscannable::MissingChunk { .. }
             | Unscannable::UnknownColumn(_)

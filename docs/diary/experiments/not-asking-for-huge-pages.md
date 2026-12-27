@@ -1,6 +1,6 @@
 # Not asking for huge pages, rather than turning them off
 
-> **Rejected** (kept [PR #524](https://github.com/davidgtonge/wcol/pull/524)'s rule) · the code as patches in this entry's PR · earlier: [PR #547](https://github.com/davidgtonge/wcol/pull/547)
+> **Rejected** (kept [PR #524](https://github.com/davidgtonge/wcol/pull/524)'s rule) · [PR #622](https://github.com/davidgtonge/wcol/pull/622), with the code as patches · earlier: [PR #547](https://github.com/davidgtonge/wcol/pull/547)
 
 ## Hypothesis
 

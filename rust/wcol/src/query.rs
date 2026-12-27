@@ -24,14 +24,14 @@ use crate::file_version::FileVersion;
 use crate::native_job::{
     default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner, NEVER,
 };
-pub use crate::open_file::{is_elsewhere, Lent, RemoteVersion};
+pub use crate::open_file::{check_written_here, is_elsewhere, Lent, RemoteVersion};
 use crate::open_file::{OpenFile, Place, ToOpen};
 use wcol_host::run_native::{Executor, Source, Threads, IO_PLACES};
 
 pub use rows::Planned;
 
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
-const BATCH_ROWS: u32 = 32_768;
+pub const BATCH_ROWS: u32 = 32_768;
 
 /// The most threads that read files elsewhere, each of which waits for a server and not for this
 /// machine's disk: as many as a run has places for reads.
@@ -64,15 +64,13 @@ pub struct Limits {
 /// number of queries.
 pub struct Tables {
     tables: Vec<Named>,
-    /// The tables' files, table by table, a table in memory as one.
-    files: Vec<OpenFile>,
 }
 
 /// A table as a job names it.
 struct Named {
     name: String,
-    /// How many of [`Tables::files`] are its own.
-    files: usize,
+    /// Its files, in order, a table in memory as one.
+    files: Vec<OpenFile>,
     types: Vec<(String, Logical)>,
     /// Of files of Parquet, what planning would else derive from their footers for each query.
     statistics: Option<Arc<ParquetMetadataCatalog>>,
@@ -115,53 +113,56 @@ impl Tables {
         open: impl FnOnce(&mut dyn Iterator<Item = ToOpen<'_>>) -> WcolResult<Vec<OpenFile>>,
     ) -> WcolResult<Self> {
         check_table_names(tables.iter().map(|table| table.name.as_str()))?;
-        let files = open(&mut tables.iter().flat_map(|table| {
+        let mut files = open(&mut tables.iter().flat_map(|table| {
             let uncut = table.uncut;
             (table.files.iter()).map(move |path| ToOpen { path, uncut })
-        }))?;
-        let mut rest = files.iter().map(|open| open.read.clone());
+        }))?
+        .into_iter();
         let named = |table: Table| {
-            let own: Vec<TableFile> = rest.by_ref().take(table.files.len()).collect();
+            let files: Vec<OpenFile> = files.by_ref().take(table.files.len()).collect();
+            let read: Vec<TableFile> = files.iter().map(|open| open.read.clone()).collect();
             Named {
-                statistics: table_statistics(&table.name, &own),
-                files: table.files.len(),
+                statistics: table_statistics(&table.name, &read),
+                files,
                 name: table.name,
                 types: table.types,
             }
         };
         let tables = tables.into_iter().map(named).collect();
-        Ok(Self { files, tables })
+        Ok(Self { tables })
     }
 
     /// These and `table`, as `name`: an Arrow table, whose columns queries read where they lie.
     /// What it holds is not of a query's memory.
     pub fn with_arrow(mut self, name: impl Into<String>, table: ArrowTable) -> WcolResult<Self> {
+        let (file, held) = table.into_parts();
         self.tables.push(Named {
             name: name.into(),
-            files: 1,
+            files: vec![OpenFile {
+                read: TableFile::Held(Arc::new(file)),
+                from: Place::Memory(Arc::new(held)),
+            }],
             types: Vec::new(),
             statistics: None,
         });
         check_table_names(self.tables.iter().map(|table| table.name.as_str()))?;
-        let (file, held) = table.into_parts();
-        self.files.push(OpenFile {
-            read: TableFile::Held(Arc::new(file)),
-            from: Place::Memory(Arc::new(held)),
-        });
         Ok(self)
     }
 
+    /// The tables' files, table by table: a job's sources, in their order.
+    fn open_files(&self) -> impl Iterator<Item = &OpenFile> {
+        self.tables.iter().flat_map(|table| &table.files)
+    }
+
     /// Whether each file is still the one its path names, with nothing written to it. Of one that
-    /// is elsewhere only its server knows, so that is no ([`Stores::is_current`] asks).
-    ///
-    /// [`Stores::is_current`]: crate::remote::Stores::is_current
+    /// is elsewhere only its server knows, so that is no (`remote::Stores::is_current` asks).
     pub fn current(&self) -> bool {
         !self.any_elsewhere() && self.current_here()
     }
 
     /// [`Self::current`], of the files on this machine alone.
     pub(crate) fn current_here(&self) -> bool {
-        self.files.iter().all(|open| match &open.from {
+        self.open_files().all(|open| match &open.from {
             Place::Here { path, version, .. } => {
                 let now = std::fs::metadata(path).and_then(|file| FileVersion::of(&file));
                 now.is_ok_and(|now| now == *version)
@@ -175,7 +176,7 @@ impl Tables {
     fn naming(&self, why: WcolError) -> WcolError {
         let source = why.source().map(usize::from);
         match source
-            .and_then(|at| self.files.get(at))
+            .and_then(|at| self.open_files().nth(at))
             .map(|open| &open.from)
         {
             Some(Place::Here { path, .. }) => why.context(path.display()),
@@ -186,7 +187,8 @@ impl Tables {
 
     /// Whether any file is not on this machine.
     pub fn any_elsewhere(&self) -> bool {
-        (self.files.iter()).any(|open| matches!(open.from, Place::Elsewhere { .. }))
+        self.open_files()
+            .any(|open| matches!(open.from, Place::Elsewhere { .. }))
     }
 
     /// The scans of a query on `workers` within `memory` bytes, if it is not told.
@@ -211,7 +213,7 @@ impl Tables {
 
     /// What planning reads of each file, table by table.
     pub fn files(&self) -> impl Iterator<Item = &TableFile> {
-        self.files.iter().map(|open| &open.read)
+        self.open_files().map(|open| &open.read)
     }
 
     /// What planning keeps of each table's files ([`table_statistics`]), table by table.
@@ -222,7 +224,7 @@ impl Tables {
     /// What is open of each file elsewhere.
     #[cfg(feature = "remote")]
     pub(crate) fn elsewhere(&self) -> impl Iterator<Item = &dyn RemoteVersion> {
-        self.files.iter().filter_map(|open| match &open.from {
+        self.open_files().filter_map(|open| match &open.from {
             Place::Elsewhere { file, .. } => Some(&**file),
             Place::Here { .. } | Place::Memory(_) => None,
         })
@@ -236,7 +238,7 @@ impl Tables {
     fn named(&self) -> Vec<NativeTable<'_>> {
         let tables = self.tables.iter().map(|table| NativeTable {
             name: &table.name,
-            files: table.files,
+            files: table.files.len(),
             types: table.types.clone(),
         });
         tables.collect()
@@ -329,7 +331,7 @@ impl Query {
 /// refused, as some of it may be the old file's and some the new one's: the error is of that source.
 /// Each read of one that is elsewhere has said so itself, in the same words.
 pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Lent]) -> WcolResult<T>) -> WcolResult<T> {
-    let files = || tables.iter().flat_map(|tables| &tables.files);
+    let files = || tables.iter().flat_map(|tables| tables.open_files());
     let lent: Vec<Lent> = files().map(OpenFile::lent).collect();
     let made = read(&lent);
     for (at, open) in files().enumerate() {

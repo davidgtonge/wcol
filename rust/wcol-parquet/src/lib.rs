@@ -47,7 +47,7 @@ use std::collections::TryReserveError;
 use std::ops::Range;
 
 use arena::Arena;
-use column::{ChunkReader, ColumnError, Dictionaries, Output};
+use column::{ChunkReader, ColumnError, Dictionaries, Output, Problem, Shortage};
 use footer::Unsupported;
 use schedule::Op;
 use wcol_data::{DictRef, WcolColumn};
@@ -149,6 +149,36 @@ impl From<ColumnError> for Error {
     }
 }
 
+/// A page or a dictionary the scan has too little room for. It took nothing of it, and loads it
+/// again in a later step, so a host that gives it room ([`Scanner::grow`]) steps on. One that
+/// steps without growing is asked the same again, forever; one with no room to give ends its scan,
+/// with this as its error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeedRoom {
+    pub column: usize,
+    pub row_group: usize,
+    /// Where the page starts in the file.
+    pub page: u64,
+    pub shortage: Shortage,
+}
+
+impl From<NeedRoom> for Error {
+    fn from(need: NeedRoom) -> Self {
+        let NeedRoom {
+            column,
+            row_group,
+            page,
+            shortage,
+        } = need;
+        Self::Column(ColumnError {
+            column,
+            row_group,
+            page,
+            problem: Problem::Room(shortage),
+        })
+    }
+}
+
 /// What the host tells the scanner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
@@ -177,6 +207,8 @@ pub enum Action<'a> {
     NeedRowGroups {
         room: usize,
     },
+    /// Grow the scan's room, or end the scan.
+    NeedRoom(NeedRoom),
     /// Reads are in flight, or row groups asked for, and nothing else can be done.
     Wait,
     Done,

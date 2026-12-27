@@ -11,7 +11,6 @@ use arrow_array::{
 };
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::physical_plan::streaming::StreamingTableExec;
 use datafusion::prelude::SessionContext;
 use datafusion_catalog::TableProvider;
 use datafusion_common::DataFusionError;
@@ -131,8 +130,8 @@ async fn what_wcol_is_asked_whole_is_what_datafusion_finds() {
     let [alone, beside] = both(wcol_datafusion::optimizer_rules()).await;
     for sql in [
         "SELECT COUNT(*), COUNT(n), SUM(n), AVG(n), MIN(n), MAX(n) FROM t",
-        "SELECT SUM(\"Long\"), AVG(\"Long\"), MIN(s), MAX(s), MIN(day), MAX(day) FROM t",
-        "SELECT SUM(n), COUNT(*), AVG(n), MIN(s) FROM t WHERE n > 1000",
+        "SELECT SUM(\"Long\"), AVG(\"Long\"), MIN(day), MAX(day) FROM t",
+        "SELECT SUM(n), COUNT(*), AVG(n), MIN(day) FROM t WHERE n > 1000",
         "SELECT COUNT(DISTINCT s), COUNT(DISTINCT n), COUNT(DISTINCT day) FROM t",
         "SELECT s, COUNT(*) FROM t GROUP BY s",
         "SELECT s, COUNT(DISTINCT n) AS u, SUM(n) FROM t WHERE s <> '' GROUP BY s",
@@ -173,7 +172,7 @@ async fn what_wcol_is_asked_whole_is_what_datafusion_finds() {
         // Of some of its columns.
         "SELECT s FROM (SELECT s, SUM(n), COUNT(*) AS c FROM t GROUP BY s) ORDER BY c DESC, s LIMIT 2",
         "SELECT c, s FROM (SELECT s, COUNT(DISTINCT n), COUNT(*) AS c FROM t GROUP BY s) WHERE c > 9",
-        "SELECT a FROM (SELECT SUM(n) AS a, MIN(s) AS b FROM t WHERE n > 1000)",
+        "SELECT a FROM (SELECT SUM(n) AS a, MIN(day) AS b FROM t WHERE n > 1000)",
         "SELECT a FROM (SELECT \"Long\" AS a, s FROM t ORDER BY s, a LIMIT 9)",
     ] {
         assert!(is_asked_whole(&beside, sql).await, "{sql}");
@@ -201,6 +200,7 @@ async fn what_wcol_may_answer_otherwise_is_not_asked_whole() {
     for sql in [
         "SELECT x, COUNT(*) FROM t GROUP BY x",
         "SELECT MIN(x), MAX(x), SUM(x) FROM t",
+        "SELECT MIN(s), MAX(s) FROM t",
         "SELECT s, COUNT(*) FROM t WHERE x > 20 GROUP BY s",
         "SELECT s, SUM(n) FILTER (WHERE n > 3) FROM t GROUP BY s",
         "SELECT SUM(DISTINCT n) FROM t",
@@ -317,8 +317,8 @@ async fn asked(context: &SessionContext, sql: &str) -> String {
     let mut asked = String::new();
     while let Some(plan) = plans.pop() {
         plans.extend(plan.children().into_iter().cloned());
-        if let Some(scan) = plan.downcast_ref::<StreamingTableExec>() {
-            asked += &format!("{:?}", scan.partitions());
+        if plan.name() == "WcolExec" {
+            asked += &format!("{plan:?}");
         }
     }
     asked
@@ -405,11 +405,10 @@ async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
     for (filters, rest) in [(&filter[..], " WHERE (\"c\" > 9000)"), (&[], " LIMIT 3")] {
         let plan = table.scan(&state, Some(&[1]), filters, Some(3));
         let plan = plan.await.unwrap();
-        let plan = plan.downcast_ref::<StreamingTableExec>();
         assert_eq!(
-            format!("{:?}", plan.unwrap().partitions()[0]),
+            format!("{plan:?}"),
             format!(
-                "Scan {{ asked: WCOL(SELECT \"c\" FROM (SELECT RegionID, COUNT(*) AS c FROM hits \
+                "WcolExec {{ asked: WCOL(SELECT \"c\" FROM (SELECT RegionID, COUNT(*) AS c FROM hits \
                  GROUP BY RegionID\n) AS t{rest}), schema: {:?} }}",
                 table.schema().project(&[1]).unwrap()
             )
@@ -417,10 +416,9 @@ async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
     }
 
     let plan = table.scan(&state, None, &[], None).await.unwrap();
-    let plan = plan.downcast_ref::<StreamingTableExec>();
-    let asked = format!("{:?}", plan.unwrap().partitions()[0]);
+    let asked = format!("{plan:?}");
     assert!(
-        asked.starts_with("Scan { asked: WCOL(SELECT RegionID, COUNT(*)"),
+        asked.starts_with("WcolExec { asked: WCOL(SELECT RegionID, COUNT(*)"),
         "{asked}"
     );
 

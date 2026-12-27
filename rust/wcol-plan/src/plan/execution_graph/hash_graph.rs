@@ -135,7 +135,7 @@ fn pad_partials(programs: &mut [NodeProgram], aggregates: &[AggExpr]) -> WcolRes
 
 /// Scan tasks emit their partials partitioned by `keys` over `partitions`: the group keys, or a
 /// COUNT(DISTINCT)'s group and value (`hash_exchange_for`). One reducer task owns each
-/// partition of a family. The finalizer merges reducer partials, then runs `steps`; it does not
+/// partition of a family. The finalizer merges reducer partials, then runs `tail`; it does not
 /// see the scan rows.
 ///
 /// Several families that partition by the group keys each hold a part of the same groups on one
@@ -149,7 +149,7 @@ pub(crate) fn build_hash_graph(
     partitions: u32,
     merge: &Merge,
     config: &PhysicalPlannerConfig,
-    steps: Vec<CoordinatorStep>,
+    tail: TailProgram,
 ) -> WcolResult<ExecutionGraph> {
     let Some(first) = programs.first() else {
         return Err("hash graph has no scans or reducers".into());
@@ -197,8 +197,8 @@ pub(crate) fn build_hash_graph(
     }
     let edges = graph.reducer_edges(&tasks);
     match (merge.writers, layout.whole) {
-        (Writers::EachPartition, true) => graph.sharded(tasks, edges, slot, steps),
-        (Writers::EachPartition, false) | (Writers::One, _) => graph.merged(tasks, edges, steps),
+        (Writers::EachPartition, true) => graph.sharded(tasks, edges, slot, tail),
+        (Writers::EachPartition, false) | (Writers::One, _) => graph.merged(tasks, edges, tail),
     }
 }
 
@@ -291,24 +291,15 @@ impl HashGraph<'_> {
         edges
     }
 
-    /// The finaliser of `producer_count` streams of the reducers' output, read as `input`.
-    fn finaliser(
-        &self,
-        producer_count: u32,
-        input: FinaliseInput,
-        steps: Vec<CoordinatorStep>,
-    ) -> Result<TaskProgram, Refusal> {
+    /// The groups of the reducers' output, as a finaliser reads them.
+    fn groups(&self) -> Result<Groups, Refusal> {
         let aggregate = &self.merge.aggregate;
-        finaliser_program(
-            producer_count,
-            input,
-            self.catalog.clone(),
-            aggregate.group_by.clone(),
-            self.folded.aggregate.aggregates.clone(),
-            aggregate.computed.clone(),
-            steps,
-        )
-        .map(TaskProgram::Finaliser)
+        readable(Groups {
+            catalog: self.catalog.clone(),
+            group_by: aggregate.group_by.clone(),
+            aggregates: self.folded.aggregate.aggregates.clone(),
+            computed: aggregate.computed.clone(),
+        })
     }
 
     /// A shard per partition, written from that partition alone on its reducer's slot, `slot`
@@ -319,13 +310,17 @@ impl HashGraph<'_> {
         mut tasks: Vec<ExecutionTask>,
         mut edges: Vec<ExecutionEdge>,
         slot: u32,
-        steps: Vec<CoordinatorStep>,
+        tail: TailProgram,
     ) -> WcolResult<ExecutionGraph> {
         let export_base = tasks.len() as u32;
+        let program = TaskProgram::Finaliser(FinaliseProgram {
+            producer_count: 1,
+            input: FinaliseInput::Stream(self.groups()?),
+            tail,
+        });
         for partition in 0..self.layout.outputs() {
-            let program = self.finaliser(1, FinaliseInput::Stream, steps.clone())?;
             let (id, slot) = (export_base + partition, SlotId::Node(slot + partition));
-            tasks.push(ExecutionTask::fed_by_edges(id, slot, program));
+            tasks.push(ExecutionTask::fed_by_edges(id, slot, program.clone()));
             edges.push(ExecutionEdge {
                 from: self.scans + partition,
                 to: id,
@@ -342,16 +337,21 @@ impl HashGraph<'_> {
         &self,
         mut tasks: Vec<ExecutionTask>,
         mut edges: Vec<ExecutionEdge>,
-        steps: Vec<CoordinatorStep>,
+        tail: TailProgram,
     ) -> WcolResult<ExecutionGraph> {
         let outputs = self.layout.outputs();
         // Its table is sized as a reducer's, and its spill runs follow the reducers' sessions.
-        let input = FinaliseInput::Merge {
+        let input = FinaliseInput::Merge(MergeInput {
+            groups: self.groups()?,
             spill_target: reducer_target(&self.config.hash_aggregate),
             partition: self.layout.reducers(),
             having: (self.merge.aggregate.having.bound()).filter(|_| !self.layout.whole),
-        };
-        let program = self.finaliser(outputs, input, steps)?;
+        });
+        let program = TaskProgram::Finaliser(FinaliseProgram {
+            producer_count: outputs,
+            input,
+            tail,
+        });
         let root = ExecutionTask::fed_by_edges(tasks.len() as u32, SlotId::Coordinator, program);
         let read = &tasks[self.scans as usize..][..outputs as usize];
         edges.extend(whole_streams(read, &root, self.config));

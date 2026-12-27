@@ -202,7 +202,7 @@ pub fn fit_reads(
 ///
 /// A page cannot be bounded tighter than its chunk without reading the file, and a chunk holds
 /// many pages, so the page budget is loose: a planner with a memory limit may give pages less
-/// ([`Problem::PageTooLarge`](column::Problem::PageTooLarge) if one does not fit).
+/// ([`Action::NeedRoom`](crate::Action::NeedRoom) if one does not fit).
 pub fn footer_budgets(footer: &Footer, columns: &[usize]) -> Result<Budgets, Error> {
     check_columns(footer, columns)?;
     let mut most = (0usize, 0usize);

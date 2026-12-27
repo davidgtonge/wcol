@@ -30,6 +30,20 @@ async function assertQuiet(before) {
 await query({ t: TINY }, 'SELECT id FROM t').all();
 const idle = threads();
 
+// A new thread often gets the number of the one that ended last, which crashed mimalloc 3.3.
+test('a Worker that ends may be the first to load the package', async () => {
+  const load = `import(${JSON.stringify(new URL('../index.js', import.meta.url))})`;
+  const rows = `query({ t: ${JSON.stringify(TINY)} }, 'SELECT id FROM t').all()`;
+  const ask = `${load}.then(async ({ query }) => console.log((await ${rows}).length))`;
+  const program = `
+    import { once } from 'node:events';
+    import { Worker } from 'node:worker_threads';
+    for (let n = 0; n < 6; n++) await once(new Worker(${JSON.stringify(ask)}, { eval: true }), 'exit');`;
+  const flags = ['--input-type=module', '-e', program];
+  const { stdout } = await promisify(execFile)(process.execPath, flags);
+  assert.deepEqual(stdout.trim().split('\n'), Array(6).fill('8'));
+});
+
 test('a query nobody reads runs nothing', async () => {
   const unread = [query({ t: 'no such file' }, 'not SQL')];
   for (let n = 0; n < 1000; n++) unread.push(query({ hits }, LONG));

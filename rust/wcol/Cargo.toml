@@ -20,7 +20,7 @@ serde_json = "1"
 # The command's signals and the bench's counts of the process.
 libc = "0.2"
 # The `wcol` command's allocator, C built by `cc` as libzstd is.
-mimalloc = { version = "0.1.52", optional = true }
+mimalloc = { version = "3.7.3", optional = true }
 # Text is checked as it becomes Arrow's (`arrow_c`). No dependencies of its own.
 simdutf8 = "0.1.5"
 wcol-remote = { path = "../wcol-remote", optional = true }

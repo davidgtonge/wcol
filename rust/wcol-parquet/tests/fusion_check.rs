@@ -6,7 +6,7 @@ use wcol_data::IntValues;
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::predicate;
 use wcol_parquet::selection::Selection;
-use wcol_parquet::{ColumnPlan, ColumnPreds, ColumnRole, PageKernel};
+use wcol_parquet::{ColumnPlan, ColumnPreds, PageKernel};
 use wcol_predicate::integer::{IntList, IntPred};
 use wcol_predicate::{CmpOp, ColumnMeta, CompiledPredicate, Literal, Predicate, TextPred};
 
@@ -254,17 +254,6 @@ fn plan_fusion_accepts_scanner_shapes_only() {
     let plan = wcol_parquet::plan_fusion(&specs, &columns);
     assert_eq!(plan.accepted.len(), 3);
     assert_eq!(plan.residual, vec![1]);
-}
-
-#[test]
-fn column_usage_is_independent_materialize_and_filter() {
-    assert_eq!(ColumnRole::from_usage(false, true), ColumnRole::FilterMask);
-    assert_eq!(ColumnRole::from_usage(true, true), ColumnRole::Both);
-    assert_eq!(ColumnRole::from_usage(true, false), ColumnRole::Materialize);
-    assert_eq!(
-        ColumnRole::from_usage(false, false),
-        ColumnRole::Materialize
-    );
 }
 
 #[test]

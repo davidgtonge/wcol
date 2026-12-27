@@ -2,7 +2,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::types::{Window, WindowFunction};
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 
 use std::fs::File;
@@ -39,11 +39,7 @@ fn rows_program(steps: Vec<CoordinatorStep>) -> Vec<u8> {
     encode_finalise_program(&FinaliseProgram {
         producer_count: 1,
         input: FinaliseInput::Rows,
-        catalog: Vec::new(),
-        group_by: Vec::new(),
-        aggregates: Vec::new(),
-        computed: Vec::new(),
-        steps,
+        tail: TailProgram::rows(steps),
     })
 }
 
@@ -450,9 +446,12 @@ fn a_task_that_opens_in_freed_room_gives_back_what_was_freed() {
     unsafe extern "C" fn collects(force: bool, _: c_ulonglong, _: *mut c_void) {
         FORCED.set(FORCED.get() + u32::from(force));
     }
-    crate::alloc_track::init_thread();
-    // SAFETY: any thread may call `collects`, which uses nothing but its own count.
-    unsafe { mi_register_deferred_free(Some(collects), std::ptr::null_mut()) };
+    // SAFETY: any thread may call both, and `collects`, which uses nothing but its own count. It is
+    // called only on a thread that has a heap, which one that has allocated nothing has not.
+    unsafe {
+        libmimalloc_sys::mi_thread_init();
+        mi_register_deferred_free(Some(collects), std::ptr::null_mut());
+    };
     let Some(Slot::Unopened { task, .. }) = unopenable().into_iter().next() else {
         panic!("the producer is not open yet");
     };

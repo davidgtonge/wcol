@@ -378,7 +378,7 @@ fn a_larger_budget_refuses_no_export_that_ran() {
 /// A rows scan whose pages need nearly all its memory reads ahead less rather than cut them:
 /// on the 500k sample, Title's page is 28 MB, a page a chunk, so the footer's bound is what
 /// the pages need, and with eight read buffers they got 130 KB less and the scan failed when
-/// they came (`PageTooLarge`).
+/// they came.
 #[test]
 fn a_wide_rows_scan_reads_ahead_less_rather_than_cut_its_pages() {
     let file = hits_subset();

@@ -23,7 +23,7 @@ wcol-data = { path = "../wcol-data" }
 arrow-array = { version = "60.2", features = ["ffi"], default-features = false }
 arrow-schema = { version = "60.2", default-features = false }
 chrono = { version = "0.4", default-features = false }
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 # Python's stable ABI, so that one build serves 3.10 and every later version.
 pyo3 = { version = "0.30.1", features = ["abi3-py310", "chrono"] }
 
@@ -33,4 +33,4 @@ libc = "0.2"
 # An extension module is loaded after its process has started, when the memory for `initial-exec`
 # thread locals may be gone.
 [target.'cfg(target_os = "linux")'.dependencies]
-libmimalloc-sys = { version = "0.1.49", features = ["local_dynamic_tls"] }
+libmimalloc-sys = { version = "3.7.3", features = ["local_dynamic_tls"] }

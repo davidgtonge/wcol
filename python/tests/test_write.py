@@ -144,3 +144,12 @@ def test_ctrl_c_as_parts_are_written_leaves_nothing(tmp_path, name):
     pressing.join()
     assert names(tmp_path) == []
     assert_quiet(idle)
+
+
+@pytest.mark.parametrize("to", ["s3://bucket/out.parquet", "https://example.com/out/?signature=x"])
+def test_an_answer_is_written_only_to_this_machine(to, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(wcol.WcolError, match="to this machine only, not to S3 or a URL$") as raised:
+        wcol.query({"t": TINY}, "SELECT id FROM t").write_parquet(to)
+    assert raised.value.code == "WCOL_REFUSED"
+    assert names(tmp_path) == []

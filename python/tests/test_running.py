@@ -201,7 +201,7 @@ def test_queries_of_many_threads_run_at_once():
 
 
 def test_a_thread_that_ends_may_be_the_first_to_import():
-    # A new thread often gets the number of the one that ended last.
+    # A new thread often gets the number of the one that ended last, which crashed mimalloc 3.3.
     program = f"""
 import threading
 

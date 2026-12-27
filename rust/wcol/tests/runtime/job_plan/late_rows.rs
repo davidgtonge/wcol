@@ -108,7 +108,7 @@ fn a_read_back_plans_each_scan_as_if_alone() {
 
 /// Within a budget that does not hold Q23's read-back scans at once, they take turns, on every
 /// executor. Sharing 128 MiB out gave the group holding Referer, whose page is its 10.7 MB
-/// chunk, 15 MB for two such pages, and it failed when the second came (`PageTooLarge`).
+/// chunk, 15 MB for two such pages, and it failed when the second came.
 #[test]
 fn a_read_back_answers_in_a_budget_its_scans_do_not_fit_together() {
     for executor in [

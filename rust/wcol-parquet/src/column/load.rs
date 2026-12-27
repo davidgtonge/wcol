@@ -1,7 +1,7 @@
 //! Loading a column's next page: its header, its dictionary, and its body as reads bring it.
 
 use super::output::Mode;
-use super::{ChunkReader, ColumnError, Dictionaries, Load, Page, Phase, Problem, Unread};
+use super::{ChunkReader, ColumnError, Dictionaries, Load, Page, Phase, Problem, Shortage, Unread};
 use crate::arena::Arena;
 use crate::codec::Decompressor;
 use crate::encoding::Encoding;
@@ -144,7 +144,7 @@ impl ChunkReader {
         };
         cx.arena
             .place(self.slot, room)
-            .map_err(Problem::PageTooLarge)?;
+            .map_err(|large| Problem::Room(Shortage::Page(large)))?;
         header.start(cx.decompressor);
         self.phase = Phase::Body { header, fed: 0 };
         Ok(())

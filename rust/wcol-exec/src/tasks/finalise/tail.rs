@@ -20,8 +20,7 @@ use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::{GatheredRows, RowSortKey, BY_ID_ROW_BYTES, SORT_ROW_BYTES};
 use crate::kernels::window::{add_windows, cut, shared_partition, window_row_bytes};
 use crate::program::types::Window;
-use crate::tasks::finalise::coordinator::export_sink_columns;
-use crate::tasks::finalise::coordinator::CoordinatorStep;
+use crate::tasks::finalise::coordinator::{export_sink_columns, CoordinatorStep, FinaliseSink};
 use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 
@@ -125,10 +124,11 @@ pub(crate) enum Sees {
 }
 
 impl Tail {
-    /// The tail of `steps`, its row frames each at most a `slot_bytes` slot, which `sees` so
-    /// much of its input.
+    /// The tail of `steps` into `sink`, its row frames each at most a `slot_bytes` slot, which
+    /// `sees` so much of its input.
     pub(crate) fn open(
         steps: &[&CoordinatorStep],
+        sink: &FinaliseSink,
         sees: Sees,
         slot_bytes: usize,
     ) -> Result<Self, FinaliseError> {
@@ -136,7 +136,7 @@ impl Tail {
             whole: Vec::new(),
             steps: Vec::with_capacity(steps.len()),
             sums: Vec::new(),
-            sink: RowSink::rows(slot_bytes),
+            sink: open_sink(sink, slot_bytes).map_err(FinaliseError::tail)?,
             rows: Rows::Coming(Vec::new()),
             held: 0,
             counted: HashSet::new(),
@@ -204,14 +204,6 @@ impl Tail {
                     return Err(FinaliseError::tail(
                         "only final values keep groups, before any other step",
                     ));
-                }
-                CoordinatorStep::Parquet { format, columns } => {
-                    tail.sink = RowSink::parquet(export_sink_columns(columns), *format)
-                        .map_err(FinaliseError::tail)?;
-                }
-                #[cfg(feature = "coordinator")]
-                CoordinatorStep::Json { columns, row_cap } => {
-                    tail.sink = RowSink::json(columns.clone(), *row_cap);
                 }
             }
         }
@@ -374,6 +366,17 @@ impl Tail {
     pub(crate) fn end_now(&mut self) -> Result<(), FinaliseError> {
         while !self.end()? {}
         Ok(())
+    }
+}
+
+fn open_sink(sink: &FinaliseSink, slot_bytes: usize) -> WcolResult<RowSink> {
+    match sink {
+        FinaliseSink::Rows => Ok(RowSink::rows(slot_bytes)),
+        FinaliseSink::Parquet { format, columns } => {
+            RowSink::parquet(export_sink_columns(columns), *format)
+        }
+        #[cfg(feature = "coordinator")]
+        FinaliseSink::Json { columns, row_cap } => Ok(RowSink::json(columns.clone(), *row_cap)),
     }
 }
 

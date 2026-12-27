@@ -2,16 +2,18 @@
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
-use wcol_parquet::Listed;
+use wcol_parquet::{ColumnRole, Listed};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
+use crate::program::row_id::row_position;
 use crate::program::types::SortTarget;
+use crate::tasks::scan::program::ingest::IngestGroup;
 use crate::tasks::scan::program::{RowSend, Rows, ScanOutput, ScanProgram};
 
 pub(super) struct FusionSplit {
     pub(super) fused: wcol_parquet::Fusion,
     /// The row ids a filter on the row-id column lists, for the scanner to keep
-    /// ([`ParquetScan::rows_named`]).
+    /// ([`rows_named`]).
     pub(super) row_ids: Option<Vec<i64>>,
     pub(super) remaining: Vec<Predicate>,
 }
@@ -84,11 +86,14 @@ pub(super) fn split_fusion(
     for spec in &plan.accepted {
         (spec.columns()).for_each(|column| fused_slots[column as usize] = true);
     }
-    let mut roles = vec![wcol_parquet::ColumnRole::Materialize; planned.len()];
-    for (i, &catalog_id) in planned.iter().enumerate() {
-        let materialize = needed.contains(&catalog_id) || residual_slots[i];
-        roles[i] = wcol_parquet::ColumnRole::from_usage(materialize, fused_slots[i]);
-    }
+    let role = |(i, catalog_id): (usize, &u32)| {
+        let unused = !needed.contains(catalog_id) && !residual_slots[i];
+        match unused && fused_slots[i] {
+            true => ColumnRole::FilterOnly,
+            false => ColumnRole::Materialize,
+        }
+    };
+    let roles = planned.iter().enumerate().map(role).collect();
     Ok(FusionSplit {
         fused: wcol_parquet::Fusion {
             roles,
@@ -98,6 +103,27 @@ pub(super) fn split_fusion(
         row_ids,
         remaining,
     })
+}
+
+/// The rows `ids` names in each of the scan's row `groups`, ascending: what a filter on the row-id
+/// column keeps, for the scanner to keep ([`Listed::Only`]). Ids of other objects and row groups
+/// name none of them.
+pub(super) fn rows_named(mut ids: Vec<i64>, groups: &[IngestGroup]) -> Vec<Vec<u64>> {
+    // An id packs a row under its row group: in id order, each group's rows come ascending.
+    // Sorting the ids is the integer sort a filter's `IN` list already has, where sorting
+    // each group's rows would be one more in the Wasm.
+    ids.sort_unstable();
+    ids.dedup();
+    let mut rows = vec![Vec::new(); groups.len()];
+    for position in ids.into_iter().filter_map(row_position) {
+        let named = |group: &IngestGroup| {
+            (group.source, group.row_group) == (position.source, position.row_group)
+        };
+        if let Some(at) = groups.iter().position(named) {
+            rows[at].push(position.row);
+        }
+    }
+    rows
 }
 
 /// The ids a predicate keeps if it is a list of them: `IN` of integers, not negated.

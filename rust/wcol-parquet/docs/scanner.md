@@ -133,6 +133,8 @@ once:
     at the FFI, in place of today's allocate-and-copy;
   - `Batch(Batch<'_>)`;
   - `NeedRowGroups`;
+  - `NeedRoom(NeedRoom)`: a page or a dictionary is larger than its room. The host grows it
+    (`Scanner::grow`) and steps on, or ends the scan;
   - `Wait`: reads are in flight and nothing can be loaded or decoded;
   - `Done`;
   - `Failed(Error)`.
@@ -379,7 +381,7 @@ all, column by column      105      738.6       189.8    0.26            197.9
 
 ## Filters (2026-12-08)
 
-`Scanner::set_fusion` compiles the planner's predicates once into a `ColumnPlan` per column:
+`Scanner::new` compiles its `Fusion`'s predicates once into a `ColumnPlan` per column:
 whether its values are kept, and its compiled predicates, a conjunction. Compiling merges
 predicates on one column (`> 100 AND < 300` is one range). Readers borrow their column's plan
 through `Loading` and `Filling`; nothing is copied per row group.
@@ -468,7 +470,7 @@ the filters keep:
   read, so the scan says `Done` only once no read is in flight.
 - **A row group frees every page slot when it ends.** A column that passed over the row
   group's last rows may still hold its page, which would otherwise take room the next row
-  group's pages were sized for (2M Q36 and Q38 failed with `PageTooLarge` before).
+  group's pages were sized for (2M Q36 and Q38 failed for want of room before).
 - **Rows kept past a batch never begin with a column's leading rows passed over.** A batch ends
   short only after a row its cutting byte-array column read, and every column filled before
   it began reading at that row's first kept predecessor or earlier (asserted in debug builds).

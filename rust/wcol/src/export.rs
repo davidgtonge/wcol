@@ -3,9 +3,9 @@
 //! where each task writes is decided here.
 //!
 //! - **Each task that writes has its file,** or, by `partitionBy`, one or more for each value
-//!   ([`split`]), in a hidden folder beside the target ([`Unfinished`]).
+//!   (`split.rs`), in a hidden folder beside the target ([`Unfinished`]).
 //! - **Nothing has the target's name until it is whole.** A folder is then renamed to it. For one
-//!   file, the others' pages are first copied after those of the first ([`join`]), which gets the
+//!   file, the others' pages are first copied after those of the first (`join.rs`), which gets the
 //!   name. If the run fails, the hidden folder goes with all it holds.
 
 mod join;

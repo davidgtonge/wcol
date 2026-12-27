@@ -21,7 +21,7 @@ use std::time::Instant;
 use support::{mib, Sizing};
 use wcol_parquet::footer::Footer;
 use wcol_parquet::schedule::Op;
-use wcol_parquet::{Action, Config, Event, Scanner};
+use wcol_parquet::{Action, Config, Event, Fusion, Scanner};
 
 /// Each read's transfer rate once it starts: an assumption, not a measurement.
 const BANDWIDTH: f64 = 100e6;
@@ -48,7 +48,7 @@ struct Run {
 /// Scan with `config` through the simulated host, with `latency` seconds a read.
 fn simulate(bytes: &[u8], footer: &Footer, config: Config, latency: f64) -> Run {
     let row_groups = footer.row_groups.len();
-    let mut scanner = Scanner::new(footer.clone(), config).unwrap();
+    let mut scanner = Scanner::new(footer.clone(), config, Fusion::default()).unwrap();
     let mut run = Run::default();
     let mut clock = 0.0;
     // Reads in flight, each with when it completes.
@@ -90,7 +90,7 @@ fn simulate(bytes: &[u8], footer: &Footer, config: Config, latency: f64) -> Run 
                 run.drops = scanner.drops();
                 return run;
             }
-            Action::Failed(error) => panic!("{error:?}"),
+            other @ (Action::NeedRoom(_) | Action::Failed(_)) => panic!("{other:?}"),
         }
         // A completion that is due first, then an answer about row groups.
         let due = flights.iter().enumerate().filter(|(_, f)| f.0 <= clock);

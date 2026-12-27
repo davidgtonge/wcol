@@ -126,38 +126,6 @@ fn table((name, files, types): &Named) -> WcolResult<Table> {
     })
 }
 
-/// Whether the CPU and the OS run x86-64-v3, which the packages are built for: a package asks
-/// before anything else of its own runs. `is_x86_feature_detected` would say yes unasked: the
-/// build assumes the features it asks about.
-#[expect(unsafe_code, reason = "CPUID")]
-#[cfg(target_arch = "x86_64")]
-pub fn cpu_runs_this() -> bool {
-    use std::arch::x86_64::__cpuid_count;
-    let has = |register: u32, bits: &[u32]| bits.iter().all(|bit| register >> bit & 1 == 1);
-    // SAFETY: every x86-64 CPU has `cpuid`, and `xgetbv` where bit 27 says the OS uses it.
-    unsafe {
-        let (basic, extended) = (__cpuid_count(0, 0).eax, __cpuid_count(1 << 31, 0).eax);
-        // FMA, MOVBE, OSXSAVE, AVX, F16C; then BMI1, AVX2, BMI2; then LZCNT.
-        let listed = basic >= 7
-            && extended > 1 << 31
-            && has(__cpuid_count(1, 0).ecx, &[12, 22, 27, 28, 29])
-            && has(__cpuid_count(7, 0).ebx, &[3, 5, 8])
-            && has(__cpuid_count((1 << 31) + 1, 0).ecx, &[5]);
-        // The OS saves the registers AVX uses.
-        listed && {
-            let saved: u32;
-            std::arch::asm!("xgetbv", in("ecx") 0, out("eax") saved, out("edx") _);
-            has(saved, &[1, 2])
-        }
-    }
-}
-
-/// Every CPU of the other architectures runs what the packages are built for.
-#[cfg(not(target_arch = "x86_64"))]
-pub fn cpu_runs_this() -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

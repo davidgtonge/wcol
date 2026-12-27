@@ -419,11 +419,7 @@ mod tests {
             let program = encode_finalise_program(&FinaliseProgram {
                 producer_count: inputs,
                 input: FinaliseInput::Rows,
-                catalog: Vec::new(),
-                group_by: Vec::new(),
-                aggregates: Vec::new(),
-                computed: Vec::new(),
-                steps: Vec::new(),
+                tail: Default::default(),
             });
             let len = program.len() as u32;
             // SAFETY: `program` outlives the open.

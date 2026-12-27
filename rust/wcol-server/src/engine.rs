@@ -25,9 +25,6 @@ use crate::prefetch;
 use crate::remote::{CachedFile, Remote, PREFETCHES, REQUESTS};
 use crate::tables::{Table, Version};
 
-/// Rows of a scan's batches, as `wcol::query` has them.
-const BATCH_ROWS: u32 = 32_768;
-
 /// What runs queries: over files on this machine, and over others where it has what reads them.
 pub struct Engine {
     pub remote: Option<Remote>,
@@ -238,7 +235,7 @@ impl Engine {
                 true => remote_scans(limits.workers, limits.memory),
                 false => default_scans(limits.workers),
             },
-            batch_rows: BATCH_ROWS,
+            batch_rows: query::BATCH_ROWS,
             job: Job {
                 request: JobRequest::Json {
                     idempotency_key: None,

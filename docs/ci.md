@@ -10,8 +10,8 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `speed-gate` | `native.yml` | PRs that can reach the native engine, push to main | x86-64 | a counter or instruction count past its slack |
 | `answers` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
 | `low-memory` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a query or export killed at a memory limit, a wrong answer, a refusal |
-| `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older CPU or C library |
-| `wheel` | `pypi.yml` | PRs that change the Python package or the dbt adapter, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older CPU or C library |
+| `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older C library |
+| `wheel` | `pypi.yml` | PRs that change the Python package or the dbt adapter, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older C library |
 | `datafusion` | `datafusion.yml` | PRs that change its crate or what that is built on, a push to main that does | x86-64 | lint, a Rust test |
 | `ClickBench beside DataFusion` | `datafusion-bench.yml` | by hand, PRs labelled `datafusion-bench` | x86-64, arm64 | a query that fails, or answers of different numbers of rows; never speed |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
@@ -132,11 +132,10 @@ its tests run (`npm run test:nodejs` on your machine):
 - a connection's queue, and files that change under it. The example server gets ClickBench's 43
   queries at once, and no two may run at the same time.
 
-On x86-64 Linux the package also runs under an emulated Nehalem, which has no AVX2: any AVX2
-instruction before the add-on has looked at the CPU would end the process, and the test expects the
-message instead. On a PR, `nodejs/test/cost.js` measures what an answer of a million rows costs in
-JavaScript each way, and `nodejs/test/connection-cost.js` what a connection saves a query. `install` runs the packages alone on clean images: Node.js 22, 24 and 26, glibc
-2.28, and Alpine, where it expects the message that WCOL needs glibc.
+On a PR, `nodejs/test/cost.js` measures what an answer of a million rows costs in JavaScript each
+way, and `nodejs/test/connection-cost.js` what a connection saves a query. `install` runs the
+packages alone on clean images: Node.js 22, 24 and 26, glibc 2.28, and Alpine, where it expects the
+message that WCOL needs glibc.
 
 Publishing to npm is in the workflow and off, until the repository variable `NPM_PUBLISH` is `on`.
 
@@ -155,7 +154,7 @@ A third has the [dbt adapter](../dbt/README.md), on x86-64 Linux and Windows. It
 small projects with dbt, on files of the machine. `check` in `ci.yml` builds one of them on the
 coordinator and nodes, and both hold it to the same answers.
 
-As for npm, it also runs on glibc 2.28, and under an emulated CPU without AVX2 where it must say so.
+As for npm, it also runs on glibc 2.28.
 On a PR, `python/tests/cost.py` measures what an answer of a million rows costs each way.
 
 On your machine, in a virtual environment with `maturin` and what `python/tests/requirements.txt`

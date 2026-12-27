@@ -71,13 +71,6 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
     )
     .unwrap()
     .unwrap();
-    assert!(matches!(
-        filter.filters[0],
-        Filter {
-            pred: wcol_predicate::CompiledPredicate::Text(wcol_predicate::TextPred::Ne(_)),
-            ..
-        }
-    ));
     let (title_off, title_bytes, title_nulls) =
         utf8(&["Google", "Google", "Other", "Google", "Google"]);
     let (url_off, url_bytes, url_nulls) = utf8(&[

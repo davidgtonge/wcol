@@ -10,7 +10,7 @@ use crate::budget::{
 };
 use crate::codec::Decompressor;
 use crate::column::{
-    ChunkReader, ColumnError, Context, Dictionaries, Fill, Load, Output, Place, Problem,
+    ChunkReader, ColumnError, Dictionaries, Fill, Filling, Load, Loading, Output, Place, Problem,
 };
 use crate::encoding::Physical;
 use crate::footer::Footer;
@@ -574,14 +574,12 @@ impl Scanner {
                 None if at == self.chunks[k].end => (&[][..], at),
                 None => break,
             };
-            let mut cx = Context {
+            let mut cx = Loading {
                 arena: &mut self.arena,
                 dictionaries: &mut self.dictionaries,
                 decompressor: &mut self.decompressor,
                 header: &mut self.header,
-                strings: &mut [],
                 plan: &self.plans[k],
-                selection: None,
                 counters: &mut self.counters,
                 source_ns: &mut self.source_ns,
             };
@@ -613,11 +611,9 @@ impl Scanner {
             return Ok(Decode::Waiting);
         };
         while let Some(&k) = self.order.get(at) {
-            let mut cx = Context {
+            let mut cx = Filling {
                 arena: &mut self.arena,
-                dictionaries: &mut self.dictionaries,
-                decompressor: &mut self.decompressor,
-                header: &mut self.header,
+                dictionaries: &self.dictionaries,
                 strings: &mut self.strings[current.regions[k].clone()],
                 plan: &self.plans[k],
                 selection: Some(&mut self.selection),

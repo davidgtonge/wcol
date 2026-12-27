@@ -28,11 +28,11 @@ use std::ops::Range;
 
 pub use self::dictionaries::Dictionaries;
 use self::dictionaries::Dictionary;
+pub use self::load::Loading;
 use self::output::{number_bytes, resolve, value_bytes, Layout, Mode, Values};
 pub use self::output::{IdRoom, Output};
 
 use crate::arena::{Arena, TooLarge};
-use crate::codec::Decompressor;
 use crate::dispatch::{consume_dict, consume_plain_bytes, consume_plain_ints, Mask};
 use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Out};
@@ -137,21 +137,15 @@ pub enum Fill {
     NeedPage,
 }
 
-/// What a column loads and fills, besides its output: the scan's shared memory. One page loads
-/// at a time: a column that has begun loading a page holds the decompressor and the header
-/// buffer until [`ChunkReader::load`] says it is [`Load::Ready`].
-pub struct Context<'a> {
+/// What a column's rows are read with, besides the output they go to.
+pub struct Filling<'a> {
     pub arena: &'a mut Arena,
-    pub dictionaries: &'a mut Dictionaries,
-    pub decompressor: &'a mut Decompressor,
-    /// Where a page header cut between reads is gathered. A header longer than this is an
-    /// error even when it arrives whole, so errors do not depend on where reads are cut.
-    pub header: &'a mut [u8],
+    pub dictionaries: &'a Dictionaries,
     /// The string region of the column being filled: where its byte-array values go, from the
-    /// front. Loading does not use it.
+    /// front.
     pub strings: &'a mut [u8],
     /// Batch selection, when a fused filter is running.
-    pub selection: Option<&'a mut crate::selection::Selection>,
+    pub selection: Option<&'a mut Selection>,
     /// What the scan does with the column: the predicates its pages evaluate, and whether its
     /// values are kept. Borrowed from the scan, which plans each column once.
     pub plan: &'a ColumnPlan,
@@ -313,7 +307,7 @@ impl ChunkReader {
         &mut self,
         rows: usize,
         out: &mut Output,
-        cx: &mut Context<'_>,
+        cx: &mut Filling<'_>,
     ) -> Result<Fill, ColumnError> {
         loop {
             let to = match selected(cx.selection.as_deref(), out.rows, rows) {
@@ -400,7 +394,7 @@ impl ChunkReader {
     }
 
     /// Skip what it can of the `n` rows passed over in the page being read.
-    fn skip_rows(&mut self, mut page: Page, n: u64, cx: &mut Context<'_>) -> Result<(), Problem> {
+    fn skip_rows(&mut self, mut page: Page, n: u64, cx: &mut Filling<'_>) -> Result<(), Problem> {
         let room = cx
             .arena
             .page_mut(self.slot)
@@ -431,7 +425,7 @@ impl ChunkReader {
         mut page: Page,
         rows: usize,
         out: &mut Output,
-        cx: &mut Context<'_>,
+        cx: &mut Filling<'_>,
     ) -> Result<usize, Problem> {
         if page.mode == Mode::Ids && out.ids.is_empty() {
             return Err(Problem::UndeclaredIds);
@@ -461,7 +455,7 @@ impl ChunkReader {
         page: &mut Page,
         rows: usize,
         out: &mut Output,
-        cx: &mut Context<'_>,
+        cx: &mut Filling<'_>,
     ) -> Result<usize, Problem> {
         let fresh = out.unread();
         let Output {
@@ -580,7 +574,7 @@ impl ChunkReader {
 
     /// Settle the mode `out`'s batch goes on in, on reaching a page of `page`'s, and say whether
     /// the batch can take the page's rows.
-    fn join(&self, page: Mode, out: &mut Output, cx: &mut Context<'_>) -> bool {
+    fn join(&self, page: Mode, out: &mut Output, cx: &mut Filling<'_>) -> bool {
         if out.unread() {
             out.mode = page;
         }
@@ -620,7 +614,7 @@ impl ChunkReader {
         page: &mut Page,
         rows: usize,
         out: &mut Output,
-        cx: &mut Context<'_>,
+        cx: &mut Filling<'_>,
     ) -> Result<usize, Problem> {
         let Output {
             present,
@@ -697,7 +691,7 @@ impl ChunkReader {
     /// Drop from the selection the rows whose values fail the column's predicates, of the
     /// `read` rows just read to the end of `out`: a page that no fused kernel filters is tested
     /// in the values read from it.
-    fn test_values(&self, read: usize, out: &Output, cx: &mut Context<'_>) {
+    fn test_values(&self, read: usize, out: &Output, cx: &mut Filling<'_>) {
         let filled = out.rows;
         if let Some(mask) = cx.selection.as_mut() {
             let present = &out.present[filled..filled + read];

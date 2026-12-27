@@ -9,13 +9,20 @@ import type { GraphJobEnv } from "./env.ts";
 import { jobLimits, parseJobRequest } from "./job-request.ts";
 import { jobSettings } from "./settings.ts";
 import { noteBeat } from "./renewal.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 import { createCoordinatorWasm, objectWasm } from "../wasm.ts";
 import { attemptKey, nextUnit, type WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
 
+/** What the object is bound to, as deployed: its configuration may leave the bucket out. */
 export type ShardCoordinatorEnv = R2Env &
-  GraphJobEnv & {
+  Omit<GraphJobEnv, "OUTPUT"> & {
     WCOL_NODE: DurableObjectNamespace;
   };
+
+/** The one check that the job's bucket is bound: before anything of a job is read or run. */
+function requireOutput(env: ShardCoordinatorEnv): asserts env is ShardCoordinatorEnv & GraphJobEnv {
+  if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing");
+}
 
 /**
  * One coordinator per job: plans the `POST /jobs` body (docs/job-api.md) and runs
@@ -60,10 +67,12 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
   }
 
   private context() {
+    const { env } = this;
+    requireOutput(env);
     const storage = this.state.storage;
     const store = boundStorage(storage);
     return {
-      env: this.env,
+      env,
       store,
       transaction: <T>(run: (txn: JobStore) => Promise<T>) =>
         storage.transaction(async (txn) => run(boundStorage(txn) as JobStore)),
@@ -77,7 +86,7 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
       storing: this.storing,
       liveness: this.liveness,
       wasm: this.wasm,
-      settings: jobSettings(this.env),
+      settings: jobSettings(env),
     };
   }
 

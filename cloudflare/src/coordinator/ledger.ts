@@ -68,7 +68,7 @@ export async function recordFailure(ctx: GraphJobContext, jobId: string, attempt
 
 /** The objects `attempt`'s staged Parquet manifest names; none when it staged none. */
 async function stagedOutputs(ctx: GraphJobContext, jobId: string, attempt: number): Promise<string[]> {
-  const staged = await ctx.env.OUTPUT?.get(manifestKey(jobId, attempt));
+  const staged = await ctx.env.OUTPUT.get(manifestKey(jobId, attempt));
   return staged && staged.body != null ? manifestParts(await staged.text()).map((part) => part.objectKey) : [];
 }
 

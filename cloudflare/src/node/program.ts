@@ -7,9 +7,8 @@ import { claimingReadAt } from "../../../src/runtime/host/claim-read.ts";
 import { isolateId } from "../colo.ts";
 import { createHostBytes, type HostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import { createIsolatePeak, isolateLoad, joinIsolate } from "./isolate-load.ts";
-import { type StreamPool } from "../../../src/runtime/host/stream-pool.ts";
+import type { SourceReadAt, StreamPool } from "../../../src/runtime/host/stream-pool.ts";
 import { parseR2BindingName, validateObjectKey, type R2Env, type R2OutputBucket } from "../r2.ts";
-import { type NodeWasm } from "./session.ts";
 import {
   type GraphTaskEnv,
   type IsolateProgress,
@@ -50,10 +49,6 @@ export function sourceBucket(env: R2Env, name: string): R2OutputBucket {
   return bucket as R2OutputBucket;
 }
 
-type SourceReader = {
-  read(offset: number, length: number): Uint8Array | Promise<Uint8Array>;
-};
-
 /** Ask the job's coordinator for a scan's next unit of work. */
 export function nextUnitFromCoordinator(env: GraphTaskEnv, jobId: string, attempt: number, taskId: number): Promise<number | null> {
   const coordinators = env.WCOL_COORDINATOR;
@@ -64,10 +59,18 @@ export function nextUnitFromCoordinator(env: GraphTaskEnv, jobId: string, attemp
   return coordinator.nextUnit({ jobId, attempt, taskId });
 }
 
-export function sourceReader(env: GraphTaskEnv, source: TaskSource): SourceReader {
-  if ("url" in source) return new HttpRangeSource(source.url, { etag: source.etag });
-  if (!validateObjectKey(source.key)) throw new WcolError("bad_input", "object key rejected");
-  return new R2RangeSource(sourceBucket(env, source.bucket), source.key, source.etag ?? undefined);
+/** A task's sources as its reads name them: by their place in `sources`, each held to its etag. */
+export function readSources(env: R2Env, sources: readonly TaskSource[]): SourceReadAt {
+  const readers = sources.map((source) => {
+    if ("url" in source) return new HttpRangeSource(source.url, { etag: source.etag });
+    if (!validateObjectKey(source.key)) throw new WcolError("bad_input", "object key rejected");
+    return new R2RangeSource(sourceBucket(env, source.bucket), source.key, source.etag ?? undefined);
+  });
+  return (source, offset, length) => {
+    const reader = readers[source];
+    if (!reader) throw new WcolError("bug", `ReadAt source ${source} out of range (${readers.length} sources)`);
+    return reader.read(offset, length);
+  };
 }
 
 function byteStream(): TransformStream<Uint8Array, Uint8Array> {
@@ -81,15 +84,12 @@ function byteStream(): TransformStream<Uint8Array, Uint8Array> {
 /** The task whose output is streamed back, and what its body does when the task fails. */
 export type StreamedTask = {
   env: R2Env;
-  wasm: NodeWasm;
   jobId: string;
   attempt: number;
   taskId: number;
   slot: number;
   /** Holds the node until the task and its clean-up end. */
   waitUntil: (promise: Promise<unknown>) => void;
-  /** False once a newer execution owns the node. Its Wasm stays with that owner. */
-  ownsSession: () => boolean;
   /**
    * `abort`: the body fails, which tells its reader nothing (`abortAttempt` does).
    * `receipt`: the body ends with the failure as an `ErrorReceipt`, for a reader that waits on it.
@@ -124,10 +124,6 @@ export function streamed(
           await writer.close().catch(() => writer.abort(error));
           return;
       }
-    })
-    .finally(() => {
-      // A newer execution may already own this object. Do not reset its Wasm.
-      if (task.ownsSession()) task.wasm.reset();
     });
   task.waitUntil(work);
   return rpc.readable;
@@ -239,7 +235,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
   const wasmStarted = performance.now();
   const wasm = await options.wasm.load();
   const wasmLoadMs = performance.now() - wasmStarted;
-  const readers = params.sources.map((source) => sourceReader(env, source));
+  const readAt = readSources(env, params.sources);
   const startedAt = Date.now();
   const progress = progressRecord(env, params, performance.now(), options.onActivity);
   let pool: StreamPool | undefined;
@@ -257,11 +253,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
   const budgetShare = isolateLoad().tasks;
   // A scan with claim units asks for its next unit through the same ReadAt.
   const readSource = claimingReadAt(
-    async (source, offset, length) => {
-      const reader = readers[source];
-      if (!reader) throw new WcolError("bug", `ReadAt source ${source} out of range (${readers.length} sources)`);
-      return reader.read(Number(offset), length);
-    },
+    readAt,
     () => nextUnitFromCoordinator(env, params.jobId, params.executionAttempt, params.taskId),
   );
   // Every yield is progress: a reducer merging spilled runs sends nothing else for minutes.
@@ -322,7 +314,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
           done();
         },
         closePort,
-        spill: env.OUTPUT ? { bucket: env.OUTPUT, keyPrefix: `_jobs/${params.jobId}/a${params.executionAttempt}/t${params.taskId}/` } : undefined,
+        spill: { bucket: r2Bucket(env, "output"), keyPrefix: `_jobs/${params.jobId}/a${params.executionAttempt}/t${params.taskId}/` },
         yield: heartbeat,
       },
     });
@@ -355,6 +347,5 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
 export function outputBucketFor(env: GraphTaskEnv, bindingName: string): R2OutputBucket {
   // The coordinator names it (`sinkTarget`): `output`, or the bucket of a table appended to.
   if (bindingName) return sourceBucket(env, bindingName);
-  if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing");
-  return env.OUTPUT;
+  return r2Bucket(env, "output");
 }

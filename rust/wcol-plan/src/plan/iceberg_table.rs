@@ -9,7 +9,8 @@ use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::join::joins_on;
 use wcol_iceberg::{
-    manifests, vector_rows, Bounds, Column, Deletes, Error, Ranges, Room, Table, TableFiles,
+    manifests, vector_rows, Bounds, Column, Content, Deletes, Error, Ranges, Room, Table,
+    TableFiles,
 };
 use wcol_parquet::footer_plan::Plan;
 use wcol_predicate::Predicate;
@@ -100,7 +101,8 @@ pub fn read_table(name: &str, sql: Option<Sql<'_>>, read: &[&[u8]]) -> WcolResul
                 .all(|filter| no_row_can_pass(filter, &ruled_out))
     };
     let mut named = manifests(&table, named, &tested, &mut room).map_err(classed)?;
-    named.retain(|manifest| manifest.deletes || may_hold_rows(&manifest.ranges));
+    named
+        .retain(|manifest| manifest.content == Content::Deletes || may_hold_rows(&manifest.ranges));
     if read.is_empty() && !named.is_empty() {
         let manifests = named.into_iter().map(|manifest| all_of(manifest.path));
         return Ok(TableRead::Next(manifests.collect()));

@@ -77,6 +77,13 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Star)
             }
+            TokKind::Ident if self.is_keyword("all") && self.calls() => Err(
+                ParseError::unsupported("a comparison with ALL (...)", self.cur.start),
+            ),
+            TokKind::Ident if self.is_keyword("all") => Err(ParseError::unsupported(
+                "ALL is a keyword here: a column of that name is written \"all\"",
+                self.cur.start,
+            )),
             TokKind::Ident
                 if (quantile_named(self.cur.lex).is_some()
                     || Spread::named(self.cur.lex).is_some())
@@ -250,7 +257,7 @@ impl<'a> Parser<'a> {
         self.bump()?;
         self.expect(TokKind::LParen)?;
 
-        let distinct = self.eat(TokKind::KwDistinct)?;
+        let distinct = self.eat_distinct()?;
 
         let arg = if self.cur.kind == TokKind::Star {
             self.bump()?;
@@ -324,8 +331,9 @@ impl<'a> Parser<'a> {
         self.bump()?;
         self.expect(TokKind::LParen)?;
         let refused = |at, msg| Err(ParseError::unsupported(msg, at));
-        if self.cur.kind == TokKind::KwDistinct {
-            return refused(self.cur.start, "DISTINCT only allowed with COUNT");
+        let at = self.cur.start;
+        if self.eat_distinct()? {
+            return refused(at, "DISTINCT only allowed with COUNT");
         }
         let half = Fraction { units: 5, scale: 1 };
         let (arg, fraction, written) = match written {

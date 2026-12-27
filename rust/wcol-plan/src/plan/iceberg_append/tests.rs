@@ -2,11 +2,12 @@ use super::*;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::ErrorClass;
 use wcol_data::OwnedWcolBatch;
+use wcol_iceberg::append::FormatVersion;
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 fn target(fields: Value) -> AppendTarget {
     AppendTarget(Target {
-        format_version: 2,
+        format_version: FormatVersion::V2,
         uuid: "u".into(),
         location: "s3://b/t".into(),
         data_path: "s3://b/t/data".into(),

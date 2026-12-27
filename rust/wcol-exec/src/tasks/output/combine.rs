@@ -136,11 +136,7 @@ pub(crate) struct CombineOutput {
     /// Where the lent batch's columns are, placed when it was taken.
     places: Places,
     keyed: Keyed,
-    /// The lent batch's row to go on from once the flush has gone: the combiner filled
-    /// mid-batch.
-    resume: Option<usize>,
-    /// Once the scan has ended, the next port to send its End frame, after the last flush.
-    ending: Option<u32>,
+    at: At,
     frame_bytes: usize,
     partitions: u32,
     /// Added to each local partition so several computations share one scan's ports.
@@ -151,6 +147,17 @@ pub(crate) struct CombineOutput {
     /// When only the smallest groups are wanted ([`Combine::smallest`]), the least first key
     /// parts kept so far.
     least: Option<Least>,
+}
+
+/// Where a combine is in its input's batches.
+#[derive(Clone, Copy)]
+enum At {
+    /// Between two: the next is taken from its first row.
+    Between,
+    /// In the lent one, which it goes on in from this row once its frames have gone.
+    Stopped(usize),
+    /// Past the last: after the last flush, the next port to send its End frame.
+    Ending(u32),
 }
 
 /// What a combine holds for each key part and aggregate besides its keying, at most: its
@@ -243,8 +250,7 @@ impl CombineOutput {
             places,
             inputs,
             keyed,
-            resume: None,
-            ending: None,
+            at: At::Between,
             frame_bytes: frame_bytes(slot_bytes),
             partitions: combine.partitions,
             port_base: 0,
@@ -286,7 +292,10 @@ impl CombineOutput {
     /// The port whose frame is next: a flush's, then, once the scan has ended, each port's
     /// End frame. Ports are this computation's local partitions plus [`Self::port_base`].
     pub(crate) fn pending_port(&self) -> Option<u32> {
-        let ending = self.ending.filter(|&port| port < self.partitions);
+        let ending = match self.at {
+            At::Ending(port) => Some(port).filter(|&port| port < self.partitions),
+            At::Between | At::Stopped(_) => None,
+        };
         self.combiner
             .next_partition()
             .or(ending)
@@ -295,7 +304,7 @@ impl CombineOutput {
 
     /// Whether the lent batch has rows left to take, once the flush has gone.
     pub(crate) fn resuming(&self) -> bool {
-        self.resume.is_some()
+        matches!(self.at, At::Stopped(_))
     }
 
     /// Take `batch`'s rows that `words` keep (all when `None`), `passed` of them. A full
@@ -306,8 +315,12 @@ impl CombineOutput {
         words: Option<&[u32]>,
         passed: u64,
     ) -> WcolResult<()> {
-        if self.resume.is_some() {
-            return Err("a batch is taken while the last one waits to resume".into());
+        match self.at {
+            At::Between => {}
+            At::Stopped(_) => {
+                return Err("a batch is taken while the last one waits to resume".into())
+            }
+            At::Ending(_) => return Err("a batch is taken past the last".into()),
         }
         self.combiner.pass(passed);
         // A batch whose filters keep no row, as most of a selective filter's are, has none to
@@ -330,7 +343,10 @@ impl CombineOutput {
     /// Take the rest of the lent batch, `batch` again, once the flush has gone: from the row
     /// it stopped at, its selection kept.
     pub(crate) fn resume(&mut self, batch: &WcolBatch<'_>) -> WcolResult<()> {
-        let row = self.resume.take().ok_or("no batch waits to resume")?;
+        let At::Stopped(row) = self.at else {
+            return Err("no batch waits to resume".into());
+        };
+        self.at = At::Between;
         self.go(batch, row, true)
     }
 
@@ -341,7 +357,7 @@ impl CombineOutput {
             inputs,
             places,
             keyed: segment,
-            resume,
+            at,
             timings,
             ..
         } = self;
@@ -354,7 +370,8 @@ impl CombineOutput {
         let mut local = match combiner.taking() {
             Taking::Local(local) => local,
             Taking::Forward(to) => {
-                *resume = forward(to, inputs, columns, segment, row..rows, timings)?;
+                let stopped = forward(to, inputs, columns, segment, row..rows, timings)?;
+                *at = stopped.map_or(At::Between, At::Stopped);
                 return Ok(());
             }
         };
@@ -375,11 +392,11 @@ impl CombineOutput {
                 .and_then(|()| segment.update(&mut local, &inputs.aggs, columns, row..end));
             timings.update += since(started);
             match stopped.map_err(Failed::describe)? {
-                Some(at) => {
-                    if at == row && combiner.is_empty() {
+                Some(stop) => {
+                    if stop == row && combiner.is_empty() {
                         return Err("an empty combiner takes no row".into());
                     }
-                    *resume = Some(at);
+                    *at = At::Stopped(stop);
                     let started = tick();
                     combiner.flush();
                     timings.flush += since(started);
@@ -397,11 +414,15 @@ impl CombineOutput {
     }
 
     /// Send what the combiner holds, then end every port's stream: the scan has ended.
-    pub(crate) fn end(&mut self) {
+    pub(crate) fn end(&mut self) -> WcolResult<()> {
+        if self.resuming() {
+            return Err("a scan ended while its last batch waits to resume".into());
+        }
         let started = tick();
         self.combiner.flush();
         self.timings.flush += since(started);
-        self.ending = Some(0);
+        self.at = At::Ending(0);
+        Ok(())
     }
 
     /// Whether the next frame is read from the lent batch: forwarded rows wait for it.
@@ -425,12 +446,13 @@ impl CombineOutput {
                 self.port_base
             )
         })?;
-        if self.combiner.next_partition().is_none() && self.ending == Some(local) {
+        let ends = matches!(self.at, At::Ending(next) if next == local);
+        if ends && self.combiner.next_partition().is_none() {
             if out.len() < HEADER_BYTES {
                 return Ok(Written::Bytes(0));
             }
             write_header(out, FrameKind::End, 0);
-            self.ending = Some(local + 1);
+            self.at = At::Ending(local + 1);
             return Ok(Written::Bytes(HEADER_BYTES));
         }
         if out.len() < self.frame_bytes {

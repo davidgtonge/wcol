@@ -963,12 +963,15 @@ fn run(
             assert!(output
                 .take_words(batch, selection.words(), selection.selected_count())
                 .is_err());
+            assert!(output.end().is_err(), "rows of the batch are left");
             output.resume(batch).unwrap();
             takes += 1;
             drain(output, Some(batch));
         }
     }
-    output.end();
+    output.end().unwrap();
+    let late = output.take_words(batch, selection.words(), selection.selected_count());
+    assert!(late.is_err(), "the last batch has gone");
     drain(output, None);
     // Then each port's End frame, in port order.
     let mut ended = Vec::new();
@@ -1549,7 +1552,7 @@ fn two_keyless_partials_merge_to_the_full_fold() {
             2,
         )
         .unwrap();
-    output.end();
+    output.end().unwrap();
     let mut frames = Vec::new();
     let mut slot = vec![0; SLOT];
     while let Some(port) = output.combiner.next_partition() {
@@ -1611,7 +1614,7 @@ fn run_tiny(
             drain(output, Some(batch));
         }
     }
-    output.end();
+    output.end().unwrap();
     drain(output, None);
     (frames, takes)
 }

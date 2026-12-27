@@ -194,13 +194,16 @@ function taskState(name: string, alarms: Alarms, waitUntil: WaitUntil, container
   } as unknown as DurableObjectState;
 }
 
+/** A call on its way to a node object, `prepareTask` apart. */
+export type BeforeCall = (call: { name: string; method: string; params: unknown }) => Promise<void> | void;
+
 /**
  * Node objects by name. A stub's calls reach the object's current instance, a `prepareTask`
- * after `prepareMs`. When `replaced` says so of an object whose `prepareTask` has returned, a
+ * after `prepareMs`, and any call once `before` it has settled, or not at all if that fails. When `replaced` says so of an object whose `prepareTask` has returned, a
  * new instance on the same storage takes its later calls, and the one that was prepared runs
  * on: nothing tells its caller.
  */
-function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string) => boolean, prepareMs: number) {
+function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string) => boolean, prepareMs: number, before: BeforeCall | undefined) {
   const instances = new Map<string, WcolNode>();
   const current = (name: string): WcolNode => {
     const instance = instances.get(name) ?? make(name);
@@ -221,7 +224,12 @@ function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string
           if (method === "prepareTask") return (params: Parameters<WcolNode["prepareTask"]>[0]) => prepareTask(name, params);
           const instance = current(name);
           const call: unknown = Reflect.get(instance, method);
-          return typeof call === "function" ? call.bind(instance) : call;
+          if (typeof call !== "function") return call;
+          if (!before) return call.bind(instance);
+          return async (params: unknown) => {
+            await before({ name, method: String(method), params });
+            return call.call(instance, params);
+          };
         },
       }),
   };
@@ -240,6 +248,8 @@ export function inProcessCluster(
     replaced?: (name: string) => boolean;
     /** How long each node's `prepareTask` is on its way; edges can overtake it. */
     prepareMs?: number;
+    /** What each call of a node waits for on its way (see `nodeNamespace`). */
+    before?: BeforeCall;
   } = {},
 ) {
   // A test deployment: its jobs may ask for a task to fail (`failFirstAttemptTaskId`).
@@ -266,6 +276,7 @@ export function inProcessCluster(
     (name) => new WcolNode(taskState(name, alarms, waitUntil), { ...env, WCOL_COORDINATOR: beatingAs("node") } as never),
     options.replaced ?? (() => false),
     options.prepareMs ?? 0,
+    options.before,
   );
   env.WCOL_REDUCER_CONTAINER = namespace(
     (name) => new WcolReducer(taskState(name, alarms, waitUntil, options.containers?.container()), { ...env, WCOL_COORDINATOR: beatingAs("reducer") } as never),

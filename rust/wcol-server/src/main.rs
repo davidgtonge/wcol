@@ -65,6 +65,7 @@ use wcol_remote::stop::Until;
 use wcol_server::athena::Athena;
 use wcol_server::aws::Api;
 use wcol_server::blocks::Blocks;
+use wcol_server::callers::Callers;
 use wcol_server::catalog::{self, Catalog, Rest};
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::lake::{Lake, KEPT_BYTES, S3_REQUESTS};
@@ -140,7 +141,7 @@ enum Run {
     Serve {
         of: Of,
         listen: String,
-        hosts: Vec<String>,
+        callers: Callers,
         at_once: usize,
         heavy: u64,
     },
@@ -206,7 +207,7 @@ fn run() -> Result<(), String> {
         Run::Serve {
             of,
             listen,
-            hosts,
+            callers,
             at_once,
             heavy,
         } => {
@@ -241,7 +242,7 @@ fn run() -> Result<(), String> {
             // Which port, where it was to be any that is free.
             let address = listener.local_addr().map_err(|why| why.to_string())?;
             eprintln!("listening on {address}");
-            server.serve(listener, hosts);
+            server.serve(listener, callers);
             Ok(())
         }
     }
@@ -361,7 +362,7 @@ fn parse_args(given: &[String]) -> Result<Args, String> {
             Run::Serve {
                 of,
                 listen: listen.unwrap_or_else(|| LISTEN.into()),
-                hosts,
+                callers: Callers::of(hosts)?,
                 at_once: at_once.unwrap_or(AT_ONCE),
                 heavy: heavy.unwrap_or(HEAVY),
             }

@@ -47,23 +47,30 @@ struct Known {
 }
 
 struct State {
-    /// The last version read, and when the catalog was last asked and named it.
-    version: Option<(Version, Instant)>,
-    /// Why the last refresh failed, if it did.
-    failed: Option<WcolError>,
+    found: Found,
+    /// Whether it is being asked after now.
+    is_asked: bool,
     /// When a query last named it.
     wanted: Instant,
-    asked: Asked,
 }
 
-/// When a table was last asked after.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Asked {
-    Never,
-    /// It is being asked after.
-    Now,
-    At(Instant),
+/// What came of asking after a table the last time.
+enum Found {
+    /// It was never asked after.
+    Nothing,
+    Version(Named),
+    Failure {
+        why: WcolError,
+        /// When it was asked after.
+        at: Instant,
+        /// The last version that was read.
+        held: Option<Named>,
+    },
 }
+
+/// A version, and when the catalog was asked and named it.
+#[derive(Clone)]
+struct Named(Version, Instant);
 
 /// What there is to do for the tables.
 enum Next {
@@ -131,16 +138,14 @@ impl Versions {
         let mut due = Vec::new();
         for known in tables.iter() {
             let state = known.lock();
+            let sound = state.found.failed().is_none();
             match state.due_in(every) {
                 Some(Duration::ZERO) => {
-                    let since = match state.asked {
-                        Asked::At(at) => at.elapsed(),
-                        Asked::Never | Asked::Now => Duration::MAX,
-                    };
-                    due.push((state.failed.is_none(), since, known));
+                    let since = (state.found.at()).map_or(Duration::MAX, |at| at.elapsed());
+                    due.push((sound, since, known));
                 }
                 Some(time) => wait = wait.min(time),
-                None => held_up += usize::from(state.failed.is_some()),
+                None => held_up += usize::from(!sound),
             }
         }
         if held_up >= AT_ONCE / 2 {
@@ -152,15 +157,15 @@ impl Versions {
         else {
             return Next::Wait(wait);
         };
-        known.lock().asked = Asked::Now;
+        known.lock().is_asked = true;
         Next::Refresh(Arc::clone(known))
     }
 
     /// Open the connections to `lake`'s store ahead of the queries; whether it is known yet where to.
     /// Where that fails, they open their own.
     pub fn connect(&self, lake: &Lake) -> bool {
-        let snapshot = |known: &Arc<Known>| match &known.lock().version {
-            Some((Version::Snapshot(snapshot), _)) => Some(snapshot.clone()),
+        let snapshot = |known: &Arc<Known>| match known.lock().found.version() {
+            Some(Named(Version::Snapshot(snapshot), _)) => Some(snapshot.clone()),
             _ => None,
         };
         let Some(snapshot) = self.known().iter().find_map(snapshot) else {
@@ -232,8 +237,8 @@ impl Versions {
             let state = known.lock();
             Status {
                 table: known.table.name().to_owned(),
-                age: state.version.as_ref().map(|(_, named)| named.elapsed()),
-                failed: state.failed.clone(),
+                age: (state.found.version()).map(|Named(_, named)| named.elapsed()),
+                failed: state.found.failed().cloned(),
             }
         };
         self.known().iter().map(status).collect()
@@ -253,10 +258,9 @@ impl Known {
         Arc::new(Self {
             table,
             state: Mutex::new(State {
-                version: None,
-                failed: None,
+                found: Found::Nothing,
+                is_asked: false,
                 wanted: Instant::now(),
-                asked: Asked::Never,
             }),
         })
     }
@@ -267,20 +271,22 @@ impl Known {
 
     /// Whether a version of it was ever read.
     fn is_read(&self) -> bool {
-        self.lock().version.is_some()
+        self.lock().found.version().is_some()
     }
 
     /// Ask after it, for at most `most`, and read its version now, with what planning needs of it.
     fn refresh(&self, engine: &Engine, most: Option<Duration>) -> WcolResult<()> {
         let held = {
             let mut state = self.lock();
-            state.asked = Asked::Now;
-            state.version.as_ref().map(|(held, _)| held.clone())
+            state.is_asked = true;
+            state.found.version().cloned()
         };
-        let (asked, stop) = (Instant::now(), Stop::default());
+        let (at, stop) = (Instant::now(), Stop::default());
         let read = || {
             let mut watch = Watch::new(&stop, most, &|| false);
-            watch.over(|until| engine.read(&self.table, held.as_ref(), until))
+            watch.over(|until| {
+                engine.read(&self.table, held.as_ref().map(|Named(held, _)| held), until)
+            })
         };
         let read = catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|_| {
             let why = "a fault while it was read";
@@ -292,20 +298,24 @@ impl Known {
             None => why,
         });
         let mut state = self.lock();
-        state.asked = Asked::At(asked);
-        let version = match read {
-            Ok(version) => version,
+        state.is_asked = false;
+        match read {
+            Ok(version) => {
+                state.found = Found::Version(Named(version, at));
+                Ok(())
+            }
             Err(why) => {
-                if state.failed.is_none() {
+                if state.found.failed().is_none() {
                     eprintln!("table {}: {why}", self.table.name());
                 }
-                state.failed = Some(self.told(&why));
-                return Err(why);
+                state.found = Found::Failure {
+                    why: self.told(&why),
+                    at,
+                    held,
+                };
+                Err(why)
             }
-        };
-        state.version = Some((version, asked));
-        state.failed = None;
-        Ok(())
+        }
     }
 
     /// `why` it could not be read, for those who ask: of its files on this machine not where they are.
@@ -321,10 +331,10 @@ impl Known {
 
     fn current(&self, stale: Duration) -> WcolResult<Version> {
         let state = self.lock();
-        match &state.version {
-            Some((version, named)) if named.elapsed() <= stale => Ok(version.clone()),
+        match state.found.version() {
+            Some(Named(version, named)) if named.elapsed() <= stale => Ok(version.clone()),
             _ => {
-                let why = (state.failed.as_ref()).map_or("it was not read yet", WcolError::as_str);
+                let why = (state.found.failed()).map_or("it was not read yet", WcolError::as_str);
                 let why = format!(
                     "table {}: its current version is not known: {why}",
                     self.table.name()
@@ -344,14 +354,42 @@ impl State {
     /// How long until it is to be asked after, `every` so often: `None` while it is. Not so soon again
     /// if it is none that can be read.
     fn due_in(&self, every: Duration) -> Option<Duration> {
-        let every = match (&self.version, &self.failed) {
-            (None, Some(why)) if why.class() != ErrorClass::Retryable => every.max(RECHECK),
+        if self.is_asked {
+            return None;
+        }
+        let every = match &self.found {
+            Found::Failure {
+                why, held: None, ..
+            } if why.class() != ErrorClass::Retryable => every.max(RECHECK),
             _ => every,
         };
-        match self.asked {
-            Asked::Never => Some(Duration::ZERO),
-            Asked::Now => None,
-            Asked::At(at) => Some(every.saturating_sub(at.elapsed())),
+        Some((self.found.at()).map_or(Duration::ZERO, |at| every.saturating_sub(at.elapsed())))
+    }
+}
+
+impl Found {
+    /// The last version read.
+    fn version(&self) -> Option<&Named> {
+        match self {
+            Self::Nothing => None,
+            Self::Version(named) => Some(named),
+            Self::Failure { held, .. } => held.as_ref(),
+        }
+    }
+
+    /// Why it could not be read the last time, if so.
+    fn failed(&self) -> Option<&WcolError> {
+        match self {
+            Self::Nothing | Self::Version(_) => None,
+            Self::Failure { why, .. } => Some(why),
+        }
+    }
+
+    /// When it was last asked after.
+    fn at(&self) -> Option<Instant> {
+        match self {
+            Self::Nothing => None,
+            Self::Version(Named(_, at)) | Self::Failure { at, .. } => Some(*at),
         }
     }
 }
@@ -363,7 +401,8 @@ mod tests {
     use wcol_data::error::{ErrorClass, WcolError};
     use wcol_plan::plan::job::IcebergName;
 
-    use super::{Asked, Known, Next, Table, Versions, AT_ONCE};
+    use super::{Found, Known, Named, Next, Table, Version, Versions, AT_ONCE};
+    use crate::tables::Snapshot;
 
     const EVERY: Duration = Duration::from_secs(5);
 
@@ -375,12 +414,25 @@ mod tests {
                 namespace: vec!["db".into()],
                 table: (*name).into(),
             };
-            let name = (*name).into();
+            let name = String::from(*name);
+            let at = Instant::now() - Duration::from_secs(*ago);
+            let found = match failed {
+                Some(class) => Found::Failure {
+                    why: WcolError::new(*class, "it failed"),
+                    at,
+                    held: None,
+                },
+                None => {
+                    let snapshot = Snapshot {
+                        name: name.clone(),
+                        of: of.clone(),
+                        location: String::new(),
+                    };
+                    Found::Version(Named(Version::Snapshot(snapshot), at))
+                }
+            };
             let known = Known::new(Table::Iceberg { name, of });
-            let mut state = known.lock();
-            state.asked = Asked::At(Instant::now() - Duration::from_secs(*ago));
-            state.failed = failed.map(|class| WcolError::new(class, "it failed"));
-            drop(state);
+            known.lock().found = found;
             versions.lock().push(known);
         }
         versions

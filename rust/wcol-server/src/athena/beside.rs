@@ -45,17 +45,17 @@ pub struct Beside {
 impl Beside {
     /// Which keeps the answers that its clients may ask for again, as many as there is room for of the
     /// largest, of `answer` bytes.
-    pub fn new(athena: Athena, s3: Arc<S3>, answer: u64) -> Self {
-        Self {
+    pub fn new(athena: Athena, s3: Arc<S3>, answer: u64) -> WcolResult<Self> {
+        Ok(Self {
             athena,
             s3,
             workgroups: Workgroups::default(),
-            executions: Executions::new((LARGEST * answer) as usize),
+            executions: Executions::new((LARGEST * answer) as usize)?,
             turns: Turns::new(DELEGATED),
             kept: AtomicU64::new(0),
             delegated: AtomicU64::new(0),
             scanned: AtomicU64::new(0),
-        }
+        })
     }
 
     /// `sql` with each table that it names in Athena's database named alone.
@@ -91,7 +91,7 @@ impl Beside {
                 self.scanned.fetch_add(answer.scanned, Ordering::Relaxed);
                 headers.push(("x-wcol-athena-query", header_text(&answer.id)));
                 headers.push(("x-wcol-athena-scanned", answer.scanned.to_string()));
-                Reply::Json(200, headers, held(answer.json, share))
+                Reply::Json(200, headers, held(Box::new(answer.json), share))
             }
             Err(why) => {
                 let why_not = Box::new(error(why.as_str()));

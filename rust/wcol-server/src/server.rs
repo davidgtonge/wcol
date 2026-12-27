@@ -97,14 +97,14 @@ pub enum Tables {
 pub struct Server {
     engine: Engine,
     versions: Versions,
-    /// When the store's connections were opened, if they were at the start.
+    /// When the store's connections were opened, if they were at the start: before it listens.
     connected: Option<Instant>,
     turns: Turns,
     /// The heavy queries' own, each taken before one of `turns`.
     heavy: Turns,
-    room: Arc<Room>,
+    pub(crate) room: Arc<Room>,
     pub(crate) settings: Settings,
-    pub(crate) athena: Option<Beside>,
+    athena: Option<Arc<Beside>>,
 }
 
 /// A query's answer, and the room it has until it is sent.
@@ -162,8 +162,8 @@ impl Server {
                     }
                     Tables::Learned => Versions::learned(athena.database.clone(), settings.stale),
                 };
-                let beside = Beside::new(*athena, s3, settings.limits.answer);
-                (versions, Some(beside))
+                let beside = Beside::new(*athena, s3, settings.limits.answer)?;
+                (versions, Some(Arc::new(beside)))
             }
         };
         let connected = connect(&engine, &versions);
@@ -174,14 +174,14 @@ impl Server {
             connected,
             turns: Turns::new(settings.at_once),
             heavy: Turns::new(settings.at_once.div_ceil(2)),
-            room: Arc::new(Room::new(settings.limits.answer, settings.wait)),
+            room: Arc::new(Room::new(settings.limits.answer)),
             settings,
         })
     }
 
-    /// Answer `listener`'s connections, for as long as the process lives. Those of this server ask it
-    /// by its address or by one of the names `hosts`.
-    pub fn serve(self, listener: TcpListener, hosts: Vec<String>) {
+    /// Answer the connections of `callers` to `listener`, for as long as the process lives.
+    pub fn serve(self, listener: TcpListener, callers: Callers) {
+        let mut connected = self.connected;
         let server = Arc::new(self);
         let refreshing = Arc::clone(&server);
         thread::spawn(move || {
@@ -189,16 +189,12 @@ impl Server {
         });
         // On its own, as a store that nothing is heard of holds it up.
         let connecting = Arc::clone(&server);
-        thread::spawn(move || {
-            let mut connected = connecting.connected;
-            loop {
-                thread::sleep(connecting.settings.refresh);
-                if connected.is_none_or(|at| at.elapsed() >= RECONNECT) {
-                    connected = connect(&connecting.engine, &connecting.versions);
-                }
+        thread::spawn(move || loop {
+            thread::sleep(connecting.settings.refresh);
+            if connected.is_none_or(|at| at.elapsed() >= RECONNECT) {
+                connected = connect(&connecting.engine, &connecting.versions);
             }
         });
-        let callers = Callers::of(hosts);
         wcol_http::serve(&listener, CONNECTIONS, move |request| {
             server.handle(&callers, request)
         });
@@ -243,7 +239,11 @@ impl Server {
                     beside.kept.fetch_add(1, Ordering::Relaxed);
                     headers.push(("x-wcol-engine", "wcol".into()));
                 }
-                return Reply::Json(200, headers, held(answered.answer.json, answered.share));
+                return Reply::Json(
+                    200,
+                    headers,
+                    held(Box::new(answered.answer.json), answered.share),
+                );
             }
             Err(why) => why,
         };
@@ -297,10 +297,10 @@ impl Server {
         self.with_room(answer, waited)
     }
 
-    /// `answer` once there is room for it, before its query gives up its turn.
+    /// `answer` if there is room for it, before its query gives up its turn.
     fn with_room(&self, answer: Answer, waited: Duration) -> Result<Answered, Failed> {
         let mut share = self.room.share();
-        share.grow(answer.json.len() as u64)?;
+        share.grow(answer.json.len() as u64, Duration::ZERO)?;
         Ok(Answered {
             answer,
             share,
@@ -385,22 +385,26 @@ pub(crate) fn error(why: &str) -> String {
 }
 
 fn failed(code: u16, why: &str) -> Reply {
-    Reply::Json(code, Vec::new(), Box::new(error(why)))
+    let headers = match code {
+        503 => vec![("retry-after", "1".into())],
+        _ => Vec::new(),
+    };
+    Reply::Json(code, headers, Box::new(error(why)))
 }
 
-/// `json`, whose room is `share`'s until it is sent.
-pub(crate) fn held(json: String, share: Share) -> Body {
+/// `body`, whose room is `share`'s until it is sent.
+pub(crate) fn held(body: Body, share: Share) -> Body {
     struct Held {
-        json: String,
+        body: Body,
         _share: Share,
     }
     impl AsRef<str> for Held {
         fn as_ref(&self) -> &str {
-            &self.json
+            (*self.body).as_ref()
         }
     }
     Box::new(Held {
-        json,
+        body,
         _share: share,
     })
 }

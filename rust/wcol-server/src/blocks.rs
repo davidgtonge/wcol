@@ -323,15 +323,14 @@ pub fn runs(blocks: &[u64], most: u64) -> Vec<Range<u64>> {
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::Duration;
 
     use wcol_data::error::WcolResult;
     use wcol_host::file_at::temp_file;
     use wcol_remote::s3::Object;
-    use wcol_remote::stop::Until;
+    use wcol_remote::stop::{Switch, Until};
 
     use super::{runs, Blocks, Sized, BLOCK_BYTES};
 
@@ -420,7 +419,9 @@ mod tests {
     fn one_who_waits_for_another_waits_no_longer_than_it_wants_the_block() {
         let cache = cache(8);
         let object = object("a", BLOCK_BYTES);
-        let over = Until::Set(Arc::new(AtomicBool::new(true)));
+        let switch = Switch::default();
+        switch.set();
+        let over = switch.until();
         let fetch = |range: Range<u64>| {
             // While this one fetches it.
             let none = |_| Err("it is fetched twice".into());

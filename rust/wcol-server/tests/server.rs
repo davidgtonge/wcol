@@ -5,7 +5,7 @@ mod athena;
 mod common;
 mod warehouse;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Stdio;
@@ -21,6 +21,7 @@ use wcol_plan::plan::job::Dialect;
 use wcol_remote::s3::{Config, Credentials};
 use wcol_server::athena::Athena;
 use wcol_server::aws::Api;
+use wcol_server::callers::Callers;
 use wcol_server::engine::Limits;
 use wcol_server::server::{Mode, Server, Settings, Tables};
 use wcol_server::tables::Table;
@@ -99,7 +100,8 @@ fn start_of(served: &Arc<common::Lake>, mode: Mode, settings: Settings) -> Strin
     let server = Server::new(client(served, TOKEN), mode, settings).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    thread::spawn(move || server.serve(listener, vec!["wcol.internal".into()]));
+    let callers = Callers::of(vec!["wcol.internal".into()]).unwrap();
+    thread::spawn(move || server.serve(listener, callers));
     address
 }
 
@@ -361,6 +363,49 @@ fn an_answer_over_the_limit_is_refused() {
     assert_eq!(got.status, 400, "{}", got.body);
     assert!(got.body["error"].as_str().unwrap().contains("1000 bytes"));
     assert_eq!(ask(&address, "SELECT id FROM events LIMIT 9").status, 200);
+}
+
+/// Some 4 MB, which is more than a connection holds that nobody reads.
+fn large() -> String {
+    format!("SELECT '{}' AS t FROM events", "x".repeat(14_000))
+}
+
+/// `request`'s connection once its answer has begun, of which no more is read: its status.
+fn unread(address: &str, head: &str, body: &str) -> (TcpStream, String) {
+    let mut client = TcpStream::connect(address.strip_prefix("http://").unwrap()).unwrap();
+    let length = body.len();
+    let head = format!("POST {head}\r\nHost: 127.0.0.1\r\nContent-Length: {length}");
+    write!(client, "{head}\r\n\r\n{body}").unwrap();
+    let mut line = [0; 12];
+    client.read_exact(&mut line).unwrap();
+    (client, String::from_utf8_lossy(&line[9..]).into_owned())
+}
+
+/// They are told to come back, at once, and small answers find room beside them.
+#[test]
+fn slow_readers_hold_up_nobody() {
+    let mut settings = SETTINGS;
+    settings.limits.answer = 5 << 20;
+    let address = start(&Arc::new(warehouse()), settings);
+    let slow: Vec<_> = (0..5)
+        .map(|_| unread(&address, "/query HTTP/1.1", &large()))
+        .collect();
+    for (_, status) in &slow {
+        assert_eq!(status, "200");
+    }
+    let asked = Instant::now();
+    let crowded = ask(&address, &large());
+    assert_eq!(crowded.status, 503);
+    assert_eq!(crowded.retry_after.as_deref(), Some("1"));
+    assert_eq!(ask(&address, COUNT).status, 200);
+    // Not as long as one waits for a turn.
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        asked.elapsed()
+    );
+    drop(slow);
+    until(&address, &large(), |got| got.status == 200);
 }
 
 #[test]
@@ -699,6 +744,43 @@ fn athenas_clients_reach_athena_with_what_is_not_answered_here() {
         let (_, body) = call(&address, "StartQueryExecution", request);
         assert_eq!(body["QueryExecutionId"], (at + 1).to_string());
     }
+}
+
+/// What is said of a query and of its rows is held only while there is room for it.
+#[test]
+fn athenas_clients_are_told_no_more_than_there_is_room_for() {
+    let mut settings = SETTINGS;
+    settings.limits.answer = 14 << 20;
+    let athena = Arc::new(athena::Athena::default());
+    let address = start_beside(&Arc::new(warehouse()), settings, Some(&athena));
+    let id = begin(&address, &large(), "a");
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+    let head = "/ HTTP/1.1\r\nX-Amz-Target: AmazonAthena.GetQueryResults";
+    let page = named(&id).to_string();
+    let slow: Vec<_> = (0..16).map(|_| unread(&address, head, &page)).collect();
+    let told = slow.iter().filter(|(_, status)| status == "200").count();
+    assert!((12..16).contains(&told), "{told}");
+    let (status, busy) = call(&address, "GetQueryResults", named(&id));
+    assert_eq!(
+        (status, &busy["__type"]),
+        (400, &json!("TooManyRequestsException"))
+    );
+    drop(slow);
+
+    // As many as Athena takes in one request, and nothing that it would not say.
+    let mut request = request(COUNT, "b");
+    request["QueryExecutionContext"]["More"] = json!("x");
+    let (_, body) = call(&address, "StartQueryExecution", request);
+    let id = body["QueryExecutionId"].as_str().unwrap();
+    let of = |count: usize| json!({ "QueryExecutionIds": vec![id; count] });
+    let (status, batch) = call(&address, "BatchGetQueryExecution", of(50));
+    assert_eq!(status, 200, "{batch}");
+    let context = json!({ "Database": "db", "Catalog": "AwsDataCatalog" });
+    let described = batch["QueryExecutions"].as_array().unwrap();
+    assert_eq!(described.len(), 50);
+    assert_eq!(described[0]["QueryExecutionContext"], context);
+    assert_eq!(call(&address, "BatchGetQueryExecution", of(51)).0, 400);
+    assert!(athena.started.lock().unwrap().is_empty());
 }
 
 /// A client asks again by the same token, which stands for one query.

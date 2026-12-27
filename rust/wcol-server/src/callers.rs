@@ -13,8 +13,19 @@ pub struct Callers {
 }
 
 impl Callers {
-    pub fn of(hosts: Vec<String>) -> Self {
-        Self { hosts }
+    /// Those that ask by one of the names `hosts` too; an error if one is no host's name.
+    pub fn of(hosts: Vec<String>) -> Result<Self, String> {
+        let is_name = |host: &&String| {
+            let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-._".contains(&byte);
+            !host.is_empty() && host.bytes().all(plain)
+        };
+        match hosts.iter().find(|host| !is_name(host)) {
+            None => Ok(Self { hosts }),
+            Some(host) => Err(format!(
+                "{host:?} is no host's name: give --host names without ports, with commas and no \
+                 spaces between them"
+            )),
+        }
     }
 
     /// Whether a request with these headers is heard; else why not.
@@ -66,8 +77,18 @@ mod tests {
     use super::Callers;
 
     #[test]
+    fn a_name_that_none_could_ask_by_is_refused() {
+        for host in ["", " b", "name:8080", "http://name"] {
+            assert!(
+                Callers::of(vec!["a".into(), host.into()]).is_err(),
+                "{host:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_page_from_elsewhere_is_not_heard() {
-        let callers = Callers::of(vec!["wcol.internal".into()]);
+        let callers = Callers::of(vec!["wcol.internal".into()]).unwrap();
         let heard = |host, origin| callers.check(host, origin).is_ok();
         for host in [
             "127.0.0.1:8080",

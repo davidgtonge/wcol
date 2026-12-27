@@ -26,6 +26,8 @@ mod result_set;
 /// Between asking whether a query has ended: longer each time, as a long one's end is no nearer.
 const FIRST_POLL: Duration = Duration::from_millis(100);
 const LAST_POLL: Duration = Duration::from_secs(2);
+/// How long a page waits for room. It keeps no turn from another meanwhile.
+const ROOM_WAIT: Duration = Duration::from_secs(5);
 /// The most Athena gives.
 const PAGE_ROWS: u32 = 1000;
 /// The integers a JSON reader holds exactly as a double: WCOL prints larger ones as text.
@@ -138,7 +140,7 @@ impl Athena {
             if headed && next.is_none() {
                 read = read.get(1..).unwrap_or_default();
             }
-            share.grow(read.iter().map(row_bytes).sum())?;
+            share.grow(read.iter().map(row_bytes).sum(), ROOM_WAIT)?;
             for row in read {
                 rows.push(json_row(columns, list(row, "Data"))?);
             }

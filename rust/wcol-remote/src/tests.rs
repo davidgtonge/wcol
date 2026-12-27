@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use crate::client::{Patience, Usage};
 use crate::identity::{Identity, Role, Token};
 use crate::s3::{Config, Object, S3};
 use crate::sign::{authorization, body_hash, Asked, Credentials};
-use crate::stop::Until;
+use crate::stop::{Switch, Until};
 use crate::web::{Address, Servers, Web};
 use crate::{concurrent, RemoteFile};
 
@@ -387,8 +387,8 @@ fn answers_that_are_all_slow_are_left_to_come() {
 #[test]
 fn what_is_no_longer_wanted_is_waited_for_no_longer() {
     let stopped = |client: &Arc<S3>| {
-        let flag = Arc::new(AtomicBool::new(false));
-        let until = Until::Set(Arc::clone(&flag));
+        let switch = Switch::default();
+        let until = switch.until();
         let began = Instant::now();
         thread::scope(|scope| {
             let asked = scope.spawn(|| {
@@ -396,7 +396,7 @@ fn what_is_no_longer_wanted_is_waited_for_no_longer() {
                 concurrent::map(&[(); 2], 2, one)
             });
             thread::sleep(Duration::from_millis(100));
-            flag.store(true, Ordering::Relaxed);
+            switch.set();
             let (class, why) = failure(asked.join().unwrap());
             assert_eq!(class, ErrorClass::Retryable);
             assert!(why.contains("no longer wanted"), "{why}");

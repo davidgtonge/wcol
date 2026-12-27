@@ -1,19 +1,19 @@
 //! Why a query stops before its end, which is said once, and who watches for it.
 
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_remote::stop::{Flag, Until, LOOK};
+use wcol_remote::stop::{Switch, Until, LOOK};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     /// It took this long, which is the most it may.
     Late(Duration),
-    /// Its client closed the connection it was asked on.
+    /// Its client closed the connection it was asked on. One that closes only the half it sends on
+    /// looks the same, and is taken to be gone too.
     Left,
     /// Its client asked for its end.
     Cancelled,
@@ -26,7 +26,10 @@ impl Why {
                 let why = format!("stopped at its time limit of {} s", most.as_secs_f64());
                 WcolError::new(ErrorClass::Refused, why)
             }
-            Self::Left => WcolError::new(ErrorClass::Retryable, "its client has gone"),
+            Self::Left => WcolError::new(
+                ErrorClass::Retryable,
+                "its client closed the connection, or its half of it",
+            ),
             Self::Cancelled => WcolError::new(ErrorClass::Retryable, "it was cancelled"),
         }
     }
@@ -35,14 +38,14 @@ impl Why {
 /// Whether a query is to stop, and why: the first reason given.
 #[derive(Debug, Default)]
 pub struct Stop {
-    flag: Flag,
+    flag: Switch,
     why: OnceLock<Why>,
 }
 
 impl Stop {
     pub fn set(&self, why: Why) {
         if self.why.set(why).is_ok() {
-            self.flag.store(true, Ordering::Relaxed);
+            self.flag.set();
         }
     }
 
@@ -107,7 +110,7 @@ impl<'a> Watch<'a> {
                     WcolError::new(ErrorClass::Retryable, why)
                 },
             )?;
-            work(&Until::Set(Flag::clone(&watch.stop.flag)))
+            work(&watch.stop.flag.until())
         });
         self.worked += began.elapsed();
         done.map_err(|why| self.stop.check().err().unwrap_or(why))

@@ -21,7 +21,7 @@ pub mod athena;
 pub mod aws;
 mod background;
 pub mod blocks;
-mod callers;
+pub mod callers;
 pub mod catalog;
 pub mod engine;
 mod kept;

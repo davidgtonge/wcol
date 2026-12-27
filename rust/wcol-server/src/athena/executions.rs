@@ -1,13 +1,17 @@
 //! Queries started through Athena's API and answered here, by the names their clients know them by:
 //! what has come of each, and those that wait to hear.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use ring::digest::{digest, SHA256};
 use serde_json::Value;
+use wcol_data::error::WcolResult;
+use wcol_remote::sign::hex;
 
 use super::result_set::ResultSet;
+use super::token;
 use crate::stop::{Stop, Why};
 
 /// Queries that run or wait at once.
@@ -44,26 +48,19 @@ pub enum Outcome {
     Cancelled,
 }
 
-#[derive(Clone)]
-pub enum Phase {
-    Running(Arc<Stop>),
-    Ended { at: SystemTime, outcome: Outcome },
-}
-
-#[derive(Clone)]
+/// A query as it is now.
 pub struct Execution {
     /// What started it.
     pub asked: Asked,
-    /// By which its client starts it once, however often it asks.
-    token: Option<String>,
     pub started: SystemTime,
-    pub phase: Phase,
+    /// When it ended, and what came of it.
+    pub ended: Option<(SystemTime, Outcome)>,
 }
 
 pub enum Begun {
     New(Arc<Stop>),
-    /// Its client asked before, under this name.
-    Before(String),
+    /// Its client asked before.
+    Before,
     /// Its client asked for another query by the same token.
     Other,
     /// Too many run.
@@ -73,56 +70,93 @@ pub enum Begun {
 pub struct Executions {
     all: Mutex<All>,
     changed: Condvar,
+    /// Which makes the names of queries out of their tokens, so that nobody else can.
+    secret: String,
 }
 
-/// The queries, of which there is one for each name, each token and each place among those that ended.
+/// The queries by their names, each of which is in one of the two.
 struct All {
-    named: HashMap<String, Execution>,
-    /// The names of those that a client would start again by a token.
-    tokens: HashMap<String, String>,
-    /// Those that ended, oldest first.
-    ended: VecDeque<String>,
-    /// What those take, and the most that they may.
+    running: HashMap<String, Running>,
+    ended: HashMap<String, Ended>,
+    /// Those that ever ended.
+    count: u64,
+    /// What those in `ended` take, and the most that they may.
     ended_bytes: usize,
     most_bytes: usize,
 }
 
+struct Running {
+    asked: Asked,
+    started: SystemTime,
+    stop: Arc<Stop>,
+}
+
+struct Ended {
+    asked: Asked,
+    started: SystemTime,
+    at: SystemTime,
+    outcome: Outcome,
+    /// How many ended before it.
+    number: u64,
+}
+
 impl Executions {
     /// Of which those that ended take at most `most_bytes`.
-    pub fn new(most_bytes: usize) -> Self {
-        Self {
+    pub fn new(most_bytes: usize) -> WcolResult<Self> {
+        Ok(Self {
             all: Mutex::new(All {
-                named: HashMap::new(),
-                tokens: HashMap::new(),
-                ended: VecDeque::new(),
+                running: HashMap::new(),
+                ended: HashMap::new(),
+                count: 0,
                 ended_bytes: 0,
                 most_bytes,
             }),
             changed: Condvar::new(),
-        }
+            secret: token()?,
+        })
     }
 
-    /// Name the query of `asked` `id`, unless `token` started one before.
-    pub fn begin(&self, id: &str, asked: Asked, token: Option<&str>) -> Begun {
-        self.lock().begin(id, asked, token)
+    /// The name of a query, written as Athena writes its own: always the same for one `token`, by
+    /// which a client starts a query once, however often it asks.
+    pub fn name(&self, token: Option<&str>) -> WcolResult<String> {
+        let mut name = match token {
+            Some(token) => {
+                let of = format!("{} {token}", self.secret);
+                hex(digest(&SHA256, of.as_bytes()).as_ref())
+            }
+            None => self::token()?,
+        };
+        name.truncate(32);
+        for at in [20, 16, 12, 8] {
+            name.insert(at, '-');
+        }
+        Ok(name)
+    }
+
+    /// Begin query `id` of `asked`, unless it was begun before.
+    pub fn begin(&self, id: &str, asked: Asked) -> Begun {
+        self.lock().begin(id, asked)
     }
 
     /// `id`, once it ended or `most` has passed. `None` if it is none of these.
     pub fn wait(&self, id: &str, most: Duration) -> Option<Execution> {
-        let runs = |all: &mut All| {
-            let execution = all.named.get(id);
-            execution.is_some_and(|execution| matches!(execution.phase, Phase::Running(_)))
-        };
+        let runs = |all: &mut All| all.running.contains_key(id);
         let waited = self.changed.wait_timeout_while(self.lock(), most, runs);
         let (all, _) = waited.unwrap_or_else(PoisonError::into_inner);
-        all.named.get(id).cloned()
+        all.get(id)
     }
 
-    /// Say what came of `id`: `false` if it was stopped first.
-    pub fn end(&self, id: &str, outcome: Outcome) -> bool {
-        let ended = self.lock().end(id, outcome).is_some();
+    /// Say what came of `id`, which `stop` stops: `false` if it was stopped first.
+    pub fn end(&self, id: &str, stop: &Stop, outcome: Outcome) -> bool {
+        let mut all = self.lock();
+        // Another may have its name by now, if it was stopped and is long forgotten.
+        let own = (all.running.get(id)).is_some_and(|running| std::ptr::eq(&*running.stop, stop));
+        if own {
+            all.end(id, outcome);
+        }
+        drop(all);
         self.changed.notify_all();
-        ended
+        own
     }
 
     /// Have `id` stop, if it runs.
@@ -139,63 +173,76 @@ impl Executions {
 }
 
 impl All {
-    fn begin(&mut self, id: &str, asked: Asked, token: Option<&str>) -> Begun {
-        let before = token.and_then(|token| self.tokens.get(token));
-        if let Some((name, before)) = before.and_then(|name| self.named.get_key_value(name)) {
-            // A client may write the same request in another order.
-            let same = before.asked.0 == asked.0 || before.asked.read() == asked.read();
-            return match same {
-                true => Begun::Before(name.clone()),
-                false => Begun::Other,
-            };
+    fn get(&self, id: &str) -> Option<Execution> {
+        if let Some(running) = self.running.get(id) {
+            return Some(Execution {
+                asked: running.asked.clone(),
+                started: running.started,
+                ended: None,
+            });
         }
-        if self.named.len() - self.ended.len() >= RUNNING {
+        self.ended.get(id).map(|ended| Execution {
+            asked: ended.asked.clone(),
+            started: ended.started,
+            ended: Some((ended.at, ended.outcome.clone())),
+        })
+    }
+
+    fn begin(&mut self, id: &str, asked: Asked) -> Begun {
+        if let Some(before) = self.get(id) {
+            // A client may write the same request in another order.
+            if before.asked.0 != asked.0 && before.asked.read() != asked.read() {
+                return Begun::Other;
+            }
+            if !matches!(before.outcome(), Some(Outcome::Refused(..))) {
+                return Begun::Before;
+            }
+        }
+        if self.running.len() >= RUNNING {
             return Begun::Full;
         }
-        if let Some(token) = token {
-            self.tokens.insert(token.into(), id.into());
-        }
+        // One that was refused started nothing, so its client may ask again.
+        self.forget(id);
         let stop = Arc::new(Stop::default());
-        let execution = Execution {
+        let running = Running {
             asked,
-            token: token.map(str::to_owned),
             started: SystemTime::now(),
-            phase: Phase::Running(Arc::clone(&stop)),
+            stop: Arc::clone(&stop),
         };
-        self.named.insert(id.into(), execution);
+        self.running.insert(id.into(), running);
         Begun::New(stop)
     }
 
     /// End `id` so, if it runs, and return what stops it.
     fn end(&mut self, id: &str, outcome: Outcome) -> Option<Arc<Stop>> {
-        let execution = self.named.get_mut(id)?;
-        let Phase::Running(stop) = &execution.phase else {
-            return None;
+        let (id, running) = self.running.remove_entry(id)?;
+        let ended = Ended {
+            asked: running.asked,
+            started: running.started,
+            at: SystemTime::now(),
+            outcome,
+            number: self.count,
         };
-        let stop = Arc::clone(stop);
-        // Nothing was started, so its client may ask again.
-        if matches!(outcome, Outcome::Refused(..)) {
-            if let Some(token) = execution.token.take() {
-                self.tokens.remove(&token);
-            }
-        }
-        let at = SystemTime::now();
-        execution.phase = Phase::Ended { at, outcome };
-        self.ended_bytes += execution.bytes();
-        self.ended.push_back(id.into());
+        self.count += 1;
+        self.ended_bytes += ended.bytes();
+        self.ended.insert(id, ended);
         while self.ended.len() > ENDED || self.ended_bytes > self.most_bytes {
-            self.drop_oldest();
+            self.forget_oldest();
         }
-        Some(stop)
+        Some(running.stop)
     }
 
-    fn drop_oldest(&mut self) {
-        let oldest = self.ended.pop_front();
-        if let Some(gone) = oldest.and_then(|id| self.named.remove(&id)) {
+    fn forget_oldest(&mut self) {
+        let oldest = self.ended.iter().min_by_key(|(_, ended)| ended.number);
+        if let Some(id) = oldest.map(|(id, _)| id.clone()) {
+            self.forget(&id);
+        }
+    }
+
+    /// Forget `id`, if it has ended.
+    fn forget(&mut self, id: &str) {
+        if let Some(gone) = self.ended.remove(id) {
             self.ended_bytes -= gone.bytes();
-            if let Some(token) = gone.token {
-                self.tokens.remove(&token);
-            }
         }
     }
 }
@@ -203,17 +250,16 @@ impl All {
 impl Execution {
     /// What came of it, once it has ended.
     pub fn outcome(&self) -> Option<&Outcome> {
-        match &self.phase {
-            Phase::Running(_) => None,
-            Phase::Ended { outcome, .. } => Some(outcome),
-        }
+        self.ended.as_ref().map(|(_, outcome)| outcome)
     }
+}
 
+impl Ended {
     /// What it takes, near enough.
     fn bytes(&self) -> usize {
-        let came = match self.outcome() {
-            Some(Outcome::Answered { rows, .. }) => rows.bytes(),
-            _ => 0,
+        let came = match &self.outcome {
+            Outcome::Answered { rows, .. } => rows.bytes(),
+            Outcome::Delegated(_) | Outcome::Refused(..) | Outcome::Cancelled => 0,
         };
         size_of::<Self>() + self.asked.0.len() + came
     }
@@ -221,84 +267,102 @@ impl Execution {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use serde_json::json;
 
     use super::{Asked, Begun, Executions, Outcome, ENDED, RUNNING};
-    use crate::stop::Why;
+    use crate::stop::{Stop, Why};
 
     const MOST: usize = 256 << 20;
 
-    fn begin(all: &Executions, id: &str) -> Begun {
-        all.begin(id, Asked::new("{}"), Some(id))
+    fn new(all: &Executions, id: &str, request: &str) -> Arc<Stop> {
+        match all.begin(id, Asked::new(request)) {
+            Begun::New(stop) => stop,
+            _ => panic!("{id} is not new"),
+        }
+    }
+
+    fn end(all: &Executions, id: &str, outcome: Outcome) {
+        let stop = new(all, id, "{}");
+        assert!(all.end(id, &stop, outcome), "{id}");
+    }
+
+    #[test]
+    fn a_name_is_its_tokens() {
+        let all = Executions::new(MOST).unwrap();
+        let name = |of| all.name(of).unwrap();
+        assert_eq!(name(Some("a")), name(Some("a")));
+        assert_ne!(name(Some("a")), name(Some("b")));
+        assert_ne!(name(None), name(None));
+        let elsewhere = Executions::new(MOST).unwrap();
+        assert_ne!(name(Some("a")), elsewhere.name(Some("a")).unwrap());
+        let parts: Vec<_> = name(None).split('-').map(str::len).collect();
+        assert_eq!(parts, [8, 4, 4, 4, 12]);
     }
 
     #[test]
     fn one_that_is_asked_for_again_is_the_same() {
-        let all = Executions::new(MOST);
-        let ask = |id, request| all.begin(id, Asked::new(request), Some("token"));
-        assert!(matches!(ask("a", r#"{"a": 1, "b": 2}"#), Begun::New(_)));
-        let again = ask("b", r#"{"b": 2, "a": 1}"#);
-        assert!(matches!(again, Begun::Before(id) if id == "a"));
-        assert!(matches!(ask("b", r#"{"a": 1}"#), Begun::Other));
-        assert!(all.wait("b", Duration::ZERO).is_none());
+        let all = Executions::new(MOST).unwrap();
+        let ask = |request| all.begin("a", Asked::new(request));
+        assert!(matches!(ask(r#"{"a": 1, "b": 2}"#), Begun::New(_)));
+        assert!(matches!(ask(r#"{"b": 2, "a": 1}"#), Begun::Before));
+        assert!(matches!(ask(r#"{"a": 1}"#), Begun::Other));
     }
 
     #[test]
     fn one_that_was_not_started_may_be_asked_for_again() {
-        let all = Executions::new(MOST);
-        begin(&all, "a");
-        assert!(all.end("a", Outcome::Refused(400, json!({}))));
-        let again = all.begin("b", Asked::new("{}"), Some("a"));
-        assert!(matches!(again, Begun::New(_)));
-        // The first of them goes, and leaves the token to the second.
-        all.lock().drop_oldest();
-        let again = all.begin("c", Asked::new("{}"), Some("a"));
-        assert!(matches!(again, Begun::Before(id) if id == "b"));
+        let all = Executions::new(MOST).unwrap();
+        end(&all, "a", Outcome::Refused(400, json!({})));
+        end(&all, "a", Outcome::Cancelled);
+        assert_eq!(all.lock().ended.len(), 1);
+        assert!(matches!(all.begin("a", Asked::new("{}")), Begun::Before));
     }
 
     #[test]
     fn what_comes_of_one_that_was_stopped_is_not_heard() {
-        let all = Executions::new(MOST);
-        let Begun::New(stop) = begin(&all, "a") else {
-            panic!("it is new")
-        };
+        let all = Executions::new(MOST).unwrap();
+        let stop = new(&all, "a", "{}");
         all.stop("a");
         assert_eq!(stop.why(), Some(Why::Cancelled));
-        assert!(!all.end("a", Outcome::Delegated("x".into())));
+        assert!(!all.end("a", &stop, Outcome::Delegated("x".into())));
         let ended = all.wait("a", Duration::MAX).unwrap();
         assert!(matches!(ended.outcome(), Some(Outcome::Cancelled)));
+        // Nor of one that has its name since.
+        all.lock().forget_oldest();
+        new(&all, "a", "{}");
+        assert!(!all.end("a", &stop, Outcome::Delegated("x".into())));
     }
 
     #[test]
     fn so_many_run_and_so_many_are_kept() {
-        let all = Executions::new(MOST);
-        for id in 0..RUNNING {
-            assert!(matches!(begin(&all, &id.to_string()), Begun::New(_)));
+        let all = Executions::new(MOST).unwrap();
+        let stops: Vec<_> = (0..RUNNING)
+            .map(|id| new(&all, &id.to_string(), "{}"))
+            .collect();
+        assert!(matches!(all.begin("more", Asked::new("{}")), Begun::Full));
+        for (id, stop) in stops.iter().enumerate() {
+            assert!(all.end(&id.to_string(), stop, Outcome::Cancelled));
         }
-        assert!(matches!(begin(&all, "more"), Begun::Full));
-        for id in 0..ENDED + RUNNING {
-            let id = id.to_string();
-            begin(&all, &id);
-            assert!(all.end(&id, Outcome::Cancelled), "{id}");
+        for id in RUNNING..ENDED + RUNNING {
+            end(&all, &id.to_string(), Outcome::Cancelled);
         }
         let kept = |id: usize| all.wait(&id.to_string(), Duration::ZERO).is_some();
         assert!(!kept(0) && !kept(RUNNING - 1) && kept(RUNNING));
-        assert_eq!(all.lock().tokens.len(), ENDED);
     }
 
     #[test]
     fn their_requests_count_among_what_is_kept() {
-        let all = Executions::new(10_000);
+        let all = Executions::new(10_000).unwrap();
         for id in ["a", "b", "c"] {
-            all.begin(id, Asked::new(&"x".repeat(4000)), None);
-            all.end(id, Outcome::Cancelled);
+            let stop = new(&all, id, &"x".repeat(4000));
+            all.end(id, &stop, Outcome::Cancelled);
         }
         let kept = |id| all.wait(id, Duration::ZERO).is_some();
         assert_eq!([kept("a"), kept("b"), kept("c")], [false, true, true]);
-        all.lock().drop_oldest();
-        all.lock().drop_oldest();
+        all.lock().forget_oldest();
+        all.lock().forget_oldest();
         assert_eq!(all.lock().ended_bytes, 0);
     }
 }

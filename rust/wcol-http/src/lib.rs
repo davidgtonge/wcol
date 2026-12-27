@@ -42,7 +42,8 @@ pub struct Request<'a> {
     /// Names, in the case they were sent in, and values.
     pub headers: Vec<(String, String)>,
     pub body: &'a mut dyn Read,
-    /// Whether whoever sent it has closed the connection. For once its body is read.
+    /// Whether whoever sent it has closed the connection, or the half of it that it sends on, which
+    /// looks the same from here. For once its body is read.
     pub is_gone: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -336,12 +337,17 @@ impl Head {
             },
             target: request.path.unwrap_or("/").to_string(),
             length: match header("content-length") {
-                Some(value) => value
-                    .parse()
-                    .map_err(|_| invalid("unparsable Content-Length"))?,
+                Some(value) => (value.parse().ok())
+                    // Which parses `+26` too.
+                    .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
+                    .ok_or_else(|| invalid("unparsable Content-Length"))?,
                 None => 0,
             },
-            chunked: header("transfer-encoding").is_some_and(|v| v.contains("chunked")),
+            chunked: match header("transfer-encoding").as_deref() {
+                None => false,
+                Some("chunked") => true,
+                Some(_) => return Err(invalid("a Transfer-Encoding other than chunked")),
+            },
             close: header("connection").is_some_and(|v| v == "close"),
             expect_continue: header("expect").is_some_and(|v| v == "100-continue"),
             headers,
@@ -388,7 +394,9 @@ impl<R: BufRead> Read for Chunked<R> {
             let mut line = String::new();
             read_line(&mut self.inner, &mut line)?;
             let size = line.split(';').next().unwrap_or("").trim();
-            self.left = u64::from_str_radix(size, 16).map_err(|_| invalid("bad chunk size"))?;
+            self.left = (u64::from_str_radix(size, 16).ok())
+                .filter(|_| size.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .ok_or_else(|| invalid("bad chunk size"))?;
             if self.left == 0 {
                 // Trailers, if any, end with a blank line.
                 loop {
@@ -412,6 +420,9 @@ impl<R: BufRead> Read for Chunked<R> {
         if self.left == 0 {
             let mut crlf = [0u8; 2];
             self.inner.read_exact(&mut crlf)?;
+            if crlf != *b"\r\n" {
+                return Err(invalid("a chunk longer than its size"));
+            }
         }
         Ok(n)
     }
@@ -521,6 +532,9 @@ mod tests {
         let whole = &b"3;ext=1\r\nabc\r\n0\r\ntrailer: 1\r\n\r\n"[..];
         chunked(whole).read_to_end(&mut body).unwrap();
         assert_eq!(body, b"abc");
+        for wrong in [&b"+3\r\nabc\r\n0\r\n\r\n"[..], b"3\r\nabcd\r\n0\r\n\r\n"] {
+            assert!(chunked(wrong).read_to_end(&mut Vec::new()).is_err());
+        }
     }
 
     const FREE: Connections = Connections {
@@ -549,6 +563,8 @@ mod tests {
             "POST / HTTP/1.1\r\nContent-Length: ten\r\n\r\n",
             "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
             "POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: xchunked\r\n\r\n",
             "\u{16}\u{3}\r\n\r\n",
         ] {
             let said = replies(FREE, head.as_bytes());

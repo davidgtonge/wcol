@@ -77,12 +77,17 @@ QuickSight has no such setting.
 4. Every other operation, such as `ListDatabases`, goes to Athena.
 5. If Athena is too busy to start a query, the server asks it again a few times, and then tells the client. A client that asks once more with the same `ClientRequestToken` starts the query anew. The same token with another request is an error, as in Athena.
 
+AWS's own SDKs and command send a token with every query they start. **A client that sends none must not repeat a write**, such as an `INSERT`: each request then starts another query, as in Athena.
+
+If Athena starts a query and the server does not hear so, and the client asks again, the query may be answered here the second time. The one in Athena then runs to its end, and is paid for.
+
 A query goes to Athena if WCOL refuses it or fails, if it is the first of its table, if no turn is free, or if it takes longer than its time limit. So does one:
 
 - of another database or catalog, or with no database
 - that names a table of another database, or a `WITH` query as it names one of its tables with the database
 - of a table that is not Iceberg, or that Lake Formation governs, since its rules may hide rows or columns
 - with `ExecutionParameters`
+- longer than Athena takes, 262,144 characters
 - whose answer has more rows than `--row-cap`, or needs over 64 MiB of memory, or a 32nd of the server's if that is less
 - with a `SUM` of integers past 64 bits, which fails in Athena, or a column of a type that is not given here, such as `UUID`
 - whose workgroup is disabled, has its answers encrypted by the client (`CSE_KMS`), or has no place for them
@@ -94,6 +99,8 @@ A table may be named alone, with its database, or with its catalog too: `orders`
 ## Where answers go
 
 An answer is written to S3 as Athena would write it, as `<query>.csv`, since some clients read it there. The workgroup and the request say where, how it is encrypted and who owns it, by Athena's rules. If it cannot be written, Athena runs the query. If the workgroup keeps its answers in Athena, nothing is written.
+
+What is sent of answers has [room for four of the largest](server.md#asking) at once. A client that finds none is told `TooManyRequestsException`, after which AWS's SDKs ask again.
 
 An answer is also kept in memory for `GetQueryResults`: up to 256 MiB of them with their requests, or an eighth of the server's memory if that is less, and 10,000 queries, the oldest gone first.
 

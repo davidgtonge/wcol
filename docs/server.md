@@ -47,8 +47,9 @@ What is held for clients is bounded:
 
 - The SQL is at most 1 MiB, and must arrive within 30 s.
 - An answer is at most 64 MiB, or a 32nd of the memory if that is less. A larger one is refused.
-- There is room for four answers of that size at once. A query whose answer finds no room for 5 s gets status 503.
+- There is room for four answers of that size at once. A query whose answer finds no room gets status 503 at once. Answers of up to 64 KiB need none.
 - A client has 5 minutes to read an answer, and may not stop reading for over 60 s.
+- A client must keep its connection open both ways until it has its answer. One that closes the half it sends on looks as if it had left, and its query stops.
 
 **There is no authentication**, and anyone who can reach the server can read its tables. It listens to its own machine alone unless `--listen` says otherwise. The container image listens on every address ([below](#in-a-container)).
 
@@ -63,7 +64,7 @@ Each can be a flag, or be set in the environment. A flag goes first.
 | Flag | Variable | If not given | |
 |---|---|---|---|
 | `--listen` | `WCOL_LISTEN` | `127.0.0.1:8080` | The address |
-| `--host` | `WCOL_HOST` | none | Names by which clients may ask, separated by commas |
+| `--host` | `WCOL_HOST` | none | Names by which clients may ask, separated by commas alone, without ports |
 | `--dialect` | `WCOL_DIALECT` | `duckdb` | Whose SQL the queries are: `duckdb` or [`trino`](sql.md) |
 | `--at-once` | `WCOL_AT_ONCE` | 4 | Queries that run at once, which share the memory equally |
 | `--threads` | `WCOL_THREADS` | the machine's cores | Each query's threads |

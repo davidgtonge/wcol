@@ -1,5 +1,5 @@
-//! Binary min-heap moves on a caller's slice, ordered by `less`: the merge's inputs and the
-//! rank kernel's counts both live in fixed buffers, so neither can use an allocating heap.
+//! Binary min-heap moves on a caller's slice, ordered by `less`: the rank kernel's counts and
+//! tied groups live in fixed buffers, so it cannot use an allocating heap ([`crate::rank`]).
 
 /// Move `heap[i]` up to its place.
 pub fn sift_up<T: Copy>(heap: &mut [T], mut i: usize, less: impl Fn(T, T) -> bool) {

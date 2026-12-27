@@ -141,7 +141,8 @@ type Executes = fn(Vec<Slot<Vec<u8>>>) -> Result<(), NativeError>;
 fn executors() -> [(&'static str, Executes); 2] {
     [
         ("one thread", |tasks| {
-            single::run(prepared(tasks, Order::Tiers), &[]).map(drop)
+            let going = AtomicBool::new(false);
+            single::run(prepared(tasks, Order::Tiers), &[], &going).map(drop)
         }),
         ("threads", |tasks| {
             let going = AtomicBool::new(false);

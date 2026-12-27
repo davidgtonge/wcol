@@ -75,7 +75,7 @@ impl Query {
                 }
                 graph => {
                     let memory = on.memory - 2 * batch_bytes * sinks(graph);
-                    (Runner { memory, ..*on }.run(graph, &steps.tables, |_| rows())).map(drop)
+                    (Runner { memory, ..*on }.run(graph, &steps.tables, |_| Ok(rows()))).map(drop)
                 }
             };
             // Why it took no more, which the run's own error says only in words.

@@ -23,6 +23,8 @@ regex-syntax = { version = "0.8.11", default-features = false, optional = true }
 [dev-dependencies]
 # `open_plan`, by which tests read a file's footer plan.
 wcol-parquet = { path = "../wcol-parquet", default-features = false, features = ["test-support"] }
+# The crate's own tests, with what they plan by (`test-support`).
+wcol-plan = { path = ".", features = ["test-support"] }
 
 [features]
 default = []
@@ -37,3 +39,5 @@ csv = ["wcol-exec/csv"]
 kmeans = ["wcol-exec/kmeans"]
 # Iceberg tables: reads their metadata. Without it the planner refuses a job that names one.
 iceberg = ["dep:wcol-iceberg"]
+# A query planned by a config of a test's own (`plan_with`).
+test-support = []

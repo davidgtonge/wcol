@@ -1,10 +1,10 @@
 use super::*;
+use crate::plan::job_plan::plan_with;
 use crate::plan::output_plan::{OutputDestination, OutputLayout};
 use crate::plan::refusal::Refusal;
 use crate::plan::table_files::TableFiles;
 use crate::plan::{
-    plan_query_graph, CrossSlot, FixedReducers, Merge, PhysicalPlannerConfig, Shape, Sink, Tables,
-    WcolPhysicalPlan,
+    CrossSlot, FixedReducers, Merge, PhysicalPlannerConfig, Shape, Sink, Tables, WcolPhysicalPlan,
 };
 use std::path::PathBuf;
 use wcol_aggregate::Cut;
@@ -120,11 +120,9 @@ fn flat_footer() -> Plan {
 #[test]
 fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
     let footer = flat_footer();
-    let (exec, _) = plan_query_graph(
+    let (exec, _, _) = plan_with(
         "SELECT SUM(a) FROM flat",
-        "flat",
-        &footer,
-        2,
+        ("flat", &footer),
         8,
         &PhysicalPlannerConfig::default(),
     )
@@ -159,8 +157,8 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
 fn several_nodes_use_do_rpc() {
     let footer = flat_footer();
     let config = PhysicalPlannerConfig::default();
-    let (exec, plan) =
-        plan_query_graph("SELECT SUM(a) FROM flat", "flat", &footer, 2, 8, &config).unwrap();
+    let (exec, plan, _) =
+        plan_with("SELECT SUM(a) FROM flat", ("flat", &footer), 8, &config).unwrap();
     // The same scan on two nodes.
     let programs = (0..2)
         .map(|node| NodeProgram {
@@ -186,15 +184,7 @@ fn several_nodes_use_do_rpc() {
 fn one_node_aggregate_is_colocated_on_the_coordinator() {
     let footer = flat_footer();
     let config = PhysicalPlannerConfig::for_coordinator(8);
-    let (exec, _) = plan_query_graph(
-        "SELECT SUM(a) FROM flat",
-        "flat",
-        &footer,
-        config.max_nodes,
-        8,
-        &config,
-    )
-    .unwrap();
+    let (exec, _, _) = plan_with("SELECT SUM(a) FROM flat", ("flat", &footer), 8, &config).unwrap();
     let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
         panic!("expected a scan graph");
     };
@@ -215,10 +205,9 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         sink: Sink::Parquet(ExportFormat::plain(4096)),
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
-    let (exec, plan, _) = crate::plan::plan_query_job(
+    let (exec, plan, _) = plan_with(
         "SELECT d, p FROM t ORDER BY d, p",
-        &[("t", &footer)],
-        4,
+        ("t", &footer),
         1024,
         &config,
     )
@@ -266,10 +255,9 @@ fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
         ..PhysicalPlannerConfig::for_coordinator(2)
     };
     config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
-    let (exec, plan, _) = crate::plan::plan_query_job(
+    let (exec, plan, _) = plan_with(
         "SELECT d, row_number() OVER (PARTITION BY p ORDER BY d) AS r FROM t ORDER BY r LIMIT 3",
-        &[("t", &footer)],
-        2,
+        ("t", &footer),
         1024,
         &config,
     )
@@ -337,8 +325,7 @@ fn a_partitioned_window_in_no_order_has_several_writers() {
         };
         config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
         config.hash_aggregate.max_shards = room;
-        let (exec, ..) =
-            crate::plan::plan_query_job(sql, &[("t", &footer)], 2, 1024, &config).unwrap();
+        let (exec, ..) = plan_with(sql, ("t", &footer), 1024, &config).unwrap();
         let ExecutionPlan::Graph(graph) = exec else {
             panic!("expected graph");
         };
@@ -418,6 +405,7 @@ fn clickbench_plans(cross_slot: CrossSlot) -> Option<Vec<(String, ExecutionPlan)
     let (_, footer) = open_plan(&path).unwrap();
     let mut config = PhysicalPlannerConfig {
         cross_slot,
+        max_nodes: 4,
         ..PhysicalPlannerConfig::default()
     };
     config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
@@ -426,7 +414,7 @@ fn clickbench_plans(cross_slot: CrossSlot) -> Option<Vec<(String, ExecutionPlan)
         .lines()
         .filter_map(|line| line.split_once('\t'))
         .filter_map(|(label, sql)| {
-            let (exec, _) = plan_query_graph(sql, "hits", &footer, 4, 8192, &config).ok()?;
+            let (exec, _, _) = plan_with(sql, ("hits", &footer), 8192, &config).ok()?;
             Some((label.to_string(), exec))
         })
         .collect();
@@ -517,7 +505,7 @@ fn a_job_whose_reducers_may_not_spill_is_refused_as_it_is_planned() {
     let mut plan = |spills| {
         config.hash_aggregate.group_spill_enabled = spills;
         let sql = "SELECT a, COUNT(*) FROM flat GROUP BY a";
-        plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).map(|_| ())
+        plan_with(sql, ("flat", &flat_footer()), 8, &config).map(|_| ())
     };
     plan(true).unwrap();
     let error = plan(false).unwrap_err();
@@ -557,11 +545,9 @@ fn each_partitions_reducer_spills_to_its_own_session() {
 fn a_v2_aggregate_jobs_scans_combine_in_the_planned_combiner_budget() {
     use crate::plan::query_dispatch::COMBINER_BYTES;
     let config = PhysicalPlannerConfig::default();
-    let (exec, _) = plan_query_graph(
+    let (exec, _, _) = plan_with(
         "SELECT a, COUNT(*) FROM flat GROUP BY a",
-        "flat",
-        &flat_footer(),
-        2,
+        ("flat", &flat_footer()),
         8,
         &config,
     )
@@ -632,11 +618,9 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
     use wcol_exec::program::types::AggKind;
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
-    let (exec, _) = plan_query_graph(
+    let (exec, _, _) = plan_with(
         "SELECT a, COUNT(*), COUNT(DISTINCT b) FROM flat GROUP BY a",
-        "flat",
-        &flat_footer(),
-        2,
+        ("flat", &flat_footer()),
         8,
         &config,
     )
@@ -742,7 +726,7 @@ fn built(
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(FixedReducers::new(reducers).unwrap());
     config.sink = export_rows.map_or(Sink::ROWS, |rows| Sink::Parquet(ExportFormat::plain(rows)));
-    let (exec, plan) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
+    let (exec, plan, _) = plan_with(sql, ("flat", &flat_footer()), 8, &config).unwrap();
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
     (exec, steps)
 }
@@ -799,7 +783,7 @@ fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
     config.hash_aggregate.tables = Tables::HostShare;
-    let (exec, _) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
+    let (exec, _, _) = plan_with(sql, ("flat", &flat_footer()), 8, &config).unwrap();
     // No target of the plan's own: the host sizes each table to its share.
     let share = SpillTarget::HostShare;
     let reducers: Vec<&HashReducerProgram> = graph_tasks(&exec)
@@ -1034,7 +1018,7 @@ fn a_having_of_no_one_count_is_written_in_shards_of_many_groups() {
             ..PhysicalPlannerConfig::for_coordinator(1)
         };
         config.within(memory);
-        let exec = plan_query_graph(sql, "hits", &footer, 1, 1024, &config).unwrap();
+        let exec = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
         let reducer = |task: &&ExecutionTask| matches!(task.program, TaskProgram::Reducer(_));
         let reducers = graph_tasks(&exec.0).iter().filter(reducer).count();
         (reducers, finalisers(&exec.0).into_iter().cloned().collect())
@@ -1104,7 +1088,7 @@ fn a_native_host_joins_complementary_families_a_partition_at_a_time() {
         let mut config = PhysicalPlannerConfig::for_coordinator(32);
         config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
         config.cross_slot = cross_slot;
-        let exec = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
+        let exec = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
         (scans(&exec.0).len() as u32, exec.0)
     };
     let reducer = |exec: &ExecutionPlan, id: u32| match &graph_tasks(exec)[id as usize].program {
@@ -1189,15 +1173,14 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_grou
     let mut config = PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
         sink: Sink::Parquet(ExportFormat::plain(4096)),
+        max_nodes: 1,
         ..Default::default()
     };
     config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
     let planned = |key: &str| {
         let sql =
             format!("SELECT {key}, COUNT(DISTINCT URLHash), COUNT(*) FROM hits GROUP BY {key}");
-        plan_query_graph(&sql, "hits", &footer, 1, 1024, &config)
-            .unwrap()
-            .0
+        plan_with(&sql, ("hits", &footer), 1024, &config).unwrap().0
     };
     let exec = planned("UserID");
     let exports = finalisers(&exec);
@@ -1233,7 +1216,7 @@ fn whole_group_distinct_is_ranked_on_reducers() {
     config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     // The reducers' rank, and how every scan routes its pairs.
     let plan = |sql: &str| {
-        let (exec, plan) = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
+        let (exec, plan, _) = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
         let routes: Vec<Route> = scans(&exec)
             .iter()
             .flat_map(|scan| scan.output.combines().iter().map(|c| c.route))
@@ -1268,7 +1251,7 @@ fn a_count_is_ranked_when_its_limits_ties_go_by_group_keys() {
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
     config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     let ranked = |sql: &str| {
-        let (_, plan) = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
+        let (_, plan, _) = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
         rank(&plan)
     };
     for (sql, count, ties) in [
@@ -1328,8 +1311,8 @@ fn a_root_writes_the_json_on_the_coordinators_slot_and_anywhere_natively() {
         column: 0,
         print: wcol_exec::program::result_columns::Print::Plain,
     }];
-    let (mut colocated, plan) =
-        plan_query_graph("SELECT SUM(a) FROM flat", "flat", &footer, 2, 8, &config).unwrap();
+    let (mut colocated, plan, _) =
+        plan_with("SELECT SUM(a) FROM flat", ("flat", &footer), 8, &config).unwrap();
     let programs = (0..2)
         .map(|node| NodeProgram {
             node: NodeId(node),

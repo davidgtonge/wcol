@@ -278,7 +278,7 @@ fn a_bad_setting_is_a_bug_that_names_it() {
     type Set = fn(&mut PhysicalPlannerConfig);
     let zero_rows = ExportFormat::plain(0);
     let positive: [(Set, &str); 7] = [
-        (|c| c.fetch_depth = 0, "fetch_depth"),
+        (|c| c.read_window.reads = 0, "read_window.reads"),
         (|c| c.min_bytes_per_node = 0, "min_bytes_per_node"),
         (|c| c.max_nodes = 0, "max_nodes"),
         (

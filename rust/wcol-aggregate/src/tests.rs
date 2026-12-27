@@ -4,6 +4,7 @@ mod scratch;
 use super::*;
 use crate::agg::Agg;
 use crate::grow::{give_back, most, next_size, old_buffer, refused};
+use crate::state::{Grown, Source};
 use crate::stream::MAX_FRAME;
 use crate::table::TableSize;
 use crate::testutil::spec;

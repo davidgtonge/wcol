@@ -19,9 +19,8 @@ use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_exec::tasks::scan::task::{Action, ScanTask, Written};
 use wcol_exec::transport::spill::Grant;
 use wcol_parquet::open_plan;
-use wcol_plan::plan::{
-    plan_query_job, ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, TaskProgram,
-};
+use wcol_plan::plan::job_plan::plan_with;
+use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
 
 const BATCH_ROWS: u32 = 1000;
 
@@ -35,7 +34,7 @@ struct Scan {
 fn scans(path: &Path, sql: &str, nodes: u32) -> Vec<Scan> {
     let (_, footer) = open_plan(path).unwrap();
     let config = PhysicalPlannerConfig::for_coordinator(nodes);
-    let (exec, _, _) = plan_query_job(sql, &[("t", &footer)], nodes, BATCH_ROWS, &config)
+    let (exec, _, _) = plan_with(sql, ("t", &footer), BATCH_ROWS, &config)
         .unwrap_or_else(|err| panic!("{sql}: {err}"));
     let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
         panic!("{sql}: a graph");

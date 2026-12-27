@@ -4,8 +4,8 @@
 use std::mem::size_of;
 use std::ops::Range;
 
-use wcol_aggregate::agg::{Input, KeptRows, Runs};
-use wcol_aggregate::combine::{CombineError, CombinerConfig, Combining, Forwarded};
+use wcol_aggregate::agg::{Input, KeptRows};
+use wcol_aggregate::combine::{CombineError, CombinerConfig, Combining, Forwarded, KeyRows};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::{key_hash, Fold};
@@ -15,6 +15,7 @@ use super::agg_inputs::{agg_inputs, emptied, Failed};
 use super::{
     build, combine_error, words, AggInput, Columns, Inputs, KeyingStats, NO_KEY, STRING_KEY_BYTES,
 };
+use crate::tasks::scan::timings::{since, tick, Timings};
 
 /// A segment of the lent batch's rows, keyed: each distinct key once, and each row's key.
 pub(super) struct Keyed {
@@ -41,9 +42,8 @@ pub(super) struct Keyed {
     pub(super) n_keys: usize,
     /// Each kept row's key: its run's. A dropped row's is neither written nor read.
     pub(super) refs: Box<[u32]>,
-    /// Each key's group: the first `given` keys have one.
-    pub(super) ids: Box<[u32]>,
-    given: usize,
+    /// Room for each key's group, as the combiner gives them.
+    ids: Box<[u32]>,
     /// Room for the lent batch's aggregates' inputs, a batch's at a time ([`inputs`]).
     pub(super) values: Vec<(Input<'static>, i8)>,
     /// Rows keyed, and keys written and hashed, by this output.
@@ -106,7 +106,6 @@ impl Keyed {
             n_keys: 0,
             refs: vec![NO_KEY; rows].into(),
             ids: vec![0; keys].into(),
-            given: 0,
             values: Vec::with_capacity(config.schema.aggs().len()),
             stats: KeyingStats::default(),
         }
@@ -164,7 +163,7 @@ impl Keyed {
         columns: Columns<'_, '_>,
         rows: Range<usize>,
     ) -> WcolResult<usize> {
-        (self.n_keys, self.given, self.key_offsets[0]) = (0, 0, 0);
+        (self.n_keys, self.key_offsets[0]) = (0, 0);
         let Some(first) = KeptRows::new(&self.kept, rows.clone()).next(&self.kept) else {
             return Ok(rows.end);
         };
@@ -283,50 +282,52 @@ impl Keyed {
         self.stats.rows += u64::from(keyed);
     }
 
-    /// Give the segment's keys their groups, as many as the combiner holds.
-    pub(super) fn look_up(&mut self, combiner: &mut Combining<'_>) -> Result<(), CombineError> {
-        let n = self.n_keys;
-        self.stats.keys_hashed += n as u64;
-        self.given = combiner.group_ids(
-            &self.key_offsets[..=n],
-            &self.keys,
-            &self.hashes[..n],
-            &mut self.ids[..n],
-        )?;
-        Ok(())
-    }
-
-    /// Update the groups of `rows`, keyed in this segment, with their values: a run a key, up
-    /// to the first key without a group, the combiner full. Keys have groups in order, so that
-    /// key's head is where it stops. Returns the row the combiner filled at, if it did: the
-    /// rows before it are taken, and the rest are not.
-    pub(super) fn update(
+    /// Give the segment's keys their groups, as many as the combiner holds, and update those
+    /// with the values of `rows`, keyed in this segment: a run a key, up to the first key
+    /// without a group, the combiner full. Keys have groups in order, so that key's head is
+    /// where it stops. Returns the row the combiner filled at, if it did: the rows before it are
+    /// taken, and the rest are not.
+    pub(super) fn combine(
         &mut self,
         combiner: &mut Combining<'_>,
         aggs: &[AggInput],
         columns: Columns<'_, '_>,
         rows: Range<usize>,
+        timings: &mut Timings,
     ) -> Result<Option<usize>, Failed> {
-        let stop = match self.given < self.n_keys {
-            true => self.heads[self.given] as usize,
+        let n = self.n_keys;
+        self.stats.keys_hashed += n as u64;
+        let started = tick();
+        let groups = combiner.group_ids(
+            &self.key_offsets[..=n],
+            &self.keys,
+            &self.hashes[..n],
+            &mut self.ids[..n],
+        );
+        timings.lookup += since(started);
+        let groups = groups?;
+        let started = tick();
+        let given = groups.count();
+        let stop = match given < n {
+            true => self.heads[given] as usize,
             false => rows.end,
         };
         let taken = match stop > rows.start {
             true => {
                 let values = agg_inputs(&mut self.values, aggs, columns, rows.start..stop)?;
-                let runs = Runs {
-                    groups: &self.ids[..self.given],
-                    heads: &self.heads[..self.given],
-                    kept: Some(&self.kept),
+                let keyed = KeyRows {
+                    heads: &self.heads[..given],
+                    kept: &self.kept,
                     start: rows.start,
                     end: stop,
                 };
-                let taken = combiner.update(runs, &values);
+                let taken = groups.update(keyed, &values);
                 self.values = emptied(values);
                 taken?
             }
             false => 0,
         };
+        timings.update += since(started);
         let at = rows.start + taken;
         Ok((at < rows.end).then_some(at))
     }

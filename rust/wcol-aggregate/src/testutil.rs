@@ -9,6 +9,7 @@ pub mod hll;
 use crate::agg::{self, Agg, AggError, State};
 use crate::arena::Slot;
 use crate::columns::{Layout, Widths};
+use crate::combine::KeyRows;
 use crate::pack::{Packing, CANONICAL};
 use crate::schema::{AggSpec, Schema};
 use crate::table::{self, Batch, Consumed, GroupTable, TableSize};
@@ -246,6 +247,31 @@ impl Grouped {
             kept: Some(&self.kept),
             start: self.start,
             end: self.end,
+        }
+    }
+}
+
+/// The first `n` rows' heads and selection bits, a key each and all kept ([`KeyRows`]).
+pub struct EachRow {
+    heads: Vec<u32>,
+    kept: Vec<u32>,
+}
+
+impl EachRow {
+    pub fn new(n: usize) -> Self {
+        Self {
+            heads: (0..n as u32).collect(),
+            kept: vec![u32::MAX; n.div_ceil(32)],
+        }
+    }
+
+    /// The first `n` of them.
+    pub fn rows(&self, n: usize) -> KeyRows<'_> {
+        KeyRows {
+            heads: &self.heads[..n],
+            kept: &self.kept,
+            start: 0,
+            end: n,
         }
     }
 }

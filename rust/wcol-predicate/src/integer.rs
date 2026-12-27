@@ -1,8 +1,8 @@
 //! Compiled integer predicates.
 
-use rustc_hash::FxHashSet;
 use wcol_data::IntValues;
 
+use crate::list::List;
 use crate::mask;
 use crate::spec::{CmpOp, Literal};
 
@@ -28,50 +28,9 @@ pub enum IntPred {
     /// `NOT IN` cost any compare 3 to 12 instructions more for each row (arm64, 2026-12-27): the
     /// test was then too large to inline.
     In {
-        list: IntList,
+        list: List<i64>,
         negated: bool,
     },
-}
-
-/// An `IN`'s numbers, each once: few enough to compare with each in turn, or hashed.
-#[derive(Clone, Debug)]
-pub enum IntList {
-    Small(Vec<i64>),
-    Set(FxHashSet<i64>),
-}
-
-impl IntList {
-    fn of(values: impl IntoIterator<Item = i64>) -> Self {
-        let mut ints: Vec<i64> = values.into_iter().collect();
-        ints.sort_unstable();
-        ints.dedup();
-        match ints.len() {
-            0..=8 => Self::Small(ints),
-            _ => Self::Set(ints.into_iter().collect()),
-        }
-    }
-
-    #[inline]
-    fn holds(&self, v: i64) -> bool {
-        match self {
-            Self::Small(values) => values.contains(&v),
-            Self::Set(values) => values.contains(&v),
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = i64> + '_ {
-        let (small, set) = match self {
-            Self::Small(values) => (Some(values), None),
-            Self::Set(values) => (None, Some(values)),
-        };
-        let set = set.into_iter().flatten();
-        small.into_iter().flatten().chain(set).copied()
-    }
-
-    /// Those of its numbers that pass `keep`.
-    fn keeping(&self, keep: impl Fn(i64) -> bool) -> Self {
-        Self::of(self.iter().filter(|&v| keep(v)))
-    }
 }
 
 /// Whether `v` is within `lo..=hi`: both bounds tested without a branch, so a loop over values
@@ -235,7 +194,7 @@ pub fn number_pred(op: CmpOp, v: f64) -> Option<IntPred> {
 }
 
 pub fn compile_in(values: &[Literal], negated: bool) -> IntPred {
-    let list = IntList::of(values.iter().filter_map(|value| match value {
+    let list = List::of(values.iter().filter_map(|value| match value {
         Literal::Int(v) => Some(*v),
         Literal::Float(bits) => exact_i64_from_f64(f64::from_bits(*bits)),
         Literal::Text(_) => None,
@@ -300,8 +259,8 @@ fn range(lo: i64, hi: i64) -> IntPred {
     }
 }
 
-fn listed(list: IntList, negated: bool) -> IntPred {
-    if !negated && list.iter().next().is_none() {
+fn listed(list: List<i64>, negated: bool) -> IntPred {
+    if !negated && list.is_empty() {
         IntPred::Never
     } else {
         IntPred::In { list, negated }
@@ -309,10 +268,10 @@ fn listed(list: IntList, negated: bool) -> IntPred {
 }
 
 /// Clear the rows from `start` whose value of `values` fails `pred`, or that `present` says are
-/// NULL. The scanner's rows and the executor's both come here, and it may be inlined in both: one
+/// NULL. The scanner's rows and the executor's both come here, and it is inlined in both: one
 /// compiled copy for the two saved 2.6 KB of the Node module, gzipped, and cost a scan's `=` on
 /// an id 1.7% more instructions (2026-12-27).
-#[inline]
+#[inline(always)]
 pub fn retain_ints(
     mask: &mut [u32],
     start: usize,
@@ -330,17 +289,30 @@ pub fn retain_ints(
 /// [`retain_ints`] from the mask's first row, testing only the rows selected: for a caller that
 /// knows them to be few.
 pub fn retain_few_ints(mask: &mut [u32], values: IntValues<'_>, present: &[u8], pred: &IntPred) {
-    let test = |v| pred.test(v);
     match values {
-        IntValues::I64(v) => retain_selected(mask, 0, v, present, test),
-        IntValues::I32(v) => retain_selected(mask, 0, v, present, test),
-        IntValues::Bools(v) => retain_selected(mask, 0, v, present, test),
+        IntValues::I64(v) => retain_any(mask, 0, v, present, pred),
+        IntValues::I32(v) => retain_any(mask, 0, v, present, pred),
+        IntValues::Bools(v) => retain_any(mask, 0, v, present, pred),
     }
 }
 
-/// [`retain_ints`] of one width. A range, as `=`, `<` and BETWEEN compile to, is matched once
-/// for all the values and tested at their width, 32 rows at a time, so that its test has no
-/// branch and runs in vector lanes.
+/// [`retain_ints`] of one width whatever `pred` is, a selected row at a time. Not inlined, as
+/// [`retain_values`] comes here seldom.
+#[inline(never)]
+fn retain_any<T: Copy + Into<i64>>(
+    mask: &mut [u32],
+    start: usize,
+    values: &[T],
+    present: &[u8],
+    pred: &IntPred,
+) {
+    retain_selected(mask, start, values, present, |v| pred.test(v));
+}
+
+/// [`retain_ints`] of one width. A range, as `=`, `<` and BETWEEN compile to, or all but one
+/// number, is matched once for all the values and tested at their width, 32 rows at a time, so
+/// that its test has no branch and runs in vector lanes.
+#[inline(always)]
 fn retain_values<T: Copy + PartialOrd + Into<i64> + TryFrom<i64>>(
     mask: &mut [u32],
     start: usize,
@@ -349,23 +321,28 @@ fn retain_values<T: Copy + PartialOrd + Into<i64> + TryFrom<i64>>(
     pred: &IntPred,
 ) {
     let range = match *pred {
-        IntPred::Range { lo, hi } => T::try_from(lo).ok().zip(T::try_from(hi).ok()),
-        _ => None,
+        IntPred::Range { lo, hi } => Some((lo, hi, true)),
+        IntPred::NotEq(x) => Some((x, x, false)),
+        IntPred::In { ref list, negated } => {
+            let test = |v| list.holds(v) != negated;
+            return retain_selected(mask, start, values, present, test);
+        }
+        IntPred::AnyValid | IntPred::Never => None,
     };
-    let Some((lo, hi)) = range else {
-        return retain_selected(mask, start, values, present, |v| pred.test(v));
+    let fitted = range.and_then(|(lo, hi, within)| {
+        let (lo, hi) = (T::try_from(lo).ok()?, T::try_from(hi).ok()?);
+        Some((lo, hi, within))
+    });
+    let Some((lo, hi, within)) = fitted else {
+        return retain_any(mask, start, values, present, pred);
     };
-    for (block, (values, present)) in values.chunks(32).zip(present.chunks(32)).enumerate() {
-        let passed = mask::filter_word(values, |v| in_range(lo, hi, v));
-        let valued = mask::filter_word(present, |p| p != 0);
-        let n = values.len() as u32;
-        mask::and_bits(mask, start + block * 32, passed & valued, n);
-    }
+    let test = |v| in_range(lo, hi, v);
+    mask::retain_each(mask, start, values, present, within, test);
 }
 
-/// [`retain_ints`] of one width, a selected row at a time. Generic over the test so that each
-/// caller has a compiled loop of its own: ranges, which [`retain_values`] tests otherwise, come
-/// here from [`retain_few_ints`], and one loop for both cost an `IN` 3% to 5% (2026-12-27).
+/// [`retain_ints`] of one width, a selected row at a time. Generic over the test so that each has
+/// a compiled loop of its own: an `IN` that asked the whole predicate in each row, and not its
+/// list alone, cost a query 4% to 8% more (2026-12-27).
 fn retain_selected<T: Copy + Into<i64>>(
     mask: &mut [u32],
     start: usize,
@@ -395,16 +372,16 @@ mod tests {
             IntPred::NotEq(3),
             IntPred::AnyValid,
             IntPred::Never,
-            listed(IntList::of([-1, 4, 6]), false),
-            listed(IntList::of(-6..4), false),
-            listed(IntList::of([]), true),
-            listed(IntList::of([-1, 4, 5, 6]), true),
-            listed(IntList::of(-6..4), true),
+            listed(List::of([-1, 4, 6]), false),
+            listed(List::of(-6..4), false),
+            listed(List::of([]), true),
+            listed(List::of([-1, 4, 5, 6]), true),
+            listed(List::of(-6..4), true),
         ];
         assert!(matches!(
             &preds[7],
             IntPred::In {
-                list: IntList::Set(_),
+                list: List::Set(_),
                 ..
             }
         ));
@@ -480,11 +457,11 @@ mod tests {
             IntPred::NotEq(3),
             IntPred::AnyValid,
             IntPred::Never,
-            listed(IntList::of([3, 7, far]), false),
-            listed(IntList::of(-6..4), false),
-            listed(IntList::of([]), true),
-            listed(IntList::of([3, 5, far]), true),
-            listed(IntList::of(-6..4), true),
+            listed(List::of([3, 7, far]), false),
+            listed(List::of(-6..4), false),
+            listed(List::of([]), true),
+            listed(List::of([3, 5, far]), true),
+            listed(List::of(-6..4), true),
         ];
         for a in &preds {
             let narrowed = a.clone().narrow_i32();

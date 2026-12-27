@@ -13,7 +13,8 @@ use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_data::{OwnedColumn, OwnedWcolBatch};
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
-use wcol_plan::plan::{plan_query_graph, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan};
+use wcol_plan::plan::job_plan::plan_with;
+use wcol_plan::plan::{PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> WcolResult<Vec<u8>> {
     let mut file = Vec::new();
@@ -64,13 +65,12 @@ fn ordered_export_on_two_nodes_range_partitions_our_own_file() {
     let (_, footer) = open_plan(&source).unwrap();
     let config = PhysicalPlannerConfig {
         sink: wcol_plan::plan::Sink::Parquet(ExportFormat::plain(8)),
+        max_nodes: 2,
         ..PhysicalPlannerConfig::default()
     };
-    let (_, physical) = plan_query_graph(
+    let (_, physical, _) = plan_with(
         "SELECT a FROM t ORDER BY a DESC",
-        "rows.parquet",
-        &footer,
-        2,
+        ("t", &footer),
         8,
         &config,
     )

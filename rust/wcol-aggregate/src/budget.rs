@@ -4,12 +4,10 @@ use crate::checked::{add, mul, vec_with};
 use crate::columns::Widths;
 use crate::grow::{half, most, old_buffer, opening, ORDER_BYTES};
 use crate::schema::{Keys, Schema};
+use crate::state::{group_sizes, Dims, Rank};
 use crate::stream::{StreamState, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use crate::table::{self, Part, TableSize};
-use crate::{
-    agg, frame, group_sizes, run, spill, Config, ConfigError, Cut, Dims, Emit, Invalid, Rank,
-    Reducer,
-};
+use crate::{agg, frame, run, spill, Config, ConfigError, Cut, Emit, Invalid, Reducer};
 
 /// The old buffer a growth or a widening holds beside its new one, at its largest. Buffers
 /// grow one at a time, each from at most [`half`] its part's size, so a growth's is the
@@ -102,7 +100,7 @@ pub(super) fn held_key(d: &Dims) -> usize {
 
 /// Bytes [`Group::new`] allocates.
 ///
-/// [`Group::new`]: crate::Group::new
+/// [`Group::new`]: crate::state::Group::new
 fn group_bytes(key: Option<usize>, schema: &Schema) -> Result<usize, ConfigError> {
     let (key, words, sketches) = group_sizes(key, schema);
     add(add(key, mul(words, 8)?)?, mul(sketches, 2)?)

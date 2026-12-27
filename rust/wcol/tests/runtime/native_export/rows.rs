@@ -421,7 +421,7 @@ fn options_size_the_files_and_row_groups() {
     let sql = "SELECT * FROM t";
     let (few, groups) = (folder.join("few"), folder.join("groups.parquet"));
     let options = Options {
-        target_file_bytes: Some(512 << 20),
+        target_file_bytes: NonZeroU64::new(512 << 20),
         ..Options::default()
     };
     let target = Target::Folder(few.clone());
@@ -433,7 +433,7 @@ fn options_size_the_files_and_row_groups() {
     let columns = footer(&File::open(&source).unwrap()).unwrap().leaves.len() as u64;
     for (bytes, files) in [(1, 3), (6144 * 16 * columns / 2, 2)] {
         let options = Options {
-            target_file_bytes: Some(bytes),
+            target_file_bytes: NonZeroU64::new(bytes),
             ..Options::default()
         };
         let target = Target::Folder(folder.join(&format!("sorted{files}")));
@@ -441,7 +441,7 @@ fn options_size_the_files_and_row_groups() {
         assert_eq!(exported.written.files, files);
     }
     let options = Options {
-        target_row_group_rows: Some(1000),
+        target_row_group_rows: NonZeroU32::new(1000),
         ..Options::default()
     };
     let target = Target::File(groups.clone());

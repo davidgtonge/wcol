@@ -71,8 +71,9 @@ use crate::key;
 use crate::pack::MAX_FIXED;
 use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
+use crate::state::{Folded, Resident, Run, Scratch, Spill};
 use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
-use crate::{filled, oom, Config, ConfigError, Error, Folded, Resident, Run, Scratch, Spill};
+use crate::{filled, oom, Config, ConfigError, Error};
 
 pub(crate) mod blocks;
 mod decoded;

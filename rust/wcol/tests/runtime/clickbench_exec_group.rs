@@ -7,8 +7,9 @@ mod jobs;
 use jobs::{hits_subset_path, query};
 use serde_json::{json, Value};
 use wcol_parquet::open_plan;
+use wcol_plan::plan::job_plan::plan_with;
 use wcol_plan::plan::result::i64_column_values;
-use wcol_plan::plan::{plan_query_graph, ExecutionPlan, PhysicalPlannerConfig};
+use wcol_plan::plan::{ExecutionPlan, PhysicalPlannerConfig};
 
 const Q8: &str = "SELECT AdvEngineID, COUNT(*) FROM t WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC";
 const Q3: &str = "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM t";
@@ -67,7 +68,7 @@ fn forwarded_rows_read_the_columns_computed_for_their_batch() {
 fn clickbench_q1_metadata_count() {
     let (_file, plan) = open_plan(&hits_subset_path()).unwrap();
     let config = PhysicalPlannerConfig::default();
-    let (exec, _) = plan_query_graph(Q1, "hits", &plan, 1, 32_768, &config).unwrap();
+    let (exec, _, _) = plan_with(Q1, ("hits", &plan), 32_768, &config).unwrap();
     let ExecutionPlan::Footer(rows) = exec else {
         panic!("COUNT(*) is answered from the footer");
     };

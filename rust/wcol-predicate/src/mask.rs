@@ -43,13 +43,17 @@ pub fn and_bits(mask: &mut [u32], start: usize, bits: u32, n: u32) {
     }
 }
 
-/// The mask word of at most 32 dictionary `ids`: a row's bit is whether `accepted` holds its
-/// entry. An id past the entries, as a NULL row's may be, is not accepted.
+/// Whether `accepted` holds the dictionary entry of `id`. One past the entries, as a NULL row's
+/// may be, is not accepted.
+#[inline(always)]
+pub(crate) fn accepts(accepted: &[bool], id: u32) -> bool {
+    accepted.get(id as usize).copied().unwrap_or_default()
+}
+
+/// The mask word of at most 32 dictionary `ids`: whether each is accepted ([`accepts`]).
 #[inline]
 pub fn accepted_word(ids: &[u32], accepted: &[bool]) -> u32 {
-    filter_word(ids, |id| {
-        accepted.get(id as usize).copied().unwrap_or_default()
-    })
+    filter_word(ids, |id| accepts(accepted, id))
 }
 
 #[inline]
@@ -88,6 +92,27 @@ pub fn retain(mask: &mut [u32], mut keep: impl FnMut(usize) -> bool) {
                 rest &= rest - 1;
             }
         }
+    }
+}
+
+/// Clear the rows from `start` whose value of `values` does not pass, or that `present` says are
+/// NULL. A value passes if `test` of it is `wanted`. The rows are tested 32 at a time, selected
+/// or not, so that a `test` without a branch runs in vector lanes; the 32 are turned round
+/// together, as doing it in each lane doubled the cost of a range on x86-64 (2026-12-27).
+#[inline]
+pub fn retain_each<T: Copy>(
+    mask: &mut [u32],
+    start: usize,
+    values: &[T],
+    present: &[u8],
+    wanted: bool,
+    test: impl Fn(T) -> bool,
+) {
+    let turned = if wanted { 0 } else { u32::MAX };
+    for (block, (values, present)) in values.chunks(32).zip(present.chunks(32)).enumerate() {
+        let valued = filter_word(present, |p| p != 0);
+        let passed = (filter_word(values, &test) ^ turned) & valued;
+        and_bits(mask, start + block * 32, passed, values.len() as u32);
     }
 }
 

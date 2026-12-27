@@ -34,7 +34,7 @@ use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{OwnedColumn, OwnedWcolBatch};
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
@@ -560,26 +560,21 @@ fn footer_rows(values: &[i64], computed: &[GroupValue], rows: usize) -> WcolResu
         };
         numbers.push(number);
     }
-    let mut batch = OwnedWcolBatch::empty();
-    for (column, number) in (0..).zip(numbers) {
-        match number {
-            None => batch.push_i64_column(column, vec![0; rows], vec![0; rows]),
-            Some(Num::Float(value)) => {
-                batch.push_f64_column(column, vec![value; rows], vec![1; rows])
+    let present = || vec![1; rows];
+    let columns = (0..).zip(numbers).map(|(column, number)| match number {
+        None => OwnedColumn::i64(column, vec![0; rows], vec![0; rows]),
+        Some(Num::Float(value)) => OwnedColumn::f64(column, vec![value; rows], present()),
+        Some(Num::Int(value)) => match i64::try_from(value) {
+            Ok(value) => OwnedColumn::i64(column, vec![value; rows], present()),
+            // Exact decimal text past `i64`, as a finaliser writes a sum that outgrew it.
+            Err(_) => {
+                let text = value.to_string().into_bytes();
+                let offsets = (0..=rows).map(|row| (row * text.len()) as u32).collect();
+                OwnedColumn::utf8(column, offsets, text.repeat(rows), present())
             }
-            Some(Num::Int(value)) => match i64::try_from(value) {
-                Ok(value) => batch.push_i64_column(column, vec![value; rows], vec![1; rows]),
-                // Exact decimal text past `i64`, as a finaliser writes a sum that outgrew it.
-                Err(_) => {
-                    let text = value.to_string().into_bytes();
-                    let offsets = (0..=rows).map(|row| (row * text.len()) as u32).collect();
-                    batch.push_utf8_column(column, offsets, text.repeat(rows), vec![1; rows]);
-                }
-            },
-        }
-    }
-    batch.set_row_count(rows)?;
-    Ok(batch)
+        },
+    });
+    OwnedWcolBatch::of_columns(columns.collect())
 }
 
 #[cfg(test)]

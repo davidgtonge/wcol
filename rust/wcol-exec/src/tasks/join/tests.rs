@@ -17,7 +17,8 @@ use std::sync::Arc;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{
-    DictEntries, IntValues, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn,
+    DictEntries, IntValues, OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress,
+    WcolColumn,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -72,14 +73,13 @@ type Side = Vec<(Option<i64>, i64)>;
 
 /// `rows` as a batch of key column `key` and payload column `key + 1`.
 fn batch(rows: &[(Option<i64>, i64)], key: u32) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
+    let mut columns = Vec::new();
     let keys = rows.iter().map(|(k, _)| k.unwrap_or(0)).collect();
     let present = rows.iter().map(|(k, _)| u8::from(k.is_some())).collect();
-    batch.push_i64_column(key, keys, present);
+    columns.push(OwnedColumn::i64(key, keys, present));
     let values = rows.iter().map(|(_, v)| *v).collect();
-    batch.push_i64_column(key + 1, values, vec![1; rows.len()]);
-    batch.set_row_count(rows.len()).unwrap();
-    batch
+    columns.push(OwnedColumn::i64(key + 1, values, vec![1; rows.len()]));
+    OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
 /// Each of `ports` producers' stream of its share of `rows`, in batches of at most three rows:
@@ -528,18 +528,18 @@ type Row3 = (Option<i64>, Option<&'static str>, Option<&'static str>, i64);
 /// `rows` as a batch of the integer part, payload, and text parts `columns`, each text part of
 /// one dictionary of `texts`, its entries in their order.
 fn batch3(rows: &[Row3], columns: [u32; 4], texts: &[&str]) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
+    let mut made = Vec::new();
     let ints = rows.iter().map(|row| row.0.unwrap_or(0)).collect();
-    batch.push_i64_column(
+    made.push(OwnedColumn::i64(
         columns[0],
         ints,
         rows.iter().map(|r| u8::from(r.0.is_some())).collect(),
-    );
-    batch.push_i64_column(
+    ));
+    made.push(OwnedColumn::i64(
         columns[1],
         rows.iter().map(|r| r.3).collect(),
         vec![1; rows.len()],
-    );
+    ));
     let mut ends = Vec::new();
     let mut bytes = Vec::new();
     for text in texts {
@@ -556,10 +556,9 @@ fn batch3(rows: &[Row3], columns: [u32; 4], texts: &[&str]) -> OwnedWcolBatch {
         };
         let ids = rows.iter().map(|r| id(part(r)) as u32).collect();
         let nulls = rows.iter().map(|r| u8::from(part(r).is_some())).collect();
-        batch.push_dict_id_column(columns[at], ids, nulls, dict);
+        made.push(OwnedColumn::dict_id(columns[at], ids, nulls, dict));
     }
-    batch.set_row_count(rows.len()).unwrap();
-    batch
+    OwnedWcolBatch::of_columns(made).unwrap()
 }
 
 /// The texts of the three-part keys: the empty text, and texts whose concatenations agree.

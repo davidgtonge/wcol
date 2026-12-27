@@ -15,6 +15,7 @@ use std::fmt;
 pub mod append;
 mod avro;
 mod avro_write;
+mod crc32;
 mod field_ids;
 mod inflate;
 mod manifest;
@@ -23,7 +24,9 @@ mod room;
 mod table;
 mod vector;
 
-pub use manifest::{manifests, Content, DataFile, DeleteFile, Deletes, Manifest, TableFiles};
+pub use manifest::{
+    manifests, Content, DataFile, DeleteFile, Deletes, Listed, Manifest, TableFiles,
+};
 pub use partition::{Bounds, Ranges};
 pub use room::Room;
 pub use table::{columns, Column, ColumnType, Table};

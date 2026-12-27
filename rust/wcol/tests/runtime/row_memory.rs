@@ -20,7 +20,7 @@ use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_host::run_native::{Executor, Order, Source, Threads};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
-use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 use wcol_plan::plan::TableFile;
 
 /// The native binaries' batch rows.
@@ -153,6 +153,23 @@ fn a_scan_splits_rows_by_hash_within_its_floor() {
         if let Err(why) = run_batches(sql, 1, Executor::Single(Order::Tiers), batch_rows) {
             panic!("in batches of {batch_rows}: {why}");
         }
+    }
+}
+
+/// So does one that splits them over the ranges of an ordered export: each range's rows, and their
+/// lists, which grow as they fill.
+#[test]
+fn a_scan_splits_rows_by_range_within_its_floor() {
+    let file = std::fs::read(hits_subset_path()).unwrap();
+    let body = r#"{"sources":{"t":{"bucket":"b","key":"t.parquet"}},
+        "sql":"SELECT WatchID FROM t ORDER BY WatchID",
+        "output":{"format":"parquet","bucket":"b","prefix":"out/"}}"#;
+    for batch_rows in [BATCH_ROWS, 2 * BATCH_ROWS] {
+        let JobPlan::Parquet(_, graph) = jobs::plan(body, &[&file], 2, batch_rows).unwrap() else {
+            panic!("expected a parquet plan");
+        };
+        let files = jobs::native(&file, &graph.exec, Order::Tiers);
+        assert_eq!(files.len(), 2, "a file for each range");
     }
 }
 

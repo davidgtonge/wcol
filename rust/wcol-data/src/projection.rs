@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use crate::batch::{holds_null, FloatValues, IntValues, WcolBatch, WcolColumn};
 use crate::error::{WcolError, WcolResult};
-use crate::{DictEntries, OwnedWcolBatch};
+use crate::{DictEntries, OwnedColumn, OwnedWcolBatch};
 
 pub const PROJ_MAGIC: &[u8; 8] = b"WCOLpjv1";
 pub const PROJ_KIND_DICT_ID: u8 = 1;
@@ -569,7 +569,7 @@ pub fn decode_projection(
     let Some(entries) = entries.get(..col_count) else {
         return Err(WcolError::from("truncated projection header"));
     };
-    let mut out = OwnedWcolBatch::with_columns(col_count);
+    let mut columns = Vec::with_capacity(col_count);
     for &[c0, c1, c2, c3, kind, value_width, null_encoding, _, o0, o1, o2, o3, l0, l1, l2, l3] in
         entries
     {
@@ -586,7 +586,7 @@ pub fn decode_projection(
         if kind == PROJ_KIND_UTF8 {
             let (offsets, bytes, nulls) =
                 decode_utf8_column(body, offset, section_len, null_encoding, rows)?;
-            out.push_utf8_column(col_id, offsets, bytes, nulls);
+            columns.push(OwnedColumn::utf8(col_id, offsets, bytes, nulls));
             continue;
         }
         let vw = value_width;
@@ -612,24 +612,24 @@ pub fn decode_projection(
         match kind {
             PROJ_KIND_I64 => {
                 let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-                out.push_i64_column(col_id, read_ints(raw, vw), nulls);
+                columns.push(OwnedColumn::i64(col_id, read_ints(raw, vw), nulls));
             }
             PROJ_KIND_DICT_ID => {
                 let nulls = decode_nulls(null_raw, null_encoding, rows)?;
                 let (ids, dictionary) = (read_dict_ids(raw, vw), dictionary(col_id)?);
                 check_ids(&ids, &nulls, dictionary.as_entries().len())?;
-                out.push_dict_id_column(col_id, ids, nulls, dictionary);
+                columns.push(OwnedColumn::dict_id(col_id, ids, nulls, dictionary));
             }
             PROJ_KIND_F64 => {
                 let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-                out.push_f64_column(col_id, read_each(raw, f64::from_le_bytes), nulls);
+                let values = read_each(raw, f64::from_le_bytes);
+                columns.push(OwnedColumn::f64(col_id, values, nulls));
             }
             _ => return Err(WcolError::from("unsupported projection column kind")),
         }
     }
     // A body without columns has no rows to keep.
-    out.set_row_count(if col_count == 0 { 0 } else { rows })?;
-    Ok(out)
+    OwnedWcolBatch::of_columns(columns)
 }
 
 /// The little-endian word that starts `bytes`, and what follows it.

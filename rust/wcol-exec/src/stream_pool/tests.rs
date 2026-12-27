@@ -47,10 +47,9 @@ fn a_tail_left_with_rows_past_its_cap_writes_nothing_and_goes_on() {
     use super::finalise::write_tail;
     use crate::tasks::row_sink::RowSink;
     let batch = |keys: Vec<i64>| {
-        let mut batch = wcol_data::OwnedWcolBatch::empty();
-        batch.push_i64_column(0, keys.clone(), vec![1; keys.len()]);
-        batch.set_row_count(keys.len()).unwrap();
-        batch
+        let present = vec![1; keys.len()];
+        wcol_data::OwnedWcolBatch::of_columns(vec![wcol_data::OwnedColumn::i64(0, keys, present)])
+            .unwrap()
     };
     let column = crate::program::result_columns::ResultColumn {
         name: "k".into(),
@@ -185,15 +184,15 @@ mod moved_buffers {
     use super::*;
     use crate::tasks::page_copy::program::{CopiedChunk, CopiedRowGroup, PageCopyProgram};
     use crate::tasks::page_copy::PageCopy;
-    use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
+    use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress};
 
     /// The first `N` frames of a stream of rows, one value each: `0`, `1` and on.
     fn row_frames<const N: usize>() -> [Vec<u8>; N] {
         let mut egress = RowBatchWcsEgress::with_frame_bytes(SLOT as usize);
         std::array::from_fn(|value| {
-            let mut batch = OwnedWcolBatch::empty();
-            batch.push_i64_column(0, vec![value as i64], vec![1]);
-            batch.set_row_count(1).unwrap();
+            let batch =
+                OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![value as i64], vec![1])])
+                    .unwrap();
             egress.push_batch(batch).unwrap();
             egress.drain_to_vec().unwrap()
         })

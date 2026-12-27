@@ -7,7 +7,7 @@ use super::guard::Rows;
 use super::literal::expr_to_literal;
 use super::pattern::{escaped, regex_options};
 use super::{scaled, Columns, PlanError};
-use crate::plan::sql_parser::{BinOp, Expr, Function, Ident};
+use crate::plan::sql_parser::{BinOp, Expr, Function};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
 use wcol_exec::program::compute::{
@@ -29,7 +29,7 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
     use Function::*;
     Some(match (function?, args) {
         // A cast that never fails, whatever it is of, is its own TRY_CAST.
-        (TryCast, [cast @ Expr::Cast { to, .. }]) if cast_to(*to).is_none() => cast.clone(),
+        (TryCast, [cast @ Expr::Cast { to, .. }]) if cast_to(to.kind).is_none() => cast.clone(),
         (Epoch, [time]) => extract("epoch", time),
         (Concat, [_, ..]) => joined("", args),
         // Each text after its separator, but for the first separator.
@@ -75,7 +75,7 @@ impl Columns<'_, '_> {
                 text: self.resolve_kind(text, ColumnKind::Text)?,
             },
             (TryCast, [cast @ Expr::Cast { expr, to }]) => {
-                return self.cast(cast, expr, *to, CastTo::or_null)
+                return self.cast(cast, expr, to.kind, CastTo::or_null)
             }
             (Floor, [value]) => {
                 self.jumping([value])?;
@@ -413,11 +413,7 @@ impl Columns<'_, '_> {
             "quarter" => 4,
             "month" => 12,
             "day" => {
-                let mut day = |time: &Expr<'_>| {
-                    let expr = Box::new(time.clone());
-                    let to = Ident("date");
-                    self.resolve(&Expr::Cast { expr, to })
-                };
+                let mut day = |time: &Expr<'_>| self.resolve(&Expr::cast(time.clone(), "date"));
                 let (right, left) = (day(from)?, day(to)?);
                 return self.add(ColumnExpr::Arith {
                     op: ArithOp::Sub,

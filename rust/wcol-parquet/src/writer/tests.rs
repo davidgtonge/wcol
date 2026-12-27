@@ -1,7 +1,9 @@
+use super::held::Values;
 use super::*;
 use compact_parquet_thrift::{Error as ThriftError, Reader, WireType};
 use wcol_data::catalog::PhysicalType::{Int32, Int64};
 use wcol_data::catalog::TimeUnit;
+use wcol_data::OwnedColumn;
 
 fn column(name: &str, optional: bool, physical: PhysicalType) -> ParquetSinkColumn {
     ParquetSinkColumn {
@@ -102,10 +104,11 @@ fn two_row_groups() -> Vec<u8> {
     ];
     let mut file = ParquetEncode::open_typed(schema, config).unwrap();
     let dictionary = DictEntries::byte_arrays(&["one", "two", "three"]);
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_dict_id_column(0, vec![0, 1, 2], vec![1; 3], dictionary);
-    batch.push_i64_column(1, vec![7, 0, 9], vec![1, 0, 1]);
-    batch.set_row_count(3).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::dict_id(0, vec![0, 1, 2], vec![1; 3], dictionary),
+        OwnedColumn::i64(1, vec![7, 0, 9], vec![1, 0, 1]),
+    ])
+    .unwrap();
     file.push_rows(&batch).unwrap();
     file.finish_file().unwrap();
     let mut bytes = Vec::new();
@@ -178,10 +181,8 @@ fn each_column_says_what_order_its_bounds_are_in() {
 }
 
 fn ints(values: &[i64], present: &[u8]) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, values.to_vec(), present.to_vec());
-    batch.set_row_count(values.len()).unwrap();
-    batch
+    OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, values.to_vec(), present.to_vec())])
+        .unwrap()
 }
 
 /// How a sink of `column` alone fails, opened with `config` and given `batches`.
@@ -218,9 +219,9 @@ fn a_failure_says_whether_the_writer_the_rows_or_the_engine_is_at_fault() {
         field_id: Some(1),
         ..column
     };
-    let mut blob = OwnedWcolBatch::empty();
-    blob.push_utf8_column(0, vec![0, 1], vec![0xff], vec![1]);
-    blob.set_row_count(1).unwrap();
+    let blob =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(0, vec![0, 1], vec![0xff], vec![1])])
+            .unwrap();
     let null = [ints(&[1, 0], &[1, 0])];
     let said = |class, text: &str| (class, text.to_string());
 
@@ -302,9 +303,13 @@ fn a_failure_says_whether_the_writer_the_rows_or_the_engine_is_at_fault() {
     // The batch's sums that fit come as text beside it, and are no failure.
     let text = |text: &str| {
         let (fits, ends) = ("-8000000000000000000", vec![0, 20, 20 + text.len() as u32]);
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_utf8_column(0, ends, [fits, text].concat().into(), vec![1, 1]);
-        batch.set_row_count(2).unwrap();
+        let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(
+            0,
+            ends,
+            [fits, text].concat().into(),
+            vec![1, 1],
+        )])
+        .unwrap();
         [batch]
     };
     for past in ["16000000000000000000", "-9223372036854775809"] {
@@ -381,16 +386,19 @@ fn pages_at_their_largest_fit_the_room_made_for_them() {
     const IDS: usize = 60_000;
     let text: Vec<u8> = (0..TEXTS * 20_000).map(|_| random() as u8).collect();
     let ends = (0..=TEXTS).map(|row| (row * 20_000) as u32).collect();
-    let mut texts = OwnedWcolBatch::empty();
-    texts.push_utf8_column(0, ends, text.clone(), vec![1; TEXTS]);
-    texts.set_row_count(TEXTS).unwrap();
+    let texts = OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(
+        0,
+        ends,
+        text.clone(),
+        vec![1; TEXTS],
+    )])
+    .unwrap();
     let entries: Vec<String> = (0..IDS).map(|entry| format!("{entry:x}")).collect();
     let dictionary = DictEntries::byte_arrays(&entries);
     let ids = (0..IDS).map(|_| random() % IDS as u32).collect();
     let present = (0..IDS).map(|row| (row % 3 != 0).into()).collect();
-    let mut coded = OwnedWcolBatch::empty();
-    coded.push_dict_id_column(0, ids, present, dictionary);
-    coded.set_row_count(IDS).unwrap();
+    let coded = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(0, ids, present, dictionary)])
+        .unwrap();
     for codec in [Codec::Uncompressed, Codec::Snappy] {
         let config = ParquetEncodeConfig {
             codec,
@@ -515,16 +523,20 @@ fn golden_batches(seed: u64) -> Vec<OwnedWcolBatch> {
             5 => 20,
             _ => rng.below(1500) as usize,
         };
-        let mut batch = OwnedWcolBatch::empty();
+        let mut columns = Vec::new();
         let ints = |rng: &mut Lcg, most| (0..rows).map(|_| rng.below(most) as i64).collect();
-        batch.push_i64_column(0, ints(rng, 1 << 62), vec![1; rows]);
-        batch.push_i64_column(1, ints(rng, 50), rng.present(rows, 3));
-        batch.push_i64_column(2, ints(rng, 1 << 20), rng.present(rows, 1));
+        columns.push(OwnedColumn::i64(0, ints(rng, 1 << 62), vec![1; rows]));
+        columns.push(OwnedColumn::i64(1, ints(rng, 50), rng.present(rows, 3)));
+        columns.push(OwnedColumn::i64(
+            2,
+            ints(rng, 1 << 20),
+            rng.present(rows, 1),
+        ));
         let floats =
             |rng: &mut Lcg, by| (0..rows).map(|_| rng.below(1 << 30) as f64 / by).collect();
-        batch.push_f64_column(3, floats(rng, 7.0), rng.present(rows, 5));
-        batch.push_i64_column(4, ints(rng, 2), vec![1; rows]);
-        batch.push_f64_column(5, floats(rng, 4.0), rng.present(rows, 2));
+        columns.push(OwnedColumn::f64(3, floats(rng, 7.0), rng.present(rows, 5)));
+        columns.push(OwnedColumn::i64(4, ints(rng, 2), vec![1; rows]));
+        columns.push(OwnedColumn::f64(5, floats(rng, 4.0), rng.present(rows, 2)));
         let len = |rng: &mut Lcg| match (at, rng.below(40)) {
             (5, _) => 30_000,
             (_, 0) => 0,
@@ -532,18 +544,23 @@ fn golden_batches(seed: u64) -> Vec<OwnedWcolBatch> {
             (_, short) => short as usize * 3,
         };
         let (ends, bytes) = rng.texts(rows, len);
-        batch.push_utf8_column(6, ends, bytes, rng.present(rows, 2));
+        columns.push(OwnedColumn::utf8(6, ends, bytes, rng.present(rows, 2)));
         let (ends, bytes) = rng.texts(rows, len);
-        batch.push_utf8_column(7, ends, bytes, vec![1; rows]);
+        columns.push(OwnedColumn::utf8(7, ends, bytes, vec![1; rows]));
         let which = usize::from(at % 5 == 4);
         let dictionary = dictionaries[which].clone();
         let ids = (0..rows)
             .map(|_| rng.below([300, 17][which]) as u32)
             .collect();
-        batch.push_dict_id_column(8, ids, rng.present(rows, 2), dictionary);
+        columns.push(OwnedColumn::dict_id(
+            8,
+            ids,
+            rng.present(rows, 2),
+            dictionary,
+        ));
         let (ends, bytes) = rng.texts(rows, |_| 4);
-        batch.push_utf8_column(9, ends, bytes, rng.present(rows, 4));
-        batch.set_row_count(rows).unwrap();
+        columns.push(OwnedColumn::utf8(9, ends, bytes, rng.present(rows, 4)));
+        let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();
         let keeps = [1, 10, 40][at % 3];
         if rows > 0 && keeps > 1 {
             let mut mask = wcol_data::SelectionMask::with_rows(rows);

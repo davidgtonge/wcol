@@ -2,8 +2,10 @@
 //! returns it as an action.
 //!
 //! [`advance`] alone moves the reducer from phase to phase, and only this module's functions say
-//! which comes next: what they call gets [`Common`], which has no phase in it. A step returns
-//! only once the phase waits for the host, or is final:
+//! which comes next: what they call gets [`Common`], which has no phase in it, or its parts. A
+//! move that runs the next phase takes it whole, as that phase may use any of it. The others, and
+//! the work every move calls, take its parts one by one, `&` those they only read. A step
+//! returns only once the phase waits for the host, or is final:
 //!
 //! | [`Phase`] | Waits for | Goes on to |
 //! |---|---|---|
@@ -29,49 +31,16 @@ use core::ops::Range;
 
 #[cfg(debug_assertions)]
 use crate::check;
-use crate::decoded::Decoded;
 use crate::grow::{answered, ask, give_back, refit};
-use crate::spill::{Fold, Parts, Rebuild, Rebuilt, Split, Target};
-use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES};
-use crate::table::{upsert, Batch, Consumed, Find, GroupTable, Short, TableRows};
+use crate::receive::{input_stream, receive, Received};
+use crate::spill::{Fold, Parts, Rebuild, Rebuilt, Spills, Split, Target};
+use crate::stream::{self, HEADER_BYTES};
+use crate::table::{Find, GroupTable, TableRows};
 use crate::{
-    bypass, frame, pack, schema, spill, Action, At, Charge, Common, Error, Event, Input, Last,
-    Meter, Op, OutputFrame, Partial, PendingFrame, Phase, RebuildWait, Receiving, ReduceStats,
-    Reducer, Room, Scratch, Setup, Source, Spill, SpillWait, Then,
+    bypass, frame, spill, Action, At, Charge, Common, Error, Event, Folded, Input, Last, Meter, Op,
+    OutputFrame, Partial, Phase, RebuildWait, Receiving, Reducer, Room, Source, Spill, SpillWait,
+    Then,
 };
-
-/// Lend `stream` the host's next `len` bytes, from `origin`, at the start of `buf`, then step
-/// with [`Event::Poll`]. The reducer reads their frames where they lie, and copies only a frame
-/// a buffer's end cuts. `origin` says how much of each frame it checks ([`frame::Origin`]).
-pub fn input_lend(
-    r: &mut Reducer,
-    stream: usize,
-    buf: Box<[u8]>,
-    len: usize,
-    origin: frame::Origin,
-) -> Result<(), Error> {
-    let s = input_stream(r, stream)?;
-    stream::lend(s, buf, len, origin).map_err(|error| Error::Stream { stream, error })
-}
-
-fn input_stream(r: &mut Reducer, stream: usize) -> Result<&mut StreamState, Error> {
-    let s = r.common.input.streams.get_mut(stream);
-    s.ok_or(Error::NoSuchStream(stream))
-}
-
-/// `stream`'s lent buffer back, once the reducer has read every whole frame in it. The
-/// reducer asks for input only then, so a host reclaims each stream's buffer on
-/// [`Action::NeedInput`].
-pub fn input_reclaim(r: &mut Reducer, stream: usize) -> Option<Box<[u8]>> {
-    let s = r.common.input.streams.get_mut(stream);
-    s.and_then(stream::reclaim)
-}
-
-/// Bytes the reducer copied from lent buffers: frames their ends cut.
-pub fn input_carried(r: &Reducer) -> u64 {
-    let streams = r.common.input.streams.iter();
-    streams.map(stream::carried).sum()
-}
 
 /// The host's answer to the operation a phase waits for. A failure ends the reducer in any.
 #[derive(Clone, Copy)]
@@ -82,8 +51,6 @@ pub(crate) enum Answer {
 
 /// A step returned between two rows: [`receiving`] and [`rebuilding`] return only with a wait.
 const NOT_WAITING: Error = Error::Internal("a phase stopped with nothing to wait for");
-/// A frame came after an output frame carried the passed rows of them all.
-const SENT_EARLY: Error = Error::Internal("a frame was sent before the streams ended");
 
 /// Apply `event`, run until the reducer needs something from the host, and say what.
 pub fn step(r: &mut Reducer, event: Event) -> Action<'_> {
@@ -236,7 +203,7 @@ fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error>
         }
         (Phase::Closing(Last::PassedRows), Answer::Done) => {
             c.input.passed_rows = None;
-            Ok(Some(close(c)))
+            Ok(Some(close(&c.input, &mut c.meter)))
         }
         (Phase::Closing(Last::End), Answer::Done) => Ok(Some(Phase::Finished)),
         (Phase::Sending { .. } | Phase::Closing(_), Answer::Refused) => Err(Error::Io(op)),
@@ -414,7 +381,7 @@ fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error
                     Fold::Ends => output(c),
                     Fold::Continues => {
                         spill::output_done(s, &mut c.resident.table);
-                        next_partition(c)
+                        next_partition(&c.input, &mut c.spills, &c.folded, &mut c.meter)
                     }
                 }
             }
@@ -478,19 +445,24 @@ fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
 /// The source's groups are all in the partitions of `target`: rebuild them.
 fn split(c: &mut Common, target: Target) -> Result<Phase, Error> {
     spill::settle_folds(&mut c.spills, target);
-    next_partition(c)
+    next_partition(&c.input, &mut c.spills, &c.folded, &mut c.meter)
 }
 
 /// Rebuild the next partition, or close once none is left.
-fn next_partition(c: &mut Common) -> Result<Phase, Error> {
-    let next = spill::next_partition(&mut c.spills, &c.folded, &mut c.meter.stats.spill)?;
+fn next_partition(
+    input: &Input,
+    spills: &mut Spills,
+    folded: &Folded,
+    meter: &mut Meter,
+) -> Result<Phase, Error> {
+    let next = spill::next_partition(spills, folded, &mut meter.stats.spill)?;
     Ok(match next {
         Some((of, parts)) => Phase::Rebuilding {
             of,
             parts,
             wait: None,
         },
-        None => close(c),
+        None => close(input, meter),
     })
 }
 
@@ -544,211 +516,18 @@ fn send(c: &mut Common, next: usize) -> Result<Phase, Error> {
     }
     spill::output_done(&c.setup.config.schema, &mut c.resident.table);
     match c.owed {
-        Some(0) => Ok(close(c)),
-        _ => next_partition(c),
+        Some(0) => Ok(close(&c.input, &mut c.meter)),
+        _ => next_partition(&c.input, &mut c.spills, &c.folded, &mut c.meter),
     }
 }
 
 /// Send the End frame, after an empty partial if no frame has carried the passed rows.
-fn close(c: &mut Common) -> Phase {
-    c.meter.charge(Charge::Output);
-    Phase::Closing(match c.input.passed_rows {
+fn close(input: &Input, meter: &mut Meter) -> Phase {
+    meter.charge(Charge::Output);
+    Phase::Closing(match input.passed_rows {
         Some(_) => Last::PassedRows,
         None => Last::End,
     })
-}
-
-/// Why receiving stopped taking the streams' rows.
-enum Received {
-    /// The table has no room for the next.
-    Short(Short),
-    /// Every open stream needs bytes.
-    Starved,
-    /// Every stream has ended.
-    Ended,
-}
-
-/// Take the streams' rows: decode the pending frame's next slice, apply the decoded rows, release
-/// it once every row is applied, and take the next frame, until the table stops.
-fn receive(
-    setup: &Setup,
-    input: &mut Input,
-    from: &mut Receiving,
-    table: &mut GroupTable,
-    decoded: &mut Decoded,
-    scratch: &mut Scratch,
-    meter: &mut Meter,
-) -> Result<Received, Error> {
-    loop {
-        let At::Applying(f) = &mut from.at else {
-            match take_frame(setup, input, from, decoded, meter)? {
-                None => continue,
-                Some(Received::Ended) => {}
-                Some(stopped) => return Ok(stopped),
-            }
-            meter.charge(Charge::Other);
-            if !setup.config.schema.grouped() && table.is_empty() {
-                add_null_row(setup, table, scratch)?;
-            }
-            return Ok(Received::Ended);
-        };
-        let stream = &mut input.streams[f.stream];
-        match (decoded.waiting(), decoded.end() == f.header.rows) {
-            (false, true) => {
-                meter.charge(Charge::Release);
-                stream::consume(stream, f.frame);
-                let passed = input.passed_rows.ok_or(SENT_EARLY)?;
-                let passed = passed.checked_add(f.header.passed_rows);
-                input.passed_rows = Some(passed.ok_or(Error::PassedRowsOverflow)?);
-                from.at = At::Between;
-            }
-            (false, false) => {
-                meter.charge(Charge::Decode);
-                let (rows, out) = decoded.take(f.header.rows);
-                let payload = stream::payload(stream, f.frame);
-                frame::decode_rows(payload, &setup.config.schema, &f.header, rows, out);
-            }
-            (true, _) => {
-                meter.charge(Charge::Upsert);
-                let payload = stream::payload(stream, f.frame);
-                let batch = decoded.batch(f.header.keys(payload), f.header.sketches(payload));
-                let ids = &mut scratch.ids;
-                let (applied, short) =
-                    apply_slice(batch, &mut from.intake, table, ids, &mut meter.stats)?;
-                decoded.applied(applied);
-                if let Some(short) = short {
-                    return Ok(Received::Short(short));
-                }
-            }
-        }
-    }
-}
-
-/// Look for a frame, from the stream after the last one's, and take it, or pass it if it is an
-/// End frame: why there is none, if so.
-fn take_frame(
-    setup: &Setup,
-    input: &mut Input,
-    from: &mut Receiving,
-    decoded: &mut Decoded,
-    meter: &mut Meter,
-) -> Result<Option<Received>, Error> {
-    meter.charge(Charge::Inspect);
-    let mut found = Received::Ended;
-    let n = input.streams.len();
-    for stream in (input.next..n).chain(0..input.next) {
-        let s = &mut input.streams[stream];
-        match stream::inspect(s) {
-            StreamStatus::FrameReady(frame) => {
-                input.next = (stream + 1) % n;
-                match frame.kind {
-                    FrameKind::End => stream::consume(s, frame),
-                    FrameKind::Partial => {
-                        meter.charge(Charge::Open);
-                        decoded.begin();
-                        from.at =
-                            At::Applying(open_frame(setup, s, stream, frame, &mut meter.stats)?);
-                    }
-                    kind => return Err(Error::UnexpectedFrame { stream, kind }),
-                }
-                return Ok(None);
-            }
-            StreamStatus::NeedBytes => found = Received::Starved,
-            StreamStatus::Ended => {}
-            StreamStatus::Invalid(StreamError::OutOfMemory) => return Err(Error::OutOfMemory),
-            StreamStatus::Invalid(error) => return Err(Error::Stream { stream, error }),
-        }
-    }
-    Ok(Some(found))
-}
-
-/// Check `frame`, ready at the cursor of stream `stream`, `s`, whole.
-fn open_frame(
-    setup: &Setup,
-    s: &StreamState,
-    stream: usize,
-    frame: Frame,
-    stats: &mut ReduceStats,
-) -> Result<PendingFrame, Error> {
-    let payload = stream::payload(s, frame);
-    let header = frame::open(payload, &setup.config.schema, stream::origin(s))
-        .map_err(|error| Error::Decode { stream, error })?;
-    stats.taken.note(payload.len(), header.rows);
-    Ok(PendingFrame {
-        stream,
-        frame,
-        header,
-    })
-}
-
-/// Apply `batch`, the frame's rows waiting, as far as the table has room: how many, and what it
-/// lacks for the next.
-fn apply_slice(
-    batch: Batch,
-    intake: &mut bypass::Intake,
-    table: &mut GroupTable,
-    ids: &mut [u32],
-    stats: &mut ReduceStats,
-) -> Result<(usize, Option<Short>), Error> {
-    let before = table.len();
-    let (applied, short) = take(batch, table, ids, stats)?;
-    match intake {
-        bypass::Intake::ByKey { brought, saved } => {
-            let fixed = bypass::fixed(table.states().row_words());
-            let ends = &batch.key_offsets[..=applied];
-            let (b, s) = bypass::took(ends, &ids[..applied], before, fixed);
-            (*brought, *saved) = (*brought + b, *saved + s);
-        }
-        bypass::Intake::Append { .. } => stats.appended += applied as u64,
-    }
-    Ok((applied, short))
-}
-
-/// Upsert `batch`'s rows, as many as `table` has room for, their groups going in `ids`, and
-/// count them in `stats`: how many, and what the table lacks for the next.
-pub(crate) fn take(
-    batch: Batch,
-    table: &mut GroupTable,
-    ids: &mut [u32],
-    stats: &mut ReduceStats,
-) -> Result<(usize, Option<Short>), Error> {
-    let before = table.len();
-    let (applied, short) = match upsert(table, batch, ids).map_err(Error::Aggregate)? {
-        Consumed::All => (batch.len(), None),
-        // `key_bytes` holds a longest key and `sketch_bytes` longest sketches, so an empty
-        // table takes any row. One whose columns are too narrow refits ([`ask_to_widen`]).
-        Consumed::Stopped(0, Short::Of(_)) if table.is_empty() => {
-            return Err(Error::Internal("an empty table took no row"))
-        }
-        Consumed::Stopped(n, short) => (n, Some(short)),
-    };
-    let new = table.len().saturating_sub(before);
-    stats.new_groups += new as u64;
-    stats.old_groups += applied.saturating_sub(new) as u64;
-    Ok((applied, short))
-}
-
-/// An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL. As a pair, its
-/// value is NULL, which a COUNT(DISTINCT) does not count.
-fn add_null_row(setup: &Setup, table: &mut GroupTable, scratch: &mut Scratch) -> Result<(), Error> {
-    let schema = &setup.config.schema;
-    let (mut null, mut key) = ([0; pack::MAX_FIXED], [0; pack::MAX_FIXED]);
-    let len = schema::null_key(schema, &mut null);
-    let packing = schema.packing();
-    let stored = packing.stored_len(&pack::CANONICAL, &null[..len]);
-    packing.store(&pack::CANONICAL, &null[..len], &mut key);
-    let zeros = &mut scratch.record;
-    zeros.fill(0);
-    let one = Batch {
-        key_offsets: &[0, stored as u32],
-        keys: &key,
-        hashes: &[schema::key_hash(schema, &key[..stored])],
-        rows: zeros,
-        sketches: &[],
-    };
-    // Empty states fit any widths.
-    upsert(table, one, &mut scratch.ids).map_err(Error::Aggregate)?;
-    Ok(())
 }
 
 /// The table's groups `ids` as a Partial frame, labelled as every output is. The first frame

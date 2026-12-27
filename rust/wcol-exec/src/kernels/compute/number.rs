@@ -171,29 +171,7 @@ impl Number {
                 left,
                 right,
                 of,
-            } => {
-                let kernel = match (of, op) {
-                    (Type::Float, op) => {
-                        Kernel::Floats(FloatOp::Arith(op, right), Buffers::two(batch_rows))
-                    }
-                    (Type::Int | Type::Text, op) => {
-                        let op = match op {
-                            ArithOp::Add => IntArith::Add,
-                            ArithOp::Sub => IntArith::Sub,
-                            ArithOp::Mul => IntArith::Mul,
-                            ArithOp::Rem => IntArith::Rem,
-                            ArithOp::Div => {
-                                return Err("not a number expression: an integer quotient".into())
-                            }
-                            ArithOp::Pow => {
-                                return Err("not a number expression: an integer power".into())
-                            }
-                        };
-                        Kernel::Ints(IntOp::Arith(op, right), Buffers::two(batch_rows))
-                    }
-                };
-                (left, Some(right), kernel)
-            }
+            } => (left, Some(right), Kernel::arith(op, of, right, batch_rows)?),
             ColumnExpr::Compare { op, left, right } => {
                 let kernel = match float(left) || float(right) {
                     true => Kernel::FloatsToInts(
@@ -205,31 +183,7 @@ impl Number {
                 (left, Some(right), kernel)
             }
             ColumnExpr::Cast { column, to } => {
-                let fit = match to {
-                    CastTo::Int32 | CastTo::TryInt32 => Fit::Int32,
-                    CastTo::Int64
-                    | CastTo::TryInt64
-                    | CastTo::Float
-                    | CastTo::TryFloat
-                    | CastTo::Date(_) => Fit::Int64,
-                };
-                let tried = matches!(to, CastTo::TryInt32 | CastTo::TryInt64);
-                let kernel = match to {
-                    CastTo::Float | CastTo::TryFloat => {
-                        Kernel::Floats(FloatOp::Cast, Buffers::one(batch_rows))
-                    }
-                    _ if float(column) => {
-                        let op = match tried {
-                            true => FloatToInt::TryCast(fit),
-                            false => FloatToInt::Cast(fit),
-                        };
-                        Kernel::FloatsToInts(op, Buffers::one(batch_rows))
-                    }
-                    CastTo::Date(unit) => part(IntOp::Day(Ticks::Of(unit).per_day())),
-                    CastTo::Int32 | CastTo::Int64 => part(IntOp::Cast(fit)),
-                    CastTo::TryInt32 | CastTo::TryInt64 => part(IntOp::TryCast(fit)),
-                };
-                (column, None, kernel)
+                (column, None, Kernel::cast(to, float(column), batch_rows))
             }
             ColumnExpr::Math { column, f } => {
                 let kernel = Kernel::Floats(FloatOp::Math(f), Buffers::one(batch_rows));
@@ -463,6 +417,46 @@ impl Number {
                 values: FloatValues::F64(&values[..rows]),
                 nulls,
             },
+        }
+    }
+}
+
+impl Kernel {
+    /// `op` of numbers of type `of`, its second operand the column `right`.
+    fn arith(op: ArithOp, of: Type, right: u32, batch_rows: usize) -> WcolResult<Self> {
+        if of == Type::Float {
+            let op = FloatOp::Arith(op, right);
+            return Ok(Self::Floats(op, Buffers::two(batch_rows)));
+        }
+        let op = match op {
+            ArithOp::Add => IntArith::Add,
+            ArithOp::Sub => IntArith::Sub,
+            ArithOp::Mul => IntArith::Mul,
+            ArithOp::Rem => IntArith::Rem,
+            ArithOp::Div => return Err("not a number expression: an integer quotient".into()),
+            ArithOp::Pow => return Err("not a number expression: an integer power".into()),
+        };
+        let op = IntOp::Arith(op, right);
+        Ok(Self::Ints(op, Buffers::two(batch_rows)))
+    }
+
+    /// A cast to `to`, of floats or else of integers.
+    fn cast(to: CastTo, of_floats: bool, batch_rows: usize) -> Self {
+        let ints = |op| Self::Ints(op, Buffers::one(batch_rows));
+        let floats = |op| Self::FloatsToInts(op, Buffers::one(batch_rows));
+        match (to, of_floats) {
+            (CastTo::Float | CastTo::TryFloat, _) => {
+                Self::Floats(FloatOp::Cast, Buffers::one(batch_rows))
+            }
+            (CastTo::Int32, true) => floats(FloatToInt::Cast(Fit::Int32)),
+            (CastTo::Int64 | CastTo::Date(_), true) => floats(FloatToInt::Cast(Fit::Int64)),
+            (CastTo::TryInt32, true) => floats(FloatToInt::TryCast(Fit::Int32)),
+            (CastTo::TryInt64, true) => floats(FloatToInt::TryCast(Fit::Int64)),
+            (CastTo::Int32, false) => ints(IntOp::Cast(Fit::Int32)),
+            (CastTo::Int64, false) => ints(IntOp::Cast(Fit::Int64)),
+            (CastTo::TryInt32, false) => ints(IntOp::TryCast(Fit::Int32)),
+            (CastTo::TryInt64, false) => ints(IntOp::TryCast(Fit::Int64)),
+            (CastTo::Date(unit), false) => ints(IntOp::Day(Ticks::Of(unit).per_day())),
         }
     }
 }

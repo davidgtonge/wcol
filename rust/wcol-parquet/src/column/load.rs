@@ -1,12 +1,31 @@
 //! Loading a column's next page: its header, its dictionary, and its body as reads bring it.
 
 use super::output::Mode;
-use super::{ChunkReader, ColumnError, Context, Load, Page, Phase, Problem, Unread};
+use super::{ChunkReader, ColumnError, Dictionaries, Load, Page, Phase, Problem, Unread};
 use crate::arena::Arena;
+use crate::codec::Decompressor;
 use crate::encoding::Encoding;
 use crate::page::{self, DataPage, Kind};
 use crate::state::{ColumnPlan, ColumnPreds, IntTest, PageKernel};
 use crate::Malformed;
+
+/// What a column's pages are loaded with. One page loads at a time: a column that has begun
+/// loading a page holds the decompressor and the header buffer until [`ChunkReader::load`] says
+/// it is [`Load::Ready`].
+pub struct Loading<'a> {
+    pub arena: &'a mut Arena,
+    pub dictionaries: &'a mut Dictionaries,
+    pub decompressor: &'a mut Decompressor,
+    /// Where a page header cut between reads is gathered. A header longer than this is an
+    /// error even when it arrives whole, so errors do not depend on where reads are cut.
+    pub header: &'a mut [u8],
+    /// The predicates its pages and its dictionary are tested by, as the scan plans the column.
+    pub plan: &'a ColumnPlan,
+    /// Kernel coverage.
+    pub counters: &'a mut crate::Counters,
+    /// Page load versus value decode.
+    pub source_ns: &'a mut crate::SourceNs,
+}
 
 impl ChunkReader {
     /// Load the column's next page, taking what of it `input`, the file's bytes from offset
@@ -16,7 +35,7 @@ impl ChunkReader {
         &mut self,
         input: &[u8],
         input_at: u64,
-        cx: &mut Context<'_>,
+        cx: &mut Loading<'_>,
     ) -> Result<Load, ColumnError> {
         loop {
             let at = self.chunk.start + self.next;
@@ -53,7 +72,7 @@ impl ChunkReader {
         held: usize,
         bytes: &[u8],
         left: usize,
-        cx: &mut Context<'_>,
+        cx: &mut Loading<'_>,
     ) -> Result<(), Problem> {
         let start = self.next - held as u64;
         self.page = start;
@@ -90,7 +109,7 @@ impl ChunkReader {
         &mut self,
         header: page::Header,
         start: u64,
-        cx: &mut Context<'_>,
+        cx: &mut Loading<'_>,
     ) -> Result<(), Problem> {
         if header.stored as u64 > self.chunk.len - self.next {
             return Err(Malformed::Truncated.into());
@@ -177,7 +196,7 @@ impl ChunkReader {
         header: page::Header,
         fed: usize,
         bytes: &[u8],
-        cx: &mut Context<'_>,
+        cx: &mut Loading<'_>,
     ) -> Result<(), Problem> {
         let started = crate::clock::tick();
         let piece = &bytes[..bytes.len().min(header.stored - fed)];

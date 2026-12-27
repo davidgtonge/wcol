@@ -42,7 +42,7 @@ pub(crate) fn spill(
 /// Put `spill`'s next block of the resident groups in the spill buffer, its partition's first
 /// after its segment's header: its bytes, and its groups.
 // Not part of the spill's loop: in its caller, small blocks took a tenth of a percent more
-// instructions of a query that spills much (Q16), for want of registers.
+// instructions of a query that spills much (Q16, 2026-12-27), for want of registers.
 #[inline(never)]
 fn put_block(
     setup: &Setup,

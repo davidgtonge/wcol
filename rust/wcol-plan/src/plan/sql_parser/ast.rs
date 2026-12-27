@@ -307,6 +307,62 @@ pub(super) fn is_made_up(name: &str) -> bool {
     })
 }
 
+/// The type a CAST names.
+#[derive(Debug, Clone, Copy)]
+pub struct CastType<'a> {
+    pub kind: CastKind,
+    /// As written, which Trino's SQL is read by: it has fewer names for a type than DuckDB.
+    #[cfg_attr(
+        not(feature = "trino"),
+        expect(dead_code, reason = "only Trino's SQL is read by it")
+    )]
+    pub name: &'a str,
+}
+
+/// DuckDB's type, of those WCOL casts to or knows a constant of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastKind {
+    Int32,
+    Int64,
+    Double,
+    Text,
+    Boolean,
+    Date,
+    Timestamp {
+        utc: bool,
+    },
+    Interval,
+    /// Any other, or no type at all.
+    Other,
+}
+
+/// By any of its names a type is one, so `CAST(x AS INT)` is a key's `CAST(x AS integer)`. A cast
+/// to any [`CastKind::Other`] is refused, so which it is needs no telling.
+impl PartialEq for CastType<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
+impl<'a> CastType<'a> {
+    /// The type of `name`, any of DuckDB's for it and in either case.
+    pub(super) fn named(name: &'a str) -> Self {
+        let kind = match name.to_ascii_lowercase().as_str() {
+            "integer" | "int" | "int4" | "int32" | "integral" | "signed" => CastKind::Int32,
+            "bigint" | "int8" | "int64" | "long" | "oid" => CastKind::Int64,
+            "double" | "float8" => CastKind::Double,
+            "varchar" | "text" | "string" | "char" | "bpchar" | "nvarchar" => CastKind::Text,
+            "boolean" | "bool" | "logical" => CastKind::Boolean,
+            "date" => CastKind::Date,
+            "timestamp" | "datetime" | "timestamp_us" => CastKind::Timestamp { utc: false },
+            "timestamptz" | "timestamp with time zone" => CastKind::Timestamp { utc: true },
+            "interval" => CastKind::Interval,
+            _ => CastKind::Other,
+        };
+        Self { kind, name }
+    }
+}
+
 /// A number that is no plain integer, and how it is held.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Number<'a> {
@@ -442,10 +498,10 @@ pub enum Expr<'a> {
         otherwise: Option<Box<Expr<'a>>>,
     },
 
-    /// `CAST(expr AS to)` or `expr::to`: `to` the type's name, its first word.
+    /// `CAST(expr AS to)` or `expr::to`.
     Cast {
         expr: Box<Expr<'a>>,
-        to: Ident<'a>,
+        to: CastType<'a>,
     },
     /// `(SELECT ...)`: the one value of a subquery's one column, NULL without a row.
     Subquery(Subquery<'a>),
@@ -510,10 +566,11 @@ impl<'a> Expr<'a> {
         }
     }
 
-    pub(super) fn cast(expr: Self, to: &'a str) -> Self {
+    /// `expr` cast to the type of that name.
+    pub(in crate::plan) fn cast(expr: Self, to: &'a str) -> Self {
         Self::Cast {
             expr: Box::new(expr),
-            to: Ident(to),
+            to: CastType::named(to),
         }
     }
 

@@ -382,7 +382,7 @@ all, column by column      105      738.6       189.8    0.26            197.9
 `Scanner::set_fusion` compiles the planner's predicates once into a `ColumnPlan` per column:
 whether its values are kept, and its compiled predicates, a conjunction. Compiling merges
 predicates on one column (`> 100 AND < 300` is one range). Readers borrow their column's plan
-through `Context`; nothing is copied per row group.
+through `Loading` and `Filling`; nothing is copied per row group.
 
 Three rules keep a batch's selection right:
 

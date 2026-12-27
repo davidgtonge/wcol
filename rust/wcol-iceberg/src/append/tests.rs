@@ -134,9 +134,12 @@ fn a_second_append_keeps_the_first_and_counts_on_from_it() {
         let read: Vec<_> = files
             .data
             .iter()
-            .map(|f| (f.records, f.sequence_number))
+            .map(|f| (f.path.as_str(), f.sequence_number))
             .collect();
-        assert_eq!(read, [(5, 2), (10, 1)]);
+        assert_eq!(
+            read,
+            [("s3://lake/db/t/data/b", 2), ("s3://lake/db/t/data/a", 1)]
+        );
     }
 }
 
@@ -198,6 +201,42 @@ fn a_head_that_cannot_be_made_out_is_an_error() {
         t["current-snapshot-id"] = "7".into();
     });
     malformed(|t| t["last-sequence-number"] = i64::MAX.into());
+    malformed(|t| {
+        t["format-version"] = 3.into();
+        t["next-row-id"] = (-1).into();
+    });
+}
+
+/// The list is written again, and what was dropped of it would be gone from the table.
+#[test]
+fn a_list_with_a_field_of_another_type_is_not_written_again_without_it() {
+    let mut table = metadata(2);
+    let (_, mut list, _) = append(&mut table, 1, &[file("a", 10)], None);
+    let at = |text: &[u8]| list.windows(text.len()).position(|part| part == text);
+    // The schema, up to the length of the key after it.
+    let schema = at(b"{").unwrap()..at(b"avro.codec").unwrap() - 1;
+    let mut json: Json = serde_json::from_slice(&list[schema.clone()]).unwrap();
+    let mut fields = json["fields"].as_array_mut().unwrap().iter_mut();
+    let partitions = fields.find(|field| field["name"] == "partitions").unwrap();
+    // Its value, a list of none, is then the number 0.
+    partitions["type"] = json!(["null", "long"]);
+    let text = format!(
+        "{json:<width$}",
+        json = json.to_string(),
+        width = schema.len()
+    );
+    list[schema].copy_from_slice(text.as_bytes());
+    let loaded = loaded(&table);
+    let (target, head) = (loaded.target().unwrap(), loaded.head().unwrap());
+    let again = manifest_list(
+        &target,
+        &head,
+        2,
+        &Added::default(),
+        Some(&list),
+        Room::WHOLE,
+    );
+    assert!(matches!(again.map(|_| ()), Err(Malformed(_))));
 }
 
 #[test]

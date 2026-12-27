@@ -7,7 +7,6 @@
 
 use std::collections::VecDeque;
 use std::mem::size_of;
-use std::ops::Range;
 
 use wcol_parquet::schedule::Op;
 use wcol_parquet::{footer_budgets, reservation, Action, Budgets, Event, Scanner};
@@ -16,6 +15,7 @@ use super::claims::{more, Claims, More};
 use super::scan_memory::ScanMemory;
 
 use crate::program::row_id::row_position;
+use crate::program::types::READ_TICKETS;
 use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{
     describe, scan_config, source_offset, Dictionaries, RowGroupAt,
@@ -31,9 +31,6 @@ use lending::{begin, lend, Lending, RowIds};
 use room::ScannerRoom;
 pub use skipping::skipping_bytes;
 use skipping::Skipping;
-
-/// The tickets of this scan's reads, apart from claim tickets.
-const READ_TICKETS: Range<u32> = 0x6000_0000..0x8000_0000;
 
 /// What the scan needs of the graph.
 #[derive(Debug)]

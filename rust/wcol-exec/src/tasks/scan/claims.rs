@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use wcol_data::error::WcolResult;
 
 use super::source::Next;
-use crate::program::types::{ClaimUnit, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
+use crate::program::types::{ticket_after, ClaimUnit, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 
 /// The units a claiming scan may be given.
 pub(super) struct Claims {
@@ -67,11 +67,7 @@ impl Claims {
     /// Ask the host for a unit.
     pub(super) fn ask(&mut self) -> Next<'static> {
         let ticket = self.next_ticket;
-        self.next_ticket = if ticket + 1 == CLAIM_TICKETS.end {
-            CLAIM_TICKETS.start
-        } else {
-            ticket + 1
-        };
+        self.next_ticket = ticket_after(ticket, CLAIM_TICKETS);
         self.more = More::Claiming(ticket);
         Next::Read {
             ticket,

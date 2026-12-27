@@ -1,6 +1,7 @@
 use wcol_predicate::{CmpOp, Literal};
 
 use super::*;
+use crate::program::Cursor;
 
 /// Expressions cross the wire whole, and a cut one does not decode.
 #[test]
@@ -162,9 +163,9 @@ fn expressions_round_trip() {
         let computed = Computed { id, expr };
         let mut wire = Vec::new();
         encode_computed(&computed, &mut wire);
-        let mut cur = &wire[..];
+        let mut cur = Cursor::new(&wire);
         assert_eq!(decode_computed(&mut cur).unwrap(), computed);
-        assert!(cur.is_empty());
-        assert!(decode_computed(&mut &wire[..wire.len() - 1]).is_err());
+        assert!(cur.exhausted());
+        assert!(decode_computed(&mut Cursor::new(&wire[..wire.len() - 1])).is_err());
     }
 }

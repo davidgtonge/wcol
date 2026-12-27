@@ -2,8 +2,11 @@
 //! from which input, in output order. The planner encodes it; the page-copy task
 //! (`crate::tasks::page_copy`) decodes and runs it.
 
+use crate::program::cursor::Cursor;
 use crate::program::error::{Malformed, ProgramKind};
-use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_PAGE_COMPACT};
+use crate::program::stream_program::{
+    decode_catalog, encode_catalog, plan_header, OP_PAGE_COMPACT,
+};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_parquet::codec::Codec;
@@ -63,17 +66,16 @@ pub fn encode_page_copy(program: &PageCopyProgram) -> WcolResult<Vec<u8>> {
 }
 
 /// The program after its opcode, checked as [`encode_page_copy`] checks it.
-pub fn decode_page_copy(cur: &mut PlanCursor<'_>) -> WcolResult<PageCopyProgram> {
+pub fn decode_page_copy(cur: &mut Cursor<'_>) -> WcolResult<PageCopyProgram> {
     let program = read_program(cur).map_err(|why| ProgramKind::PageCopy.malformed(why))?;
     check(&program)?;
     Ok(program)
 }
 
-fn read_program(cur: &mut PlanCursor<'_>) -> Result<PageCopyProgram, Malformed> {
+fn read_program(cur: &mut Cursor<'_>) -> Result<PageCopyProgram, Malformed> {
     let inputs = cur.u32()? as usize;
-    let columns = cur.catalog()?;
-    let codec =
-        Codec::from_code(cur.u32()? as i32).ok_or(Malformed::Invalid("codec is unknown"))?;
+    let columns = decode_catalog(cur)?;
+    let codec = Codec::from_code(cur.i32()?).ok_or(Malformed::Invalid("codec is unknown"))?;
     let row_groups = cur.list(|cur| {
         let input = cur.u16()?;
         let rows = cur.i64()?;
@@ -171,7 +173,7 @@ mod tests {
         let program = program(2, 1);
         let wire = encode_page_copy(&program).unwrap();
         assert_eq!(&wire[..6], &[PROGRAM_TAG, 1, 0, 0, 0, OP_PAGE_COMPACT]);
-        let decoded = decode_page_copy(&mut PlanCursor::new(&wire[6..])).unwrap();
+        let decoded = decode_page_copy(&mut Cursor::new(&wire[6..])).unwrap();
         assert_eq!(decoded, program);
         assert_refuses_damage("page copy", &wire, |bytes| {
             decode_page_copy(&mut plan_operator(bytes)?.1)

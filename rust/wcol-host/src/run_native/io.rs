@@ -98,6 +98,7 @@ pub(super) struct Read {
     pub(super) into: Box<[u8]>,
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(super) enum Completion {
     /// A read's buffer, given back with its first `len` bytes read.
     Read {
@@ -111,6 +112,11 @@ pub(super) enum Completion {
     Grown(Grant),
     /// The I/O operation failed.
     Failed(WcolError),
+}
+
+/// The pool's answer to a growth it did not make wait: `granted`, or refused.
+pub(super) fn grown(granted: bool) -> Completion {
+    Completion::Grown(Grant::of(granted))
 }
 
 /// Run `io`, reading `sources`: the I/O itself, on whichever thread runs it.

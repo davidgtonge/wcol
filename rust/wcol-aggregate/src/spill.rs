@@ -512,8 +512,8 @@ fn order_by_partition(resident: &mut Resident, s: &Schema, target: Target) -> Se
     let (t, n) = (&resident.table, resident.table.len());
     let (ids, places) = resident.order[..2 * n].split_at_mut(n);
     let mut bounds = [0; PARTS + 1];
-    for (id, place) in places.iter_mut().enumerate() {
-        let p = partition_of(t, s, id, target);
+    for (id, (place, &hash)) in places.iter_mut().zip(t.hashes()).enumerate() {
+        let p = partition_of(t, s, id, hash, target);
         (*place, bounds[p + 1]) = (p as u32, bounds[p + 1] + 1);
     }
     for p in 0..PARTS {
@@ -532,16 +532,16 @@ fn order_by_partition(resident: &mut Resident, s: &Schema, target: Target) -> Se
 
 /// Group `id`'s partition of `target`, by its place among them.
 #[inline]
-fn partition_of(t: &GroupTable, s: &Schema, id: usize, target: Target) -> usize {
+fn partition_of(t: &GroupTable, s: &Schema, id: usize, hash: u64, target: Target) -> usize {
     match target {
         Target::Keys { level, fold, .. } => {
-            let hash = level_hash(t, s, id, Split::Keys { level, fold }, t.hash(id));
+            let hash = level_hash(t, s, id, Split::Keys { level, fold }, hash);
             digit(hash, level)
         }
         Target::Groups { level, heavy, .. } => {
             let group = group_hash(s, t.key(id));
             match heavy == Some(group) {
-                true => FAN + digit(t.hash(id), 1),
+                true => FAN + digit(hash, 1),
                 false => {
                     let hash = level_hash(t, s, id, Split::Groups { level }, group);
                     digit(hash, level)

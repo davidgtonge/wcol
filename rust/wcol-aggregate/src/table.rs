@@ -153,6 +153,11 @@ impl GroupTable {
         self.keys.hash(id)
     }
 
+    /// Every group's key's hash, in id order.
+    pub(crate) fn hashes(&self) -> &[u64] {
+        &self.keys.hashes
+    }
+
     /// Group `id`'s states into `out`, a row as [`crate::agg::spans`] lays it out.
     pub fn row(&self, id: usize, out: &mut [u64]) {
         assert!(id < self.len, "group {id} of {}", self.len);

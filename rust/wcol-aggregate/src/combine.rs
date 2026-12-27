@@ -44,7 +44,6 @@ use crate::schema::{group_hash, key_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
 use crate::table::{self, clear, group, Bytes, GroupTable, KeyBatch, TableMemory};
 use crate::{filled, ConfigError, Invalid};
-use core::convert::Infallible;
 use core::mem::take;
 
 mod config;
@@ -455,7 +454,8 @@ impl Forwarding<'_> {
             .map_err(CombineError::Agg)?;
         let router = Router::of(&c.config);
         let n = kept.len().min(c.partition.len());
-        let of = |row| {
+        c.ends.fill(0);
+        for (slot, &row) in c.partition[..n].iter_mut().zip(kept) {
             let k = *rows
                 .refs
                 .get(row as usize)
@@ -464,15 +464,15 @@ impl Forwarding<'_> {
                 .hashes
                 .get(k as usize)
                 .ok_or(CombineError::Internal("a forwarded row without a key"))?;
-            Ok(router.partition(hash, || rows.key(k as usize).expect("keys checked")))
-        };
+            *slot = router.partition(hash, || rows.key(k as usize).expect("keys checked"));
+            c.ends[*slot as usize + 1] += 1;
+        }
         partitions::sort(
+            &c.partition[..n],
             kept[..n].iter().copied(),
-            of,
-            &mut c.partition[..n],
             &mut c.order,
             &mut c.ends,
-        )?;
+        );
         c.stats.flushes += 1;
         c.stats.inserted += n as u64;
         c.stats.rows += n as u64;
@@ -674,18 +674,12 @@ impl Local {
         }
         c.stats.flushes += 1;
         let router = Router::of(&c.config);
-        let of = |id| {
-            Ok::<_, Infallible>(
-                router.partition(table.hash(id as usize), || table.key(id as usize)),
-            )
-        };
-        let Ok(()) = partitions::sort(
-            0..n as u32,
-            of,
-            &mut c.partition[..n],
-            &mut c.order,
-            &mut c.ends,
-        );
+        c.ends.fill(0);
+        for (id, slot) in c.partition[..n].iter_mut().enumerate() {
+            *slot = router.partition(table.hash(id), || table.key(id));
+            c.ends[*slot as usize + 1] += 1;
+        }
+        partitions::sort(&c.partition[..n], 0..n as u32, &mut c.order, &mut c.ends);
         self.drain = Some(Flush::sorted(n, partitions::at(&c.ends, 0), passed));
     }
 

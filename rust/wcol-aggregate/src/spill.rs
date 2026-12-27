@@ -63,7 +63,6 @@
 //! match, key or sketch bytes not framed as a segment's, or a segment that ends partway through
 //! a block) fails the job before any of its groups is used.
 
-use core::convert::Infallible;
 use core::mem::take;
 use core::ops::Range;
 
@@ -525,13 +524,12 @@ fn group_of<'a>(s: &Schema, stored: &'a [u8], out: &'a mut [u8; MAX_FIXED]) -> &
 fn order_by_partition(t: &GroupTable, order: &mut [u32], s: &Schema, target: Target) -> Segments {
     let n = t.len();
     let (ids, places) = order[..2 * n].split_at_mut(n);
-    let hashes = t.hashes();
-    let of = |id| {
-        let id = id as usize;
-        Ok::<_, Infallible>(partition_of(t, s, id, hashes[id], target) as u32)
-    };
     let mut ends = [0; PARTS + 1];
-    let Ok(()) = partitions::sort(0..n as u32, of, places, ids, &mut ends);
+    for (id, (place, &hash)) in places.iter_mut().zip(t.hashes()).enumerate() {
+        let p = partition_of(t, s, id, hash, target);
+        (*place, ends[p + 1]) = (p as u32, ends[p + 1] + 1);
+    }
+    partitions::sort(places, 0..n as u32, ids, &mut ends);
     Segments {
         ends,
         starts: [0; PARTS],

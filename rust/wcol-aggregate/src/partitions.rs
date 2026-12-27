@@ -3,31 +3,24 @@
 
 use core::ops::Range;
 
-/// Put `items` in `order` by partition, those of a partition as they came: a counting sort. `of`
-/// gives an item's, which `partition` holds meanwhile, or fails it. `ends` has a place for each
-/// partition and one more, and gets where each one's run ends.
-pub(crate) fn sort<E>(
-    items: impl Iterator<Item = u32> + Clone,
-    of: impl Fn(u32) -> Result<u32, E>,
-    partition: &mut [u32],
+/// Put `items` in `order` by partition, item `j`'s being `partition[j]`, those of a partition as
+/// they came: a counting sort. Its caller counts as it finds the partitions, as a pass here for
+/// that ran up to 0.2% more instructions of queries that spill: `ends` comes with partition `p`'s
+/// items counted in `ends[p + 1]`, and gets where each one's run ends.
+pub(crate) fn sort(
+    partition: &[u32],
+    items: impl Iterator<Item = u32>,
     order: &mut [u32],
     ends: &mut [u32],
-) -> Result<(), E> {
-    ends.fill(0);
-    for (item, slot) in items.clone().zip(&mut *partition) {
-        let p = of(item)?;
-        *slot = p;
-        ends[p as usize + 1] += 1;
-    }
+) {
     for p in 1..ends.len() {
         ends[p] += ends[p - 1];
     }
     // Where each partition's run starts, until its items are put.
-    for (item, &p) in items.zip(&*partition) {
+    for (&p, item) in partition.iter().zip(items) {
         order[ends[p as usize] as usize] = item;
         ends[p as usize] += 1;
     }
-    Ok(())
 }
 
 /// The partition whose run holds the item at `next` of the order.

@@ -26,6 +26,10 @@ use crate::testutil::{
     SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
 };
 use crate::transport::port_budget::Slots;
+#[cfg(feature = "native")]
+use crate::transport::spill::{
+    decode_run_put_open, decode_run_read_open, HostAnswer, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
+};
 use crate::transport::spill::{RunParts, RUN_PART_BYTES};
 
 #[derive(Clone, Copy)]
@@ -323,6 +327,45 @@ fn a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part() {
         .iter()
         .all(|&(_, _, last, len)| !last && (1..=io).contains(&len)));
     assert_eq!(file.commits, r2.commits);
+}
+
+/// A host whose I/O owns the block it writes from or reads into gets the same output: the block
+/// moves out once an op, holds the part's bytes, and goes back once. A commit has none.
+#[cfg(feature = "native")]
+#[test]
+fn a_spill_ops_block_moves_out_of_the_session_and_back() {
+    let inputs = scans(GROUPS, 4, 12_000);
+    let mut in_place = SpillHost::default();
+    let serve = |s: &mut StreamPoolSession| in_place.serve(s);
+    let (expected, _) =
+        testutil::run_pool_in(RunParts::Any, &program(SPILLED), &inputs, serve).unwrap();
+    let mut runs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut commits = 0;
+    let serve = |s: &mut StreamPoolSession| {
+        let (op, plan) = (s.spill_op(), s.spill_append_bytes().to_vec());
+        if op == SPILL_OP_RUN_COMMIT {
+            assert!(s.spill_run_lend().is_err(), "a commit has no block");
+            commits += 1;
+            return s.complete_spill(HostAnswer::run(true)).unwrap();
+        }
+        let mut block = s.spill_run_lend().unwrap();
+        assert!(s.spill_run_lend().is_err(), "the block is out");
+        if op == SPILL_OP_RUN_PUT {
+            let put = decode_run_put_open(&plan).unwrap();
+            assert_eq!(block.len() as u64, put.byte_length);
+            runs.entry(put.object_key).or_default().extend(&*block);
+        } else {
+            let read = decode_run_read_open(&plan).unwrap();
+            let at = read.offset as usize;
+            block.copy_from_slice(&runs[&read.object_key][at..at + read.length as usize]);
+        }
+        s.spill_run_give_back(block.clone()).unwrap();
+        assert!(s.spill_run_give_back(block).is_err(), "it is back");
+        s.complete_spill(HostAnswer::run(true)).unwrap();
+    };
+    let (got, _) = testutil::run_pool_in(RunParts::Any, &program(SPILLED), &inputs, serve).unwrap();
+    assert!(got == expected && runs == in_place.runs);
+    assert_eq!(commits, in_place.commits);
 }
 
 /// A write that a full part cuts goes on where the part ended, however many parts cut it: the

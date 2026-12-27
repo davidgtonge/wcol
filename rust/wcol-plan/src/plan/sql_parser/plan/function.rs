@@ -2,6 +2,8 @@
 
 use super::case::{coalesce, null_if};
 use super::columns::cast_to;
+use super::filter::collect_filters;
+use super::guard::Rows;
 use super::literal::expr_to_literal;
 use super::pattern::{escaped, regex_options};
 use super::{scaled, Columns, PlanError};
@@ -26,12 +28,8 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
 ) -> Option<Expr<'a>> {
     use Function::*;
     Some(match (function?, args) {
-        // A cast that never fails is its own TRY_CAST.
-        (TryCast, [cast @ Expr::Cast { to, .. }])
-            if !matches!(cast_to(*to), Some(CastTo::Int32 | CastTo::Int64)) =>
-        {
-            cast.clone()
-        }
+        // A cast that never fails, whatever it is of, is its own TRY_CAST.
+        (TryCast, [cast @ Expr::Cast { to, .. }]) if cast_to(*to).is_none() => cast.clone(),
         (Epoch, [time]) => extract("epoch", time),
         (Concat, [_, ..]) => joined("", args),
         // Each text after its separator, but for the first separator.
@@ -102,7 +100,17 @@ impl Columns<'_, '_> {
                 return self.resolve(&value);
             }
             (Coalesce, [values @ .., last]) => {
-                let values = self.each_once(values)?;
+                // Each is read of the rows that those before it are NULL on.
+                let values = self.within(Rows::default(), |cols| {
+                    let mut read = Vec::with_capacity(values.len());
+                    for value in values {
+                        let value = cols.once(value)?;
+                        let given = collect_filters(&Expr::not_null(value.clone()), cols)?;
+                        cols.take(&given);
+                        read.push(value);
+                    }
+                    Ok::<_, PlanError>(read)
+                })?;
                 return self.resolve(&coalesce(&values, last));
             }
             (Mod, [left, right]) => {
@@ -345,7 +353,7 @@ impl Columns<'_, '_> {
             .iter()
             .filter(|arg| !matches!(arg, Expr::Null))
             .collect();
-        let (columns, of) = self.alike(&args)?;
+        let (columns, of) = self.alike(&args, &mut |cols, _, arg| cols.resolve(arg))?;
         let mut values = Vec::with_capacity(columns.len());
         for value in columns {
             if !values.contains(&value) {

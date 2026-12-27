@@ -37,6 +37,7 @@ use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{
     job_sources, plan_next, plan_rows, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage,
 };
+use wcol_plan::plan::output_plan::OutputDestination;
 use wcol_plan::plan::{
     concat_program_from_footers, ExecutionGraph, ExecutionPlan, ExecutionTask, RootOutputKind,
     TableFile, TaskProgram,
@@ -248,6 +249,14 @@ fn export_job(file: &[u8], sql: Option<&str>, nodes: u32, target_file_bytes: u64
     export_plan(file, sql, nodes, target_file_bytes, "", "", None)
 }
 
+/// Where the exports of these tests ask to go.
+fn under_out() -> OutputDestination {
+    OutputDestination::Prefix {
+        bucket: "output".into(),
+        prefix: "out/".into(),
+    }
+}
+
 /// An export's graph, with `output` (`,"name":value...`) added to its output and `hints` to
 /// its body, planned with the host's `min_bytes_per_node`.
 fn export_plan(
@@ -269,12 +278,11 @@ fn export_plan(
         min_bytes_per_node,
         ..request(&body, &[file], nodes, BATCH_ROWS).unwrap()
     };
-    let Ok(JobPlan::Parquet(Stage::Last, ParquetGraph { exec, prefix, .. })) =
-        plan_next(&request, &[])
+    let Ok(JobPlan::Parquet(Stage::Last, ParquetGraph { exec, to, .. })) = plan_next(&request, &[])
     else {
         panic!("expected a parquet plan");
     };
-    assert_eq!(prefix, "out/");
+    assert_eq!(to, under_out());
     exec
 }
 
@@ -2039,12 +2047,11 @@ fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>)
     );
     let body = for_native(&body);
     let request = late_request(file, &body, 4);
-    let Ok(JobPlan::Parquet(Stage::Step, ParquetGraph { exec, prefix, .. })) =
-        plan_next(&request, &[])
+    let Ok(JobPlan::Parquet(Stage::Step, ParquetGraph { exec, to, .. })) = plan_next(&request, &[])
     else {
         panic!("{sql}: not exported late");
     };
-    assert_eq!(prefix, "out/");
+    assert_eq!(to, under_out());
     let picked = native(file, &exec, order).remove(0);
     let Ok(JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. })) =
         plan_next(&request, &[&picked])

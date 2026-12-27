@@ -112,11 +112,7 @@ fn pad_partials(programs: &mut [NodeProgram], aggregates: &[AggExpr]) -> WcolRes
     for NodeProgram { program, .. } in programs {
         let null = Computed {
             id: program.catalog.len() as u32,
-            expr: ColumnExpr::Case {
-                branches: Vec::new(),
-                otherwise: None,
-                of: Type::Int,
-            },
+            expr: ColumnExpr::null(Type::Int),
         };
         let ScanOutput::Combine(combines) = &mut program.output else {
             return Err("a hash graph's scans combine".into());

@@ -80,7 +80,7 @@ fn every_width_round_trips_in_any_slice_size() {
     for width in 0..=32u8 {
         let want = values(usize::from(width), 1000, &mut rng);
         let input = encode(&want, usize::from(width), &mut rng);
-        for slice in [1, 3, 7, 8, 9, 64, 1000] {
+        for slice in [1, 3, 7, 8, 9, 29, 64, 1000] {
             assert_eq!(
                 decode_in(&input, width, 1000, slice),
                 Ok(want.clone()),

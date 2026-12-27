@@ -52,14 +52,16 @@ pub(crate) fn after(r: &Reducer, before: Before) {
         Phase::Failed(_) => return,
         Phase::Receiving(_) => {
             assert!(unsent, "{over}");
-            spill::check_parts(&c.spills, spill::of_streams(c));
+            let streams = spill::of_streams(&c.setup.config.schema, &c.spills);
+            spill::check_parts(&c.spills, streams);
         }
         Phase::Spilling { spill, then, .. } => {
             let parts = Parts::Written(spill.target);
             spill::check_parts(&c.spills, parts);
             if let Then::Receive { .. } = then {
                 assert!(unsent, "{over}");
-                assert!(parts == spill::of_streams(c), "not the streams' partitions");
+                let streams = spill::of_streams(&c.setup.config.schema, &c.spills);
+                assert!(parts == streams, "not the streams' partitions");
             }
             if let Some((_, granted)) = before.kept.filter(|&(run, _)| run == spill.run.id) {
                 assert_eq!(c.spills.blocks.granted, granted, "room for blocks counted");

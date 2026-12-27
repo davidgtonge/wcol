@@ -13,6 +13,7 @@ pub mod dictionary_frame;
 pub mod error;
 pub mod float_key;
 pub mod mask;
+pub mod number;
 mod projection;
 pub mod wcs;
 pub mod wcs_frame;

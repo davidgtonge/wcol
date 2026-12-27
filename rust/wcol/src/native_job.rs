@@ -193,6 +193,19 @@ pub struct JobRun {
     pub graphs: Vec<GraphRun>,
 }
 
+impl JobRun {
+    /// Memory that holds the answer, whole: its rows as each graph's root wrote them, and their
+    /// JSON. It is the caller's, in no reservation.
+    pub fn answer_bytes(&self) -> u64 {
+        let sinks = self.graphs.iter().flat_map(|graph| &graph.run.sinks);
+        let rows = sinks.map(|sink| match &sink.out {
+            Out::Rows(rows) => rows.capacity(),
+            Out::Table(_) => 0,
+        });
+        (rows.sum::<usize>() + self.json.capacity()) as u64
+    }
+}
+
 /// A table of a native job: its name, how many files it has, and its columns read as other
 /// types. A job's files are listed table by table, in the tables' order.
 pub struct NativeTable<'a> {

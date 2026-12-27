@@ -1,5 +1,8 @@
 //! A CSV column's values from its fields' bytes: numbers, dates and times straight into
 //! columns at their physical width, text where it lies.
+//!
+//! Its grammar is not a cast's ([`wcol_data::number`]): `007` and `+7`, numbers to a cast, make a
+//! column text here, so it reads numbers by itself.
 
 use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::date::{days_from_text, digits};
@@ -356,6 +359,27 @@ mod tests {
         ] {
             assert_eq!((a.with(b), b.with(a)), (both, both));
         }
+    }
+
+    #[test]
+    fn a_number_is_what_a_cast_of_its_text_is() {
+        use wcol_data::number;
+        let texts = "0 -0 7 -7 12 1.5 -2.5 .5 1. 1e3 1E-3 -1.25e+2 0.1 0.30000000000000004 \
+                     123456789012345678 9223372036854775807 -9223372036854775808 \
+                     9223372036854775808 9007199254740993 1.7976931348623157e308 5e-324 1e400 \
+                     2.2250738585072011e-308 inf -inf Infinity";
+        let mut integers = 0;
+        for text in texts.split_ascii_whitespace().map(str::as_bytes) {
+            let read = float(text).map(f64::to_bits);
+            assert!(read.is_some(), "{text:?}");
+            assert_eq!(read, number::double(text).map(f64::to_bits), "{text:?}");
+            if let Some(read) = integer(text) {
+                assert_eq!(Some(read), number::integer(text), "{text:?}");
+                integers += 1;
+            }
+        }
+        assert_eq!(integers, 9);
+        assert!(float(b"nan").is_some_and(f64::is_nan) && number::double(b"nan").is_some());
     }
 
     #[test]

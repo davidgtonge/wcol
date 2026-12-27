@@ -140,20 +140,21 @@ impl Columns<'_, '_> {
         right: &Expr<'_>,
         resolve: impl Fn(&mut Self, &Expr<'_>) -> Result<u32, PlanError>,
     ) -> Result<Scaled<[u32; 2], [Option<u8>; 2]>, PlanError> {
-        let (ids, scales) = self.beside(&[left, right], resolve)?;
+        let (ids, scales) =
+            self.beside(&[left, right], &mut |cols, _, expr| resolve(cols, expr))?;
         let scales = scales.map(|scales| [scales[0], scales[1]]);
         Ok(([ids[0], ids[1]], scales))
     }
 
-    /// [`Self::pair`] of any number of values.
+    /// [`Self::pair`] of any number of values, each resolved with which it is of them.
     pub(super) fn beside(
         &mut self,
         exprs: &[&Expr<'_>],
-        resolve: impl Fn(&mut Self, &Expr<'_>) -> Result<u32, PlanError>,
+        resolve: &mut dyn FnMut(&mut Self, usize, &Expr<'_>) -> Result<u32, PlanError>,
     ) -> Result<Scaled<Vec<u32>, Vec<Option<u8>>>, PlanError> {
         // A literal is a column of what it is beside, so it is resolved last.
         let mut ids = Vec::with_capacity(exprs.len());
-        for expr in exprs {
+        for (nth, expr) in exprs.iter().enumerate() {
             ids.push(match (literal(expr), expr) {
                 (Some(_), _) => None,
                 // A subquery's SUM past 64 bits: the double nearest it.
@@ -163,19 +164,19 @@ impl Columns<'_, '_> {
                     let value = number.double().ok_or(PAST)?;
                     Some(self.add(ColumnExpr::Constant(Value::Float(value.to_bits())))?)
                 }
-                (None, _) => Some(resolve(self, expr)?),
+                (None, _) => Some(resolve(self, nth, expr)?),
             });
         }
         let decimal = ids.iter().flatten().any(|&id| self.scale(id).is_some());
         let (mut columns, mut scales) = (Vec::new(), Vec::new());
-        for (expr, id) in exprs.iter().zip(ids) {
+        for (nth, (expr, id)) in exprs.iter().zip(ids).enumerate() {
             let (id, scale) = match (id, literal(expr)) {
                 (None, Some((value, scale))) if decimal => (
                     self.add(ColumnExpr::Constant(Value::Int(value)))?,
                     Some(scale),
                 ),
                 (id, _) => {
-                    let id = id.map_or_else(|| resolve(self, expr), Ok)?;
+                    let id = id.map_or_else(|| resolve(self, nth, expr), Ok)?;
                     let integer = (self.ty(id) == Some(Type::Int)).then_some(0);
                     (id, self.scale(id).or(integer))
                 }
@@ -278,8 +279,12 @@ impl Columns<'_, '_> {
 
     /// `exprs` as columns of one type, as DuckDB casts a `CASE`'s values, and that type: DECIMALs
     /// among them in the smallest of their units, or floats beside one.
-    pub(super) fn alike(&mut self, exprs: &[&Expr<'_>]) -> Result<(Vec<u32>, Type), PlanError> {
-        let (mut ids, scales) = self.beside(exprs, Self::resolve)?;
+    pub(super) fn alike(
+        &mut self,
+        exprs: &[&Expr<'_>],
+        resolve: &mut dyn FnMut(&mut Self, usize, &Expr<'_>) -> Result<u32, PlanError>,
+    ) -> Result<(Vec<u32>, Type), PlanError> {
+        let (mut ids, scales) = self.beside(exprs, resolve)?;
         let Some(scales) = scales else {
             let of = self.common_type(&ids)?;
             for id in &mut ids {
@@ -407,7 +412,7 @@ impl Groups {
             match (cols.kind(id), cols.print(id), cols.ty(id)) {
                 (_, Print::Decimal { scale }, _) => Ok(Held::Decimal(scale)),
                 (Some(ColumnKind::Text), Print::Plain, _) => Err(PlanError::Unsupported(
-                    "text in an expression over aggregates",
+                    "text in an expression over aggregates, but under TRY_CAST",
                 )),
                 (_, Print::Plain, Some(Type::Float)) => Ok(Held::Float),
                 (_, Print::Plain, _) => Ok(Held::Int),

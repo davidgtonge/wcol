@@ -1,5 +1,5 @@
 use super::*;
-use crate::program::compute::{ArithOp, DateField, MathFn, Ticks};
+use crate::program::compute::{ArithOp, CastTo, DateField, MathFn, Ticks};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::ErrorClass;
 use wcol_data::{utf8_span, DictEntries, Entry, OwnedWcolBatch};
@@ -556,28 +556,35 @@ fn an_expression_tells_dictionaries_of_one_column_number_apart() {
         computed(3, ColumnExpr::CharLength { text: 0 }),
         computed(4, ColumnExpr::Fingerprint { text: 0 }),
         computed(5, case),
+        computed(
+            6,
+            ColumnExpr::Cast {
+                column: 0,
+                to: CastTo::TryInt64,
+            },
+        ),
     ];
     let open = || Computing::open(&exprs, &catalog, |id| id == 0, limits(3)).unwrap();
     let rows = |computing: &mut Computing, batch: &WcolBatch<'_>| {
         computing.fill(batch, None).unwrap();
         let lent = computing.with(batch, |lent| {
-            let [_, upper, bytes, length, print, case] = lent.columns else {
+            let [_, upper, bytes, length, print, case, number] = lent.columns else {
                 panic!("{} columns", lent.columns.len());
             };
             Ok((
                 [strings(upper), strings(case)],
-                [ints(bytes), ints(length), ints(print)],
+                [ints(bytes), ints(length), ints(print), ints(number)],
             ))
         });
         lent.unwrap()
     };
     let mut kept = open();
     for (scope, column, words, upper) in [
-        (1, 0, ["one", "three"], ["ONE", "THREE"]),
-        (2, 0, ["three", "one"], ["THREE", "ONE"]),
+        (1, 0, ["one", "3"], ["ONE", "3"]),
+        (2, 0, ["3", "one"], ["3", "ONE"]),
         (3, 7, ["four", "z\u{e9}ro"], ["FOUR", "Z\u{c9}RO"]),
-        (4, 7, ["one", "three"], ["ONE", "THREE"]),
-        (1, 0, ["one", "three"], ["ONE", "THREE"]),
+        (4, 7, ["one", "3"], ["ONE", "3"]),
+        (1, 0, ["one", "3"], ["ONE", "3"]),
     ] {
         let mut batch = OwnedWcolBatch::empty();
         let dictionary = DictEntries::byte_arrays(&words);
@@ -590,6 +597,9 @@ fn an_expression_tells_dictionaries_of_one_column_number_apart() {
         assert_eq!(got, rows(&mut open(), &batch), "scope {scope}");
         let expected = [Some(upper[1].to_string()), Some(upper[0].to_string()), None];
         assert_eq!(got.0[0], expected, "scope {scope}");
+        let number = |word: &str| word.parse().ok();
+        let numbers = [number(words[1]), number(words[0]), None];
+        assert_eq!(got.1[3], numbers, "scope {scope}");
     }
 }
 

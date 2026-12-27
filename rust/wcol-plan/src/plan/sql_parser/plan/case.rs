@@ -1,6 +1,7 @@
 //! What a `CASE` gives: values of one type, each cast to it as DuckDB casts them.
 
 use super::filter::collect_filters;
+use super::guard::Rows;
 use super::literal::expr_to_literal;
 use super::{Columns, PlanError};
 use crate::plan::sql_parser::Expr;
@@ -18,24 +19,40 @@ impl Columns<'_, '_> {
         branches: &[(Expr<'_>, Expr<'_>)],
         otherwise: Option<&Expr<'_>>,
     ) -> Result<ColumnExpr, PlanError> {
-        let mut whens = Vec::with_capacity(branches.len());
-        for (when, _) in branches {
-            whens.push(collect_filters(when, self)?);
-        }
+        // Each condition is read of the rows no branch before it took.
+        let whens = self.within(Rows::default(), |cols| {
+            let mut whens = Vec::with_capacity(branches.len());
+            for (when, _) in branches {
+                let when = collect_filters(when, cols)?;
+                cols.take(&when);
+                whens.push(when);
+            }
+            Ok::<_, PlanError>(whens)
+        })?;
         let given = |value: &&Expr<'_>| !matches!(value, Expr::Null);
         let thens = branches.iter().map(|(_, then)| then);
-        let values: Vec<_> = thens.chain(otherwise).filter(given).collect();
-        let (values, of) = self.alike(&values)?;
+        let (places, values): (Vec<_>, Vec<_>) = (thens.chain(otherwise).enumerate())
+            .filter(|(_, value)| given(value))
+            .unzip();
+        // And each value of those its branch takes. A literal, which casts nothing, may be resolved
+        // out of turn.
+        let mut before = 0;
+        let (values, of) = self.within(Rows::default(), |cols| {
+            cols.alike(&values, &mut |cols, nth, value| {
+                for when in whens.iter().take(places[nth]).skip(before) {
+                    cols.take(when);
+                    before += 1;
+                }
+                let own = whens.get(places[nth]).cloned().unwrap_or_default();
+                cols.within(Rows::kept(own), |cols| cols.resolve(value))
+            })
+        })?;
         let mut values = values.into_iter();
         let mut resolved = Vec::with_capacity(branches.len());
         for (when, (_, then)) in whens.into_iter().zip(branches) {
             let then = match given(&then).then(|| values.next()).flatten() {
                 Some(value) => value,
-                None => self.add(ColumnExpr::Case {
-                    branches: Vec::new(),
-                    otherwise: None,
-                    of,
-                })?,
+                None => self.add(ColumnExpr::null(of))?,
             };
             resolved.push(Branch { when, then });
         }

@@ -170,6 +170,24 @@ fn a_scan_holds_the_columns_it_computes_within_its_floor() {
     }
 }
 
+/// So are the numbers it reads from a dictionary's texts, a column for each type and each way to
+/// fail: twelve columns' rows are more than the floor has to spare.
+#[test]
+fn a_scan_holds_the_numbers_it_reads_from_text_within_its_floor() {
+    let mut casts = Vec::new();
+    for text in ["HitColor", "FlashMinor2"] {
+        for ty in ["INTEGER", "BIGINT", "DOUBLE"] {
+            casts.push(format!("MAX(CAST({text} AS {ty}))"));
+            casts.push(format!("MAX(TRY_CAST({text} AS {ty}))"));
+        }
+    }
+    let numbers = "HitColor <> 'g' AND FlashMinor2 = '700'";
+    let sql = format!("SELECT {} FROM hits WHERE {numbers}", casts.join(", "));
+    if let Err(why) = run(&sql, 1, Executor::Single(Order::Tiers)) {
+        panic!("{why}");
+    }
+}
+
 /// A join holds an input slot's rows within its floor, however small the batches they come in:
 /// a slot of small batches holds many.
 #[test]

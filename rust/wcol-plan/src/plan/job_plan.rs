@@ -35,6 +35,7 @@ use crate::plan::job::{
 };
 use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
+use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{
     CrossSlot, FixedReducers, GroupBytes, PhysicalPlannerConfig, Sink, Tables, WcolPhysicalPlan,
     NATIVE_FETCH_DEPTH, NATIVE_READS_AHEAD,
@@ -93,14 +94,13 @@ pub struct JsonGraph {
     pub group_bytes: GroupBytes,
 }
 
-/// Parquet objects under `prefix`, from the job's last graph: with no edges every task writes
+/// Parquet objects `to` where they go, from the job's last graph: with no edges every task writes
 /// one object, otherwise the root writes the only one. A late read's pick, a step, carries the
 /// export's output plan.
 pub struct ParquetGraph {
     pub exec: ExecutionPlan,
     pub columns: Vec<ResultColumn>,
-    pub bucket: String,
-    pub prefix: String,
+    pub to: OutputDestination,
     pub group_bytes: GroupBytes,
 }
 

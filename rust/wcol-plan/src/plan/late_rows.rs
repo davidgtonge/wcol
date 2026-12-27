@@ -141,7 +141,8 @@ pub(crate) fn fits_row_ids<'a>(mut footers: impl Iterator<Item = &'a Plan>) -> b
     })
 }
 
-/// Uncompressed bytes of `columns` in each row group of `footer` that `keep` accepts.
+/// The weight ([`wcol_parquet::footer::Chunk::weight`]) of `columns` in each row group of `footer`
+/// that `keep` accepts.
 fn group_bytes<'a>(
     footer: &'a Plan,
     columns: &'a [u32],
@@ -153,7 +154,7 @@ fn group_bytes<'a>(
         .iter()
         .filter(|chunk| columns.contains(&chunk.leaf) && keep(chunk.row_group))
     {
-        *groups.entry(chunk.row_group).or_default() += chunk.pages.uncompressed;
+        *groups.entry(chunk.row_group).or_default() += chunk.pages.weight();
     }
     groups.into_values()
 }

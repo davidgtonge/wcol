@@ -191,13 +191,13 @@ impl<'a> TableFiles<'a> {
         }
     }
 
-    /// The bytes of the columns `read`, once decompressed: of a CSV file, by their share of its
-    /// columns.
+    /// About the bytes of the columns `read`, once decompressed: of a CSV file, by their share of
+    /// its columns.
     pub fn uncompressed_bytes(&self, read: impl Fn(u32) -> bool) -> u64 {
         match self {
             Self::Parquet(objects) => (objects.iter().flat_map(|(_, footer)| &footer.chunks))
                 .filter(|chunk| read(chunk.leaf))
-                .fold(0, |sum, chunk| sum.saturating_add(chunk.pages.uncompressed)),
+                .fold(0, |sum, chunk| sum.saturating_add(chunk.pages.weight())),
             #[cfg(feature = "csv")]
             Self::Csv(csv) => {
                 let columns = csv.leaves.len().max(1) as u64;

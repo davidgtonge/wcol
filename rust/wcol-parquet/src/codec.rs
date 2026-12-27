@@ -202,13 +202,17 @@ impl Decompressor {
         }
     }
 
-    /// Check the page is whole: every byte of it written and, for gzip, its trailer read; for
-    /// ZSTD, its last frame ended, having filled it.
+    /// Check the page is whole: every byte of it written and, for gzip, its last member's trailer
+    /// read; for ZSTD, its last frame ended.
     pub fn finish(&mut self, out: &[u8]) -> Result<(), Malformed> {
         let whole = match std::mem::take(&mut self.stage) {
             Stage::Idle => unreachable!("a page is started before it is finished"),
             Stage::Copy | Stage::Snappy(Snappy::Tag) => self.written == out.len(),
             Stage::Snappy(_) => false,
+            #[cfg(feature = "gzip")]
+            Stage::Gzip(gzip::Stage::End) if self.written != out.len() => {
+                return Err(Malformed::PageSize)
+            }
             #[cfg(feature = "gzip")]
             Stage::Gzip(stage) => stage == gzip::Stage::End,
             #[cfg(feature = "zstd")]

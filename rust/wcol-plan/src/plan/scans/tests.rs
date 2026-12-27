@@ -4,6 +4,7 @@ use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
     PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, Writers,
 };
+use std::num::NonZeroU64;
 use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_data::error::ErrorClass;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
@@ -24,7 +25,7 @@ fn sample_meta() -> ParquetMetadataCatalog {
         rows: 10,
         dictionary_in_span: column == 1,
         codec: 1,
-        uncompressed: 64,
+        uncompressed: NonZeroU64::new(64),
         encodings: None,
         dictionary_bytes: None,
         int_range: None,
@@ -138,7 +139,7 @@ fn scan_of(source: u16, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Sca
         codec: 1,
         length: 10,
         dict_encoded: false,
-        uncompressed: 10,
+        uncompressed: NonZeroU64::new(10),
         encodings: None,
         dictionary_bytes: None,
         int_range: None,
@@ -480,7 +481,7 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
         codec: 1,
         length: 64,
         dict_encoded: false,
-        uncompressed: 64,
+        uncompressed: NonZeroU64::new(64),
         encodings: None,
         dictionary_bytes: None,
         int_range: None,
@@ -529,7 +530,7 @@ fn bounded_objects() -> Vec<ParquetObject> {
         rows: 10,
         dictionary_in_span: false,
         codec: 1,
-        uncompressed: 64,
+        uncompressed: NonZeroU64::new(64),
         encodings: None,
         dictionary_bytes: None,
         int_range,

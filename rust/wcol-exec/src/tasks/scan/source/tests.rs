@@ -112,7 +112,7 @@ fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
         let chunk = footer::Chunk {
             start: 4,
             len: 10,
-            uncompressed: 10,
+            uncompressed: std::num::NonZeroU64::new(10),
             dictionary: None,
             codec: Codec::Uncompressed.code(),
             encodings: Some(Encoding::Dictionary.codes()),
@@ -172,7 +172,7 @@ fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
         codec: 0,
         length: 0,
         dict_encoded: false,
-        uncompressed: 0,
+        uncompressed: None,
         encodings: None,
         dictionary_bytes: None,
         int_range,

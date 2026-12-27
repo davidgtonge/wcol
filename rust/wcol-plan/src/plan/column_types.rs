@@ -72,7 +72,8 @@ fn unread(leaf: &Leaf, fits: impl FnOnce() -> bool) -> Option<Unread> {
         _ => (0, 0),
     };
     match leaf.logical {
-        Logical::None => None,
+        // NULLs alone are read as their physical type's, as DuckDB does.
+        Logical::None | Logical::Null => None,
         Logical::String | Logical::Enum | Logical::Json if physical == PhysicalType::ByteArray => {
             None
         }

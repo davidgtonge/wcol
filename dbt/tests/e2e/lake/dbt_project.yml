@@ -1,0 +1,4 @@
+name: lake
+profile: wcol_shop
+models:
+  +materialized: table

@@ -25,7 +25,7 @@ def open_session(credentials: WcolCredentials) -> Session:
         # Not where dbt was started, which `--project-dir` lets be anywhere.
         project = Path(get_flags().PROJECT_DIR)
         folder = open_folder((project / Path(credentials.path).expanduser()).resolve())
-        return Session(LocalEngine(folder), folder, credentials.prefix)
+        return Session(LocalEngine(folder, credentials.sources_in_s3), folder, credentials.prefix)
 
     from dbt.adapters.wcol.client import Bucket, Coordinator
     from dbt.adapters.wcol.cloudflare import CloudflareEngine

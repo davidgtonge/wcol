@@ -145,8 +145,8 @@ def test_a_cancelled_engine_starts_no_more_queries(root):
     [
         (Files("lake", ("a.parquet",)), "in the bucket lake"),
         (Iceberg("main", "db", "t"), "does not read"),
-        (Files("output", ("raw/orders.csv", "s3://lake/orders.parquet")), "only files of this machine"),
-        (Files("output", ("HTTPS://example.com/orders.parquet?signature=x",)), "at a URL, and [^=]*$"),
+        (Files("output", ("raw/orders.csv", "s3://lake/orders.parquet")), "`sources_in_s3: true`"),
+        (Files("output", ("HTTPS://example.com/orders.parquet?signature=x",)), "not on this machine[^=]*$"),
         (Files("output", ("raw/*.csv",)), r"raw[/\\]\*\.csv"),
         (Files("output", ("raw/orders.csv",), (("id", "TIME"),)), "types.id must be"),
     ],
@@ -154,6 +154,13 @@ def test_a_cancelled_engine_starts_no_more_queries(root):
 def test_a_source_that_is_not_here_is_told_of(root, source, message):
     with pytest.raises(WcolError, match=message):
         session(root).query(select(source=source))
+
+
+def test_a_url_is_no_source_in_s3(root):
+    folder = Folder(root)
+    source = Files("output", ("https://example.com/orders.parquet?signature=x",))
+    with pytest.raises(WcolError, match="a file at a URL is not read[^=]*$"):
+        Session(LocalEngine(folder, sources_in_s3=True), folder, "dbt").query(select(source=source))
 
 
 def test_a_failure_has_its_class(root):

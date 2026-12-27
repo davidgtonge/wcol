@@ -186,7 +186,9 @@ impl CsvScan {
             return Ok(next);
         }
         match self.windows.front().map(|front| &front.bytes) {
-            None if more(self.claims.as_ref()) == More::Claiming => return Ok(Next::Claiming),
+            None if matches!(more(self.claims.as_ref()), More::Claiming(_)) => {
+                return Ok(Next::Claiming)
+            }
             None => return Ok(Next::Done),
             Some(Bytes::Landed(Landed { spent: false, .. })) => {}
             // Spent, it waits for the next, which its last row goes on in.
@@ -251,7 +253,7 @@ impl CsvScan {
         });
         let Some((split, start)) = next else {
             let claims = self.claims.as_mut()?;
-            return (more(Some(claims)) == More::Claimable).then(|| claims.ask());
+            return (claims.more == More::Claimable).then(|| claims.ask());
         };
         let end = self.splits[split].end;
         let len = (end - start).min(WINDOW_BYTES as u64);

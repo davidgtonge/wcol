@@ -12,27 +12,22 @@ use crate::program::types::{ClaimUnit, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 pub(super) struct Claims {
     /// Each unit's row groups, by footer index.
     units: HashMap<u32, Vec<usize>>,
-    asking: Option<u32>,
+    pub(super) more: More,
     next_ticket: u32,
-    /// The coordinator said no unit is left.
-    ended: bool,
 }
 
 /// What may come besides the row groups at hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum More {
+    /// The scan claims nothing, or the coordinator said no unit is left.
     Nothing,
     Claimable,
-    Claiming,
+    /// The claim of this ticket is unanswered.
+    Claiming(u32),
 }
 
 pub(super) fn more(claims: Option<&Claims>) -> More {
-    match claims {
-        None => More::Nothing,
-        Some(claims) if claims.asking.is_some() => More::Claiming,
-        Some(claims) if claims.ended => More::Nothing,
-        Some(_) => More::Claimable,
-    }
+    claims.map_or(More::Nothing, |claims| claims.more)
 }
 
 impl Claims {
@@ -64,9 +59,8 @@ impl Claims {
             .collect::<WcolResult<_>>()?;
         Ok(Self {
             units,
-            asking: None,
+            more: More::Claimable,
             next_ticket: CLAIM_TICKETS.start,
-            ended: false,
         })
     }
 
@@ -78,7 +72,7 @@ impl Claims {
         } else {
             ticket + 1
         };
-        self.asking = Some(ticket);
+        self.more = More::Claiming(ticket);
         Next::Read {
             ticket,
             source: CLAIM_SOURCE,
@@ -90,17 +84,17 @@ impl Claims {
     /// The host's answer to claim `ticket`: a unit's row groups, by footer index, or none when
     /// no unit is left.
     pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<Vec<usize>> {
-        if self.asking != Some(ticket) {
+        if self.more != More::Claiming(ticket) {
             return Err(format!("unknown claim ticket {ticket}").into());
         }
-        self.asking = None;
+        self.more = More::Claimable;
         let id = u32::from_le_bytes(
             bytes
                 .try_into()
                 .map_err(|_| format!("a unit answer is 4 bytes, got {}", bytes.len()))?,
         );
         if id == NO_UNIT {
-            self.ended = true;
+            self.more = More::Nothing;
             self.units.clear();
             return Ok(Vec::new());
         }

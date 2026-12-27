@@ -118,7 +118,8 @@ pub(super) enum Submitted {
     Done(Completion),
 }
 
-/// A task before its session opens: its program, its ports, and the ends of its edges, which exist before it does (`edge.rs`).
+/// A task before its session opens: its program, its ports, and the ends of its edges, which
+/// exist before it does (`edge.rs`).
 pub(super) struct Unopened<W> {
     pub(super) id: u32,
     pub(super) program: Vec<u8>,
@@ -262,6 +263,9 @@ impl<W: Write> Task<W> {
 
     /// Run while the task makes progress: whether it finished, every output taken and every
     /// stream's end sent ([`Self::check_done`]).
+    // On its own: in the executor's loop it shares a frame with every place a task is moved through,
+    // past the reach of short loads, and Q13 takes 0.3% more instructions.
+    #[inline(never)]
     pub(super) fn run_until_blocked(
         &mut self,
         at: usize,
@@ -479,9 +483,9 @@ impl<W: Write> Task<W> {
     /// An error, a bug, if the task, whose session has finished, is not: its end would free what a
     /// spill op uses, or leave a consumer waiting. A session finishes only once it has nothing out
     /// and all it sends is in its ports, which the same round then moves. [`Sizes::run_parts`] is
-    /// part of why: each write is a whole part, so it is done only when its put is. Given equal parts, a
-    /// write is done with its bytes still held for a later put: show this again before that. Reads
-    /// are the exception: some may be out, and land late ([`Self::end`]).
+    /// part of why: each write is a whole part, so it is done only when its put is. Given equal
+    /// parts, a write is done with its bytes still held for a later put: show this again before
+    /// that. Reads are the exception: some may be out, and land late ([`Self::end`]).
     fn check_done(&self) -> Result<(), NativeError> {
         let sunk = self.sink.is_none() || self.session.output_done(0) == 1;
         let sent = self.outs.iter().all(|out| out.stream == Stream::Ended);

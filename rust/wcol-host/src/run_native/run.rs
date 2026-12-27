@@ -2,7 +2,8 @@
 //! session: one record of where it is ([`Life`]), and the pure transitions every executor
 //! makes, so the invariants hold whatever synchronises them.
 //!
-//! - A task is never queued twice: only `wake` on one parked and blocked enqueues it.
+//! - A task is never queued twice: only `wake` on one parked and blocked enqueues it, and
+//!   `try_again` on one that waits its turn to open.
 //! - A wakeup is never lost: a wake while it runs is kept as `woken`, and its pass's end then
 //!   runs it again: it does not park.
 //! - A finished task never runs again: nothing leaves `Ending` but its end.
@@ -10,16 +11,16 @@
 //! Each state, and what each event makes of it. Any pair left empty is a scheduler bug, a
 //! [`BadTransition`] that fails the run and leaves the state as it was:
 //!
-//! | state             | `wake` | `start`   | `passed`, blocked | `passed`, finished | `failed` | `ended` |
-//! |-------------------|--------|-----------|-------------------|--------------------|----------|---------|
-//! | `Unopened`, queued | stays | `Running` |                   |                    |          |         |
-//! | `Unopened`, waiting its turn | stays | |                    |                    |          |         |
-//! | `Parked`, queued  | stays  | `Running` |                   |                    |          |         |
-//! | `Parked`, blocked | queued |           |                   |                    |          |         |
-//! | `Running`         | woken  |           | `Parked`, blocked | `Ending`           | put back |         |
-//! | `Running`, woken  | stays  |           | `Running`, again  | `Ending`           | put back |         |
-//! | `Ending`          | stays  |           |                   |                    |          | `Ended` |
-//! | `Ended`           | stays  |           |                   |                    |          |         |
+//! | state              | `wake` | `start`   | `passed`, blocked | `passed`, finished | `failed` | `ended` | `turned_away` | `try_again` |
+//! |--------------------|--------|-----------|-------------------|--------------------|----------|---------|---------------|-------------|
+//! | `Unopened`, queued | stays  | `Running` |                   |                    |          |         | waits         | stays       |
+//! | `Unopened`, waits  | stays  |           |                   |                    |          |         |               | queued      |
+//! | `Parked`, queued   | stays  | `Running` |                   |                    |          |         |               | stays       |
+//! | `Parked`, blocked  | queued |           |                   |                    |          |         |               | stays       |
+//! | `Running`          | woken  |           | `Parked`, blocked | `Ending`           | put back |         |               | stays       |
+//! | `Running`, woken   | stays  |           | `Running`, again  | `Ending`           | put back |         |               | stays       |
+//! | `Ending`           | stays  |           |                   |                    |          | `Ended` |               | stays       |
+//! | `Ended`            | stays  |           |                   |                    |          |         |               | stays       |
 //!
 //! There is no failed state, as a failed task ends the whole run: one that fails to open or to
 //! run is put back as it was taken, `Unopened` or `Parked`, and kept until the run has stopped,
@@ -34,8 +35,9 @@ pub enum Life<U, T, E> {
     /// its turn to open. Its session opens where it first runs.
     Unopened { task: U, queued: bool },
     /// Unfinished, and no thread runs it: blocked, or, `queued`, on the ready queue once.
-    /// `queued`, here and above, repeats what the queue holds, as asking the queue took up to 0.17% more
-    /// instructions on one thread: only [`Table`](super::table::Table) changes them, together.
+    /// `queued`, here and above, repeats what the queue holds, as asking the queue took up to
+    /// 0.17% more instructions on one thread: only [`Table`](super::table::Table) changes them,
+    /// together.
     Parked { task: T, queued: bool },
     /// A worker holds it. `woken` since its pass began, it runs again before it parks.
     Running { woken: bool },

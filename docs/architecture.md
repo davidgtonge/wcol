@@ -21,7 +21,7 @@ The node Wasm has no planner, so it stays small. The coordinator Wasm runs every
 3. `wcol-plan` parses the SQL and builds a logical plan, then a physical plan: which columns each scan reads, which row groups each statistics check can skip, the requests that fetch them, and the shape that runs after the scans. Every task carries a compiled task program.
 4. The plan is a footer answer, or scans and one of six shapes (`Shape`) after them. The graph is built by matching on it:
    - **Metadata only.** `COUNT(*)`, or `MIN`/`MAX` of an integer column whose every chunk has statistics: answered from the footer. Nothing is scanned.
-   - **Gather.** Scans aggregate their share, and the coordinator merges what they send. This is used when the group state fits in one place.
+   - **Gather.** Scans aggregate their share, and the coordinator merges what they send. This is used for up to 64 MiB of estimated group state on Workers and 8 MiB on the native host, where partitioning rows costs no network, and whenever one reducer's table holds the most groups there can be.
    - **Hash.** Scans partition their partial aggregates by key hash, and send each partition to its reducer. Reducers merge, and the coordinator's finalizer reads their outputs. The planner chooses a power-of-two reducer count from its estimate of group state.
    - **Rows.** Scans send their rows to one root, which sorts, limits and projects them. Under a sorted `LIMIT` each scan sends only its first rows.
    - **Hash windows.** Scans send each row by a hash of the columns all the query's windows partition by, to one of several window tasks, and one root sorts and limits what they compute. Rows written as Parquet in no order go to several roots, a file each. Native only.

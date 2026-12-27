@@ -91,6 +91,12 @@ pub struct HashAggregateConfig {
     /// graph in, when it opens the graph (`docs/native-host.md` section 6). The counts of tasks
     /// go by [`Self::table_bytes`].
     pub spill_target: SpillTarget,
+    /// The most that an aggregate's groups may take, as the footers estimate them, for the plan to
+    /// gather them: each scan aggregates its own rows, and one task merges what they send. Not a
+    /// window's rows, which are gathered up to [`GATHER_GROUP_BYTES`] on every host. As a group is
+    /// charged [`ESTIMATED_GROUP_BYTES`] whatever its key, it is a number of groups: some 175,000
+    /// on Workers and 22,000 on the native host.
+    pub gather_bytes: u64,
     /// The most reducers the planner picks on its own, in all, for an aggregate whose scans
     /// combine it in several families; it refuses the plan instead of going past this. An
     /// explicit `reducers` is bounded only by the stream limit. At least 1.
@@ -153,6 +159,7 @@ impl Default for HashAggregateConfig {
     fn default() -> Self {
         Self {
             spill_target: SpillTarget::Bytes(TABLE_BYTES),
+            gather_bytes: GATHER_GROUP_BYTES,
             // Up to the stream limit. The estimate picks more than 64 only for groups that do
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
@@ -347,7 +354,7 @@ impl GroupBytes {
     }
 }
 
-/// Power-of-two reducer count for `groups` distinct keys. `1` keeps the gather plan.
+/// How many tables of `target_group_bytes` hold `groups` distinct keys, as a power of two.
 pub fn hash_reducer_count(
     groups: u64,
     bytes_per_group: u64,
@@ -380,13 +387,17 @@ pub const MAX_SCANS: u32 = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS a
 /// both.
 pub const MAX_SIDE_SCANS: u32 = MAX_SCANS / 2;
 
-/// Estimated group state the gather plan may hold in one place. There every scan aggregates
-/// its own rows and the coordinator merges the partials, so only partial rows cross the
-/// network; a hash exchange ships every source row to reducers. Below this the merge is
-/// cheaper even above one reducer's `target_group_bytes`: full-hits RegionID (a footer bound
-/// of 131K groups) ran in 2.6–3.5s gathered against 4.0–4.4s through 16 reducers. The
-/// estimate charges 384 bytes a group; the merge has no run-time budget to trip.
+/// What a gather may hold on Workers, where only its partial rows cross the network and a hash
+/// exchange ships every source row to reducers. The merge is cheaper even above one reducer's
+/// table: full-hits RegionID (a footer bound of 131K groups) ran in 2.6–3.5s gathered against
+/// 4.0–4.4s through 16 reducers.
 pub const GATHER_GROUP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What a gather may hold on the native host, where rows go to reducers without a network and one
+/// thread merges what every scan sends. At 1, 3 and 10 million rows on 4 threads, gathering and
+/// partitioning take the same time up to here; at twice it partitioning takes 1 to 25% less, and
+/// at eight times, 24 to 84%.
+pub const NATIVE_GATHER_GROUP_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Rows one reducer ingests before another is worth starting. Measured on Cloudflare:
 /// ~6M rows per reducer kept full-hits RegionID ingest to ~4s.
@@ -402,11 +413,13 @@ pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
 
 /// Reducer count when the request does not fix one.
 ///
-/// Memory decides *whether* to hash-partition: groups within [`GATHER_GROUP_BYTES`] stay on
-/// the gather plan, where scans pre-aggregate. Once partitioned, the count also scales with input rows so every
-/// reducer ingests a bounded share in parallel. A memory need above the host limit is capped
-/// instead of refused when spill can absorb the excess, or when the need is only an upper
-/// bound: a reducer that really overflows fails with the group-budget error.
+/// Memory decides *whether* to hash-partition: groups within
+/// [`HashAggregateConfig::gather_bytes`] stay on the gather plan, where scans pre-aggregate, and
+/// so do those of which there is only an upper bound, if one table holds even that many. Once
+/// partitioned, there are two at least, and the count also scales with input rows so every reducer
+/// ingests a bounded share in parallel. A memory need above the host limit is capped instead of
+/// refused when spill can absorb the excess, or when the need is only an upper bound: a reducer
+/// that really overflows fails with the group-budget error.
 ///
 /// Memory counts under a host's share too, though the host fits the tables to it: more reducers
 /// have smaller tables, and fewer were no faster
@@ -418,8 +431,11 @@ pub fn auto_reducer_count(
     hash: &HashAggregateConfig,
 ) -> Result<u32, PlaceError> {
     let need = GroupBytes::of(groups, source_rows, bytes_per_group);
-    // An upper bound tells nothing: it stays partitioned.
-    if matches!(need, GroupBytes::Estimate(bytes) if bytes <= GATHER_GROUP_BYTES) {
+    let is_gathered = match need {
+        GroupBytes::Estimate(bytes) => bytes <= hash.gather_bytes,
+        GroupBytes::UpperBound(bytes) => bytes <= hash.table_bytes(),
+    };
+    if is_gathered {
         return Ok(1);
     }
     let largest = largest_reducer_count(hash.max_reducers);
@@ -428,13 +444,10 @@ pub fn auto_reducer_count(
         Err(_) if hash.group_spill_enabled || matches!(need, GroupBytes::UpperBound(_)) => largest,
         Err(err) => return Err(err),
     };
-    if memory <= 1 {
-        return Ok(1);
-    }
     let input = u32::try_from(
         source_rows
             .div_ceil(ROWS_PER_REDUCER)
-            .max(1)
+            .max(2)
             .next_power_of_two(),
     )
     .unwrap_or(largest);

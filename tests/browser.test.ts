@@ -16,7 +16,7 @@ import { movedSink, runThread, type ThreadMethods } from "../src/browser/thread.
 import { canRunThreads, type OpenThread } from "../src/browser/threads.ts";
 import { classOf, isSecondary, WcolError } from "../src/runtime/error-class.ts";
 import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
-import { querySpill } from "../src/browser/spill.ts";
+import { hasPrivateStorage, openSpillFile, querySpill } from "../src/browser/spill.ts";
 import { blobSource, footerCache, urlSource } from "../src/browser/source.ts";
 import type { QuerySource } from "../src/runtime/coordinator/job-flow.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
@@ -448,6 +448,37 @@ test("a query that cannot open a spill file fails with why, of groups and of a j
   }
 });
 
+test("private storage is what a spill file opens in", async (t) => {
+  const files = new Set<string>();
+  const directory = (createSyncAccessHandle: () => Promise<object>) => ({
+    getDirectoryHandle: async () => directory(createSyncAccessHandle),
+    getFileHandle: async (name: string) => {
+      files.add(name);
+      return { createSyncAccessHandle };
+    },
+    removeEntry: async (name: string) => void files.delete(name),
+  });
+  const refuses = async () => {
+    throw new Error("no access handle here");
+  };
+  const pages: [what: string, storage: object, has: boolean][] = [
+    ["no storage", {}, false],
+    ["a directory refused", { getDirectory: refuses }, false],
+    ["a directory whose files do not open", { getDirectory: async () => directory(refuses) }, false],
+    ["one whose files open", { getDirectory: async () => directory(async () => ({ close() {} })) }, true],
+  ];
+  const own = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => own && Object.defineProperty(globalThis, "navigator", own));
+  for (const [what, storage, has] of pages) {
+    const locks = { request: async (_name: string, held: () => Promise<unknown>) => held() };
+    Object.defineProperty(globalThis, "navigator", { value: { storage, locks }, configurable: true });
+    assert.equal(await hasPrivateStorage(), has, what);
+    assert.equal(files.size, 0, `${what} is left a file`);
+    // A thread opens its own, and is told why it cannot.
+    if (!has) await assert.rejects(openSpillFile(), (error) => /no private storage/.test(String(error)) && classOf(error) === "refused", what);
+  }
+});
+
 test("a spill run is read back across the parts it was written in, beside another's", async () => {
   const spill = querySpill(openNodeSpillFile);
   try {
@@ -556,6 +587,77 @@ test("a warm query of a URL reads no footer, until its file changes", async () =
     const later = new Date(fs.statSync(file).mtimeMs + 1000);
     fs.utimesSync(file, later, later);
     assert.equal(await reads(), cold, "a file with another ETag is read again");
+  } finally {
+    await served.close();
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
+/** One file served in ranges, with only the headers given: a browser hides those that are not exposed. */
+function replaceable(first: { text: string; headers?: Record<string, string>; sized?: boolean }) {
+  let file = first;
+  const server = http.createServer((request, response) => {
+    const bytes = Buffer.from(file.text);
+    const [, start, end] = (/bytes=(\d+)-(\d*)/.exec(request.headers.range ?? "") ?? []).map(Number);
+    if (start === undefined || start >= bytes.byteLength) {
+      response.writeHead(416).end();
+      return;
+    }
+    if (request.method === "HEAD") {
+      response.writeHead(206, { ...file.headers, "Content-Length": String(bytes.byteLength) }).end();
+      return;
+    }
+    const range = file.sized === false ? undefined : { "Content-Range": `bytes ${start}-${end}/${bytes.byteLength}` };
+    response.writeHead(206, { ...file.headers, ...range }).end(bytes.subarray(start, (end ?? start) + 1));
+  });
+  return { server, replace: (next: typeof first) => void (file = next) };
+}
+
+test("a read of a file replaced since it was opened fails, by what its server exposes", async () => {
+  const etag = (tag: string) => ({ headers: { ETag: tag } });
+  const old = "the old file";
+  type File = Parameters<typeof replaceable>[0];
+  const cases: { what: string; opened: File; now: File; changed: boolean }[] = [
+    { what: "another ETag, of the same size", opened: { text: old, ...etag('"1"') }, now: { text: "the new file", ...etag('"2"') }, changed: true },
+    { what: "another ETag, and no size", opened: { text: old, sized: false, ...etag('"1"') }, now: { text: "the new file", sized: false, ...etag('"2"') }, changed: true },
+    { what: "a weak ETag, as a file just written may have", opened: { text: old, ...etag('"1"') }, now: { text: "the new file", ...etag('W/"1"') }, changed: true },
+    { what: "another size, and no ETag", opened: { text: old }, now: { text: "the new, longer file" }, changed: true },
+    { what: "a shorter file, and neither", opened: { text: old, sized: false }, now: { text: "new", sized: false }, changed: true },
+    { what: "the same file", opened: { text: old, ...etag('"1"') }, now: { text: old, ...etag('"1"') }, changed: false },
+    { what: "a weak ETag throughout, which says nothing", opened: { text: old, ...etag('W/"1"') }, now: { text: old, ...etag('W/"2"') }, changed: false },
+  ];
+  for (const { what, opened, now, changed } of cases) {
+    const { server, replace } = replaceable(opened);
+    const served = await listening(server);
+    try {
+      const source = await urlSource(`${served.url}/t.parquet`);
+      assert.equal(String.fromCharCode(...(await source.read(4, 3))), "old", what);
+      replace(now);
+      const read = source.read(4, 3);
+      if (changed) await assert.rejects(read, (error) => /changed while the query read it/.test(String(error)) && classOf(error) === "retryable", what);
+      else assert.equal(String.fromCharCode(...(await read)), "old", what);
+    } finally {
+      await served.close();
+    }
+  }
+});
+
+test("a query whose URL's file is replaced before it reads the columns fails, and asked again reads the new one", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-replaced-"));
+  const file = path.join(dir, "t.parquet");
+  fs.copyFileSync(path.join(ROOT, "tests/fixtures/duckdb_nulls.parquet"), file);
+  const served = await listening(rangeServer([{ prefix: "/", dir }]));
+  const url = `${served.url}/t.parquet`;
+  const sql = "SELECT COUNT(DISTINCT d) FROM hits";
+  // Asked between the footer and the first column.
+  const replace = async () => {
+    const later = new Date(fs.statSync(file).mtimeMs + 1000);
+    fs.utimesSync(file, later, later);
+    return true;
+  };
+  try {
+    await assert.rejects(queryUrl(sql, await urlSource(url), replace), (error) => /changed while the query read it/.test(String(error)) && classOf(error) === "retryable");
+    assert.equal(JSON.parse((await queryUrl(sql, await urlSource(url), async () => true)).text).rows.length, 1);
   } finally {
     await served.close();
     fs.rmSync(dir, { recursive: true });

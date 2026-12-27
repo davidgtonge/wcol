@@ -122,36 +122,29 @@ describe("reading a node's body", () => {
 
 describe("a task's streamed body", () => {
   const never = new Promise<WcolError>(() => undefined);
-  const task = (onFailure: StreamedTask["onFailure"], owns = true) => {
-    const seen = { resets: 0, work: [] as Promise<unknown>[] };
+  const task = (onFailure: StreamedTask["onFailure"]) => {
     const streamedTask: StreamedTask = {
       env: {},
-      wasm: { load: () => Promise.reject(new Error("no Wasm in this test")), reset: () => void (seen.resets += 1) },
       jobId: "job",
       attempt: 1,
       taskId: 4,
       slot: 2,
-      waitUntil: (work) => void seen.work.push(work),
-      ownsSession: () => owns,
+      waitUntil: () => undefined,
       onFailure,
     };
-    return { streamedTask, seen };
+    return streamedTask;
   };
 
-  it("carries what the task writes, and drops the task's Wasm when it ends", async () => {
-    const { streamedTask, seen } = task("abort");
-    const out = streamed(streamedTask, async (write, chunks) => {
+  it("carries what the task writes", async () => {
+    const out = streamed(task("abort"), async (write, chunks) => {
       await write(new Uint8Array([1, 2]));
       assert.equal(chunks(), 1);
     });
     assert.deepEqual([...(await readBytes(out, never))], [1, 2]);
-    await Promise.all(seen.work);
-    assert.equal(seen.resets, 1);
   });
 
   it("ends with the failure as a receipt for a reader that waits on one", async () => {
-    const { streamedTask } = task("receipt");
-    const out = streamed(streamedTask, async () => {
+    const out = streamed(task("receipt"), async () => {
       throw new WcolError("bad_input", "unknown column");
     });
     const read = await readBytes(out, never);
@@ -161,8 +154,7 @@ describe("a task's streamed body", () => {
   });
 
   it("keeps the mark of a failure that only follows another, from the node to the coordinator", async () => {
-    const { streamedTask } = task("receipt");
-    const out = streamed(streamedTask, async () => {
+    const out = streamed(task("receipt"), async () => {
       throw new WcolError("retryable", "edge closed", { secondary: true });
     });
     const read = await readBytes(out, never);
@@ -171,18 +163,10 @@ describe("a task's streamed body", () => {
   });
 
   it("fails the body otherwise", async () => {
-    const { streamedTask } = task("abort");
-    const out = streamed(streamedTask, async () => {
+    const out = streamed(task("abort"), async () => {
       throw new WcolError("retryable", "connection reset");
     });
     await assert.rejects(readBytes(out, never), /connection reset/);
-  });
-
-  it("leaves the Wasm of a node that a newer execution owns", async () => {
-    const { streamedTask, seen } = task("abort", false);
-    await readBytes(streamed(streamedTask, async () => undefined), never);
-    await Promise.all(seen.work);
-    assert.equal(seen.resets, 0);
   });
 });
 

@@ -62,14 +62,26 @@ impl<'a> Record<'a> {
         }
     }
 
-    pub(crate) fn string(&self, id: i32) -> Result<Option<&'a str>, Error> {
+    pub(crate) fn boolean(&self, id: i32) -> Result<Option<bool>, Error> {
         match self.get(id) {
             None => Ok(None),
-            Some(Value::Bytes(bytes)) => std::str::from_utf8(bytes)
-                .map(Some)
-                .map_err(|_| Malformed("a manifest string that is not UTF-8")),
+            Some(Value::Boolean(value)) => Ok(Some(*value)),
+            Some(_) => Err(Malformed("a manifest field that is not a boolean")),
+        }
+    }
+
+    /// A string's, or bytes.
+    pub(crate) fn bytes(&self, id: i32) -> Result<Option<&'a [u8]>, Error> {
+        match self.get(id) {
+            None => Ok(None),
+            Some(Value::Bytes(bytes)) => Ok(Some(bytes)),
             Some(_) => Err(Malformed("a manifest field that is not a string")),
         }
+    }
+
+    pub(crate) fn string(&self, id: i32) -> Result<Option<&'a str>, Error> {
+        let text = self.bytes(id)?.map(std::str::from_utf8).transpose();
+        text.map_err(|_| Malformed("a manifest string that is not UTF-8"))
     }
 }
 

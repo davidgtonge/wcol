@@ -24,6 +24,9 @@ use partials::{
     PartialKeyPart, PartialSnapshot, PartialStat, INT_FLAGS,
 };
 use wcol_aggregate::agg::{Agg, AggError, IntRows, Runs};
+use wcol_aggregate::combine::{
+    CombineMode, Combiner, CombinerConfig, Combining, Route, Taking, Wrote,
+};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
 use wcol_aggregate::pack::CANONICAL;
@@ -794,6 +797,14 @@ impl Host {
             }
         }
         None
+    }
+}
+
+/// `c`'s way of taking rows while it combines locally.
+fn locally(c: &mut Combiner) -> Combining<'_> {
+    match c.taking() {
+        Taking::Local(local) => local,
+        Taking::Forward(_) => panic!("the combiner forwards"),
     }
 }
 
@@ -2811,7 +2822,6 @@ fn a_fold_with_no_room_to_widen_spills_its_pairs_once() {
 #[test]
 fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_values() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route, Wrote};
     const ROWS: usize = 3000;
     for (seed, pairs) in [Pairs::Ungrouped, Pairs::Numeric].into_iter().enumerate() {
         let schema = pairs.schema_of(ALONE);
@@ -2888,11 +2898,11 @@ fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_val
         c.pass(ROWS as u64);
         let mut at = 0;
         while at < ROWS {
-            let n = c
+            let n = locally(&mut c)
                 .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
                 .unwrap();
             let runs = row_runs(&ids[..n], &each);
-            at += c
+            at += locally(&mut c)
                 .update(runs, &[(Input::Present(&present[at..at + n]), 0)])
                 .unwrap();
             if at < ROWS {
@@ -3722,7 +3732,6 @@ fn an_oversized_config_fails_before_allocating() {
 #[test]
 fn a_combiner_allocates_its_bytes_once_and_never_after() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
     use wcol_aggregate::schema::{Part, APPROX_DISTINCT};
     let aggs = vec![
         AggSpec {
@@ -3778,7 +3787,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     };
     c.pass(3000);
     while at < 3000 {
-        let n = c
+        let n = locally(&mut c)
             .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
             .unwrap();
         let sketched = Input::Int {
@@ -3786,7 +3795,9 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
             present: &present[at..at + n],
         };
         let runs = row_runs(&ids[..n], &each);
-        at += c.update(runs, &[(Input::Rows, 0), (sketched, 0)]).unwrap();
+        at += locally(&mut c)
+            .update(runs, &[(Input::Rows, 0), (sketched, 0)])
+            .unwrap();
         // Short of the end, the table or its sketches are full.
         if at < 3000 {
             send(&mut c);
@@ -3803,7 +3814,6 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
 #[test]
 fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
     use wcol_aggregate::schema::Part;
     const WINDOW: usize = 1 << 18;
     const BATCH: usize = 1 << 12;
@@ -3850,7 +3860,7 @@ fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
         c.pass(BATCH as u64);
         let mut at = 0;
         while at < BATCH {
-            let n = c
+            let n = locally(&mut c)
                 .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
                 .unwrap();
             let summed = Input::Int {
@@ -3858,7 +3868,9 @@ fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
                 present: &present[..n],
             };
             let runs = row_runs(&ids[..n], &each);
-            at += c.update(runs, &[(Input::Rows, 0), (summed, 0)]).unwrap();
+            at += locally(&mut c)
+                .update(runs, &[(Input::Rows, 0), (summed, 0)])
+                .unwrap();
             // Short of the batch's end, the table is full.
             if at < BATCH {
                 send(&mut c);

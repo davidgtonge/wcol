@@ -797,7 +797,10 @@ fn equal_dictionary_values_share_a_group() {
     // (1,10,0), (2,20,1), (1,10,0), (1,10,0) by entry 2, (2,20,1), (1,10,0), (1,10,0) by
     // entry 2, (2,20,1): every row's ids differ from the row's before.
     assert_eq!(keyed.n_keys, 8);
-    keyed.look_up(&mut combiner).unwrap();
+    let Taking::Local(mut local) = combiner.taking() else {
+        panic!("a combiner that forwards from open");
+    };
+    keyed.look_up(&mut local).unwrap();
     let groups: Vec<u32> = (0..8).map(|r| keyed.ids[keyed.refs[r] as usize]).collect();
     let (a, b) = (groups[0], groups[1]);
     assert_ne!(a, b);

@@ -41,15 +41,16 @@ use crate::pack::Packing;
 use crate::raw::{self, Shape};
 use crate::schema::{group_hash, key_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, group, Bytes, GroupTable, KeyBatch, TableMemory};
+use crate::table::{self, clear, group, Bytes, GroupTable, KeyBatch, TableMemory};
 use crate::{filled, ConfigError, Invalid};
+use core::mem::take;
 
 mod config;
 mod drain;
 
 pub use config::{CombineError, CombineMode, CombineStats, CombinerConfig, Route};
 pub use drain::Wrote;
-use drain::{Drain, Open, Source};
+use drain::{Flush, Forward, Open};
 
 /// Forward from open unless there is no GROUP BY, or the aggregates cannot go in a Raw frame
 /// ([`raw::sends`]): one group always combines, and held states stay on the local path.
@@ -59,6 +60,10 @@ fn can_forward(c: &CombinerConfig) -> bool {
 
 fn starts_forward(c: &CombinerConfig) -> bool {
     c.mode == CombineMode::PartitionForward && can_forward(c)
+}
+
+fn may_switch(c: &CombinerConfig) -> bool {
+    c.mode == CombineMode::Adaptive && can_forward(c)
 }
 
 /// Switch when flushed groups' States frames took at least the bytes the rows that produced
@@ -78,10 +83,13 @@ const ADAPT_WINDOW: u64 = 1 << 18;
 pub(crate) const COMBINING: u64 = 20;
 
 pub struct Combiner {
+    common: Common,
+    mode: Mode,
+}
+
+/// What a combiner has however it sends rows on.
+struct Common {
     config: CombinerConfig,
-    /// The local-combining scratch pad; absent while forwarding, which sorts lent rows by
-    /// partition and writes them into Raw frames, skipping the table.
-    table: Option<GroupTable>,
     /// Rows that passed the filter since the last frame.
     passed: u64,
     /// Each sorted item's partition: a group id's, or a forwarded row's by its place.
@@ -90,22 +98,85 @@ pub struct Combiner {
     order: Box<[u32]>,
     /// Once sorted, the end of each partition's run in `order`: one more than the partitions.
     starts: Box<[u32]>,
-    /// Frames waiting to be taken; `None` while filling.
-    drain: Drain,
-    /// One group's row, read out of the table on its way into the frame.
-    row: Box<[u64]>,
-    /// How a Raw frame's inputs are laid out, for the forwarded rows it holds.
+    /// How a Raw frame's inputs are laid out, for the forwarded rows it holds, or for those
+    /// Adaptive weighs.
     shape: Shape,
-    /// Each partition's Raw frame left open in its slot, if any.
-    open: Box<[Option<Open>]>,
     stats: CombineStats,
+}
+
+/// How a combiner sends rows on: [`CombineMode`] says which it opens with, and Adaptive goes
+/// from the first to the second, once.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a scan has one, which moves once at most"
+)]
+enum Mode {
+    Local(Local),
+    Forward(Forward),
+}
+
+/// Local combining: rows fold into a table of groups.
+struct Local {
+    table: GroupTable,
     /// How this filling finds keys' groups, and what finding them saved.
     intake: Intake,
-    /// The rows applied at the last flush, so Adaptive sees this filling's rows.
-    adapt_seen: u64,
-    adapt_in: u64,
-    /// The bytes Raw frames of the rows flushed would take, less those their States frames took.
-    adapt_saved: i64,
+    /// One group's row, read out of the table on its way into the frame.
+    row: Box<[u64]>,
+    /// The table's frames waiting to be taken; `None` while filling.
+    drain: Option<Flush>,
+    /// What decides whether to forward from here on, for a combiner that may.
+    adapt: Option<Adapt>,
+    /// The frames forwarding would leave open: allocated at open, as everything is.
+    open: Box<[Option<Open>]>,
+}
+
+/// Adaptive's count of what local combining saves.
+#[derive(Default)]
+struct Adapt {
+    /// The rows this filling applied.
+    rows: u64,
+    /// The bytes of States frames its flush has sent.
+    sent: u64,
+    /// The rows of the fillings weighed.
+    weighed: u64,
+    /// The bytes Raw frames of those rows would take, less those their States frames took.
+    saved: i64,
+}
+
+impl Adapt {
+    /// Weigh the filling just flushed, of `groups`, and start the next: whether rows go forward
+    /// from here on, local combining having saved no bytes over [`ADAPT_WINDOW`] rows. A Raw row
+    /// takes a group's key, hash and offset, the flushed groups' on average, and `inputs` bytes
+    /// in place of `states`.
+    fn weigh(&mut self, groups: usize, states: usize, inputs: usize) -> bool {
+        let (rows, sent) = (take(&mut self.rows), take(&mut self.sent));
+        let keyed = (sent / groups as u64).saturating_sub(states as u64);
+        let raw = rows.saturating_mul(keyed + inputs as u64);
+        self.weighed += rows;
+        self.saved = self.saved.saturating_add(raw as i64 - sent as i64);
+        self.weighed >= ADAPT_WINDOW && self.saved <= 0
+    }
+}
+
+/// How a combiner takes a batch's rows, for its caller to match once a batch: it stays so
+/// until a flush's last frame is taken ([`Combiner::next_frame_into`]).
+pub enum Taking<'c> {
+    /// Keys to groups, then rows into their groups.
+    Local(Combining<'c>),
+    /// Rows as they are, skipping the table's hash probe.
+    Forward(Forwarding<'c>),
+}
+
+/// A combiner that combines locally.
+pub struct Combining<'c> {
+    common: &'c mut Common,
+    local: &'c mut Local,
+}
+
+/// A combiner that forwards rows.
+pub struct Forwarding<'c> {
+    common: &'c mut Common,
+    forward: &'c mut Forward,
 }
 
 /// A lent batch's rows to forward, borrowed from the scan until their frames are taken.
@@ -199,15 +270,14 @@ impl Combiner {
                 .checked_mul(2)?
                 .checked_add(config.partitions as usize + 1)?
                 .checked_mul(4)?;
-            let columns = if table > 0 {
-                s.columns().heap_bytes()
-            } else {
-                0
+            // A table comes with its list of columns, and a group's row to read out of it.
+            let beside = match table {
+                0 => 0,
+                _ => rw.checked_mul(8)?.checked_add(s.columns().heap_bytes())?,
             };
             table
                 .checked_add(ids)?
-                .checked_add(rw.checked_mul(8)?)?
-                .checked_add(columns)?
+                .checked_add(beside)?
                 .checked_add(shape)?
                 .checked_add(open?)
         })()
@@ -216,84 +286,131 @@ impl Combiner {
 
     pub fn new(config: CombinerConfig) -> Result<Self, ConfigError> {
         Self::bytes_for(&config)?;
-        let rw = config.schema.row_words();
-        let table = match starts_forward(&config) {
-            true => None,
-            false => Some(GroupTable::new(
-                config.table(),
-                (config.schema.columns(), Widths::Widest),
-                config.schema.packing(),
-            )?),
+        let schema = &config.schema;
+        let open = filled(config.partitions as usize, None)?;
+        let mode = match starts_forward(&config) {
+            true => Mode::Forward(Forward::new(open)),
+            false => Mode::Local(Local {
+                table: GroupTable::new(
+                    config.table(),
+                    (schema.columns(), Widths::Widest),
+                    schema.packing(),
+                )?,
+                intake: Intake::FIRST,
+                row: filled(schema.row_words(), 0)?,
+                drain: None,
+                adapt: may_switch(&config).then(Adapt::default),
+                open,
+            }),
         };
-        Ok(Self {
-            table,
+        let common = Common {
             passed: 0,
             partition: filled(config.groups, 0)?,
             order: filled(config.groups, 0)?,
             starts: filled(config.partitions as usize + 1, 0)?,
-            drain: Drain::None,
-            row: filled(rw, 0)?,
-            shape: Shape::new(config.schema.aggs().len())?,
-            open: filled(config.partitions as usize, None)?,
+            shape: Shape::new(schema.aggs().len())?,
             stats: CombineStats::default(),
-            intake: Intake::FIRST,
-            adapt_seen: 0,
-            adapt_in: 0,
-            adapt_saved: 0,
             config,
-        })
+        };
+        Ok(Self { common, mode })
     }
 
     /// The partials' schema: what the reducers read.
     pub fn schema(&self) -> &Schema {
-        &self.config.schema
+        &self.common.config.schema
+    }
+
+    /// How rows are taken, for this batch.
+    pub fn taking(&mut self) -> Taking<'_> {
+        let common = &mut self.common;
+        match &mut self.mode {
+            Mode::Local(local) => Taking::Local(Combining { common, local }),
+            Mode::Forward(forward) => Taking::Forward(Forwarding { common, forward }),
+        }
     }
 
     /// Whether rows skip the table's hash probe: each goes into a Raw frame.
     pub fn forwarding(&self) -> bool {
-        self.table.is_none()
+        matches!(self.mode, Mode::Forward(_))
     }
 
     /// Rows applied, groups inserted vs updated, bytes of frames sent, table flushes, and the
     /// table's bytes.
     pub fn stats(&self) -> CombineStats {
-        match &self.table {
-            Some(table) => CombineStats {
-                table: self.table_memory(table),
-                ..self.stats
+        match &self.mode {
+            Mode::Local(local) => CombineStats {
+                table: self.common.table_memory(&local.table),
+                ..self.common.stats
             },
-            None => self.stats,
+            Mode::Forward(_) => self.common.stats,
         }
-    }
-
-    /// `table`'s bytes, with the partition sort's two ids a group.
-    fn table_memory(&self, table: &GroupTable) -> TableMemory {
-        let schema = &self.config.schema;
-        let mut memory = table::memory(table, schema.key_fixed());
-        memory.order = Bytes {
-            allocated: 4 * (self.partition.len() + self.order.len()) as u64,
-            live: 8 * memory.groups,
-        };
-        memory
     }
 
     /// Count `rows` that passed the filter: the next flush's first frame carries them.
     pub fn pass(&mut self, rows: u64) {
-        self.passed += rows;
+        self.common.passed += rows;
+    }
+
+    /// Whether the table holds no groups, no frames wait, and none is open.
+    pub fn is_empty(&self) -> bool {
+        match &self.mode {
+            Mode::Local(local) => local.table.is_empty() && local.drain.is_none(),
+            Mode::Forward(forward) => forward.is_empty(),
+        }
+    }
+
+    /// The partition `key`, as the schema's tables store it, goes to, as every scan of the job
+    /// sends it.
+    pub fn partition(&self, key: &[u8]) -> u32 {
+        let config = &self.common.config;
+        Router::of(config).partition(key_hash(&config.schema, key), || key)
+    }
+
+    /// Start sending the table on: take frames with [`Combiner::next_frame_into`]. An empty
+    /// combiner sends nothing, its passed rows dropped. Forwarding closes its open frames
+    /// ([`Combiner::close`]). While frames of an earlier flush or close wait, this starts
+    /// nothing, and is no error, as taking rows then is: the caller takes those frames first.
+    pub fn flush(&mut self) {
+        match &mut self.mode {
+            Mode::Local(local) => local.flush(&mut self.common),
+            Mode::Forward(forward) => forward.close(),
+        }
+    }
+
+    /// Start closing the Raw frames left open for more forwarded rows: take them with
+    /// [`Combiner::next_frame_into`], lending each its partition's slot. A scan that waits
+    /// for work closes them, so rows that joined one are not held back while it waits, and one
+    /// that ends does ([`Combiner::flush`]). While frames wait, this starts nothing, as a flush
+    /// then does not. Local combining leaves none open.
+    pub fn close(&mut self) {
+        match &mut self.mode {
+            Mode::Local(_) => {}
+            Mode::Forward(forward) => forward.close(),
+        }
+    }
+}
+
+impl Forwarding<'_> {
+    /// [`Combiner::schema`].
+    pub fn schema(&self) -> &Schema {
+        &self.common.config.schema
+    }
+
+    /// [`Combiner::needs_rows`].
+    pub fn needs_rows(&self) -> bool {
+        self.forward.needs_rows()
     }
 
     /// Forward `rows`' batch rows `kept`, in batch order, in Raw frames: sort them by
-    /// partition, and put them in their frames with [`Self::next_frame_into`], lending `rows`
-    /// again for each, until [`Self::next_partition`] is `None`. Returns the first row not
+    /// partition, and put them in their frames with [`Combiner::next_frame_into`], lending `rows`
+    /// again for each, until [`Combiner::next_partition`] is `None`. Returns the first row not
     /// taken, `None` when every one was: the caller forwards the rest once they are put.
     pub fn forward(&mut self, rows: &Forwarded, kept: &[u32]) -> Result<Option<u32>, CombineError> {
-        if self.drain.busy() {
+        let c = &mut *self.common;
+        if self.forward.busy() {
             return Err(CombineError::Flushing);
         }
-        if !self.forwarding() {
-            return Err(CombineError::Internal("forward is for forwarding"));
-        }
-        self.check_keys(rows.key_offsets)?;
+        c.check_keys(rows.key_offsets)?;
         let ends = rows.key_offsets.last().map(|&end| end as usize);
         if rows.key_offsets.len() != rows.hashes.len() + 1 || ends > Some(rows.keys.len()) {
             return Err(CombineError::Internal("a key and a hash for each key"));
@@ -302,13 +419,13 @@ impl Combiner {
             return Ok(None);
         }
         // The one input check, and the frames' layout: writing them then depends on no value.
-        let schema = &self.config.schema;
-        self.shape
+        let schema = &c.config.schema;
+        c.shape
             .fill(schema.aggs(), rows.inputs)
             .map_err(CombineError::Agg)?;
-        let router = Router::of(&self.config);
-        let n = kept.len().min(self.partition.len());
-        for (slot, &row) in self.partition[..n].iter_mut().zip(kept) {
+        let router = Router::of(&c.config);
+        let n = kept.len().min(c.partition.len());
+        for (slot, &row) in c.partition[..n].iter_mut().zip(kept) {
             let k = *rows
                 .refs
                 .get(row as usize)
@@ -320,23 +437,24 @@ impl Combiner {
             *slot = router.partition(hash, || rows.key(k as usize).expect("keys checked"));
         }
         sort_by_partition(
-            &self.partition[..n],
+            &c.partition[..n],
             kept[..n].iter().copied(),
-            &mut self.order,
-            &mut self.starts,
+            &mut c.order,
+            &mut c.starts,
         );
-        self.stats.flushes += 1;
-        self.stats.inserted += n as u64;
-        self.stats.rows += n as u64;
+        c.stats.flushes += 1;
+        c.stats.inserted += n as u64;
+        c.stats.rows += n as u64;
         // Passed rows go on the next frame to close.
-        self.drain = Drain::Frames {
-            source: Source::Forwarded,
-            next: 0,
-            end: n,
-            partition: run_at(&self.starts, 0),
-            passed: 0,
-        };
+        self.forward.sorted(n, run_at(&c.starts, 0));
         Ok(kept.get(n).copied())
+    }
+}
+
+impl Combining<'_> {
+    /// [`Combiner::schema`].
+    pub fn schema(&self) -> &Schema {
+        &self.common.config.schema
     }
 
     /// The group of each key into `ids`, key `i` being `keys[key_offsets[i]..key_offsets[i + 1]]`,
@@ -358,10 +476,11 @@ impl Combiner {
         hashes: &[u64],
         ids: &mut [u32],
     ) -> Result<usize, CombineError> {
-        if self.drain.busy() {
+        let (c, local) = (&mut *self.common, &mut *self.local);
+        if local.drain.is_some() {
             return Err(CombineError::Flushing);
         }
-        self.check_keys(key_offsets)?;
+        c.check_keys(key_offsets)?;
         // The offsets do not go backwards, so the last bounds them all.
         if key_offsets
             .last()
@@ -376,9 +495,7 @@ impl Combiner {
         if ids.len() < n {
             return Err(CombineError::Internal("an id for each key"));
         }
-        let Some(table) = self.table.as_mut() else {
-            return Err(CombineError::Internal("group ids are for local combining"));
-        };
+        let table = &mut local.table;
         let before = table.len();
         let batch = KeyBatch {
             offsets: key_offsets,
@@ -387,16 +504,16 @@ impl Combiner {
         };
         let (grouped, _) = group(table, batch, &mut ids[..n]);
         let inserted = table.len() - before;
-        self.stats.inserted += inserted as u64;
-        self.stats.updated += (grouped - inserted) as u64;
-        match &mut self.intake {
+        c.stats.inserted += inserted as u64;
+        c.stats.updated += (grouped - inserted) as u64;
+        match &mut local.intake {
             Intake::ByKey { .. } if grouped == 0 => {}
             Intake::ByKey { brought, saved } => {
-                let fixed = bypass::fixed(self.config.schema.row_words());
+                let fixed = bypass::fixed(c.config.schema.row_words());
                 let (b, s) = bypass::took(&key_offsets[..=grouped], &ids[..grouped], before, fixed);
                 (*brought, *saved) = (*brought + b, *saved + s);
             }
-            Intake::Append { .. } => self.stats.appended += grouped as u64,
+            Intake::Append { .. } => c.stats.appended += grouped as u64,
         }
         table.fill_states();
         Ok(grouped)
@@ -409,11 +526,14 @@ impl Combiner {
     /// caller then flushes, and asks for the rest's ids again. An error is terminal: the
     /// batch's earlier rows were applied. When every aggregate is a COUNT(DISTINCT), rows
     /// update nothing ([`Schema::counts_only`]).
+    // Kept out of its caller, so the row-at-a-time loops inlined here have the registers.
+    #[inline(never)]
     pub fn update(&mut self, runs: Runs, inputs: &[(Input, i8)]) -> Result<usize, CombineError> {
-        if self.drain.busy() {
+        let (c, local) = (&mut *self.common, &mut *self.local);
+        if local.drain.is_some() {
             return Err(CombineError::Flushing);
         }
-        let aggs = self.config.schema.aggs();
+        let aggs = c.config.schema.aggs();
         if inputs.len() != aggs.len() {
             return Err(CombineError::Internal("an input for each aggregate"));
         }
@@ -424,26 +544,38 @@ impl Combiner {
         // filling's first update's stands for the filling: a column keeps its kind through a
         // scan, so only a presence byte a row can differ, and filling once spares each update a
         // pass over its presence.
-        let first = self.stats.rows == self.adapt_seen;
-        if first && self.config.mode == CombineMode::Adaptive && can_forward(&self.config) {
-            self.shape.fill(aggs, inputs).map_err(CombineError::Agg)?;
+        if local.adapt.as_ref().is_some_and(|adapt| adapt.rows == 0) {
+            c.shape.fill(aggs, inputs).map_err(CombineError::Agg)?;
         }
-        let (states, arena) = self
-            .table
-            .as_mut()
-            .ok_or(CombineError::Internal("updates are for local combining"))?
-            .states_mut();
+        let (states, arena) = local.table.states_mut();
         // Held states first: they may not fit, and then the other aggregates take the same rows.
         let n = match aggs.iter().any(|agg| agg.held().is_some()) {
             true => states.update_held(arena, runs, inputs),
             false => Ok(runs.len()),
         };
         let runs = runs.upto(n.map_err(CombineError::Agg)?);
-        if !self.config.schema.counts_only() {
+        if !c.config.schema.counts_only() {
             states.update(runs, inputs).map_err(CombineError::Agg)?;
         }
-        self.stats.rows += runs.kept_count(0..runs.len());
+        let rows = runs.kept_count(0..runs.len());
+        c.stats.rows += rows;
+        if let Some(adapt) = &mut local.adapt {
+            adapt.rows += rows;
+        }
         Ok(runs.len())
+    }
+}
+
+impl Common {
+    /// `table`'s bytes, with the partition sort's two ids a group.
+    fn table_memory(&self, table: &GroupTable) -> TableMemory {
+        let schema = &self.config.schema;
+        let mut memory = table::memory(table, schema.key_fixed());
+        memory.order = Bytes {
+            allocated: 4 * (self.partition.len() + self.order.len()) as u64,
+            live: 8 * memory.groups,
+        };
+        memory
     }
 
     /// Every key as the schema's tables store it: packed at the packing's length, else
@@ -482,103 +614,41 @@ impl Combiner {
             false => Err(CombineError::Internal("key offsets out of order")),
         }
     }
+}
 
-    /// Whether the table holds no groups, no frames wait, and none is open.
-    pub fn is_empty(&self) -> bool {
-        self.table.as_ref().is_none_or(GroupTable::is_empty)
-            && !self.drain.busy()
-            && self.open.iter().all(Option::is_none)
-    }
-
-    /// The partition `key`, as the schema's tables store it, goes to, as every scan of the job
-    /// sends it.
-    pub fn partition(&self, key: &[u8]) -> u32 {
-        Router::of(&self.config).partition(key_hash(&self.config.schema, key), || key)
-    }
-
-    /// Start sending the table on: take frames with [`Combiner::next_frame_into`]. An empty
-    /// combiner sends nothing, its passed rows dropped. Forwarding closes its open frames
-    /// ([`Combiner::close`]). While frames of an earlier flush or close wait, this starts
-    /// nothing, and is no error, as taking rows then is: the caller takes those frames first.
-    pub fn flush(&mut self) {
-        if self.drain.busy() {
+impl Local {
+    /// Start sending the table on ([`Combiner::flush`]).
+    fn flush(&mut self, c: &mut Common) {
+        if self.drain.is_some() {
             return;
         }
-        let Some(table) = self.table.as_ref() else {
-            return self.close();
-        };
-        let passed = core::mem::take(&mut self.passed);
-        let n = table.len();
+        let passed = take(&mut c.passed);
+        let (table, n) = (&self.table, self.table.len());
         if n == 0 {
             return;
         }
-        let rows = self.stats.rows - self.adapt_seen;
-        self.adapt_seen = self.stats.rows;
-        self.stats.flushes += 1;
-        let router = Router::of(&self.config);
-        for (id, slot) in self.partition[..n].iter_mut().enumerate() {
+        c.stats.flushes += 1;
+        let router = Router::of(&c.config);
+        for (id, slot) in c.partition[..n].iter_mut().enumerate() {
             *slot = router.partition(table.hash(id), || table.key(id));
         }
-        sort_by_partition(
-            &self.partition[..n],
-            0..n as u32,
-            &mut self.order,
-            &mut self.starts,
-        );
-        self.drain = Drain::Frames {
-            source: Source::Table {
-                rows,
-                sent: self.stats.sent.bytes,
-            },
-            next: 0,
-            end: n,
-            partition: run_at(&self.starts, 0),
-            passed,
-        };
+        sort_by_partition(&c.partition[..n], 0..n as u32, &mut c.order, &mut c.starts);
+        self.drain = Some(Flush::sorted(n, run_at(&c.starts, 0), passed));
     }
 
-    /// Start closing the Raw frames left open for more forwarded rows: take them with
-    /// [`Combiner::next_frame_into`], lending each its partition's slot. A scan that waits
-    /// for work closes them, so rows that joined one are not held back while it waits, and one
-    /// that ends does ([`Combiner::flush`]). While frames wait, this starts nothing, as a flush
-    /// then does not.
-    pub fn close(&mut self) {
-        if self.drain.busy() {
-            return;
+    /// Empty the table, whose `groups` a flush sent, for the next filling. Returns what forwards
+    /// in its place from here on, if Adaptive finds that combining no longer pays.
+    fn refill(&mut self, c: &mut Common, groups: usize) -> Option<Forward> {
+        clear(&mut self.table);
+        self.intake = bypass::next(self.intake, COMBINING);
+        self.table.set_find(self.intake.find());
+        let states = 8 * c.config.schema.row_words();
+        let adapt = self.adapt.as_mut()?;
+        if !adapt.weigh(groups, states, c.shape.row_bytes()) {
+            return None;
         }
-        if let Some(partition) = self.open_from(0) {
-            self.drain = Drain::Close { partition };
-        }
-    }
-
-    /// The first partition from `from` with an open frame.
-    fn open_from(&self, from: u32) -> Option<u32> {
-        (from..self.config.partitions).find(|&p| self.open[p as usize].is_some())
-    }
-
-    /// One-way: local combining that saved no bytes over [`ADAPT_WINDOW`] rows becomes
-    /// forwarding. A flush's `groups` took `states` bytes of frames; a Raw row takes a group's
-    /// key, hash and offset, the flushed groups' on average, and its inputs in place of states.
-    fn maybe_adapt(&mut self, rows: u64, groups: usize, states: u64) {
-        if self.config.mode != CombineMode::Adaptive
-            || self.forwarding()
-            || !can_forward(&self.config)
-        {
-            return;
-        }
-        let keyed =
-            (states / groups as u64).saturating_sub(8 * self.config.schema.row_words() as u64);
-        let raw = rows.saturating_mul(keyed + self.shape.row_bytes() as u64);
-        self.adapt_in += rows;
-        self.adapt_saved = self.adapt_saved.saturating_add(raw as i64 - states as i64);
-        if self.adapt_in < ADAPT_WINDOW {
-            return;
-        }
-        if self.adapt_saved <= 0 {
-            if let Some(table) = self.table.take() {
-                self.stats.table = self.table_memory(&table);
-            }
-        }
+        c.stats.table = c.table_memory(&self.table);
+        Some(Forward::new(take(&mut self.open)))
     }
 }
 

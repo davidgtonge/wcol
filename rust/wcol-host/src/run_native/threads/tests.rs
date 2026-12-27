@@ -257,6 +257,19 @@ fn with_no_place(
     (left, failed)
 }
 
+/// A transition the table refuses is a scheduler bug, and fails the run: a parked task is no
+/// worker's to give back.
+#[test]
+fn a_refused_transition_fails_the_run() {
+    let going = AtomicBool::new(false);
+    let shared = shared(vec![parked(passing(1, true))], &[], &going);
+    let mut state = shared.lock();
+    let given_back = Taken::Open(passing(1, true));
+    let refused = shared.transition(&mut state, |state| state.table.failed(0, given_back));
+    assert!(refused.is_none() && state.over());
+    assert!(matches!(state.failed, Some(NativeError::Scheduler(_))));
+}
+
 /// An answer to a spill op that its task does not wait for is a bug, and fails the run: the
 /// session would go on from an op it never offered.
 #[test]

@@ -564,9 +564,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     (`spill::SpillIo`), or inline on the single-thread executor. The worker plans the op, its
     file and offset, under the task (`Spill::put`, `Spill::read`), and moves the block out of
     the session into it (`StreamPoolSession::spill_run_lend`, `RunBlock`). The completion gives
-    the block back as the op is done (`spill_run_done`): until then the session
-    steps nothing that uses it, and a task has one spill op out at a time. A commit needs no
-    I/O, and completes on the worker.
+    the block back as the op is done (`spill_run_done`): until then the session steps nothing
+    that uses it, and a task has one spill op out at a time. A commit needs no I/O, and
+    completes on the worker.
   - Under a cgroup's memory limit each write to a file, a spill's or an export's, waits until the
     disk has that file's pages if the disk is far behind (`file_at::keep_pace`): if pages it has
     yet to take hold over an eighth of the limit. They count towards the limit and none can be

@@ -114,7 +114,8 @@ impl StreamPoolSession {
 
     /// Move the block the waiting put writes from, or the waiting read fills, out of the session:
     /// the host's I/O owns it, on any thread, and nothing is copied. The task goes no further until
-    /// the op is done and the block back ([`Self::spill_run_done`]). Only on a host that takes parts of any size: another's puts go from the task's part buffer.
+    /// the op is done and the block back ([`Self::spill_run_done`]). Only on a host that takes
+    /// parts of any size: another's puts go from the task's part buffer.
     #[cfg(feature = "native")]
     pub fn spill_run_lend(&mut self) -> WcolResult<RunBlock> {
         let lent = match self.driver.spills() {

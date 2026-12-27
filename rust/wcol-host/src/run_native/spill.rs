@@ -10,9 +10,9 @@
 //!   worker waits on a file. The first put makes the file, on the I/O thread that runs it.
 //! - **Nothing outlives the task,** failed or killed: its file goes with its last handle.
 //! - **No copy:** a put is written from the task's own spill block, and a read lands in its
-//!   own block too. The block moves out of the session with the op, and back with its completion
-//!   ([`RunBlock`]), as a scan's read buffer does, so nothing the op uses is another's. Buffered `pwrite` and `pread`, no `fsync`: a run lives only
-//!   as long as its task.
+//!   own block too. The block moves out of the session with the op, and back with its
+//!   completion ([`RunBlock`]), as a scan's read buffer does, so nothing the op uses is another's.
+//!   Buffered `pwrite` and `pread`, no `fsync`: a run lives only as long as its task.
 
 use std::collections::HashMap;
 use std::fs::File;

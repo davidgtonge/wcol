@@ -288,7 +288,6 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::Math { .. }
         | ColumnExpr::Round { .. }
         | ColumnExpr::Compare { .. }
-        | ColumnExpr::TruncMinute { .. }
         | ColumnExpr::MinuteOfHour { .. }
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }

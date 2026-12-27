@@ -2,10 +2,12 @@ use super::*;
 use crate::plan::logical::Aggregate;
 use crate::plan::sql_parser::parse_query;
 use wcol_aggregate::CountBound;
+use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::compute::MathFn;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, Ends, Matches, TextMap, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, TextMap, Ticks, Type,
+    Value,
 };
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, Apply, GroupValue, ValueOp};
 use wcol_predicate::Literal;
@@ -315,7 +317,14 @@ fn expressions_become_computed_columns_once_each() {
                     of: Type::Int,
                 }
             ),
-            computed(6, ColumnExpr::TruncMinute { seconds: 0 }),
+            computed(
+                6,
+                ColumnExpr::DateTrunc {
+                    column: 0,
+                    field: DateField::Minute,
+                    ticks: Ticks::Of(TimeUnit::Seconds),
+                }
+            ),
             computed(7, ColumnExpr::CharLength { text: 2 }),
             computed(8, ColumnExpr::ByteLength { text: 2 }),
         ]

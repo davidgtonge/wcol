@@ -8,9 +8,9 @@ use super::StreamPoolSession;
 use crate::tasks::finalise::Input;
 use crate::tasks::reduce::ReduceTask;
 use crate::tasks::row_spill::RowSpill;
-#[cfg(feature = "native")]
-use crate::transport::spill::RunBlock;
 use crate::transport::spill::{HostAnswer, SPILL_OP_GROW};
+#[cfg(feature = "native")]
+use crate::transport::spill::{RunBlock, RunOutcome};
 
 /// Where what a task waits on its host for lies. A growth comes before a run operation, in
 /// every task that may wait on both.
@@ -114,8 +114,7 @@ impl StreamPoolSession {
 
     /// Move the block the waiting put writes from, or the waiting read fills, out of the session:
     /// the host's I/O owns it, on any thread, and nothing is copied. The task goes no further until
-    /// the op completes, and the block is given back first ([`Self::spill_run_give_back`]). Only on
-    /// a host that takes parts of any size: another's puts go from the task's part buffer.
+    /// the op is done and the block back ([`Self::spill_run_done`]). Only on a host that takes parts of any size: another's puts go from the task's part buffer.
     #[cfg(feature = "native")]
     pub fn spill_run_lend(&mut self) -> WcolResult<RunBlock> {
         let lent = match self.driver.spills() {
@@ -126,12 +125,18 @@ impl StreamPoolSession {
         lent.ok_or_else(|| "no run operation waits with a block to lend".into())
     }
 
-    /// Give back the block [`Self::spill_run_lend`] lent, before the op completes.
+    /// The waiting put or read is done, with the block [`Self::spill_run_lend`] lent for it.
     #[cfg(feature = "native")]
-    pub fn spill_run_give_back(&mut self, lent: RunBlock) -> WcolResult<()> {
+    pub fn spill_run_done(&mut self, lent: RunBlock) -> WcolResult<()> {
         match self.driver.spills() {
-            Some(Spills::Reducer(task)) => task.give_back_block(lent),
-            Some(Spills::Rows(rows)) => rows.give_back_block(lent),
+            Some(Spills::Reducer(task)) => {
+                task.give_back_block(lent)?;
+                task.complete_spill(HostAnswer::Run(RunOutcome::Done))
+            }
+            Some(Spills::Rows(rows)) => {
+                rows.give_back_block(lent)?;
+                rows.complete(RunOutcome::Done)
+            }
             None => Err("spill on a session that does not spill".into()),
         }
     }

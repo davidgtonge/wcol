@@ -359,9 +359,8 @@ fn a_spill_ops_block_moves_out_of_the_session_and_back() {
             let at = read.offset as usize;
             block.copy_from_slice(&runs[&read.object_key][at..at + read.length as usize]);
         }
-        s.spill_run_give_back(block.clone()).unwrap();
-        assert!(s.spill_run_give_back(block).is_err(), "it is back");
-        s.complete_spill(HostAnswer::run(true)).unwrap();
+        s.spill_run_done(block.clone()).unwrap();
+        assert!(s.spill_run_done(block).is_err(), "it is back");
     };
     let (got, _) = testutil::run_pool_in(RunParts::Any, &program(SPILLED), &inputs, serve).unwrap();
     assert!(got == expected && runs == in_place.runs);

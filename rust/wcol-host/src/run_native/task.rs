@@ -355,9 +355,12 @@ impl<W: Write> Task<W> {
             Completion::Spilled { block, waited } => {
                 self.measured.spill_wait += waited;
                 let done = HostAnswer::Run(RunOutcome::Done);
-                (self.spill.answered(SpillOp::Out, SpillOp::None))
-                    .and_then(|()| block.map_or(Ok(()), |block| session.spill_run_give_back(block)))
-                    .and_then(|()| self.measured.heap(|| session.complete_spill(done)))
+                (self.spill.answered(SpillOp::Out, SpillOp::None)).and_then(|()| {
+                    self.measured.heap(|| match block {
+                        Some(block) => session.spill_run_done(block),
+                        None => session.complete_spill(done),
+                    })
+                })
             }
             Completion::Grown(grant) => {
                 let answer = HostAnswer::Growth(grant);

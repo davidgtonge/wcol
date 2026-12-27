@@ -255,7 +255,8 @@ fn serve_run(task: &mut JoinTask, runs: &mut HashMap<String, Vec<u8>>) {
         SPILL_OP_RUN_READ => {
             let read = decode_run_read_open(plan).unwrap();
             let from = &runs[&read.object_key][read.offset as usize..];
-            task.spill_mut().read_into()
+            task.spill_mut()
+                .read_into()
                 .unwrap()
                 .copy_from_slice(&from[..read.length as usize]);
         }

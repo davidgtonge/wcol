@@ -129,34 +129,32 @@ impl Spill {
     /// there.
     pub fn take(&mut self, session: &mut StreamPoolSession, run: &RunOp) -> WcolResult<SpillIo> {
         let block = session.spill_run_lend()?;
-        let (key, len) = match run {
-            RunOp::Put(put) => (&put.object_key, put.byte_length),
-            RunOp::Read(read) => (&read.object_key, u64::from(read.length)),
-        };
-        if block.len() as u64 != len {
-            let why = format!("an op on run {key} is of {} bytes, not {len}", block.len());
-            return Err(bug(why));
-        }
         match run {
-            RunOp::Put(_) => self.put(key, block),
-            RunOp::Read(read) => self.read(key, read.offset, block),
+            RunOp::Put(put) if put.byte_length == block.len() as u64 => {
+                self.put(&put.object_key, block)
+            }
+            RunOp::Read(read) if u64::from(read.length) == block.len() as u64 => {
+                self.read(&read.object_key, read.offset, block)
+            }
+            _ => Err(bug(format!("{run:?} is of {} bytes", block.len()))),
         }
     }
 
     /// Place the part `from` at the end of run `key`, which must be the run written last: the put
     /// that writes it there.
     fn put(&mut self, key: &str, from: RunBlock) -> WcolResult<SpillIo> {
-        let end = self.bytes;
-        let (start, len) = self.runs.get(key).copied().unwrap_or((end, 0));
-        if start + len != end {
-            return Err(bug(format!("run {key} is written to after another run")));
+        let (at, grown) = (self.bytes, from.len() as u64);
+        match self.runs.get_mut(key) {
+            Some((start, len)) if *start + *len == at => *len += grown,
+            Some(_) => return Err(bug(format!("run {key} is written to after another run"))),
+            None => {
+                self.runs.insert(key.to_string(), (at, grown));
+            }
         }
-        let grown = from.len() as u64;
-        self.runs.insert(key.to_string(), (start, len + grown));
         self.bytes += grown;
         Ok(SpillIo::Put {
             file: Arc::clone(&self.file),
-            at: end,
+            at,
             from,
         })
     }

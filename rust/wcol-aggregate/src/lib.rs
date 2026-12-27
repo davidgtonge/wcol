@@ -367,7 +367,7 @@ impl Reducer {
     /// Put back the block [`Self::lend_block`] moved out.
     pub fn give_back_block(&mut self, lent: Box<[u8]>) -> Result<(), Error> {
         match self.io_block() {
-            Some((block, at)) if block.is_empty() && at.end <= lent.len() => {
+            Some((block, _)) if block.is_empty() => {
                 *block = lent;
                 Ok(())
             }

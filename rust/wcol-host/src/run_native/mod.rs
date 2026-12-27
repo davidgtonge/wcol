@@ -15,8 +15,8 @@
 //!   its edges' ends, and moves only those, so nothing guards a session while it steps.
 //! - **Reads** are byte ranges of a [`Source`], a file read in place (`pread`) or from elsewhere
 //!   ([`RangeRead`]), landing in the scan's own buffer, lent out and given back as edge buffers are (copy 1 stays gone off the
-//!   worker's thread); claims are answered inline from [`claims`]; spill runs go to a file per
-//!   task, in a directory per run ([`spill`]).
+//!   worker's thread); claims are answered inline from [`claims`]; spill runs go to a temporary
+//!   file per task ([`spill`]).
 //! - **I/O is the I/O pool's** ([`Io`](io::Io)): a source read, or a spill put or read, takes a place in
 //!   its bounded submission queue, its buffer lent with it until it completes, so no worker
 //!   waits on a file: the task waits on its op while the worker runs another, and the op's
@@ -113,19 +113,17 @@ pub fn run_native<W: Write + Send>(
     budget: u64,
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
-    let executor = executor.into();
-    let prepared = prepare(exec, sources, budget, executor, sink)?;
-    match executor {
+    match executor.into() {
         Executor::Single(order) => {
-            let Prepared {
-                tasks,
-                claims,
-                pool,
-            } = prepared;
-            let (tasks, memory) = single::run(tasks, claims, pool, sources, order)?;
+            let prepared = prepare(exec, sources, budget, order, sink)?;
+            let (tasks, memory) = single::run(prepared, sources)?;
             finish_run(tasks, Waited::default(), memory)
         }
-        Executor::Threads(threads) => run_threads(prepared, sources, threads, None),
+        Executor::Threads(threads) => run_threads(
+            prepare(exec, sources, budget, threads, sink)?,
+            sources,
+            None,
+        ),
     }
 }
 
@@ -139,35 +137,27 @@ pub fn run_until_stopped<W: Write + Send>(
     stop: &AtomicBool,
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
-    let prepared = prepare(exec, sources, budget, Executor::Threads(threads), sink)?;
-    run_prepared(prepared, sources, threads, None, stop)
+    let prepared = prepare(exec, sources, budget, threads, sink)?;
+    run_prepared(prepared, sources, None, stop)
 }
 
-/// Run `prepared` on the threaded executor, its crossing edges' events coming from `outside`:
+/// Run `prepared` on its threads, its crossing edges' events coming from `outside`:
 /// what it measured, once every task has ended.
 pub fn run_threads<W: Write + Send>(
-    prepared: Prepared<W>,
+    prepared: Prepared<W, Threads>,
     sources: &[Source<'_>],
-    threads: Threads,
     outside: Option<Outside>,
 ) -> Result<NativeRun<W>, NativeError> {
-    run_prepared(prepared, sources, threads, outside, &AtomicBool::new(false))
+    run_prepared(prepared, sources, outside, &AtomicBool::new(false))
 }
 
 fn run_prepared<W: Write + Send>(
-    prepared: Prepared<W>,
+    prepared: Prepared<W, Threads>,
     sources: &[Source<'_>],
-    threads: Threads,
     outside: Option<Outside>,
     stop: &AtomicBool,
 ) -> Result<NativeRun<W>, NativeError> {
-    let Prepared {
-        tasks,
-        claims,
-        pool,
-    } = prepared;
-    let (tasks, waited, memory) =
-        threads::run(tasks, claims, pool, sources, threads, outside, stop)?;
+    let (tasks, waited, memory) = threads::run(prepared, sources, outside, stop)?;
     finish_run(tasks, waited, memory)
 }
 
@@ -189,11 +179,13 @@ pub fn check_budget(
 }
 
 /// The tasks to run, none open yet, with their scans' claim queues and the pool left once
-/// the host's structures and every task's floor are reserved.
-pub struct Prepared<W> {
+/// the host's structures and every task's floor are reserved, and the executor `E`, an [`Order`]
+/// or [`Threads`], that they are reserved for and run on.
+pub struct Prepared<W, E> {
     tasks: Vec<Slot<W>>,
     claims: Claims,
     pool: Pool,
+    executor: E,
 }
 
 /// Which end of a crossing edge is in this process.
@@ -207,18 +199,18 @@ pub enum Here {
 /// floor from `budget` ([`reserve`]), so a graph refused opens nothing, then make each task, its
 /// ports the size of its edges and a sink with its writer, and give each edge's ends to its
 /// tasks. A task opens on the thread that first runs it ([`task::Unopened::session`]).
-fn prepare<W: Write>(
+fn prepare<W: Write, E: Copy + Into<Executor>>(
     exec: &ExecutionPlan,
     sources: &[Source<'_>],
     budget: u64,
-    executor: Executor,
+    executor: E,
     mut sink: impl FnMut(u32) -> W,
-) -> Result<Prepared<W>, NativeError> {
+) -> Result<Prepared<W, E>, NativeError> {
     let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let (programs, pool) = reserve(tasks, &wiring, wiring.wires.len(), executor, budget)?;
+    let (programs, pool) = reserve(tasks, &wiring, wiring.wires.len(), executor.into(), budget)?;
     let mut unopened: Vec<Unopened<W>> = tasks
         .iter()
         .zip(wiring.tasks)
@@ -247,6 +239,7 @@ fn prepare<W: Write>(
         tasks: unopened.into_iter().map(Slot::Unopened).collect(),
         claims: Claims::new(tasks),
         pool,
+        executor,
     })
 }
 
@@ -274,7 +267,7 @@ fn opening(task: &ExecutionTask, sources: &[Source<'_>]) -> Result<Opening, Nati
 /// executor as a graph does ([`run_threads`]), its transport waking it from
 /// outside ([`outside`]) as it moves each edge's far half.
 pub struct Alone {
-    pub prepared: Prepared<std::io::Sink>,
+    pub prepared: Prepared<std::io::Sink, Threads>,
     /// Each input port's far half, by port: the transport publishes what the port's producer
     /// sends into the buffers it gives back.
     pub inputs: Vec<Receiving>,
@@ -299,7 +292,7 @@ pub fn alone(
     program: &[u8],
     Crossing { inputs, outputs }: Crossing,
     budget: u64,
-    executor: Executor,
+    threads: Threads,
     mut ring: impl FnMut(Here, u32) -> Ring,
 ) -> Result<Alone, NativeError> {
     let graph = |error: String| NativeError::Graph(error);
@@ -325,7 +318,7 @@ pub fn alone(
     };
     let tasks = std::slice::from_ref(&task);
     let edges = (inputs + outputs) as usize;
-    let (programs, pool) = reserve(tasks, &wiring, edges, executor, budget)?;
+    let (programs, pool) = reserve(tasks, &wiring, edges, threads.into(), budget)?;
     let program = programs
         .into_iter()
         .next()
@@ -351,6 +344,7 @@ pub fn alone(
         tasks: vec![Slot::Unopened(unopened)],
         claims: Claims::new(tasks),
         pool,
+        executor: threads,
     };
     Ok(Alone {
         prepared,

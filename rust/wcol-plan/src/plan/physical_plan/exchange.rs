@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::plan::{range_sample, range_sort};
-use std::num::NonZeroU64;
 use wcol_exec::tasks::scan::program::{distinct_columns, scan_computations, RowSend};
 
 /// How a hash exchange lays rows out over the tasks after it: each key of columns `keys` in
@@ -120,9 +119,7 @@ fn sorted_bytes(columns: &[u32], rows: u64, metadata: &ParquetMetadataCatalog) -
     let texts = chunks.filter(|chunk| text(&chunk.column));
     texts.fold(
         rows.saturating_mul(window_row_bytes(columns.len(), &[])),
-        |bytes, chunk| {
-            bytes.saturating_add(chunk.uncompressed.map_or(chunk.length, NonZeroU64::get))
-        },
+        |bytes, chunk| bytes.saturating_add(chunk.weight()),
     )
 }
 

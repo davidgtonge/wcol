@@ -30,6 +30,13 @@ pub struct ChunkMeta {
     pub int_range: Option<(i64, i64)>,
 }
 
+impl ChunkMeta {
+    /// As [`wcol_parquet::footer::Chunk::weight`].
+    pub fn weight(&self) -> u64 {
+        self.uncompressed.map_or(self.length, NonZeroU64::get)
+    }
+}
+
 /// A chunk's integer bounds, read as signed, as the scanner widens INT32 and INT64: `None`
 /// when the footer lacks one, or gives a max below the min.
 pub(crate) fn int_range(min: Option<i64>, max: Option<i64>) -> Option<(i64, i64)> {

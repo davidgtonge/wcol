@@ -201,12 +201,11 @@ impl OwnedWcolBatch {
     }
 
     /// One more row, NULL in every column: a value of zero (an empty string, id 0), not
-    /// present. An empty `nulls` means every row is present, so it is filled out first.
+    /// present.
     pub fn push_null_row(&mut self) -> WcolResult<()> {
         if self.selection.is_some() {
             return Err("a NULL row pushed to a masked batch".into());
         }
-        let rows = self.row_count;
         for col in &mut self.columns {
             match &mut col.data {
                 OwnedData::I64(IntVec::I64(v)) => v.push(0),
@@ -217,25 +216,27 @@ impl OwnedWcolBatch {
                 OwnedData::DictId { ids, .. } => ids.push(0),
                 OwnedData::Utf8 { offsets, .. } => {
                     let end = offsets.last().copied().unwrap_or(0);
-                    offsets.resize(rows + 2, end);
+                    offsets.push(end);
                 }
             }
-            col.nulls.resize(rows, 1);
             col.nulls.push(0);
         }
         self.row_count += 1;
         Ok(())
     }
 
+    /// Say its columns hold `rows` rows: an error unless each has a value and a presence for
+    /// every one, and no more.
     pub fn set_row_count(&mut self, rows: usize) -> WcolResult<()> {
         for col in &self.columns {
-            let len = match &col.data {
-                OwnedData::I64(values) => values.view().len(),
-                OwnedData::F64(values) => values.view().len(),
-                OwnedData::DictId { ids, .. } => ids.len(),
-                OwnedData::Utf8 { .. } => col.nulls.len(),
+            let aligned = match &col.data {
+                OwnedData::I64(values) => values.view().len() == rows,
+                OwnedData::F64(values) => values.view().len() == rows,
+                OwnedData::DictId { ids, .. } => ids.len() == rows,
+                // A leading 0, then each row's end.
+                OwnedData::Utf8 { offsets, .. } => offsets.len().checked_sub(1) == Some(rows),
             };
-            if len != rows && rows != 0 {
+            if !aligned || col.nulls.len() != rows {
                 return Err(WcolError::from("misaligned batch columns"));
             }
         }
@@ -573,8 +574,10 @@ impl OwnedWcolBatch {
             }
             gather(&mut dest.nulls, col.nulls(), rows);
         }
-        let next = self.row_count + rows.len();
-        self.set_row_count(next)
+        // Not checked again by [`Self::set_row_count`]: every column took a value and a presence
+        // for each of `rows`, and a top-k comes here for each row it keeps, of every column.
+        self.row_count += rows.len();
+        Ok(())
     }
 
     /// Build a batch view whose column slices borrow `self`, its columns in `out`, which is

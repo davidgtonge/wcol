@@ -23,6 +23,29 @@ pub enum AggKind {
     VarSamp,
 }
 
+/// What an aggregate's value is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggValue {
+    /// A whole number, and never NULL.
+    Count,
+    /// A float, or NULL.
+    Float,
+    /// Of its column's type, or NULL.
+    OfColumn,
+}
+
+impl AggKind {
+    pub fn value(self) -> AggValue {
+        match self {
+            Self::CountStar | Self::Count | Self::CountDistinct | Self::ApproxDistinct => {
+                AggValue::Count
+            }
+            Self::Avg | Self::VarPop | Self::VarSamp => AggValue::Float,
+            Self::Sum | Self::Min | Self::Max => AggValue::OfColumn,
+        }
+    }
+}
+
 /// Its name in SQL.
 impl std::fmt::Display for AggKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

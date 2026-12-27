@@ -253,7 +253,12 @@ impl DictEntries {
 /// entries it has. A scan gives each row group's column one dictionary, and a stream's
 /// dictionary only grows by appending, so the count tells a grown one apart and tables
 /// built for its first entries stay right for them.
-pub type DictionaryId = (u32, u32, usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DictionaryId {
+    pub scope: u32,
+    pub column: u32,
+    pub entries: usize,
+}
 
 /// One installed dictionary for a `(dict_scope, column_id)` pair.
 #[derive(Clone, Debug, PartialEq)]
@@ -273,7 +278,11 @@ impl DictionaryValues {
     }
 
     pub fn id(&self) -> DictionaryId {
-        (self.scope, self.column, self.entry_count())
+        DictionaryId {
+            scope: self.scope,
+            column: self.column,
+            entries: self.entry_count(),
+        }
     }
 
     /// The entries at `ids`, in that order, under the same scope and column.
@@ -318,7 +327,11 @@ impl<'a> DictRef<'a> {
                 scope,
                 column,
                 entries,
-            } => (scope, column, entries.len()),
+            } => DictionaryId {
+                scope,
+                column,
+                entries: entries.len(),
+            },
             DictRef::Shared(dictionary) => dictionary.id(),
         }
     }

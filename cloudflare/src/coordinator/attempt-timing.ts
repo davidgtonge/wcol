@@ -4,6 +4,7 @@ import { type GraphTiming } from "../../../src/runtime/coordinator/run-graph.ts"
 import {
   summarizeStages,
   type StageSpan,
+  type StageSummary,
   type StageTimeline,
 } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import { slotsObjectKey } from "../node/records.ts";
@@ -114,6 +115,39 @@ function reducerSpans(entries: readonly TaskRecordEntry[]): StageSpan[] {
   return spans;
 }
 
+/** The job's one timing file, whichever attempt wrote it. */
+const timingKey = (jobId: string) => `_jobs/${jobId}/timing.json`;
+
+/**
+ * What a job's status reports of `timing.json`: schedule counters and a per-stage summary, of
+ * the attempt that wrote the file last. Each attempt writes it after it ends, so `timingAttempt`
+ * is an earlier attempt than the job's until that one's lands: a failed one's, after a retry.
+ */
+export type AttemptTiming = {
+  timingAttempt: number;
+  schedule?: { openedEdges?: number };
+  stages?: StageSummary[];
+  usage?: AttemptUsage;
+};
+
+export async function readAttemptTiming(ctx: GraphJobContext, jobId: string): Promise<AttemptTiming | undefined> {
+  const object = await ctx.env.OUTPUT.get(timingKey(jobId));
+  if (!object || object.body === null) return undefined;
+  try {
+    const { attempt, schedule, stages, usage } = JSON.parse(await object.text()) as Omit<AttemptTiming, "timingAttempt"> & { attempt?: unknown };
+    if (typeof attempt !== "number") return undefined;
+    return {
+      timingAttempt: attempt,
+      ...(schedule ? { schedule: { openedEdges: schedule.openedEdges } } : {}),
+      ...(stages ? { stages } : {}),
+      ...(usage ? { usage } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Write `attempt`'s timing, unless a later attempt's is there: one that lost the job may be the last to end. */
 export async function writeAttemptTiming(
   ctx: GraphJobContext,
   job: GraphJobRecord,
@@ -124,8 +158,10 @@ export async function writeAttemptTiming(
 ): Promise<void> {
   const records = graph ? await taskRecords(ctx, job, attempt, graph, failure !== undefined).catch(() => []) : [];
   const spans = [...report.timeline.spans(), ...reducerSpans(records)];
+  const written = await readAttemptTiming(ctx, job.jobId);
+  if (written && written.timingAttempt > attempt) return;
   await ctx.env.OUTPUT.put(
-    `_jobs/${job.jobId}/timing.json`,
+    timingKey(job.jobId),
     JSON.stringify({
       attempt,
       outcome: failure === undefined ? "ok" : "failed",

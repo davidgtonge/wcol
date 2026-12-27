@@ -5,6 +5,7 @@ import { taskSources } from "../cloudflare/src/coordinator/record.ts";
 import { streamed, type StreamedTask } from "../cloudflare/src/node/program.ts";
 import { readScanReceipt, readUploadReceipt, type ScanReceipt } from "../cloudflare/src/node/receipts.ts";
 import { isSecondary, WcolError } from "../src/runtime/error-class.ts";
+import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 const body = (value: unknown) => new TextEncoder().encode(typeof value === "string" ? value : JSON.stringify(value));
 
@@ -124,7 +125,7 @@ describe("a task's streamed body", () => {
   const never = new Promise<WcolError>(() => undefined);
   const task = (onFailure: StreamedTask["onFailure"]) => {
     const streamedTask: StreamedTask = {
-      env: {},
+      env: { OUTPUT: createMemoryR2SpillBucket() },
       jobId: "job",
       attempt: 1,
       taskId: 4,

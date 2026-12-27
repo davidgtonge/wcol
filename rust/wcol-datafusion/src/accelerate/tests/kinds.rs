@@ -86,7 +86,7 @@ async fn both(test: &str) -> (File, [SessionContext; 2]) {
     let path = file.0.to_str().unwrap();
     let options = Default::default();
     alone.register_parquet("t", path, options).await.unwrap();
-    let beside = beside(alone.clone(), |_| true);
+    let beside = beside(alone.clone(), |_| Some(0));
     (file, [alone, beside])
 }
 
@@ -296,4 +296,22 @@ async fn a_case_that_grows_too_large_is_left_to_datafusion() {
     let sql = format!("SELECT n, COUNT(*) FROM {from} GROUP BY n");
     assert!(!is_asked_whole(&beside, &sql).await);
     assert_eq!(answer(&beside, &sql).await, answer(&alone, &sql).await);
+}
+
+/// Each kind of query has a smallest table of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn wcol_is_given_a_table_large_enough_for_the_kind() {
+    let (_file, [alone, _]) = both("wcol_is_given_a_table_large_enough_for_the_kind").await;
+    let beside = beside(alone, |kind| match kind {
+        Kind::Whole { .. } => Some(1_001),
+        Kind::FirstGroups(_) => Some(1_000),
+        _ => None,
+    });
+    let groups = "SELECT s, COUNT(*) FROM t GROUP BY s LIMIT 3";
+    let whole = "SELECT COUNT(DISTINCT s) FROM t";
+    assert!(is_asked_whole(&beside, groups).await);
+    assert!(!is_asked_whole(&beside, whole).await);
+    let shown = answer(&beside, &format!("EXPLAIN VERBOSE {whole}")).await;
+    let why = "faster at Whole { works_out: Distinct, filtered: false } over a table of 1000 rows";
+    assert!(shown.join("\n").contains(why), "{shown:?}");
 }

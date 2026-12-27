@@ -22,11 +22,11 @@ use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_common::ScalarValue;
 use futures::StreamExt;
 
-use super::{beside, is_faster};
+use super::{beside, least_rows};
 
 /// `context` with a WCOL that is given all that it is faster at, of tables of any size.
 fn accelerated(context: SessionContext) -> SessionContext {
-    beside(context, is_faster)
+    beside(context, |kind| least_rows(kind).map(|_| 0))
 }
 
 /// A directory of a test's own, which goes when it ends.

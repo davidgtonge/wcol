@@ -104,7 +104,7 @@ pub(super) trait Host {
     fn submit(&mut self, at: usize, io: Io) -> Option<Completion>;
     /// Ask the pool for task `at`'s growth: its answer, granted or refused, or `None` for one
     /// that waits until memory comes back, and lands for the task then.
-    fn grow(&mut self, at: usize, plan: GrowPlan) -> WcolResult<Option<Completion>>;
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion>;
     /// Task `at` has grown: its growth's temporary bytes go back to the pool.
     fn grown(&mut self, at: usize, grown: Grown) -> Result<(), BadTransition>;
     /// Another task failed, and the run stops.
@@ -444,7 +444,7 @@ impl<W: Write> Task<W> {
             match spill_step(session.spill_op(), session.spill_append_bytes()).map_err(fail)? {
                 SpillStep::Grow(plan) => {
                     self.spill.op = SpillOp::Asked;
-                    return self.took(host.grow(at, plan).map_err(fail)?);
+                    return self.took(host.grow(at, plan));
                 }
                 // Each part is written once its put completes, and nothing syncs a run that lives
                 // only as long as its task.

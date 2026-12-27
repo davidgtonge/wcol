@@ -656,10 +656,9 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         None
     }
 
-    fn grow(&mut self, at: usize, plan: GrowPlan) -> WcolResult<Option<Completion>> {
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
         let state = &mut self.shared.lock();
-        let grant = self.shared.change(state, |table| table.grow(at, plan))?;
-        Ok(grant.map(Completion::Grown))
+        Completion::to_growth(self.shared.change(state, |table| table.grow(at, plan)))
     }
 
     fn grown(&mut self, at: usize, grown: Grown) -> Result<(), BadTransition> {

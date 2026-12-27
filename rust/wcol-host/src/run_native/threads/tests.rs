@@ -288,8 +288,8 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
         let taken = std::thread::scope(|scope| {
             let shared = &shared;
             let mut worker = Worker { scope, shared };
-            assert!(worker.grow(0, plan).unwrap().is_some());
-            assert!(worker.grow(1, plan).unwrap().is_none(), "it waits");
+            assert!(worker.grow(0, plan).is_some());
+            assert!(worker.grow(1, plan).is_none(), "it waits");
             scope.spawn(move || work(scope, shared));
             // Long enough that the worker waits by then: sooner, the test sees less.
             std::thread::sleep(Duration::from_millis(50));

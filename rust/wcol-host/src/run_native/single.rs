@@ -200,9 +200,9 @@ impl<W> Host for Sched<'_, W> {
         self.complete(at, completion)
     }
 
-    fn grow(&mut self, at: usize, plan: GrowPlan) -> WcolResult<Option<Completion>> {
-        let grant = self.table.grow(at, plan)?;
-        Ok(grant.and_then(|grant| self.complete(at, Completion::Grown(grant))))
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
+        let answer = Completion::to_growth(self.table.grow(at, plan))?;
+        self.complete(at, answer)
     }
 
     fn grown(&mut self, at: usize, grown: Grown) -> Result<(), BadTransition> {
@@ -246,8 +246,8 @@ mod tests {
             clock: 0,
             pick: None,
         };
-        assert!(sched.grow(0, plan(2, 8)).unwrap().is_some());
-        assert!(sched.grow(1, plan(8, 0)).unwrap().is_none(), "it waits");
+        assert!(sched.grow(0, plan(2, 8)).is_some());
+        assert!(sched.grow(1, plan(8, 0)).is_none(), "it waits");
         assert!(sched.completions(1).is_empty());
         sched.grown(0, grown()).unwrap();
         assert_eq!(sched.completions(1).len(), 1);

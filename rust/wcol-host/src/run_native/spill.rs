@@ -102,6 +102,9 @@ pub(super) struct Grown(());
 impl Spill {
     /// Step `session`, the task's, for `work`: its status, and the growth done if one was granted,
     /// as it is in the step after its answer is applied.
+    // Left to itself, the compiler puts the session's whole step in here, and a round in two: 0.04%
+    // of Q16's instructions.
+    #[inline(always)]
     pub fn step(&mut self, session: &mut StreamPoolSession, work: u32) -> (u32, Option<Grown>) {
         let status = session.step(work);
         if self.op != SpillOp::Granted {

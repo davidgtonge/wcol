@@ -51,7 +51,7 @@ use super::measure::{Ended, Waited};
 use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
 use super::run::{BadTransition, Enqueue, Idle, Passed, Taken};
-use super::table::Landed;
+use super::table::{Landed, Started};
 use super::task::{ended, waiting, Host, Slot, Table, Task};
 use super::{NativeError, Prepared, Source};
 
@@ -402,7 +402,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             }
             continue;
         };
-        let (at, task) = match state.table.start(index) {
+        let Started { at, task, room } = match state.table.start(index) {
             Ok(Some(taken)) => taken,
             Ok(None) => continue,
             Err(bad) => {
@@ -414,7 +414,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
         // Opened here if it never ran, outside the lock.
         let task = match task {
             Taken::Open(task) => task,
-            Taken::Unopened(unopened) => match caught(unopened.id, || unopened.session()) {
+            Taken::Unopened(unopened) => match caught(unopened.id, || unopened.session(room)) {
                 Ok(session) => unopened.opened(session),
                 Err(error) => {
                     state = shared.lock();

@@ -126,7 +126,12 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
         );
         {
             let mut state = shared.lock();
-            let Ok(Some((0, Taken::Open(task)))) = state.table.start(0) else {
+            let Ok(Some(Started {
+                at: 0,
+                task: Taken::Open(task),
+                ..
+            })) = state.table.start(0)
+            else {
                 panic!("the first task, which is open, starts");
             };
             let Ok((Passed::End(task), _)) = state.table.passed(0, task, true) else {
@@ -198,7 +203,12 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
         {
             let table = &mut shared.lock().table;
             // The second is blocked, on a growth there is room for once the first has grown.
-            let Ok(Some((1, Taken::Open(task)))) = table.start(1) else {
+            let Ok(Some(Started {
+                at: 1,
+                task: Taken::Open(task),
+                ..
+            })) = table.start(1)
+            else {
                 panic!("the second task, which is open, starts");
             };
             assert!(matches!(
@@ -206,7 +216,7 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
                 Ok((Passed::Parked, _))
             ));
             // The first runs, on this thread.
-            assert!(matches!(table.start(0), Ok(Some((0, _)))));
+            assert!(matches!(table.start(0), Ok(Some(Started { at: 0, .. }))));
         }
         let taken = std::thread::scope(|scope| {
             let shared = &shared;

@@ -21,7 +21,7 @@ use wcol_exec::transport::spill::{Grant, GrowPlan};
 
 use super::claims::Claims;
 use super::io::Completion;
-use super::memory::Pool;
+use super::memory::{Pool, Room};
 use super::run::{idle, Asked, BadTransition, Enqueue, Idle, Life, Outstanding, Passed, Taken};
 
 /// The table of tasks not opened yet `U`, open `T` and ended `E`.
@@ -42,8 +42,14 @@ pub(super) struct Table<U, T, E> {
     unfinished: usize,
 }
 
-/// Where a task taken to run is in the table, and the task.
-type Started<U, T> = (usize, Taken<U, T>);
+/// A task taken to run.
+pub(super) struct Started<U, T> {
+    /// Where it is in the table.
+    pub at: usize,
+    pub task: Taken<U, T>,
+    /// The room it opens in, if it has not.
+    pub room: Room,
+}
 
 /// What became of a completion.
 pub(super) enum Landed {
@@ -108,11 +114,12 @@ impl<U, T, E> Table<U, T, E> {
     /// which is queued again once a task ends ([`Pool::open`]).
     pub fn start(&mut self, index: usize) -> Result<Option<Started<U, T>>, BadTransition> {
         let at = self.ready.swap_remove(index);
-        if !self.pool.open(at) {
+        let Some(room) = self.pool.open(at) else {
             self.turned_away.push(at);
             return Ok(None);
-        }
-        Ok(Some((at, self.slots[at].start()?)))
+        };
+        let task = self.slots[at].start()?;
+        Ok(Some(Started { at, task, room }))
     }
 
     /// A pass of `task`, task `at`, is over, `finished` or blocked: what became of it, and, of a

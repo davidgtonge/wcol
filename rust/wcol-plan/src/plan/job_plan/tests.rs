@@ -183,13 +183,10 @@ fn a_native_host_reads_one_buffer_ahead() {
     let window = |body: &str| {
         let mut config = PhysicalPlannerConfig::default();
         hint(&mut config, body).unwrap();
-        (config.fetch_depth, config.reads_ahead)
+        (config.read_window.reads, config.read_window.ahead)
     };
     assert_eq!(window(r#"{"sql":"SELECT 1"}"#), (8, None));
-    assert_eq!(
-        window(r#"{"host":"native"}"#),
-        (NATIVE_FETCH_DEPTH, Some(NATIVE_READS_AHEAD))
-    );
+    assert_eq!(window(r#"{"host":"native"}"#), (2, Some(1)));
 }
 
 #[test]

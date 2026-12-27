@@ -663,9 +663,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   within what its scans may take together (below). A scan whose
   floor at its scanner's own limit (60 MiB) passes its share gets the largest limit, in whole
   MiB, at which it fits, its read window shrinking with it (`fit_scan`). Natively the read
-  window is two reads of 2 MiB (`NATIVE_FETCH_DEPTH`), not R2's eight: a `pread` of the local
+  window is two reads of 2 MiB (`ReadWindow::NATIVE`), not R2's eight: a `pread` of the local
   file needs no more ahead, and each read is 2 MiB of floor. Those bytes are split into a
-  buffer for each column the scan reads and one more (`NATIVE_READS_AHEAD`, at most eight
+  buffer for each column the scan reads and one more (its `ahead`, at most eight
   buffers): in two buffers, a scan of more columns dropped buffers it had read and read them
   again (Q22 read 8.6 GiB, 5.6 in five buffers). A read-back, which takes a few rows' pages of
   each chunk, keeps two. A scan reserves its dictionaries what they likely need (below), never

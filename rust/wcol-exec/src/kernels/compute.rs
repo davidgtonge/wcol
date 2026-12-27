@@ -230,7 +230,6 @@ impl Kind {
             | ColumnExpr::Math { .. }
             | ColumnExpr::Round { .. }
             | ColumnExpr::Compare { .. }
-            | ColumnExpr::TruncMinute { .. }
             | ColumnExpr::DatePart { .. }
             | ColumnExpr::DateTrunc { .. }
             | ColumnExpr::DateSub { .. }
@@ -360,7 +359,6 @@ impl Computing {
                 | ColumnExpr::Math { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
-                | ColumnExpr::TruncMinute { .. }
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
                 | ColumnExpr::DateSub { .. }

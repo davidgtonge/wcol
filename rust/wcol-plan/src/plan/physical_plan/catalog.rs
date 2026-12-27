@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use wcol_data::catalog::PhysicalType;
+use wcol_data::catalog::{PhysicalType, TimeUnit};
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
@@ -317,9 +317,11 @@ impl ParquetMetadataCatalog {
                 (distinct(id), None)
             }
             ColumnExpr::Compare { .. } => (Some(2), Some((0, 1))),
-            ColumnExpr::TruncMinute { seconds } => {
-                trunc_minute_statistics(distinct(seconds), range(seconds))
-            }
+            ColumnExpr::DateTrunc {
+                column: seconds,
+                field: DateField::Minute,
+                ticks: Ticks::Of(TimeUnit::Seconds),
+            } => trunc_minute_statistics(distinct(seconds), range(seconds)),
             ColumnExpr::MinuteOfHour { seconds } => {
                 (min_known(distinct(seconds), Some(60)), Some((0, 59)))
             }
@@ -502,7 +504,12 @@ mod tests {
         assert_eq!(range(arith(ArithOp::Mul, 0, 2)), Some((-int32_max, 0)));
         assert_eq!(range(arith(ArithOp::Mul, 1, 1)), None, "past INT64");
         assert_eq!(range(arith(ArithOp::Rem, 0, 3)), None);
-        assert_eq!(range(ColumnExpr::TruncMinute { seconds: 1 }), None);
+        let minute = ColumnExpr::DateTrunc {
+            column: 1,
+            field: DateField::Minute,
+            ticks: Ticks::Of(TimeUnit::Seconds),
+        };
+        assert_eq!(range(minute), None);
     }
 
     #[test]

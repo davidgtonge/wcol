@@ -3,7 +3,7 @@ use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
 use wcol_data::mask::is_set;
 
 use super::*;
-use crate::kernels::compute::tests::Rng;
+use crate::kernels::compute::tests::{minute_of, Rng};
 
 /// A number a column holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -240,7 +240,7 @@ fn numbers_compute_as_duckdb_does() {
         truths([Some(0), Some(1), Some(0), Some(1), None])
     );
     assert_eq!(compare(CmpOp::Eq, 2, 2), truths([Some(1); 5]));
-    let minute = run(ColumnExpr::TruncMinute { seconds: 1 }, None);
+    let minute = run(minute_of(1), None);
     assert_eq!(
         minute,
         ints([Some(0), Some(0), Some(0), Some(-60), Some(0)])

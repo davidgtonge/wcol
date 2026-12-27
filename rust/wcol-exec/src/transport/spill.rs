@@ -243,11 +243,9 @@ pub struct RunPutPlan {
     pub last: bool,
     /// Bytes in this part.
     pub byte_length: u64,
-    /// Records in the whole run.
-    pub record_count: u64,
 }
 
-const RUN_PUT_TRAILER: usize = 4 + 1 + 8 + 8;
+const RUN_PUT_TRAILER: usize = 4 + 1 + 8;
 
 #[derive(Clone, Debug)]
 pub struct RunReadPlan {
@@ -276,7 +274,6 @@ pub fn decode_run_put_open(payload: &[u8]) -> WcolResult<RunPutPlan> {
             part: u32::from_le_bytes(take(&mut cur)?),
             last: take(&mut cur)? != [0],
             byte_length: u64::from_le_bytes(take(&mut cur)?),
-            record_count: u64::from_le_bytes(take(&mut cur)?),
         })
     };
     Ok(plan().ok_or("run put trailer truncated")?)
@@ -293,7 +290,6 @@ pub fn encode_run_put_open(plan: &RunPutPlan) -> WcolResult<Vec<u8>> {
     out.extend_from_slice(&plan.part.to_le_bytes());
     out.push(u8::from(plan.last));
     out.extend_from_slice(&plan.byte_length.to_le_bytes());
-    out.extend_from_slice(&plan.record_count.to_le_bytes());
     Ok(out)
 }
 
@@ -348,7 +344,6 @@ mod tests {
             part: 3,
             last: true,
             byte_length: 1 << 40,
-            record_count: 77,
         };
         let wire = encode_run_put_open(&put).unwrap();
         let decoded = |wire: &[u8]| {
@@ -359,13 +354,12 @@ mod tests {
                         part,
                         last,
                         byte_length,
-                        record_count,
                     } = plan;
-                    (object_key, part, last, byte_length, record_count)
+                    (object_key, part, last, byte_length)
                 })
                 .map_err(failed)
         };
-        assert_eq!(decoded(&wire), Ok((key.into(), 3, true, 1 << 40, 77)));
+        assert_eq!(decoded(&wire), Ok((key.into(), 3, true, 1 << 40)));
         for end in 0..wire.len() {
             let why = match end < 4 + RUN_PUT_TRAILER {
                 true => "run put open payload truncated",

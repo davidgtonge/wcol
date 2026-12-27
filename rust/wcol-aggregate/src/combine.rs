@@ -513,10 +513,11 @@ impl Combining<'_> {
 
     /// The group of each key, held in `ids`, key `i` being
     /// `keys[key_offsets[i]..key_offsets[i + 1]]`, as the schema's tables store it
-    /// ([`Schema::packing`]), and its hash `hashes[i]` ([`crate::schema::key_hash`]): the offsets need not start at 0, so a batch resumes at row
-    /// `k` with `key_offsets[k..]` and `hashes[k..]`. New groups are inserted with every state
-    /// empty. The leading keys have groups: fewer than all when the table is full, and the caller
-    /// then updates those rows, flushes and asks again for the rest.
+    /// ([`Schema::packing`]), and its hash `hashes[i]` ([`crate::schema::key_hash`]): the offsets
+    /// need not start at 0, so a batch resumes at row `k` with `key_offsets[k..]` and
+    /// `hashes[k..]`. New groups are inserted with every state empty. The leading keys have groups:
+    /// fewer than all when the table is full, and the caller then updates those rows, flushes and
+    /// asks again for the rest.
     ///
     /// Offsets that are no keys' are `Internal` or `KeyTooLong`, never a panic: ones that go
     /// backwards, give a key another length than the schema packs or holds, or end past `keys`.

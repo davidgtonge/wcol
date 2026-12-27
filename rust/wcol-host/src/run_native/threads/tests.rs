@@ -96,12 +96,14 @@ fn a_task_that_failed_is_kept_in_the_table() {
 #[derive(Debug)]
 struct Late {
     fails: bool,
+    answered: AtomicBool,
 }
 
 impl RangeRead for Late {
     fn read_exact_at(&self, _: &mut [u8], _: u64) -> WcolResult<()> {
         // Long enough that the worker waits by then: sooner, the test sees less.
         std::thread::sleep(Duration::from_millis(50));
+        self.answered.store(true, Ordering::Relaxed);
         match self.fails {
             true => Err(WcolError::new(ErrorClass::Retryable, "gone")),
             false => Ok(()),
@@ -116,7 +118,10 @@ impl RangeRead for Late {
 #[test]
 fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
     for fails in [false, true] {
-        let late = Late { fails };
+        let late = Late {
+            fails,
+            answered: AtomicBool::new(false),
+        };
         let sources = [Source::Remote(&late)];
         let going = AtomicBool::new(false);
         let shared = shared(
@@ -130,15 +135,17 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
                 at: 0,
                 task: Taken::Open(task),
                 ..
-            })) = state.table.start(0)
+            })) = shared.change(&mut state, |table| table.start(0))
             else {
                 panic!("the first task, which is open, starts");
             };
-            let Ok((Passed::End(task), _)) = state.table.passed(0, task, true) else {
+            let passed = shared.change(&mut state, |table| table.passed(0, task, true));
+            let Ok((Passed::End(task), _)) = passed else {
                 panic!("a finished task is its worker's to end");
             };
             let end = task.end().unwrap();
-            assert_eq!(state.table.ended(0, end), Ok(0));
+            let ended = shared.change(&mut state, |table| table.ended(0, end));
+            assert_eq!(ended, Ok(()));
             state.free_places -= 1;
             let read = Read {
                 ticket: 0,
@@ -151,10 +158,12 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
         }
         let (over, ended) = channel();
         let ended = std::thread::scope(|scope| {
-            let shared = &shared;
+            let (shared, late) = (&shared, &late);
             scope.spawn(move || {
+                // The I/O thread has the read by then, and holds its place.
+                within(TEN_SECONDS, || shared.lock().submitted.is_empty());
                 work(scope, shared);
-                over.send(())
+                over.send(late.answered.load(Ordering::Relaxed))
             });
             scope.spawn(|| io(shared, None));
             let ended = ended.recv_timeout(Duration::from_secs(10));
@@ -163,7 +172,8 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
             ended
         });
         let state = shared.lock();
-        assert_eq!(ended, Ok(()), "read fails: {fails}");
+        // It stalls no sooner: until the read has landed, its place is taken.
+        assert_eq!(ended, Ok(true), "read fails: {fails}");
         let waiting = vec![(2, Wait::Nothing)];
         assert_eq!(state.failed, Some(NativeError::Stalled { waiting }));
         assert_eq!(state.free_places, shared.places);
@@ -201,22 +211,21 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
         let pool = Pool::new(10, 0, vec![scan; 2]).unwrap();
         let shared = shared_within(pool, tasks, &[], &going);
         {
-            let table = &mut shared.lock().table;
+            let mut state = shared.lock();
             // The second is blocked, on a growth there is room for once the first has grown.
             let Ok(Some(Started {
                 at: 1,
                 task: Taken::Open(task),
                 ..
-            })) = table.start(1)
+            })) = shared.change(&mut state, |table| table.start(1))
             else {
                 panic!("the second task, which is open, starts");
             };
-            assert!(matches!(
-                table.passed(1, task, false),
-                Ok((Passed::Parked, _))
-            ));
+            let passed = shared.change(&mut state, |table| table.passed(1, task, false));
+            assert!(matches!(passed, Ok((Passed::Parked, _))));
             // The first runs, on this thread.
-            assert!(matches!(table.start(0), Ok(Some(Started { at: 0, .. }))));
+            let first = shared.change(&mut state, |table| table.start(0));
+            assert!(matches!(first, Ok(Some(Started { at: 0, .. }))));
         }
         let taken = std::thread::scope(|scope| {
             let shared = &shared;

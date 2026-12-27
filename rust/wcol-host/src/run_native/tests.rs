@@ -192,6 +192,17 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
     }
 }
 
+/// A task that finishes in the round that sends its last buffer and its stream's end wakes its
+/// consumer, which had run first, found nothing and parked.
+#[test]
+fn a_task_that_finishes_wakes_its_consumer() {
+    for (name, run) in executors() {
+        let mut producer = fed(1, &one_row());
+        producer.ports.tier = 1;
+        assert_eq!(run(chain(producer, passing(2, true))), Ok(()), "{name}");
+    }
+}
+
 /// Task 0, whose program does not decode, feeding task 1 on one edge.
 pub(super) fn unopenable() -> Vec<Slot<Vec<u8>>> {
     let (out, into) = edge::edge(0, 0, 1, 0);
@@ -318,7 +329,8 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
     assert!(table.ended(0, end).is_ok());
     assert!(is_late(table.landed(0, read(4))), "kept once ended");
     assert!(table.completions(0).is_empty());
-    assert_eq!((table.unfinished(), table.wake(0)), (0, run::Enqueue::No));
+    table.wake(0);
+    assert_eq!((table.unfinished(), table.ready()), (0, &[][..]));
 }
 
 /// A file and the same bytes in memory read alike, into a buffer of the read's length, and a

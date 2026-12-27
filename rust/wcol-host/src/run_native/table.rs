@@ -31,6 +31,8 @@ pub(super) struct Table<U, T, E> {
     /// theirs may be out, and use their memory until the run's I/O threads have stopped.
     refused: Vec<Taken<U, T>>,
     ready: Vec<usize>,
+    /// Tasks ever put on `ready` since the run began, with it ([`Self::queue`]).
+    queued: usize,
     /// The scans the pool had no room for since a task last ended.
     turned_away: Vec<usize>,
     completions: Vec<VecDeque<Completion>>,
@@ -53,8 +55,8 @@ pub(super) struct Started<U, T> {
 
 /// What became of a completion.
 pub(super) enum Landed {
-    /// It waits for its task, which a wake may have put on the ready queue.
-    Waits(Enqueue),
+    /// It waits for its task, which is woken.
+    Waits,
     /// Its task has finished and nothing will apply it: the caller's to drop, where that costs
     /// no other thread.
     Late(Completion),
@@ -65,6 +67,7 @@ impl<U, T, E> Table<U, T, E> {
     pub fn new(slots: Vec<Life<U, T, E>>, claims: Claims, pool: Pool) -> Self {
         Self {
             ready: (0..slots.len()).collect(),
+            queued: 0,
             completions: slots.iter().map(|_| VecDeque::new()).collect(),
             pending: slots.iter().map(|_| AtomicBool::new(false)).collect(),
             unfinished: slots.len(),
@@ -85,6 +88,17 @@ impl<U, T, E> Table<U, T, E> {
         &self.ready
     }
 
+    /// How many times a task was put on the ready queue since the run began, for an executor
+    /// that tells a worker of each.
+    pub fn queued(&self) -> usize {
+        self.queued
+    }
+
+    fn queue(&mut self, at: usize) {
+        self.ready.push(at);
+        self.queued += 1;
+    }
+
     /// Whether completions wait for each task, to read where the table is locked away: a pass
     /// need not take the lock to find none. One that lands wakes its task, so one missed here
     /// is seen when the task runs again.
@@ -101,13 +115,13 @@ impl<U, T, E> Table<U, T, E> {
         (self.slots, self.pool)
     }
 
-    /// An event for task `at`.
-    pub fn wake(&mut self, at: usize) -> Enqueue {
-        let enqueue = self.slots[at].wake();
-        if enqueue == Enqueue::Yes {
-            self.ready.push(at);
+    /// An event for task `at`. Kept out of a task's pass: inlined there, a wake, which is rare, took
+    /// registers from its loop of steps, and Q13 and Q16 took 0.05% more instructions on arm64.
+    #[inline(never)]
+    pub fn wake(&mut self, at: usize) {
+        if self.slots[at].wake() == Enqueue::Yes {
+            self.queue(at);
         }
-        enqueue
     }
 
     /// Take the ready queue's task at `index` to run: `None` for a scan that waits its turn,
@@ -161,14 +175,15 @@ impl<U, T, E> Table<U, T, E> {
 
     /// Task `at` is freed, its memory credited now, and its `end` made of the most it held of
     /// the budget: the scans there is room for are ready, and the growths there is room for
-    /// granted. How many tasks that put on the ready queue.
-    pub fn ended(&mut self, at: usize, end: impl FnOnce(u64) -> E) -> Result<usize, BadTransition> {
+    /// granted.
+    pub fn ended(&mut self, at: usize, end: impl FnOnce(u64) -> E) -> Result<(), BadTransition> {
         let pool = &mut self.pool;
         self.slots[at].ended(|| end(pool.ended(at)))?;
         self.unfinished -= 1;
-        let woken = self.turned_away.len();
-        self.ready.append(&mut self.turned_away);
-        Ok(woken + self.grant_growths()?)
+        for scan in std::mem::take(&mut self.turned_away) {
+            self.queue(scan);
+        }
+        self.grant_growths()
     }
 
     /// The completions that wait for task `at`, oldest first.
@@ -188,7 +203,8 @@ impl<U, T, E> Table<U, T, E> {
             (Life::Parked { .. } | Life::Running { .. }, _) => {
                 self.completions[at].push_back(completion);
                 self.pending[at].store(true, Ordering::Release);
-                Ok(Landed::Waits(self.wake(at)))
+                self.wake(at);
+                Ok(Landed::Waits)
             }
             (Life::Ending | Life::Ended(_), Completion::Read { .. } | Completion::Failed(_)) => {
                 Ok(Landed::Late(completion))
@@ -211,15 +227,14 @@ impl<U, T, E> Table<U, T, E> {
     }
 
     /// Task `at` has grown: its temporary bytes go back, and the growths there is then room for
-    /// are granted. How many tasks that put on the ready queue.
-    pub fn grown(&mut self, at: usize) -> Result<usize, BadTransition> {
+    /// are granted.
+    pub fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
         self.pool.grown(at);
         self.grant_growths()
     }
 
-    /// Grant the waiting growths that memory given back has room for: how many tasks that put
-    /// on the ready queue.
-    fn grant_growths(&mut self) -> Result<usize, BadTransition> {
+    /// Grant the waiting growths that memory given back has room for.
+    fn grant_growths(&mut self) -> Result<(), BadTransition> {
         let granted = self.pool.granted();
         self.answer_growths(granted, Grant::Granted)
     }
@@ -228,15 +243,14 @@ impl<U, T, E> Table<U, T, E> {
     /// ready, each to fail.
     pub fn refuse_growths(&mut self) -> Result<(), BadTransition> {
         let refused = self.pool.refuse_waiting();
-        self.answer_growths(refused, Grant::Refused).map(drop)
+        self.answer_growths(refused, Grant::Refused)
     }
 
-    fn answer_growths(&mut self, tasks: Vec<usize>, grant: Grant) -> Result<usize, BadTransition> {
-        let before = self.ready.len();
+    fn answer_growths(&mut self, tasks: Vec<usize>, grant: Grant) -> Result<(), BadTransition> {
         for at in tasks {
             self.landed(at, Completion::Grown(grant))?;
         }
-        Ok(self.ready.len() - before)
+        Ok(())
     }
 }
 

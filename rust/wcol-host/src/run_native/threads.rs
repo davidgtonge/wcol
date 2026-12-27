@@ -50,10 +50,14 @@ use super::io::{run_io, Completion, Io};
 use super::measure::{Ended, Waited};
 use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
-use super::run::{BadTransition, Enqueue, Idle, Passed, Taken};
+use super::run::{BadTransition, Idle, Passed, Taken};
 use super::table::{Landed, Started};
 use super::task::{ended, waiting, Host, Slot, Table, Task};
 use super::{NativeError, Prepared, Source};
+
+use queued::Queued;
+
+mod queued;
 
 /// Places in the I/O submission queue by default: sixty-four reads in flight, eight scans'
 /// widest read windows (`WINDOW_BUFFERS`).
@@ -168,7 +172,7 @@ pub(super) fn run<W: Write + Send>(
         idle: state.idle,
         lock: Duration::from_nanos(shared.lock_wait.into_inner()),
     };
-    let (slots, pool) = state.table.into_slots();
+    let (slots, pool) = state.table.into_table().into_slots();
     Ok((ended(slots)?, waited, pool.memory()))
 }
 
@@ -259,7 +263,7 @@ impl IoThreads {
 
 /// Everything the mutex guards.
 struct State<W> {
-    table: Table<W>,
+    table: Queued<W>,
     /// I/O submitted, which no I/O thread has taken yet: at most a place each, so allocated once.
     submitted: VecDeque<(usize, Io)>,
     /// Free places in the submission queue: I/O reserved, queued or in flight holds the rest.
@@ -304,7 +308,7 @@ impl<'a, W> Shared<'a, W> {
                 held,
                 failed: None,
                 idle: Duration::ZERO,
-                table,
+                table: Queued::new(table),
             }),
             workers: Condvar::new(),
             io: Condvar::new(),
@@ -334,15 +338,9 @@ impl<'a, W> Shared<'a, W> {
         }
     }
 
-    fn wake(&self, state: &mut State<W>, at: usize) {
-        if state.table.wake(at) == Enqueue::Yes {
-            self.workers.notify_one();
-        }
-    }
-
-    /// `queued` tasks were put on the ready queue: a worker for each.
-    fn notify(&self, queued: usize) {
-        (0..queued).for_each(|_| self.workers.notify_one());
+    /// Make `change` to the table, and tell a worker for each task it queued.
+    fn change<T>(&self, state: &mut State<W>, change: impl FnOnce(&mut Table<W>) -> T) -> T {
+        state.table.change(&self.workers, change)
     }
 
     /// Fail the run with `error`, unless it failed already, and stop every thread.
@@ -377,8 +375,6 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             match state.table.idle(out, state.held) {
                 // The worker that ended the last task has stopped the run.
                 Idle::Done => return,
-                // This worker takes the first scan refused, which fails the run and so wakes the
-                // others: only a scan's growth waits, and it has nowhere to spill.
                 Idle::RefuseGrowths => {
                     if let Err(bad) = state.table.refuse_growths() {
                         shared.fail(&mut state, bad.into());
@@ -402,7 +398,8 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             }
             continue;
         };
-        let Started { at, task, room } = match state.table.start(index) {
+        let Started { at, task, room } = match shared.change(&mut state, |table| table.start(index))
+        {
             Ok(Some(taken)) => taken,
             Ok(None) => continue,
             Err(bad) => {
@@ -419,7 +416,8 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
                 Err(error) => {
                     state = shared.lock();
                     shared.fail(&mut state, error);
-                    if let Err(bad) = state.table.failed(at, Taken::Unopened(unopened)) {
+                    let failed = Taken::Unopened(unopened);
+                    if let Err(bad) = shared.change(&mut state, |table| table.failed(at, failed)) {
                         shared.fail(&mut state, bad.into());
                     }
                     continue;
@@ -452,13 +450,14 @@ fn run_task<'scope, W: Write + Send>(
             Ok(finished) => finished,
             Err(error) => {
                 shared.fail(&mut state, error);
-                if let Err(bad) = state.table.failed(at, Taken::Open(task)) {
+                let failed = Taken::Open(task);
+                if let Err(bad) = shared.change(&mut state, |table| table.failed(at, failed)) {
                     shared.fail(&mut state, bad.into());
                 }
                 return state;
             }
         };
-        match state.table.passed(at, task, finished) {
+        match shared.change(&mut state, |table| table.passed(at, task, finished)) {
             // Woken while it ran: run it again, with the lock released.
             Ok((Passed::Again(again), _)) => task = again,
             Ok((Passed::Parked, _)) => return state,
@@ -468,10 +467,10 @@ fn run_task<'scope, W: Write + Send>(
                 drop(late);
                 let end = caught(task.id, || task.end());
                 state = shared.lock();
-                let ended = end.and_then(|end| Ok(state.table.ended(at, end)?));
-                match ended {
-                    Ok(queued) => shared.notify(queued),
-                    Err(error) => shared.fail(&mut state, error),
+                let ended = end
+                    .and_then(|end| Ok(shared.change(&mut state, |table| table.ended(at, end))?));
+                if let Err(error) = ended {
+                    shared.fail(&mut state, error);
                 }
                 if state.table.unfinished() == 0 {
                     shared.end(&state);
@@ -529,14 +528,11 @@ fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
                 Completion::Failed(format!("I/O {}", panicked(&*panic)).into())
             });
         state = shared.lock();
-        let late = match state.table.landed(at, completion) {
-            Ok(Landed::Waits(enqueue)) => {
-                shared.notify(usize::from(enqueue == Enqueue::Yes));
-                None
-            }
+        let late = match shared.change(&mut state, |table| table.landed(at, completion)) {
+            Ok(Landed::Waits) => None,
             Ok(Landed::Late(late)) => {
                 // It wakes no task, but may be the last a worker waited for to refuse growths.
-                shared.notify(1);
+                shared.workers.notify_one();
                 Some(late)
             }
             Err(bad) => {
@@ -545,9 +541,10 @@ fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
             }
         };
         state.free_places += 1;
-        for waiting in std::mem::take(&mut state.waiting_for_room) {
-            shared.wake(&mut state, waiting);
-        }
+        let waiting = std::mem::take(&mut state.waiting_for_room);
+        shared.change(&mut state, |table| {
+            waiting.into_iter().for_each(|at| table.wake(at))
+        });
         if late.is_some() {
             // Its task has ended: its buffer is freed here, with the lock released.
             drop(state);
@@ -569,7 +566,9 @@ fn from_outside<W>(shared: &Shared<W>, events: Receiver<Message>) {
             return;
         }
         match event {
-            Event::Wake(at) if at < state.table.slots().len() => shared.wake(&mut state, at),
+            Event::Wake(at) if at < state.table.slots().len() => {
+                shared.change(&mut state, |table| table.wake(at))
+            }
             Event::Wake(at) => {
                 let error = NativeError::Graph(format!("a wake for task {at}, which is not here"));
                 shared.fail(&mut state, error);
@@ -604,18 +603,19 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         if !self.shared.pending[at].load(Ordering::Acquire) {
             return VecDeque::new();
         }
-        self.shared.lock().table.completions(at)
+        let state = &mut self.shared.lock();
+        self.shared.change(state, |table| table.completions(at))
     }
 
     fn wake(&mut self, tasks: &[usize]) {
-        let mut state = self.shared.lock();
-        for &at in tasks {
-            self.shared.wake(&mut state, at);
-        }
+        let state = &mut self.shared.lock();
+        self.shared
+            .change(state, |table| tasks.iter().for_each(|&at| table.wake(at)));
     }
 
     fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
-        self.shared.lock().table.claim(task)
+        let state = &mut self.shared.lock();
+        self.shared.change(state, |table| table.claim(task))
     }
 
     fn progressed(&mut self) {
@@ -654,14 +654,14 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
-        let grant = self.shared.lock().table.grow(at, plan);
+        let state = &mut self.shared.lock();
+        let grant = self.shared.change(state, |table| table.grow(at, plan));
         grant.map(Completion::Grown)
     }
 
     fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
-        let mut state = self.shared.lock();
-        self.shared.notify(state.table.grown(at)?);
-        Ok(())
+        let state = &mut self.shared.lock();
+        self.shared.change(state, |table| table.grown(at))
     }
 
     fn cancelled(&self) -> bool {

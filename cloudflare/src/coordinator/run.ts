@@ -27,7 +27,7 @@ import type { ModelArtifact } from "./publish.ts";
 import { liveGraph } from "./live.ts";
 import { takesEdges } from "../../../src/runtime/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
-import { residentTasks, runKMeansModel } from "./kmeans.ts";
+import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";
 import { recordFailure } from "./ledger.ts";
 import { beatingYield, watchStall } from "./renewal.ts";
@@ -75,7 +75,7 @@ export async function runPrepared(
 ): Promise<GraphRun> {
   const graph = graphOf(prepared.plan);
   // Retry and recovery both arrive here: stop the attempt this one supersedes first.
-  if (attempt > 1 && graph) await abortAttempt(ctx.env, job, graph, attempt - 1, `superseded by attempt ${attempt}`);
+  if (attempt > 1) await abortAttempt(ctx.env, job, prepared.plan, attempt - 1, `superseded by attempt ${attempt}`);
   const timeline = createStageTimeline();
   if (planSpan) timeline.record(planSpan);
   // Queue each balancing scan's planned units for this attempt before any scan asks.
@@ -179,7 +179,6 @@ async function runModel(
   ctx: GraphJobContext,
   job: GraphJobRecord,
   prepared: Prepared,
-  graph: GraphPlan,
   attempt: number,
   report: AttemptReport,
   wasm: WcolStreamWasm,
@@ -190,7 +189,7 @@ async function runModel(
     const ended = await Promise.race([training, watch.stalled]);
     if (!(ended instanceof WcolError)) return ended;
     await recordFailure(ctx, job.jobId, attempt, ended).catch(() => undefined);
-    await abortAttempt(ctx.env, job, { tasks: residentTasks(graph) }, attempt, ended.message);
+    await abortAttempt(ctx.env, job, prepared.plan, attempt, ended.message);
     throw ended;
   } finally {
     watch.stop();
@@ -209,7 +208,7 @@ async function runAttempt(
   const plan = prepared.plan;
   if (plan.kind === "model") {
     if (plan.graph.kind !== "graph") throw new WcolError("bug", "CREATE MODEL requires a row execution graph");
-    return await runModel(ctx, job, prepared, plan.graph, attempt, report, wasm);
+    return await runModel(ctx, job, prepared, attempt, report, wasm);
   }
   const limits = {
     openingConcurrency: ctx.settings.dispatchConcurrency,

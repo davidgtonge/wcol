@@ -85,9 +85,12 @@ fn grouped_plan(nodes: u32) -> ScanPlan {
             fetch: Some(5),
         }),
     };
-    let config = PhysicalPlannerConfig::default();
+    let config = PhysicalPlannerConfig {
+        max_nodes: nodes,
+        ..Default::default()
+    };
     let WcolPhysicalPlan::Scans(plan) =
-        lower_to_physical(&logical, &sample_meta(), nodes, &config).unwrap()
+        lower_to_physical(&logical, &sample_meta(), &config).unwrap()
     else {
         panic!("a footer answer");
     };

@@ -234,7 +234,7 @@ impl PlannedJoin<'_> {
         };
         let scans = |at: usize| -> WcolResult<Vec<NodeProgram>> {
             let (side, table) = (&self.split.sides[at], &self.tables[at]);
-            let planned = lower_rows(&side.plan, table, config.max_nodes, &config)?;
+            let planned = lower_rows(&side.plan, table, &config)?;
             let mut programs = node_programs(&planned, table, batch_rows, &config, &[])?;
             for program in &mut programs {
                 let sent = side

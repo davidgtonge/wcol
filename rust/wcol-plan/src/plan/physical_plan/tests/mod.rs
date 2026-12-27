@@ -17,6 +17,20 @@ pub(super) fn spill(enabled: bool) -> HashAggregateConfig {
     }
 }
 
+/// `logical` placed on at most `nodes` nodes, and otherwise by `config`.
+fn lower_on(
+    logical: &WcolLogicalPlan,
+    metadata: &ParquetMetadataCatalog,
+    nodes: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<WcolPhysicalPlan, PlaceError> {
+    let config = PhysicalPlannerConfig {
+        max_nodes: nodes,
+        ..config.clone()
+    };
+    lower_to_physical(logical, metadata, &config)
+}
+
 /// A read of column 0's `length` bytes at `offset`.
 pub(super) fn read_at(offset: u64, length: u32) -> IngestGroupChunk {
     IngestGroupChunk {

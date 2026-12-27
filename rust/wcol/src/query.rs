@@ -371,13 +371,13 @@ impl Query {
                 graph_run(exec, run.map_err(|why| naming(why.into()))?)
             })?;
             let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
-            let types = answer_types(&request, last.columns)?;
-            let batch_bytes = answer_batch_bytes(memory, sinks(last.exec));
+            let types = answer_types(&request, &last.columns)?;
+            let batch_bytes = answer_batch_bytes(memory, sinks(&last.exec));
             let answer = Reader {
                 batch_bytes: batch_bytes as usize,
-                to: begin(named(last.columns, &types))?,
+                to: begin(named(&last.columns, &types))?,
                 ids: last.columns.iter().map(|column| column.column).collect(),
-                types: (types.into_iter().zip(last.columns))
+                types: (types.into_iter().zip(&last.columns))
                     .map(|(ty, column)| (ty, column.print))
                     .collect(),
                 failed: OnceLock::new(),
@@ -387,7 +387,7 @@ impl Query {
                 filling: None,
                 answer: &answer,
             };
-            let ran = match last.exec {
+            let ran = match &last.exec {
                 ExecutionPlan::Footer(frames) => {
                     let mut rows = rows();
                     rows.take(frames).and_then(|()| rows.hand_over())

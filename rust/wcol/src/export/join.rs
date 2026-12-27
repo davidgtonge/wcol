@@ -176,7 +176,7 @@ mod tests {
     use wcol_host::file_at::temp_file;
     use wcol_host::run_native::{run_native, Order, Source, Threads};
     use wcol_plan::plan::job::PlannerHints;
-    use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
+    use wcol_plan::plan::job_plan::{JobPlan, ParquetGraph, PlanRequest};
     use wcol_plan::plan::TableFile;
 
     use super::super::{parquet_job, Options, Target, BATCH_ROWS};
@@ -211,7 +211,7 @@ mod tests {
             min_bytes_per_node: None,
             hash_reducers: None,
         };
-        let JobPlan::Parquet { exec, .. } = plan(&request).unwrap() else {
+        let JobPlan::Parquet(_, ParquetGraph { exec, .. }) = plan(&request).unwrap() else {
             panic!("not an export");
         };
         let part = temp_file().unwrap();

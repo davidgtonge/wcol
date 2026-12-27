@@ -57,10 +57,7 @@ pub(crate) fn plan_join<'s>(
     };
     let (kind, sides) = (join.kind, join.sides);
     let read = [sources.table(sides[0].0 .0)?, sources.table(sides[1].0 .0)?];
-    let tables = [
-        read[0].planned(sides[0].0 .0)?,
-        read[1].planned(sides[1].0 .0)?,
-    ];
+    let tables = [read[0].planned()?, read[1].planned()?];
     let leaves = [tables[0].files.leaves()?, tables[1].files.leaves()?];
     let columns: Vec<Column<'_>> = (sides.iter().zip(read).zip(leaves))
         .flat_map(|(((_, name), table), leaves)| {

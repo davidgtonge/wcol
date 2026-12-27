@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{Dialect, ExportTo, Job, JobRequest, PlannerHints};
-use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{self, plan_next, JobPlan, ParquetGraph, PlanRequest};
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
@@ -334,7 +334,9 @@ pub(crate) fn write_export(
         |steps| plan_next(request, steps),
         |exec, tables| run_graph(sources, exec, executor, budget, tables),
     )?;
-    let JobPlan::Parquet { exec, .. } = steps.last.as_ref().unwrap_or(job) else {
+    let JobPlan::Parquet(job_plan::Stage::Last, ParquetGraph { exec, .. }) =
+        steps.last.as_ref().unwrap_or(job)
+    else {
         return Err("not a job that exports Parquet".into());
     };
     let ExecutionPlan::Graph {

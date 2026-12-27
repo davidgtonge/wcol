@@ -173,7 +173,7 @@ fn late_query<'a>(
     let Some(mut query) = limited_rows(logical, row_id) else {
         return Ok(None);
     };
-    let table = Table::among(&logical.table, files, start)?;
+    let table = Table::new(files, start)?;
     if !worth_reading_late(&query, logical, &table, batch_rows, config)? {
         return Ok(None);
     }
@@ -383,11 +383,8 @@ fn read_back_scans(
             .unwrap_or(0)
     };
     let ids_of = objects.iter().map(|(id, _)| *id);
-    let table = Table::among(
-        &query.table,
-        TableFiles::Parquet(ids_of.zip(&narrowed).collect()),
-        start,
-    )?;
+    let narrowed = TableFiles::Parquet(ids_of.zip(&narrowed).collect());
+    let table = Table::new(narrowed, start)?;
     let groups = column_groups(&query.projection, width, SCAN_GROUP_BYTES, |group| {
         let logical = query.read_back(group, ids);
         scans_whole(&logical, &table, read_back_rows, config)

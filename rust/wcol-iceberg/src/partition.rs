@@ -4,6 +4,7 @@
 use serde_json::Value as Json;
 
 use crate::avro::{Record, Value};
+use crate::field_ids::listed;
 use crate::table::{Column, ColumnType};
 
 /// The least and greatest values some rows may hold of a column, NULLs aside.
@@ -113,10 +114,6 @@ pub(crate) fn spec(specs: &[Spec], id: i64) -> Option<&Spec> {
     specs.iter().find(|spec| spec.id == id)
 }
 
-/// Field ids of a manifest list's summary of a partition field.
-pub(crate) const LOWER: i32 = 510;
-pub(crate) const UPPER: i32 = 511;
-
 impl Spec {
     /// The bounds that `summaries`, one for each field, give each of `ranged`'s columns.
     pub(crate) fn summarised(&self, summaries: &[Value<'_>], ranged: &[&Column]) -> Ranges {
@@ -129,7 +126,11 @@ impl Spec {
                 Value::Bytes(bytes) => field.stored(column.column_type, bytes),
                 _ => None,
             };
-            let bounds = field.bounds(column.column_type, part(LOWER)?, part(UPPER)?)?;
+            let bounds = field.bounds(
+                column.column_type,
+                part(listed::LOWER_BOUND)?,
+                part(listed::UPPER_BOUND)?,
+            )?;
             Some((column.id, bounds))
         });
         bounds.collect()

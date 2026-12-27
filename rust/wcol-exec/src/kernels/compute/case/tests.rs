@@ -107,11 +107,7 @@ fn a_branch_tests_computed_columns() {
         b"ABCxyzaBq",
         &[1, 1, 1, 1],
     )];
-    let batch = WcolBatch {
-        row_count: 4,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(4, 0, &columns).unwrap();
     let mut catalog = catalog();
     catalog.resize(5, catalog[2].clone());
     catalog.extend([catalog[0].clone(), catalog[0].clone(), catalog[0].clone()]);
@@ -163,11 +159,7 @@ fn a_row_takes_the_first_branch_that_holds() {
             present: &[1, 1, 0, 1, 1, 1],
         },
     ];
-    let batch = WcolBatch {
-        row_count: 6,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(6, 0, &columns).unwrap();
     let branch = |when, then| Branch { when, then };
     let exprs = [
         constant(5, Value::Int(1)),
@@ -227,11 +219,7 @@ fn text_of_dictionaries_stays_a_dictionary() {
                 dictionary: DictRef::Shared(dictionary),
             },
         ];
-        f(&WcolBatch {
-            row_count: 4,
-            dict_scope,
-            columns: &columns,
-        })
+        f(&WcolBatch::new(4, dict_scope, &columns).unwrap())
     };
     let then = Branch {
         when: compare(0, CmpOp::Eq, 0),
@@ -296,11 +284,7 @@ fn text_of_plain_rows_takes_its_bound() {
         },
         text_column(2, &[0, 14, 14, 29], BYTES, &[1, 0, 1]),
     ];
-    let batch = WcolBatch {
-        row_count: 3,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(3, 0, &columns).unwrap();
     let then = |then| Branch {
         when: compare(0, CmpOp::Eq, 0),
         then,
@@ -352,11 +336,7 @@ fn a_value_of_another_type_fails() {
         },
         text_column(2, &[0, 1], b"a", &[1]),
     ];
-    let batch = WcolBatch {
-        row_count: 1,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(1, 0, &columns).unwrap();
     for (then, of) in [
         (0, Type::Text),
         (2, Type::Int),
@@ -462,11 +442,7 @@ fn cases_match_a_row_by_row_reference() {
                 },
             },
         ];
-        let batch = WcolBatch {
-            row_count: rows,
-            dict_scope: 1,
-            columns: &columns,
-        };
+        let batch = WcolBatch::new(rows, 1, &columns).unwrap();
         // Two constants of each type, then a CASE of each with the same branches.
         let mut whens = Vec::new();
         for _ in 0..1 + rng.below(4) {

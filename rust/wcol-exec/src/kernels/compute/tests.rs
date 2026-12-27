@@ -178,11 +178,7 @@ fn each_expression_computes_its_rows_and_a_dictionary_once_an_entry() {
     let int64 = [3_599, -1, 61, 7_260];
     let (ids, present) = ([3, 0, 2, 1], [1, 1, 0, 1]);
     let columns = columns(&int32, &int64, &ids, &present, &words);
-    let batch = WcolBatch {
-        row_count: 4,
-        dict_scope: 7,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(4, 7, &columns).unwrap();
     let exprs = [
         computed(10, ColumnExpr::Constant(Value::Int(1))),
         computed(11, arith(ArithOp::Sub, 0, 10)),
@@ -227,11 +223,7 @@ fn an_overflow_fails_only_on_a_kept_row() {
     let int64 = [0; 4];
     let (ids, present) = ([0; 4], [1, 1, 0, 1]);
     let columns = columns(&int32, &int64, &ids, &present, &words);
-    let batch = WcolBatch {
-        row_count: 4,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(4, 0, &columns).unwrap();
     let exprs = [
         computed(9, ColumnExpr::Constant(Value::Int(1))),
         computed(10, arith(ArithOp::Sub, 0, 9)),
@@ -254,11 +246,7 @@ fn a_float_constant_computes_as_a_double() {
     let int32 = [3, -1, 7];
     let (int64, ids, valued) = ([0; 3], [0; 3], [1, 1, 0]);
     let columns = columns(&int32, &int64, &ids, &valued, &words);
-    let batch = WcolBatch {
-        row_count: 3,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(3, 0, &columns).unwrap();
     let float = |op, left, right| ColumnExpr::Arith {
         op,
         left,
@@ -300,11 +288,7 @@ fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
     let int64 = [i64::MIN, 0, 61, -61];
     let (ids, present) = ([0; 4], [1; 4]);
     let columns = columns(&int32, &int64, &ids, &present, &words);
-    let batch = WcolBatch {
-        row_count: 4,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(4, 0, &columns).unwrap();
     let wide = 3_000_000_000;
     let exprs = [
         computed(9, minute_of(1)),
@@ -349,11 +333,7 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
         ];
         let mut computing = Computing::open(&exprs, &[], |id| id == 2, limits(6)).unwrap();
         let columns = [column];
-        let batch = WcolBatch {
-            row_count: 6,
-            dict_scope: 0,
-            columns: &columns,
-        };
+        let batch = WcolBatch::new(6, 0, &columns).unwrap();
         computing.fill(&batch, None).unwrap();
         let lent = computing.with(&batch, |lent| {
             Ok([ints(&lent.columns[1]), ints(&lent.columns[2])])
@@ -423,11 +403,7 @@ fn a_fingerprint_is_its_texts_two_halves_in_any_layout() {
         ];
         let mut computing = Computing::open(&exprs, &[], |id| id == 2, limits(5)).unwrap();
         let columns = [column];
-        let batch = WcolBatch {
-            row_count: 5,
-            dict_scope: 0,
-            columns: &columns,
-        };
+        let batch = WcolBatch::new(5, 0, &columns).unwrap();
         computing.fill(&batch, selected).unwrap();
         let lent = computing.with(&batch, |lent| {
             Ok([ints(&lent.columns[1]), ints(&lent.columns[2])])
@@ -647,13 +623,10 @@ fn a_column_is_computed_after_the_filters_that_do_not_test_it() {
     assert_eq!(ids(&[&first, &second]), both);
 
     let words = DictEntries::byte_arrays(&[&b"a"[..]]);
+    let one_row = columns(&[5], &[2], &[0], &[1], &words);
     // Column 10 overflows on row 0, which column 12 says to drop.
     let columns = columns(&[i32::MIN, 5], &[1, 2], &[0; 2], &[1; 2], &words);
-    let batch = WcolBatch {
-        row_count: 2,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(2, 0, &columns).unwrap();
     let mut computing = Computing::staged(&exprs, &[&first], &[], |id| id < 3, limits(2)).unwrap();
     assert!(computing.again(&batch).is_err(), "none is filled");
     let tested = computing.fill_stage(0, &batch, None).unwrap();
@@ -667,9 +640,6 @@ fn a_column_is_computed_after_the_filters_that_do_not_test_it() {
     assert_eq!(rest.unwrap()[1], Some(4));
     let again = computing.with(&batch, |lent| Ok(ints(&lent.columns[6])));
     assert_eq!(again.unwrap()[1], Some(4));
-    let one = WcolBatch {
-        row_count: 1,
-        ..batch
-    };
+    let one = WcolBatch::new(1, 0, &one_row).unwrap();
     assert!(computing.again(&one).is_err(), "another batch's rows");
 }

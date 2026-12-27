@@ -49,11 +49,8 @@ fn a_column_held_twice_is_copied_twice() {
         values: crate::IntValues::I32(&[5, 6, 7]),
         present: &[1, 0, 1],
     };
-    let view = WcolBatch {
-        row_count: 3,
-        dict_scope: 0,
-        columns: &[column, column],
-    };
+    let columns = [column, column];
+    let view = WcolBatch::new(3, 0, &columns).unwrap();
     let mut views = Vec::new();
     let rows = OwnedWcolBatch::from_view(&view, Some(&[0b110])).unwrap();
     let rows = OwnedWcolBatch::concat(&[&rows, &rows]).unwrap();
@@ -97,11 +94,7 @@ fn copies_and_expansions_keep_the_physical_width() {
             present: &present,
         },
     ];
-    let view = WcolBatch {
-        row_count: 3,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let view = WcolBatch::new(3, 0, &columns).unwrap();
     for (selected, rows) in [(None, 0..3), (Some(&[0b110][..]), 1..3)] {
         let out = OwnedWcolBatch::from_view(&view, selected).unwrap();
         let mut buf = Vec::new();
@@ -227,11 +220,7 @@ fn a_copy_holds_exactly_the_text_counted_before_it() {
             dictionary: DictRef::Shared(&dictionary),
         },
     ];
-    let view = WcolBatch {
-        row_count: 4,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let view = WcolBatch::new(4, 0, &columns).unwrap();
     let strings = |batch: &OwnedWcolBatch, at: usize| match &batch.columns[at].data {
         OwnedData::Utf8 { bytes, .. } => (bytes.len(), bytes.capacity()),
         _ => panic!("a string column"),
@@ -504,11 +493,8 @@ fn text_counted_past_4_gib_does_not_wrap() {
         present: &present,
         dictionary: DictRef::Shared(&dictionary),
     };
-    let view = WcolBatch {
-        row_count: 4097,
-        dict_scope: 0,
-        columns: &[column, column],
-    };
+    let columns = [column, column];
+    let view = WcolBatch::new(4097, 0, &columns).unwrap();
     let counted = |text: u64| usize::try_from(text).unwrap_or(usize::MAX);
     let all = view.text_bytes(None);
     assert_eq!(all, counted((2 * 4097) << 20));

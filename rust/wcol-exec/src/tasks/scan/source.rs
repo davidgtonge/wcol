@@ -275,7 +275,7 @@ impl ParquetScan {
             Action::Batch(batch) => {
                 begin(&batch, &mut self.lending)?;
                 let selection = batch.selection();
-                Ok(Next::Rows(lend(batch, &self.lending, views), selection))
+                Ok(Next::Rows(lend(batch, &self.lending, views)?, selection))
             }
             Action::NeedRowGroups { room } => {
                 self.asked = Some(room);
@@ -342,7 +342,7 @@ impl ParquetScan {
             return Ok(None);
         };
         let selection = batch.selection();
-        Ok(Some((lend(batch, &self.lending, views), selection)))
+        Ok(Some((lend(batch, &self.lending, views)?, selection)))
     }
 
     fn answer(&self) -> Option<Answer> {

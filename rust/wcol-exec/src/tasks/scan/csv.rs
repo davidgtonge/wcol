@@ -221,11 +221,7 @@ impl CsvScan {
                 },
             });
         }
-        let batch = WcolBatch {
-            row_count: rows,
-            dict_scope: window.split as u32,
-            columns: views,
-        };
+        let batch = WcolBatch::new(rows, window.split as u32, views)?;
         Ok(Some((batch, None)))
     }
 

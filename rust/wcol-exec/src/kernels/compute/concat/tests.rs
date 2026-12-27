@@ -50,11 +50,7 @@ fn parts_join_as_duckdb_writes_them() {
             present: &[1, 1, 0, 1, 1],
         },
     ];
-    let batch = WcolBatch {
-        row_count: 5,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(5, 0, &columns).unwrap();
     let exprs = [
         Computed {
             id: 4,
@@ -122,11 +118,7 @@ fn a_pair_of_floats_joins_by_its_bytes() {
             dictionary: DictRef::Shared(&doubles),
         },
     ];
-    let batch = WcolBatch {
-        row_count: 3,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(3, 0, &columns).unwrap();
     let pair = Computed {
         id: 4,
         expr: ColumnExpr::Concat { parts: vec![0, 1] },
@@ -159,11 +151,7 @@ fn an_integer_writes_its_decimal_digits() {
 #[test]
 fn a_batch_past_its_bound_fails() {
     let columns = [text_column(0, &[0, 3, 6], b"abcdef", &[1, 1])];
-    let batch = WcolBatch {
-        row_count: 2,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(2, 0, &columns).unwrap();
     let mut concat = Concat::new(&[0, 0], 2, 12);
     let mut present = [0; 2];
     concat.compute(9, &batch, None, &mut present).unwrap();

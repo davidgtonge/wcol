@@ -355,11 +355,7 @@ impl HeldScan {
             let rows = first + rows.start..first + rows.end;
             views.push(room.view(id, column, rows, &self.all_valid));
         }
-        let batch = WcolBatch {
-            row_count: rows.len(),
-            dict_scope: at as u32,
-            columns: views,
-        };
+        let batch = WcolBatch::new(rows.len(), at as u32, views)?;
         Ok(Some((batch, None)))
     }
 

@@ -143,6 +143,19 @@ fn a_scan_holds_an_in_list_within_its_floor() {
     }
 }
 
+/// A scan that sends its rows to the parts of a join holds each batch's split within its floor: the
+/// rows' numbers, each part's list of its own, and their keys. One column of one key hides least of
+/// them, and `IN` a subquery's whole column joins on it.
+#[test]
+fn a_scan_splits_rows_by_hash_within_its_floor() {
+    let sql = "SELECT COUNT(*) FROM hits WHERE WatchID IN (SELECT WatchID FROM hits)";
+    for batch_rows in [BATCH_ROWS / 4, BATCH_ROWS] {
+        if let Err(why) = run_batches(sql, 1, Executor::Single(Order::Tiers), batch_rows) {
+            panic!("in batches of {batch_rows}: {why}");
+        }
+    }
+}
+
 /// A scan holds each column it computes within its floor, not its rows alone: each quantile here
 /// is a few columns, among them a `CASE`, so eight are more than the floor has to spare.
 #[test]

@@ -91,6 +91,9 @@ it adds runner minutes, not waiting.
   - On every AVX2 host, valgrind shows the program one fixed Intel model, taking only F16C, RDRAND
     and RDSEED from the host. So GitHub's AMD and Intel runners should count alike; the first CI
     runs confirm it.
+- **They do not hang on the caller's environment.** mimalloc and glibc read every variable as a
+  process starts, and a pull request's job has more of them than main's. So the process under
+  cachegrind gets `PATH` and the two variables below, and nothing else.
 
 ## How memory is kept out of the instructions
 

@@ -24,7 +24,7 @@ use wcol_plan::plan::ExecutionPlan;
 
 use crate::footer::footer_counts;
 use crate::native_job::{run_steps, NativeTable, Runner};
-use crate::query::path_failed;
+use crate::open_file::path_failed;
 use split::SplitFiles;
 use wcol_host::file_at::{storage_failed, write_next};
 

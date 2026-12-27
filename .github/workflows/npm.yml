@@ -89,31 +89,11 @@ jobs:
           vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
           dumpbin=$(find "$(cygpath "$vs")/VC/Tools/MSVC" -path '*Hostx64/x64/dumpbin.exe' | head -1)
           find target/release/build -name '*mimalloc*.lib' -o -name '*static.o*'
-          object=$(find target/release/build -path '*libmimalloc-sys*' -name '*static.o' | head -1)
-          cat > "$RUNNER_TEMP/look.py" <<'END'
-          import re, sys
-          line = re.compile(r"^ +[0-9A-F]+: (?:[0-9A-F]{2} )+ *([a-z][a-z0-9]*)(.*)$")
-          new = re.compile(r"^(v[a-z0-9]+|shlx|shrx|sarx|andn|bzhi|mulx|rorx|blsr|blsi|blsmsk|pdep|pext|tzcnt|lzcnt|popcnt|p?sh?ufb|ptest|crc32)$")
-          name, total, found = "", 0, []
-          named = {}
-          for text in open(sys.argv[1], errors="replace"):
-              m = line.match(text)
-              if m:
-                  total += 1
-                  start = re.search(r"mi_process_init|_mi_os_init", name)
-                  if start: named.setdefault(name, [0, 0])[0] += 1
-                  if new.match(m[1]) and m[1] not in ("verr", "verw"):
-                      found.append((name[:90], m[1] + m[2]))
-                      if start: named[name][1] += 1
-              elif re.match(r"^\S.*:\s*$", text):
-                  name = text.strip()
-          print(f"LOOK {total} instructions, {len(found)} past plain x86-64")
-          for at, what in found[:12]: print("LOOK  ", what, "|", at)
-          for at, (n, of) in named.items(): print(f"LOOK  start {at[:90]} {n} instructions, {of} past plain")
-          END
-          for of in "$object" "$(find target/release -maxdepth 1 -name 'wcol*.dll' | head -1)"; do
-            MSYS_NO_PATHCONV=1 "$dumpbin" /disasm /nologo "$of" > "$RUNNER_TEMP/disasm"
-            echo "LOOK $of"; python "$RUNNER_TEMP/look.py" "$RUNNER_TEMP/disasm"
+          cl="$(dirname "$dumpbin")/cl.exe"
+          printf 'avx2=__AVX2__ avx=__AVX__ ver=_MSC_VER\n' > "$RUNNER_TEMP/macro.cpp"
+          for flags in "/arch:SSE2" "/arch:AVX2" "/arch:AVX2 /arch:SSE2" "/arch:AVX2 /arch:SSE4.2" "/arch:AVX2 /arch:SSE2 /U__AVX2__"; do
+            echo "LOOK $flags"
+            MSYS_NO_PATHCONV=1 "$cl" /nologo $flags /EP "$(cygpath -w "$RUNNER_TEMP/macro.cpp")" 2>&1 | grep -v '^\s*$' | sed 's/^/LOOK   /' || true
           done
       - name: Package
         run: |

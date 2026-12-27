@@ -169,7 +169,9 @@ impl Driver {
         }
     }
 
-    /// Whether the task is done and its last output is in the slots.
+    /// Whether the task is done and its last output is in the slots. Inlined: a host asks after
+    /// every step and every port it moves, and the reducer answers with one comparison.
+    #[inline]
     pub(super) fn is_finished(&self) -> bool {
         match self {
             Driver::Reduce(task) => task.finished(),

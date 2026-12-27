@@ -24,7 +24,7 @@ use crate::arrow_c::ArrowTable;
 use crate::export::{self, parquet_job, write_export, Exported, Options, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
-    self, default_scans, graph_run, json_job, last_graph, plan, remote_scans, run_job, run_steps,
+    default_scans, graph_run, json_job, last_graph, plan, remote_scans, run_job, run_steps,
     table_file, JobRun, NativeTable,
 };
 use wcol_host::run_native::{run_until_stopped, Executor, RangeRead, Source, Threads, IO_PLACES};
@@ -506,7 +506,7 @@ fn named(columns: &[ResultColumn], types: &[ResultType]) -> Vec<Column> {
 fn sinks(exec: &ExecutionPlan) -> u64 {
     match exec {
         ExecutionPlan::Footer(_) => 1,
-        ExecutionPlan::Graph { tasks, edges, .. } => native_job::sinks(tasks, edges).count() as u64,
+        ExecutionPlan::Graph(graph) => graph.sinks().count() as u64,
     }
 }
 

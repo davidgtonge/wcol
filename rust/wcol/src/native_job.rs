@@ -21,12 +21,12 @@ use wcol_parquet::{plan_footer, Plan};
 #[cfg(feature = "csv")]
 use wcol_plan::plan::csv::CsvFile;
 use wcol_plan::plan::execution_graph::result_json;
-use wcol_plan::plan::execution_graph::{ExecutionEdge, RootOutputKind};
+use wcol_plan::plan::execution_graph::RootOutputKind;
 use wcol_plan::plan::job::{
     Dialect, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage};
-use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
+use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TableFile, TaskProgram};
 
 use wcol_host::file_at::{read_exact_at, storage_failed, temp_file, write_next};
 use wcol_host::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
@@ -92,14 +92,11 @@ impl StepTables {
     /// here, else memory.
     pub(crate) fn outs(&mut self, exec: &ExecutionPlan) -> WcolResult<impl FnMut(u32) -> Out> {
         let mut files = Vec::new();
-        if writes_table(exec) {
-            let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
-                unreachable!("a table step is a graph");
-            };
-            for task in sinks(tasks, edges) {
+        if let Some(graph) = table_graph(exec) {
+            for task in graph.sinks() {
                 let failed = |err| storage_failed("a step's file", err);
                 let file = temp_file().map_err(failed)?;
-                files.push((task, file.try_clone().map_err(failed)?));
+                files.push((task.id, file.try_clone().map_err(failed)?));
                 self.files.push(file);
             }
         }
@@ -126,19 +123,12 @@ impl StepTables {
     }
 }
 
-/// The tasks with no outgoing edge, in plan order: each writes to the host.
-pub(crate) fn sinks<'a>(
-    tasks: &'a [ExecutionTask],
-    edges: &'a [ExecutionEdge],
-) -> impl Iterator<Item = u32> + 'a {
-    let ids = tasks.iter().map(|task| task.id);
-    ids.filter(|id| edges.iter().all(|edge| edge.from != *id))
-}
-
-/// Whether `exec`, a step's graph, writes a table: one that writes Parquet.
-fn writes_table(exec: &ExecutionPlan) -> bool {
-    let parquet = RootOutputKind::Parquet;
-    matches!(exec, ExecutionPlan::Graph { root_output, .. } if *root_output == parquet)
+/// `exec`, a step's, if it writes a table: a graph that writes Parquet.
+fn table_graph(exec: &ExecutionPlan) -> Option<&ExecutionGraph> {
+    match exec {
+        ExecutionPlan::Graph(graph) if graph.root_output == RootOutputKind::Parquet => Some(graph),
+        ExecutionPlan::Graph(_) | ExecutionPlan::Footer(_) => None,
+    }
 }
 
 /// A job's answer, as the JSON a caller gets, and the graphs run for it in order: none for an
@@ -348,7 +338,7 @@ pub fn run_job_on(
     } = last_graph(last.as_ref().unwrap_or(job))?;
     let json = match exec {
         ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap)?,
-        ExecutionPlan::Graph { .. } => {
+        ExecutionPlan::Graph(_) => {
             let graph = run_graph(exec, &mut tables)?;
             let json = result_json(exec, columns, graph.root()?, *row_cap)?;
             graphs.push(graph);
@@ -390,7 +380,7 @@ pub(crate) fn run_steps(
     {
         let kept = tables.files.len();
         let graph = run_graph(exec, &mut tables)?;
-        steps.push(if writes_table(exec) {
+        steps.push(if table_graph(exec).is_some() {
             tables.footers(kept)?
         } else {
             graph.root()?.to_vec()
@@ -421,11 +411,13 @@ pub(crate) fn run_graph(
 
 /// `exec`'s `run`, each task beside its kind.
 pub(crate) fn graph_run(exec: &ExecutionPlan, run: NativeRun<Out>) -> WcolResult<GraphRun> {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
+    let ExecutionPlan::Graph(graph) = exec else {
         return Err("a footer answer has no graph".into());
     };
     Ok(GraphRun {
-        kinds: tasks.iter().map(|task| task_kind(&task.program)).collect(),
+        kinds: (graph.tasks.iter())
+            .map(|task| task_kind(&task.program))
+            .collect(),
         run,
     })
 }

@@ -13,7 +13,7 @@ use wcol_exec::tasks::page_copy::{program::CopiedChunk, CopiedFooter};
 use wcol_parquet::{footer_plan::Chunk, Plan};
 use wcol_plan::plan::{chunk_stats, concat_program};
 
-use crate::native_job::{footer, footer_counts, FooterCounts};
+use crate::footer::{footer, footer_counts, FooterCounts};
 use wcol_host::file_at::{read_exact_at, storage_failed, write_all_at};
 use wcol_host::run_native::Executor;
 

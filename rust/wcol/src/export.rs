@@ -23,7 +23,8 @@ use wcol_plan::plan::job_plan::{self, plan_next, JobPlan, ParquetGraph, PlanRequ
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
-use crate::native_job::{footer_counts, run_steps, NativeTable, Runner};
+use crate::footer::footer_counts;
+use crate::native_job::{run_steps, NativeTable, Runner};
 use crate::query::path_failed;
 use split::SplitFiles;
 use wcol_host::file_at::{storage_failed, write_next};

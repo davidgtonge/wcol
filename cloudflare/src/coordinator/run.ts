@@ -31,7 +31,7 @@ import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";
 import { recordFailure } from "./ledger.ts";
 import { beatingYield, watchStall } from "./renewal.ts";
-import { rememberSlots } from "./slots.ts";
+import { knownNodes, nodesReached, rememberSlots } from "./slots.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** What one execution of a prepared graph produced, for `finishPrepared` to commit. */
@@ -217,6 +217,7 @@ async function runAttempt(
     maxActiveScans: ctx.settings.maxActiveScans,
   };
   const invoked: number[] = [];
+  let known = knownNodes(job, plan);
   let graphsRun = 0;
   /** The job with the tables its steps wrote so far as sources after its own. */
   let current = prepared;
@@ -224,6 +225,12 @@ async function runAttempt(
     // A job's later graphs run under the same attempt once its steps have finished: their
     // scans' units take over the attempt's queues, and a test failure is the first graph's.
     if (graphsRun > 0) registerWork(ctx.work, attemptKey(job.jobId, attempt), graph.tasks);
+    // Before it opens a node that the attempt after this one would not know to stop.
+    const slots = graph.tasks.map((task) => task.slot);
+    if (nodesReached(slots) > known) {
+      if (!(await rememberSlots(ctx, job.jobId, attempt, slots))) throw new WcolError("retryable", "the job's attempt was superseded between its graphs");
+      known = nodesReached(slots);
+    }
     const failing = graphsRun === 0 ? failTaskId : undefined;
     graphsRun += 1;
     const watch = watchStall(ctx, job.jobId, attempt);

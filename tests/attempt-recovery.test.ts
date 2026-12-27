@@ -20,10 +20,11 @@ import { attemptKey } from "../src/runtime/coordinator/unit-claims.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
 import { graphOf, loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
-import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
+import { nodesReached, rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
 import { graphJobStatus, inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
 import { timedRecord } from "../scripts/harness.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
 import { sinkTaskIds } from "../src/runtime/coordinator/job-replay.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
@@ -162,10 +163,18 @@ function coordinator(initial: OpenJob) {
 const part = { objectKey: "out/part.parquet", bytes: 3, taskId: 1, parts: 1, partitionValues: [] as [] };
 const output = { kind: "parquet", bucket: "output", prefix: "out/" } as const;
 
+describe("the nodes an attempt uses", () => {
+  it("are counted through the highest, so that none is left out, and never the coordinator", () => {
+    assert.equal(nodesReached([]), 0);
+    assert.equal(nodesReached([COORDINATOR_SLOT]), 0);
+    assert.equal(nodesReached([COORDINATOR_SLOT, 0, 3, 3, 1]), 4);
+  });
+});
+
 describe("an attempt's writes to its job", () => {
   it("change nothing once a later attempt holds the job", async () => {
     const { ctx, job } = coordinator(record({ executionAttempt: 2, nodeCount: 4 }));
-    await rememberSlots(ctx, "job", 1, [0, 1]);
+    assert.equal(await rememberSlots(ctx, "job", 1, [0, 1]), false);
     assert.equal(job().nodeCount, 4);
     assert.deepEqual(await recordFailure(ctx, "job", 1, new Error("late")), { kind: "superseded" });
     assert.equal(job().failedAttempts, 0);

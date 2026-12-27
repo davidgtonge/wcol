@@ -204,7 +204,8 @@ pub(super) enum Room {
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct Pool {
     free: u64,
-    /// Room for the floors of the scans that take turns, while any waits.
+    /// Room for the floors of the scans that take turns. Once none waits ([`Held::waits`]) it is as
+    /// free as the rest.
     turns: u64,
     /// What growths have had of that room, which is owed to it from what growths give back.
     lent: u64,
@@ -290,11 +291,6 @@ impl Pool {
         let left = self.left_by(self.tasks[at].floor.bytes)?;
         self.tasks[at].waits = false;
         self.turns = left;
-        if !self.scans_wait() {
-            // No scan needs the room any more: growths may.
-            self.free += std::mem::take(&mut self.turns);
-            self.lent = 0;
-        }
         Some(Room::Freed)
     }
 
@@ -309,9 +305,12 @@ impl Pool {
         (grows || alone()).then_some(left)
     }
 
-    /// Whether any scan's floor is not reserved yet.
-    fn scans_wait(&self) -> bool {
-        self.tasks.iter().any(|held| held.waits)
+    /// What any task may have of the room for turns: nothing while a scan waits for it.
+    fn left_over(&self) -> u64 {
+        match self.tasks.iter().any(|held| held.waits) {
+            true => 0,
+            false => self.turns,
+        }
     }
 
     /// Answer task `at`'s growth: `None` for a scan's there is no room for, which waits to be one
@@ -366,7 +365,7 @@ impl Pool {
         let lacks = request.saturating_add(kept).saturating_sub(self.free);
         let lends = match self.tasks[at].floor.takes_turns() {
             true => self.turns,
-            false => 0,
+            false => self.left_over(),
         };
         if lacks > lends {
             return false;
@@ -425,7 +424,7 @@ impl Pool {
         let held = std::mem::take(&mut self.tasks[at]);
         let freed = held.floor.bytes - held.floor.outputs;
         self.give_back(held.extra + held.temporary);
-        if held.floor.takes_turns() && self.scans_wait() {
+        if held.floor.takes_turns() {
             self.turns += freed;
         } else {
             self.free += freed;
@@ -438,7 +437,7 @@ impl Pool {
     }
 
     fn reserved(&self) -> u64 {
-        self.memory.budget - self.free
+        self.memory.budget - self.free - self.left_over()
     }
 }
 

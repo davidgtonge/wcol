@@ -55,7 +55,7 @@ wcol-exec/src/
   stream_pool/    one task's session with its host, and each kind of task's step
   tasks/          scan/ reduce/ join/ finalise/ page_copy/ and the row sinks: state, events, actions
   transport/      ports, frames on edges, the spill protocol
-  kernels/        compute/ filter/ sort/ topk/ window/ project.rs range.rs kmeans/: borrowed in, caller-owned out
+  kernels/        compute/ filter/ sort/ window/ project.rs range.rs kmeans/: borrowed in, caller-owned out
   program/        the task programs and their wire
 ```
 

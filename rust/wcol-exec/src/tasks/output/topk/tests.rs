@@ -1,5 +1,6 @@
 use super::*;
 use crate::kernels::filter::BatchFilter;
+use crate::kernels::sort::sort_rows;
 use crate::program::types::KeyOrder;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 
@@ -208,4 +209,49 @@ fn a_top_k_short_of_room_stops_and_goes_on_from_the_same_row() {
         op.finish().unwrap().as_ref().map(ids_of),
         every.as_ref().map(ids_of)
     );
+}
+
+#[test]
+fn a_top_k_is_the_sort_then_the_limit_for_every_n() {
+    let keys = [Some(5i64), None, Some(1), Some(5), Some(-2), Some(1), None];
+    let batch = batch(&[0, 1, 2, 3, 4, 5, 6], &keys, &[None; 7]);
+    let batches = std::slice::from_ref(&batch);
+    let descending = [key(1, true, false)];
+    let sorted = ids_of(&sort_rows(batches, &descending).unwrap());
+    for n in 0..=keys.len() {
+        let top = TopKOp::take(descending.to_vec(), n, batches).unwrap();
+        assert_eq!(ids_of(&top), sorted[..n], "top {n}");
+    }
+}
+
+#[test]
+fn a_top_k_orders_strings_as_the_sort_does_across_batches() {
+    let batch = |ids: &[i64], keys: &[Option<&str>]| {
+        let (mut offsets, mut bytes) = (vec![0u32], Vec::new());
+        for key in keys {
+            bytes.extend_from_slice(key.unwrap_or("").as_bytes());
+            offsets.push(bytes.len() as u32);
+        }
+        let nulls = keys.iter().map(|key| u8::from(key.is_some())).collect();
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_i64_column(0, ids.to_vec(), vec![1; ids.len()]);
+        batch.push_utf8_column(1, offsets, bytes, nulls);
+        batch.set_row_count(ids.len()).unwrap();
+        batch
+    };
+    // Bytes order ('ab' before 'b', 'Å' after 'z'), NULLs last, equal keys in arrival order.
+    let batches = [
+        batch(&[0, 1, 2], &[Some("b"), None, Some("ab")]),
+        batch(
+            &[3, 4, 5, 6],
+            &[Some("Ålpha"), Some(""), Some("ab"), Some("z")],
+        ),
+    ];
+    let ascending = [key(1, false, false)];
+    let sorted = ids_of(&sort_rows(&batches, &ascending).unwrap());
+    assert_eq!(sorted, [4, 2, 5, 0, 6, 3, 1]);
+    for n in 0..=sorted.len() {
+        let top = TopKOp::take(ascending.to_vec(), n, &batches).unwrap();
+        assert_eq!(ids_of(&top), sorted[..n], "top {n}");
+    }
 }

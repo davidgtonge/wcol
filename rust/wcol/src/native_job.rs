@@ -7,8 +7,7 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{TooLarge, WcolError, WcolResult};
@@ -24,7 +23,9 @@ use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TaskProgram};
 use crate::footer::footer_bytes;
 pub use crate::footer::{footer, table_file};
 use wcol_host::file_at::{storage_failed, temp_file, write_next};
-use wcol_host::run_native::{run_until_stopped, Executor, NativeRun, SinkOutput, Source};
+use wcol_host::run_native::{
+    run_until_stopped, Executor, NativeError, NativeRun, SinkOutput, Source,
+};
 
 /// The stop of a run that nothing ends early.
 pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
@@ -63,11 +64,10 @@ impl<'a> Runner<'a> {
         exec: &ExecutionPlan,
         tables: &StepTables,
         sink: impl FnMut(u32) -> WcolResult<W>,
-    ) -> WcolResult<NativeRun<W>> {
+    ) -> Result<NativeRun<W>, NativeError> {
         let written = tables.files.iter().map(Source::File);
         let sources: Vec<Source> = self.sources.iter().copied().chain(written).collect();
-        let ran = run_until_stopped(exec, &sources, self.executor, self.memory, self.stop, sink);
-        Ok(ran?)
+        run_until_stopped(exec, &sources, self.executor, self.memory, self.stop, sink)
     }
 
     /// Run `exec`, a step's graph or the one a JSON job ends with, each task's run beside its kind.
@@ -79,18 +79,17 @@ impl<'a> Runner<'a> {
         let ExecutionPlan::Graph(graph) = exec else {
             return Err("a footer answer has no graph".into());
         };
-        let passed = Arc::default();
-        let mut outs = tables.outs(exec, self.answer, &passed)?;
-        let ran = self.run(exec, tables, |task| Ok(outs(task)));
-        // Which the run's own error says only in words.
-        if passed.load(Ordering::Relaxed) {
-            return Ok(Err(TooLarge(self.answer)));
-        }
+        let mut outs = tables.outs(exec, self.answer)?;
+        let run = match self.run(exec, tables, |task| Ok(outs(task))) {
+            // An [`Out`] has no other error of its own.
+            Err(NativeError::Sink(_)) => return Ok(Err(TooLarge(self.answer))),
+            ran => ran?,
+        };
         Ok(Ok(GraphRun {
             kinds: (graph.tasks.iter())
                 .map(|task| task_kind(&task.program))
                 .collect(),
-            run: ran?,
+            run,
         }))
     }
 }
@@ -121,24 +120,19 @@ impl GraphRun {
 }
 
 /// Where a sink writes: rows into memory, `most` bytes of them, for the host to read, or a table
-/// step's Parquet into its file.
+/// step's Parquet into its file. That there are more rows ([`TooLarge`]) is the one error of its
+/// own: a file's are the system's.
 pub enum Out {
-    Rows {
-        rows: Vec<u8>,
-        most: u64,
-        /// Set where there were more.
-        passed: Arc<AtomicBool>,
-    },
+    Rows { rows: Vec<u8>, most: u64 },
     Table(File),
 }
 
 impl Write for Out {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Rows { rows, most, passed } => {
+            Self::Rows { rows, most } => {
                 if (rows.len() + buf.len()) as u64 > *most {
-                    passed.store(true, Ordering::Relaxed);
-                    return Err(io::Error::other("over its limit"));
+                    return Err(io::Error::other(WcolError::from(TooLarge(*most))));
                 }
                 rows.write(buf)
             }
@@ -163,13 +157,8 @@ pub struct StepTables {
 
 impl StepTables {
     /// Where each sink of `exec` writes, by task id: for a table step a new file each, kept
-    /// here, else memory, up to `most` bytes, past which `passed` is set.
-    fn outs(
-        &mut self,
-        exec: &ExecutionPlan,
-        most: u64,
-        passed: &Arc<AtomicBool>,
-    ) -> WcolResult<impl FnMut(u32) -> Out> {
+    /// here, else memory, up to `most` bytes.
+    fn outs(&mut self, exec: &ExecutionPlan, most: u64) -> WcolResult<impl FnMut(u32) -> Out> {
         let mut files = Vec::new();
         if let Some(graph) = table_graph(exec) {
             for task in graph.sinks() {
@@ -179,14 +168,12 @@ impl StepTables {
                 self.files.push(file);
             }
         }
-        let passed = Arc::clone(passed);
         Ok(
             move |task| match files.iter().position(|(id, _)| *id == task) {
                 Some(at) => Out::Table(files.swap_remove(at).1),
                 None => Out::Rows {
                     rows: Vec::new(),
                     most,
-                    passed: Arc::clone(&passed),
                 },
             },
         )

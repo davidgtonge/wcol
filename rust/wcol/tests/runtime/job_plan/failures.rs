@@ -68,6 +68,31 @@ fn a_run_fails_with_reads_in_flight() {
     }
 }
 
+/// Rows past the runner's limit are told apart from a failure, a read's here, which has no limit as
+/// it could pass one first.
+#[test]
+fn rows_past_their_limit_are_no_failure() {
+    let file = fixture();
+    let request = request(&json_body("SELECT d FROM t", ""), &[&file], 3, BATCH_ROWS).unwrap();
+    let job = plan_next(&request, &[]).unwrap();
+    let run = |source: &[u8], answer, executor| {
+        let sources = [Source::Memory(source)];
+        let on = Runner {
+            answer,
+            ..Runner::new(&sources, executor)
+        };
+        let ran = run_job_on(&request, &job, |exec, tables| on.run_graph(exec, tables));
+        ran.map(|ran| ran.map(drop))
+    };
+    for executor in executors() {
+        assert_eq!(run(&file, u64::MAX, executor), Ok(Ok(())), "{executor:?}");
+        let past = Ok(Err(TooLarge(100)));
+        assert_eq!(run(&file, 100, executor), past, "{executor:?}");
+        let cut = run(&file[..file.len() / 2], u64::MAX, executor).unwrap_err();
+        assert_eq!(cut.class(), ErrorClass::BadInput, "{executor:?}: {cut}");
+    }
+}
+
 /// A sink that its caller cannot make fails the run with the caller's own error, before a task
 /// reads.
 #[test]

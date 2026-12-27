@@ -49,6 +49,7 @@ mod heap;
 mod key;
 mod machine;
 pub mod pack;
+mod partitions;
 mod rank;
 mod raw;
 mod receive;

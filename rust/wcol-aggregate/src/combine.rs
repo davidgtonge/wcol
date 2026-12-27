@@ -38,6 +38,7 @@ use crate::bypass::{self, Intake};
 use crate::columns::Widths;
 use crate::frame;
 use crate::pack::Packing;
+use crate::partitions;
 use crate::raw::{self, Shape};
 use crate::schema::{group_hash, key_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
@@ -96,8 +97,8 @@ struct Common {
     partition: Box<[u32]>,
     /// The items, group ids or batch rows, in partition order.
     order: Box<[u32]>,
-    /// Once sorted, the end of each partition's run in `order`: one more than the partitions.
-    starts: Box<[u32]>,
+    /// Once sorted, where each partition's run of `order` ends ([`partitions::sort`]).
+    ends: Box<[u32]>,
     /// How a Raw frame's inputs are laid out, for the forwarded rows it holds, or for those
     /// Adaptive weighs.
     shape: Shape,
@@ -257,32 +258,6 @@ impl Forwarded<'_> {
     }
 }
 
-/// A counting sort of `items` by `partition`, item `j`'s, into `order`, keeping their order
-/// within each partition. Afterwards `starts[p]` is the end of partition `p`'s run.
-fn sort_by_partition(
-    partition: &[u32],
-    items: impl Iterator<Item = u32>,
-    order: &mut [u32],
-    starts: &mut [u32],
-) {
-    starts.fill(0);
-    for &p in partition {
-        starts[p as usize + 1] += 1;
-    }
-    for p in 1..starts.len() {
-        starts[p] += starts[p - 1];
-    }
-    for (&p, item) in partition.iter().zip(items) {
-        order[starts[p as usize] as usize] = item;
-        starts[p as usize] += 1;
-    }
-}
-
-/// The partition whose run holds `order[next]`.
-fn run_at(starts: &[u32], next: usize) -> u32 {
-    starts.partition_point(|&end| end as usize <= next) as u32
-}
-
 /// A frame's payload bytes, after the config's checks.
 fn payload(c: &CombinerConfig) -> Result<usize, ConfigError> {
     let s = &c.schema;
@@ -361,7 +336,7 @@ impl Combiner {
             passed: 0,
             partition: filled(config.groups, 0)?,
             order: filled(config.groups, 0)?,
-            starts: filled(config.partitions as usize + 1, 0)?,
+            ends: filled(config.partitions as usize + 1, 0)?,
             shape: Shape::new(schema.aggs().len())?,
             stats: CombineStats::default(),
             config,
@@ -490,17 +465,17 @@ impl Forwarding<'_> {
                 .ok_or(CombineError::Internal("a forwarded row without a key"))?;
             *slot = router.partition(hash, || rows.key(k as usize).expect("keys checked"));
         }
-        sort_by_partition(
+        partitions::sort(
             &c.partition[..n],
             kept[..n].iter().copied(),
             &mut c.order,
-            &mut c.starts,
+            &mut c.ends,
         );
         c.stats.flushes += 1;
         c.stats.inserted += n as u64;
         c.stats.rows += n as u64;
         // Passed rows go on the next frame to close.
-        self.forward.sorted(n, run_at(&c.starts, 0));
+        self.forward.sorted(n, partitions::at(&c.ends, 0));
         Ok(kept.get(n).copied())
     }
 }
@@ -700,8 +675,8 @@ impl Local {
         for (id, slot) in c.partition[..n].iter_mut().enumerate() {
             *slot = router.partition(table.hash(id), || table.key(id));
         }
-        sort_by_partition(&c.partition[..n], 0..n as u32, &mut c.order, &mut c.starts);
-        self.drain = Some(Flush::sorted(n, run_at(&c.starts, 0), passed));
+        partitions::sort(&c.partition[..n], 0..n as u32, &mut c.order, &mut c.ends);
+        self.drain = Some(Flush::sorted(n, partitions::at(&c.ends, 0), passed));
     }
 
     /// Empty the table, whose `groups` a flush sent, for the next filling. Returns what forwards

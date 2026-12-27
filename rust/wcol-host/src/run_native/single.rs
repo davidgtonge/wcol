@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wcol_exec::transport::spill::GrowPlan;
 
@@ -31,10 +32,12 @@ pub enum Order {
 }
 
 /// Run the tasks of `prepared`, each unopened or parked, to their end, each ended as it finishes,
-/// and its memory credited to the pool then: the tasks, and what the pool did.
+/// and its memory credited to the pool then: the tasks, and what the pool did. Once `stop` is set
+/// the run fails when the task that runs ends its pass.
 pub(super) fn run<W: Write>(
     prepared: Prepared<W, Order>,
     sources: &[Source],
+    stop: &AtomicBool,
 ) -> Result<(Vec<Ended<W>>, Memory), NativeError> {
     let Prepared {
         tasks,
@@ -46,6 +49,7 @@ pub(super) fn run<W: Write>(
         tiers: tasks.iter().map(Slot::tier).collect(),
         table: Table::new(tasks, claims, pool),
         sources,
+        stop,
         pending: Vec::new(),
         clock: 0,
         pick: match order {
@@ -87,7 +91,11 @@ pub(super) fn run<W: Write>(
             }
         };
         loop {
-            let finished = task.run_until_blocked(at, &mut sched)?;
+            let ran = task.run_until_blocked(at, &mut sched);
+            if sched.cancelled() {
+                return Err(NativeError::Cancelled);
+            }
+            let finished = ran?;
             match sched.table.passed(at, task, finished)?.0 {
                 Passed::Again(again) => task = again,
                 Passed::Parked => break,
@@ -106,6 +114,7 @@ struct Sched<'a, W> {
     table: Table<W>,
     tiers: Vec<u32>,
     sources: &'a [Source<'a>],
+    stop: &'a AtomicBool,
     pending: Vec<Pending>,
     /// Task runs so far.
     clock: u64,
@@ -200,7 +209,7 @@ impl<W> Host for Sched<'_, W> {
     }
 
     fn cancelled(&self) -> bool {
-        false
+        self.stop.load(Ordering::Relaxed)
     }
 }
 
@@ -230,6 +239,7 @@ mod tests {
             tiers: vec![0; 2],
             table: Table::new(tasks, Claims::new(&[]), pool),
             sources: &[],
+            stop: &AtomicBool::new(false),
             pending: Vec::new(),
             clock: 0,
             pick: None,

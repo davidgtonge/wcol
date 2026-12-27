@@ -276,9 +276,8 @@ struct Common {
     input: Input,
     resident: Resident,
     spills: spill::Spills,
-    /// The groups the output may still take: what a cut to any keeps ([`Cut::Any`]), less those
-    /// sent; else no bound.
-    owed: usize,
+    /// The groups a cut to any may still output ([`Cut::Any`]); `None` when nothing bounds them.
+    owed: Option<usize>,
     folded: Folded,
     decoded: Decoded,
     scratch: Scratch,
@@ -306,9 +305,10 @@ struct Input {
 /// The resident groups, and the bytes they may take.
 struct Resident {
     table: GroupTable,
-    /// Resident group ids, [`spill::ORDER_WORDS`] words a group the table has room for: by
-    /// partition while spilling, and each pair's group, then each group's sizes, while pairs
-    /// fold ([`table::group_pairs`]).
+    /// [`spill::ORDER_WORDS`] words a group the table has room for. While a spill writes them, the
+    /// groups' ids by partition. At any other time room for one call: the ids of the groups an
+    /// output keeps, or each pair's group, then each group's sizes, as pairs fold
+    /// ([`table::group_pairs`]).
     order: Box<[u32]>,
     /// Bytes the table and `order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth, granted by the host or,
@@ -647,7 +647,7 @@ impl Reducer {
             },
             resident,
             spills: spill::Spills::new(s)?,
-            owed: dims.any.unwrap_or(usize::MAX),
+            owed: dims.any,
             folded: Folded {
                 group: Group::new(dims.folded_key, s)?,
                 key_len: None,

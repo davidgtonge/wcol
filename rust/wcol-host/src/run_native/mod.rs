@@ -54,6 +54,7 @@ use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use wcol_data::error::WcolResult;
 use wcol_exec::tasks::scan::program::ScanInput;
 use wcol_exec::transport::spill::RunParts;
 use wcol_plan::plan::execution_graph::{
@@ -111,34 +112,36 @@ pub fn run_native<W: Write + Send>(
     sources: &[Source<'_>],
     executor: impl Into<Executor>,
     budget: u64,
-    sink: impl FnMut(u32) -> W,
+    mut sink: impl FnMut(u32) -> W,
+) -> Result<NativeRun<W>, NativeError> {
+    let never = AtomicBool::new(false);
+    run_until_stopped(exec, sources, executor, budget, &never, |task| {
+        Ok(sink(task))
+    })
+}
+
+/// [`run_native`] until `stop` is set, from any thread: the run then fails with
+/// [`NativeError::Cancelled`] as soon as a running task ends its pass. A `sink` that fails is the
+/// run's failure ([`NativeError::Sink`]), and nothing runs.
+pub fn run_until_stopped<W: Write + Send>(
+    exec: &ExecutionPlan,
+    sources: &[Source<'_>],
+    executor: impl Into<Executor>,
+    budget: u64,
+    stop: &AtomicBool,
+    sink: impl FnMut(u32) -> WcolResult<W>,
 ) -> Result<NativeRun<W>, NativeError> {
     match executor.into() {
         Executor::Single(order) => {
             let prepared = prepare(exec, sources, budget, order, sink)?;
-            let (tasks, memory) = single::run(prepared, sources)?;
+            let (tasks, memory) = single::run(prepared, sources, stop)?;
             finish_run(tasks, Waited::default(), memory)
         }
-        Executor::Threads(threads) => run_threads(
-            prepare(exec, sources, budget, threads, sink)?,
-            sources,
-            None,
-        ),
+        Executor::Threads(threads) => {
+            let prepared = prepare(exec, sources, budget, threads, sink)?;
+            run_prepared(prepared, sources, None, stop)
+        }
     }
-}
-
-/// [`run_native`] on `threads`, until `stop` is set: the run then fails with
-/// [`NativeError::Cancelled`] as soon as a running task ends its pass.
-pub fn run_until_stopped<W: Write + Send>(
-    exec: &ExecutionPlan,
-    sources: &[Source<'_>],
-    threads: Threads,
-    budget: u64,
-    stop: &AtomicBool,
-    sink: impl FnMut(u32) -> W,
-) -> Result<NativeRun<W>, NativeError> {
-    let prepared = prepare(exec, sources, budget, threads, sink)?;
-    run_prepared(prepared, sources, None, stop)
 }
 
 /// Run `prepared` on its threads, its crossing edges' events coming from `outside`:
@@ -204,7 +207,7 @@ fn prepare<W: Write, E: Copy + Into<Executor>>(
     sources: &[Source<'_>],
     budget: u64,
     executor: E,
-    mut sink: impl FnMut(u32) -> W,
+    mut sink: impl FnMut(u32) -> WcolResult<W>,
 ) -> Result<Prepared<W, E>, NativeError> {
     let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
@@ -224,7 +227,7 @@ fn prepare<W: Write, E: Copy + Into<Executor>>(
                 outs: Vec::new(),
                 ins: Vec::new(),
                 spill: Spill::default(),
-                sink: ports.sink.then(|| sink(task.id)),
+                sink: (ports.sink.then(|| sink(task.id)).transpose()).map_err(NativeError::Sink)?,
                 ports,
                 opening: opening(task, sources)?,
             })

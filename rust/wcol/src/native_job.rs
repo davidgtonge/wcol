@@ -24,9 +24,7 @@ use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TaskProgram};
 use crate::footer::footer_bytes;
 pub use crate::footer::{footer, table_file};
 use wcol_host::file_at::{storage_failed, temp_file, write_next};
-use wcol_host::run_native::{
-    run_native, run_until_stopped, Executor, NativeRun, SinkOutput, Source,
-};
+use wcol_host::run_native::{run_until_stopped, Executor, NativeRun, SinkOutput, Source};
 
 /// The stop of a run that nothing ends early.
 pub(crate) static NEVER: AtomicBool = AtomicBool::new(false);
@@ -42,7 +40,7 @@ pub struct Runner<'a> {
     /// The most bytes of rows that a graph leaves in memory, outside those: more are refused
     /// ([`TooLarge`]).
     pub answer: u64,
-    /// Once it is set, from any thread, a job on [`Executor::Threads`] ends with an error.
+    /// Once it is set, from any thread, a job ends with an error.
     pub stop: &'a AtomicBool,
 }
 
@@ -64,17 +62,11 @@ impl<'a> Runner<'a> {
         &self,
         exec: &ExecutionPlan,
         tables: &StepTables,
-        sink: impl FnMut(u32) -> W,
+        sink: impl FnMut(u32) -> WcolResult<W>,
     ) -> WcolResult<NativeRun<W>> {
         let written = tables.files.iter().map(Source::File);
         let sources: Vec<Source> = self.sources.iter().copied().chain(written).collect();
-        let Self { memory, stop, .. } = *self;
-        let ran = match self.executor {
-            Executor::Threads(threads) => {
-                run_until_stopped(exec, &sources, threads, memory, stop, sink)
-            }
-            Executor::Single(order) => run_native(exec, &sources, order, memory, sink),
-        };
+        let ran = run_until_stopped(exec, &sources, self.executor, self.memory, self.stop, sink);
         Ok(ran?)
     }
 
@@ -88,8 +80,8 @@ impl<'a> Runner<'a> {
             return Err("a footer answer has no graph".into());
         };
         let passed = Arc::default();
-        let outs = tables.outs(exec, self.answer, &passed)?;
-        let ran = self.run(exec, tables, outs);
+        let mut outs = tables.outs(exec, self.answer, &passed)?;
+        let ran = self.run(exec, tables, |task| Ok(outs(task)));
         // Which the run's own error says only in words.
         if passed.load(Ordering::Relaxed) {
             return Ok(Err(TooLarge(self.answer)));

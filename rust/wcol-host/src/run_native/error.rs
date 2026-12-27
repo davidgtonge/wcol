@@ -21,6 +21,8 @@ pub enum NativeError {
         task: u32,
         error: WcolError,
     },
+    /// The caller's sink of a task could not be made: its own error, and nothing ran.
+    Sink(WcolError),
     /// Tasks are unfinished, but none is runnable and no I/O is outstanding.
     Stalled {
         waiting: Vec<(u32, Wait)>,
@@ -65,6 +67,7 @@ impl core::fmt::Display for NativeError {
             Self::Host(why) => write!(f, "host: {why}"),
             Self::Open { task, error } => write!(f, "task {task} did not open: {error}"),
             Self::Task { task, error } => write!(f, "task {task}: {error}"),
+            Self::Sink(error) => write!(f, "{error}"),
             Self::Stalled { waiting } => write!(f, "stalled: (task, wait) {waiting:?}"),
             Self::Scheduler(bad) => write!(f, "scheduler: {bad:?}"),
             Self::OverBudget { floors, budget } => write!(
@@ -85,7 +88,9 @@ impl NativeError {
     /// What the failure means for the job: a task's error keeps the class it was given.
     pub fn class(&self) -> ErrorClass {
         match self {
-            Self::Open { error, .. } | Self::Task { error, .. } => error.class(),
+            Self::Open { error, .. } | Self::Task { error, .. } | Self::Sink(error) => {
+                error.class()
+            }
             // The same graph's floors exceed the same budget again.
             Self::OverBudget { .. } => ErrorClass::Refused,
             Self::Host(_) | Self::Closed(_) | Self::Cancelled => ErrorClass::Retryable,
@@ -103,6 +108,7 @@ impl From<NativeError> for WcolError {
             NativeError::Open { error, .. } | NativeError::Task { error, .. } => {
                 error.saying(message)
             }
+            NativeError::Sink(error) => error,
             _ => WcolError::new(class, message),
         }
     }

@@ -22,7 +22,7 @@ use crate::{Error, Folded, Group, Meter, Resident, Scratch, Sent, Setup};
 pub(crate) fn cut_groups(
     setup: &Setup,
     resident: &mut Resident,
-    owed: &mut usize,
+    owed: &mut Option<usize>,
     scratch: &mut Scratch,
 ) {
     let config = &setup.config;
@@ -31,15 +31,16 @@ pub(crate) fn cut_groups(
         let word = agg::row_words(&config.schema.aggs()[..having.aggregate]);
         retain_counts(table, word, having.min..=having.max, order);
     }
-    let kept = table.len().min(*owed);
-    if kept < table.len() {
-        let first = &mut order[..kept];
-        for (id, slot) in first.iter_mut().enumerate() {
-            *slot = id as u32;
+    if let Some(owed) = owed {
+        if *owed < table.len() {
+            let first = &mut order[..*owed];
+            for (id, slot) in first.iter_mut().enumerate() {
+                *slot = id as u32;
+            }
+            retain_ids(table, first);
         }
-        retain_ids(table, first);
+        *owed -= table.len();
     }
-    *owed -= kept;
     if let Some(rank) = setup.dims.rank {
         let (top, key) = (&mut scratch.top, &mut scratch.held.key);
         rank::cut_table(table, rank.word, config.ties(), top, order, key);

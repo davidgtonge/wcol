@@ -42,8 +42,8 @@ Checked in `wcol-phase6`:
   - `TopKOp` keeps a bounded heap. Its `push_batch` and `finish` are private and become
     `pub(crate)`.
   - `split_owned_batch` splits a batch by range.
-  - `RowBatchWcsEgress` writes row frames, for one port or per partition (`push_batch`,
-    `push_batch_partition`, `push_end`, `poll_write`).
+  - `RowBatchWcsEgress` writes row frames, for one port or a partition (`push_batch`,
+    `push_end`, `poll_write`).
   - `ParquetEncode` has direct methods (`push_rows`, `finish_file`, `take_output`).
     `PartitionedParquetEncode` has them privately, behind `Operator::poll`.
 - **Combine:** v2's `Combiner` (`bytes_for`, `new`, `pass`, `group_ids`, `update`, `flush`,

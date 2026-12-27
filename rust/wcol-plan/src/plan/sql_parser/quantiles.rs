@@ -296,7 +296,7 @@ impl<'a> Counted<'_, 'a> {
         if let Some(had) = self.values.iter().find(|had| had.value == value) {
             return Ok(*had);
         }
-        let name = |of: &str| self.names.add(format!("#{of}{}", self.values.len()));
+        let name = |of: &str| self.names.made_up(format!("#{of}{}", self.values.len()));
         let (upto, all) = (name("upto"), name("all"));
         let count = Expr::aggregate(AggFn::Count, arg.clone());
         let count = self.groups.column(&count).ok_or(UNGROUPED)?;

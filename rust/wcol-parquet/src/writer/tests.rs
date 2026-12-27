@@ -101,11 +101,7 @@ fn two_row_groups() -> Vec<u8> {
         column("n", true, PhysicalType::Int64),
     ];
     let mut file = ParquetEncode::open_typed(schema, config).unwrap();
-    let dictionary = wcol_data::DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::byte_arrays(&["one", "two", "three"]),
-    };
+    let dictionary = DictEntries::byte_arrays(&["one", "two", "three"]);
     let mut batch = OwnedWcolBatch::empty();
     batch.push_dict_id_column(0, vec![0, 1, 2], vec![1; 3], dictionary);
     batch.push_i64_column(1, vec![7, 0, 9], vec![1, 0, 1]);
@@ -389,11 +385,7 @@ fn pages_at_their_largest_fit_the_room_made_for_them() {
     texts.push_utf8_column(0, ends, text.clone(), vec![1; TEXTS]);
     texts.set_row_count(TEXTS).unwrap();
     let entries: Vec<String> = (0..IDS).map(|entry| format!("{entry:x}")).collect();
-    let dictionary = wcol_data::DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::byte_arrays(&entries),
-    };
+    let dictionary = DictEntries::byte_arrays(&entries);
     let ids = (0..IDS).map(|_| random() % IDS as u32).collect();
     let present = (0..IDS).map(|row| (row % 3 != 0).into()).collect();
     let mut coded = OwnedWcolBatch::empty();
@@ -544,11 +536,7 @@ fn golden_batches(seed: u64) -> Vec<OwnedWcolBatch> {
         let (ends, bytes) = rng.texts(rows, len);
         batch.push_utf8_column(7, ends, bytes, vec![1; rows]);
         let which = usize::from(at % 5 == 4);
-        let dictionary = wcol_data::DictionaryValues {
-            scope: 0,
-            column: 8,
-            entries: dictionaries[which].clone(),
-        };
+        let dictionary = dictionaries[which].clone();
         let ids = (0..rows)
             .map(|_| rng.below([300, 17][which]) as u32)
             .collect();

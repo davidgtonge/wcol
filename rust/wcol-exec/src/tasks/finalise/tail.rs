@@ -247,7 +247,7 @@ impl Tail {
             let counted = &mut self.counted;
             // Its place in the list, whose room may be twice its length.
             self.held += 2 * size_of::<OwnedWcolBatch>()
-                + batch.gather_bytes(|dictionary| counted.insert(dictionary.entries.place()))
+                + batch.gather_bytes(|dictionary| counted.insert(dictionary.place()))
                 + batch.row_count() * whole_row_bytes(&self.whole);
             held.push(batch);
         }

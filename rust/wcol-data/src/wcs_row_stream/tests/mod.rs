@@ -1,5 +1,5 @@
 use super::*;
-use crate::{utf8_span, DictEntries, DictionaryValues, Entry, WcolColumn};
+use crate::{utf8_span, DictEntries, Entry, WcolColumn};
 
 mod codec;
 mod frames;
@@ -11,6 +11,12 @@ pub(super) fn decode_partition(wire: &[u8]) -> Vec<OwnedWcolBatch> {
     ingress.feed(wire).unwrap();
     ingress.finish_feed().unwrap();
     ingress.take_batches()
+}
+
+/// The egress of partition `partition`, its frames as long as they come.
+pub(super) fn partition_egress(partition: u32) -> RowBatchWcsEgress {
+    let frame_bytes = WCS_HEADER_BYTES + WCS_MAX_PAYLOAD;
+    RowBatchWcsEgress::of_partition(partition, frame_bytes, SendDictionaries::Referenced)
 }
 
 /// Each row's dictionary value, `None` for a null row.
@@ -53,20 +59,8 @@ pub(super) fn round_trip(batches: &[OwnedWcolBatch]) -> Vec<OwnedWcolBatch> {
     ingress.take_batches()
 }
 
-pub(super) fn dict_int(scope: u32, column: u32, values: &[i64]) -> DictionaryValues {
-    DictionaryValues {
-        scope,
-        column,
-        entries: DictEntries::int64(values),
-    }
-}
-
-pub(super) fn dict_bytes(scope: u32, column: u32, values: &[&[u8]]) -> DictionaryValues {
-    DictionaryValues {
-        scope,
-        column,
-        entries: DictEntries::byte_arrays(values),
-    }
+pub(super) fn dict_bytes(values: &[&[u8]]) -> DictEntries {
+    DictEntries::byte_arrays(values)
 }
 
 /// Each column's cells as bytes (`None` for null): a dictionary column and its plain

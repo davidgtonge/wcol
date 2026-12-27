@@ -369,4 +369,11 @@ fn a_shift_s_default_is_of_its_column_s_type() {
         );
     }
     assert!(plan("SELECT lag(d, 1, 5) OVER () FROM x").is_err());
+    // A computed DECIMAL is held in a double, which does not say its places.
+    for default in ["lag(a * 0.5, 1, 0.35)", "lead(a + 0.1, 2, a * 0.35)"] {
+        let refused = refusal(&format!("SELECT {default} OVER () FROM x"));
+        assert!(refused.contains("a computed DECIMAL"), "{refused}");
+    }
+    planned("lag(a * 0.5, 1, 0)");
+    planned("lag(a * 5e-1, 1, 0.35)");
 }

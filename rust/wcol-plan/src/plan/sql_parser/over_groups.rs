@@ -224,7 +224,7 @@ impl<'q, 'a> Groups<'q, 'a> {
             self.hidden(name, expr) || names.any(|other| same_name(other, name))
         };
         if item.name().is_none_or(taken) {
-            item.alias = Some(self.names.add(format!("#k{}", self.inner.len())));
+            item.alias = Some(self.names.made_up(format!("#k{}", self.inner.len())));
         }
         self.inner.push(item);
         self.inner.last()?.name()

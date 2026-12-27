@@ -12,7 +12,7 @@ mod support;
 
 use oracle::first_difference;
 use support::{Rng, Value};
-use wcol_data::{DictRef, Entries, WcolColumn};
+use wcol_data::{DictRef, WcolColumn};
 use wcol_parquet::arena::Arena;
 use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::column::{
@@ -22,15 +22,6 @@ use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::Chunk;
 use wcol_parquet::page::ColumnType;
 use wcol_parquet::{ColumnPlan, Counters, SourceNs};
-
-/// A column's dictionary, lent as the scanner lends it.
-fn lent(entries: Option<Entries<'_>>) -> Option<DictRef<'_>> {
-    entries.map(|entries| DictRef::Lent {
-        scope: 0,
-        column: 0,
-        entries,
-    })
-}
 
 /// The most rows a read takes.
 const MOST: usize = 256;
@@ -527,7 +518,7 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
                 out.rows(),
                 &[],
                 None,
-                lent(reader.dictionary(cx.dictionaries)),
+                reader.dictionary(cx.dictionaries).map(DictRef::Lent),
             );
             rows::append(&mut got, view);
             if whole {
@@ -651,7 +642,7 @@ fn any_bytes_may_be_given_at_any_time() {
                 out.rows(),
                 &strings,
                 None,
-                lent(reader.dictionary(&dictionaries)),
+                reader.dictionary(&dictionaries).map(DictRef::Lent),
             ),
         );
         out.keep_from(out.rows(), &mut strings);

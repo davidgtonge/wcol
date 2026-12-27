@@ -15,7 +15,7 @@ use wcol::native_job::{plan, NativeTable, Runner};
 use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
-use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
+use wcol_data::{DictEntries, OwnedWcolBatch};
 use wcol_host::run_native::{check_budget, run_native, Order, Source};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::job::PlannerHints;
@@ -54,11 +54,7 @@ fn wide_file(logical: Logical, distinct: usize, group_rows: usize) -> Vec<u8> {
     };
     let entries: Vec<_> = (0..1000).map(|n| format!("text {n}")).collect();
     let entries: Vec<_> = entries.iter().map(|text| text.as_bytes()).collect();
-    let dictionary = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::byte_arrays(&entries),
-    };
+    let dictionary = DictEntries::byte_arrays(&entries);
     let mut encode = ParquetEncode::open_typed(columns, config).unwrap();
     let mut file = Vec::new();
     for start in (0..ROWS).step_by(8192) {

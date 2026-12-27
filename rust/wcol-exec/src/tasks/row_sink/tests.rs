@@ -1,6 +1,8 @@
 use super::*;
+use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_parquet::ParquetSinkColumn;
+use wcol_predicate::Literal;
 
 /// A sink holding one Parquet file of ten rows in row groups of four.
 fn ended_file() -> RowSink {
@@ -198,4 +200,53 @@ fn a_hash_split_sends_each_key_to_one_partition() {
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(seen.len(), 37, "each key in one partition: {seen:?}");
+}
+
+/// Every frame of a part's stream, its end too, names the part: a reader takes a data frame's
+/// partition for its source.
+#[test]
+fn every_frame_of_a_part_names_it() {
+    use wcol_data::catalog::ColumnKind;
+    let catalog = [CatalogColumn {
+        name: "k".into(),
+        kind: ColumnKind::Number,
+        physical: PhysicalType::Int64,
+        type_length: 0,
+        logical: Logical::None,
+        max_def: 1,
+        max_rep: 0,
+        null_free: false,
+    }];
+    let by_hash = RowSend::Hash {
+        keys: vec![0],
+        partitions: 3,
+    };
+    let by_range = RowSend::Ranges {
+        keys: vec![SortKey {
+            target: SortTarget::Column(0),
+            order: KeyOrder::ASCENDING,
+        }],
+        splits: [30, 60].map(|at| vec![Literal::Int(at)]).to_vec(),
+    };
+    for send in [by_hash, by_range] {
+        let mut sink = RowSink::open(&send, &[0], &catalog, 1024).unwrap();
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_i64_column(0, (0..100).collect(), vec![1; 100]);
+        batch.set_row_count(100).unwrap();
+        sink.push(batch).unwrap();
+        sink.end().unwrap();
+        let mut frames = vec![0; 3];
+        let mut out = [0; 1024];
+        while let Some(port) = sink.pending_port() {
+            let written = sink.write(port, &mut out).unwrap();
+            let mut wire = &out[..written];
+            while let Some(header) = wire.first_chunk() {
+                let header = wcol_data::wcs_frame::read_header(header).unwrap();
+                assert_eq!(header.partition, port);
+                frames[port as usize] += 1;
+                wire = &wire[header.whole()..];
+            }
+        }
+        assert!(frames.iter().all(|&count| count >= 2), "{frames:?}");
+    }
 }

@@ -22,7 +22,7 @@ use crate::{Charge, Common, Error, Folded, Group, Resident, Sent};
 /// in table order, straight from the table.
 pub(crate) fn cut_groups(r: &mut Common) {
     r.meter.charge(Charge::Finalize);
-    let (config, ws) = (&r.setup.config, &mut r.ws);
+    let (config, scratch) = (&r.setup.config, &mut r.scratch);
     let Resident { table, order, .. } = &mut r.resident;
     if let Some(having) = config.limit.having {
         let word = agg::row_words(&config.schema.aggs()[..having.aggregate]);
@@ -38,8 +38,8 @@ pub(crate) fn cut_groups(r: &mut Common) {
     }
     r.owed -= kept;
     if let Some(rank) = r.setup.dims.rank {
-        let key = &mut ws.held.key;
-        rank::cut_table(table, rank.word, config.ties(), &mut ws.top, order, key);
+        let (top, key) = (&mut scratch.top, &mut scratch.held.key);
+        rank::cut_table(table, rank.word, config.ties(), top, order, key);
     }
 }
 
@@ -58,16 +58,17 @@ pub(crate) fn fold(r: &mut Common) -> Result<Option<Short>, Error> {
         return Ok(Some(Short::Wide(w)));
     }
     let (t, order) = (&mut r.resident.table, &mut r.resident.order);
-    let (s, ws) = (&r.setup.config.schema, &mut r.ws);
+    let (s, scratch) = (&r.setup.config.schema, &mut r.scratch);
     let groups = table::group_pairs(t, s, order);
     if groups == 1 {
         return fold_alone(r, Fold::Ends).map(|()| None);
     }
-    if table::fold_room(t, s, order, groups, &mut ws.record).is_some() {
+    if table::fold_room(t, s, order, groups, &mut scratch.record).is_some() {
         table::reindex(t);
         return Ok(Some(Short::Of(Part::Sketches)));
     }
-    let staging = (&mut ws.rows[..], &mut ws.ids[..], &mut ws.sink);
+    let rows = r.decoded.staging();
+    let staging = (rows, &mut scratch.ids[..], &mut scratch.sink);
     let order = (&mut order[..], groups);
     table::fold_pairs(t, s, order, s.output().packing(), staging).map_err(|error| match error {
         FoldError::Aggregate(error) => Error::Aggregate(error),
@@ -91,7 +92,7 @@ pub(crate) fn fold_one(r: &mut Common, ends: Fold) -> Result<(), Error> {
 /// [`fold_one`], the pairs known to be of one group.
 fn fold_alone(r: &mut Common, ends: Fold) -> Result<(), Error> {
     let (t, s) = (&r.resident.table, &r.setup.config.schema);
-    let len = fold_into(s, t, &mut r.folded, &mut r.ws.record)?;
+    let len = fold_into(s, t, &mut r.folded, &mut r.scratch.record)?;
     r.folded.key_len = match ends {
         Fold::Continues => Some(len),
         Fold::Ends => {
@@ -172,7 +173,7 @@ fn unfold(r: &mut Common, len: usize) -> Result<(), Error> {
             &mut r.resident.table,
             r.setup.config.schema.output().packing(),
         );
-        match upsert(&mut r.resident.table, batch, &mut r.ws.ids) {
+        match upsert(&mut r.resident.table, batch, &mut r.scratch.ids) {
             Ok(Consumed::All) => return Ok(()),
             Ok(Consumed::Stopped(0, Short::Wide(w))) => {
                 table::store_as(&mut r.resident.table, r.setup.config.schema.packing());
@@ -191,7 +192,8 @@ pub(crate) fn send(r: &mut Common, next: usize) -> Result<Option<Sent>, Error> {
     if next == table.len() {
         return Ok(None);
     }
-    let mut rows = table_rows(table, &setup.written_at, &mut r.ws, next..table.len());
+    let row = &mut r.scratch.written;
+    let mut rows = table_rows(table, &setup.written_at, row, next..table.len());
     let (groups, bytes) = frame::fitting(setup.config.written(), setup.dims.payload, &mut rows);
     // An empty frame takes a group's row and sketches at their largest: only a key longer than a
     // frame holds does not fit it.

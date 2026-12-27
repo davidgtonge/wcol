@@ -59,7 +59,7 @@ fn large_string_dictionary_installs_in_multiple_frames() {
         .map(|index| format!("phrase-{index:05}").into_bytes())
         .collect();
     let refs: Vec<&[u8]> = strings.iter().map(Vec::as_slice).collect();
-    let dict = dict_bytes(0, 2, &refs);
+    let dict = dict_bytes(&refs);
     let mut batch = OwnedWcolBatch::empty();
     batch.push_dict_id_column(2, (0..2_000).collect(), vec![1; 2_000], dict);
     batch.set_row_count(2_000).unwrap();
@@ -70,7 +70,7 @@ fn large_string_dictionary_installs_in_multiple_frames() {
 
 #[test]
 fn composite_key_columns_round_trip() {
-    let dict = dict_bytes(0, 0, &[b"engine-a", b"engine-b"]);
+    let dict = dict_bytes(&[b"engine-a", b"engine-b"]);
     let mut batch = OwnedWcolBatch::empty();
     batch.push_dict_id_column(0, vec![0, 1, 0], vec![1; 3], dict);
     batch.push_i64_column(1, vec![10, 20, 30], vec![1; 3]);
@@ -99,7 +99,7 @@ fn a_dictionary_goes_as_frames_each_written_into_its_slot() {
         .map(|index| format!("k{index:06}").into_bytes())
         .collect();
     let refs: Vec<&[u8]> = strings.iter().map(Vec::as_slice).collect();
-    let dict = dict_bytes(0, 1, &refs);
+    let dict = dict_bytes(&refs);
     let mut batch = OwnedWcolBatch::empty();
     batch.push_dict_id_column(1, (0..20_000).collect(), vec![1; 20_000], dict);
     batch.set_row_count(20_000).unwrap();
@@ -118,7 +118,7 @@ fn a_dictionary_goes_as_frames_each_written_into_its_slot() {
 #[test]
 fn oversized_dictionary_entry_fails_before_a_frame_is_queued() {
     let huge = vec![b'x'; WCS_MAX_PAYLOAD];
-    let dict = dict_bytes(0, 1, &[&huge]);
+    let dict = dict_bytes(&[&huge]);
     let mut batch = OwnedWcolBatch::empty();
     batch.push_dict_id_column(1, vec![0], vec![1], dict);
     batch.set_row_count(1).unwrap();
@@ -134,7 +134,7 @@ fn oversized_dictionary_entry_fails_before_a_frame_is_queued() {
 #[test]
 fn later_oversized_dictionary_entry_keeps_failing() {
     let huge = vec![b'y'; WCS_MAX_PAYLOAD];
-    let dict = dict_bytes(0, 1, &[b"ok", &huge]);
+    let dict = dict_bytes(&[b"ok", &huge]);
     let mut batch = OwnedWcolBatch::empty();
     batch.push_dict_id_column(1, vec![0, 0], vec![1, 1], dict);
     batch.set_row_count(2).unwrap();
@@ -166,7 +166,7 @@ fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
             .map(|index| format!("s{stream:03}-e{index:04}-{}", "u".repeat(32)).into_bytes())
             .collect();
         let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-        let dict = dict_bytes(0, 1, &refs);
+        let dict = dict_bytes(&refs);
         let mut batch = OwnedWcolBatch::empty();
         batch.push_dict_id_column(1, vec![0; ENTRIES], vec![1; ENTRIES], dict);
         batch.set_row_count(ENTRIES).unwrap();
@@ -235,7 +235,7 @@ fn row_frames_decode_to_at_most_nine_times_their_bytes() {
     let mut ids = OwnedWcolBatch::empty();
     let entries = vec![&b"a"[..]; 200];
     let ids_of = (0..ROWS as u32).map(|row| row % 200).collect();
-    ids.push_dict_id_column(0, ids_of, vec![1; ROWS], dict_bytes(0, 0, &entries));
+    ids.push_dict_id_column(0, ids_of, vec![1; ROWS], dict_bytes(&entries));
     for (name, mut batch, rows) in [
         ("integers", ints, ROWS),
         ("a wide row", wide, 1),
@@ -273,7 +273,7 @@ fn a_dictionary_s_table_holds_at_most_twice_its_entries() {
     let mut batch = OwnedWcolBatch::empty();
     // As many rows as entries: the dictionary pays, and goes whole, a chunk a frame.
     let ids = (0..ENTRIES as u32).collect();
-    batch.push_dict_id_column(0, ids, vec![1; ENTRIES], dict_bytes(0, 0, &values));
+    batch.push_dict_id_column(0, ids, vec![1; ENTRIES], dict_bytes(&values));
     batch.set_row_count(ENTRIES).unwrap();
     let mut egress = RowBatchWcsEgress::with_frame_bytes(1 << 10);
     egress.push_batch(batch).unwrap();
@@ -285,7 +285,7 @@ fn a_dictionary_s_table_holds_at_most_twice_its_entries() {
         ingress.feed(&slot[..n]).unwrap();
         chunks += 1;
         for table in ingress.dicts.values() {
-            let DictEntries::Bytes { ends, bytes } = &table.entries else {
+            let DictEntries::Bytes { ends, bytes } = table else {
                 panic!("byte entries");
             };
             assert!(bytes.capacity() <= 2 * bytes.len().max(1));

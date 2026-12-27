@@ -15,7 +15,7 @@ use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_data::catalog::{ColumnKind, PhysicalType};
 use wcol_data::error::ErrorClass;
-use wcol_data::{DictEntries, DictRef, DictionaryValues};
+use wcol_data::{DictEntries, DictRef};
 
 use crate::tasks::reduce::frames::decode;
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
@@ -123,13 +123,9 @@ fn text_keys_are_written_as_their_canonical_keys() {
         .map(|&i| ends[i as usize] - texts[i as usize].len() as u32)
         .collect();
     let lengths: Vec<u32> = t.iter().map(|&i| texts[i as usize].len() as u32).collect();
-    let dictionary = DictionaryValues {
-        scope: 0,
-        column: 2,
-        entries: DictEntries::Bytes {
-            ends: Arc::new(ends.clone()),
-            bytes: Arc::new(entries.clone()),
-        },
+    let dictionary = DictEntries::Bytes {
+        ends: Arc::new(ends.clone()),
+        bytes: Arc::new(entries.clone()),
     };
     let shapes = [
         WcolColumn::Utf8 {
@@ -420,19 +416,9 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let int_entries = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::Int32(Arc::new(int_bytes.clone())),
-    };
-    let float_entries = DictionaryValues {
-        entries: DictEntries::Double(Arc::new(float_bytes.clone())),
-        ..int_entries.clone()
-    };
-    let text_entries = DictionaryValues {
-        entries: DictEntries::byte_arrays(&[b"x", b"y"]),
-        ..int_entries.clone()
-    };
+    let int_entries = DictEntries::Int32(Arc::new(int_bytes.clone()));
+    let float_entries = DictEntries::Double(Arc::new(float_bytes.clone()));
+    let text_entries = DictEntries::byte_arrays(&[b"x", b"y"]);
     let by_id = |dictionary| WcolColumn::DictId {
         column: 0,
         ids: &[1, 0, 1],
@@ -615,16 +601,8 @@ fn a_float_keys_by_its_canonical_value() {
 /// canonical, NULLs masked, with rows dropped and runs taken.
 #[test]
 fn column_keys_pack_and_hash_as_their_canonical_keys() {
-    let ints = DictionaryValues {
-        scope: 0,
-        column: 3,
-        entries: DictEntries::int64(&[10, -20, i64::MAX, i64::MIN]),
-    };
-    let floats = DictionaryValues {
-        scope: 0,
-        column: 1,
-        entries: DictEntries::double(&[0.0, -0.0, 1.5, f64::NAN, -2.0]),
-    };
+    let ints = DictEntries::int64(&[10, -20, i64::MAX, i64::MIN]);
+    let floats = DictEntries::double(&[0.0, -0.0, 1.5, f64::NAN, -2.0]);
     let rows: usize = 96;
     // Runs of a value, as in sorted files, and values seen apart.
     let mut x = 23u64;
@@ -718,11 +696,7 @@ fn column_keys_pack_and_hash_as_their_canonical_keys() {
 #[test]
 fn dictionary_runs_are_keyed_by_their_ids() {
     let (schema, inputs, mut keyed) = keying(vec![0], 8);
-    let entries = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&[10, 20, 30]),
-    };
+    let entries = DictEntries::int64(&[10, 20, 30]);
     let column = [WcolColumn::DictId {
         column: 0,
         ids: &[0, 0, 1, 1, 2, 0, 2, 2],
@@ -756,21 +730,9 @@ fn equal_dictionary_values_share_a_group() {
     let schema = config.schema.clone();
     let mut keyed = Keyed::new(&config, 8);
     let mut combiner = Combiner::new(config).unwrap();
-    let os = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&[1, 2]),
-    };
-    let ua = DictionaryValues {
-        column: 3,
-        entries: DictEntries::int64(&[10, 20, 10]),
-        ..os.clone()
-    };
-    let refresh = DictionaryValues {
-        column: 4,
-        entries: DictEntries::int64(&[0, 1]),
-        ..os.clone()
-    };
+    let os = DictEntries::int64(&[1, 2]);
+    let ua = DictEntries::int64(&[10, 20, 10]);
+    let refresh = DictEntries::int64(&[0, 1]);
     let present = [1u8; 8];
     let columns = [
         WcolColumn::DictId {
@@ -1111,16 +1073,8 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
     rows.ints = (0..n as i64).map(|r| (r / 2) % 300).collect();
     rows.floats = (0..n).map(|r| (r % 7) as f64 + 0.5).collect();
     let plain = rows.columns();
-    let g_entries = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&(0..300).collect::<Vec<i64>>()),
-    };
-    let f_entries = DictionaryValues {
-        scope: 0,
-        column: 1,
-        entries: DictEntries::double(&(0..7).map(|e| e as f64 + 0.5).collect::<Vec<f64>>()),
-    };
+    let g_entries = DictEntries::int64(&(0..300).collect::<Vec<i64>>());
+    let f_entries = DictEntries::double(&(0..7).map(|e| e as f64 + 0.5).collect::<Vec<f64>>());
     let g_ids: Vec<u32> = (0..n as u32).map(|r| (r / 2) % 300).collect();
     let f_ids: Vec<u32> = (0..n as u32).map(|r| r % 7).collect();
     let [_, _, text] = rows.columns();

@@ -36,7 +36,7 @@ use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::date::days_from_text;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_data::{Entry, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::join::joins_on;
@@ -572,7 +572,7 @@ pub fn one_row(
             "a SELECT without FROM with WHERE, GROUP BY, HAVING or LIMIT",
         ));
     }
-    let mut batch = OwnedWcolBatch::empty();
+    let mut made = Vec::new();
     let mut columns = Vec::with_capacity(written.select.len());
     for (column, item) in (0..).zip(&written.select) {
         let Expr::Subquery(subquery) = &item.expr else {
@@ -582,39 +582,35 @@ pub fn one_row(
             return Err("a subquery used as a value has no answer".into());
         };
         let mut print = Print::Plain;
-        match one_value(values).map_err(sql_error)? {
-            Some(Value::Int(value)) => batch.push_i64_column(column, vec![*value], vec![1]),
-            Some(Value::Float(value, _)) => {
-                batch.push_f64_column(column, vec![*value], vec![1]);
-            }
+        let text = |text: &str| {
+            let offsets = vec![0, text.len() as u32];
+            OwnedColumn::utf8(column, offsets, text.as_bytes().to_vec(), vec![1])
+        };
+        let int = |value: i64| OwnedColumn::i64(column, vec![value], vec![1]);
+        made.push(match one_value(values).map_err(sql_error)? {
+            Some(Value::Int(value)) => int(*value),
+            Some(Value::Float(value, _)) => OwnedColumn::f64(column, vec![*value], vec![1]),
             Some(&Value::Decimal { units, scale }) => {
                 print = Print::Decimal { scale };
                 match i64::try_from(units) {
-                    Ok(units) => batch.push_i64_column(column, vec![units], vec![1]),
-                    Err(_) => {
-                        let text = units.to_string().into_bytes();
-                        batch.push_utf8_column(column, vec![0, text.len() as u32], text, vec![1]);
-                    }
+                    Ok(units) => int(units),
+                    Err(_) => text(&units.to_string()),
                 }
             }
-            Some(Value::Date(text)) => {
+            Some(Value::Date(date)) => {
                 print = Print::Date;
-                let days = days_from_text(text.as_bytes()).ok_or("a subquery's DATE")?;
-                batch.push_i64_column(column, vec![days], vec![1]);
+                int(days_from_text(date.as_bytes()).ok_or("a subquery's DATE")?)
             }
-            Some(Value::Text(text)) => {
-                let offsets = vec![0, text.len() as u32];
-                batch.push_utf8_column(column, offsets, text.clone().into_bytes(), vec![1]);
-            }
-            Some(Value::Null) | None => batch.push_i64_column(column, vec![0], vec![0]),
-        }
+            Some(Value::Text(value)) => text(value),
+            Some(Value::Null) | None => OwnedColumn::i64(column, vec![0], vec![0]),
+        });
         columns.push(ResultColumn {
             name: item.alias.map_or("?column?", |alias| alias.0).to_string(),
             column,
             print,
         });
     }
-    batch.set_row_count(1)?;
+    let batch = OwnedWcolBatch::of_columns(made)?;
     Ok(Some((ExecutionPlan::Footer(row_frames(batch)?), columns)))
 }
 

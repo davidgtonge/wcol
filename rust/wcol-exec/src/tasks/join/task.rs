@@ -190,6 +190,8 @@ impl JoinTask {
                 )?))
             }
         };
+        let [build, probe] = &program.sides;
+        let no_rows = [no_rows(build, catalog)?, no_rows(probe, catalog)?];
         Ok(Self {
             kind: program.kind,
             build_hashes: RowHashes::new(&build_key, catalog)?,
@@ -202,7 +204,7 @@ impl JoinTask {
             scopes: Scopes::default(),
             stage: Stage::Holding(Held::default()),
             spill: RowSpill::new(vec![build_key, probe_key], run_parts),
-            no_rows: program.sides.each_ref().map(|side| no_rows(side, catalog)),
+            no_rows,
             sending: Sending::new(output, computing, residual, filter),
             room: Room::new(BUILD_FLOOR_BYTES + row_spill::FLOOR_BYTES),
         })

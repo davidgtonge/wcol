@@ -5,7 +5,7 @@ use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::{FrameKind, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
-use wcol_data::{utf8_span, OwnedWcolBatch, RowBatchWcsEgress, WcolColumn};
+use wcol_data::{utf8_span, OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, WcolColumn};
 
 use super::{
     frame_bytes, push_computed, sort_room, ColData, FinalValues, GroupOrder, PlainCol, ValuesError,
@@ -285,11 +285,14 @@ fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
         group_by: &[REGION],
         aggregates: sum_and_count,
     };
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(REGION, vec![0, 0, 0, 1, 1, 2, 2], vec![1; 7]);
+    let mut columns = vec![OwnedColumn::i64(
+        REGION,
+        vec![0, 0, 0, 1, 1, 2, 2],
+        vec![1; 7],
+    )];
     let users = vec![5, 0, 7, 0, 0, i64::MAX, i64::MAX];
-    batch.push_i64_column(USER, users, vec![1, 0, 1, 0, 0, 1, 1]);
-    batch.set_row_count(7).unwrap();
+    columns.push(OwnedColumn::i64(USER, users, vec![1, 0, 1, 0, 0, 1, 1]));
+    let batch = OwnedWcolBatch::of_columns(columns).unwrap();
     let stream = stream_of(query, [batch].into_iter());
     let schema = schema(query.group_by, &(query.aggregates)(), &catalog()).unwrap();
     let computed = [3, -1000].map(|factor| {
@@ -349,11 +352,10 @@ fn a_computed_key_adds_an_integer_to_its_key() {
     };
     let schema = schema(query.group_by, &count(), &catalog()).unwrap();
     let minus_three = |users: Vec<i64>| {
-        let mut batch = OwnedWcolBatch::empty();
         let present = users.iter().map(|&u| u8::from(u != 0)).collect();
-        let rows = users.len();
-        batch.push_i64_column(USER, users, present);
-        batch.set_row_count(rows).unwrap();
+        let _rows = users.len();
+        let batch =
+            OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(USER, users, present)]).unwrap();
         let stream = stream_of(query, [batch].into_iter());
         let computed = vec![GroupValue::KeyPlus { key: 0, delta: -3 }];
         let mut values = FinalValues::new(schema.clone(), computed, GroupOrder::KEYS).unwrap();
@@ -431,12 +433,12 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
     };
     // A stream a region, region 1 landing first.
     let region = |region: i64, users: Vec<i64>| {
-        let mut batch = OwnedWcolBatch::empty();
+        let mut columns = Vec::new();
         let rows = users.len();
-        batch.push_i64_column(REGION, vec![region; rows], vec![1; rows]);
+        columns.push(OwnedColumn::i64(REGION, vec![region; rows], vec![1; rows]));
         let present = users.iter().map(|&user| u8::from(user != 0)).collect();
-        batch.push_i64_column(USER, users, present);
-        batch.set_row_count(rows).unwrap();
+        columns.push(OwnedColumn::i64(USER, users, present));
+        let batch = OwnedWcolBatch::of_columns(columns).unwrap();
         stream_of(query, [batch].into_iter())
     };
     let streams = [

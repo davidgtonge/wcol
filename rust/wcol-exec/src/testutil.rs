@@ -25,7 +25,7 @@ use crate::transport::spill::{
     RUN_PART_BYTES, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{OwnedColumn, OwnedWcolBatch};
 
 pub(crate) const URL: u32 = 0;
 pub(crate) const REGION: u32 = 1;
@@ -104,21 +104,21 @@ pub(crate) fn scan(query: Query, input: usize, batches: usize, distinct: usize) 
             offsets.push(text.len() as u32);
         }
         let present = |every: usize| rows.iter().map(|&g| u8::from(g % every != 3)).collect();
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_utf8_column(URL, offsets, text, present(29));
-        batch.push_i64_column(
-            REGION,
-            rows.iter().map(|&g| (g % 3) as i64).collect(),
-            present(31),
-        );
+        let mut columns = vec![
+            OwnedColumn::utf8(URL, offsets, text, present(29)),
+            OwnedColumn::i64(
+                REGION,
+                rows.iter().map(|&g| (g % 3) as i64).collect(),
+                present(31),
+            ),
+        ];
         let users = rows
             .iter()
             .map(|&g| (g as i64 * 1_000_003) % 999_983 - 500_000);
-        batch.push_i64_column(USER, users.collect(), present(11));
+        columns.push(OwnedColumn::i64(USER, users.collect(), present(11)));
         let prices = rows.iter().map(|&g| ((g * 13) % 41) as f64 / 4.0 - 5.0);
-        batch.push_f64_column(PRICE, prices.collect(), present(7));
-        batch.set_row_count(rows.len()).unwrap();
-        batch
+        columns.push(OwnedColumn::f64(PRICE, prices.collect(), present(7)));
+        OwnedWcolBatch::of_columns(columns).unwrap()
     });
     stream_of(query, batches)
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::program::compute::{ArithOp, CastTo, DateField, MathFn, Ticks};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::ErrorClass;
-use wcol_data::{utf8_span, DictEntries, Entry, OwnedWcolBatch};
+use wcol_data::{utf8_span, DictEntries, Entry, OwnedColumn, OwnedWcolBatch};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// Batches of up to `batch_rows` rows, of text and dictionaries far within their room.
@@ -586,10 +586,14 @@ fn an_expression_tells_dictionaries_of_one_column_number_apart() {
         (4, 7, ["one", "3"], ["ONE", "3"]),
         (1, 0, ["one", "3"], ["ONE", "3"]),
     ] {
-        let mut batch = OwnedWcolBatch::empty();
         let dictionary = DictEntries::byte_arrays(&words);
-        batch.push_dict_id_column(column, vec![1, 0, 1], vec![1, 1, 0], dictionary);
-        batch.set_row_count(3).unwrap();
+        let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            column,
+            vec![1, 0, 1],
+            vec![1, 1, 0],
+            dictionary,
+        )])
+        .unwrap();
         batch.renumber(scope, |_| Some(0)).unwrap();
         let mut columns = Vec::new();
         let batch = batch.view_with(&mut columns);

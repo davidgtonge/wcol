@@ -79,13 +79,12 @@ mod tests {
     use crate::ffi::memory::wcs_last_error_class;
     use crate::program::result_columns::{encode_result_columns, Print, ResultColumn};
     use wcol_data::error::ErrorClass;
-    use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
+    use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress};
 
     #[test]
     fn rows_cut_off_by_a_lost_producer_may_be_retried() {
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_i64_column(0, vec![7], vec![1]);
-        batch.set_row_count(1).unwrap();
+        let batch =
+            OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![7], vec![1])]).unwrap();
         let mut egress = RowBatchWcsEgress::new();
         egress.push_batch(batch).unwrap();
         egress.push_end().unwrap();

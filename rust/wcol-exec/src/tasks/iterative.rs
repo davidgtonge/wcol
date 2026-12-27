@@ -324,6 +324,7 @@ fn plan_feature_capacity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::OwnedColumn;
 
     #[test]
     fn feature_budget_accounts_for_reallocation_and_normalization() {
@@ -354,9 +355,13 @@ mod tests {
     #[test]
     fn input_faults_keep_their_class() {
         let failed = |why: WcolError| (why.class(), why.as_str().to_string());
-        let mut text = OwnedWcolBatch::empty();
-        text.push_utf8_column(0, vec![0, 1], b"a".to_vec(), vec![1]);
-        text.set_row_count(1).unwrap();
+        let text = OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(
+            0,
+            vec![0, 1],
+            b"a".to_vec(),
+            vec![1],
+        )])
+        .unwrap();
         assert_eq!(
             exec(1).load_batch(&text).map_err(failed),
             Err((
@@ -364,9 +369,9 @@ mod tests {
                 "resident features must be numeric".into()
             ))
         );
-        let mut infinite = OwnedWcolBatch::empty();
-        infinite.push_f64_column(0, vec![f64::INFINITY], vec![1]);
-        infinite.set_row_count(1).unwrap();
+        let infinite =
+            OwnedWcolBatch::of_columns(vec![OwnedColumn::f64(0, vec![f64::INFINITY], vec![1])])
+                .unwrap();
         assert_eq!(
             exec(1).load_batch(&infinite).map_err(failed),
             Err((ErrorClass::Refused, "resident feature is infinite".into()))

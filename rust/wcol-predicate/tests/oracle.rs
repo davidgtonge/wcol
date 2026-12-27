@@ -4,7 +4,8 @@
 use wcol_data::catalog::{ColumnKind, PhysicalType};
 use wcol_data::mask::{count, for_each_set, full_mask};
 use wcol_data::{
-    DictEntries, DictRef, FloatValues, IntValues, OwnedWcolBatch, WcolBatch, WcolColumn,
+    DictEntries, DictRef, FloatValues, IntValues, OwnedColumn, OwnedWcolBatch, WcolBatch,
+    WcolColumn,
 };
 use wcol_predicate::float::FloatPred;
 use wcol_predicate::integer::IntPred;
@@ -565,10 +566,14 @@ fn a_filter_tells_dictionaries_of_one_column_number_apart() {
         let filters = compile(&[spec], &[of([0, 0])[kind].0]).unwrap();
         let mut scratch = scratch_for(&filters);
         for (scope, column, values, kept) in batches {
-            let mut batch = OwnedWcolBatch::empty();
             let (_, dictionary) = of(values)[kind].clone();
-            batch.push_dict_id_column(column, vec![0, 1, 0, 1], vec![1; 4], dictionary);
-            batch.set_row_count(4).unwrap();
+            let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+                column,
+                vec![0, 1, 0, 1],
+                vec![1; 4],
+                dictionary,
+            )])
+            .unwrap();
             batch.renumber(scope, |_| Some(0)).unwrap();
             let mut mask = full_mask(4);
             let mut columns = Vec::new();

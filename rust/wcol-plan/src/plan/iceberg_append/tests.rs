@@ -1,7 +1,7 @@
 use super::*;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::ErrorClass;
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{OwnedColumn, OwnedWcolBatch};
 use wcol_iceberg::append::FormatVersion;
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
@@ -191,11 +191,14 @@ fn a_files_counts_and_bounds_come_from_its_footer() {
         ..ParquetEncodeConfig::default()
     };
     let mut encode = ParquetEncode::open_typed(schema, config).unwrap();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![5, -3, 8, 2, 4], vec![1; 5]);
+    let mut columns = vec![OwnedColumn::i64(0, vec![5, -3, 8, 2, 4], vec![1; 5])];
     // A row group all NULL has no range, and takes nothing from the others'.
-    batch.push_i64_column(1, vec![10, 20, 0, 0, 30], vec![1, 1, 0, 0, 1]);
-    batch.set_row_count(5).unwrap();
+    columns.push(OwnedColumn::i64(
+        1,
+        vec![10, 20, 0, 0, 30],
+        vec![1, 1, 0, 0, 1],
+    ));
+    let batch = OwnedWcolBatch::of_columns(columns).unwrap();
     encode.push_rows(&batch).unwrap();
     encode.finish_file().unwrap();
     let mut bytes = Vec::new();
@@ -233,9 +236,9 @@ fn a_string_column_refuses_bytes_that_are_not_text() {
         field_id: Some(1),
     }];
     let mut encode = ParquetEncode::open_typed(schema, ParquetEncodeConfig::default()).unwrap();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_utf8_column(0, vec![0, 1], vec![0xff], vec![1]);
-    batch.set_row_count(1).unwrap();
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(0, vec![0, 1], vec![0xff], vec![1])])
+            .unwrap();
     let error = encode.push_rows(&batch).unwrap_err();
     assert!(error.as_str().contains("not UTF-8"), "{error}");
 }

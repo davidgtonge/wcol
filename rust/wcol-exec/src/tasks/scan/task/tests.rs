@@ -598,13 +598,10 @@ fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
 /// batch's bytes, not the file's: one file and partitioned files alike.
 #[test]
 fn parquet_bytes_wait_on_the_port_as_rows_arrive() {
-    use wcol_data::OwnedWcolBatch;
+    use wcol_data::{OwnedColumn, OwnedWcolBatch};
     let rows = |values: Vec<i64>| {
-        let mut batch = OwnedWcolBatch::empty();
         let n = values.len();
-        batch.push_i64_column(0, values, vec![1; n]);
-        batch.set_row_count(n).unwrap();
-        batch
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, values, vec![1; n])]).unwrap()
     };
     for partition_columns in [Vec::new(), vec![0]] {
         let columns = if partition_columns.is_empty() {
@@ -620,7 +617,10 @@ fn parquet_bytes_wait_on_the_port_as_rows_arrive() {
         let mut sink = RowSink::open(&send, &columns, &catalog(), 1 << 16).unwrap();
         let mut batch = rows(vec![1, 2, 3, 4]);
         if !partition_columns.is_empty() {
-            batch.push_f64_column(1, vec![0.5; 4], vec![1; 4]);
+            let part = vec![OwnedColumn::f64(1, vec![0.5; 4], vec![1; 4])];
+            batch
+                .append_columns(OwnedWcolBatch::of_columns(part).unwrap())
+                .unwrap();
         }
         sink.push(batch).unwrap();
         assert_eq!(sink.pending_port(), Some(0), "{send:?}");

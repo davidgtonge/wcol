@@ -211,11 +211,9 @@ fn column(field: &Value) -> Result<Column, Error> {
             .as_str()
             .ok_or(Malformed("a column without a name"))?
             .to_owned(),
-        required: match &field["required"] {
-            Value::Null => false,
-            required => (required.as_bool())
-                .ok_or(Malformed("a column's `required` is not true or false"))?,
-        },
+        required: field["required"]
+            .as_bool()
+            .ok_or(Malformed("a column's `required` is not true or false"))?,
         column_type: column_type(&field["type"])?,
         initial_default: Some(&field["initial-default"])
             .filter(|value| !value.is_null())
@@ -336,7 +334,7 @@ mod tests {
         let table = |snapshot: Value| {
             parse(json!({
                 "format-version": 1,
-                "schema": {"fields": [{"id": 1, "name": "a", "type": "int"}]},
+                "schema": {"fields": [{"id": 1, "name": "a", "required": true, "type": "int"}]},
                 "current-snapshot-id": snapshot,
             }))
         };
@@ -369,8 +367,10 @@ mod tests {
             let read = table(snapshot.clone(), json!(true));
             assert!(matches!(read, Err(Malformed(_))), "{snapshot}: {read:?}");
         }
-        let read = table(Value::Null, json!("true"));
-        assert!(matches!(read, Err(Malformed(_))), "{read:?}");
+        for required in [json!("true"), Value::Null] {
+            let read = table(Value::Null, required);
+            assert!(matches!(read, Err(Malformed(_))), "{read:?}");
+        }
     }
 
     /// Version 1 may name a snapshot's manifests in it, which is not read; no version leaves both

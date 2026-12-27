@@ -64,6 +64,8 @@ pub(crate) struct Computing {
     columns: Vec<Column>,
     /// Where each stage ends in `columns`.
     ends: Vec<usize>,
+    /// The rows of the batch every stage was last filled for: none while one is not.
+    filled: Option<usize>,
     /// Room for a batch's views with the computed ones, kept across batches.
     room: Vec<WcolColumn<'static>>,
 }
@@ -393,6 +395,7 @@ impl Computing {
         }
         Ok(Self {
             ends: vec![columns.len()],
+            filled: None,
             columns,
             room: Vec::new(),
         })
@@ -505,16 +508,18 @@ impl Computing {
             .fold(0, usize::saturating_add)
     }
 
-    /// Compute the columns of `stage` for `batch`'s rows that `selected` keeps (mask words; all
-    /// without). An expression that can fail is checked on those rows alone: others may hold
-    /// whatever the scanner left in them.
-    pub(crate) fn fill_stage(
-        &mut self,
+    /// Compute the columns of `stage`, after those of the stages before it, for `batch`'s rows
+    /// that `selected` keeps (mask words; all without), to lend after its own. An expression
+    /// that can fail is checked on those rows alone: others may hold whatever the scanner left
+    /// in them.
+    pub(crate) fn fill_stage<'c, 'b>(
+        &'c mut self,
         stage: usize,
-        batch: &WcolBatch<'_>,
+        batch: &'c WcolBatch<'b>,
         selected: Option<&[u32]>,
-    ) -> WcolResult<()> {
+    ) -> WcolResult<Filled<'c, 'b>> {
         let rows = batch.row_count;
+        self.filled = None;
         let first = stage.checked_sub(1).map_or(0, |before| self.ends[before]);
         for at in first..self.ends[stage] {
             let (done, rest) = self.columns.split_at_mut(at);
@@ -573,26 +578,52 @@ impl Computing {
                 (Kind::Word { .. } | Kind::Float(_), _) => {}
             }
         }
-        Ok(())
+        if stage + 1 == self.ends.len() {
+            self.filled = Some(rows);
+        }
+        Ok(Filled {
+            columns: &self.columns[..self.ends[stage]],
+            room: &mut self.room,
+            batch,
+        })
     }
 
-    /// `f` of `batch` with every computed column after its own, their stages filled for it.
-    pub(crate) fn with<T>(
-        &mut self,
-        batch: &WcolBatch<'_>,
-        f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
-    ) -> WcolResult<T> {
-        self.with_stage(self.ends.len() - 1, batch, f)
+    /// [`Self::fill_stage`] of the last.
+    pub(crate) fn fill_last<'c, 'b>(
+        &'c mut self,
+        batch: &'c WcolBatch<'b>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<Filled<'c, 'b>> {
+        self.fill_stage(self.ends.len() - 1, batch, selected)
     }
 
-    /// [`Self::with`] the columns of `stage` and those before it alone.
-    pub(crate) fn with_stage<T>(
-        &mut self,
-        stage: usize,
-        batch: &WcolBatch<'_>,
-        f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
-    ) -> WcolResult<T> {
-        with_lent(&mut self.room, &self.columns[..self.ends[stage]], batch, f)
+    /// The columns as they were last filled, for `batch` lent again.
+    pub(crate) fn again<'c, 'b>(
+        &'c mut self,
+        batch: &'c WcolBatch<'b>,
+    ) -> WcolResult<Filled<'c, 'b>> {
+        if self.filled != Some(batch.row_count) {
+            return Err("computed columns not filled for the batch they are lent with".into());
+        }
+        Ok(Filled {
+            columns: &self.columns,
+            room: &mut self.room,
+            batch,
+        })
+    }
+}
+
+/// A batch and the computed columns filled for it.
+pub(crate) struct Filled<'c, 'b> {
+    batch: &'c WcolBatch<'b>,
+    columns: &'c [Column],
+    room: &'c mut Vec<WcolColumn<'static>>,
+}
+
+impl Filled<'_, '_> {
+    /// `f` of the batch with the columns after its own.
+    pub(crate) fn with<T>(self, f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>) -> WcolResult<T> {
+        with_lent(self.room, self.columns, self.batch, f)
     }
 }
 

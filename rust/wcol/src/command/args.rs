@@ -233,7 +233,7 @@ fn cut(text: &OsStr, most: usize, at: char) -> impl Iterator<Item = &OsStr> {
 
 /// `orders=a.parquet,b.parquet` as a table's name and its files. A failure does not say what was
 /// given, which may be a signed URL.
-fn parse_source(source: &OsStr) -> Result<(String, Vec<PathBuf>), String> {
+pub fn parse_source(source: &OsStr) -> Result<(String, Vec<PathBuf>), String> {
     let mut parts = cut(source, 2, '=');
     let name = parts.next().and_then(OsStr::to_str);
     let name = name.filter(|name| !name.is_empty() && !name.contains("://"));
@@ -285,7 +285,7 @@ fn parse_output(
 }
 
 /// `EventDate=DATE,EventTime=TIMESTAMP_S` as a source's `types`.
-fn parse_types(list: &str) -> Result<BTreeMap<String, Logical>, String> {
+pub fn parse_types(list: &str) -> Result<BTreeMap<String, Logical>, String> {
     let typed = |item: &str| {
         let (column, ty) = item
             .split_once('=')

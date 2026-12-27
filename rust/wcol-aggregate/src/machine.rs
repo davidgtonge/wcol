@@ -2,8 +2,10 @@
 //! returns it as an action.
 //!
 //! [`advance`] alone moves the reducer from phase to phase, and only this module's functions say
-//! which comes next: what they call gets [`Common`], which has no phase in it. A step returns
-//! only once the phase waits for the host, or is final:
+//! which comes next: what they call gets [`Common`], which has no phase in it, or its parts. A
+//! move that runs the next phase takes it whole, as that phase may use any of it. The others, and
+//! the work every move calls, take its parts one by one, `&` those they only read. A step
+//! returns only once the phase waits for the host, or is final:
 //!
 //! | [`Phase`] | Waits for | Goes on to |
 //! |---|---|---|
@@ -31,12 +33,13 @@ use core::ops::Range;
 use crate::check;
 use crate::grow::{answered, ask, give_back, refit};
 use crate::receive::{input_stream, receive, Received};
-use crate::spill::{Fold, Parts, Rebuild, Rebuilt, Split, Target};
+use crate::spill::{Fold, Parts, Rebuild, Rebuilt, Spills, Split, Target};
 use crate::stream::{self, HEADER_BYTES};
-use crate::table::{Find, GroupTable, TableRows};
+use crate::table::{GroupTable, TableRows};
 use crate::{
-    bypass, frame, spill, Action, At, Charge, Common, Error, Event, Last, Op, OutputFrame, Partial,
-    Phase, RebuildWait, Receiving, Reducer, Room, Source, Spill, SpillWait, Then,
+    bypass, frame, spill, Action, At, Charge, Common, Error, Event, Folded, Input, Last, Meter, Op,
+    OutputFrame, Partial, Phase, RebuildWait, Receiving, Reducer, Room, Source, Spill, SpillWait,
+    Then,
 };
 
 /// The host's answer to the operation a phase waits for. A failure ends the reducer in any.
@@ -200,7 +203,7 @@ fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error>
         }
         (Phase::Closing(Last::PassedRows), Answer::Done) => {
             c.input.passed_rows = None;
-            Ok(Some(close(c)))
+            Ok(Some(close(&c.input, &mut c.meter)))
         }
         (Phase::Closing(Last::End), Answer::Done) => Ok(Some(Phase::Finished)),
         (Phase::Sending { .. } | Phase::Closing(_), Answer::Refused) => Err(Error::Io(op)),
@@ -279,7 +282,7 @@ fn receiving(c: &mut Common, from: &mut Receiving, mut room: Room) -> Result<Opt
                 return Ok(None);
             }
             (Room::Spill(widen), &At::Applying(frame)) => {
-                let intake = from.intake;
+                let intake = bypass::next(from.intake, bypass::RECEIVING);
                 let then = Then::Receive {
                     frame,
                     intake,
@@ -378,13 +381,12 @@ fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error
                     Fold::Ends => output(c),
                     Fold::Continues => {
                         spill::output_done(s, &mut c.resident.table);
-                        next_partition(c)
+                        next_partition(&c.input, &mut c.spills, &c.folded, &mut c.meter)
                     }
                 }
             }
         },
         Parts::Unwritten(_) => output(c),
-        Parts::Written(target) if c.resident.table.is_empty() => split(c, target),
         Parts::Written(_) => start_spill(c, parts, Then::Finish),
     }
 }
@@ -410,7 +412,7 @@ fn write(c: &mut Common, spill: &mut Spill) -> Result<Option<SpillWait>, Error> 
 /// `spill`'s run is sealed, so its groups are the partitions': go on as `then`.
 fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
     let (table, stats) = (&mut c.resident.table, &mut c.meter.stats.spill);
-    spill::commit(spill, &mut c.spills, table, stats);
+    spill::commit(spill, &mut c.spills, table, then.find(), stats)?;
     // Only the receiving reducer's first spill gives anything back: from it on, a receiving
     // table grows no further than `most_held` (`receiving_room`).
     if let Then::Receive { .. } = then {
@@ -419,42 +421,41 @@ fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
     if let Some(w) = then.widen() {
         refit(&c.setup, &mut c.resident, &mut c.meter, w)?;
     }
-    let (table, target) = (&mut c.resident.table, spill.target);
-    let parts = Parts::Written(target);
     match *then {
         Then::Receive { frame, intake, .. } => {
-            let (at, intake) = (At::Applying(frame), bypass::next(intake, bypass::RECEIVING));
-            table.set_find(intake.find());
+            let at = At::Applying(frame);
             Ok(Phase::Receiving(Receiving { at, intake }))
         }
         Then::Rebuild { of, .. } => Ok(Phase::Rebuilding {
             of,
-            parts,
+            parts: Parts::Written(spill.target),
             wait: None,
         }),
-        Then::Refold { .. } | Then::Finish => {
-            table.set_find(Find::ByKey);
-            split(c, target)
-        }
+        Then::Refold { .. } | Then::Finish => split(c, spill.target),
     }
 }
 
 /// The source's groups are all in the partitions of `target`: rebuild them.
 fn split(c: &mut Common, target: Target) -> Result<Phase, Error> {
     spill::settle_folds(&mut c.spills, target);
-    next_partition(c)
+    next_partition(&c.input, &mut c.spills, &c.folded, &mut c.meter)
 }
 
 /// Rebuild the next partition, or close once none is left.
-fn next_partition(c: &mut Common) -> Result<Phase, Error> {
-    let next = spill::next_partition(&mut c.spills, &c.folded, &mut c.meter.stats.spill)?;
+fn next_partition(
+    input: &Input,
+    spills: &mut Spills,
+    folded: &Folded,
+    meter: &mut Meter,
+) -> Result<Phase, Error> {
+    let next = spill::next_partition(spills, folded, &mut meter.stats.spill)?;
     Ok(match next {
         Some((of, parts)) => Phase::Rebuilding {
             of,
             parts,
             wait: None,
         },
-        None => close(c),
+        None => close(input, meter),
     })
 }
 
@@ -508,15 +509,15 @@ fn send(c: &mut Common, next: usize) -> Result<Phase, Error> {
     }
     spill::output_done(&c.setup.config.schema, &mut c.resident.table);
     match c.owed {
-        Some(0) => Ok(close(c)),
-        _ => next_partition(c),
+        Some(0) => Ok(close(&c.input, &mut c.meter)),
+        _ => next_partition(&c.input, &mut c.spills, &c.folded, &mut c.meter),
     }
 }
 
 /// Send the End frame, after an empty partial if no frame has carried the passed rows.
-fn close(c: &mut Common) -> Phase {
-    c.meter.charge(Charge::Output);
-    Phase::Closing(match c.input.passed_rows {
+fn close(input: &Input, meter: &mut Meter) -> Phase {
+    meter.charge(Charge::Output);
+    Phase::Closing(match input.passed_rows {
         Some(_) => Last::PassedRows,
         None => Last::End,
     })

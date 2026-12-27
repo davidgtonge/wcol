@@ -5,7 +5,6 @@ use wcol_predicate::integer::in_range;
 use wcol_predicate::{mask, IntPred, TextPred};
 
 use crate::selection::Selection;
-use crate::state::IntTest;
 
 /// Packed dictionary ids → acceptance bytes → mask word. `ids` is at most 32.
 #[inline]
@@ -23,20 +22,20 @@ pub fn and_dict_run(mask: &mut Selection, start: usize, count: u32, pass: bool) 
     }
 }
 
-/// Evaluate every one of `tests` on this page slice. Unfused encodings materialize only these
+/// Evaluate every one of `preds` on this page slice. Unfused encodings materialize only these
 /// rows, then AND the result into the shared mask.
-pub fn and_int_tests(
+pub fn and_int_preds(
     mask: &mut Selection,
     start: usize,
     values: IntValues<'_>,
     present: &[u8],
-    tests: &[IntTest],
+    preds: &[IntPred],
 ) {
-    for IntTest { pred, negated } in tests {
+    for pred in preds {
         match values {
-            IntValues::I64(v) => and_ints(mask, start, v, present, pred, *negated),
-            IntValues::I32(v) => and_ints(mask, start, v, present, pred, *negated),
-            IntValues::Bools(v) => and_ints(mask, start, v, present, pred, *negated),
+            IntValues::I64(v) => and_ints(mask, start, v, present, pred),
+            IntValues::I32(v) => and_ints(mask, start, v, present, pred),
+            IntValues::Bools(v) => and_ints(mask, start, v, present, pred),
         }
     }
 }
@@ -50,14 +49,13 @@ fn and_ints<T: Copy + PartialOrd + Into<i64> + TryFrom<i64>>(
     values: &[T],
     present: &[u8],
     pred: &IntPred,
-    negated: bool,
 ) {
     let range = match *pred {
-        IntPred::Range { lo, hi } if !negated => T::try_from(lo).ok().zip(T::try_from(hi).ok()),
+        IntPred::Range { lo, hi } => T::try_from(lo).ok().zip(T::try_from(hi).ok()),
         _ => None,
     };
     let Some((lo, hi)) = range else {
-        return and_each(mask, start, values, present, |v| pred.test(v) != negated);
+        return and_each(mask, start, values, present, |v| pred.test(v));
     };
     for (block, (values, present)) in values.chunks(32).zip(present.chunks(32)).enumerate() {
         let passed = mask::filter_word(values, |v| in_range(lo, hi, v));
@@ -92,7 +90,7 @@ pub struct ByteValues<'a> {
     pub bytes: &'a [u8],
 }
 
-/// As [`and_int_tests`], for the byte arrays of rows `start..start + present.len()` of `values`.
+/// As [`and_int_preds`], for the byte arrays of rows `start..start + present.len()` of `values`.
 pub fn and_text_preds(
     mask: &mut Selection,
     start: usize,

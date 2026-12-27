@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::heap_of;
 use wcol_data::catalog::{ColumnKind, PhysicalType};
-use wcol_data::{DictEntries, IntValues, OwnedWcolBatch, WcolColumn};
+use wcol_data::{DictEntries, IntValues, OwnedColumn, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn selected_rows(mask: &[u32]) -> Vec<usize> {
@@ -88,11 +88,12 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
         "http://example.com",
     ]);
     let (phrase_off, phrase_bytes, phrase_nulls) = utf8(&["hi", "hi", "hi", "", "hi"]);
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_utf8_column(0, title_off, title_bytes, title_nulls);
-    batch.push_utf8_column(1, url_off, url_bytes, url_nulls);
-    batch.push_utf8_column(2, phrase_off, phrase_bytes, phrase_nulls);
-    batch.set_row_count(5).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::utf8(0, title_off, title_bytes, title_nulls),
+        OwnedColumn::utf8(1, url_off, url_bytes, url_nulls),
+        OwnedColumn::utf8(2, phrase_off, phrase_bytes, phrase_nulls),
+    ])
+    .unwrap();
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
     let hits = select(&mut filter, &view, None).unwrap();
@@ -114,9 +115,7 @@ fn select_keeps_already_cleared_bits() {
     .unwrap()
     .unwrap();
     let (off, bytes, nulls) = utf8(&["Google", "Other", "Google"]);
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_utf8_column(0, off, bytes, nulls);
-    batch.set_row_count(3).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(0, off, bytes, nulls)]).unwrap();
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
     let fused = vec![0b001u32];
@@ -153,10 +152,14 @@ fn each_row_groups_dictionary_is_tested_afresh() {
         // Even row groups hold small values, odd ones large: the same ids pass or fail.
         let base = if scope % 2 == 0 { 0 } else { 46 };
         let entries = DictEntries::int64(&(base..base + 4).collect::<Vec<i64>>());
-        let mut batch = OwnedWcolBatch::empty();
+        let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            0,
+            vec![0, 1, 2, 3],
+            vec![1; 4],
+            entries,
+        )])
+        .unwrap();
         batch.set_scope(scope);
-        batch.push_dict_id_column(0, vec![0, 1, 2, 3], vec![1; 4], entries);
-        batch.set_row_count(4).unwrap();
         let mut columns = Vec::new();
         let hits = select(&mut filter, &batch.view_with(&mut columns), None).unwrap();
         let want: Vec<usize> = if base == 0 { vec![0, 1, 2] } else { vec![] };
@@ -245,13 +248,13 @@ fn kept(
     selected: Option<&[u32]>,
 ) -> Vec<usize> {
     let (offsets, bytes, _) = utf8(&texts.iter().map(|t| t.unwrap_or("")).collect::<Vec<_>>());
-    let mut batch = OwnedWcolBatch::empty();
+    let mut columns = Vec::new();
     let values = numbers.iter().map(|n| n.unwrap_or(0)).collect();
     let present = numbers.iter().map(|n| u8::from(n.is_some())).collect();
-    batch.push_i64_column(0, values, present);
+    columns.push(OwnedColumn::i64(0, values, present));
     let present = texts.iter().map(|t| u8::from(t.is_some())).collect();
-    batch.push_utf8_column(1, offsets, bytes, present);
-    batch.set_row_count(numbers.len()).unwrap();
+    columns.push(OwnedColumn::utf8(1, offsets, bytes, present));
+    let batch = OwnedWcolBatch::of_columns(columns).unwrap();
     let mut columns = Vec::new();
     select(filter, &batch.view_with(&mut columns), selected).unwrap()
 }
@@ -453,14 +456,13 @@ fn a_regex_tests_a_dictionarys_entries() {
         (3, 4, ["elder", "almond"], vec![0, 2]),
         (0, 0, ["apple", "banana"], vec![1, 3]),
     ] {
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_dict_id_column(
+        let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
             column,
             vec![0, 1, 0, 1, 1],
             vec![1, 1, 1, 1, 0],
             DictEntries::byte_arrays(&entries),
-        );
-        batch.set_row_count(5).unwrap();
+        )])
+        .unwrap();
         batch.renumber(scope, |_| Some(0)).unwrap();
         let mut columns = Vec::new();
         let hits = select(&mut filter, &batch.view_with(&mut columns), None).unwrap();

@@ -24,8 +24,9 @@ enum JobTable {
     NoFiles,
 }
 
-const NO_FILES: &str =
-    r#"{"schema": {"fields": [{"id": 1, "name": "id", "type": "long"}]}, "files": 0}"#;
+const NO_FILES: &str = r#"{"schema": {"fields": [
+    {"id": 1, "name": "id", "type": "long", "required": true}
+]}, "files": 0}"#;
 
 /// The answer to `sql` over `tables`, each by its name, in the order of their names, on at most
 /// `nodes` scans.

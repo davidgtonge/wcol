@@ -21,7 +21,8 @@ use super::source::Next;
 use super::timings::{since, tick, Timings};
 pub use crate::tasks::output::Written;
 use crate::tasks::output::{
-    combine, compute_and_filter, with_computed, OpenError, Output, Sizes, TaskFilter,
+    combine, compute_and_filter, with_computed, with_computed_again, OpenError, Output, Sizes,
+    TaskFilter,
 };
 use crate::tasks::reduce::Unsupported;
 use crate::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
@@ -341,8 +342,10 @@ impl ScanTask {
                             .map_err(ScanTaskError::scan)?
                             .ok_or(ScanTaskError::scan("a held batch is no longer lent"))?;
                         let selected = lent_selection([&*filter, &*late], fused);
-                        with_computed(&batch, computing, |batch| output.resume(batch, selected))
-                            .map_err(ScanTaskError::scan)?;
+                        with_computed_again(&batch, computing, |batch| {
+                            output.resume(batch, selected)
+                        })
+                        .map_err(ScanTaskError::scan)?;
                         break 'scan Ok(Action::Progress);
                     }
                     let started = tick();
@@ -466,7 +469,7 @@ impl ScanTask {
             false => None,
         };
         let written = match batch {
-            Some(batch) => with_computed(&batch, &mut self.computing, |batch| {
+            Some(batch) => with_computed_again(&batch, &mut self.computing, |batch| {
                 output.write(port, out, Some(batch))
             }),
             None => output.write(port, out, None),
@@ -603,9 +606,11 @@ fn take(
     };
     timings.filter += since(started);
     let started = tick();
-    let taken = compute_and_filter(batch, computing, 0, late, selected)
-        .and_then(|selected| compute_and_filter(batch, computing, 1, None, selected))
-        .and_then(|selected| with_computed(batch, computing, |batch| output.take(batch, selected)));
+    let taken = compute_and_filter(batch, computing, 0, late, selected).and_then(|selected| {
+        with_computed(batch, computing, selected, |batch| {
+            output.take(batch, selected)
+        })
+    });
     timings.build += since(started);
     taken.map_err(ScanTaskError::scan)
 }

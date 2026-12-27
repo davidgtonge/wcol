@@ -11,7 +11,7 @@ use std::collections::BinaryHeap;
 
 use wcol_data::error::WcolResult;
 use wcol_data::mask::is_set;
-use wcol_data::{emptied_views, Entry, EntryKind, OwnedWcolBatch, WcolBatch, WcolColumn};
+use wcol_data::{emptied_views, Entry, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::float_key::float_key;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -91,7 +91,9 @@ impl TopKOp {
         from: usize,
     ) -> WcolResult<Offered> {
         if self.empty.is_none() {
-            self.empty = Some(empty_like(view)?);
+            let mut empty = OwnedWcolBatch::empty();
+            empty.refill_resolved(view, &[])?;
+            self.empty = Some(empty);
         }
         if self.n == 0 {
             return Ok(Offered::All);
@@ -102,7 +104,10 @@ impl TopKOp {
         offered
     }
 
-    /// [`Self::push_batch`] with `key_columns`, its room for the batch's key columns.
+    /// [`Self::push_batch`] with `key_columns`, its room for the batch's key columns. Not
+    /// inlined, so the loop over the rows has the registers to itself: in its caller's caller,
+    /// which also copies batches, some of what it reads for each row was spilled.
+    #[inline(never)]
     fn offer_rows<'a>(
         &mut self,
         view: &WcolBatch<'a>,
@@ -119,6 +124,8 @@ impl TopKOp {
                 .ok_or_else(|| format!("topk column {} was not decoded", key.column))?;
             key_columns.push(*column);
         }
+        // Read out of the vector here, once, and not for each row.
+        let key_columns = key_columns.as_slice();
         let is_selected = |&row: &usize| selected.is_none_or(|words| is_set(words, row));
         for row in (from..view.row_count).filter(is_selected) {
             if let Some(bytes) = self.offer(view, key_columns, row, room)? {
@@ -254,29 +261,6 @@ fn key_bytes(key_columns: &[WcolColumn<'_>], row: usize) -> Result<usize, &'stat
                 Part::Null | Part::Int(_) | Part::Float(_) => 0,
             })
     })
-}
-
-fn empty_like(view: &WcolBatch<'_>) -> WcolResult<OwnedWcolBatch> {
-    let mut out = OwnedWcolBatch::empty();
-    out.set_scope(view.dict_scope);
-    for col in view.columns {
-        match col {
-            WcolColumn::I64 { column, .. } => out.push_i64_column(*column, Vec::new(), Vec::new()),
-            WcolColumn::F64 { column, .. } => out.push_f64_column(*column, Vec::new(), Vec::new()),
-            WcolColumn::Utf8 { column, .. } => {
-                out.push_utf8_column(*column, vec![0], Vec::new(), Vec::new())
-            }
-            WcolColumn::DictId {
-                column, dictionary, ..
-            } => match dictionary.as_entries().kind() {
-                EntryKind::Int => out.push_i64_column(*column, Vec::new(), Vec::new()),
-                EntryKind::Float => out.push_f64_column(*column, Vec::new(), Vec::new()),
-                EntryKind::Bytes => out.push_utf8_column(*column, vec![0], Vec::new(), Vec::new()),
-            },
-        }
-    }
-    out.set_row_count(0)?;
-    Ok(out)
 }
 
 /// One cell of a sort key, where it lies: in a batch, or in a kept row's key.

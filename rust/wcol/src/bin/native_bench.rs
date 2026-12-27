@@ -37,8 +37,8 @@
 //! - **`runs`, each timed with counting off:** its time, the process's CPU time, floors, the
 //!   most the host reserved, growths granted and refused, spilled bytes, the time tasks waited
 //!   on their spill puts and reads, workers' idle time,
-//!   and where the time went: taking the footer and planning, opening the sessions, steps by
-//!   task kind, the host's copies on edges, and the rest (scheduling, reads, spill, sinks).
+//!   and where the time went: taking the footer and planning, opening the sessions, the tasks'
+//!   passes by kind, the host's copies on their edges included, and the rest (scheduling, reads, spill, sinks).
 //!   Each run plans, from the footer the process read and parsed when it started, before any
 //!   run, as DuckDB's executions in one process share their Parquet metadata under
 //!   `parquet_metadata_cache`.
@@ -305,7 +305,7 @@ fn counted(
     // this program keeps whole, twice over while a buffer of it grows, is memory none counted.
     let peak = after.peak_bytes.saturating_sub(before.live_bytes) as u64;
     let reserved = ran.graphs.iter().map(|graph| graph.run.memory.peak).max();
-    let answer = 2 * ran.answer_bytes();
+    let answer = 2 * ran.json.capacity() as u64;
     if let Some(reserved) = reserved.filter(|&reserved| peak > reserved + answer) {
         let why = format!("the engine's peak, {peak} bytes, passed the {reserved} reserved and {answer} for its answer");
         return Err(report("run failed", why));

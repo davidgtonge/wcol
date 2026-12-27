@@ -47,11 +47,7 @@ pub enum Content {
 pub struct Manifest {
     pub path: String,
     pub length: u64,
-    /// Its commit's, which files it added inherit.
-    sequence_number: i64,
-    pub content: Content,
-    /// How its files are partitioned.
-    spec: i64,
+    pub of_files: Listed,
     /// Of the rows of its files, what their partitions say of the columns asked for.
     pub ranges: Ranges,
 }
@@ -67,8 +63,6 @@ pub struct TableFiles {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataFile {
     pub path: String,
-    pub length: u64,
-    pub records: u64,
     /// When its rows were added: only deletes of this sequence number or a later one apply.
     pub sequence_number: i64,
     /// Of the columns asked for ([`TableFiles::read`]), where it is known: what its writer said,
@@ -109,11 +103,12 @@ fn listed_bytes<T>(path: &str) -> u64 {
 }
 
 /// What a manifest list says of all of a manifest's files.
-#[derive(Debug)]
-pub(crate) struct Listed {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
     /// How they are partitioned.
     pub(crate) spec: i64,
-    pub(crate) content: Content,
+    pub content: Content,
+    /// Its commit's, which files it added inherit.
     pub(crate) sequence_number: i64,
 }
 
@@ -162,9 +157,7 @@ pub fn manifests(
         manifests.push(Manifest {
             path,
             length: count(record, listed::LENGTH)?,
-            sequence_number: of_files.sequence_number,
-            content: of_files.content,
-            spec: of_files.spec,
+            of_files,
             ranges,
         });
         Ok(bytes)
@@ -206,7 +199,7 @@ impl TableFiles {
         if (bytes.len() as u64) < manifest.length {
             return Err(Malformed("a manifest is shorter than its list says"));
         }
-        let spec = table.spec(manifest.spec)?;
+        let spec = table.spec(manifest.of_files.spec)?;
         let mut wanted = ENTRY.to_vec();
         if !ranged.is_empty() {
             wanted.extend(entry::LOWER_BOUNDS.iter().chain(&entry::UPPER_BOUNDS));
@@ -216,7 +209,7 @@ impl TableFiles {
             wanted.extend(spec.fields.iter().map(|field| field.id));
         }
         for_each_record(bytes, &wanted, room, |record| {
-            let Some(sequence_number) = live(record, manifest)? else {
+            let Some(sequence_number) = live(record, &manifest.of_files)? else {
                 return Ok(0);
             };
             let Some(Value::Record(file)) = record.get(entry::DATA_FILE) else {
@@ -225,7 +218,7 @@ impl TableFiles {
             if file.get(entry::KEY_METADATA).is_some() {
                 return Err(Unsupported("encrypted files".into()));
             }
-            match manifest.content {
+            match manifest.of_files.content {
                 Content::Data => {
                     let file = data_file(file, sequence_number, spec, ranged)?;
                     // Its columns here, then as text for the host and as what it gives back.
@@ -247,9 +240,9 @@ impl TableFiles {
     }
 }
 
-/// The sequence number of `record`'s file, one of `manifest`'s: none of a file that the commit
-/// which wrote the manifest deleted.
-fn live(record: &Record<'_>, manifest: &Manifest) -> Result<Option<i64>, Error> {
+/// The sequence number of `record`'s file, one of a manifest's `of_files`: none of a file that the
+/// commit which wrote the manifest deleted.
+fn live(record: &Record<'_>, of_files: &Listed) -> Result<Option<i64>, Error> {
     let inherits = match record.long(entry::STATUS)? {
         Some(0) => false,
         Some(1) => true,
@@ -259,7 +252,7 @@ fn live(record: &Record<'_>, manifest: &Manifest) -> Result<Option<i64>, Error> 
     match record.long(entry::SEQUENCE_NUMBER)? {
         Some(number) => Ok(Some(number)),
         // Version 1 numbers nothing, and its manifests are all of number 0.
-        None if inherits || manifest.sequence_number == 0 => Ok(Some(manifest.sequence_number)),
+        None if inherits || of_files.sequence_number == 0 => Ok(Some(of_files.sequence_number)),
         None => Err(Malformed("a file kept without its sequence number")),
     }
 }
@@ -287,8 +280,6 @@ fn data_file(
     let said = said.filter_map(|column| Some((column.id, range(file, column)?)));
     Ok(DataFile {
         path: required_string(file, entry::PATH)?,
-        length: count(file, entry::LENGTH)?,
-        records: count(file, entry::RECORDS)?,
         sequence_number,
         ranges: said.chain(spec.of_file(partition, ranged)).collect(),
         partitioned: spec.columns_held(partition),

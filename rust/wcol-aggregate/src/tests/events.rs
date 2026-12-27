@@ -7,6 +7,7 @@ use super::*;
 use crate::agg::State;
 use crate::schema::{put_key, Part as KeyPart, COUNT_DISTINCT};
 use crate::stream::MAX_FRAME;
+use crate::table::clear;
 use crate::testutil::{write_at, Groups};
 use crate::At;
 
@@ -500,4 +501,30 @@ fn every_event_in_every_phase_does_what_it_should() {
             }
         }
     }
+}
+
+/// No filling ends on an empty table: the row a spill was for is applied after it. One that did
+/// would have nothing to write, and every group spilled before it would be output, found by key.
+#[test]
+fn a_filling_that_ends_on_an_empty_table_writes_nothing() {
+    let config = cases().swap_remove(6).config;
+    let frames = (0..8).map(|n| frame_of(&config.schema, 30, 30 * n, 1));
+    let frames = frames.chain([end_frame()]).collect();
+    let case = Case::granted(config, frames);
+    let (mut r, mut host) = after(&case, 0);
+    let ended = loop {
+        let event = answer(&case, &mut host, &mut r);
+        if let Event::InputEnded { .. } = event {
+            break event;
+        }
+        step(&mut r, event);
+    };
+    assert!(r.common.spills.spilled());
+    let table = &mut r.common.resident.table;
+    let dropped = table.len() as u64;
+    clear(table, Find::Append);
+    step(&mut r, ended);
+    assert_eq!(rest(&r), Rest::Rebuilding(Wait::Read));
+    assert_eq!(r.common.resident.table.find(), Find::ByKey);
+    assert_eq!(finish(&case, &mut r, &mut host), 8 * 30 - dropped);
 }

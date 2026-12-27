@@ -13,7 +13,7 @@ use crate::kernels::sort::RowSortKey;
 use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
-use wcol_data::{OwnedWcolBatch, WcolColumn};
+use wcol_data::{OwnedColumn, OwnedWcolBatch, WcolColumn};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_predicate::Literal;
 
@@ -216,11 +216,11 @@ fn batch_of(rows: &[(Cell, Cell)]) -> OwnedWcolBatch {
             }
         }
     }
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, left, left_nulls);
-    batch.push_i64_column(1, right, right_nulls);
-    batch.set_row_count(rows.len()).unwrap();
-    batch
+    OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, left, left_nulls),
+        OwnedColumn::i64(1, right, right_nulls),
+    ])
+    .unwrap()
 }
 
 fn read_i64(batch: &OwnedWcolBatch) -> Vec<Vec<Cell>> {

@@ -70,7 +70,7 @@ use crate::key;
 use crate::pack::MAX_FIXED;
 use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
-use crate::table::{clear, upsert, Batch, Consumed, GroupTable, Part};
+use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
 use crate::{filled, oom, Config, ConfigError, Error, Folded, Resident, Run, Scratch, Spill};
 
 pub(crate) mod blocks;
@@ -143,7 +143,8 @@ pub(crate) fn repacked(
 /// Put `table`'s one group, of `aggs`, in again, its sketches end to end from the arena's
 /// start: whether that freed any bytes.
 fn repack(aggs: &[Agg], table: &mut GroupTable, scratch: &mut Scratch) -> Result<bool, Error> {
-    let (used, key, hash) = (table.sketches().len(), table.key(0), table.hash(0));
+    let (used, find) = (table.sketches().len(), table.find());
+    let (key, hash) = (table.key(0), table.hash(0));
     let Scratch {
         ids, held, record, ..
     } = scratch;
@@ -151,7 +152,7 @@ fn repack(aggs: &[Agg], table: &mut GroupTable, scratch: &mut Scratch) -> Result
     held.key[..len].copy_from_slice(key);
     table.row(0, record);
     hold(aggs, held, hash, record, table.sketches())?;
-    clear(table);
+    clear(table, find);
     let batch = Batch {
         key_offsets: &[0, len as u32],
         keys: &held.key[..len],
@@ -581,13 +582,17 @@ fn rehashed(s: &Schema, stored: &[u8], split: Split) -> u64 {
 }
 
 /// `spill`'s run is sealed: make each partition's segment of it the partition's newest, and
-/// release the groups it holds.
+/// release the groups it holds, for the table to find those it takes next as `find` says.
 pub(crate) fn commit(
     spill: &Spill,
     spills: &mut Spills,
     table: &mut GroupTable,
+    find: Find,
     stats: &mut SpillStats,
-) {
+) -> Result<(), Error> {
+    if spill.written != table.len() {
+        return Err(Error::Internal("a spill ended with groups unwritten"));
+    }
     let (run, target, segments) = (spill.run, spill.target, &spills.writing.segments);
     stats.spilled.absorb(Volume {
         runs: 1,
@@ -612,7 +617,8 @@ pub(crate) fn commit(
         partition.bytes += end - offset;
         end = offset;
     }
-    clear(table);
+    clear(table, find);
+    Ok(())
 }
 
 /// The source's groups are all in the partitions of `target`. Those that part one group's pairs
@@ -658,7 +664,10 @@ pub(crate) fn next_partition(
         };
         return Ok(Some((rebuild, Parts::Unwritten(split))));
     }
-    Ok(None)
+    match folded.key_len {
+        Some(_) => Err(Error::Internal("a group folds on past the last partition")),
+        None => Ok(None),
+    }
 }
 
 /// The most bytes a block takes: the read buffer, less a segment's header, which the first read

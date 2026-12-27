@@ -44,6 +44,16 @@ const USES: readonly Use[] = [
     files: ["wcol/src/command/args.rs"],
   },
   {
+    what: "A server's background queries",
+    why: "Asks Linux to run a long query at low priority on half the cores, so that short ones do not wait. Only WCOL's server has this",
+    files: ["wcol-server/src/background.rs"],
+  },
+  {
+    what: "The signal that stops a container",
+    why: "Linux drops it unless the program says what to do. Only WCOL's server has this",
+    files: ["wcol-server/src/main.rs"],
+  },
+  {
     what: "Calls to and from Node.js",
     why: "Its interface is C. Only the Node.js package has these",
     files: ["wcol-nodejs/src/napi.rs"],
@@ -66,7 +76,7 @@ const USES: readonly Use[] = [
   {
     what: "Arrow tables and answers",
     why: "Arrow's own interface between libraries is C: addresses of a table's columns, and a function that frees them. Only the Python package uses this, and Rust programs that ask for Arrow",
-    files: ["wcol/src/arrow_c.rs", "wcol/src/arrow_c/table.rs", "wcol-arrow/src/lib.rs"],
+    files: ["wcol/src/arrow_c.rs", "wcol/src/arrow_c/reader.rs", "wcol/src/arrow_c/table.rs", "wcol-arrow/src/lib.rs"],
   },
   {
     what: "Temporary files",

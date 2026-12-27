@@ -1,6 +1,7 @@
 use super::*;
 use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_data::catalog::{Logical, PhysicalType};
+use wcol_data::OwnedColumn;
 use wcol_parquet::ParquetSinkColumn;
 use wcol_predicate::Literal;
 
@@ -15,9 +16,9 @@ fn ended_file() -> RowSink {
         field_id: None,
     };
     let mut sink = RowSink::parquet(vec![column], ExportFormat::plain(4)).unwrap();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, (0..10).collect(), vec![1; 10]);
-    batch.set_row_count(10).unwrap();
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, (0..10).collect(), vec![1; 10])])
+            .unwrap();
     sink.push(batch).unwrap();
     sink.end().unwrap();
     sink
@@ -58,9 +59,13 @@ fn a_port_with_no_room_keeps_the_bytes_for_the_next_write() {
 #[test]
 fn a_row_no_frame_holds_keeps_its_class() {
     let long = vec![b'x'; 4096];
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_utf8_column(0, vec![0, long.len() as u32], long, vec![1]);
-    batch.set_row_count(1).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(
+        0,
+        vec![0, long.len() as u32],
+        long,
+        vec![1],
+    )])
+    .unwrap();
     let mut sink = RowSink::rows(1024);
     let error = sink.push(batch).unwrap_err();
     assert!(
@@ -93,10 +98,11 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
         pieces: VecDeque::new(),
         sent: 0,
     };
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_f64_column(0, vec![1.5], vec![1]);
-    batch.push_i64_column(1, vec![7], vec![1]);
-    batch.set_row_count(1).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::f64(0, vec![1.5], vec![1]),
+        OwnedColumn::i64(1, vec![7], vec![1]),
+    ])
+    .unwrap();
     let error = sink.push(batch).unwrap_err();
     assert!(error.as_str().contains("floating-point"), "{error}");
     assert_eq!(error.class(), wcol_data::error::ErrorClass::Refused);
@@ -137,9 +143,7 @@ fn a_parquet_sink_keeps_the_writers_class() {
     );
 
     let mut sink = RowSink::open(&send(Codec::Snappy), &[0], &[], 1024).unwrap();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![0], vec![0]);
-    batch.set_row_count(1).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![0], vec![0])]).unwrap();
     let error = sink.push(batch).unwrap_err();
     assert_eq!(
         (error.class(), error.as_str()),
@@ -164,9 +168,8 @@ fn a_hash_split_sends_each_key_to_one_partition() {
         null_free: false,
     }];
     let keys: Vec<i64> = (0..200).map(|row| row % 37).collect();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, keys.clone(), vec![1; 200]);
-    batch.set_row_count(200).unwrap();
+    let mut batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, keys.clone(), vec![1; 200])]).unwrap();
     let mut mask = SelectionMask::all(200);
     (0..200)
         .step_by(5)
@@ -230,9 +233,9 @@ fn every_frame_of_a_part_names_it() {
     };
     for send in [by_hash, by_range] {
         let mut sink = RowSink::open(&send, &[0], &catalog, 1024).unwrap();
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_i64_column(0, (0..100).collect(), vec![1; 100]);
-        batch.set_row_count(100).unwrap();
+        let batch =
+            OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, (0..100).collect(), vec![1; 100])])
+                .unwrap();
         sink.push(batch).unwrap();
         sink.end().unwrap();
         let mut frames = vec![0; 3];

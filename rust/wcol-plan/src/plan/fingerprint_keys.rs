@@ -36,7 +36,7 @@ use crate::plan::result::{i64_column_values, row_frames};
 use crate::plan::sql_parser::{break_ties_at_limit, NumberKind, OutputItem, OutputSource};
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{OwnedColumn, OwnedWcolBatch};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
@@ -285,18 +285,19 @@ impl FingerprintQuery {
             Carried::Aggregate(index) => of_aggregate(index),
             Carried::Constant(_) => of_aggregate(aggregates) + at as u32,
         };
-        let mut beside = OwnedWcolBatch::empty();
+        let mut columns = Vec::new();
         let present = || vec![1; ids.len()];
         for (index, of) in (0..).zip(counts) {
-            beside.push_i64_column(of_aggregate(index), of, present());
+            columns.push(OwnedColumn::i64(of_aggregate(index), of, present()));
         }
         for (at, carried) in self.carried.iter().enumerate() {
             if let Carried::Constant(value) = *carried {
-                beside.push_i64_column(column(at, carried), vec![value; ids.len()], present());
+                let values = vec![value; ids.len()];
+                columns.push(OwnedColumn::i64(column(at, carried), values, present()));
             }
         }
-        beside.push_i64_column(self.row_id, ids.clone(), present());
-        beside.set_row_count(ids.len())?;
+        columns.push(OwnedColumn::i64(self.row_id, ids.clone(), present()));
+        let beside = OwnedWcolBatch::of_columns(columns)?;
         let beside = match ids.len() {
             0 => Vec::new(),
             _ => row_frames(beside)?,

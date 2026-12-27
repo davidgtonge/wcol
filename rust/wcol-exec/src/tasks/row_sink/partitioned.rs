@@ -64,6 +64,7 @@ fn percent_encode(bytes: &[u8]) -> String {
 }
 
 struct OpenFile {
+    path: String,
     slot: u32,
     encode: ParquetEncode,
     rows: u64,
@@ -78,7 +79,8 @@ pub struct PartitionedParquetEncode {
     partition_names: Vec<String>,
     /// Column ids written to each file: the output columns less the partition columns.
     project: ProjectOp,
-    open: HashMap<String, OpenFile>,
+    /// At most [`MAX_OPEN_FILES`], by slot, as each opens after the last.
+    open: Vec<OpenFile>,
     next_slot: u32,
     clock: u64,
     frames: Vec<u8>,
@@ -121,7 +123,7 @@ impl PartitionedParquetEncode {
                 .map(|&p| percent_encode(columns[p].name.as_bytes()))
                 .collect(),
             project: ProjectOp::from_columns(keep.iter().map(|&i| ids[i]).collect())?,
-            open: HashMap::new(),
+            open: Vec::new(),
             next_slot: 0,
             clock: 0,
             frames: Vec::new(),
@@ -142,11 +144,11 @@ impl PartitionedParquetEncode {
         for (path, mask) in partitions {
             let selected = mask.selected_count();
             file_rows.set_selection_mask(mask);
-            let file = self.file_for(&path)?;
+            let at = self.file_for(path)?;
+            let file = &mut self.open[at];
             file.encode.push_rows(&file_rows)?;
             file.rows += selected;
-            let slot = file.slot;
-            self.take_data(&path, slot);
+            data_frame(&mut self.frames, file);
         }
         self.release_held()
     }
@@ -197,95 +199,75 @@ impl PartitionedParquetEncode {
         segments.join("/")
     }
 
-    /// The open file for `path`, opening one (and closing the least recently used) if needed.
-    fn file_for(&mut self, path: &str) -> WcolResult<&mut OpenFile> {
+    /// The place in `open` of the file for `path`, opening one (and closing the least recently
+    /// used) if needed.
+    fn file_for(&mut self, path: String) -> WcolResult<usize> {
         self.clock += 1;
-        if !self.open.contains_key(path) {
-            if self.open.len() >= MAX_OPEN_FILES {
-                let oldest = self
-                    .open
-                    .iter()
-                    .min_by_key(|(_, file)| file.last_used)
-                    .map(|(path, _)| path.clone())
-                    .ok_or("no open file to close")?;
-                self.close(&oldest)?;
-            }
-            if self.next_slot >= MAX_FILES {
-                return Err(WcolError::new(
-                    ErrorClass::Refused,
-                    format!(
-                        "partitionBy needs more than {MAX_FILES} files on one task: its values are too scattered"
-                    ),
-                ));
-            }
-            let slot = self.next_slot;
-            self.next_slot += 1;
-            let encode = ParquetEncode::open_typed(self.file_columns.clone(), self.config)?;
-            self.frame_header(FRAME_OPEN, slot);
-            self.frame_bytes(path.as_bytes())?;
-            self.open.insert(
-                path.to_string(),
-                OpenFile {
-                    slot,
-                    encode,
-                    rows: 0,
-                    last_used: 0,
-                },
-            );
+        let at = match self.open.iter().position(|file| file.path == path) {
+            Some(at) => at,
+            None => self.open_file(path)?,
+        };
+        self.open[at].last_used = self.clock;
+        Ok(at)
+    }
+
+    fn open_file(&mut self, path: String) -> WcolResult<usize> {
+        if self.open.len() >= MAX_OPEN_FILES {
+            let files = self.open.iter().enumerate();
+            let oldest = files.min_by_key(|(_, file)| file.last_used);
+            let (oldest, _) = oldest.ok_or("no open file to close")?;
+            self.close(oldest)?;
         }
-        let clock = self.clock;
-        let file = self.open.get_mut(path).ok_or("partition file vanished")?;
-        file.last_used = clock;
-        Ok(file)
+        if self.next_slot >= MAX_FILES {
+            return Err(WcolError::new(
+                ErrorClass::Refused,
+                format!(
+                    "partitionBy needs more than {MAX_FILES} files on one task: its values are too scattered"
+                ),
+            ));
+        }
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        let encode = ParquetEncode::open_typed(self.file_columns.clone(), self.config)?;
+        frame_header(&mut self.frames, FRAME_OPEN, slot);
+        self.frame_bytes(path.as_bytes())?;
+        self.open.push(OpenFile {
+            path,
+            slot,
+            encode,
+            rows: 0,
+            last_used: 0,
+        });
+        Ok(self.open.len() - 1)
     }
 
     /// While the open files hold more than the budget, write the largest one's rows out.
     fn release_held(&mut self) -> WcolResult<()> {
-        loop {
-            let held: usize = self
-                .open
-                .values()
-                .map(|file| file.encode.held_bytes())
-                .sum();
-            if held <= self.config.held_bytes {
-                return Ok(());
-            }
-            let Some((path, slot)) = self
-                .open
-                .iter()
-                .max_by_key(|(_, file)| file.encode.held_bytes())
-                .map(|(path, file)| (path.clone(), file.slot))
-            else {
-                return Ok(());
+        let held = |file: &OpenFile| file.encode.held_bytes();
+        while self.open.iter().map(held).sum::<usize>() > self.config.held_bytes {
+            let files = self.open.iter_mut();
+            let Some(largest) = files.max_by_key(|file| held(file)) else {
+                break;
             };
-            if let Some(file) = self.open.get_mut(&path) {
-                file.encode.write_held_rows()?;
-            }
-            self.take_data(&path, slot);
+            largest.encode.write_held_rows()?;
+            data_frame(&mut self.frames, largest);
         }
+        Ok(())
     }
 
-    fn close(&mut self, path: &str) -> WcolResult<()> {
-        let Some(mut file) = self.open.remove(path) else {
-            return Ok(());
-        };
+    fn close(&mut self, at: usize) -> WcolResult<()> {
+        let mut file = self.open.remove(at);
         file.encode.finish_file()?;
-        self.data_frame(&mut file.encode, file.slot);
-        self.frame_header(FRAME_CLOSE, file.slot);
+        data_frame(&mut self.frames, &mut file);
+        frame_header(&mut self.frames, FRAME_CLOSE, file.slot);
         self.frames.extend_from_slice(&file.rows.to_le_bytes());
         Ok(())
     }
 
     /// Close every open file, in slot order. Nothing may be pushed after.
     pub fn finish(&mut self) -> WcolResult<()> {
-        let mut paths: Vec<(u32, String)> = self
-            .open
-            .iter()
-            .map(|(path, file)| (file.slot, path.clone()))
-            .collect();
-        paths.sort_unstable();
-        for (_, path) in paths {
-            self.close(&path)?;
+        while !self.open.is_empty() {
+            self.close(0)?;
         }
         Ok(())
     }
@@ -295,39 +277,32 @@ impl PartitionedParquetEncode {
         out.append(&mut self.frames);
     }
 
-    fn take_data(&mut self, path: &str, slot: u32) {
-        if let Some(mut file) = self.open.remove(path) {
-            self.data_frame(&mut file.encode, slot);
-            self.open.insert(path.to_string(), file);
-        }
-    }
-
-    /// One `DATA` frame with whatever `encode` has written since it was last taken.
-    fn data_frame(&mut self, encode: &mut ParquetEncode, slot: u32) {
-        let header = self.frames.len();
-        self.frame_header(FRAME_DATA, slot);
-        let len_at = self.frames.len();
-        self.frames.extend_from_slice(&[0; 4]);
-        encode.take_output(&mut self.frames);
-        let len = self.frames.len() - len_at - 4;
-        if len == 0 {
-            self.frames.truncate(header);
-        } else {
-            self.frames[len_at..len_at + 4].copy_from_slice(&(len as u32).to_le_bytes());
-        }
-    }
-
-    fn frame_header(&mut self, tag: u8, slot: u32) {
-        self.frames.push(tag);
-        self.frames.extend_from_slice(&slot.to_le_bytes());
-    }
-
     fn frame_bytes(&mut self, bytes: &[u8]) -> WcolResult<()> {
         let len = u32::try_from(bytes.len()).map_err(|_| "partition path too long")?;
         self.frames.extend_from_slice(&len.to_le_bytes());
         self.frames.extend_from_slice(bytes);
         Ok(())
     }
+}
+
+/// One `DATA` frame with whatever `file` has written since it was last taken.
+fn data_frame(frames: &mut Vec<u8>, file: &mut OpenFile) {
+    let header = frames.len();
+    frame_header(frames, FRAME_DATA, file.slot);
+    let len_at = frames.len();
+    frames.extend_from_slice(&[0; 4]);
+    file.encode.take_output(frames);
+    let len = frames.len() - len_at - 4;
+    if len == 0 {
+        frames.truncate(header);
+    } else {
+        frames[len_at..len_at + 4].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+}
+
+fn frame_header(frames: &mut Vec<u8>, tag: u8, slot: u32) {
+    frames.push(tag);
+    frames.extend_from_slice(&slot.to_le_bytes());
 }
 
 fn cell<'a>(col: &WcolColumn<'a>, row: usize) -> WcolResult<PartitionValue<'a>> {
@@ -353,6 +328,7 @@ fn floats_refused() -> WcolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::OwnedColumn;
 
     #[test]
     fn path_values_are_hive_segments() {
@@ -391,12 +367,13 @@ mod tests {
         ];
         let config = ParquetEncodeConfig::default();
         let sink = PartitionedParquetEncode::open(columns, &[0, 1, 2], &[0, 2], config).unwrap();
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_i64_column(0, vec![1, 0, 1, 1, 9, 0], vec![1, 0, 1, 1, 1, 0]);
-        batch.push_i64_column(1, (0..6).collect(), vec![1; 6]);
+        let mut columns = vec![
+            OwnedColumn::i64(0, vec![1, 0, 1, 1, 9, 0], vec![1, 0, 1, 1, 1, 0]),
+            OwnedColumn::i64(1, (0..6).collect(), vec![1; 6]),
+        ];
         let kinds = b"abbaab".to_vec();
-        batch.push_utf8_column(2, (0..=6).collect(), kinds, vec![1; 6]);
-        batch.set_row_count(6).unwrap();
+        columns.push(OwnedColumn::utf8(2, (0..=6).collect(), kinds, vec![1; 6]));
+        let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();
         let mut selected = SelectionMask::all(6);
         selected.set_selected(4, false);
         batch.set_selection_mask(selected);
@@ -412,5 +389,62 @@ mod tests {
             ("day=1/kind=b", vec![2]),
         ];
         assert_eq!(found, expected);
+    }
+
+    /// The file closed for room is the one a row went to longest ago; the rest close by slot. A
+    /// value whose file was closed opens another.
+    #[test]
+    fn the_least_recently_used_file_closes_for_room() {
+        let column = |name: &str| ParquetSinkColumn {
+            name: name.into(),
+            optional: false,
+            physical: wcol_data::catalog::PhysicalType::Int64,
+            type_length: 0,
+            logical: wcol_data::catalog::Logical::None,
+            field_id: None,
+        };
+        let columns = vec![column("day"), column("v")];
+        let config = ParquetEncodeConfig::default();
+        let mut sink = PartitionedParquetEncode::open(columns, &[0, 1], &[0], config).unwrap();
+        // Eight files, then day 0 again, so that day 1's is the oldest when day 8 comes.
+        for day in [0, 1, 2, 3, 4, 5, 6, 7, 0, 8, 1] {
+            let columns = [0, 1].map(|id| OwnedColumn::i64(id, vec![day], vec![1]));
+            let batch = OwnedWcolBatch::of_columns(columns.into()).unwrap();
+            sink.push_rows(&batch).unwrap();
+        }
+        sink.finish().unwrap();
+        let mut frames = Vec::new();
+        sink.take_output(&mut frames);
+        let (mut opened, mut closed) = (Vec::new(), Vec::new());
+        let mut rest = &frames[..];
+        while let Some((&tag, after)) = rest.split_first() {
+            let (slot, after) = after.split_first_chunk().unwrap();
+            let slot = u32::from_le_bytes(*slot);
+            rest = match tag {
+                FRAME_CLOSE => {
+                    let (rows, after) = after.split_first_chunk().unwrap();
+                    closed.push((slot, u64::from_le_bytes(*rows)));
+                    after
+                }
+                _ => {
+                    let (len, after) = after.split_first_chunk().unwrap();
+                    let (body, after) = after.split_at(u32::from_le_bytes(*len) as usize);
+                    if tag == FRAME_OPEN {
+                        opened.push((slot, String::from_utf8(body.to_vec()).unwrap()));
+                    }
+                    after
+                }
+            };
+        }
+        let days = [0, 1, 2, 3, 4, 5, 6, 7, 8, 1];
+        assert_eq!(
+            opened,
+            (0..)
+                .zip(days.map(|day| format!("day={day}")))
+                .collect::<Vec<_>>()
+        );
+        // Slot 9 is day 1's second file, opened as day 2's closed for it.
+        let left = [(3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (8, 1), (9, 1)];
+        assert_eq!(closed, [&[(1, 1), (2, 1), (0, 2)][..], &left].concat());
     }
 }

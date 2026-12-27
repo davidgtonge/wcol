@@ -10,7 +10,7 @@ use std::process::Command;
 use temp::TempPath;
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
-use wcol_data::{DictEntries, OwnedWcolBatch, WcolColumn};
+use wcol_data::{DictEntries, OwnedColumn, OwnedWcolBatch, WcolColumn};
 use wcol_parquet::codec::Codec;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
@@ -47,13 +47,14 @@ fn dict_bytes(entries: &[&[u8]]) -> DictEntries {
 }
 
 fn sample_batch() -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![1, 0, 0, 0], vec![1, 1, 0, 1]);
-    batch.push_i64_column(1, vec![1, -2, 3, 4], vec![1, 1, 1, 1]);
-    batch.push_i64_column(2, vec![100, 200, 300, 400], vec![1, 1, 1, 1]);
-    batch.push_i64_column(3, vec![0, 1, 2, 3], vec![1, 1, 1, 1]);
-    batch.push_f64_column(4, vec![1.5, -0.0, f64::INFINITY, 0.5], vec![1, 1, 1, 1]);
-    batch.push_f64_column(5, vec![1.25, 0.0, f64::NAN, 2.5], vec![1, 0, 1, 1]);
+    let mut columns = vec![
+        OwnedColumn::i64(0, vec![1, 0, 0, 0], vec![1, 1, 0, 1]),
+        OwnedColumn::i64(1, vec![1, -2, 3, 4], vec![1, 1, 1, 1]),
+        OwnedColumn::i64(2, vec![100, 200, 300, 400], vec![1, 1, 1, 1]),
+        OwnedColumn::i64(3, vec![0, 1, 2, 3], vec![1, 1, 1, 1]),
+        OwnedColumn::f64(4, vec![1.5, -0.0, f64::INFINITY, 0.5], vec![1, 1, 1, 1]),
+        OwnedColumn::f64(5, vec![1.25, 0.0, f64::NAN, 2.5], vec![1, 0, 1, 1]),
+    ];
     let hello = "héllo".as_bytes();
     let nihao = "你好".as_bytes();
     let mut text = Vec::new();
@@ -65,33 +66,32 @@ fn sample_batch() -> OwnedWcolBatch {
     offsets.push(text.len() as u32);
     text.extend_from_slice(nihao);
     offsets.push(text.len() as u32);
-    batch.push_utf8_column(6, offsets, text, vec![1, 1, 0, 1]);
-    batch.push_utf8_column(
+    columns.push(OwnedColumn::utf8(6, offsets, text, vec![1, 1, 0, 1]));
+    columns.push(OwnedColumn::utf8(
         7,
         vec![0, 2, 4, 6, 8],
         b"abcdefgh".to_vec(),
         vec![1, 1, 1, 1],
-    );
-    batch.push_dict_id_column(
+    ));
+    columns.push(OwnedColumn::dict_id(
         8,
         vec![0, 1, 0, 1],
         vec![1, 1, 1, 1],
         dict_bytes(&[b"aa", b"bb"]),
-    );
-    batch.push_dict_id_column(
+    ));
+    columns.push(OwnedColumn::dict_id(
         9,
         vec![0, 1, 0, 1],
         vec![1, 1, 1, 1],
         DictEntries::int64(&[7, 8]),
-    );
-    batch.push_dict_id_column(
+    ));
+    columns.push(OwnedColumn::dict_id(
         10,
         vec![0, 1, 0, 1],
         vec![1, 1, 1, 1],
         DictEntries::double(&[0.5, 1.5]),
-    );
-    batch.set_row_count(4).unwrap();
-    batch
+    ));
+    OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
 fn schema() -> Vec<ParquetSinkColumn> {
@@ -472,14 +472,14 @@ fn gathered_values_that_repeat_get_a_dictionary() {
     ];
     let schema =
         columns.map(|(name, optional, physical)| col(name, optional, physical, 0, Logical::None));
-    let texts = |values: Vec<String>, present: Vec<u8>, column: u32, batch: &mut OwnedWcolBatch| {
+    let texts = |column: u32, values: Vec<String>, present: Vec<u8>| {
         let mut ends = vec![0];
         let mut bytes = Vec::new();
         for value in values {
             bytes.extend_from_slice(value.as_bytes());
             ends.push(bytes.len() as u32);
         }
-        batch.push_utf8_column(column, ends, bytes, present);
+        OwnedColumn::utf8(column, ends, bytes, present)
     };
     let write = |row_group_bytes: usize| {
         let config = ParquetEncodeConfig {
@@ -493,22 +493,22 @@ fn gathered_values_that_repeat_get_a_dictionary() {
             let rows = run * RUN..(run + 1) * RUN;
             let ints = |of: fn(usize) -> i64| rows.clone().map(of).collect::<Vec<_>>();
             let present = |of: fn(usize) -> bool| rows.clone().map(|n| of(n).into()).collect();
-            let mut batch = OwnedWcolBatch::empty();
-            batch.push_i64_column(0, ints(|n| (n % 700) as i64 - 350), present(|n| n % 3 != 0));
-            // The first runs are all NULL.
-            batch.push_i64_column(1, ints(|n| (n % 9) as i64), present(|n| n > 2 * RUN));
             let floats = rows.clone().map(|n| [0.0, -0.0, f64::NAN, 1.5][n % 4]);
-            batch.push_f64_column(2, floats.collect(), vec![1; RUN]);
             let text = rows.clone().map(|n| format!("page title {}", n % 300));
-            texts(text.collect(), present(|n| n % 5 != 1), 3, &mut batch);
             let stops = rows.clone().map(|n| match n < RUNS * RUN / 2 {
                 true => format!("value {}", n % 50),
                 false => format!("another value {n}"),
             });
-            texts(stops.collect(), vec![1; RUN], 4, &mut batch);
-            batch.push_i64_column(5, ints(|n| n as i64), vec![1; RUN]);
-            batch.set_row_count(RUN).unwrap();
-            batch
+            let columns = vec![
+                OwnedColumn::i64(0, ints(|n| (n % 700) as i64 - 350), present(|n| n % 3 != 0)),
+                // The first runs are all NULL.
+                OwnedColumn::i64(1, ints(|n| (n % 9) as i64), present(|n| n > 2 * RUN)),
+                OwnedColumn::f64(2, floats.collect(), vec![1; RUN]),
+                texts(3, text.collect(), present(|n| n % 5 != 1)),
+                texts(4, stops.collect(), vec![1; RUN]),
+                OwnedColumn::i64(5, ints(|n| n as i64), vec![1; RUN]),
+            ];
+            OwnedWcolBatch::of_columns(columns).unwrap()
         });
         let path = TempPath::new("repeats.parquet");
         fs::write(&path, encode_file(&mut enc, batches.collect()).unwrap()).unwrap();
@@ -552,13 +552,13 @@ fn a_gathered_chunks_bounds_cover_all_its_pages() {
     let batches = pages.map(|(values, present)| {
         let (values, present) = (values.to_vec(), present.to_vec());
         let flags = values.iter().map(|&value| i64::from(value > 4)).collect();
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_i64_column(0, values.clone(), present.clone());
-        batch.push_i64_column(1, values, present.clone());
-        batch.push_i64_column(2, flags, present.clone());
-        batch.push_utf8_column(3, vec![0, 1, 2, 3], b"abc".to_vec(), present);
-        batch.set_row_count(3).unwrap();
-        batch
+        OwnedWcolBatch::of_columns(vec![
+            OwnedColumn::i64(0, values.clone(), present.clone()),
+            OwnedColumn::i64(1, values, present.clone()),
+            OwnedColumn::i64(2, flags, present.clone()),
+            OwnedColumn::utf8(3, vec![0, 1, 2, 3], b"abc".to_vec(), present),
+        ])
+        .unwrap()
     });
     let path = TempPath::new("bounds.parquet");
     fs::write(&path, encode_file(&mut enc, batches.into()).unwrap()).unwrap();
@@ -584,9 +584,8 @@ fn required_null_is_rejected() {
         },
     )
     .unwrap();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![1, 0], vec![1, 0]);
-    batch.set_row_count(2).unwrap();
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![1, 0], vec![1, 0])]).unwrap();
     let err = encode_file(&mut enc, vec![batch]).unwrap_err();
     assert!(err.as_str().contains("null in required column"), "{err}");
 }
@@ -600,12 +599,20 @@ fn a_changed_dictionary_starts_a_new_row_group() {
     };
     let mut enc =
         ParquetEncode::open_typed(vec![col("s", false, 6, 0, Logical::None)], config).unwrap();
-    let mut first = OwnedWcolBatch::empty();
-    first.push_dict_id_column(0, vec![0], vec![1], dict_bytes(&[b"one"]));
-    first.set_row_count(1).unwrap();
-    let mut second = OwnedWcolBatch::empty();
-    second.push_dict_id_column(0, vec![0], vec![1], dict_bytes(&[b"two"]));
-    second.set_row_count(1).unwrap();
+    let first = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        0,
+        vec![0],
+        vec![1],
+        dict_bytes(&[b"one"]),
+    )])
+    .unwrap();
+    let second = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        0,
+        vec![0],
+        vec![1],
+        dict_bytes(&[b"two"]),
+    )])
+    .unwrap();
     let bytes = encode_file(&mut enc, vec![first, second]).unwrap();
     let path = TempPath::new("typed-dict-flush.parquet");
     fs::write(&path, &bytes).unwrap();
@@ -645,9 +652,9 @@ fn long_strings_cut_row_groups_by_bytes() {
         bytes.extend(format!("{row:08}").bytes().cycle().take(1024));
         offsets.push(bytes.len() as u32);
     }
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_utf8_column(0, offsets, bytes, vec![1; ROWS]);
-    batch.set_row_count(ROWS).unwrap();
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(0, offsets, bytes, vec![1; ROWS])])
+            .unwrap();
     let file = encode_file(&mut enc, vec![batch]).unwrap();
     let path = TempPath::new("typed-byte-cut.parquet");
     fs::write(&path, &file).unwrap();

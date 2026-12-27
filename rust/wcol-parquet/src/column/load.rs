@@ -6,7 +6,7 @@ use crate::arena::Arena;
 use crate::codec::Decompressor;
 use crate::encoding::Encoding;
 use crate::page::{self, DataPage, Kind};
-use crate::state::{ColumnPlan, ColumnPreds, IntTest, PageKernel};
+use crate::state::{ColumnPlan, ColumnPreds, PageKernel};
 use crate::Malformed;
 
 /// What a column's pages are loaded with. One page loads at a time: a column that has begun
@@ -165,9 +165,7 @@ impl ChunkReader {
         let ids =
             data.encoding == Encoding::Dictionary && self.dictionary.is_some_and(|d| d.fails_ids);
         let excludes = |min, max| match &plan.preds {
-            ColumnPreds::Ints(tests) => tests
-                .iter()
-                .any(|IntTest { pred, negated }| !negated && pred.excludes(min, max)),
+            ColumnPreds::Ints(preds) => preds.iter().any(|pred| pred.excludes(min, max)),
             ColumnPreds::None | ColumnPreds::Texts(_) => false,
         };
         ids || data.bounds.is_some_and(|(min, max)| excludes(min, max))

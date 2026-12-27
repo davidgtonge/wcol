@@ -328,7 +328,7 @@ pub fn write_rows_at_producers(exec: &mut ExecutionPlan) {
 pub fn result_json(
     exec: &ExecutionPlan,
     columns: &[ResultColumn],
-    root: &[u8],
+    root: Vec<u8>,
     row_cap: u32,
 ) -> WcolResult<String> {
     let sent = match exec {
@@ -336,10 +336,8 @@ pub fn result_json(
         ExecutionPlan::Footer(_) => RootOutputKind::Rows,
     };
     match sent {
-        RootOutputKind::Json => {
-            Ok(String::from_utf8(root.to_vec()).map_err(|err| err.to_string())?)
-        }
-        RootOutputKind::Rows => rows_json(columns, root, row_cap),
+        RootOutputKind::Json => Ok(String::from_utf8(root).map_err(|err| err.to_string())?),
+        RootOutputKind::Rows => rows_json(columns, &root, row_cap),
         RootOutputKind::Parquet => Err("a parquet root has no client json".into()),
     }
 }

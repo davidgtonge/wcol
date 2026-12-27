@@ -1,18 +1,17 @@
 use super::*;
 use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use std::num::NonZeroU64;
-use wcol_data::{OwnedWcolBatch, SelectionMask, WcolColumn};
+use wcol_data::{OwnedColumn, OwnedWcolBatch, SelectionMask, WcolColumn};
 
 /// A batch of integer columns `0..`, each a list of values, `None` a NULL.
 fn batch(columns: &[&[Option<i64>]]) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
+    let mut made = Vec::new();
     for (id, values) in columns.iter().enumerate() {
         let nulls = values.iter().map(|v| u8::from(v.is_some())).collect();
         let values = values.iter().map(|v| v.unwrap_or(0)).collect();
-        batch.push_i64_column(id as u32, values, nulls);
+        made.push(OwnedColumn::i64(id as u32, values, nulls));
     }
-    batch.set_row_count(columns[0].len()).unwrap();
-    batch
+    OwnedWcolBatch::of_columns(made).unwrap()
 }
 
 /// Column `column` of `batch`, each value printed, NULL as "NULL".
@@ -305,6 +304,12 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
     }
 }
 
+/// `column` after `rows`' own.
+fn add(rows: &mut OwnedWcolBatch, column: OwnedColumn) {
+    rows.append_columns(OwnedWcolBatch::of_columns(vec![column]).unwrap())
+        .unwrap();
+}
+
 /// A rank beside a limited one, of its partition and order, ranks the rows it keeps as it does
 /// among all, and a cut keeps every column of them. Text orders as text, even where all of it
 /// that has come spells integers, one past `i64`.
@@ -317,7 +322,10 @@ fn a_cut_keeps_its_rows_whole_and_text_as_text() {
             Some(*end)
         });
         let offsets = std::iter::once(0).chain(ends).collect();
-        out.push_utf8_column(column, offsets, values.concat().into_bytes(), nulls);
+        add(
+            out,
+            OwnedColumn::utf8(column, offsets, values.concat().into_bytes(), nulls),
+        );
     };
     let past = "99999999999999999999";
     text(&mut rows, 1, ["9", "10", past, "8", "8"], vec![1; 5]);
@@ -479,9 +487,13 @@ fn no_selected_row_gives_no_row() {
 
 #[test]
 fn a_sum_of_text_is_refused() {
-    let mut rows = OwnedWcolBatch::empty();
-    rows.push_utf8_column(0, vec![0, 1], b"a".to_vec(), vec![1]);
-    rows.set_row_count(1).unwrap();
+    let rows = OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(
+        0,
+        vec![0, 1],
+        b"a".to_vec(),
+        vec![1],
+    )])
+    .unwrap();
     let sum = aggregate(AggKind::Sum, Some(0), Frame::PARTITION);
     assert!(window_rows(std::slice::from_ref(&rows), &[window(sum, &[], &[])]).is_err());
     let count = aggregate(AggKind::Count, Some(0), Frame::PARTITION);
@@ -552,7 +564,10 @@ fn a_shift_past_its_partition_reads_its_default() {
     assert_eq!(run(i64::MAX), cells(&rows[0], 1));
 
     let mut mixed = batch(&[O]);
-    mixed.push_f64_column(1, vec![0.5; O.len()], vec![1; O.len()]);
+    add(
+        &mut mixed,
+        OwnedColumn::f64(1, vec![0.5; O.len()], vec![1; O.len()]),
+    );
     let function = WindowFunction::Shift {
         column: 0,
         by: 1,
@@ -603,7 +618,10 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
         .collect();
     let mut rows = batch(&[&p, &o, &v]);
     let floats = v.iter().map(|v| v.unwrap_or(0) as f64).collect();
-    rows.push_f64_column(3, floats, v.iter().map(|v| u8::from(v.is_some())).collect());
+    add(
+        &mut rows,
+        OwnedColumn::f64(3, floats, v.iter().map(|v| u8::from(v.is_some())).collect()),
+    );
     let rows = [rows];
     for start in BOUNDS {
         for end in BOUNDS {
@@ -672,7 +690,10 @@ fn a_pick_is_a_row_of_its_frame() {
         .collect();
     let mut rows = batch(&[&p, &o, &v]);
     let floats = v.iter().map(|v| v.unwrap_or(99) as f64).collect();
-    rows.push_f64_column(3, floats, v.iter().map(|v| u8::from(v.is_some())).collect());
+    add(
+        &mut rows,
+        OwnedColumn::f64(3, floats, v.iter().map(|v| u8::from(v.is_some())).collect()),
+    );
     let rows = [rows];
     for start in BOUNDS {
         for end in BOUNDS {
@@ -715,7 +736,10 @@ fn a_pick_to_the_peers_reads_the_last_of_them() {
     let id: &[Option<i64>] = &[Some(0), Some(1), Some(2), Some(3), Some(4)];
     let o: &[Option<i64>] = &[Some(2), Some(1), Some(2), None, Some(1)];
     let mut rows = batch(&[id, o]);
-    rows.push_f64_column(2, vec![1.5, f64::NAN, -2.0, 0.0, 3.0], vec![1; 5]);
+    add(
+        &mut rows,
+        OwnedColumn::f64(2, vec![1.5, f64::NAN, -2.0, 0.0, 3.0], vec![1; 5]),
+    );
     let rows = [rows];
     let pick = |column, row| {
         let function = WindowFunction::Pick {
@@ -737,7 +761,10 @@ fn a_float_sum_keeps_nothing_of_the_rows_that_left_its_frame() {
     let order: Vec<_> = (0..8).map(Some).collect();
     let mut rows = batch(&[&order]);
     let values = vec![1e17, 1.0, 1.0, f64::INFINITY, f64::NAN, 2.0, 0.0, 3.0];
-    rows.push_f64_column(1, values, vec![1, 1, 1, 1, 1, 1, 0, 1]);
+    add(
+        &mut rows,
+        OwnedColumn::f64(1, values, vec![1, 1, 1, 1, 1, 1, 0, 1]),
+    );
     let frame = Frame::Rows {
         start: Some(-1),
         end: Some(0),

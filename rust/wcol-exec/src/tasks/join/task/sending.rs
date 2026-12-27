@@ -9,7 +9,9 @@ use wcol_data::{emptied_views, OwnedWcolBatch, WcolColumn};
 
 use crate::kernels::compute::Computing;
 use crate::tasks::join::program::JoinKind;
-use crate::tasks::output::{compute_and_filter, with_computed, Output, TaskFilter, Written};
+use crate::tasks::output::{
+    compute_and_filter, with_computed, with_computed_again, Output, TaskFilter, Written,
+};
 
 pub(super) struct Sending {
     /// The batch lent to the output, from its offer until the output has taken it all and sent
@@ -79,8 +81,9 @@ impl Sending {
             }
             let selected =
                 compute_and_filter(&view, computing, 1, filter.as_mut(), kept.as_deref())?;
-            compute_and_filter(&view, computing, 2, None, selected)?;
-            with_computed(&view, computing, |view| output.take(view, selected))
+            with_computed(&view, computing, selected, |view| {
+                output.take(view, selected)
+            })
         };
         let offered = offer();
         *room = emptied_views(views);
@@ -109,7 +112,7 @@ impl Sending {
             Some(filter) => Some(filter.kept()),
             None => kept.as_deref(),
         };
-        let resumed = with_computed(&view, computing, |view| output.resume(view, mask));
+        let resumed = with_computed_again(&view, computing, |view| output.resume(view, mask));
         *room = emptied_views(views);
         resumed.map(|()| true)
     }
@@ -128,7 +131,7 @@ impl Sending {
         let written = match (output.needs_rows(port), lent.as_ref()) {
             (true, Some(joined)) => {
                 let view = joined.rows.view_with(&mut views);
-                with_computed(&view, computing, |view| output.write(port, out, Some(view)))
+                with_computed_again(&view, computing, |view| output.write(port, out, Some(view)))
             }
             _ => output.write(port, out, None),
         };

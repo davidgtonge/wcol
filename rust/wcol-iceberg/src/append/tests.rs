@@ -134,9 +134,12 @@ fn a_second_append_keeps_the_first_and_counts_on_from_it() {
         let read: Vec<_> = files
             .data
             .iter()
-            .map(|f| (f.records, f.sequence_number))
+            .map(|f| (f.path.as_str(), f.sequence_number))
             .collect();
-        assert_eq!(read, [(5, 2), (10, 1)]);
+        assert_eq!(
+            read,
+            [("s3://lake/db/t/data/b", 2), ("s3://lake/db/t/data/a", 1)]
+        );
     }
 }
 
@@ -198,6 +201,10 @@ fn a_head_that_cannot_be_made_out_is_an_error() {
         t["current-snapshot-id"] = "7".into();
     });
     malformed(|t| t["last-sequence-number"] = i64::MAX.into());
+    malformed(|t| {
+        t["format-version"] = 3.into();
+        t["next-row-id"] = (-1).into();
+    });
 }
 
 /// The list is written again, and what was dropped of it would be gone from the table.

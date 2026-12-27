@@ -27,8 +27,8 @@
 //!   a reducer whose table fills, or a window or join with more rows to hold, asks the rest of the
 //!   budget for more, spilling if refused. The scans of a graph with no table take turns where
 //!   the budget does not hold them all.
-//! - **Time** is measured where it goes: opening the sessions, each task's steps, and the
-//!   host's buffer moves on edges (`native_bench`, native-host.md stage 0).
+//! - **Time** is measured where it goes: opening the sessions, and each task's passes
+//!   (`native_bench`, native-host.md stage 0).
 //! - **A process may run one task alone** ([`alone`]): the reducer server's, on this threaded
 //!   executor. Each of its edges crosses to another process, and a transport moves the edge's far
 //!   half, waking the task from outside the executor ([`Outside`]).

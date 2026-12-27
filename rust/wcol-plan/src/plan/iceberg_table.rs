@@ -2,6 +2,7 @@
 //! at a time. What to read next is decided here; the host reads it.
 
 use crate::plan::refusal::refused;
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ use crate::plan::job_plan::{take_byte_list, take_job, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
 use crate::plan::query_dispatch::{leaf_columns, parse_sql};
 use crate::plan::sql_parser::{
-    inline, read_filters, subquery, Answer, Ident, Names, Nesting, Sql, TableShape,
+    inline, names_read, read_filters, subquery, Answer, Ident, Names, Nesting, Sql, TableShape,
 };
 use crate::plan::TableFile;
 
@@ -101,8 +102,9 @@ pub fn read_table(name: &str, sql: Option<Sql<'_>>, read: &[&[u8]]) -> WcolResul
                 .all(|filter| no_row_can_pass(filter, &ruled_out))
     };
     let mut named = manifests(&table, named, &tested, &mut room).map_err(classed)?;
-    named
-        .retain(|manifest| manifest.content == Content::Deletes || may_hold_rows(&manifest.ranges));
+    named.retain(|manifest| {
+        manifest.of_files.content == Content::Deletes || may_hold_rows(&manifest.ranges)
+    });
     if read.is_empty() && !named.is_empty() {
         let manifests = named.into_iter().map(|manifest| all_of(manifest.path));
         return Ok(TableRead::Next(manifests.collect()));
@@ -145,6 +147,19 @@ fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
         Bounds::Int(least, most) => !test.may_pass_int_range(*least, *most),
         Bounds::Text(least, most) => !test.may_pass_text_range(least, most),
     })
+}
+
+/// The names `sql` reads rows by, for a host with more tables than a query names, that it may read
+/// the metadata of those alone. A name may also be of a query of the WITH.
+pub fn tables_named(sql: &str) -> WcolResult<Vec<&str>> {
+    let names = names_read(sql)?;
+    Ok(names.into_iter().map(|name| name.0).collect())
+}
+
+/// `sql` with the tables that it names `within` a catalog and database named alone
+/// ([`sql_parser::tables_alone`](crate::plan::sql_parser::tables_alone)).
+pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> WcolResult<Cow<'a, str>> {
+    Ok(crate::plan::sql_parser::tables_alone(sql, within)?)
 }
 
 /// What `sql` keeps of the rows of table `name`, of `columns`, each time it reads them
@@ -214,22 +229,18 @@ fn all_of(path: String) -> MetadataFile {
 fn deleted_rows(files: &TableFiles, read: &[&[u8]], room: Room) -> WcolResult<Vec<Vec<u64>>> {
     let mut deleted = vec![Vec::new(); files.data.len()];
     for (deletes, bytes) in files.deletes.iter().zip(read) {
-        let applied: Vec<bool> = (files.data.iter())
-            .map(|file| deletes.applies(file))
-            .collect();
+        let applied = (files.data.iter().enumerate()).filter(|(_, file)| deletes.applies(file));
         match &deletes.deletes {
             Deletes::Vector { .. } => {
                 let rows = vector_rows(bytes, deletes.records).map_err(classed)?;
-                for at in (0..applied.len()).filter(|&at| applied[at]) {
+                for (at, _) in applied {
                     deleted[at].extend_from_slice(&rows);
                 }
             }
             Deletes::Positions { .. } => {
-                let paths = files.data.iter().zip(&applied).enumerate();
-                let paths = paths
-                    .filter(|(_, (_, applied))| **applied)
-                    .map(|(at, (file, _))| (file.path.as_bytes(), at))
-                    .collect();
+                let paths = applied.map(|(at, file)| (file.path.as_bytes(), at));
+                let mut paths: Vec<_> = paths.collect();
+                paths.sort_unstable();
                 position_rows(bytes, deletes.records, &paths, room, &mut deleted)
                     .map_err(|err| err.context(format!("deleted rows of {}", deletes.path)))?;
             }
@@ -387,6 +398,7 @@ pub(crate) fn classed(error: Error) -> WcolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_iceberg::{DataFile, DeleteFile};
 
     /// A job that is not text is its sender's, as planning says of the same bytes.
     #[test]
@@ -394,6 +406,33 @@ mod tests {
         let error = read_table_wire(&[1, 0, 0, 0, 0xff]).unwrap_err();
         assert_eq!(error.class(), ErrorClass::BadInput);
         assert_eq!(error.as_str(), "job is not UTF-8");
+    }
+
+    /// Its rows are read twice, so one deleted from the one alone would still be there.
+    #[test]
+    fn a_data_file_named_twice_is_twice_without_its_deleted_rows() {
+        let bytes = include_bytes!("../../../../tests/fixtures/iceberg/deletes/positions.parquet");
+        let name = "00000-0-62422afc-ab28-40b4-9943-422fe0796be9.parquet";
+        let file = DataFile {
+            path: format!("s3://warehouse/db/events/data/{name}"),
+            sequence_number: 1,
+            ranges: Vec::new(),
+            partitioned: Vec::new(),
+        };
+        let deletes = DeleteFile {
+            path: String::new(),
+            length: 0,
+            records: 7,
+            sequence_number: 1,
+            deletes: Deletes::Positions { data_file: None },
+        };
+        let files = TableFiles {
+            data: vec![file.clone(), file],
+            deletes: vec![deletes],
+        };
+        let deleted = deleted_rows(&files, &[bytes], Room::WHOLE).unwrap();
+        assert!(!deleted[0].is_empty());
+        assert_eq!(deleted[0], deleted[1]);
     }
 
     /// WCOL reads the Parquet data files of an Iceberg table and no others.

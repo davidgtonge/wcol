@@ -72,7 +72,8 @@ pub(super) fn bytes(
         (d.frame_rows, size_of::<u32>()),
         (mul(d.frame_rows, d.row_words)?, 8),
         (1, d.sink_sketches),
-        // `record` and `state`, `written` and `written_at`.
+        // A row to fold, a row to spill, a run header's columns, a row to output and `written_at`.
+        (d.fold_words, 8),
         (2, mul(d.row_words, 8)?),
         (config.written().row_words(), size_of::<u64>()),
         (s.output().aggs().len(), size_of::<usize>()),
@@ -160,6 +161,7 @@ pub(super) fn dims(config: &Config) -> Result<Dims, ConfigError> {
         payload,
         label,
         folded_key,
+        fold_words: if s.pairs() { s.row_words() } else { 0 },
         sink_sketches: if s.pairs() && s.sketches() > 0 {
             payload
         } else {

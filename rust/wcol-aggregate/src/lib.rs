@@ -85,7 +85,8 @@ use spill::Decoded;
 pub use spill::{SpillStats, Volume};
 pub use state::Reducer;
 use state::{
-    At, Common, Folded, Group, Input, Phase, Receiving, Resident, Scratch, Setup, SpillWait,
+    At, Common, FoldScratch, Folded, Group, Input, OutputScratch, Phase, Receiving, Resident,
+    Scratch, Setup, SpillScratch, SpillWait, TakeScratch,
 };
 pub use stats::ReduceStats;
 use stream::{FrameKind, StreamError, StreamState};
@@ -271,14 +272,23 @@ impl Reducer {
             held: floor_held(&config)?,
         };
         let scratch = Scratch {
-            ids: filled(dims.frame_rows, 0)?,
-            sink: Arena::new(dims.sink_sketches)?,
-            held: Group::new(Some(held_key(&dims)), s)?,
-            record: filled(rw, 0)?,
-            state: filled(8 * rw, 0)?,
-            zipped: Box::default(),
-            written: filled(config.written().row_words(), 0)?,
-            top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
+            take: TakeScratch {
+                ids: filled(dims.frame_rows, 0)?,
+                held: Group::new(Some(held_key(&dims)), s)?,
+            },
+            fold: FoldScratch {
+                row: filled(dims.fold_words, 0)?,
+                sink: Arena::new(dims.sink_sketches)?,
+            },
+            output: OutputScratch {
+                row: filled(config.written().row_words(), 0)?,
+                top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
+            },
+            spill: SpillScratch {
+                row: filled(rw, 0)?,
+                state: filled(8 * rw, 0)?,
+                zipped: Box::default(),
+            },
         };
         let common = Common {
             input: Input {

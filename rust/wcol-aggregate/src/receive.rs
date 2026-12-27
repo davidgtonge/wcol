@@ -1,11 +1,12 @@
 //! The input streams' rows: the host lends the streams their bytes, and the frames in them are
 //! taken in turn, checked, decoded a slice at a time and applied to the table.
 
+use crate::schema::{self, Schema};
 use crate::spill::Decoded;
-use crate::state::{At, Input, PendingFrame, Receiving, Scratch, Setup};
+use crate::state::{At, Input, PendingFrame, Receiving, Setup, TakeScratch};
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus};
 use crate::table::{upsert, Batch, Consumed, GroupTable, Short};
-use crate::{bypass, frame, pack, schema, Error, ReduceStats, Reducer};
+use crate::{bypass, frame, pack, Error, ReduceStats, Reducer};
 
 /// A frame came after an output frame carried the passed rows of them all.
 const SENT_EARLY: Error = Error::Internal("a frame was sent before the streams ended");
@@ -70,7 +71,7 @@ pub(crate) fn receive(
     from: &mut Receiving,
     table: &mut GroupTable,
     decoded: &mut Decoded,
-    scratch: &mut Scratch,
+    scratch: &mut TakeScratch,
     stats: &mut ReduceStats,
 ) -> Result<Received, Error> {
     loop {
@@ -81,7 +82,7 @@ pub(crate) fn receive(
                 Some(stopped) => return Ok(stopped),
             }
             if !setup.config.schema.grouped() && table.is_empty() {
-                add_null_row(setup, table, scratch)?;
+                add_null_row(&setup.config.schema, table, scratch)?;
             }
             return Ok(Received::Ended);
         };
@@ -213,23 +214,27 @@ pub(crate) fn take(
 
 /// An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL. As a pair, its
 /// value is NULL, which a COUNT(DISTINCT) does not count.
-fn add_null_row(setup: &Setup, table: &mut GroupTable, scratch: &mut Scratch) -> Result<(), Error> {
-    let schema = &setup.config.schema;
-    let (mut null, mut key) = ([0; pack::MAX_FIXED], [0; pack::MAX_FIXED]);
+fn add_null_row(
+    schema: &Schema,
+    table: &mut GroupTable,
+    scratch: &mut TakeScratch,
+) -> Result<(), Error> {
+    let TakeScratch { ids, held } = scratch;
+    let mut null = [0; pack::MAX_FIXED];
     let len = schema::null_key(schema, &mut null);
     let packing = schema.packing();
     let stored = packing.stored_len(&pack::CANONICAL, &null[..len]);
-    packing.store(&pack::CANONICAL, &null[..len], &mut key);
-    let zeros = &mut scratch.record;
-    zeros.fill(0);
+    let key = &mut held.key[..stored];
+    packing.store(&pack::CANONICAL, &null[..len], key);
+    held.row.fill(0);
     let one = Batch {
         key_offsets: &[0, stored as u32],
-        keys: &key,
-        hashes: &[schema::key_hash(schema, &key[..stored])],
-        rows: zeros,
+        keys: key,
+        hashes: &[schema::key_hash(schema, key)],
+        rows: &held.row,
         sketches: &[],
     };
     // Empty states fit any widths.
-    upsert(table, one, &mut scratch.ids).map_err(Error::Aggregate)?;
+    upsert(table, one, ids).map_err(Error::Aggregate)?;
     Ok(())
 }

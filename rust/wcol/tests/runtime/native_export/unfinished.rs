@@ -47,13 +47,17 @@ fn a_name_taken_is_refused() {
     assert_eq!(folder.names(), ["empty", "source.parquet"]);
 }
 
-/// Export to `out.parquet` in a new folder `name`, `meanwhile` done once the export has begun:
-/// the folder, and why the export failed.
-fn export_after(name: &str, meanwhile: impl FnOnce(&Path, &Progress)) -> (Folder, WcolError) {
+/// Export to `out.parquet`, as the `target` it is, in a new folder `name`, `meanwhile` done once the
+/// export has begun: the folder, and why the export failed.
+fn export_after(
+    name: &str,
+    target: impl FnOnce(PathBuf) -> Target,
+    meanwhile: impl FnOnce(&Path, &Progress),
+) -> (Folder, WcolError) {
     let folder = Folder::new(name);
     let path = folder.join("out.parquet");
     let source = File::open(fixture_path(RANGES)).unwrap();
-    let target = Target::File(path.clone());
+    let target = target(path.clone());
     let sql = "SELECT * FROM t";
     let hints = PlannerHints::native(None);
     let options = Options::default();
@@ -79,13 +83,49 @@ fn export_after(name: &str, meanwhile: impl FnOnce(&Path, &Progress)) -> (Folder
     (folder, why)
 }
 
-/// A name taken while the export runs keeps what took it.
+/// A name taken while the export runs keeps what took it, and is refused as one taken before.
 #[test]
 fn a_name_taken_meanwhile_is_kept() {
-    let taken = |path: &Path, _: &Progress| fs::write(path, "another's").unwrap();
-    let (folder, _) = export_after("raced", taken);
-    assert_eq!(fs::read(folder.join("out.parquet")).unwrap(), b"another's");
-    assert_eq!(folder.names(), ["out.parquet"]);
+    let file = |path: &Path| fs::write(path, "another's").unwrap();
+    let full = |path: &Path| {
+        fs::create_dir(path).unwrap();
+        file(&path.join("a"));
+    };
+    let targets: [fn(PathBuf) -> Target; 2] = [Target::File, Target::Folder];
+    for (at, target) in targets.into_iter().enumerate() {
+        for (kind, take) in [("file", &file as &dyn Fn(&Path)), ("folder", &full)] {
+            let raced = format!("raced-{at}-{kind}");
+            let (folder, why) = export_after(&raced, target, |path, _| take(path));
+            let path = folder.join("out.parquet");
+            let exists = "exists, and an export replaces nothing";
+            let exists = format!("{}: {exists}", path.display());
+            assert_eq!(why, WcolError::new(ErrorClass::BadInput, exists), "{raced}");
+            let kept = if path.is_dir() { path.join("a") } else { path };
+            assert_eq!(fs::read(kept).unwrap(), b"another's", "{raced}");
+            assert_eq!(folder.names(), ["out.parquet"], "{raced}");
+        }
+    }
+}
+
+/// Where nothing has the name, and the system does not give it, the export may be tried again.
+#[cfg(unix)]
+#[test]
+fn a_name_the_system_does_not_give_is_its_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: it only asks who the user is.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // Who may do all of it.
+    }
+    let allow = |folder: &Path, mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for target in [Target::File, Target::Folder] {
+        let shut = |path: &Path, _: &Progress| allow(path.parent().unwrap(), 0o555);
+        let (folder, why) = export_after("shut", target, shut);
+        allow(&folder.0, 0o755);
+        assert_eq!(why.class(), ErrorClass::Retryable, "{why}");
+        assert!(why.as_str().contains("out.parquet: "), "{why}");
+    }
 }
 
 /// A thread that ends the process removes an unfinished export's folder, which on Windows takes
@@ -98,7 +138,7 @@ fn an_export_gets_no_name_once_the_process_is_ending() {
         assert!(progress.end(|folder| there = folder.is_dir()));
         assert!(there);
     };
-    let (folder, why) = export_after("ending", hidden);
+    let (folder, why) = export_after("ending", Target::File, hidden);
     assert_eq!(why, ending);
     // What ends the process removes that, and here did not.
     assert_eq!(folder.names().len(), 1);

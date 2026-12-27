@@ -146,6 +146,19 @@ impl Progress {
     }
 }
 
+/// Why `to`, which the user named, is no target.
+fn bad(to: &Path, why: &str) -> WcolError {
+    WcolError::new(ErrorClass::BadInput, format!("{}: {why}", to.display()))
+}
+
+/// Why nothing gets the name of `to`, if anything has it. It is looked for without the separator
+/// that a folder's name may end in, which hides a file that has it.
+fn taken(to: &Path) -> Option<WcolError> {
+    let there = to.with_file_name(to.file_name()?).symlink_metadata();
+    let why = || bad(to, "exists, and an export replaces nothing");
+    there.is_ok().then(why)
+}
+
 fn ending() -> WcolError {
     WcolError::new(ErrorClass::Retryable, "the process is ending")
 }
@@ -167,14 +180,10 @@ impl Unfinished {
             return Err(ending());
         }
         let (Target::File(to) | Target::Folder(to)) = &target;
-        let bad = |why: &str| {
-            let message = format!("{}: {why}", to.display());
-            WcolError::new(ErrorClass::BadInput, message)
-        };
+        let bad = |why: &str| bad(to, why);
         let name = to.file_name().ok_or_else(|| bad("names no file"))?;
-        // Without the separator a folder's name may end in, which hides a file that has it.
-        if to.with_file_name(name).symlink_metadata().is_ok() {
-            return Err(bad("exists, and an export replaces nothing"));
+        if let Some(why) = taken(to) {
+            return Err(why);
         }
         let folder = hidden_folder(to, name).map_err(|err| match err.kind() {
             ErrorKind::NotFound => bad("the folder it goes in does not exist"),
@@ -233,7 +242,8 @@ impl Unfinished {
             Target::Folder(to) => fs::rename(&self.folder, to),
         };
         let (Target::File(to) | Target::Folder(to)) = &self.target;
-        named.map_err(|err| storage_failed(to.display(), err))?;
+        // The system has many errors for a name taken: what counts is whether it is.
+        named.map_err(|err| taken(to).unwrap_or_else(|| storage_failed(to.display(), err)))?;
         *work = Work::Done;
         Ok(())
     }

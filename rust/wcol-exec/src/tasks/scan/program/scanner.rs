@@ -78,6 +78,15 @@ impl Dictionaries {
             Self::Copied => dictionary_copy_bytes(footer, dictionary_bytes),
         }
     }
+
+    /// Bytes the copy takes for a byte of a dictionary of any type, at most
+    /// ([`dictionary_copy_bytes`]).
+    pub fn most_copied(self) -> usize {
+        match self {
+            Self::Lent => 0,
+            Self::Copied => 2,
+        }
+    }
 }
 
 /// How a scan's reads are made: the planner's fetch settings, as the scanner takes them.
@@ -211,11 +220,9 @@ fn error_class(error: Error) -> ErrorClass {
             | Problem::HeaderTooLarge
             | Problem::ValueTooLong
             | Problem::Malformed(wcol_parquet::Malformed::Encoding(_)) => ErrorClass::Refused,
-            Problem::Malformed(_)
-            | Problem::UndeclaredIds
-            | Problem::Rows
-            | Problem::Bytes
-            | Problem::DictionaryOrder => ErrorClass::BadInput,
+            Problem::Malformed(_) | Problem::Rows | Problem::Bytes | Problem::DictionaryOrder => {
+                ErrorClass::BadInput
+            }
         },
         Error::Config(_) | Error::RowGroups => ErrorClass::Bug,
     }

@@ -8,8 +8,9 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
+use wcol_parquet::column::Shortage;
 use wcol_parquet::schedule::Op;
-use wcol_parquet::{footer_budgets, reservation, Action, Budgets, Event, Fusion, Scanner};
+use wcol_parquet::{growth_budgets, reservation, Action, Budgets, Event, Fusion, Scanner};
 
 use super::claims::{Claims, More};
 use super::scan_memory::ScanMemory;
@@ -158,7 +159,7 @@ impl ParquetScan {
         };
         let skipping = Skipping::new(groups, &footer.columns, config.queued_row_groups);
         let all: Vec<usize> = (0..footer.columns.len()).collect();
-        let bound = footer_budgets(&footer.footer, &all).map_err(|error| footer.describe(error))?;
+        let bound = growth_budgets(&footer.footer, &all).map_err(|error| footer.describe(error))?;
         let copy =
             dictionaries.copy_bytes(&footer.footer, 1) - dictionaries.copy_bytes(&footer.footer, 0);
         let now = Budgets {
@@ -166,7 +167,7 @@ impl ParquetScan {
             dictionary_bytes: config.dictionary_bytes,
             string_bytes: config.string_bytes,
         };
-        let room = ScannerRoom::new(now, bound, copy);
+        let room = ScannerRoom::new(now, bound, copy, dictionaries.most_copied());
         let names = footer.names();
         let roles = fusion.roles.clone();
         let scanner = Scanner::new(footer.footer, config, fusion)
@@ -329,8 +330,12 @@ impl ParquetScan {
     /// it, or refused it, which fails the scan for want of it.
     pub fn grown(&mut self, grant: Grant) -> WcolResult<()> {
         let describe = |error| describe(error, &self.names, &self.lending.row_groups);
-        let room = self.room.answer(grant, describe)?;
-        self.scanner.grow(room).map_err(describe)
+        let (room, need) = self.room.answer(grant, describe)?;
+        match need.shortage {
+            Shortage::Ids { .. } => self.scanner.hold_ids(need.column),
+            Shortage::Page(_) | Shortage::Dictionary { .. } => self.scanner.grow(room),
+        }
+        .map_err(describe)
     }
 
     /// The rows [`Next::Rows`] last lent, again, until the next call to

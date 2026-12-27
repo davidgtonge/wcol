@@ -1,7 +1,9 @@
 //! Loading a column's next page: its header, its dictionary, and its body as reads bring it.
 
 use super::output::Mode;
-use super::{ChunkReader, ColumnError, Dictionaries, Load, Page, Phase, Problem, Shortage, Unread};
+use super::{
+    ChunkReader, ColumnError, Dictionaries, Load, Output, Page, Phase, Problem, Shortage, Unread,
+};
 use crate::arena::Arena;
 use crate::codec::Decompressor;
 use crate::encoding::Encoding;
@@ -21,6 +23,8 @@ pub struct Loading<'a> {
     pub header: &'a mut [u8],
     /// The predicates its pages and its dictionary are tested by, as the scan plans the column.
     pub plan: &'a ColumnPlan,
+    /// What its pages are read into, which has room for a dictionary's ids or not.
+    pub output: &'a Output,
     /// Kernel coverage.
     pub counters: &'a mut crate::Counters,
     /// Page load versus value decode.
@@ -139,6 +143,10 @@ impl ChunkReader {
             // A DELTA_BYTE_ARRAY page keeps its previous value beside it.
             (Kind::Data(data), _) => match data.encoding {
                 Encoding::DeltaByteArray => header.size.saturating_mul(2),
+                Encoding::Dictionary if !cx.output.holds_ids() => {
+                    let needs = cx.output.id_bytes();
+                    return Err(Problem::Room(Shortage::Ids { needs }));
+                }
                 _ => header.size,
             },
         };

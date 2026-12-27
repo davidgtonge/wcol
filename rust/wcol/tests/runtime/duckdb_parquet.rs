@@ -381,14 +381,12 @@ fn corrupt_statistics() {
     let range = "SELECT MIN(hcol0), MAX(hcol0), COUNT(hcol0) FROM t";
     assert_rows(name, range, &[1024], json!([[255, 255, 1]]));
     // 2021-01-01 12:00:00, as WCOL prints a TIMESTAMP. Its chunks begin with a dictionary page
-    // that their footer does not give (no dictionary offset, and no dictionary encoding listed),
-    // and WCOL sizes dictionaries from the footer, so with ZSTD built it refuses the dictionary
-    // as too large for the none it planned.
+    // that their footer does not list (no dictionary offset, and no dictionary encoding), so its
+    // scan asks for room for them once it comes to them.
     let name = "parquet-testing/corrupt_stats.parquet";
     let groups = "SELECT A, COUNT(*) FROM t GROUP BY A";
     let group = json!([["2021-01-01 12:00:00", 5]]);
-    let refusals = ["compressed with ZSTD", "the dictionary needs"];
-    assert_rows_or_refused(name, groups, group, &refusals);
+    assert_rows_or_refused(name, groups, group, &["compressed with ZSTD"]);
 }
 
 /// many_pages_per_chunk.test: more than 32,767 pages in one column chunk. DuckDB 1.3.2 cannot

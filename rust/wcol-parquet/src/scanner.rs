@@ -254,6 +254,18 @@ impl Scanner {
         Ok(())
     }
 
+    /// Give planned column `column` room for dictionary ids, which its footer did not say that it
+    /// has: as [`Shortage::Ids`](crate::column::Shortage::Ids) asks for in [`Action::NeedRoom`].
+    pub fn hold_ids(&mut self, column: usize) -> Result<(), Error> {
+        let slot = self
+            .config
+            .columns
+            .iter()
+            .position(|&index| index == column);
+        let slot = slot.ok_or(Error::Config(Setting::Columns))?;
+        self.outputs[slot].hold_ids()
+    }
+
     /// Encoding-level kernel coverage for this scan so far.
     pub fn counters(&self) -> Counters {
         self.counters
@@ -537,6 +549,7 @@ impl Scanner {
                 decompressor: &mut self.decompressor,
                 header: &mut self.header,
                 plan: &self.plans[k],
+                output: &self.outputs[k],
                 counters: &mut self.counters,
                 source_ns: &mut self.source_ns,
             };

@@ -62,6 +62,13 @@ enum Held {
 }
 
 impl Case {
+    /// What a `CASE` of `values` values holds besides its rows, dictionary and predicates: of
+    /// text, with where each value's dictionary starts and which it is.
+    pub fn own_bytes(values: usize) -> usize {
+        let listed = 2 * size_of::<u32>() + size_of::<DictionaryId>();
+        size_of::<Self>() + size_of::<Text>() + values * listed
+    }
+
     /// `branches` and `otherwise` of type `of`, predicates on `catalog`'s columns, over
     /// batches of up to `batch_rows` rows whose plain text rows take at most `most` bytes.
     pub fn new(
@@ -72,12 +79,12 @@ impl Case {
         batch_rows: usize,
         most: usize,
     ) -> WcolResult<Self> {
-        let whens = (branches.iter())
-            .map(|branch| {
-                BatchFilter::from_predicates(&branch.when, catalog, batch_rows)?
-                    .ok_or_else(|| "a CASE predicate the batch kernel does not run".into())
-            })
-            .collect::<WcolResult<_>>()?;
+        // Exact, as a floor counts them.
+        let mut whens = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let when = BatchFilter::from_predicates(&branch.when, catalog, batch_rows)?;
+            whens.push(when.ok_or("a CASE predicate the batch kernel does not run")?);
+        }
         let values: Vec<u32> = branches.iter().map(|b| b.then).chain(otherwise).collect();
         let rows = match of {
             Type::Int => Rows::Int(vec![0; batch_rows]),

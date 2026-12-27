@@ -68,7 +68,8 @@ pub struct JoinTask {
     batch_rows: usize,
     build_ports: usize,
     ports: Vec<Port>,
-    /// Probe batches leave in scopes of their own: producers number theirs alike.
+    /// Its rows take scopes of their own: producers number theirs alike, and each side's
+    /// columns are renumbered its own way.
     scopes: Scopes,
     stage: Stage,
     /// Its rows its host has no room for, build side then probe side.
@@ -353,10 +354,10 @@ impl JoinTask {
     /// Take `rows`, arrived on `port`, by their columns' numbers in the joined rows.
     fn take_arrived(&mut self, port: usize, mut rows: OwnedWcolBatch) -> WcolResult<()> {
         let side = &self.sides[self.spill.side()];
-        rows.renumber(|from| side.iter().find(|r| r.from == from).map(|r| r.to))?;
-        if let Stage::Probing(_) = self.stage {
-            self.scopes.rescope(port, &mut rows)?;
-        }
+        let scope = self.scopes.leaving(port, rows.dict_scope())?;
+        rows.renumber(scope, |from| {
+            side.iter().find(|r| r.from == from).map(|r| r.to)
+        })?;
         self.take_rows(rows)
     }
 
@@ -527,7 +528,11 @@ pub fn task_bytes(
     let held = [
         slots.output.checked_mul(outputs),
         Some(output),
-        Some(Computing::bytes_for(&program.computed, limits)),
+        Some(Computing::bytes_for(
+            &program.computed,
+            &program.catalog,
+            limits,
+        )),
         Some(filter(&program.filter) + filter(&program.residual)),
         // Its kept mask, a probe batch's matched flags and a batch's pairs' probe rows.
         Some(words_for(batch_rows) * size_of::<u32>() + batch_rows * (1 + size_of::<usize>())),

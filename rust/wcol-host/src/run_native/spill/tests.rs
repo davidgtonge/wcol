@@ -1,5 +1,7 @@
 use wcol_data::error::ErrorClass;
 
+use wcol_exec::transport::spill::{encode_grow, encode_run_put_open, encode_run_read_open};
+
 use super::*;
 
 /// `bytes`, lent as a put's or a read's.
@@ -104,4 +106,55 @@ fn a_spill_file_that_fails_may_be_retried() {
         [cut, refused].map(|err| err.class()),
         [ErrorClass::Retryable; 2]
     );
+}
+
+/// A growth and a commit are the host's own to answer, a put and a read go to the I/O pool, each
+/// as its payload says, and any other op, or a payload cut short, is refused.
+#[test]
+fn each_spill_op_has_its_step() {
+    let grow = GrowPlan {
+        extra_bytes: 1,
+        temporary_bytes: 2,
+        or_spill_rows: true,
+    };
+    let payload = encode_grow(grow);
+    let step = spill_step(SPILL_OP_GROW, &payload).unwrap();
+    assert!(matches!(step, SpillStep::Grow(plan) if plan == grow));
+    assert!(spill_step(SPILL_OP_GROW, &payload[1..]).is_err());
+
+    let step = spill_step(SPILL_OP_RUN_COMMIT, &[]).unwrap();
+    assert!(matches!(step, SpillStep::Commit));
+
+    let payload = encode_run_put_open(&RunPutPlan {
+        object_key: "a".into(),
+        part: 1,
+        last: true,
+        byte_length: 3,
+    })
+    .unwrap();
+    let step = spill_step(SPILL_OP_RUN_PUT, &payload).unwrap();
+    let SpillStep::Run(RunOp::Put(put)) = step else {
+        panic!("{step:?}");
+    };
+    assert_eq!((put.object_key.as_str(), put.byte_length), ("a", 3));
+    assert!(spill_step(SPILL_OP_RUN_PUT, &payload[1..]).is_err());
+
+    let payload = encode_run_read_open(&RunReadPlan {
+        object_key: "b".into(),
+        until: 9,
+        offset: 4,
+        length: 5,
+    })
+    .unwrap();
+    let step = spill_step(SPILL_OP_RUN_READ, &payload).unwrap();
+    let SpillStep::Run(RunOp::Read(read)) = step else {
+        panic!("{step:?}");
+    };
+    let named = (read.object_key.as_str(), read.offset, read.length);
+    assert_eq!(named, ("b", 4, 5));
+    assert!(spill_step(SPILL_OP_RUN_READ, &payload[1..]).is_err());
+
+    for unknown in [0, u8::MAX] {
+        assert!(spill_step(unknown, &[]).is_err());
+    }
 }

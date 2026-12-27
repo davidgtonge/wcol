@@ -208,19 +208,12 @@ impl std::fmt::Debug for Batch<'_> {
 
 impl<'a> Batch<'a> {
     /// Planned column `k`'s rows, as catalog column `column`, lent as long as the batch is: a
-    /// host may keep views of every column without keeping the `Batch`. Its dictionary, if its
-    /// rows are ids, is lent under `scope`, which names the row group to the host.
-    pub fn column(&self, k: usize, column: u32, scope: u32) -> WcolColumn<'a> {
+    /// host may keep views of every column without keeping the `Batch`.
+    pub fn column(&self, k: usize, column: u32) -> WcolColumn<'a> {
         let strings: &'a [u8] = self.strings;
         let outputs: &'a [Output] = self.outputs;
         let columns: &'a [ChunkReader] = self.columns;
-        let dictionary = columns[k]
-            .dictionary(self.dictionaries)
-            .map(|entries| DictRef::Lent {
-                scope,
-                column,
-                entries,
-            });
+        let dictionary = columns[k].dictionary(self.dictionaries).map(DictRef::Lent);
         let page = columns[k].page(self.arena);
         outputs[k].view(
             column,

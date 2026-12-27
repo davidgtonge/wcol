@@ -105,7 +105,6 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         "SQRT(a)",
         "POWER(n, d)",
         "LOG(a)",
-        "TRY_CAST(a AS INTEGER)",
     ] {
         let refused = plan(expr);
         assert!(

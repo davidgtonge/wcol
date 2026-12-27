@@ -126,7 +126,8 @@ Runs:
 
 - `+`, `-`, `*`, `/`, `%`, `ABS`, `SIGN`, `ROUND`, `FLOOR`, `CEIL`, `GREATEST`, `LEAST`.
 - `SQRT`, `LN`, `LOG10`, `LOG`, `EXP`, `POWER` and `POW` of numbers, in `DOUBLE`. `LOG(x)` is of base 10 and `LOG(b, x)` of base `b`. Outside a function's domain the answer is NaN or an infinity, as DuckDB 2 gives it: `SQRT(-1)` is NaN, `LN(0)` is -infinity. The last digit of `LN`, `LOG10`, `LOG`, `EXP` and `POWER` follows the host's maths library, so in the browser and on Cloudflare it may differ from a native host's.
-- `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`; `TRY_CAST` of the same, NULL where `CAST` would fail for the range of its type.
+- `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers and of text to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`; `TRY_CAST` of the same, NULL where `CAST` would fail.
+- A text is the number DuckDB reads in it: `' 12 '`, `-1_000.5`, `.5`, `1e3`, and as an integer `0x1F` and `0b11` too, a half rounding away from zero. `CAST` of any other text, `''` among them, fails the query and names the column and the text. It is read only for the rows that need it: those `WHERE` keeps, in a `CASE` those of its branch, and after an `AND` or an `OR` those the terms before it leave open. So `CASE WHEN x <> '' THEN CAST(x AS INTEGER) END` runs. A condition in `WHERE` does not narrow a cast in a join's `ON`, though DuckDB applies some of them first. A `LIMIT` does not narrow them: a text past it that `WHERE` keeps can fail the query. Nor does a `CASE` narrow arithmetic or a number's cast to `INTEGER`: either fails if it overflows on a row of another branch. DuckDB reads three spellings WCOL does not: `'1e5.'`, `'+-5'` and `'nan(1)'`.
 - `LENGTH`, `LOWER`, `UPPER`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `SPLIT_PART`, `CONCAT`, `CONCAT_WS`, `||`. `SPLIT_PART`'s separator and part are written in the query.
 - `REGEXP_REPLACE(x, pattern, new, 'g')` replaces every match, and without `g` the first. Its other options are DuckDB's: `i`, `c`, `s`, `l` and the like.
 - `TRIM`, `LTRIM` and `RTRIM`, of spaces or of the characters named: `TRIM(x, '/.')` or `TRIM(LEADING '/' FROM x)`.
@@ -138,7 +139,8 @@ Refused:
 - `ROUND`, `FLOOR`, `CEIL`, `SIGN`, `%` and casts to an integer of a number such as `x * 0.35`, which DuckDB computes in decimal digits and WCOL in a double: the two may fall on either side of a tie. Write `CAST(x AS DOUBLE) * 0.35`.
 - `FLOOR`, `CEIL`, a cast to an integer or a text, and `ROUND` to fewer digits than it has, of a `DECIMAL` or its `SUM`. Cast it to `DOUBLE` first.
 - A text compared with a number, even in quotes: `id = '1'`.
-- Casts of a text to a number or of a float to a text, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
+- `CAST` to `DOUBLE` of a key that is text, or of a text's `MIN` or `MAX`. Write `TRY_CAST`, which runs.
+- Casts of a float to a text, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
 - `CASE x WHEN` where `x` holds a subquery.
 - A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
 - `\b` and `\p` in a regular expression; `LIKE` of a column's pattern.

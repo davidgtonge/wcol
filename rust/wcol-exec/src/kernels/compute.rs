@@ -12,10 +12,7 @@ use wcol_data::emptied_views;
 use wcol_data::error::WcolResult;
 use wcol_data::mask::words_for;
 
-use wcol_data::{
-    DictEntries, DictRef, DictionaryValues, EntryKind, FloatValues, IntValues, WcolBatch,
-    WcolColumn,
-};
+use wcol_data::{DictEntries, DictRef, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
 
 use crate::kernels::filter::BatchFilter;
 use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value};
@@ -28,6 +25,7 @@ mod concat;
 mod fingerprint;
 mod ints;
 mod number;
+mod read_number;
 mod strftime;
 mod text;
 use case::Case;
@@ -36,6 +34,7 @@ use concat::{Concat, DIGITS};
 use fingerprint::Fingerprints;
 use ints::{Held, Ints};
 use number::Number;
+use read_number::ReadNumber;
 pub use strftime::Format;
 use strftime::Strftime;
 pub(crate) use text::REGEX_BYTES;
@@ -175,17 +174,17 @@ enum Kind {
     Text(Box<Text>),
     Case(Box<Case>),
     Number(Box<Number>),
+    ReadNumber(Box<ReadNumber>),
     Fingerprint(Box<Fingerprints>),
     /// The high halves the fingerprint column it reads holds: no rows of its own.
     FingerprintHigh,
     TextCompare(Box<TextCompare>),
     Concat(Box<Concat>),
     Strftime(Box<Strftime>),
-    /// The same text on every row: each row's id 0, of a dictionary of it alone, which takes
-    /// each batch's scope.
+    /// The same text on every row: each row's id 0, of a dictionary of it alone.
     Word {
         ids: Vec<u32>,
-        dictionary: DictionaryValues,
+        dictionary: DictEntries,
     },
 }
 
@@ -226,6 +225,32 @@ fn input_of(
     })
 }
 
+/// The name of the column that `id`'s values are from: its own, or, of a `CASE` that gives one
+/// column's values or NULL, that one's.
+fn name_of(id: u32, computed: &[Computed], catalog: &[CatalogColumn]) -> Option<String> {
+    let expr = |id: u32| computed.iter().find(|c| c.id == id).map(|c| &c.expr);
+    let Some(own) = expr(id) else {
+        return catalog.get(id as usize).map(|column| column.name.clone());
+    };
+    let ColumnExpr::Case {
+        branches,
+        otherwise,
+        ..
+    } = own
+    else {
+        return None;
+    };
+    let mut from = None;
+    for value in branches.iter().map(|branch| branch.then).chain(*otherwise) {
+        let null =
+            matches!(expr(value), Some(ColumnExpr::Case { branches, .. }) if branches.is_empty());
+        if !null && from.replace(value).is_some() {
+            return None;
+        }
+    }
+    name_of(from?, computed, catalog)
+}
+
 impl Kind {
     /// What `column`, one of `computed` over a scan of `catalog`, computes, with room for
     /// batches of `batch_rows` rows and `rows` bytes of text. `fingerprint` says whether a
@@ -253,6 +278,10 @@ impl Kind {
             )?)),
             ColumnExpr::Compare { op, left, right } if of_text(*left) => {
                 Self::TextCompare(Box::new(TextCompare::new(*op, *left, *right, batch_rows)))
+            }
+            ColumnExpr::Cast { column, to } if of_text(*column) => {
+                let named = name_of(*column, computed, catalog);
+                Self::ReadNumber(Box::new(ReadNumber::new(*to, named, batch_rows)?))
             }
             ColumnExpr::Arith { .. }
             | ColumnExpr::Cast { .. }
@@ -294,11 +323,7 @@ impl Kind {
             }
             ColumnExpr::Constant(Value::Text(text)) => Self::Word {
                 ids: vec![0; batch_rows],
-                dictionary: DictionaryValues {
-                    scope: 0,
-                    column: *id,
-                    entries: DictEntries::byte_arrays(&[text.as_bytes()]),
-                },
+                dictionary: DictEntries::byte_arrays(&[text.as_bytes()]),
             },
             _ => Self::Int(Ints::new(expr, 0, batch_rows)),
         })
@@ -367,18 +392,25 @@ impl Computing {
     /// its predicates a byte for each entry of their columns' dictionaries, and a mask of the
     /// rows left. A mapped text column holds the most its map writes of its input's rows or
     /// dictionary; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of a
-    /// batch's values [`seen_bytes`]. A `||` holds its parts' rows back to back, and a mask.
-    pub(crate) fn bytes_for(computed: &[Computed], limits: Limits) -> usize {
+    /// batch's values [`seen_bytes`]. A number read from text holds each dictionary entry's. A `||`
+    /// holds its parts' rows back to back, and a mask.
+    pub(crate) fn bytes_for(
+        computed: &[Computed],
+        catalog: &[CatalogColumn],
+        limits: Limits,
+    ) -> usize {
         let Limits {
             batch_rows,
             dictionary_bytes,
             ..
         } = limits;
-        let dictionary = size_of::<DictionaryValues>() + 2 * ARC_BYTES;
+        let dictionary = size_of::<DictEntries>() + 2 * ARC_BYTES;
         let entries = dictionary_bytes / 4;
         let ints = batch_rows * (size_of::<i64>() + 1);
         let texts = (batch_rows + 1) * size_of::<u32>() + batch_rows;
         let ids = batch_rows * (size_of::<u32>() + 1);
+        let of_text =
+            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
         let tests = |branches: &[_]| {
             (branches.iter())
                 .map(|branch: &Branch| BatchFilter::bytes_for(&branch.when, batch_rows, entries))
@@ -394,6 +426,8 @@ impl Computing {
                 | ColumnExpr::CharLength { .. } => ints + 2 * dictionary_bytes + dictionary,
                 // Both halves of each row, and of each dictionary entry.
                 ColumnExpr::Fingerprint { .. } => 2 * ints + 4 * dictionary_bytes,
+                // A number or none, 16 bytes, of each entry.
+                ColumnExpr::Cast { column, .. } if of_text(*column) => ints + 4 * dictionary_bytes,
                 ColumnExpr::FingerprintHigh { .. } => 0,
                 ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_) | Value::Float(_)) => ints,
                 // Its rows, and each operand's widened, which is more than two texts' mask.
@@ -464,7 +498,7 @@ impl Computing {
             }
             let (id, nulls) = (column.id, &mut column.nulls[..]);
             match (&mut column.kind, input) {
-                (Kind::Int(ints), input) => ints.compute(id, input, rows, nulls)?,
+                (Kind::Int(ints), input) => ints.compute(id, input, batch, nulls)?,
                 (Kind::Strftime(written), Some(input)) => {
                     written.compute(id, input, rows, selected, nulls)?
                 }
@@ -472,7 +506,7 @@ impl Computing {
                     return Err(format!("STRFTIME column {id} has no input").into())
                 }
                 (Kind::Fingerprint(prints), Some(input)) => {
-                    prints.compute(id, input, rows, selected, nulls)?
+                    prints.compute(id, input, batch, selected, nulls)?
                 }
                 (Kind::Fingerprint(_), None) => {
                     return Err(format!("fingerprint column {id} has no input").into())
@@ -491,6 +525,12 @@ impl Computing {
                 (Kind::Number(number), _) => with_lent(&mut self.room, done, batch, |lent| {
                     number.compute(id, lent, selected, nulls)
                 })?,
+                (Kind::ReadNumber(read), Some(input)) => {
+                    read.compute(id, input, batch, selected, nulls)?
+                }
+                (Kind::ReadNumber(_), None) => {
+                    return Err(format!("cast column {id} has no input").into())
+                }
                 (Kind::TextCompare(compare), _) => {
                     with_lent(&mut self.room, done, batch, |lent| {
                         compare.compute(id, lent, selected, nulls)
@@ -499,8 +539,7 @@ impl Computing {
                 (Kind::Concat(concat), _) => with_lent(&mut self.room, done, batch, |lent| {
                     concat.compute(id, lent, selected, nulls)
                 })?,
-                (Kind::Word { dictionary, .. }, _) => dictionary.scope = batch.dict_scope,
-                (Kind::Float(_), _) => {}
+                (Kind::Word { .. } | Kind::Float(_), _) => {}
             }
         }
         Ok(())
@@ -566,6 +605,20 @@ fn read_column<'a>(batch: &WcolBatch<'a>, id: u32) -> WcolResult<WcolColumn<'a>>
         .ok_or_else(|| format!("column {id} was not decoded").into())
 }
 
+/// Row `row`'s bytes: none where its span lies outside them, as one the scanner left unset may.
+fn row_text<'a>(
+    offsets: &[u32],
+    lengths: Option<&[u32]>,
+    bytes: &'a [u8],
+    row: usize,
+) -> Option<&'a [u8]> {
+    let start = *offsets.get(row)? as usize;
+    match lengths {
+        Some(lengths) => bytes.get(start..)?.get(..*lengths.get(row)? as usize),
+        None => bytes.get(start..*offsets.get(row + 1)? as usize),
+    }
+}
+
 /// Whether `column`'s rows are text: plain, or ids of a dictionary of it.
 fn is_text(column: WcolColumn<'_>) -> bool {
     match column {
@@ -628,6 +681,7 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
         },
         Kind::Case(case) => case.view(id, rows, nulls),
         Kind::Number(number) => number.view(id, rows, nulls),
+        Kind::ReadNumber(read) => read.view(id, rows, nulls),
         Kind::Strftime(written) => written.view(id, rows, nulls),
         Kind::Fingerprint(prints) => WcolColumn::I64 {
             column: id,

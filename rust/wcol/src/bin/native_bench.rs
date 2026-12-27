@@ -301,11 +301,13 @@ fn counted(
             .collect()
     };
     // Every byte the engine allocates is counted in a reservation: a task's floor and grants,
-    // or the host's own. A job's peak past its graphs' reservations is memory none counted.
+    // or the host's own. A job's peak past its graphs' reservations, and past its answer, which
+    // this program keeps whole, twice over while a buffer of it grows, is memory none counted.
     let peak = after.peak_bytes.saturating_sub(before.live_bytes) as u64;
     let reserved = ran.graphs.iter().map(|graph| graph.run.memory.peak).max();
-    if let Some(reserved) = reserved.filter(|&reserved| peak > reserved) {
-        let why = format!("the engine's peak, {peak} bytes, passed the {reserved} reserved");
+    let answer = 2 * ran.answer_bytes();
+    if let Some(reserved) = reserved.filter(|&reserved| peak > reserved + answer) {
+        let why = format!("the engine's peak, {peak} bytes, passed the {reserved} reserved and {answer} for its answer");
         return Err(report("run failed", why));
     }
     let memory = json!({

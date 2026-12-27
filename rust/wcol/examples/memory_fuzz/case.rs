@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use wcol_data::catalog::PhysicalType;
 
-use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
+use wcol_data::{DictEntries, OwnedWcolBatch};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 /// Text a file holds at most, in bytes.
@@ -179,11 +179,7 @@ impl Table {
             batch.push_f64_column(4, f, all());
             batch.push_utf8_column(5, offsets, text, s_nulls);
             let ids = (0..n).map(|_| rng.below(word_count) as u32).collect();
-            let words = DictionaryValues {
-                scope: 0,
-                column: 6,
-                entries: words.clone(),
-            };
+            let words = words.clone();
             batch.push_dict_id_column(6, ids, all(), words);
             batch.set_row_count(n).map_err(|err| err.to_string())?;
             encode.push_rows(&batch).map_err(|err| err.to_string())?;

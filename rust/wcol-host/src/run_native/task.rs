@@ -14,10 +14,7 @@ use wcol_exec::stream_pool::{
 };
 use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_exec::transport::port_budget::Slots;
-use wcol_exec::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, HostAnswer, RunOutcome,
-    SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
-};
+use wcol_exec::transport::spill::{GrowPlan, HostAnswer, RunOutcome};
 
 use super::edge::{In, Out, Port, Stream};
 use wcol_data::error::{WcolError, WcolResult};
@@ -27,39 +24,11 @@ use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
 use super::memory::Room;
 use super::run::{Asked, BadTransition, Life};
-use super::spill::{Lent, Spill, SpillOp};
+use super::spill::{spill_step, Spill, SpillOp, SpillStep};
 use super::wiring::TaskPorts;
 use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
 use crate::alloc_track;
 use crate::file_at::storage_failed;
-
-/// What the host does with a spill op a task offers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpillStep {
-    /// The pool answers a growth.
-    Grow,
-    /// A commit is done at once.
-    Commit,
-    /// The I/O pool runs a put or read, into a place reserved first.
-    Run(RunOp),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunOp {
-    Put,
-    Read,
-}
-
-/// What the host does with spill op `op`: `None` for an op it does not know.
-fn spill_step(op: u8) -> Option<SpillStep> {
-    match op {
-        SPILL_OP_GROW => Some(SpillStep::Grow),
-        SPILL_OP_RUN_COMMIT => Some(SpillStep::Commit),
-        SPILL_OP_RUN_PUT => Some(SpillStep::Run(RunOp::Put)),
-        SPILL_OP_RUN_READ => Some(SpillStep::Run(RunOp::Read)),
-        _ => None,
-    }
-}
 
 /// What the host does with a read a task offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,24 +430,19 @@ impl<W: Write> Task<W> {
         self.took(host.submit(at, Io::Read(read)))
     }
 
-    /// Take the spill op the task offers: a growth is answered from the pool and a commit at
-    /// once, and a put or read goes to the I/O pool, into a place reserved first. A put writes
-    /// the task's write where it lies in its own block ([`RUN_PARTS`]), and a read lands in
-    /// the task's own block: each lent until the op completes ([`Lent`]).
+    /// Take the spill op the task offers ([`spill_step`]): a growth is answered from the pool and
+    /// a commit at once, and a put or read goes to the I/O pool, into a place reserved first.
     fn take_spill(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
         if self.spill.op.pending() {
             return Ok(false);
         }
         let id = self.id;
         let fail = |error: WcolError| task_error(id, error);
-        let (session, spill) = (&mut self.session, &mut self.spill);
-        let op = session.spill_op();
+        let session = &mut self.session;
         let run =
-            match spill_step(op).ok_or_else(|| fail(format!("unknown spill op {op}").into()))? {
-                SpillStep::Grow => {
-                    let plan = decode_grow(session.spill_append_bytes())
-                        .map_err(|err| task_error(id, err))?;
-                    spill.op = SpillOp::Asked;
+            match spill_step(session.spill_op(), session.spill_append_bytes()).map_err(fail)? {
+                SpillStep::Grow(plan) => {
+                    self.spill.op = SpillOp::Asked;
                     return self.took(host.grow(at, plan));
                 }
                 // Each part is written once its put completes, and nothing syncs a run that lives
@@ -495,37 +459,8 @@ impl<W: Write> Task<W> {
         if !host.reserve(at) {
             return Ok(false);
         }
-        let io = match run {
-            RunOp::Put => {
-                let put = decode_run_put_open(session.spill_append_bytes())
-                    .map_err(|err| task_error(id, err))?;
-                let body = session.spill_run_upload_body();
-                if body.len() as u64 != put.byte_length {
-                    let why = format!(
-                        "run {} part is {} bytes, not {}",
-                        put.object_key,
-                        body.len(),
-                        put.byte_length
-                    );
-                    return Err(fail(why.into()));
-                }
-                let from = Lent::new(body.as_ptr().cast_mut(), body.len()).map_err(fail)?;
-                spill.put(&put.object_key, from).map_err(fail)?
-            }
-            RunOp::Read => {
-                let read = decode_run_read_open(session.spill_append_bytes())
-                    .map_err(|err| task_error(id, err))?;
-                let len = read.length as usize;
-                let slot = session
-                    .spill_run_read_slot(len)
-                    .map_err(|err| task_error(id, err))?;
-                let into = Lent::new(slot, len).map_err(fail)?;
-                spill
-                    .read(&read.object_key, read.offset, into)
-                    .map_err(fail)?
-            }
-        };
-        spill.op = SpillOp::Out;
+        let io = self.spill.lend(session, &run).map_err(fail)?;
+        self.spill.op = SpillOp::Out;
         let submitted = Instant::now();
         self.took(host.submit(at, Io::Spill { io, submitted }))
     }
@@ -552,24 +487,6 @@ impl<W: Write> Task<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A growth and a commit are answered by the host itself, a put and a read go to the I/O
-    /// pool, and any other op is unknown.
-    #[test]
-    fn each_spill_op_has_its_step() {
-        assert_eq!(spill_step(SPILL_OP_GROW), Some(SpillStep::Grow));
-        assert_eq!(spill_step(SPILL_OP_RUN_COMMIT), Some(SpillStep::Commit));
-        assert_eq!(
-            spill_step(SPILL_OP_RUN_PUT),
-            Some(SpillStep::Run(RunOp::Put))
-        );
-        assert_eq!(
-            spill_step(SPILL_OP_RUN_READ),
-            Some(SpillStep::Run(RunOp::Read))
-        );
-        assert_eq!(spill_step(0), None);
-        assert_eq!(spill_step(u8::MAX), None);
-    }
 
     /// Only the claim source is answered by the host itself: every other is a source to read.
     #[test]

@@ -182,7 +182,7 @@ Temporary files go to the folder that `TMPDIR` names, or `/tmp`. Some Linux syst
 
 ## Files you do not trust
 
-A file of a few hundred bytes can claim billions of rows, which take minutes to add up. Set `--timeout` when a file or a query comes from someone else, so that it cannot run for ever. The time counts from when the command starts, and includes printing the answer. An answer that is still printing when it runs out is cut short, so check that the command exited with 0. An export that runs out of time leaves no file.
+A file of a few hundred bytes can claim billions of rows, which take minutes to add up. Set `--timeout` when a file or a query comes from someone else, so that it cannot run for ever. The time counts from when the command starts until the answer is printed or the export has its name. An answer that is still printing when it runs out is cut short, so check that the command exited with 0. An export that runs out of time leaves no file.
 
 ## Errors
 

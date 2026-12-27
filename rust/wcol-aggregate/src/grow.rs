@@ -379,7 +379,9 @@ pub(crate) fn answered(r: &mut Common, growth: Growth, answer: Answer) -> Result
 
 /// How the table gets room in `part` without growing.
 fn without_growth(r: &mut Common, part: Part) -> Result<Room, Error> {
-    Ok(match spill::repacked(r, part)? {
+    let aggs = r.setup.config.schema.aggs();
+    let repacked = spill::repacked(aggs, &mut r.resident.table, part, &mut r.scratch)?;
+    Ok(match repacked {
         true => Room::Made,
         false => Room::Spill(None),
     })

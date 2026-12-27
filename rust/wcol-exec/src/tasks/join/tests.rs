@@ -17,8 +17,7 @@ use std::sync::Arc;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{
-    DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, RowBatchWcsEgress,
-    RowBatchWcsIngress, WcolColumn,
+    DictEntries, IntValues, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -551,13 +550,9 @@ fn batch3(rows: &[Row3], columns: [u32; 4], texts: &[&str]) -> OwnedWcolBatch {
         let part = |r: &Row3| if at == 2 { r.1 } else { r.2 };
         let id =
             |text: Option<&str>| text.map_or(0, |t| texts.iter().position(|&e| e == t).unwrap());
-        let dict = DictionaryValues {
-            scope: 0,
-            column: columns[at],
-            entries: DictEntries::Bytes {
-                ends: Arc::from(ends.clone()),
-                bytes: Arc::from(bytes.clone()),
-            },
+        let dict = DictEntries::Bytes {
+            ends: Arc::from(ends.clone()),
+            bytes: Arc::from(bytes.clone()),
         };
         let ids = rows.iter().map(|r| id(part(r)) as u32).collect();
         let nulls = rows.iter().map(|r| u8::from(part(r).is_some())).collect();

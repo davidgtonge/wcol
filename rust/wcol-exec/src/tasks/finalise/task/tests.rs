@@ -35,7 +35,7 @@ use crate::transport::spill::{
     Grant, GrowPlan, HostAnswer, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ,
 };
 use wcol_data::wcs::{encode_frame, FRAME_END};
-use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictEntries, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
 use wcol_predicate::CmpOp;
 
@@ -1177,11 +1177,7 @@ fn a_limit_counts_its_rows_across_batches() {
 fn dictionary_batch(scope: u32, rows: usize, entries: Vec<i64>) -> OwnedWcolBatch {
     let mut batch = OwnedWcolBatch::empty();
     let n = entries.len() as u32;
-    let dictionary = DictionaryValues {
-        scope,
-        column: USER,
-        entries: DictEntries::int64(&entries),
-    };
+    let dictionary = DictEntries::int64(&entries);
     let ids = (0..rows as u32).map(|r| r % n).collect();
     batch.push_dict_id_column(USER, ids, vec![1; rows], dictionary);
     batch.set_scope(scope);

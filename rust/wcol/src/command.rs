@@ -22,20 +22,20 @@ use crate::export::Progress;
 use crate::query::{Limits, Query, Table, Tables};
 use args::{about, parse_args, takes, Args, Takes};
 pub use args::{parse_source, parse_types};
-use ending::{begin, end_after, unless_ending};
+use ending::{begin, within};
 use wcol_host::alloc_track;
 use wcol_host::file_at::storage_failed;
 use wcol_host::run_native::{Executor, Order};
 
-/// Run the query and write its answer to `out`, or as Parquet where `--output` says, then its
-/// time to stderr, on what it `takes` of the machine. `export` is told of an export's folder once
-/// it is there.
+/// Run the query and write its answer to `out`, or as Parquet where `--output` says, on what it
+/// `takes` of the machine: what to say of the time it took. `export` is told of an export's folder
+/// once it is there.
 fn answer(
     args: &Args,
     takes: &Takes,
     out: &mut impl Write,
     export: &Progress,
-) -> Result<(), Failed> {
+) -> Result<String, Failed> {
     let started = Instant::now();
     let table = |(name, files): (&String, &Vec<PathBuf>)| Table {
         name: name.clone(),
@@ -86,11 +86,8 @@ fn answer(
         0 => "one thread".to_string(),
         workers => format!("{workers} workers"),
     };
-    report(format_args!(
-        "{ms:.1} ms, {tasks} tasks on {on}{wrote}{}",
-        asked()
-    ));
-    Ok(())
+    let asked = asked();
+    Ok(format!("{ms:.1} ms, {tasks} tasks on {on}{wrote}{asked}"))
 }
 
 /// Open `tables`, and what then says how much was asked of servers for them, if anything.
@@ -138,15 +135,13 @@ fn exit_code(class: ErrorClass) -> u8 {
 /// error it writes to.
 pub fn run(args: impl Iterator<Item = impl Into<OsString>>) -> u8 {
     let args: Vec<OsString> = args.map(Into::into).collect();
-    let export = Progress::default();
     let ran = match about(&args) {
         Some(told) => say(&mut std::io::stdout().lock(), &told),
-        None => query(args, &export),
+        None => query(args),
     };
     let Err(failed) = ran else {
         return 0;
     };
-    unless_ending(&export);
     match failed {
         Failed::Why(why) => {
             report(&why);
@@ -190,20 +185,23 @@ fn report(what: impl Display) {
     let _ = writeln!(io::stderr(), "{what}");
 }
 
-/// Parse `args` and print the query's answer, or write its export, whose progress is `export`'s.
-fn query(args: Vec<OsString>, export: &Progress) -> Result<(), Failed> {
+/// Parse `args` and print the query's answer, or write its export, then say how long that took:
+/// what `--timeout` limits is the first alone.
+fn query(args: Vec<OsString>) -> Result<(), Failed> {
     // Arguments that do not parse are the user's to put right.
     let parsed = parse_args(args.into_iter());
     let args = parsed.map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
-    if let Some(limit) = args.timeout {
-        end_after(limit, export.clone())?;
-    }
-    let takes = takes(&args)?;
-    alloc_track::fit_pages(Some(takes.budget));
-    if args.output.is_some() {
-        alloc_track::free_at_once(takes.budget);
-    }
-    answer(&args, &takes, &mut std::io::stdout().lock(), export)
+    let export = Progress::default();
+    let time = within(args.timeout, &export, || {
+        let takes = takes(&args)?;
+        alloc_track::fit_pages(Some(takes.budget));
+        if args.output.is_some() {
+            alloc_track::free_at_once(takes.budget);
+        }
+        answer(&args, &takes, &mut io::stdout().lock(), &export)
+    })??;
+    report(time);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -238,7 +236,7 @@ mod tests {
         }
     }
 
-    fn retryable(why: &'static str) -> Result<(), Failed> {
+    fn retryable<T>(why: &'static str) -> Result<T, Failed> {
         Err(WcolError::new(ErrorClass::Retryable, why).into())
     }
 

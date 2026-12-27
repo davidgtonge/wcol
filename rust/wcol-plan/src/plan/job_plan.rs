@@ -31,11 +31,11 @@ use crate::plan::fingerprint_keys::{fingerprint_query, has_row_ids, top_counts};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::iceberg_table::IcebergTable;
 use crate::plan::job::{
-    parse_job, ExportTo, Host, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints,
-    TableLocation,
+    parse_job, ExportTo, Host, Job, JobRequest, ObjectLocation, PlannerHints, TableLocation,
 };
 use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
+use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{
     CrossSlot, FixedReducers, GroupBytes, PhysicalPlannerConfig, Sink, Tables, WcolPhysicalPlan,
     NATIVE_FETCH_DEPTH, NATIVE_READS_AHEAD,
@@ -51,7 +51,7 @@ use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, R
 use crate::plan::sql_parser::{result_types, ResultType};
 use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::MAX_SOURCES;
 
@@ -94,14 +94,13 @@ pub struct JsonGraph {
     pub group_bytes: GroupBytes,
 }
 
-/// Parquet objects under `prefix`, from the job's last graph: with no edges every task writes
+/// Parquet objects `to` where they go, from the job's last graph: with no edges every task writes
 /// one object, otherwise the root writes the only one. A late read's pick, a step, carries the
 /// export's output plan.
 pub struct ParquetGraph {
     pub exec: ExecutionPlan,
     pub columns: Vec<ResultColumn>,
-    pub bucket: String,
-    pub prefix: String,
+    pub to: OutputDestination,
     pub group_bytes: GroupBytes,
 }
 
@@ -113,12 +112,20 @@ pub fn job_sources(body: &str) -> WcolResult<(Job, Vec<ObjectLocation>)> {
     if needs_iceberg(&job.request) {
         return Err(crate::plan::iceberg_table::not_built());
     }
-    let locations = |source: &NamedObject| match &source.location {
-        TableLocation::Objects(objects) => objects.clone(),
-        TableLocation::Iceberg(_) => Vec::new(),
-    };
-    let sources = job.request.sources().iter().flat_map(locations).collect();
+    let mut sources = Vec::new();
+    for source in job.request.sources() {
+        match &source.location {
+            TableLocation::Objects(objects) => sources.extend_from_slice(objects),
+            TableLocation::Iceberg(_) => {}
+            TableLocation::Host { .. } => return Err(no_location(&source.table)),
+        }
+    }
     Ok((job, sources))
+}
+
+/// Why there is nowhere to say that `table` is, whose files the host holds: a bug of what asks.
+fn no_location(table: &str) -> WcolError {
+    format!("table {table} is of the host's own files, which have no location").into()
 }
 
 /// Whether `request` reads or appends to an Iceberg table.
@@ -131,8 +138,8 @@ fn needs_iceberg(request: &JobRequest) -> bool {
             ..
         }
     );
-    let reads = |source: &NamedObject| matches!(source.location, TableLocation::Iceberg(_));
-    appends || request.sources().iter().any(reads)
+    let mut locations = request.sources().iter().map(|source| &source.location);
+    appends || locations.any(|location| matches!(location, TableLocation::Iceberg(_)))
 }
 
 /// The graph of the job `host` asks for that runs after `steps`, what its step graphs
@@ -159,7 +166,8 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
     };
     let sources = job_tables(&host.job.request, &host.files, &host.iceberg)?;
     let mut tables = Vec::new();
-    for NamedObject { table, .. } in host.job.request.sources() {
+    for source in host.job.request.sources() {
+        let table = &source.table;
         let leaves = sources.table(table)?.files().leaves()?;
         let columns = leaves
             .iter()
@@ -482,7 +490,7 @@ fn one_table<'a>(query: &Query<'a>) -> WcolResult<&'a str> {
 
 /// `{"kind":..,"sources":[{"bucket":..,"key":..} | {"url":..} | {"iceberg":..}]}` for the host, in
 /// the tables' order: where a catalog names a table, its data files are the sources there.
-pub fn job_sources_json(request: &JobRequest) -> String {
+pub fn job_sources_json(request: &JobRequest) -> WcolResult<String> {
     let kind = match request {
         JobRequest::Json { .. } => "json",
         JobRequest::Parquet { .. } => "parquet",
@@ -494,16 +502,18 @@ pub fn job_sources_json(request: &JobRequest) -> String {
         }
         ObjectLocation::Url(url) => serde_json::json!({ "url": url }),
     };
-    let sources: Vec<serde_json::Value> = (request.sources().iter())
-        .flat_map(|source| match &source.location {
-            TableLocation::Objects(objects) => objects.iter().map(object).collect(),
-            TableLocation::Iceberg(name) => vec![serde_json::json!({ "iceberg": {
+    let mut sources = Vec::new();
+    for source in request.sources() {
+        match &source.location {
+            TableLocation::Objects(objects) => sources.extend(objects.iter().map(object)),
+            TableLocation::Iceberg(name) => sources.push(serde_json::json!({ "iceberg": {
                 "catalog": name.catalog,
                 "namespace": name.namespace,
                 "table": name.table,
-            } })],
-        })
-        .collect();
+            } })),
+            TableLocation::Host { .. } => return Err(no_location(&source.table)),
+        }
+    }
     let mut value = serde_json::json!({ "kind": kind, "sources": sources });
     if let JobRequest::CreateModel { name, options, .. } = request {
         value["modelName"] = serde_json::Value::from(name.clone());
@@ -528,7 +538,7 @@ pub fn job_sources_json(request: &JobRequest) -> String {
     if let Some(key) = request.idempotency_key() {
         value["idempotencyKey"] = serde_json::Value::from(key);
     }
-    value.to_string()
+    Ok(value.to_string())
 }
 
 /// A host planning request: the job, its files, and the host's planner overrides.

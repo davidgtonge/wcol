@@ -3,7 +3,7 @@
 #[cfg(feature = "csv")]
 use crate::plan::csv::CsvFile;
 use crate::plan::iceberg_table::IcebergTable;
-use crate::plan::job::{JobRequest, TableLocation};
+use crate::plan::job::{JobRequest, NamedObject, TableLocation};
 use crate::plan::refusal::bad_input;
 #[cfg(feature = "csv")]
 use crate::plan::refusal::refused;
@@ -45,18 +45,9 @@ pub(super) fn job_tables(
     };
     for source in request.sources() {
         let table = &source.table;
-        let read: Vec<_> = match &source.location {
-            TableLocation::Objects(objects) => {
-                let own = take(objects.len())?;
-                #[cfg(feature = "csv")]
-                if own.len() > 1 && own.iter().any(|file| matches!(file, TableFile::Csv(_))) {
-                    return Err(refused(format!(
-                        "table {table} has several files: a table of CSV has one"
-                    )));
-                }
-                (own.iter().map(|file| typed_file(file, &source.types)))
-                    .collect::<WcolResult<_>>()?
-            }
+        let read = match &source.location {
+            TableLocation::Objects(objects) => typed_files(source, take(objects.len())?)?,
+            TableLocation::Host { files } => typed_files(source, take(*files)?)?,
             TableLocation::Iceberg(_) => {
                 let iceberg = iceberg
                     .next()
@@ -75,6 +66,19 @@ pub(super) fn job_tables(
         return Err("more files or Iceberg tables than the job has".into());
     }
     Ok(sources)
+}
+
+/// `files`, all of `source`'s, with each column it types read as its type.
+fn typed_files(source: &NamedObject, files: &[TableFile]) -> WcolResult<Vec<TableFile>> {
+    #[cfg(feature = "csv")]
+    if files.len() > 1 && files.iter().any(|file| matches!(file, TableFile::Csv(_))) {
+        return Err(refused(format!(
+            "table {} has several files: a table of CSV has one",
+            source.table
+        )));
+    }
+    let typed = files.iter().map(|file| typed_file(file, &source.types));
+    typed.collect()
 }
 
 /// `file` with each column `types` names read as its type.

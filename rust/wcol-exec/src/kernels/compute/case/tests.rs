@@ -208,17 +208,12 @@ fn a_row_takes_the_first_branch_that_holds() {
     );
 }
 
-/// Text of dictionaries stays a dictionary, theirs back to back under the batch's scope,
-/// built once while they last and again when one changes.
+/// Text of dictionaries stays a dictionary, theirs back to back, built once while they last and again when one changes.
 #[test]
 fn text_of_dictionaries_stays_a_dictionary() {
-    let words = |scope, entries: &[&str]| DictionaryValues {
-        scope,
-        column: 2,
-        entries: DictEntries::byte_arrays(entries),
-    };
-    let (first, second) = (words(4, &["a", "bb", "c"]), words(5, &["x", "y", "z"]));
-    let batch = |dictionary: &DictionaryValues, f: &mut dyn FnMut(&WcolBatch<'_>)| {
+    let first = DictEntries::byte_arrays(&["a", "bb", "c"]);
+    let second = DictEntries::byte_arrays(&["x", "y", "z"]);
+    let batch = |dict_scope, dictionary: &DictEntries, f: &mut dyn FnMut(&WcolBatch<'_>)| {
         let columns = [
             WcolColumn::I64 {
                 column: 0,
@@ -234,7 +229,7 @@ fn text_of_dictionaries_stays_a_dictionary() {
         ];
         f(&WcolBatch {
             row_count: 4,
-            dict_scope: dictionary.scope,
+            dict_scope,
             columns: &columns,
         })
     };
@@ -249,48 +244,35 @@ fn text_of_dictionaries_stays_a_dictionary() {
     let mut computing = Computing::open(&exprs, &catalog(), |id| id < 3, limits(4)).unwrap();
     let joined = |column: &WcolColumn<'_>| match *column {
         WcolColumn::DictId { dictionary, .. } => {
-            let first = dictionary.as_entries().bytes(0).unwrap().as_ptr();
-            (dictionary.id(), first as usize, strings(column))
+            let entries = dictionary.as_entries();
+            let first = entries.bytes(0).unwrap().as_ptr();
+            (entries.len(), first as usize, strings(column))
         }
         ref other => panic!("{other:?}"),
     };
     let s = |text: &str| Some(text.to_string());
     let mut got = Vec::new();
-    batch(&first, &mut |batch| {
+    batch(4, &first, &mut |batch| {
         got.push(filled(&mut computing, batch, None, 3, joined).unwrap());
         got.push(filled(&mut computing, batch, None, 3, joined).unwrap());
     });
-    batch(&second, &mut |batch| {
+    batch(5, &second, &mut |batch| {
         got.push(filled(&mut computing, batch, None, 3, joined).unwrap());
     });
-    let [(id, at, rows)] = &got[0][..] else {
+    let [(entries, at, rows)] = &got[0][..] else {
         panic!()
     };
     assert_eq!(
-        (*id, &rows[..]),
-        (
-            DictionaryId {
-                scope: 4,
-                column: 6,
-                entries: 4
-            },
-            &[s("c"), s("none"), None, s("bb")][..]
-        )
+        (*entries, &rows[..]),
+        (4, &[s("c"), s("none"), None, s("bb")][..])
     );
     assert_eq!(got[1][0].1, *at, "kept while its dictionaries last");
-    let [(id, _, rows)] = &got[2][..] else {
+    let [(entries, _, rows)] = &got[2][..] else {
         panic!()
     };
     assert_eq!(
-        (*id, &rows[..]),
-        (
-            DictionaryId {
-                scope: 5,
-                column: 6,
-                entries: 4
-            },
-            &[s("z"), s("none"), None, s("y")][..]
-        )
+        (*entries, &rows[..]),
+        (4, &[s("z"), s("none"), None, s("y")][..])
     );
 }
 
@@ -299,11 +281,7 @@ fn text_of_dictionaries_stays_a_dictionary() {
 #[test]
 fn text_of_plain_rows_takes_its_bound() {
     const BYTES: &[u8] = b"http://a.com/xhttps://b.org/y";
-    let long = DictionaryValues {
-        scope: 0,
-        column: 1,
-        entries: DictEntries::byte_arrays(&["0123456789".repeat(4)]),
-    };
+    let long = DictEntries::byte_arrays(&["0123456789".repeat(4)]);
     let columns = [
         WcolColumn::I64 {
             column: 0,
@@ -350,7 +328,7 @@ fn text_of_plain_rows_takes_its_bound() {
         panic!("text")
     };
     assert_eq!(text.bytes.capacity(), BYTES.len() + 1);
-    let held = Computing::bytes_for(&exprs, limits);
+    let held = Computing::bytes_for(&exprs, &catalog(), limits);
     assert!(held >= BYTES.len() + 3 + 4 * 4 + 3, "{held}");
     // Forty bytes a row of the dictionary: one row within the bound of its 29 and the plain
     // column's 29, two past it.
@@ -419,23 +397,11 @@ fn cases_match_a_row_by_row_reference() {
         let ids: Vec<u32> = draw(WORDS.len() as u64).iter().map(|&v| v as u32).collect();
         let nulls: Vec<u8> = draw(5).iter().map(|&v| u8::from(v != 0)).collect();
         let selected: Vec<bool> = draw(3).iter().map(|&v| v != 0).collect();
-        let words = DictionaryValues {
-            scope: 1,
-            column: 2,
-            entries: DictEntries::byte_arrays(&WORDS),
-        };
-        let int_entries = DictionaryValues {
-            scope: 1,
-            column: 1,
-            entries: DictEntries::int64(&numbers),
-        };
+        let words = DictEntries::byte_arrays(&WORDS);
+        let int_entries = DictEntries::int64(&numbers);
         let halves: Vec<f64> = numbers.iter().map(|&v| v as f64 / 2.0).collect();
         let narrow: Vec<f32> = halves.iter().map(|&v| v as f32).collect();
-        let float_entries = DictionaryValues {
-            scope: 1,
-            column: 3,
-            entries: DictEntries::double(&halves),
-        };
+        let float_entries = DictEntries::double(&halves);
         let row_ids: Vec<u32> = (0..rows as u32).collect();
         let (mut offsets, mut bytes) = (vec![0u32], Vec::new());
         for &id in &ids {
@@ -604,14 +570,13 @@ fn dictionaries_past_4_gib_together_are_refused() {
     };
     // Each says it ends at 2 GiB: their length is checked before a byte of them is read.
     let ends = [1 << 31];
-    let lent = |_| {
-        Some(DictRef::Lent {
-            scope: 0,
-            column: 0,
-            entries: Entries::Bytes(&ends, &[]),
-        })
+    let id = |column| DictionaryId {
+        scope: 0,
+        column,
+        entries: 1,
     };
-    let refused = text.join(1, 0, 2, lent).unwrap_err();
+    let lent = |at| Some((id(at as u32), Entries::Bytes(&ends, &[])));
+    let refused = text.join(2, lent).unwrap_err();
     assert_eq!(refused.class(), wcol_data::error::ErrorClass::Refused);
     assert_eq!(refused.as_str(), "a CASE's dictionary past 4 GiB");
 }

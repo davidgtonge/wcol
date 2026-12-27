@@ -177,7 +177,7 @@ fn cast_statistics(
             (distinct, range.filter(fits))
         }
         CastTo::Int64 | CastTo::TryInt64 => (distinct, range),
-        CastTo::Float => (distinct, None),
+        CastTo::Float | CastTo::TryFloat => (distinct, None),
         CastTo::Date(unit) => {
             let day = |value: i64| value.div_euclid(Ticks::Of(unit).per_day());
             let range = range.map(|(min, max)| (day(min), day(max)));

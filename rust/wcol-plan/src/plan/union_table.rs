@@ -4,7 +4,7 @@
 
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::refusal::{bad_input, refused};
-use crate::plan::sql_parser::{Expr, Ident, Query};
+use crate::plan::sql_parser::{Expr, Query};
 use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
@@ -85,35 +85,36 @@ pub(crate) fn cast_floats(
         ));
     }
     for (item, _) in (query.select.iter_mut().zip(casts)).filter(|(_, cast)| *cast) {
-        let expr = Box::new(std::mem::replace(&mut item.expr, Expr::Null));
-        item.expr = Expr::Cast {
-            expr,
-            to: Ident("DOUBLE"),
-        };
+        item.expr = Expr::cast(std::mem::replace(&mut item.expr, Expr::Null), "double");
     }
     Ok(())
 }
 
 /// The columns of the Parquet files `exec`'s tasks write, a list for each task that writes one.
 pub(crate) fn written_columns(exec: &mut ExecutionPlan) -> Vec<&mut Vec<ExportColumn>> {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
+    let ExecutionPlan::Graph(graph) = exec else {
         return Vec::new();
     };
-    let written = tasks.iter_mut().filter_map(|task| match &mut task.program {
-        TaskProgram::Scan(ScanProgram { output, .. })
-        | TaskProgram::Join(JoinProgram { output, .. }) => match output {
-            ScanOutput::Rows(Rows {
-                send: RowSend::Parquet { columns, .. },
-                ..
-            }) => Some(columns),
-            _ => None,
-        },
-        TaskProgram::Finaliser(program) => program.steps.iter_mut().find_map(|step| match step {
-            CoordinatorStep::Parquet { columns, .. } => Some(columns),
-            _ => None,
-        }),
-        TaskProgram::Reducer(_) => None,
-    });
+    let written = graph
+        .tasks
+        .iter_mut()
+        .filter_map(|task| match &mut task.program {
+            TaskProgram::Scan(ScanProgram { output, .. })
+            | TaskProgram::Join(JoinProgram { output, .. }) => match output {
+                ScanOutput::Rows(Rows {
+                    send: RowSend::Parquet { columns, .. },
+                    ..
+                }) => Some(columns),
+                _ => None,
+            },
+            TaskProgram::Finaliser(program) => {
+                program.steps.iter_mut().find_map(|step| match step {
+                    CoordinatorStep::Parquet { columns, .. } => Some(columns),
+                    _ => None,
+                })
+            }
+            TaskProgram::Reducer(_) => None,
+        });
     written.collect()
 }
 

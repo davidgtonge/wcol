@@ -3,9 +3,10 @@
 use std::thread;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 
 use crate::client::host;
 use crate::s3::Config;
@@ -42,23 +43,58 @@ impl Api {
         })
     }
 
-    /// `action`'s answer to `request`, asked again where the service is busy or not heard.
-    pub fn ask(&self, action: &str, request: &Value) -> WcolResult<Value> {
+    /// `action`'s answer to `request`, asked again `until` then where the service is busy or
+    /// not heard.
+    pub fn ask(&self, action: &str, request: &Value, until: &Until) -> WcolResult<Value> {
+        let (status, answer) = self.repeated(action, request, until)?;
+        if status == 200 {
+            return Ok(answer);
+        }
+        let class = match is_passing(status, &answer) {
+            true => ErrorClass::Retryable,
+            false => ErrorClass::BadInput,
+        };
+        let kind = answer["__type"].as_str().unwrap_or_default();
+        let why = message(&answer).unwrap_or_default();
+        Err(WcolError::new(
+            class,
+            format!("{action}: {status} {kind}: {why}"),
+        ))
+    }
+
+    /// `action`'s answer to `request`, and its status, asked again as [`Self::ask`] does. One that
+    /// starts something needs a token, by which it starts no more than one.
+    pub fn repeated(
+        &self,
+        action: &str,
+        request: &Value,
+        until: &Until,
+    ) -> WcolResult<(u16, Value)> {
         let mut pause = RETRY;
         for _ in 1..ATTEMPTS {
-            match self.attempt(action, request) {
-                Err(why) if why.class() == ErrorClass::Retryable => {}
-                answered => return answered,
+            match self.send(action, request) {
+                Ok((status, answer)) if until.is_over() || !is_passing(status, &answer) => {
+                    return Ok((status, answer))
+                }
+                Err(why) if why.class() != ErrorClass::Retryable || until.is_over() => {
+                    return Err(why)
+                }
+                _ => {}
             }
             thread::sleep(pause);
             pause *= 2;
         }
-        self.attempt(action, request)
+        self.send(action, request)
     }
 
-    /// The status of `action`'s answer to `request` and the answer, an error's too. It is asked
-    /// once.
-    pub fn send(&self, action: &str, request: &Value) -> WcolResult<(u16, Value)> {
+    /// `action`'s answer to a client's own `request`, and its status, an error's too. It is asked
+    /// once, as a client asks again itself.
+    pub fn forward(&self, action: &str, request: &Value) -> (u16, Value) {
+        self.send(action, request)
+            .unwrap_or_else(|why| unheard(&why))
+    }
+
+    fn send(&self, action: &str, request: &Value) -> WcolResult<(u16, Value)> {
         let failed =
             |why: String| WcolError::new(ErrorClass::Retryable, format!("{action}: {why}"));
         let request = request.to_string();
@@ -79,27 +115,24 @@ impl Api {
             Err(why) => Err(failed(why.to_string())),
         }
     }
+}
 
-    fn attempt(&self, action: &str, request: &Value) -> WcolResult<Value> {
-        let failed = |class, why: String| WcolError::new(class, format!("{action}: {why}"));
-        let (status, answer) = self.send(action, request)?;
-        if status == 200 {
-            return Ok(answer);
-        }
-        let kind = answer["__type"].as_str().unwrap_or_default();
-        // `namespace#TooManyRequestsException`, of status 400 as a wrong query's is.
-        let busy =
-            kind.ends_with("TooManyRequestsException") || kind.ends_with("ThrottlingException");
-        let class = match status >= 500 || busy {
-            true => ErrorClass::Retryable,
-            false => ErrorClass::BadInput,
-        };
-        let message = ["Message", "message"]
-            .iter()
-            .find_map(|key| answer[key].as_str());
-        Err(failed(
-            class,
-            format!("{status} {kind}: {}", message.unwrap_or_default()),
-        ))
-    }
+/// What a client is told of an answer that did not come, for `why`.
+pub fn unheard(why: &WcolError) -> (u16, Value) {
+    let why = json!({ "__type": "InternalServerException", "Message": why.as_str() });
+    (500, why)
+}
+
+/// What `answer`, a refusal, says for people.
+pub fn message(answer: &Value) -> Option<&str> {
+    (["Message", "message"].iter()).find_map(|key| answer[key].as_str())
+}
+
+/// Whether the same request may succeed later, where the answer was this.
+fn is_passing(status: u16, answer: &Value) -> bool {
+    let kind = answer["__type"].as_str().unwrap_or_default();
+    // `namespace#TooManyRequestsException`, of status 400 as a wrong query's is.
+    status >= 500
+        || kind.ends_with("TooManyRequestsException")
+        || kind.ends_with("ThrottlingException")
 }

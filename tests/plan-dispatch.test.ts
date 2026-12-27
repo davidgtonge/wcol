@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import { runJob, type QueryPlan } from "../src/runtime/coordinator/job-flow.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
 import { planJob, readParquetFooter, type JobPlanRequest, type ReadAt } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { resultColumnNames } from "../src/runtime/execution-graph.ts";
 import { claimingReadAt } from "../src/runtime/host/claim-read.ts";
 import { runStreamPool } from "../src/runtime/host/run-stream-pool.ts";
 import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
@@ -163,6 +164,40 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
       }
     } finally {
       reader.close();
+    }
+  });
+});
+
+describe("a job plan's wire", () => {
+  const options = "model_type='kmeans', num_clusters=2, max_iterations=7, seed=5, tolerance=0.25";
+  const requests = {
+    json: { sql: "SELECT d, p FROM t", output: { format: "json" } },
+    parquet: { sql: "SELECT d, p FROM t", output: { format: "parquet", bucket: "output", prefix: "out/" } },
+    model: { sql: `CREATE MODEL m OPTIONS (${options}) AS SELECT d, p FROM t` },
+  };
+
+  it("is read to its end for each kind of job, and is a bug cut short anywhere", async () => {
+    const wasm = await instantiateCoordinatorWasm();
+    const file = new Uint8Array(fs.readFileSync(path.join(root, "tests/fixtures/duckdb_nulls.parquet")));
+    const footer = await readParquetFooter((offset, length) => file.slice(offset, offset + length), file.byteLength);
+    let written = 0;
+    /** The coordinator's Wasm, whose plan's last `cut` bytes are lost. */
+    const planner = (cut: number): WcolStreamWasm => ({
+      ...wasm,
+      wcol_plan_job: (ptr: number, length: number) => (written = wasm.wcol_plan_job?.(ptr, length) ?? 0) - cut,
+    });
+    for (const [kind, request] of Object.entries(requests)) {
+      const body = JSON.stringify({ sources: { t: { key: "http://example.invalid/t.parquet" } }, ...request });
+      const plan = (cut: number) => planJob(planner(cut), { body, footers: [{ fileSize: file.byteLength, footer }], maxNodes: 1 });
+      const planned = plan(0);
+      assert.equal(planned.kind, kind);
+      if (planned.kind === "parquet") assert.deepEqual([planned.bucket, planned.prefix], ["output", "out/"]);
+      if (planned.kind === "model") {
+        assert.deepEqual([planned.name, planned.options], ["m", { numClusters: 2, maxIterations: 7, seed: 5, tolerance: 0.25 }]);
+        assert.deepEqual(resultColumnNames(planned.graph.resultColumns), ["d", "p"]);
+      }
+      const whole = written;
+      for (let cut = 1; cut < whole; cut++) assert.throws(() => plan(cut), { errorClass: "bug" }, `${kind} cut by ${cut} of ${whole} bytes`);
     }
   });
 });

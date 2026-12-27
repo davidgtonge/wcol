@@ -1,19 +1,14 @@
 //! The probe side of the join task: a probe batch's rows paired with the build rows of an equal
 //! key, a batch of pairs at a time, sifted and offered to the output.
 
-use std::mem;
-use std::ops::Range;
-
 use wcol_data::error::WcolResult;
-use wcol_data::mask::{is_set, words_for};
-use wcol_data::{emptied_views, OwnedWcolBatch, WcolBatch};
+use wcol_data::OwnedWcolBatch;
 
-use super::{JoinTask, Joined, Probing, Stage};
-use crate::kernels::filter::BatchFilter;
+use super::sending::Sift;
+use super::{JoinTask, Probing, Stage};
 use crate::tasks::join::program::{JoinKind, KeyPair};
 use crate::tasks::join::table::{fitting, BuildTable, Keys};
 use crate::tasks::output::combine::RowHashes;
-use crate::tasks::output::with_computed;
 
 /// A probe batch being joined: each row's key and hash, which rows a pair has matched, and
 /// where the join of it stands.
@@ -50,7 +45,7 @@ enum Phase {
 struct Pairs {
     probe: Vec<usize>,
     build: Vec<usize>,
-    /// Whether they are pairs of equal keys, for `sift`, not rows of no match.
+    /// Whether they are pairs of equal keys, to [`Sift`], not rows of no match.
     equal: bool,
 }
 
@@ -156,9 +151,17 @@ impl JoinTask {
     /// or ANTI join's probe rows of no match, each with the NULL row. The probe is done once both
     /// are.
     pub(super) fn join_next(&mut self) -> WcolResult<()> {
-        let Stage::Probing(probing) = &mut self.stage else {
+        let Self {
+            kind,
+            batch_rows,
+            stage: Stage::Probing(probing),
+            sending,
+            ..
+        } = self
+        else {
             return Err("a probe with no table".into());
         };
+        let (kind, batch_rows) = (*kind, *batch_rows);
         let Probing {
             table,
             probe: joining,
@@ -168,19 +171,17 @@ impl JoinTask {
             return Err("a probe with no table".into());
         };
         if probe.joined == probe.pairs.probe.len() {
-            let exact = self.residual.is_none();
+            let exact = sending.residual.is_none();
             let (pairs, phase) = match probe.phase {
-                Phase::Pairs { row, at } => {
-                    probe.pairs(table, self.kind, exact, (row, at), self.batch_rows)
-                }
-                Phase::Unmatched { row } => probe.unmatched(row, table.null_row(), self.batch_rows),
+                Phase::Pairs { row, at } => probe.pairs(table, kind, exact, (row, at), batch_rows),
+                Phase::Unmatched { row } => probe.unmatched(row, table.null_row(), batch_rows),
                 Phase::Done => {
                     *joining = None;
                     return Ok(());
                 }
             };
             (probe.pairs, probe.joined, probe.phase) = (pairs, 0, phase);
-            if probe.pairs.equal && self.kind == JoinKind::Anti && exact {
+            if probe.pairs.equal && kind == JoinKind::Anti && exact {
                 // Nothing of a pair is sent: that it exists is all.
                 for &row in &probe.pairs.probe {
                     probe.matched[row] = true;
@@ -204,8 +205,12 @@ impl JoinTask {
         build.refill_from(&build_rows, &next[1][..fits])?;
         rows.append_columns(build)?;
         probe.joined += fits;
-        let to_sift = probe.pairs.equal.then_some(from..from + fits);
-        self.offer(rows, to_sift)
+        let sift = probe.pairs.equal.then_some(Sift {
+            kind,
+            pairs: next.map(|rows| &rows[..fits]),
+            matched: [&mut probe.matched, &mut table.matched],
+        });
+        sending.offer(rows, sift)
     }
 
     /// Every probe row is joined: a FULL join's next build rows of no match, their probe columns
@@ -229,96 +234,6 @@ impl JoinTask {
         let mut build = OwnedWcolBatch::empty();
         build.refill_from(&probing.table.rows().view_with(&mut views), &unmatched)?;
         rows.append_columns(build)?;
-        self.offer(rows, None)
+        self.sending.offer(rows, None)
     }
-
-    /// Joined `rows` to the output: those `sift` keeps of them, the probe's pairs `to_sift`, or
-    /// all of them without, then those the filter keeps.
-    fn offer(&mut self, rows: OwnedWcolBatch, to_sift: Option<Range<usize>>) -> WcolResult<()> {
-        let Self {
-            kind,
-            joined,
-            stage,
-            computing,
-            residual,
-            filter,
-            output,
-            views: room,
-            ..
-        } = self;
-        let Joined { rows, kept } = joined.insert(Joined { rows, kept: None });
-        let mut views = emptied_views(mem::take(room));
-        let view = rows.view_with(&mut views);
-        let filled = match computing.as_mut() {
-            Some(computing) => computing.fill(&view, None),
-            None => Ok(()),
-        };
-        let offered = filled.and_then(|()| {
-            with_computed(&view, computing, |view| {
-                let probing = match (to_sift, stage) {
-                    (Some(pairs), Stage::Probing(probing)) => Some((pairs, &mut **probing)),
-                    _ => None,
-                };
-                if let Some((
-                    pairs,
-                    Probing {
-                        table,
-                        probe: Some(probe),
-                        ..
-                    },
-                )) = probing
-                {
-                    let pairs = [&probe.pairs.probe[pairs.clone()], &probe.pairs.build[pairs]];
-                    let matched = [&mut probe.matched[..], &mut table.matched[..]];
-                    *kept = sift(*kind, pairs, residual.as_mut(), matched, view)?;
-                }
-                match filter {
-                    None => output.take(view, kept.as_deref()),
-                    Some(filter) => {
-                        let selected = filter.select(view, kept.as_deref())?;
-                        output.take(view, Some(selected))
-                    }
-                }
-            })
-        });
-        *room = emptied_views(views);
-        offered
-    }
-}
-
-/// Which of `view`'s rows, each the pair of a `probe` and a `build` row, a join of `kind` keeps
-/// (mask words; all without): of those the residual passes, every one (INNER, LEFT, FULL), each
-/// probe row's first (SEMI) or none (ANTI). Both rows of a pair it passes are `matched`, the
-/// probe batch's and the table's.
-fn sift(
-    kind: JoinKind,
-    [probe, build]: [&[usize]; 2],
-    residual: Option<&mut BatchFilter>,
-    [matched, build_matched]: [&mut [bool]; 2],
-    view: &WcolBatch<'_>,
-) -> WcolResult<Option<Vec<u32>>> {
-    if kind == JoinKind::Inner && residual.is_none() {
-        return Ok(None);
-    }
-    let passed = match residual {
-        Some(residual) => Some(residual.select(view, None)?),
-        None => None,
-    };
-    let mut kept = vec![0u32; words_for(probe.len())];
-    for (pair, (&row, &build)) in probe.iter().zip(build).enumerate() {
-        if passed.is_some_and(|passed| !is_set(passed, pair)) {
-            continue;
-        }
-        let keep = match kind {
-            JoinKind::Inner | JoinKind::Left | JoinKind::Full => true,
-            JoinKind::Semi => !matched[row],
-            JoinKind::Anti => false,
-        };
-        matched[row] = true;
-        build_matched[build] = true;
-        if keep {
-            kept[pair / 32] |= 1 << (pair % 32);
-        }
-    }
-    Ok(Some(kept))
 }

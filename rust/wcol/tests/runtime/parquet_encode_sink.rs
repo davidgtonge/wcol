@@ -8,8 +8,8 @@ use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::DeltaByteParts;
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
-use wcol_data::OwnedWcolBatch;
 use wcol_data::SelectionMask;
+use wcol_data::{OwnedColumn, OwnedWcolBatch};
 use wcol_parquet::{plan_footer, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> WcolResult<Vec<u8>> {
@@ -116,10 +116,12 @@ fn int64(name: &str, optional: bool) -> Vec<ParquetSinkColumn> {
 }
 
 fn batch_i64(values: &[i64]) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, values.to_vec(), vec![1; values.len()]);
-    batch.set_row_count(values.len()).unwrap();
-    batch
+    OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(
+        0,
+        values.to_vec(),
+        vec![1; values.len()],
+    )])
+    .unwrap()
 }
 
 #[test]
@@ -133,9 +135,7 @@ fn parquet_encode_sum_roundtrip() {
         },
     )
     .unwrap();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![20], vec![1]);
-    batch.set_row_count(1).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![20], vec![1])]).unwrap();
     let file = encode_file(&mut enc, vec![batch]).unwrap();
     assert_eq!(sum_i64_values(&file), 20);
 }
@@ -222,9 +222,9 @@ fn parquet_encode_multiple_row_groups() {
 fn parquet_encode_writes_chunk_min_max() {
     let values: Vec<i64> = (0..25).map(|i| 40 - i * 3).collect();
     let present: Vec<u8> = (0..25).map(|i| u8::from(i % 4 != 0)).collect();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, values.clone(), present.clone());
-    batch.set_row_count(values.len()).unwrap();
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, values.clone(), present.clone())])
+            .unwrap();
     let mut enc = ParquetEncode::open_typed(
         int64("v", true),
         ParquetEncodeConfig {
@@ -287,11 +287,15 @@ fn a_wide_files_footer_passes_one_mebibyte() {
         ..ParquetEncodeConfig::default()
     };
     let mut encode = ParquetEncode::open_typed(columns, config).unwrap();
-    let mut batch = OwnedWcolBatch::empty();
+    let mut columns = Vec::new();
     for column in 0..COLUMNS {
-        batch.push_i64_column(column as u32, (0..ROWS as i64).collect(), vec![1; ROWS]);
+        columns.push(OwnedColumn::i64(
+            column as u32,
+            (0..ROWS as i64).collect(),
+            vec![1; ROWS],
+        ));
     }
-    batch.set_row_count(ROWS).unwrap();
+    let batch = OwnedWcolBatch::of_columns(columns).unwrap();
     encode.push_rows(&batch).unwrap();
     encode.finish_file().unwrap();
     let mut file = Vec::new();

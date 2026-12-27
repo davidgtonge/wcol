@@ -97,6 +97,16 @@ export function createMemoryR2SpillBucket(): MemoryR2SpillBucket {
         text: async () => new TextDecoder().decode(slice),
       };
     },
+    async head(key) {
+      const whole = objects.get(key);
+      return whole ? { size: whole.byteLength, arrayBuffer: async () => new ArrayBuffer(0), text: async () => "" } : null;
+    },
+    async list({ prefix = "" }) {
+      return { objects: [...objects.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })), truncated: false };
+    },
+    async delete(keys) {
+      for (const key of [keys].flat()) objects.delete(key);
+    },
     async createMultipartUpload(key) {
       const uploadId = `mem-upload-${uploads.size + 1}`;
       uploads.set(uploadId, { key, parts: new Map() });

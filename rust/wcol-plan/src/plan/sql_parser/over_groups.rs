@@ -11,12 +11,13 @@
 use super::constants::constant;
 use super::inline::{grouped, has_window};
 use super::lower::same_name;
-use super::plan::{cast_to, output_name};
-use super::quantiles::{is_between, BETWEEN, HIGH};
+use super::plan::output_name;
+use super::quantiles::is_between;
 use super::split::{is_alias, nest};
 use super::walk::{children, children_mut, nested_mut, visit_mut};
-use super::{BinOp, Expr, Ident, Names, OrderItem, Query, SelectItem, Source, Written};
-use wcol_exec::program::compute::CastTo;
+use super::{
+    BinOp, CastKind, Expr, Function, Ident, Names, OrderItem, Query, SelectItem, Source, Written,
+};
 
 /// `query`, and each query nested in it, with its groups [`apart`] where they must be.
 pub(super) fn expressions_apart<'a>(query: &mut Written<'a>, names: &'a Names) {
@@ -141,10 +142,9 @@ impl<'q, 'a> Groups<'q, 'a> {
                 | Expr::Or(..)
                 | Expr::Not(_)
                 | Expr::Between { .. } => parts(expr),
-                Expr::Cast { to, .. } => cast_to(*to) == Some(CastTo::Float) && parts(expr),
-                Expr::Call { name, .. } => {
-                    let finalised = ["round", "nullif", "coalesce", BETWEEN, HIGH];
-                    finalised.iter().any(|f| name.0.eq_ignore_ascii_case(f)) && parts(expr)
+                Expr::Cast { to, .. } => to.kind == CastKind::Double && parts(expr),
+                Expr::Call { function, .. } => {
+                    function.is_some_and(Function::finalised) && parts(expr)
                 }
                 _ => false,
             }
@@ -225,7 +225,7 @@ impl<'q, 'a> Groups<'q, 'a> {
             self.hidden(name, expr) || names.any(|other| same_name(other, name))
         };
         if item.name().is_none_or(taken) {
-            item.alias = Some(self.names.add(format!("#k{}", self.inner.len())));
+            item.alias = Some(self.names.made_up(format!("#k{}", self.inner.len())));
         }
         self.inner.push(item);
         self.inner.last()?.name()

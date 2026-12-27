@@ -17,6 +17,7 @@ mod constants;
 mod cut;
 mod exists;
 mod fold;
+mod functions;
 mod fuse;
 mod grouping_sets;
 mod inline;
@@ -49,9 +50,11 @@ use std::borrow::Cow;
 
 pub use ast::*;
 pub use beside::{excluded, set_joined};
+pub use functions::Function;
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
+pub(crate) use nest_join::UNEQUATED;
 use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
@@ -119,7 +122,9 @@ pub fn parse_query(input: &str) -> PResult<Written<'_>> {
 /// The names `sql` reads rows by: its tables', and those its WITH gives its own queries.
 #[cfg(feature = "iceberg")]
 pub fn names_read(sql: &str) -> PResult<Vec<Ident<'_>>> {
-    Ok(walk::sources_named(&mut parse_query(sql)?))
+    let mut names = Vec::new();
+    unnest::names_read(&mut parse_query(sql)?, &mut names);
+    Ok(names)
 }
 
 /// `sql` with each table named alone that it names `within` a catalog and database, or the last of
@@ -153,9 +158,26 @@ pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> PResult<Cow<'a, str>> 
     Ok(alone)
 }
 
+/// Refuses `sql`, which parses, where it writes a name that only the rewrites make up
+/// ([`is_made_up`]): it would read what they hold under it. Only a name in quotes can be one.
+pub fn check_names(sql: &str) -> PResult<()> {
+    let mut lexer = Lexer::new(sql);
+    loop {
+        let token = lexer.next()?;
+        match token.kind {
+            TokKind::Eof => return Ok(()),
+            TokKind::Quoted if is_made_up(token.lex) => {
+                let what = "a name such as \"#k0\", which WCOL gives a column of its own";
+                return Err(ParseError::unsupported(what, token.start));
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {
     let mut parser = Parser::new(input)?;
-    if parser.cur.kind == TokKind::Ident && parser.cur.lex.eq_ignore_ascii_case("CREATE") {
+    if parser.cur.is("CREATE") {
         parser.parse_create_model()
     } else {
         parser

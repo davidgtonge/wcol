@@ -6,6 +6,7 @@ use std::sync::Arc;
 use wcol::remote::{open_parquet, Ranges};
 use wcol_cache::Kept;
 use wcol_data::error::WcolResult;
+use wcol_data::stop::Until;
 use wcol_parquet::Plan;
 use wcol_remote::concurrent;
 use wcol_remote::s3::{Config, Object, S3};
@@ -31,12 +32,17 @@ impl Default for Footers {
 }
 
 impl Footers {
-    /// The files of each of `tables`, whose objects are in `s3`.
-    pub fn of(&self, s3: &Arc<S3>, tables: &[Vec<Object>]) -> WcolResult<Vec<Vec<Arc<DataFile>>>> {
+    /// The files of each of `tables`, whose objects are in `s3`, waited for `until` then.
+    pub fn of(
+        &self,
+        s3: &Arc<S3>,
+        tables: &[Vec<Object>],
+        until: &Until,
+    ) -> WcolResult<Vec<Vec<Arc<DataFile>>>> {
         let objects: Vec<&Object> = tables.iter().flatten().collect();
         let files = concurrent::map(&objects, REQUESTS, |object| {
             self.0.get(object.to_string(), || {
-                let (file, plan) = open_parquet(s3, Object::clone(object))?;
+                let (file, plan) = open_parquet(s3, Object::clone(object), until)?;
                 let bytes = plan_bytes(&plan);
                 let plan = Arc::new(plan);
                 Ok((bytes, Arc::new(DataFile { file, plan })))

@@ -18,14 +18,35 @@ fn text(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(value.as_bytes());
 }
 
-/// A table that is not partitioned.
+/// A table whose spec 0 is not partitioned, and whose spec 1 is, by the values of column 7.
 fn table() -> Table {
-    Table {
-        schema: json!({"fields": []}),
-        columns: Vec::new(),
-        manifest_list: None,
-        specs: Vec::new(),
-    }
+    let by_value = json!({"source-id": 7, "field-id": 1000, "transform": "identity"});
+    let metadata = json!({
+        "format-version": 2,
+        "schema": {"fields": []},
+        "partition-specs": [{"spec-id": 0, "fields": []}, {"spec-id": 1, "fields": [by_value]}],
+    });
+    Table::parse(metadata.to_string().as_bytes(), &mut { Room::WHOLE }).unwrap()
+}
+
+fn field(id: i32, of: serde_json::Value) -> serde_json::Value {
+    json!({"name": "f", "field-id": id, "type": of})
+}
+
+/// An Avro file of `count` records of `fields`, which are `block`.
+fn avro(fields: serde_json::Value, count: usize, block: &[u8]) -> Vec<u8> {
+    let schema = json!({"type": "record", "name": "r", "fields": fields});
+    let mut out = b"Obj\x01".to_vec();
+    long(&mut out, 1);
+    text(&mut out, "avro.schema");
+    text(&mut out, &schema.to_string());
+    long(&mut out, 0);
+    out.extend_from_slice(&[7; 16]);
+    long(&mut out, count as i64);
+    long(&mut out, block.len() as i64);
+    out.extend_from_slice(block);
+    out.extend_from_slice(&[7; 16]);
+    out
 }
 
 /// A manifest entry's file; `None`s are null.
@@ -76,54 +97,52 @@ fn entry(out: &mut Vec<u8>, file: File) {
 }
 
 fn manifest_of(files: &[File]) -> Vec<u8> {
-    let field = |id: i32, of: serde_json::Value| json!({"name": "f", "field-id": id, "type": of});
     let sizes = json!({"type": "array", "logicalType": "map", "items": {
         "type": "record", "name": "k", "fields": [field(117, json!("int")), field(118, json!("long"))],
     }});
-    let schema = json!({"type": "record", "name": "manifest_entry", "fields": [
+    let fields = json!([
         field(entry::STATUS, json!("int")),
         field(entry::SEQUENCE_NUMBER, json!(["null", "long"])),
-        field(entry::DATA_FILE, json!({"type": "record", "name": "r2", "fields": [
-            field(entry::CONTENT, json!("int")),
-            field(entry::PATH, json!("string")),
-            field(entry::FORMAT, json!("string")),
-            field(108, sizes),
-            field(entry::RECORDS, json!("long")),
-            field(entry::LENGTH, json!("long")),
-            field(entry::KEY_METADATA, json!(["null", "bytes"])),
-            field(entry::REFERENCED_FILE, json!(["null", "string"])),
-            field(entry::VECTOR_OFFSET, json!("long")),
-            field(entry::VECTOR_LENGTH, json!("long")),
-        ]})),
-    ]});
-    let mut out = b"Obj\x01".to_vec();
-    long(&mut out, 1);
-    text(&mut out, "avro.schema");
-    text(&mut out, &schema.to_string());
-    long(&mut out, 0);
-    out.extend_from_slice(&[7; 16]);
+        field(
+            entry::DATA_FILE,
+            json!({"type": "record", "name": "r2", "fields": [
+                field(entry::CONTENT, json!("int")),
+                field(entry::PATH, json!("string")),
+                field(entry::FORMAT, json!("string")),
+                field(108, sizes),
+                field(entry::RECORDS, json!("long")),
+                field(entry::LENGTH, json!("long")),
+                field(entry::KEY_METADATA, json!(["null", "bytes"])),
+                field(entry::REFERENCED_FILE, json!(["null", "string"])),
+                field(entry::VECTOR_OFFSET, json!("long")),
+                field(entry::VECTOR_LENGTH, json!("long")),
+            ]})
+        ),
+    ]);
     let mut block = Vec::new();
     files.iter().for_each(|&file| entry(&mut block, file));
-    long(&mut out, files.len() as i64);
-    long(&mut out, block.len() as i64);
-    out.extend_from_slice(&block);
-    out.extend_from_slice(&[7; 16]);
-    out
+    avro(fields, files.len(), &block)
 }
 
-fn read(deletes: bool, files: &[File]) -> Result<TableFiles, Error> {
-    let manifest = Manifest {
+/// The manifest of `content`, of files of spec `spec`, whose bytes are `bytes`.
+fn manifest(content: Content, spec: i64, bytes: &[u8]) -> Manifest {
+    Manifest {
         path: String::new(),
-        length: 0,
-        sequence_number: 9,
-        deletes,
-        spec: 0,
+        length: bytes.len() as u64,
+        of_files: Listed {
+            spec,
+            content,
+            sequence_number: 9,
+        },
         ranges: Vec::new(),
-    };
+    }
+}
+
+fn read(content: Content, files: &[File]) -> Result<TableFiles, Error> {
+    let bytes = manifest_of(files);
     let mut read = TableFiles::default();
-    read.read(&table(), &manifest, &manifest_of(files), &[], &mut {
-        Room::WHOLE
-    })?;
+    let room = &mut { Room::WHOLE };
+    read.read(&table(), &manifest(content, 0, &bytes), &bytes, &[], room)?;
     Ok(read)
 }
 
@@ -135,15 +154,17 @@ fn an_added_file_inherits_its_manifests_sequence_number_and_a_kept_one_has_its_o
         ..ADDED
     };
     let gone = File { status: 2, ..kept };
-    let files = read(false, &[ADDED, gone, kept]).unwrap();
+    let files = read(Content::Data, &[ADDED, gone, kept]).unwrap();
     let numbers: Vec<_> = files.data.iter().map(|file| file.sequence_number).collect();
     assert_eq!(numbers, [9, 4]);
-    assert_eq!((files.data[0].length, files.data[0].records), (2000, 10));
     let unnumbered = File {
         sequence_number: None,
         ..kept
     };
-    assert!(matches!(read(false, &[unnumbered]), Err(Malformed(_))));
+    assert!(matches!(
+        read(Content::Data, &[unnumbered]),
+        Err(Malformed(_))
+    ));
 }
 
 #[test]
@@ -157,7 +178,7 @@ fn deleted_positions_are_a_parquet_file_or_a_vector_of_one_data_file() {
         referenced: Some("s3://b/data"),
         ..positions
     };
-    let files = read(true, &[positions, vector]).unwrap();
+    let files = read(Content::Deletes, &[positions, vector]).unwrap();
     let deletes: Vec<_> = files.deletes.into_iter().map(|file| file.deletes).collect();
     let vector_of = Deletes::Vector {
         data_file: "s3://b/data".into(),
@@ -181,20 +202,27 @@ fn files_it_does_not_read_are_refused_not_passed_over() {
         key: Some("k"),
         ..ADDED
     };
-    for (deletes, file) in [(true, equality), (false, orc), (false, encrypted)] {
-        assert!(matches!(read(deletes, &[file]), Err(Unsupported(_))));
+    for (content, file) in [
+        (Content::Deletes, equality),
+        (Content::Data, orc),
+        (Content::Data, encrypted),
+    ] {
+        assert!(matches!(read(content, &[file]), Err(Unsupported(_))));
     }
     // Deletes among data files would otherwise be read as rows.
     let positions = File {
         content: 1,
         ..ADDED
     };
-    assert!(matches!(read(false, &[positions]), Err(Malformed(_))));
+    assert!(matches!(
+        read(Content::Data, &[positions]),
+        Err(Malformed(_))
+    ));
 }
 
 #[test]
 fn a_file_it_refuses_is_named_by_what_it_is() {
-    let refused = |file: File| match read(true, &[file]) {
+    let refused = |file: File| match read(Content::Deletes, &[file]) {
         Err(Unsupported(why)) => why,
         other => panic!("{:?}", other.map(|files| files.deletes.len())),
     };
@@ -221,14 +249,7 @@ fn a_file_it_refuses_is_named_by_what_it_is() {
 #[test]
 fn a_manifest_cut_short_or_damaged_is_an_error_and_never_a_panic() {
     let whole = manifest_of(&[ADDED, ADDED]);
-    let manifest = Manifest {
-        path: String::new(),
-        length: 0,
-        sequence_number: 1,
-        deletes: false,
-        spec: 0,
-        ranges: Vec::new(),
-    };
+    let manifest = manifest(Content::Data, 0, &whole);
     let read = |bytes: &[u8]| {
         let mut files = TableFiles::default();
         files
@@ -236,9 +257,8 @@ fn a_manifest_cut_short_or_damaged_is_an_error_and_never_a_panic() {
             .map(|()| files.data.len())
     };
     assert_eq!(read(&whole), Ok(2));
-    // Cut right after the header it is a file of no blocks, which Avro allows.
-    let blocks = whole.windows(16).position(|w| w == [7; 16]).unwrap() + 16;
-    for end in (0..whole.len()).filter(|&end| end != blocks) {
+    // Cut right after the header it is a file of no blocks, which Avro allows: its length tells.
+    for end in 0..whole.len() {
         assert!(read(&whole[..end]).is_err(), "cut at {end}");
     }
     for at in 0..whole.len() {
@@ -248,4 +268,116 @@ fn a_manifest_cut_short_or_damaged_is_an_error_and_never_a_panic() {
             let _ = read(&damaged);
         }
     }
+}
+
+#[test]
+fn a_manifest_may_be_longer_than_its_list_says_and_not_shorter() {
+    let bytes = manifest_of(&[ADDED]);
+    let read = |length| {
+        let mut files = TableFiles::default();
+        let listed = Manifest {
+            length,
+            ..manifest(Content::Data, 0, &bytes)
+        };
+        let room = &mut { Room::WHOLE };
+        (files.read(&table(), &listed, &bytes, &[], room)).map(|()| files.data.len())
+    };
+    let length = bytes.len() as u64;
+    for listed in [0, length - 1, length] {
+        assert_eq!(read(listed), Ok(1), "{listed} of {length}");
+    }
+    assert!(matches!(read(length + 1), Err(Malformed(_))));
+}
+
+/// A column a file leaves to its partition would be read as NULL.
+#[test]
+fn a_manifest_of_a_spec_the_table_does_not_list_is_malformed() {
+    let bytes = manifest_of(&[ADDED]);
+    let read = |spec| {
+        let mut files = TableFiles::default();
+        let room = &mut { Room::WHOLE };
+        files.read(
+            &table(),
+            &manifest(Content::Data, spec, &bytes),
+            &bytes,
+            &[],
+            room,
+        )
+    };
+    assert_eq!(read(0), Ok(()));
+    assert!(matches!(read(5), Err(Malformed(_))));
+    // Of a spec with fields, its files must say their partition.
+    assert!(matches!(read(1), Err(Malformed(_))));
+}
+
+#[test]
+fn a_partition_field_that_is_not_there_is_not_taken_for_null() {
+    let held = |field_id: i32, value: Option<i64>| {
+        let partition = json!([field(field_id, json!(["null", "long"]))]);
+        let file = json!([
+            field(entry::PATH, json!("string")),
+            field(entry::FORMAT, json!("string")),
+            field(
+                entry::PARTITION,
+                json!({"type": "record", "name": "p", "fields": partition})
+            ),
+            field(entry::RECORDS, json!("long")),
+            field(entry::LENGTH, json!("long")),
+        ]);
+        let fields = json!([
+            field(entry::STATUS, json!("int")),
+            field(
+                entry::DATA_FILE,
+                json!({"type": "record", "name": "d", "fields": file})
+            ),
+        ]);
+        let mut record = Vec::new();
+        long(&mut record, 1);
+        text(&mut record, "s3://b/file");
+        text(&mut record, "PARQUET");
+        optional(&mut record, value, long);
+        long(&mut record, 10);
+        long(&mut record, 2000);
+        let bytes = avro(fields, 1, &record);
+        let mut files = TableFiles::default();
+        let room = &mut { Room::WHOLE };
+        (files.read(
+            &table(),
+            &manifest(Content::Data, 1, &bytes),
+            &bytes,
+            &[],
+            room,
+        ))
+        .unwrap();
+        files.data.remove(0).partitioned
+    };
+    assert_eq!(held(1000, Some(3)), [7]);
+    assert!(held(1000, None).is_empty());
+    assert_eq!(held(1001, Some(3)), [7]);
+}
+
+/// Numbered 0 its deletes would apply to no file, and the rows they delete would stay.
+#[test]
+fn a_manifest_of_deletes_without_a_sequence_number_is_malformed() {
+    let read = |content: i64, sequence_number: Option<i64>| {
+        let fields = json!([
+            field(listed::PATH, json!("string")),
+            field(listed::LENGTH, json!("long")),
+            field(listed::CONTENT, json!("int")),
+            field(listed::SEQUENCE_NUMBER, json!(["null", "long"])),
+        ]);
+        let mut record = Vec::new();
+        text(&mut record, "s3://b/m");
+        long(&mut record, 5);
+        long(&mut record, content);
+        optional(&mut record, sequence_number, long);
+        let room = &mut { Room::WHOLE };
+        manifests(&table(), &avro(fields, 1, &record), &[], room)
+            .map(|manifests| manifests[0].of_files.clone())
+            .map(|listed| (listed.content, listed.sequence_number))
+    };
+    // Version 1 numbers nothing, and has data files only.
+    assert_eq!(read(0, None), Ok((Content::Data, 0)));
+    assert_eq!(read(1, Some(4)), Ok((Content::Deletes, 4)));
+    assert!(matches!(read(1, None), Err(Malformed(_))));
 }

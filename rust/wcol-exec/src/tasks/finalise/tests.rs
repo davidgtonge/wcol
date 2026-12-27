@@ -1,4 +1,5 @@
 use super::*;
+use crate::program::error::tests::assert_refuses_damage;
 use crate::program::types::{AddMultiple, AggKind, Apply, GroupValue, Operand, ValueOp};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
@@ -185,12 +186,9 @@ fn a_streaming_finaliser_reads_one_producer() {
 #[test]
 fn a_damaged_finaliser_program_is_refused() {
     let bytes = encode_finalise_program(&program());
-    for len in 0..bytes.len() {
-        assert!(
-            decode_finalise_program(&bytes[..len]).is_err(),
-            "cut at {len}"
-        );
-    }
+    assert_refuses_damage("finaliser program", &bytes, |bytes| {
+        Ok(decode_finalise_program(bytes)?)
+    });
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(decode_finalise_program(&trailing).is_err());
@@ -239,7 +237,7 @@ fn another_program_is_not_a_finaliser() {
         fetch: None,
         cut: wcol_aggregate::Cut::None,
         ties: Vec::new(),
-        spill: None,
+        spill: (crate::tasks::reduce::program::SpillTarget::HostShare, 0),
         emit_aggregates: None,
         having: None,
     });

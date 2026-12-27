@@ -18,8 +18,6 @@ pub(crate) struct Rows {
     /// Where the rows go that its host has no room for, if its tail takes them in parts.
     pub(super) spill: Option<RowSpill>,
     pub(super) scopes: Scopes,
-    /// The scope the next frames passed on start.
-    pub(super) next_scope: u32,
     /// Bytes the decoders of ended ports copied.
     pub(super) copied: u64,
 }
@@ -33,20 +31,25 @@ pub(crate) struct Rows {
 pub(crate) struct Scopes {
     /// The (port, scope) the last rows arrived in, and the scope they left in.
     last: Option<((usize, u32), u32)>,
+    /// The first scope nothing has left in, which frames passed on take theirs from too
+    /// ([`RowFrameForward::feed`]).
+    next: u32,
 }
 
 impl Scopes {
-    /// Give `rows`, arrived on `port`, the scope they leave in.
-    pub(crate) fn rescope(&mut self, port: usize, rows: &mut OwnedWcolBatch) -> WcolResult<()> {
-        let arrived = (port, rows.dict_scope());
+    /// The scope that rows arrived on `port` in `scope` leave in.
+    pub(crate) fn leaving(&mut self, port: usize, scope: u32) -> WcolResult<u32> {
+        let arrived = (port, scope);
         let left = match self.last {
             Some((from, left)) if from == arrived => left,
-            Some((_, left)) => left.checked_add(1).ok_or("more scopes than a u32 holds")?,
-            None => 0,
+            _ => {
+                let left = self.next;
+                self.next = left.checked_add(1).ok_or("more scopes than a u32 holds")?;
+                left
+            }
         };
         self.last = Some((arrived, left));
-        rows.rescope(left);
-        Ok(())
+        Ok(left)
     }
 }
 
@@ -203,12 +206,7 @@ impl Rows {
         tail: &mut Tail,
     ) -> Result<(), FinaliseError> {
         tail.cut()?;
-        let Self {
-            ports,
-            scopes,
-            next_scope,
-            ..
-        } = self;
+        let Self { ports, scopes, .. } = self;
         let state = &mut ports[port];
         if matches!(state, RowPort::Waiting) {
             *state = match tail.passes_on() {
@@ -221,7 +219,7 @@ impl Rows {
             RowPort::PassingOn(frames) => {
                 let mut wire = Vec::with_capacity(bytes.len());
                 frames
-                    .feed(bytes, port as u32, next_scope, &mut wire)
+                    .feed(bytes, port as u32, &mut scopes.next, &mut wire)
                     .map_err(FinaliseError::Rows)?;
                 tail.pass_on(wire)?;
                 self.ask(tail);
@@ -235,7 +233,8 @@ impl Rows {
         ingress.feed(bytes).map_err(FinaliseError::Rows)?;
         let mut batches = ingress.take_batches();
         for rows in &mut batches {
-            scopes.rescope(port, rows).map_err(FinaliseError::Rows)?;
+            let scope = scopes.leaving(port, rows.dict_scope());
+            rows.set_scope(scope.map_err(FinaliseError::Rows)?);
         }
         self.take(batches, tail)
     }

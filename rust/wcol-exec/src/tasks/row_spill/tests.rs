@@ -4,6 +4,7 @@ use crate::transport::spill::{
     SPILL_OP_RUN_READ,
 };
 use std::collections::HashMap;
+use wcol_data::OwnedColumn;
 use wcol_data::WcolColumn;
 
 const KEY: u32 = 3;
@@ -11,14 +12,13 @@ const PLACE: u32 = 5;
 
 /// Rows of KEY `key(place)`, NULL for a negative one, and PLACE, for each of `places`.
 fn rows(places: std::ops::Range<i64>, key: impl Fn(i64) -> i64) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
+    let mut columns = Vec::new();
     let keys: Vec<i64> = places.clone().map(key).collect();
     let present = keys.iter().map(|&key| u8::from(key >= 0)).collect();
     let n = keys.len();
-    batch.push_i64_column(KEY, keys, present);
-    batch.push_i64_column(PLACE, places.collect(), vec![1; n]);
-    batch.set_row_count(n).unwrap();
-    batch
+    columns.push(OwnedColumn::i64(KEY, keys, present));
+    columns.push(OwnedColumn::i64(PLACE, places.collect(), vec![1; n]));
+    OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
 /// Each row's KEY, -1 for NULL, and PLACE.

@@ -61,7 +61,7 @@ pub(super) fn sides<'a>(
     let columns = column_names(&operands[0].query, ctes, names).ok_or(PlanError::Unsupported(
         "an INTERSECT or EXCEPT whose columns only its table names, or two of one name",
     ))?;
-    let side = names.add("#side".to_string());
+    let side = names.made_up("#side".to_string());
     for (at, operand) in (0i64..).zip(operands) {
         let operand = &mut *operand.query;
         // Fewer rows to write, each of which counts once.
@@ -71,14 +71,12 @@ pub(super) fn sides<'a>(
             alias: Some(side),
         });
     }
-    let is = |func, at| Expr::Compare {
-        op: CmpOp::Eq,
-        left: Box::new(Expr::Agg {
-            func,
-            distinct: false,
-            arg: Box::new(Expr::Ident(side)),
-        }),
-        right: Box::new(Expr::Int(at)),
+    let is = |func, at| {
+        Expr::compare(
+            CmpOp::Eq,
+            Expr::aggregate(func, Expr::Ident(side)),
+            Expr::Int(at),
+        )
     };
     query.having = Some(match op {
         SetOpKind::Intersect => Expr::And(Box::new(is(AggFn::Min, 0)), Box::new(is(AggFn::Max, 1))),

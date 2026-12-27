@@ -5,9 +5,9 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_data::WcolColumn;
 
-use super::combine::{self, ROW_HASH_BYTES};
+use super::combine::{self, RowHashes};
+use super::topk::TopKOp;
 use super::{top_k_room, OpenError};
-use crate::kernels::topk::TopKOp;
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
 use crate::tasks::scan::program::{RowSend, Rows, ScanOutput};
@@ -32,7 +32,7 @@ pub(crate) fn output_bytes(
     };
     let rows = match output {
         ScanOutput::Rows(rows) => {
-            row_output_bytes(rows, batch_rows, string_bytes).ok_or_else(too_large)?
+            row_output_bytes(rows, catalog, batch_rows, string_bytes).ok_or_else(too_large)?
         }
         ScanOutput::Combine(_) => 0,
     };
@@ -79,7 +79,12 @@ pub(crate) fn views_bytes(columns: usize) -> usize {
 /// structures ([`TopKOp::bytes_for`]), the batch it answers with no rows, and the room its rows
 /// start with ([`top_k_room`]). Its rows keep no dictionary, so the scanner lends them
 /// (`ScanOutput::dictionaries`), and rows longer than its room grow it by grants.
-fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Option<usize> {
+fn row_output_bytes(
+    rows: &Rows,
+    catalog: &[CatalogColumn],
+    batch_rows: usize,
+    string_bytes: usize,
+) -> Option<usize> {
     let columns = rows.columns.len();
     let batch = rows_bytes(1, batch_rows, columns)?.checked_add(string_bytes)?;
     let held = match rows.top_k() {
@@ -93,8 +98,16 @@ fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Opti
     };
     let send = match &rows.send {
         RowSend::Parquet { format, .. } => parquet_sink_bytes(*format, batch)?,
-        RowSend::Hash { keys, .. } => hash_split_bytes(batch_rows, columns, keys.len())?,
-        RowSend::Coordinator | RowSend::Ranges { .. } => 0,
+        RowSend::Hash { keys, .. } => {
+            // Keys no exchange hashes are refused as the task opens.
+            let hashes = RowHashes::new(keys, catalog).ok();
+            // Its selected rows, and each part's list of its own.
+            split_bytes(batch_rows, columns, size_of::<u32>() + size_of::<usize>())?
+                .checked_add(hashes.map_or(Some(0), |h| h.bytes_for(batch_rows))?)?
+        }
+        // Each part's list doubles as it fills, so it has room for at most twice its rows.
+        RowSend::Ranges { .. } => split_bytes(batch_rows, columns, 2 * size_of::<usize>())?,
+        RowSend::Coordinator => 0,
         #[cfg(feature = "kmeans")]
         RowSend::Resident(_) => 0,
     };
@@ -103,13 +116,9 @@ fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Opti
         .checked_add(views_bytes(columns))
 }
 
-/// What splitting a batch of `batch_rows` rows of `columns` columns by the hash of `keys` of
-/// them holds besides the batch ([`RowSink::push`]): its parts, each row's key and hash, the
-/// key's numeric parts written (`ROW_HASH_BYTES`). A text key's bytes are its column's, counted
-/// in the text copies.
-fn hash_split_bytes(batch_rows: usize, columns: usize, keys: usize) -> Option<usize> {
-    let key = keys
-        .checked_mul(size_of::<u64>())?
-        .checked_add(ROW_HASH_BYTES)?;
-    rows_bytes(1, batch_rows, columns)?.checked_add(batch_rows.checked_mul(key)?)
+/// What splitting a batch of `batch_rows` rows of `columns` columns holds besides the batch
+/// ([`RowSink::push`](crate::tasks::row_sink::RowSink::push)): its parts, and the lists of
+/// their rows, `listed` bytes for each row.
+fn split_bytes(batch_rows: usize, columns: usize, listed: usize) -> Option<usize> {
+    rows_bytes(1, batch_rows, columns)?.checked_add(batch_rows.checked_mul(listed)?)
 }

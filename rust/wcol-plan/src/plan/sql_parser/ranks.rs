@@ -6,7 +6,7 @@
 use super::exists::{correlate, outer_column, sided};
 use super::fuse::conjuncts;
 use super::inline::has_window;
-use super::scalar::{correlated, is_null, named};
+use super::scalar::{correlated, named};
 use super::unnest::{column_of, derived, nests, resolve, source_name, Ctes};
 use super::walk::{visit_all, visit_mut};
 use super::{AggFn, BinOp, Expr, Ident, Names, OrderItem, SelectItem, Window, Written};
@@ -118,38 +118,28 @@ fn place<'a>(
     names: &'a Names,
 ) -> Expr<'a> {
     let null = |column| {
-        is_null(Expr::Qualified {
+        Expr::is_null(Expr::Qualified {
             table: outer,
             column,
         })
     };
     let mut by = |upto: usize| {
-        let name = names.add(format!("#r{}", ranked.len()));
+        let name = names.made_up(format!("#r{}", ranked.len()));
         let part = |&(own, desc): &(Ident<'a>, bool)| OrderItem {
             expr: Expr::Ident(own),
             desc,
             nulls_first: false,
         };
-        let window = Window {
-            function: Expr::Call {
-                name: Ident(function),
-                args: Vec::new(),
-            },
-            partition: partition.iter().copied().map(Expr::Ident).collect(),
-            order: order[..upto].iter().map(part).collect(),
-            frame: None,
-            at_most: None,
-            alias: None,
-        };
+        let window = Window::new(
+            Expr::call(function, []),
+            partition.iter().copied().map(Expr::Ident).collect(),
+            order[..upto].iter().map(part).collect(),
+        );
         ranked.push(SelectItem {
             expr: Expr::Window(Box::new(window)),
             alias: Some(name),
         });
-        Expr::Binary {
-            op: BinOp::Sub,
-            left: Box::new(Expr::Ident(name)),
-            right: Box::new(Expr::Int(1)),
-        }
+        Expr::binary(BinOp::Sub, Expr::Ident(name), Expr::Int(1))
     };
     let none = (partition.iter().copied())
         .chain(order.first().map(|&(first, _)| first))

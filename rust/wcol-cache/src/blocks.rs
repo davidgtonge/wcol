@@ -1,7 +1,8 @@
 //! Blocks of files, kept in one place on local disk. The OS's page cache keeps the hottest in memory.
 //!
 //! - **A block is fetched once,** however many readers want it: the first claims it, and the others
-//!   wait. A reader fetches all it claimed before it waits, so no two wait for each other.
+//!   wait. A reader fetches all it claimed before it waits, so no two wait for each other. One whose
+//!   query stops waits no longer.
 //! - **No lock is held while bytes move.** A reader notes its block's slot and that slot's version,
 //!   reads, and then checks the version, which a slot changes before it is written again.
 //! - **It starts empty:** what the disk holds is known only to the process that wrote it.
@@ -14,6 +15,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use ring::digest;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::{Until, LOOK};
 
 use crate::s3fifo::S3Fifo;
 
@@ -148,13 +150,14 @@ impl Blocks {
     }
 
     /// Fill `buf` with `file`'s bytes from `offset`, for `query`, from the blocks kept and, for
-    /// the rest, `fetch`, which gives a range of the file.
+    /// the rest, `fetch`, which gives a range of the file. It waits for other readers `until` then.
     pub fn read(
         &self,
         file: &File,
         offset: u64,
         buf: &mut [u8],
         query: u32,
+        until: &Until,
         fetch: impl Fn(Range<u64>) -> WcolResult<Vec<u8>>,
     ) -> WcolResult<()> {
         let end = offset.checked_add(buf.len() as u64);
@@ -218,7 +221,7 @@ impl Blocks {
             }
             drop(claimed);
 
-            self.wait_for(file, &others);
+            self.wait_for(file, &others, until)?;
             left.extend(others);
         }
         Ok(())
@@ -278,12 +281,18 @@ impl Blocks {
         }
     }
 
-    /// Wait until nobody is fetching any of `blocks`.
-    fn wait_for(&self, file: &File, blocks: &[u64]) {
+    /// Wait until nobody is fetching any of `blocks`, or fail as `until` is over.
+    fn wait_for(&self, file: &File, blocks: &[u64], until: &Until) -> WcolResult<()> {
         let mut state = self.lock();
         while (blocks.iter()).any(|&block| state.claimed.contains(&file.key(block))) {
-            state = (self.settled.wait(state)).unwrap_or_else(PoisonError::into_inner);
+            if until.is_over() {
+                let why = "a block is no longer wanted";
+                return Err(WcolError::new(ErrorClass::Retryable, why));
+            }
+            let waited = self.settled.wait_timeout(state, LOOK);
+            (state, _) = waited.unwrap_or_else(PoisonError::into_inner);
         }
+        Ok(())
     }
 
     /// The state, which every holder leaves whole.
@@ -327,6 +336,7 @@ mod tests {
     use std::time::Duration;
 
     use wcol_data::error::WcolResult;
+    use wcol_data::stop::{Switch, Until};
 
     use super::{runs, Blocks, Disk, File, BLOCK_BYTES};
 
@@ -384,7 +394,9 @@ mod tests {
         };
         let read = |offset: u64, length: usize| {
             let mut buf = vec![0; length];
-            cache.read(&object, offset, &mut buf, 1, fetch).unwrap();
+            cache
+                .read(&object, offset, &mut buf, 1, &Until::Never, fetch)
+                .unwrap();
             assert_eq!(buf, bytes(0, offset..offset + length as u64));
         };
         read(BLOCK_BYTES + 10, 20);
@@ -397,7 +409,7 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), size);
         assert_eq!(cache.usage().hits, 5);
         assert!(cache
-            .read(&object, size - 1, &mut [0; 2], 1, fetch)
+            .read(&object, size - 1, &mut [0; 2], 1, &Until::Never, fetch)
             .is_err());
     }
 
@@ -417,7 +429,13 @@ mod tests {
         };
         let failed = thread::scope(|scope| {
             let readers: Vec<_> = (0..8)
-                .map(|_| scope.spawn(|| cache.read(&object, 0, &mut [0; 9], 1, fetch).is_err()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        cache
+                            .read(&object, 0, &mut [0; 9], 1, &Until::Never, fetch)
+                            .is_err()
+                    })
+                })
                 .collect();
             readers
                 .into_iter()
@@ -426,6 +444,23 @@ mod tests {
                 .count()
         });
         assert_eq!((failed, asked.load(Ordering::SeqCst)), (1, 2));
+    }
+
+    #[test]
+    fn one_who_waits_for_another_waits_no_longer_than_it_wants_the_block() {
+        let cache = cache(8);
+        let object = File::new("a", BLOCK_BYTES);
+        let switch = Switch::default();
+        switch.set();
+        let over = switch.until();
+        let fetch = |range: Range<u64>| {
+            // While this one fetches it.
+            let none = |_| Err("it is fetched twice".into());
+            let why = (cache.read(&object, 0, &mut [0; 9], 1, &over, none)).unwrap_err();
+            assert_eq!(why.as_str(), "a block is no longer wanted");
+            Ok(bytes(0, range))
+        };
+        (cache.read(&object, 0, &mut [0; 9], 1, &Until::Never, fetch)).unwrap();
     }
 
     /// Few slots, many readers and fillers: no reader may see another block's bytes.
@@ -452,7 +487,9 @@ mod tests {
                             cache.fill(object, block..block + 1, query, fetch).unwrap();
                         }
                         let mut buf = vec![0; 70_000];
-                        cache.read(object, offset, &mut buf, query, fetch).unwrap();
+                        cache
+                            .read(object, offset, &mut buf, query, &Until::Never, fetch)
+                            .unwrap();
                         let right = (offset..).zip(&buf).all(|(at, &got)| got == byte(of, at));
                         assert!(right, "object {of} at {offset}");
                     }
@@ -470,7 +507,9 @@ mod tests {
         for _ in 0..2 {
             let mut buf = vec![0; object.size as usize];
             let fetch = |range| Ok(bytes(0, range));
-            cache.read(&object, 0, &mut buf, 1, fetch).unwrap();
+            cache
+                .read(&object, 0, &mut buf, 1, &Until::Never, fetch)
+                .unwrap();
             assert_eq!(buf, bytes(0, 0..object.size));
         }
         let usage = cache.usage();

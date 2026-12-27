@@ -7,12 +7,12 @@ These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
 - **Minimize code.** Prefer fewer lines, types, dependencies and abstractions. Remove unnecessary indirection.
 - **Centralize ownership, decentralize computation.** State has one clear owner (`Reducer`). Functions operate on narrowly borrowed portions of that state.
 - **Separate state from behaviour.** Prefer plain structs, enums and functions over stateful objects.
-- **Make state explicit.** Keep configuration (`Config`), authoritative state, derived state (`Dims`, the table index) and workspace (`Workspace`) apart. Avoid hidden mutable state.
-- **Make invalid states unrepresentable.** Use enums for mutually exclusive lifecycle phases (`Phase`, `Sink`, `AfterSeal`) rather than combinations of flags and optional fields.
+- **Make state explicit.** Keep configuration (`Config`), authoritative state, derived state (`Dims`, the table index) and scratch (`Scratch`) apart. Scratch holds nothing a later step reads: a buffer that outlives a step belongs to its owner, and `tests/scratch.rs` fills the rest with garbage between steps. Avoid hidden mutable state.
+- **Make invalid states unrepresentable.** Use enums for mutually exclusive lifecycle phases (`Phase`, `At`, `Then`) rather than combinations of flags and optional fields.
 - **Write allocation-free kernels.** Accept borrowed inputs and caller-provided output and scratch buffers. Allocate only at provisioning boundaries (`Reducer::new`, growing a full part of the table, the first spill), never in a kernel or a hot loop.
 - **Reuse memory.** Prefer bounded, contiguous buffers. Make capacity, valid lengths and data lifetimes explicit.
 - **Use Sans-I/O.** Keep computation independent of networking, storage, clocks and async runtimes. External effects are `Action`s; their results come back as `Event`s.
-- **Make progress explicit.** Long-running work must suspend and resume without losing or duplicating work. Exactly one operation is pending at a time; stale and duplicate completions are ignored.
+- **Make progress explicit.** Long-running work must suspend and resume without losing or duplicating work. Exactly one operation is pending at a time, held by the phase that waits for it, and only `machine::advance` moves to another phase; stale and duplicate completions are ignored. `check.rs` checks what each phase owns after every step of a debug build; a new phase or wait needs its row in `machine.rs`'s table, its check there, and its events in `tests/events.rs`.
 - **Separate orchestration from computation.** State machines (`machine.rs`, `spill.rs`) coordinate; kernels (`agg`, `table`, `frame`, `stream`) compute. Use ordinary function calls for internal operations.
 - **Keep concurrency local.** Prefer parallel kernels on disjoint memory over shared mutable state.
 - **Avoid speculative abstractions.** Introduce traits, generics and wrappers only when they solve a concrete problem.
@@ -34,7 +34,7 @@ These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
 - Every key is stored as its schema's packing says (`Schema::packing`): its canonical bytes (numeric parts, then string parts), or, with no string part, those bytes packed to each field's proven width (`pack.rs`). Tables, spill blocks and frames all store that form, and a packed key unpacks to exactly the canonical key it packs. A canonical key is at most `Schema::max_key_bytes` long: a longer one fails decoding, so every group fits a frame of its own. String keys match the oracle's merge under the same fragmentation, small arenas and spills as numeric keys.
 - Every output partial carries the label `Config::limit` implies, stamped as the oracle stamps it; inputs' labels are ignored, as the oracle ignores them.
 - COUNT(DISTINCT) (group, value) pairs are keyed by the group's canonical key, then the value's, and fold into the groups the oracle outputs (its merge, then `distinct_counts_snapshot`), resident, spilled or ranked. Only a final pass folds, and folded output is stamped as the oracle stamps it: no limit, offset 0. A pair's count is never read: it counts once when its value is present, and a combiner of COUNT(DISTINCT)s alone sends 0.
-- A ranked query outputs exactly the groups the oracle keeps (the `offset + limit` with the highest count), resident or spilled, except that ties at the cutoff go to the smaller canonical key; nothing is cut when the oracle cuts nothing.
+- A ranked query outputs exactly the groups the oracle keeps (the `offset + limit` with the highest count), resident or spilled, except that ties at the cutoff go in the query's own tie order (`Limit::ties`), then to the smaller canonical key; nothing is cut when the oracle cuts nothing.
 - A spill segment read back with a header that does not describe its columns, a block whose check does not match (checked on the bytes stored, before an LZ4 block is decoded), an LZ4 payload that does not decode to its length, a block longer than the read buffer or past its segment's end, a key too long for any group, or a block in another block's place (its check is bound to where it was written: a copy, or a read from the wrong offset) fails the job with `Error::CorruptRun` before any of that block's groups is used.
 
 ## Working on this crate
@@ -46,5 +46,5 @@ These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
   - `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`
   - Native benchmark: `cargo run --release --example bench --config 'profile.release.lto="fat"' --config 'profile.release.codegen-units=1' -- 4`
   - Wasm: `cargo +stable build --release --example wasm_mem --target wasm32-wasip1` (the pinned toolchain has no `wasm32-wasip1`), then run it under Node's WASI (V8, as in Workers) or `wasmtime -W max-memory-size=134217728 … oom`.
-  - Unit tests as 32-bit Wasm: `CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo +stable test --lib --target wasm32-wasip1`
+  - Unit tests as 32-bit Wasm, on Node's V8, as CI runs them: `cargo test --lib --target wasm32-wasip1` (first `rustup target add wasm32-wasip1`; Node 24 or later, as 22 crashes on x86-64)
 - Benchmarks on battery or in Low Power Mode run about half speed; a sleeping laptop stalls them.

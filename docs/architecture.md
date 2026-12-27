@@ -65,14 +65,17 @@ rust/
   wcol/            the bench and CLI binaries, queries over files, the end-to-end tests
   wcol-remote/     files in S3 and at URLs, read by ranges, for the wcol command and server
   wcol-athena/     Athena beside wcol-server: its client, and its API for its own clients
+  wcol-request/    how long a server's request is wanted, and the memory its answer holds
   wcol-lake/       which files an Iceberg table of a catalog is of, for wcol-server
   wcol-cache/      blocks of files elsewhere kept on local disk, under S3-FIFO, for wcol-server
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
   wcol-server/     SQL over files, here and elsewhere, and Iceberg tables, answered over HTTP on the native host
   wcol-http/       the HTTP/1.1 server of those two
+  wcol-arrow/      wcol's answers as the arrow crates' record batches
+  wcol-datafusion/ a WCOL query as a table of DataFusion's: a workspace of its own
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command
-  wcol-python/     the Python extension module: wcol::arrow's record batches as a C stream, or as Python's values
+  wcol-python/     the Python extension module: wcol-arrow's record batches as a C stream, or as Python's values
 nodejs/            the `@wcol/node` npm package: the add-on's JavaScript, types, tests and packing
 python/            the `wcol` Python package: the module's Python, types and tests
 src/runtime/

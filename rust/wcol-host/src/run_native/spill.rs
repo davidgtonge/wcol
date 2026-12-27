@@ -19,9 +19,41 @@ use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::transport::spill::Grant;
+use wcol_exec::stream_pool::StreamPoolSession;
+use wcol_exec::transport::spill::{
+    decode_grow, decode_run_put_open, decode_run_read_open, Grant, GrowPlan, RunPutPlan,
+    RunReadPlan, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
+};
 
 use crate::file_at::{read_exact_at, storage_failed, temp_file, write_all_at};
+
+/// What the host does with a spill op a task offers.
+#[derive(Clone, Debug)]
+pub(super) enum SpillStep {
+    /// The pool answers a growth.
+    Grow(GrowPlan),
+    /// A commit is done at once.
+    Commit,
+    /// The I/O pool runs a put or read, into a place reserved first.
+    Run(RunOp),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum RunOp {
+    Put(RunPutPlan),
+    Read(RunReadPlan),
+}
+
+/// What the host does with spill op `op`, which `payload` describes.
+pub(super) fn spill_step(op: u8, payload: &[u8]) -> WcolResult<SpillStep> {
+    Ok(match op {
+        SPILL_OP_GROW => SpillStep::Grow(decode_grow(payload)?),
+        SPILL_OP_RUN_COMMIT => SpillStep::Commit,
+        SPILL_OP_RUN_PUT => SpillStep::Run(RunOp::Put(decode_run_put_open(payload)?)),
+        SPILL_OP_RUN_READ => SpillStep::Run(RunOp::Read(decode_run_read_open(payload)?)),
+        _ => return Err(format!("unknown spill op {op}").into()),
+    })
+}
 
 /// A task's spill runs: where each lies in its file, which its first put makes.
 #[derive(Default)]
@@ -64,9 +96,36 @@ impl SpillOp {
 }
 
 impl Spill {
+    /// The I/O of `run`, the op `session` offers, in the task's own block, lent until the op
+    /// completes ([`Lent`]): a put writes its part from where it lies there
+    /// ([`RUN_PARTS`](super::RUN_PARTS)), and a read lands there.
+    pub fn lend(&mut self, session: &mut StreamPoolSession, run: &RunOp) -> WcolResult<SpillIo> {
+        match run {
+            RunOp::Put(put) => {
+                let body = session.spill_run_upload_body();
+                if body.len() as u64 != put.byte_length {
+                    let why = format!(
+                        "run {} part is {} bytes, not {}",
+                        put.object_key,
+                        body.len(),
+                        put.byte_length
+                    );
+                    return Err(why.into());
+                }
+                let from = Lent::new(body.as_ptr().cast_mut(), body.len())?;
+                self.put(&put.object_key, from)
+            }
+            RunOp::Read(read) => {
+                let len = read.length as usize;
+                let into = Lent::new(session.spill_run_read_slot(len)?, len)?;
+                self.read(&read.object_key, read.offset, into)
+            }
+        }
+    }
+
     /// Place a part of `len` bytes at the end of run `key`, which must be the run written last:
     /// the put that writes `from` there.
-    pub fn put(&mut self, key: &str, from: Lent) -> WcolResult<SpillIo> {
+    fn put(&mut self, key: &str, from: Lent) -> WcolResult<SpillIo> {
         let end = self.bytes;
         let (start, len) = self.runs.get(key).copied().unwrap_or((end, 0));
         if start + len != end {
@@ -83,7 +142,7 @@ impl Spill {
     }
 
     /// The read that fills `into` from run `key` at `offset`.
-    pub fn read(&self, key: &str, offset: u64, into: Lent) -> WcolResult<SpillIo> {
+    fn read(&self, key: &str, offset: u64, into: Lent) -> WcolResult<SpillIo> {
         let len = into.len as u64;
         let out_of_range = || {
             bug(format!(
@@ -135,7 +194,7 @@ pub(super) struct Lent {
     len: usize,
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "a task's buffer, lent to one I/O thread for one read or write"
 )]
@@ -167,7 +226,7 @@ pub(super) enum SpillIo {
 
 impl SpillIo {
     /// Write or read the file, on whichever thread runs it.
-    #[allow(
+    #[expect(
         unsafe_code,
         reason = "a task's buffer, lent to one I/O thread for one read or write"
     )]

@@ -42,6 +42,9 @@ pub enum TableLocation {
     /// The data files of its current snapshot, which the host finds
     /// ([`read_table`](crate::plan::iceberg_table::read_table)).
     Iceberg(IcebergName),
+    /// So many files, or a table in memory as one, that the host holds and opens itself. No
+    /// request can ask for them: [`parse_job`] never makes one.
+    Host { files: usize },
 }
 
 /// Where an export's Parquet files go.
@@ -51,6 +54,9 @@ pub enum ExportTo {
     Prefix { bucket: String, prefix: String },
     /// Into an Iceberg table's own location, appended to it by a commit to its catalog.
     Append(IcebergName),
+    /// Where the host that runs the job puts them. No request can ask for it: [`parse_job`]
+    /// never makes one.
+    Host,
 }
 
 /// A table a job reads. A job's objects are its tables' in the tables' order, each one's in the
@@ -263,7 +269,9 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
             if let Ok((query, _)) =
                 unnest(*query, &[], &names).and_then(|query| inline(&query, &[]))
             {
-                if let Some(table) = query.from.table().filter(|table| table.0 != source.table) {
+                if let Some(table) = (query.from.table())
+                    .filter(|table| !table.0.eq_ignore_ascii_case(&source.table))
+                {
                     return Err(bad_input(format!(
                         "FROM {} is not a table in sources",
                         table.0
@@ -624,7 +632,7 @@ fn parse_table_objects(value: &Value, what: &str) -> WcolResult<Vec<ObjectLocati
     Ok(locations)
 }
 
-/// `"rowGroups": [start, end]`, half-open and non-empty.
+/// One object, `{"bucket":..,"key":..}`, or `{"key":..}` of an http(s) URL; `what` names it.
 fn parse_object(value: &Value, what: &str) -> WcolResult<ObjectLocation> {
     let obj = value
         .as_object()

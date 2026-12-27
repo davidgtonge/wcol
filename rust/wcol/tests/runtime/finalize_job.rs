@@ -12,7 +12,7 @@ use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_host::run_native::Order;
 use wcol_parquet::open_plan;
 use wcol_plan::plan::{
-    plan_query_job, CrossSlot, ExecutionPlan, PhysicalPlannerConfig, RootOutputKind,
+    plan_query_job, CrossSlot, ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, RootOutputKind,
 };
 
 fn fixture() -> PathBuf {
@@ -38,13 +38,13 @@ fn job_json(sql: &str, nodes: u32) -> String {
     if let ExecutionPlan::Footer(rows) = &exec {
         return rows_json(&columns, rows, 0).unwrap();
     }
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         edges,
         root_task_id,
         root_output,
         ..
-    } = &exec
+    }) = &exec
     else {
         panic!("expected a graph");
     };
@@ -139,12 +139,12 @@ fn finaliser_fails_when_a_producer_never_finishes() {
     };
     let sql = "SELECT d, COUNT(*) FROM t GROUP BY d";
     let (mut exec, _, _) = plan_query_job(sql, &[("t", &footer)], 4, 1024, &config).unwrap();
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         edges,
         root_task_id,
         ..
-    } = &mut exec
+    }) = &mut exec
     else {
         panic!("expected a graph");
     };
@@ -159,5 +159,5 @@ fn finaliser_fails_when_a_producer_never_finishes() {
     let cut = streams[1].len() / 2;
     streams[1].truncate(cut);
     let error = run_finaliser(&root, &streams).expect_err("a cut stream must fail the finaliser");
-    assert!(error.contains("stream: 1, error: Truncated"), "{error}");
+    assert!(error.contains("rows ended early"), "{error}");
 }

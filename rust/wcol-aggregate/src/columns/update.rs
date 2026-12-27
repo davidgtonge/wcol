@@ -27,7 +27,11 @@ impl Columns {
     /// once, unless the arena is nearly full.
     ///
     /// `Overflow` past [`MAX_COUNT`], `TooLong` for a text value past [`MAX_TEXT`], and
-    /// `Mismatch` for inputs that are not the aggregates'.
+    /// `Mismatch` for inputs that are not the aggregates', or a held state's column of another
+    /// kind.
+    // Called once a batch, and kept out of its caller, so the loop over rows has the registers:
+    // inlined, a query of sketches took 1.76% more instructions (A3, on arm64, 2026-12-27).
+    #[inline(never)]
     pub(crate) fn update_held(
         &mut self,
         arena: &mut Arena,
@@ -48,7 +52,7 @@ impl Columns {
             let (mut growth, mut most) = (0, 0);
             for (c, _, kind, input) in held() {
                 let Store::Words(words) = &stores[c] else {
-                    continue;
+                    return Err(AggError::Mismatch);
                 };
                 let w = &words[at.clone()];
                 match kind {
@@ -78,8 +82,11 @@ impl Columns {
             }
             if growth + most > arena::room(arena) {
                 for (c, agg, _, input) in held() {
-                    let (Some(v), Store::Words(words)) = (text(agg, input, i)?, &stores[c]) else {
+                    let Some(v) = text(agg, input, i)? else {
                         continue;
+                    };
+                    let Store::Words(words) = &stores[c] else {
+                        return Err(AggError::Mismatch);
                     };
                     growth += agg::text_growth(agg, &words[at.clone()], arena, v);
                 }
@@ -89,7 +96,7 @@ impl Columns {
             }
             for (c, agg, kind, input) in held() {
                 let Store::Words(words) = &mut stores[c] else {
-                    continue;
+                    return Err(AggError::Mismatch);
                 };
                 let w = &mut words[at.clone()];
                 match kind {
@@ -128,9 +135,9 @@ impl Columns {
     /// an aggregate sharing a count has a NULL among the batch's kept rows; `Overflow` when a
     /// count would pass [`MAX_COUNT`] or an integer sum not fit, that state unchanged but the
     /// batch's earlier runs and other aggregates applied, so it is terminal.
-    ///
-    /// Never inlined: a batch's call is nothing to its loops, and in a function of their own
-    /// their registers and layout do not shift with whatever else the scan inlines.
+    // Never inlined: a batch's call is nothing to its loops, and in a function of their own
+    // their registers and layout do not shift with whatever else the scan inlines. Inlined, a
+    // change to the scan's keying alone gave Q2 2.35% more instructions (2026-12-15).
     #[inline(never)]
     pub(crate) fn update(&mut self, runs: Runs, inputs: &[(Input, i8)]) -> Result<(), AggError> {
         use Input::*;

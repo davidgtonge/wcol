@@ -21,7 +21,7 @@ use wcol_aggregate::stream;
 use wcol_aggregate::stream::{FrameKind, StreamError, StreamState};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 
 use super::coordinator::CoordinatorStep;
 use super::tail::{split_keys, Sees, Tail};
@@ -65,27 +65,19 @@ impl FinaliseError {
 
 impl From<FinaliseError> for WcolError {
     fn from(e: FinaliseError) -> Self {
-        let class = match e {
+        let error = match e {
             FinaliseError::Rows(why)
             | FinaliseError::Tail(why)
-            | FinaliseError::Values(ValuesError::Batch(why)) => return why.context("finaliser"),
-            FinaliseError::Unsupported(ref why) => why.class(),
-            FinaliseError::Stream(ref why) => reduce::stream_class(why),
-            FinaliseError::Values(ValuesError::Aggregate(ref why)) => reduce::aggregate_class(why),
+            | FinaliseError::Values(ValuesError::Batch(why)) => why,
+            FinaliseError::Unsupported(why) => why.into(),
+            FinaliseError::Stream(why) => reduce::stream_error(why),
+            FinaliseError::Values(ValuesError::Aggregate(why)) => reduce::aggregate_error(why),
             FinaliseError::StreamOfPairs
             | FinaliseError::StreamSortsOrLimits
             | FinaliseError::UnexpectedFrame(_)
-            | FinaliseError::Values(ValuesError::Frame(_)) => ErrorClass::Bug,
+            | FinaliseError::Values(ValuesError::Frame(_)) => format!("{e:?}").into(),
         };
-        let message = match e {
-            FinaliseError::Values(ValuesError::Aggregate(
-                wcol_aggregate::agg::AggError::Overflow,
-            )) => {
-                format!("finaliser: {}", reduce::COMPUTED_OVERFLOWS)
-            }
-            _ => format!("finaliser: {e:?}"),
-        };
-        WcolError::new(class, message)
+        error.context("finaliser")
     }
 }
 
@@ -179,6 +171,15 @@ fn rows_held_bytes(slots: Slots) -> Option<usize> {
         .decoded_input()?
         .checked_mul(2)?
         .checked_add(SINK_BYTES)
+}
+
+/// What a finaliser of `program` needs past its floor for a run of the rows it may spill, or
+/// nothing if it spills none.
+pub fn run_bytes(program: &FinaliseProgram) -> usize {
+    match program.input {
+        FinaliseInput::Rows if !split_keys(&program.steps).is_empty() => row_spill::RUN_BYTES,
+        FinaliseInput::Rows | FinaliseInput::Stream | FinaliseInput::Merge { .. } => 0,
+    }
 }
 
 /// What the floor of a task whose rows `keys` part holds for spilling them.
@@ -338,7 +339,6 @@ impl FinaliseTask {
                         .filter(|keys| !keys.is_empty())
                         .map(|keys| RowSpill::new(vec![keys], parts)),
                     scopes: Scopes::default(),
-                    next_scope: 0,
                     copied: 0,
                 }))
             }

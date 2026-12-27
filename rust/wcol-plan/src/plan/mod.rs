@@ -7,6 +7,8 @@ mod derived_keys;
 mod distributed;
 pub mod execution_graph;
 mod fingerprint_keys;
+#[cfg(feature = "native")]
+pub mod held;
 pub mod host_ffi;
 #[cfg_attr(not(feature = "iceberg"), path = "no_iceberg_append.rs")]
 pub mod iceberg_append;
@@ -35,7 +37,9 @@ mod subquery;
 mod table_files;
 mod union_table;
 
-pub use execution_graph::{ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram};
+pub use execution_graph::{
+    ExecutionGraph, ExecutionPlan, ExecutionTask, RootOutputKind, SlotId, TaskProgram,
+};
 pub use parquet_concat::{chunk_stats, concat_program, concat_program_from_footers};
 pub use physical_plan::{
     lower_to_physical, CrossSlot, FixedReducers, HashKeys, LeafStats, Merge,

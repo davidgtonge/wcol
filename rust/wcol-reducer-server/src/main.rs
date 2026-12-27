@@ -20,6 +20,7 @@
 //! - `GET /health`: liveness.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::unwrap_used)]
 
 mod protocol;
 
@@ -59,6 +60,9 @@ const THREADS: Threads = Threads {
 const CONNECTIONS: Connections = Connections {
     most: 2 * (MAX_STREAM_INPUT_PORTS + 1),
     idle: None,
+    request: None,
+    reply: None,
+    left: u64::MAX,
 };
 
 /// The reducer's task, alone in the process: the index the executor knows it by.
@@ -232,7 +236,7 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
     };
     let crossing = Crossing { inputs, outputs: 1 };
     let reducer =
-        alone(&program, crossing, u64::MAX, THREADS.into(), ring).map_err(StartError::Program)?;
+        alone(&program, crossing, u64::MAX, THREADS, ring).map_err(StartError::Program)?;
     drop(rings);
     // Each crossing end may wake the reducer until it is released: its end sent or taken.
     let ends = inputs as usize + 1;
@@ -255,7 +259,7 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
     thread::Builder::new()
         .name("reducer".into())
         .spawn(move || {
-            let ran = run_threads(prepared, &[], THREADS, Some(outside));
+            let ran = run_threads(prepared, &[], Some(outside));
             state.settle(match ran {
                 Ok(run) => Status::Done(report(&run)),
                 Err(e) => Status::Failed(e.into()),
@@ -272,11 +276,7 @@ fn report(run: &NativeRun<io::Sink>) -> Report {
         spilled_bytes: run.spilled_bytes,
         input_bytes: run.task_input_bytes.iter().sum(),
         input_copied: run.pipeline.input_copy_bytes,
-        step_ms: run
-            .step_time
-            .iter()
-            .sum::<std::time::Duration>()
-            .as_millis(),
+        run_ms: run.run_time.iter().sum::<std::time::Duration>().as_millis(),
         cpu_ms: usage.cpu.as_millis(),
         peak_rss_kib: usage.resident_peak / 1024,
     }

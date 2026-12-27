@@ -25,7 +25,7 @@ fn chunks(
     is_read: impl Fn(usize) -> bool,
 ) -> impl Iterator<Item = (usize, &IngestGroup, &IngestGroupChunk)> {
     let tasks: &[ExecutionTask] = match exec {
-        ExecutionPlan::Graph { tasks, .. } => tasks,
+        ExecutionPlan::Graph(graph) => &graph.tasks,
         ExecutionPlan::Footer(_) => &[],
     };
     (tasks.iter())

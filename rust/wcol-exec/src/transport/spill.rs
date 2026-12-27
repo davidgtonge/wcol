@@ -5,6 +5,8 @@
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
+use crate::program::codec::take;
+
 pub const SPILL_OP_RUN_PUT: u8 = 5;
 pub const SPILL_OP_RUN_COMMIT: u8 = 6;
 pub const SPILL_OP_RUN_READ: u8 = 7;
@@ -241,11 +243,9 @@ pub struct RunPutPlan {
     pub last: bool,
     /// Bytes in this part.
     pub byte_length: u64,
-    /// Records in the whole run.
-    pub record_count: u64,
 }
 
-const RUN_PUT_TRAILER: usize = 4 + 1 + 8 + 8;
+const RUN_PUT_TRAILER: usize = 4 + 1 + 8;
 
 #[derive(Clone, Debug)]
 pub struct RunReadPlan {
@@ -258,24 +258,25 @@ pub struct RunReadPlan {
 }
 
 pub fn decode_run_put_open(payload: &[u8]) -> WcolResult<RunPutPlan> {
-    if payload.len() < 4 + RUN_PUT_TRAILER {
-        return Err("run put open payload truncated".into());
-    }
-    let key_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-    let end = 4usize.saturating_add(key_len);
-    let key = std::str::from_utf8(payload.get(4..end).ok_or("run put key truncated")?)
+    let (key_len, cur) = Some(payload)
+        .filter(|open| open.len() >= 4 + RUN_PUT_TRAILER)
+        .and_then(<[u8]>::split_first_chunk)
+        .ok_or("run put open payload truncated")?;
+    let (key, mut cur) = cur
+        .split_at_checked(u32::from_le_bytes(*key_len) as usize)
+        .ok_or("run put key truncated")?;
+    let object_key = std::str::from_utf8(key)
         .map_err(|_| "run put key not utf-8")?
         .to_string();
-    let trailer = payload
-        .get(end..end.saturating_add(RUN_PUT_TRAILER))
-        .ok_or("run put trailer truncated")?;
-    Ok(RunPutPlan {
-        object_key: key,
-        part: u32::from_le_bytes(trailer[0..4].try_into().unwrap()),
-        last: trailer[4] != 0,
-        byte_length: u64::from_le_bytes(trailer[5..13].try_into().unwrap()),
-        record_count: u64::from_le_bytes(trailer[13..21].try_into().unwrap()),
-    })
+    let plan = || {
+        Some(RunPutPlan {
+            object_key,
+            part: u32::from_le_bytes(take(&mut cur)?),
+            last: take(&mut cur)? != [0],
+            byte_length: u64::from_le_bytes(take(&mut cur)?),
+        })
+    };
+    Ok(plan().ok_or("run put trailer truncated")?)
 }
 
 pub fn encode_run_put_open(plan: &RunPutPlan) -> WcolResult<Vec<u8>> {
@@ -289,31 +290,29 @@ pub fn encode_run_put_open(plan: &RunPutPlan) -> WcolResult<Vec<u8>> {
     out.extend_from_slice(&plan.part.to_le_bytes());
     out.push(u8::from(plan.last));
     out.extend_from_slice(&plan.byte_length.to_le_bytes());
-    out.extend_from_slice(&plan.record_count.to_le_bytes());
     Ok(out)
 }
 
 pub fn decode_run_read_open(payload: &[u8]) -> WcolResult<RunReadPlan> {
-    if payload.len() < 20 {
-        return Err("run read open payload truncated".into());
-    }
-    let key_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
-    let end = 4usize.saturating_add(key_len);
-    let key = std::str::from_utf8(payload.get(4..end).ok_or("run read key truncated")?)
+    let (key_len, cur) = Some(payload)
+        .filter(|open| open.len() >= 20)
+        .and_then(<[u8]>::split_first_chunk)
+        .ok_or("run read open payload truncated")?;
+    let (key, mut cur) = cur
+        .split_at_checked(u32::from_le_bytes(*key_len) as usize)
+        .ok_or("run read key truncated")?;
+    let object_key = std::str::from_utf8(key)
         .map_err(|_| "run read key not utf-8")?
         .to_string();
-    let trailer = payload
-        .get(end..end.saturating_add(20))
-        .ok_or("run read trailer truncated")?;
-    let until = u64::from_le_bytes(trailer[0..8].try_into().unwrap());
-    let offset = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
-    let length = u32::from_le_bytes(trailer[16..20].try_into().unwrap());
-    Ok(RunReadPlan {
-        object_key: key,
-        until,
-        offset,
-        length,
-    })
+    let plan = || {
+        Some(RunReadPlan {
+            object_key,
+            until: u64::from_le_bytes(take(&mut cur)?),
+            offset: u64::from_le_bytes(take(&mut cur)?),
+            length: u32::from_le_bytes(take(&mut cur)?),
+        })
+    };
+    Ok(plan().ok_or("run read trailer truncated")?)
 }
 
 pub fn encode_run_read_open(plan: &RunReadPlan) -> WcolResult<Vec<u8>> {
@@ -328,4 +327,78 @@ pub fn encode_run_read_open(plan: &RunReadPlan) -> WcolResult<Vec<u8>> {
     out.extend_from_slice(&plan.offset.to_le_bytes());
     out.extend_from_slice(&plan.length.to_le_bytes());
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run's open that is cut short says where, as the same failure every time.
+    #[test]
+    fn a_run_open_cut_short_says_where() {
+        let failed = |why: WcolError| (why.class(), why.as_str().to_string());
+        let bug = |why: &str| Some((ErrorClass::Bug, why.to_string()));
+        let key = "runs/7";
+        let put = RunPutPlan {
+            object_key: key.into(),
+            part: 3,
+            last: true,
+            byte_length: 1 << 40,
+        };
+        let wire = encode_run_put_open(&put).unwrap();
+        let decoded = |wire: &[u8]| {
+            decode_run_put_open(wire)
+                .map(|plan| {
+                    let RunPutPlan {
+                        object_key,
+                        part,
+                        last,
+                        byte_length,
+                    } = plan;
+                    (object_key, part, last, byte_length)
+                })
+                .map_err(failed)
+        };
+        assert_eq!(decoded(&wire), Ok((key.into(), 3, true, 1 << 40)));
+        for end in 0..wire.len() {
+            let why = match end < 4 + RUN_PUT_TRAILER {
+                true => "run put open payload truncated",
+                false => "run put trailer truncated",
+            };
+            assert_eq!(decoded(&wire[..end]).err(), bug(why));
+        }
+        let mut long_key = wire.clone();
+        long_key[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decoded(&long_key).err(), bug("run put key truncated"));
+        let mut not_text = wire.clone();
+        not_text[4] = 0xff;
+        assert_eq!(decoded(&not_text).err(), bug("run put key not utf-8"));
+
+        let read = RunReadPlan {
+            object_key: key.into(),
+            until: 1 << 33,
+            offset: 12345,
+            length: 4096,
+        };
+        let wire = encode_run_read_open(&read).unwrap();
+        let decoded = |wire: &[u8]| {
+            decode_run_read_open(wire)
+                .map(|plan| (plan.object_key, plan.until, plan.offset, plan.length))
+                .map_err(failed)
+        };
+        assert_eq!(decoded(&wire), Ok((key.into(), 1 << 33, 12345, 4096)));
+        for end in 0..wire.len() {
+            let why = match end < 20 {
+                true => "run read open payload truncated",
+                false => "run read trailer truncated",
+            };
+            assert_eq!(decoded(&wire[..end]).err(), bug(why));
+        }
+        let mut long_key = wire.clone();
+        long_key[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decoded(&long_key).err(), bug("run read key truncated"));
+        let mut not_text = wire.clone();
+        not_text[4] = 0xff;
+        assert_eq!(decoded(&not_text).err(), bug("run read key not utf-8"));
+    }
 }

@@ -13,12 +13,16 @@ use wcol_data::error::{ErrorClass, WcolError};
 use wcol_data::{emptied_views, WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
 
+#[cfg(feature = "native")]
+use super::held::HeldTable;
 use super::input::Input;
 use super::program::{ScanOutput, ScanProgram};
 use super::source::Next;
 use super::timings::{since, tick, Timings};
 pub use crate::tasks::output::Written;
-use crate::tasks::output::{combine, with_computed, OpenError, Output, Sizes};
+use crate::tasks::output::{
+    combine, compute_and_filter, with_computed, with_computed_again, OpenError, Output, Sizes,
+};
 use crate::tasks::reduce::Unsupported;
 use crate::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
 use crate::transport::spill::Grant;
@@ -90,18 +94,18 @@ impl ScanTaskError {
 /// its sizes pass what the machine counts ([`Unsupported::class`]).
 impl From<ScanTaskError> for WcolError {
     fn from(error: ScanTaskError) -> Self {
-        let class = match &error {
-            ScanTaskError::Combine(why) => why.class(),
-            ScanTaskError::Open(why) | ScanTaskError::Scan(why) => why.class(),
-        };
-        WcolError::new(class, error.to_string())
+        let message = error.to_string();
+        match error {
+            ScanTaskError::Combine(why) => WcolError::new(why.class(), message),
+            ScanTaskError::Open(why) | ScanTaskError::Scan(why) => why.saying(message),
+        }
     }
 }
 
 impl fmt::Display for ScanTaskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Combine(why) => write!(f, "the scan task cannot combine: {why:?}"),
+            Self::Combine(why) => write!(f, "the scan task cannot combine: {why}"),
             Self::Open(why) => write!(f, "the scan task cannot open: {why}"),
             Self::Scan(why) => write!(f, "the scan task failed: {why}"),
         }
@@ -148,7 +152,10 @@ fn bounded_column(program: &ScanProgram, planned: &[u32]) -> Option<u32> {
 }
 
 /// The columns `program` computes besides its row ids, if any.
-fn open_computing(program: &ScanProgram) -> Result<Option<Box<Computing>>, ScanTaskError> {
+fn open_computing(
+    program: &ScanProgram,
+    late: &[Predicate],
+) -> Result<Option<Box<Computing>>, ScanTaskError> {
     let after = computed_after_filter(program);
     if after.is_empty() {
         return Ok(None);
@@ -156,8 +163,8 @@ fn open_computing(program: &ScanProgram) -> Result<Option<Box<Computing>>, ScanT
     let (columns, row_id) = (program.source.input.columns(), program.row_id());
     let read = |id: u32| columns.contains(&id) || row_id == Some(id);
     let limits = computed_limits(program);
-    let computing =
-        Computing::open(&after, &program.catalog, read, limits).map_err(ScanTaskError::open)?;
+    let computing = Computing::staged(&after, &[late], &program.catalog, read, limits)
+        .map_err(ScanTaskError::open)?;
     Ok(Some(Box::new(computing)))
 }
 
@@ -234,10 +241,28 @@ impl ScanTask {
     /// Open `program`, its output ports' slots `slot_bytes` each: its frames are at most a
     /// slot.
     pub fn open(program: &ScanProgram, slot_bytes: usize) -> Result<Self, ScanTaskError> {
+        let source = Input::open(program, program.output.dictionaries());
+        Self::over(source.map_err(ScanTaskError::open)?, program, slot_bytes)
+    }
+
+    /// [`Self::open`] of a program that reads `table`, a table in memory.
+    #[cfg(feature = "native")]
+    pub fn open_held(
+        program: &ScanProgram,
+        slot_bytes: usize,
+        table: std::sync::Arc<dyn HeldTable>,
+    ) -> Result<Self, ScanTaskError> {
+        let source = Input::held(program, table).map_err(ScanTaskError::open)?;
+        Self::over(source, program, slot_bytes)
+    }
+
+    fn over(
+        mut source: Input,
+        program: &ScanProgram,
+        slot_bytes: usize,
+    ) -> Result<Self, ScanTaskError> {
         let catalog = &program.catalog;
         let batch_rows = program.batch_rows as usize;
-        let dictionaries = program.output.dictionaries();
-        let mut source = Input::open(program, dictionaries).map_err(ScanTaskError::open)?;
         let planned = &program.source.input.scanned_columns();
         let output = Output::open(
             &program.output,
@@ -250,10 +275,11 @@ impl ScanTask {
             bounded_column(program, planned),
         )
         .map_err(ScanTaskError::output)?;
-        let computing = open_computing(program)?;
         let remaining = fuse(program, planned, &mut source)?;
-        let [filter, late] = early_and_late(program, remaining)
-            .map(|predicates| residual_filter(&predicates, catalog, batch_rows));
+        let predicates = early_and_late(program, remaining);
+        let computing = open_computing(program, &predicates[1])?;
+        let [filter, late] =
+            predicates.map(|predicates| residual_filter(&predicates, catalog, batch_rows));
         let (filter, late) = (filter?, late?);
         Ok(Self {
             source,
@@ -315,8 +341,10 @@ impl ScanTask {
                             .map_err(ScanTaskError::scan)?
                             .ok_or(ScanTaskError::scan("a held batch is no longer lent"))?;
                         let selected = lent_selection([&*filter, &*late], fused);
-                        with_computed(&batch, computing, |batch| output.resume(batch, selected))
-                            .map_err(ScanTaskError::scan)?;
+                        with_computed_again(&batch, computing, |batch| {
+                            output.resume(batch, selected)
+                        })
+                        .map_err(ScanTaskError::scan)?;
                         break 'scan Ok(Action::Progress);
                     }
                     let started = tick();
@@ -440,7 +468,7 @@ impl ScanTask {
             false => None,
         };
         let written = match batch {
-            Some(batch) => with_computed(&batch, &mut self.computing, |batch| {
+            Some(batch) => with_computed_again(&batch, &mut self.computing, |batch| {
                 output.write(port, out, Some(batch))
             }),
             None => output.write(port, out, None),
@@ -555,9 +583,9 @@ fn early_and_late(program: &ScanProgram, remaining: Vec<Predicate>) -> [Vec<Pred
 }
 
 /// `batch`'s rows that the filters keep, to `output`: the residual filter's, then the late
-/// one's of the columns computed for them. A row output's time counts as build; a combine
-/// counts its own. Fused bits are borrowed from the scanner; a filter marks the AND of the
-/// rows before it and its predicates in its own mask.
+/// one's of the columns it tests, computed for them, with the other columns computed for its. A
+/// row output's time counts as build; a combine counts its own. Fused bits are borrowed from the
+/// scanner; a filter marks the AND of the rows before it and its predicates in its own mask.
 fn take(
     batch: &WcolBatch<'_>,
     fused_words: Option<&[u32]>,
@@ -577,17 +605,10 @@ fn take(
     };
     timings.filter += since(started);
     let started = tick();
-    if let Some(computing) = computing.as_mut() {
-        computing
-            .fill(batch, selected)
-            .map_err(ScanTaskError::scan)?;
-    }
-    let taken = with_computed(batch, computing, |batch| {
-        let selected = match late {
-            None => selected,
-            Some(late) => Some(late.select(batch, selected)?),
-        };
-        output.take(batch, selected)
+    let taken = compute_and_filter(batch, computing, 0, late, selected).and_then(|selected| {
+        with_computed(batch, computing, selected, |batch| {
+            output.take(batch, selected)
+        })
     });
     timings.build += since(started);
     taken.map_err(ScanTaskError::scan)

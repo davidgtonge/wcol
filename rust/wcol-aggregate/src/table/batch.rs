@@ -60,15 +60,20 @@ impl<'a> KeyBatch<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Consumed {
     All,
-    /// The table is full: this many leading rows were applied, and the next one needs a new
-    /// group that does not fit, for want of the [`Part`], or its sketches need more arena than
-    /// is left. Nothing from it or any later row was applied.
-    Full(usize, Part),
-    /// This many leading rows were applied, and the next one needs a column wider than it is
-    /// ([`widen`]). Nothing from it or any later row was applied.
+    /// This many leading rows were applied, and the table is short of this for the next one:
+    /// nothing from it or any later row was applied.
+    Stopped(usize, Short),
+}
+
+/// What a table lacks for the next row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Short {
+    /// Room in this part, for a new group or more of its sketches.
+    Of(Part),
+    /// Width in a column ([`widen`]).
     ///
     /// [`widen`]: super::widen
-    Narrow(usize, Widen),
+    Wide(Widen),
 }
 
 /// What a full table ran out of. Each grows on its own ([`grow`]).

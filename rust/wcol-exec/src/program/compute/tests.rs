@@ -1,6 +1,7 @@
 use wcol_predicate::{CmpOp, Literal};
 
 use super::*;
+use crate::program::Cursor;
 
 /// Expressions cross the wire whole, and a cut one does not decode.
 #[test]
@@ -31,6 +32,18 @@ fn expressions_round_trip() {
         ColumnExpr::Round {
             column: 3,
             places: -2,
+        },
+        ColumnExpr::Strftime {
+            column: 3,
+            ticks: Ticks::Of(TimeUnit::Millis),
+            format: "%Y é".into(),
+        },
+        ColumnExpr::AddInterval {
+            column: 3,
+            ticks: Ticks::Days,
+            unit: TimeUnit::Micros,
+            months: -14,
+            add: i64::MIN,
         },
         ColumnExpr::MapText {
             text: 3,
@@ -109,7 +122,20 @@ fn expressions_round_trip() {
             column: 4,
             to: CastTo::Date(TimeUnit::Micros),
         },
-        ColumnExpr::Floor { column: 5 },
+        ColumnExpr::Math {
+            column: 5,
+            f: MathFn::Floor,
+        },
+        ColumnExpr::Math {
+            column: 5,
+            f: MathFn::Exp,
+        },
+        ColumnExpr::Arith {
+            op: ArithOp::Pow,
+            left: 5,
+            right: 6,
+            of: Type::Float,
+        },
         ColumnExpr::Compare {
             op: CmpOp::GtEq,
             left: 5,
@@ -122,6 +148,13 @@ fn expressions_round_trip() {
                 after: String::new(),
             },
         },
+        ColumnExpr::MapText {
+            text: 2,
+            map: TextMap::SplitPart {
+                separator: "/".into(),
+                part: -2,
+            },
+        },
         ColumnExpr::Concat {
             parts: vec![2, 300, 2],
         },
@@ -130,9 +163,9 @@ fn expressions_round_trip() {
         let computed = Computed { id, expr };
         let mut wire = Vec::new();
         encode_computed(&computed, &mut wire);
-        let mut cur = &wire[..];
+        let mut cur = Cursor::new(&wire);
         assert_eq!(decode_computed(&mut cur).unwrap(), computed);
-        assert!(cur.is_empty());
-        assert!(decode_computed(&mut &wire[..wire.len() - 1]).is_err());
+        assert!(cur.exhausted());
+        assert!(decode_computed(&mut Cursor::new(&wire[..wire.len() - 1])).is_err());
     }
 }

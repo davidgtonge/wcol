@@ -43,6 +43,11 @@ fn a_function_plans_as_the_expression_it_is() {
         ("DATE_PART('dow', d)", "EXTRACT(DAYOFWEEK FROM d)"),
         ("DATETRUNC('quarter', d)", "DATE_TRUNC('quarter', d)"),
         ("IFNULL(n, 0)", "COALESCE(n, 0)"),
+        ("TRY_CAST(n AS DOUBLE)", "CAST(n AS DOUBLE)"),
+        ("TRY_CAST(n AS VARCHAR)", "CAST(n AS VARCHAR)"),
+        ("POW(n, f)", "POWER(n, f)"),
+        ("LOG(n)", "LOG10(n)"),
+        ("LOG(2, n)", "LOG10(n) / LOG10(2)"),
         ("ABS(n)", "CASE WHEN n < 0 THEN 0 - n ELSE n END"),
         ("CEIL(n)", "n"),
         ("GREATEST(n, NULL, n)", "GREATEST(n)"),
@@ -97,12 +102,133 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         "DATE_SUB('epoch', d, d)",
         "TRIM(a, b)",
         "TRIM(a, 'x', 'y')",
-        "SQRT(n)",
+        "SQRT(a)",
+        "POWER(n, d)",
+        "LOG(a)",
     ] {
         let refused = plan(expr);
         assert!(
             matches!(refused, Err(PlanError::Unsupported(_))),
             "{expr}: {refused:?}"
         );
+    }
+}
+
+/// Each level of a nested expression is planned once: twice each would be 2^30 steps here.
+#[test]
+fn a_nested_expression_plans_in_a_step_a_level() {
+    for (open, close) in [
+        ("CAST(", " AS BIGINT)"),
+        ("CAST(", " AS DOUBLE)"),
+        ("TRY_CAST(", " AS INTEGER)"),
+        ("SQRT(", ")"),
+        ("LOG(", ")"),
+        ("LOG(2, ", ")"),
+        ("LOG(", ", 2)"),
+        ("ROUND(", ")"),
+        ("ABS(", ")"),
+        ("GREATEST(", ", 1)"),
+        ("CASE WHEN n > 1 THEN ", " END"),
+        ("(", " + 1)"),
+        ("(-", ")"),
+    ] {
+        let nested = format!("{}f{}", open.repeat(30), close.repeat(30));
+        assert!(plan(&nested).is_ok(), "{open}{close}");
+    }
+    let lengths = format!(
+        "{}n{}",
+        "LENGTH(CAST(".repeat(20),
+        " AS VARCHAR))".repeat(20)
+    );
+    assert!(plan(&lengths).is_ok());
+}
+
+/// So is an operand read more than once: thrice each would be 3^30 steps here.
+#[test]
+fn an_operand_read_twice_is_planned_once() {
+    for (levels, open, close) in [
+        (30, "COALESCE(", ", 1)"),
+        (30, "COALESCE(f, ", ", 1)"),
+        (30, "IFNULL(", ", 1)"),
+        (30, "NULLIF(", ", 1)"),
+        (30, "NULLIF(n, ", ")"),
+        (20, "LENGTH(CONCAT(", ", 'x'))"),
+        (20, "LENGTH(CONCAT_WS('-', 'x', ", "))"),
+        (20, "STRPOS(CONCAT('x', ", "), 'x')"),
+        (30, "(0.5 * n % ", ")"),
+        (20, "CASE WHEN ", " > n THEN 1 END"),
+        (30, "CASE WHEN ", " BETWEEN 1 AND 2 THEN 1 END"),
+        (30, "CASE WHEN NOT ", " NOT BETWEEN n AND 2 THEN 1 END"),
+        (20, "CASE WHEN 1 + 1.5 < ", " THEN 1 END"),
+        (20, "LENGTH(CASE WHEN CONCAT(", ", '') > 'a' THEN 'b' END)"),
+    ] {
+        let nested = format!("{}n{}", open.repeat(levels), close.repeat(levels));
+        let planned = plan(&nested);
+        assert!(planned.is_ok(), "{open}{close}: {planned:?}");
+    }
+    // Of dates, which no number is.
+    for (levels, open, close) in [
+        (26, "CASE WHEN DATE_DIFF('month', d, ", ") > 1 THEN d END"),
+        (20, "CASE WHEN DATE_SUB('month', d, ", ") > 1 THEN d END"),
+        (20, "CASE WHEN DATE_SUB('month', ", ", d) > 1 THEN d END"),
+    ] {
+        let nested = format!("{}d{}", open.repeat(levels), close.repeat(levels));
+        let planned = plan(&nested);
+        assert!(planned.is_ok(), "{open}{close}: {planned:?}");
+    }
+    // Of texts.
+    for (open, close) in [
+        ("TRIM(", ", '/.')"),
+        ("LTRIM(", ")"),
+        ("REGEXP_REPLACE(", ", 'b+', 'c', 'g')"),
+        ("REGEXP_REPLACE(CONCAT(", ", 'x'), 'b+', 'c')"),
+    ] {
+        let nested = format!("{}a{}", open.repeat(20), close.repeat(20));
+        let planned = plan(&nested);
+        assert!(planned.is_ok(), "{open}{close}: {planned:?}");
+    }
+}
+
+/// The separator is joined with the texts of a `||`, not to the text they make.
+#[test]
+fn a_joined_argument_of_concat_ws_is_joined_with_the_rest() {
+    for (arg, part) in [("a || b", "a || b"), ("CAST(n AS VARCHAR)", "n || ''")] {
+        let joined = plan(&format!("CONCAT_WS('-', 'x', {arg})"));
+        let written = format!(
+            "SUBSTRING('-x' || CASE WHEN ({arg}) IS NOT NULL THEN '-' || {part} ELSE '' END, 2)"
+        );
+        assert!(joined.is_ok(), "{arg}: {joined:?}");
+        assert_eq!(joined, plan(&written), "{arg}");
+    }
+}
+
+/// A BETWEEN in another's value, which lowering leaves whole, plans as its comparisons do.
+#[test]
+fn a_nested_between_is_its_two_comparisons() {
+    let nested = |inner: &str| {
+        plan(&format!(
+            "CASE WHEN CASE WHEN {inner} THEN 1 END BETWEEN 1 AND 1 THEN 2 END"
+        ))
+    };
+    let compared = |inner: &str| {
+        plan(&format!(
+            "CASE WHEN CASE WHEN {inner} THEN 1 END >= 1 \
+             AND CASE WHEN {inner} THEN 1 END <= 1 THEN 2 END"
+        ))
+    };
+    for (between, comparisons) in [
+        ("f * 2 BETWEEN n AND 3", "f * 2 >= n AND f * 2 <= 3"),
+        ("a NOT BETWEEN 'a' AND b", "a < 'a' OR a > b"),
+        ("NOT n BETWEEN 1 AND 2", "n < 1 OR n > 2"),
+        ("NOT n NOT BETWEEN 1 AND 2", "n >= 1 AND n <= 2"),
+        (
+            "d BETWEEN DATE '2020-01-01' AND ts",
+            "d >= DATE '2020-01-01' AND d <= ts",
+        ),
+        ("1 BETWEEN n AND 2", "1 >= n AND 1 <= 2"),
+    ] {
+        let planned = nested(between);
+        assert!(planned.is_ok(), "{between}: {planned:?}");
+        assert_eq!(planned, compared(comparisons), "{between}");
     }
 }

@@ -9,17 +9,23 @@
 //! chunked, keep-alive, and replies that are text, JSON or a chunked stream, written from the
 //! caller's own buffers.
 
+#![warn(clippy::unwrap_used)]
+
+use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 32;
 /// The read buffer of a connection, which a request body is read through.
 const READ_BUFFER: usize = 64 * 1024;
+/// How long a connection that is to be closed is read on, unheard: one closed before all that its
+/// client sends has come is reset, and the client may lose the reply.
+const LINGER: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -36,6 +42,9 @@ pub struct Request<'a> {
     /// Names, in the case they were sent in, and values.
     pub headers: Vec<(String, String)>,
     pub body: &'a mut dyn Read,
+    /// Whether whoever sent it has closed the connection, or the half of it that it sends on, which
+    /// looks the same from here. For once its body is read.
+    pub is_gone: &'a (dyn Fn() -> bool + Sync),
 }
 
 impl Request<'_> {
@@ -53,9 +62,12 @@ fn find<'h>(headers: &'h [(String, String)], name: &str) -> Option<&'h str> {
 pub enum Reply {
     Text(u16, String),
     /// Its status, headers of its own, and its body.
-    Json(u16, Vec<(&'static str, String)>, String),
+    Json(u16, Vec<(&'static str, String)>, Body),
     Stream(Writes),
 }
+
+/// Text, and whatever is to be held until it is sent.
+pub type Body = Box<dyn AsRef<str> + Send>;
 
 /// A streamed reply's body: sent chunked as the closure writes it, each write one chunk sent
 /// as it is written; the reply ends when the closure returns.
@@ -66,8 +78,15 @@ pub type Writes = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + Send>;
 pub struct Connections {
     /// The most open at once. One more is answered 503 and closed.
     pub most: usize,
-    /// How long one may neither send nor take a byte; `None` for ever.
+    /// How long one may neither send nor take a byte; `None` for ever, as of all of these.
     pub idle: Option<Duration>,
+    /// How long a request may take to come, from its first byte to its body's last.
+    pub request: Option<Duration>,
+    /// How long a reply may take to go.
+    pub reply: Option<Duration>,
+    /// The most of a body its handler left that is read, for the requests after it. After a longer
+    /// one the connection is closed.
+    pub left: u64,
 }
 
 /// Serve `handler` on `listener`, each connection on its own thread, for as long as the process
@@ -77,7 +96,7 @@ pub fn serve<F>(listener: &TcpListener, connections: Connections, handler: F)
 where
     F: Fn(Request<'_>) -> Reply + Send + Sync + 'static,
 {
-    let Connections { most, idle } = connections;
+    let most = connections.most;
     let handler = Arc::new(handler);
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
@@ -100,7 +119,7 @@ where
         let (handler, served) = (Arc::clone(&handler), Open(Arc::clone(&open)));
         let serve = move || {
             let _served = served;
-            if let Err(why) = connection(&stream, idle, &*handler) {
+            if let Err(why) = connection(&stream, connections, &*handler) {
                 eprintln!("connection: {why}");
             }
         };
@@ -119,31 +138,116 @@ impl Drop for Open {
     }
 }
 
+/// A connection, no read or write of which lasts longer than it may be idle, nor past the end of the
+/// time that what it is part of has.
+struct Timed<'a> {
+    stream: &'a TcpStream,
+    idle: Option<Duration>,
+    end: Cell<Option<Instant>>,
+}
+
+impl Timed<'_> {
+    /// Have what comes next take at most so long in all.
+    fn within(&self, most: Option<Duration>) -> io::Result<()> {
+        self.end.set(most.map(|most| Instant::now() + most));
+        self.stream.set_read_timeout(self.idle)?;
+        self.stream.set_write_timeout(self.idle)
+    }
+
+    /// How long the next read or write may last, if that is not how long it may be idle.
+    fn left(&self) -> io::Result<Option<Duration>> {
+        let Some(end) = self.end.get() else {
+            return Ok(None);
+        };
+        match end.saturating_duration_since(Instant::now()) {
+            Duration::ZERO => Err(ErrorKind::TimedOut.into()),
+            left => Ok(Some(self.idle.map_or(left, |idle| idle.min(left)))),
+        }
+    }
+}
+
+impl Read for &Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(left) = self.left()? {
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        let mut stream = self.stream;
+        stream.read(buf)
+    }
+}
+
+impl Write for &Timed<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(left) = self.left()? {
+            self.stream.set_write_timeout(Some(left))?;
+        }
+        let mut stream = self.stream;
+        stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut stream = self.stream;
+        stream.flush()
+    }
+}
+
+/// Whether `stream`, of which nothing is being read, was closed from its other end.
+fn is_gone(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let next = stream.peek(&mut [0]);
+    let blocking = stream.set_nonblocking(false);
+    match next {
+        Ok(read) => read == 0,
+        Err(why) => {
+            blocking.is_err()
+                || !matches!(why.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+        }
+    }
+}
+
 /// Requests on one keep-alive connection, in order.
 fn connection(
     stream: &TcpStream,
-    idle: Option<Duration>,
+    limits: Connections,
     handler: &dyn Fn(Request<'_>) -> Reply,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(idle)?;
-    stream.set_write_timeout(idle)?;
-    let mut writer = BufWriter::new(stream);
-    let mut reader = BufReader::with_capacity(READ_BUFFER, stream);
+    let timed = Timed {
+        stream,
+        idle: limits.idle,
+        end: Cell::new(None),
+    };
+    let mut writer = BufWriter::new(&timed);
+    let mut reader = BufReader::with_capacity(READ_BUFFER, &timed);
     loop {
+        timed.within(None)?;
         // One that says nothing for so long is done, as one that closes is.
-        let head = match read_head(&mut reader) {
+        match reader.fill_buf() {
+            Ok(come) if !come.is_empty() => {}
+            Err(why) if !is_late(&why) => return Err(why),
+            _ => return Ok(()),
+        }
+        timed.within(limits.request)?;
+        let read =
+            read_head(&mut reader).and_then(|head| head.map(|head| Head::parse(&head)).transpose());
+        let head = match read {
             Ok(Some(head)) => head,
-            Ok(None) => break,
-            Err(why) if matches!(why.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Ok(None) => return Ok(()),
+            Err(why) if why.kind() == ErrorKind::InvalidData => {
+                timed.within(limits.reply)?;
+                write_reply(&mut writer, Reply::Text(400, why.to_string()))?;
+                return linger(&timed, &mut reader);
+            }
+            Err(why) if is_late(&why) => return Ok(()),
             Err(why) => return Err(why),
         };
-        let head = Head::parse(&head)?;
         if head.expect_continue {
             writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             writer.flush()?;
         }
-        let reply = {
+        let (reply, whole) = {
             let mut body: Box<dyn Read + '_> = if head.chunked {
                 Box::new(Chunked {
                     inner: &mut reader,
@@ -158,16 +262,34 @@ fn connection(
                 target: head.target,
                 headers: head.headers,
                 body: &mut *body,
+                is_gone: &|| is_gone(stream),
             });
             // The next request starts after this body, whatever the handler read.
-            io::copy(&mut body, &mut io::sink())?;
-            reply
+            let most = limits.left.saturating_add(1);
+            let left = io::copy(&mut body.take(most), &mut io::sink());
+            (reply, left.is_ok_and(|left| left < most))
         };
+        timed.within(limits.reply)?;
         write_reply(&mut writer, reply)?;
+        if !whole {
+            return linger(&timed, &mut reader);
+        }
         if head.close {
-            break;
+            return Ok(());
         }
     }
+}
+
+fn is_late(why: &io::Error) -> bool {
+    matches!(why.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+/// End a connection whose client may still be sending, once its reply is written.
+fn linger(timed: &Timed<'_>, reader: &mut impl Read) -> io::Result<()> {
+    timed.stream.shutdown(Shutdown::Write)?;
+    timed.within(Some(LINGER))?;
+    // However it ends, it is over.
+    let _ = io::copy(reader, &mut io::sink());
     Ok(())
 }
 
@@ -197,6 +319,15 @@ impl Head {
             })
             .collect();
         let header = |name: &str| find(&headers, name).map(str::to_ascii_lowercase);
+        // Of two lengths, another server on the way here may have taken the other.
+        let framed = (headers.iter()).filter(|(name, _)| {
+            ["content-length", "transfer-encoding"]
+                .iter()
+                .any(|it| name.eq_ignore_ascii_case(it))
+        });
+        if framed.count() > 1 {
+            return Err(invalid("more than one length of the body"));
+        }
         Ok(Self {
             method: match request.method {
                 Some("GET") => Method::Get,
@@ -206,12 +337,17 @@ impl Head {
             },
             target: request.path.unwrap_or("/").to_string(),
             length: match header("content-length") {
-                Some(value) => value
-                    .parse()
-                    .map_err(|_| invalid("unparsable Content-Length"))?,
+                Some(value) => (value.parse().ok())
+                    // Which parses `+26` too.
+                    .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
+                    .ok_or_else(|| invalid("unparsable Content-Length"))?,
                 None => 0,
             },
-            chunked: header("transfer-encoding").is_some_and(|v| v.contains("chunked")),
+            chunked: match header("transfer-encoding").as_deref() {
+                None => false,
+                Some("chunked") => true,
+                Some(_) => return Err(invalid("a Transfer-Encoding other than chunked")),
+            },
             close: header("connection").is_some_and(|v| v == "close"),
             expect_continue: header("expect").is_some_and(|v| v == "100-continue"),
             headers,
@@ -258,7 +394,9 @@ impl<R: BufRead> Read for Chunked<R> {
             let mut line = String::new();
             read_line(&mut self.inner, &mut line)?;
             let size = line.split(';').next().unwrap_or("").trim();
-            self.left = u64::from_str_radix(size, 16).map_err(|_| invalid("bad chunk size"))?;
+            self.left = (u64::from_str_radix(size, 16).ok())
+                .filter(|_| size.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .ok_or_else(|| invalid("bad chunk size"))?;
             if self.left == 0 {
                 // Trailers, if any, end with a blank line.
                 loop {
@@ -282,6 +420,9 @@ impl<R: BufRead> Read for Chunked<R> {
         if self.left == 0 {
             let mut crlf = [0u8; 2];
             self.inner.read_exact(&mut crlf)?;
+            if crlf != *b"\r\n" {
+                return Err(invalid("a chunk longer than its size"));
+            }
         }
         Ok(n)
     }
@@ -306,7 +447,7 @@ fn write_reply(writer: &mut impl Write, reply: Reply) -> io::Result<()> {
     match reply {
         Reply::Text(code, body) => write_body(writer, code, "text/plain", &[], &body)?,
         Reply::Json(code, headers, body) => {
-            write_body(writer, code, "application/json", &headers, &body)?;
+            write_body(writer, code, "application/json", &headers, (*body).as_ref())?;
         }
         Reply::Stream(source) => {
             writer.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
@@ -391,6 +532,96 @@ mod tests {
         let whole = &b"3;ext=1\r\nabc\r\n0\r\ntrailer: 1\r\n\r\n"[..];
         chunked(whole).read_to_end(&mut body).unwrap();
         assert_eq!(body, b"abc");
+        for wrong in [&b"+3\r\nabc\r\n0\r\n\r\n"[..], b"3\r\nabcd\r\n0\r\n\r\n"] {
+            assert!(chunked(wrong).read_to_end(&mut Vec::new()).is_err());
+        }
+    }
+
+    const FREE: Connections = Connections {
+        most: 8,
+        idle: None,
+        request: None,
+        reply: None,
+        left: u64::MAX,
+    };
+
+    /// All that a server of `limits` replies to `sent`, on a connection that then stays open.
+    fn replies(limits: Connections, sent: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        thread::spawn(move || serve(&listener, limits, |_| Reply::Text(200, "ok".into())));
+        // It may stop reading before the end.
+        let _ = stream.write_all(sent);
+        let mut replies = String::new();
+        stream.read_to_string(&mut replies).unwrap();
+        replies
+    }
+
+    #[test]
+    fn a_request_that_is_none_is_told_so() {
+        for head in [
+            "POST / HTTP/1.1\r\nContent-Length: ten\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: xchunked\r\n\r\n",
+            "\u{16}\u{3}\r\n\r\n",
+        ] {
+            let said = replies(FREE, head.as_bytes());
+            assert!(said.starts_with("HTTP/1.1 400 "), "{head:?}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_body_too_long_to_read_ends_the_connection_after_its_reply() {
+        let limits = Connections { left: 10, ..FREE };
+        let get = "GET / HTTP/1.1\r\nConnection: close\r\n\r\n";
+        let post = |length: usize| format!("POST / HTTP/1.1\r\nContent-Length: {length}\r\n\r\n");
+        let short = format!("{}{}{get}", post(10), "x".repeat(10));
+        assert_eq!(
+            replies(limits, short.as_bytes()).matches("200 OK").count(),
+            2
+        );
+        let long = format!("{}{}", post(1 << 40), "x".repeat(1 << 20));
+        assert_eq!(
+            replies(limits, long.as_bytes()).matches("200 OK").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_request_that_trickles_in_is_given_up() {
+        let limits = Connections {
+            most: 1,
+            idle: Some(Duration::from_secs(5)),
+            request: Some(Duration::from_millis(200)),
+            ..FREE
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        thread::spawn(move || serve(&listener, limits, |_| Reply::Text(200, "ok".into())));
+        let began = Instant::now();
+        // Until it is closed from there.
+        while stream.write_all(b"G").is_ok() {
+            assert!(began.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(began.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn whoever_left_is_known_to_be_gone() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (served, _) = listener.accept().unwrap();
+        assert!(!is_gone(&served));
+        stream.write_all(b"GET").unwrap();
+        assert!(!is_gone(&served));
+        assert_eq!((&served).read(&mut [0; 8]).unwrap(), 3);
+        drop(stream);
+        while !is_gone(&served) {
+            thread::yield_now();
+        }
     }
 
     /// One request on a connection of its own to `addr`, and its reply's first line.
@@ -408,10 +639,7 @@ mod tests {
     fn a_connection_past_the_limit_is_answered_busy_and_not_served() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let one = Connections {
-            most: 1,
-            idle: None,
-        };
+        let one = Connections { most: 1, ..FREE };
         thread::spawn(move || serve(&listener, one, |_| Reply::Text(200, "ok".into())));
         let (kept, first) = ask(addr);
         assert_eq!(first, "HTTP/1.1 200 OK\r\n");

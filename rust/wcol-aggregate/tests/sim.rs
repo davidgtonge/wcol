@@ -11,6 +11,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::panic;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +26,9 @@ use partials::{
     PartialKeyPart, PartialSnapshot, PartialStat, INT_FLAGS,
 };
 use wcol_aggregate::agg::{Agg, AggError, IntRows, Runs};
+use wcol_aggregate::combine::{
+    CombineMode, Combiner, CombinerConfig, Combining, Route, Taking, Wrote,
+};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::DecodeError;
 use wcol_aggregate::pack::CANONICAL;
@@ -49,7 +54,7 @@ thread_local! {
     static LIMIT: Cell<isize> = const { Cell::new(isize::MAX) };
 }
 
-#[allow(
+#[expect(
     clippy::undocumented_unsafe_blocks,
     reason = "each call hands the caller's own arguments to `System`, or fails as an allocator may"
 )]
@@ -797,6 +802,14 @@ impl Host {
     }
 }
 
+/// `c`'s way of taking rows while it combines locally.
+fn locally(c: &mut Combiner) -> Combining<'_> {
+    match c.taking() {
+        Taking::Local(local) => local,
+        Taking::Forward(_) => panic!("the combiner forwards"),
+    }
+}
+
 /// The length of the whole frames that start `bytes`, as many as `max` bytes hold, and at least
 /// one; or all of `bytes` from a frame it cuts or a bad header, which the reducer refuses.
 fn whole_frames(bytes: &[u8], max: usize) -> usize {
@@ -838,8 +851,9 @@ fn run_tampered(
     tamper: Tamper,
     read_at: ReadAt,
 ) -> Result<(Vec<u8>, Stats), Error> {
-    on_host_thread(move || {
+    on_host_thread(WATCHDOG, move |steps| {
         host_run(
+            steps,
             c,
             inputs,
             seed,
@@ -860,22 +874,75 @@ fn run_granting(
     pool: isize,
 ) -> (Vec<u8>, Stats) {
     let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::Pool(pool));
-    on_host_thread(move || host_run(c, inputs, seed, max_chunk, store, grants)).unwrap()
+    on_host_thread(WATCHDOG, move |steps| {
+        host_run(steps, c, inputs, seed, max_chunk, store, grants)
+    })
+    .unwrap()
 }
 
-/// Run `host` on its own thread with a deadline: a reducer that loops inside one `step` never
-/// returns to the host, so [`MAX_STEPS`] cannot catch it. A panic on the host's thread is
-/// raised again here.
-fn on_host_thread(
-    host: impl FnOnce() -> Result<(Vec<u8>, Stats), Error> + Send + 'static,
-) -> Result<(Vec<u8>, Stats), Error> {
-    let host = thread::spawn(host);
-    let deadline = Instant::now() + WATCHDOG;
+/// The steps a host was last seen to have taken, and when it was first seen at them.
+struct Watch {
+    steps: usize,
+    since: Instant,
+}
+
+impl Watch {
+    fn start(now: Instant) -> Self {
+        Self {
+            steps: 0,
+            since: now,
+        }
+    }
+
+    /// How long the host, seen at `steps` `now`, has been there.
+    fn still(&mut self, steps: usize, now: Instant) -> Duration {
+        if steps != self.steps {
+            (self.steps, self.since) = (steps, now);
+        }
+        now - self.since
+    }
+}
+
+/// A run of any length goes on while it steps, one step however late; one that stops stepping
+/// has been still since its last.
+#[test]
+fn a_watched_run_is_still_only_since_its_last_step() {
+    let (start, minute) = (Instant::now(), Duration::from_secs(60));
+    let mut watch = Watch::start(start);
+    for step in 1..100 {
+        let now = start + minute * step;
+        assert_eq!(watch.still(step as usize, now), Duration::ZERO);
+    }
+    assert_eq!(watch.still(99, start + minute * 101), 2 * minute);
+}
+
+/// A run that takes a step and hangs in the next fails.
+#[test]
+#[should_panic(expected = "the reducer made no progress for 100ms")]
+fn a_run_that_hangs_inside_a_step_fails() {
+    on_host_thread(Duration::from_millis(100), |steps| {
+        steps.fetch_add(1, Ordering::Relaxed);
+        loop {
+            thread::park();
+        }
+    })
+}
+
+/// Run `host` on its own thread, watched for `limit` without progress: a reducer that loops
+/// inside one `step` never returns to the host, so [`MAX_STEPS`] cannot catch it. `host` counts
+/// its steps in what it is given. However long the run takes, on however busy a machine, it goes
+/// on while they do. A panic on the host's thread is raised again here.
+fn on_host_thread<T: Send + 'static>(
+    limit: Duration,
+    host: impl FnOnce(&AtomicUsize) -> T + Send + 'static,
+) -> T {
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&steps);
+    let host = thread::spawn(move || host(&counted));
+    let mut watch = Watch::start(Instant::now());
     while !host.is_finished() {
-        assert!(
-            Instant::now() < deadline,
-            "the reducer made no progress for {WATCHDOG:?}"
-        );
+        let still = watch.still(steps.load(Ordering::Relaxed), Instant::now());
+        assert!(still < limit, "the reducer made no progress for {limit:?}");
         thread::sleep(Duration::from_millis(1));
     }
     host.join()
@@ -921,7 +988,7 @@ fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (V
     grown
 }
 
-/// Far longer than any simulated run takes, even unoptimised.
+/// Far longer than any step takes, even unoptimised on a busy machine.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
 /// The host's store: which requests it fails, what it does to a run it seals, and where it
@@ -958,7 +1025,9 @@ fn check_step(s: StepBytes, most: isize) {
 /// Asserts, beside what [`run`] says, that the reducer holds at most its floor, the growths
 /// granted by `grants`, and a carry an input when the host cuts frames; and, within the step a
 /// growth is granted to, its temporary bytes too, which are free again once that step returns.
+/// Counts the steps that return in `steps`, for [`on_host_thread`].
 fn host_run(
+    steps: &AtomicUsize,
     c: Config,
     inputs: Vec<Vec<u8>>,
     seed: u64,
@@ -1014,6 +1083,7 @@ fn host_run(
         reset_peak();
         let mut action = step(&mut r, event);
         let peak = held + peak_bytes() - before;
+        steps.fetch_add(1, Ordering::Relaxed);
         let budget = floor + granted + std::mem::take(&mut lent);
         held += live_bytes() - before;
         let kept = floor + granted;
@@ -2154,7 +2224,7 @@ fn a_rank_must_name_a_count_of_a_grouped_query() {
 }
 
 #[test]
-fn having_drops_groups_before_the_rank_resident_or_spilled() {
+fn having_drops_groups_before_a_cut_resident_or_spilled() {
     let mut rng = Rng(41);
     let streams: Vec<_> = (0..3)
         .map(|_| input(&mut rng, Keys::Numeric, 3, 200, 400))
@@ -2178,7 +2248,7 @@ fn having_drops_groups_before_the_rank_resident_or_spilled() {
             min,
             max,
         });
-        for cut in [Cut::None, Cut::Rank(0)] {
+        for cut in [Cut::None, Cut::Rank(0), Cut::Least, Cut::Any] {
             let limit = Limit {
                 skip: 0,
                 fetch: Some(5),
@@ -2193,7 +2263,13 @@ fn having_drops_groups_before_the_rank_resident_or_spilled() {
                 let (out, _) = run(c, bytes.clone(), 1, 3_000, NEVER).unwrap();
                 let (got, ..) = read_output(&grouped_schema(), &out);
                 let case = format!("{limit:?}, {groups} groups");
-                assert_top(Keys::Numeric, &got, &kept, &limit, &case);
+                if cut == Cut::Any {
+                    // Any five of them.
+                    assert_eq!(got.len(), kept.len().min(5), "{case}");
+                    assert!(got.iter().all(|(k, v)| kept.get(k) == Some(v)), "{case}");
+                } else {
+                    assert_top(Keys::Numeric, &got, &kept, &limit, &case);
+                }
             }
         }
     }
@@ -2788,13 +2864,29 @@ fn folding_many_pairs_into_few_groups_widens_or_spills_first() {
     }
 }
 
+/// Pairs that fit the table, but not the wider column their fold needs, spill to fold fewer at a
+/// time: into partitions the emptied table is widened for, so that none splits for want of it.
+#[test]
+fn a_fold_with_no_room_to_widen_spills_its_pairs_once() {
+    let shape = Distinct::Exact(Pairs::Numeric);
+    let pairs: Vec<_> = (0..3).flat_map(|a| pairs_of(a, 0..40)).collect();
+    let mut snap = shape.partial(&pairs);
+    let pairs = snap.groups.iter_mut();
+    pairs.for_each(|pair| pair.stats[1] = int_stat(200, 1));
+    let (bytes, payloads) = stream_of(&shape.schema(), vec![snap]);
+    let c = config(shape.schema(), 1, 200, 64);
+    let (out, stats) = run(c, vec![bytes], 1, 2_000, NEVER).unwrap();
+    let case = format!("{stats:?}");
+    assert_same(&shape.output(&out).0, &shape.expect(&payloads).0, &case);
+    assert_eq!((stats.spills, stats.split), (1, 0), "{case}");
+}
+
 /// A combiner of COUNT(DISTINCT)s alone updates no state: every pair it sends counts 0, the
 /// pairs of NULL values among them, and the reducer counts each group's present values,
 /// resident or spilled, as the rows hold them. Ungrouped, as Q4, and grouped, as Q8.
 #[test]
 fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_values() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route, Wrote};
     const ROWS: usize = 3000;
     for (seed, pairs) in [Pairs::Ungrouped, Pairs::Numeric].into_iter().enumerate() {
         let schema = pairs.schema_of(ALONE);
@@ -2871,11 +2963,11 @@ fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_val
         c.pass(ROWS as u64);
         let mut at = 0;
         while at < ROWS {
-            let n = c
+            let n = locally(&mut c)
                 .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
                 .unwrap();
             let runs = row_runs(&ids[..n], &each);
-            at += c
+            at += locally(&mut c)
                 .update(runs, &[(Input::Present(&present[at..at + n]), 0)])
                 .unwrap();
             if at < ROWS {
@@ -3705,7 +3797,6 @@ fn an_oversized_config_fails_before_allocating() {
 #[test]
 fn a_combiner_allocates_its_bytes_once_and_never_after() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
     use wcol_aggregate::schema::{Part, APPROX_DISTINCT};
     let aggs = vec![
         AggSpec {
@@ -3761,7 +3852,7 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     };
     c.pass(3000);
     while at < 3000 {
-        let n = c
+        let n = locally(&mut c)
             .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
             .unwrap();
         let sketched = Input::Int {
@@ -3769,7 +3860,9 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
             present: &present[at..at + n],
         };
         let runs = row_runs(&ids[..n], &each);
-        at += c.update(runs, &[(Input::Rows, 0), (sketched, 0)]).unwrap();
+        at += locally(&mut c)
+            .update(runs, &[(Input::Rows, 0), (sketched, 0)])
+            .unwrap();
         // Short of the end, the table or its sketches are full.
         if at < 3000 {
             send(&mut c);
@@ -3786,7 +3879,6 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
 #[test]
 fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
     use wcol_aggregate::schema::Part;
     const WINDOW: usize = 1 << 18;
     const BATCH: usize = 1 << 12;
@@ -3833,7 +3925,7 @@ fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
         c.pass(BATCH as u64);
         let mut at = 0;
         while at < BATCH {
-            let n = c
+            let n = locally(&mut c)
                 .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
                 .unwrap();
             let summed = Input::Int {
@@ -3841,7 +3933,9 @@ fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
                 present: &present[..n],
             };
             let runs = row_runs(&ids[..n], &each);
-            at += c.update(runs, &[(Input::Rows, 0), (summed, 0)]).unwrap();
+            at += locally(&mut c)
+                .update(runs, &[(Input::Rows, 0), (summed, 0)])
+                .unwrap();
             // Short of the batch's end, the table is full.
             if at < BATCH {
                 send(&mut c);
@@ -4139,6 +4233,37 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
     }
 }
 
+/// A heavy group's pairs are spilled once more than they would be alone, whatever is beside them:
+/// a rebuild's first split parts the heaviest group's by their own hash, rather than write them
+/// again at every split until no other group is left with them.
+#[test]
+fn a_heavy_groups_pairs_are_not_spilled_again_with_the_groups_beside_it() {
+    let shape = Distinct::Exact(Pairs::Numeric);
+    let heavy = pairs_of(0, 0..8_000);
+    let light: Vec<_> = (1..20_001).map(|a| (a, Some(1))).collect();
+    // Frames that each hold a part of every group there is, as scans send them.
+    let spilled = |pairs: &[&[Pair]]| {
+        let part = |i| -> Vec<_> {
+            let some =
+                |pairs: &&[Pair]| pairs[i..].iter().copied().step_by(100).collect::<Vec<_>>();
+            pairs.iter().flat_map(some).collect()
+        };
+        let partials = (0..100).map(|i| shape.partial(&part(i))).collect();
+        let (bytes, payloads) = stream_hashed(&shape.schema(), partials, canonical_hash);
+        let c = config(shape.schema(), 1, 64, 64);
+        let (out, stats) = run(c, vec![bytes], 1, 2_000, NEVER).unwrap();
+        let (got, _) = shape.output(&out);
+        assert_same(&got, &shape.expect(&payloads).0, &format!("{stats:?}"));
+        stats.spilled_groups
+    };
+    let (alone, beside) = (spilled(&[&heavy]), spilled(&[&light]));
+    let together = spilled(&[&heavy, &light]);
+    assert!(
+        together <= alone + beside + heavy.len() as u64,
+        "{together} spilled, {alone} and {beside} apart"
+    );
+}
+
 /// Thousands of spills through a table of two groups, the host granting a few blocks and
 /// refusing the rest: what the reducer knows of its spills is a descriptor a partition, so every
 /// step holds within its floor and what was granted however many it spills ([`host_run`]'s
@@ -4434,8 +4559,12 @@ fn any_one_growth_refused_changes_no_group() {
         (c.block_memory, c.limit) = (blocks * c.io_bytes, limit.clone());
         let run = |nth: usize| {
             let (c, inputs) = (c.clone(), vec![stream.clone()]);
+            // Another seed a run: other stale answers, and other cuts of the input.
+            let seed = nth as u64;
             let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::AllBut(nth));
-            let ran = on_host_thread(move || host_run(c, inputs, 1, 2_000, store, grants));
+            let ran = on_host_thread(WATCHDOG, move |steps| {
+                host_run(steps, c, inputs, seed, 2_000, store, grants)
+            });
             let (out, stats) = ran.unwrap();
             let case = format!("case {i}, growth {nth} refused: {stats:?}");
             assert_same(&read_output(&schema, &out).0, &expect, &case);
@@ -4559,4 +4688,104 @@ fn rows_that_hardly_repeat_bypass_the_lookup_and_rebuild_alike() {
             }
         }
     }
+}
+
+/// Random runs: of plain groups or a distinct count's pairs, light groups beside a heavy one,
+/// through tables of a few groups or of all, with blocks kept, growths granted and groups cut at
+/// random, by a host that answers late and out of turn ([`host_run`]). Each outputs the oracle's
+/// groups; one that does not runs alone by its number.
+#[test]
+fn random_runs_output_the_oracles_groups() {
+    const RUNS: u64 = 200;
+    let (mut split, mut refused, mut widened) = (0, 0, 0);
+    for nth in 0..RUNS {
+        let mut rng = Rng((nth + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let pick = |rng: &mut Rng, of: &[usize]| of[rng.below(of.len())];
+        let keys = [Keys::Numeric, Keys::Strings][rng.below(2)];
+        let shape = [
+            None,
+            None,
+            Some(Distinct::Exact(Pairs::Numeric)),
+            Some(Distinct::Exact(Pairs::Strings)),
+            Some(Distinct::Alone(Pairs::Numeric)),
+            Some(Distinct::Alone(Pairs::Ungrouped)),
+            Some(Distinct::WithSketch),
+        ][rng.below(7)];
+        let schema = shape.map_or(keys.schema(), Distinct::schema);
+        let (light, heavy) = (
+            pick(&mut rng, &[0, 5, 60, 400]),
+            pick(&mut rng, &[1, 50, 500]),
+        );
+        let mut rows = pairs_of(0, 0..heavy);
+        rows.extend((1..=light).flat_map(|a| pairs_of(a, 0..1 + a % 4)));
+        rows.extend_from_within(..rows.len() / 2);
+        if rng.below(3) > 0 {
+            for i in (1..rows.len()).rev() {
+                rows.swap(i, rng.below(i + 1));
+            }
+        }
+        let inputs = 1 + rng.below(4);
+        let mut snaps = vec![Vec::new(); inputs];
+        for rows in rows.chunks(pick(&mut rng, &[40, 700])) {
+            let snap = match shape {
+                None => snapshot(&mut rng, keys, rows.len(), light + heavy),
+                Some(shape) => {
+                    let mut snap = shape.partial(rows);
+                    // Counts that outgrow their column as they add up.
+                    if matches!(shape, Distinct::Exact(_)) && rng.below(2) == 0 {
+                        let pairs = snap.groups.iter_mut();
+                        pairs.for_each(|pair| pair.stats[1] = int_stat(200, 1));
+                    }
+                    snap
+                }
+            };
+            snaps[rng.below(inputs)].push(snap);
+        }
+        let hash = HASHES[usize::from(rng.below(6) == 0)].1;
+        let streams = snaps.into_iter().map(|s| stream_hashed(&schema, s, hash));
+        let (bytes, payloads): (Vec<_>, Vec<_>) = streams.unzip();
+        let payloads = payloads.concat();
+        let (all, expect_passed) = match shape {
+            None => oracle(&grouped_aggs(), &payloads),
+            Some(shape) => shape.expect(&payloads),
+        };
+        let groups = pick(&mut rng, &[3, 8, 20, 64, 1_000]);
+        let io = pick(&mut rng, &[1, 7, 64, 4_000]);
+        let mut c = config(schema.clone(), inputs, groups, io);
+        c.start_groups = 1 + rng.below(groups);
+        c.block_memory = pick(&mut rng, &[0, 2, 20, 300]) * c.io_bytes;
+        let ranked_by = shape.map_or(Some(keys), Distinct::groups);
+        c.limit.fetch = Some(rng.below(50) as u64);
+        match rng.below(4) {
+            0 if shape.is_none() => c.limit.cut = Cut::Any,
+            1 if ranked_by.is_some() => (c.limit.cut, c.limit.ties) = (Cut::Rank(0), vec![0]),
+            _ => c.limit.fetch = None,
+        }
+        let limit = c.limit.clone();
+        let pool = [isize::MAX, 0, rng.below(60_000) as isize][rng.below(3)];
+        let (out, stats) = run_granting(c, bytes, rng.next(), 5_000, pool);
+        let (got, passed) = match shape {
+            None => (read_output(&schema, &out).0, read_output(&schema, &out).1),
+            Some(shape) => shape.output(&out),
+        };
+        let case = format!("run {nth}, {shape:?} of {groups} groups, {limit:?}: {stats:?}");
+        match (limit.cut, ranked_by) {
+            (Cut::Any, _) => {
+                let kept = all.len().min(limit.fetch.unwrap() as usize);
+                assert_eq!(got.len(), kept, "{case}");
+                assert!(got.iter().all(|(k, v)| all.get(k) == Some(v)), "{case}");
+            }
+            (Cut::Rank(_), Some(keys)) => assert_top(keys, &got, &all, &limit, &case),
+            _ => assert_same(&got, &all, &case),
+        }
+        assert_eq!(passed, expect_passed, "{case}");
+        split += u64::from(stats.split > 0);
+        refused += u64::from(stats.late.refused > 0);
+        widened += u64::from(stats.late.widened > 0);
+    }
+    let least = split.min(refused).min(widened);
+    assert!(
+        least > 10,
+        "{split} split, {refused} refused late, {widened} widened late"
+    );
 }

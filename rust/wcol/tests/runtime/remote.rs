@@ -1,6 +1,7 @@
 //! Files in S3 and at URLs, read by the `wcol` command from a server in this process: the answers
 //! of the same files here, for a known number of requests and bytes.
 
+#[expect(dead_code, reason = "only a part of it is used here")]
 #[path = "../../../wcol-remote/tests/server/mod.rs"]
 mod server;
 #[path = "../common/temp.rs"]
@@ -215,6 +216,7 @@ fn a_file_that_changes_under_a_query_fails_it() {
         "{}",
         ran.err
     );
+    assert_eq!(ran.err.matches(&server).count(), 1, "{}", ran.err);
 }
 
 #[test]

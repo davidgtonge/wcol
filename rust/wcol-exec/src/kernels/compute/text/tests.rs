@@ -34,10 +34,10 @@ fn a_replacement_writes_within_its_growth() {
         ("^", r"\0x"),
         ("(.*)", r"\0\1"),
     ] {
-        let mut replace = Replace::new(pattern, replacement, Matches::First).unwrap();
+        let mut replace = Replace::new(pattern, replacement).unwrap();
         for value in ["", "a", "aaaa", "http://www.x.org/y", "ab\nab"] {
             let mut out = Vec::new();
-            replace.replace_into(value.as_bytes(), &mut out);
+            replace.replace_first(value.as_bytes(), &mut out);
             let most = Growth::of(&regexp(pattern, replacement))
                 .most(value.len(), 1)
                 .unwrap();
@@ -228,15 +228,8 @@ fn a_replacement_copies_what_a_repeated_value_wrote() {
 /// nulls, so entries that become equal stay apart.
 #[test]
 fn a_replacement_derives_a_dictionary_once() {
-    let words = DictionaryValues {
-        scope: 4,
-        column: 0,
-        entries: DictEntries::byte_arrays(&[
-            &b"http://www.a.com/x"[..],
-            b"https://a.com/y",
-            b"plain",
-        ]),
-    };
+    let words =
+        DictEntries::byte_arrays(&[&b"http://www.a.com/x"[..], b"https://a.com/y", b"plain"]);
     let columns = [WcolColumn::DictId {
         column: 0,
         ids: &[1, 0, 2, 2],
@@ -257,7 +250,6 @@ fn a_replacement_derives_a_dictionary_once() {
                     dictionary, ids, ..
                 } => Ok((
                     dictionary.as_entries().len(),
-                    dictionary.id(),
                     ids.to_vec(),
                     dictionary.as_entries().bytes(0).unwrap().as_ptr(),
                     strings(&lent.columns[1]),
@@ -267,13 +259,13 @@ fn a_replacement_derives_a_dictionary_once() {
             .unwrap()
     };
     computing.fill(&batch, None).unwrap();
-    let (len, id, ids, first, got) = derived(&mut computing);
+    let (len, ids, first, got) = derived(&mut computing);
     let s = |text: &str| Some(text.to_string());
     assert_eq!(got, [s("a.com"), s("a.com"), s("plain"), None]);
-    assert_eq!((len, id, ids), (3, (4, 10, 3), vec![1, 0, 2, 2]));
+    assert_eq!((len, ids), (3, vec![1, 0, 2, 2]));
     // The next batch of the same dictionary keeps the derived one.
     computing.fill(&batch, None).unwrap();
-    assert_eq!(derived(&mut computing).3, first);
+    assert_eq!(derived(&mut computing).2, first);
 }
 
 /// A batch's replaced text takes no more than its column's bound: rows of at most
@@ -298,7 +290,7 @@ fn a_batch_of_replaced_text_takes_its_bound() {
         .most(BYTES.len(), 2)
         .unwrap();
     assert_eq!(text.bytes.capacity(), most);
-    let bound = Computing::bytes_for(&exprs, bytes_limits(BYTES.len()));
+    let bound = Computing::bytes_for(&exprs, &catalog(), bytes_limits(BYTES.len()));
     assert!(bound >= most + 3 * 4 + 2, "{bound}");
 }
 
@@ -348,7 +340,31 @@ fn maps_give_what_duckdb_does() {
         ends,
         of: of.into(),
     };
+    let split = |separator: &str, part| TextMap::SplitPart {
+        separator: separator.into(),
+        part,
+    };
     for (map, value, want) in [
+        (split("/", 1), "a/b/c", "a"),
+        (split("/", -1), "a/b/c", "c"),
+        (split("/", -3), "a/b/c", "a"),
+        (split("/", -4), "a/b/c", ""),
+        (split("/", 4), "a/b/c", ""),
+        (split("/", 0), "a/b/c", ""),
+        (split("/", -1), "abc", "abc"),
+        (split("/", 2), "abc", ""),
+        (split("/", 1), "", ""),
+        (split("aa", 2), "aaa", "a"),
+        (split("aa", -1), "aaa", "a"),
+        (split("aa", -2), "aaa", ""),
+        (split("é", 2), "aébéc", "b"),
+        (split("", 2), "äöü", "ö"),
+        (split("", -1), "äöü", "ü"),
+        (split("", 1), "e\u{301}x", "e"),
+        (split("", 1), "", ""),
+        (split("", 0), "abc", ""),
+        (split("/", i64::MIN), "a/b", ""),
+        (split("", i64::MAX), "ab", ""),
         (
             TextMap::Lower,
             "HeLLo, ΩΜΈΓΑ İ Ⱥ ẞ \u{212A}",
@@ -461,11 +477,7 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
             offsets.push(bytes.len() as u32);
         }
         let entries: Vec<&[u8]> = values.iter().map(|value| value.as_bytes()).collect();
-        let dictionary = DictionaryValues {
-            scope: 3,
-            column: 0,
-            entries: DictEntries::byte_arrays(&entries),
-        };
+        let dictionary = DictEntries::byte_arrays(&entries);
         let ids: Vec<u32> = (0..rows as u32).collect();
         let plain = [WcolColumn::Utf8 {
             column: 0,

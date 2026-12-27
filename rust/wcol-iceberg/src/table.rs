@@ -117,25 +117,73 @@ impl Table {
             schema: schema.clone(),
             columns,
             manifest_list: manifest_list(&json)?,
-            specs: specs(&json),
+            specs: specs(&json)?,
         })
+    }
+
+    /// The partition spec `id`, by which a manifest says its files are partitioned.
+    pub(crate) fn spec(&self, id: i64) -> Result<&Spec, Error> {
+        let spec = self.specs.iter().find(|spec| spec.id == id);
+        spec.ok_or(Malformed("a partition spec that the table does not list"))
     }
 }
 
+/// The integer `json` is, and none if it is absent or null. Anything else is not taken for none.
+pub(crate) fn integer(json: &Value) -> Result<Option<i64>, Error> {
+    match json {
+        Value::Null => Ok(None),
+        json => (json.as_i64().map(Some)).ok_or(Malformed("an id that is not an integer")),
+    }
+}
+
+/// The field id `json` is, and none if it is absent or null.
+pub(crate) fn field_id(json: &Value) -> Result<Option<i32>, Error> {
+    let id = integer(json)?.map(i32::try_from).transpose();
+    id.map_err(|_| Malformed("a field id past 32 bits"))
+}
+
+/// The snapshot id `json` is. No snapshot is an absent id, a null, or, from older writers, -1.
+pub(crate) fn snapshot_id(json: &Value) -> Result<Option<i64>, Error> {
+    Ok(integer(json)?.filter(|&id| id != -1))
+}
+
 fn current_schema(json: &Value) -> Result<&Value, Error> {
-    let Some(schemas) = json["schemas"].as_array() else {
+    if !json["schemas"].is_array() {
         // Version 1 may hold its one schema alone.
         return Some(&json["schema"])
             .filter(|schema| schema.is_object())
             .ok_or(Malformed("no schema"));
-    };
+    }
     let id = json["current-schema-id"]
         .as_i64()
         .ok_or(Malformed("no current schema"))?;
-    schemas
-        .iter()
-        .find(|schema| schema["schema-id"].as_i64() == Some(id))
+    schema(json, id)
+}
+
+/// The item of `json`'s list `list` whose `key` is `id`.
+pub(crate) fn item<'a>(json: &'a Value, list: &str, key: &str, id: i64) -> Option<&'a Value> {
+    let mut items = json[list].as_array()?.iter();
+    items.find(|item| item[key].as_i64() == Some(id))
+}
+
+/// The schema `id`, the current one.
+pub(crate) fn schema(json: &Value, id: i64) -> Result<&Value, Error> {
+    item(json, "schemas", "schema-id", id)
         .ok_or(Malformed("the current schema is not among the schemas"))
+}
+
+/// The snapshot `id`, the current one, and its manifest list.
+pub(crate) fn snapshot(json: &Value, id: i64) -> Result<(&Value, &str), Error> {
+    let snapshot = item(json, "snapshots", "snapshot-id", id)
+        .ok_or(Malformed("the current snapshot is not among the snapshots"))?;
+    match (&snapshot["manifest-list"], &snapshot["manifests"]) {
+        (Value::String(list), _) => Ok((snapshot, list)),
+        // Version 1 may name the manifests in place of a list of them.
+        (Value::Null, Value::Array(_)) => {
+            Err(Unsupported("a snapshot without a manifest list".into()))
+        }
+        _ => Err(Malformed("a snapshot without a manifest list")),
+    }
 }
 
 /// A schema's top-level columns, in order.
@@ -157,14 +205,15 @@ fn column_bytes(columns: &Vec<Column>) -> u64 {
 }
 
 fn column(field: &Value) -> Result<Column, Error> {
-    let id = field["id"].as_i64().and_then(|id| i32::try_from(id).ok());
     Ok(Column {
-        id: id.ok_or(Malformed("a column without an id"))?,
+        id: field_id(&field["id"])?.ok_or(Malformed("a column without an id"))?,
         name: field["name"]
             .as_str()
             .ok_or(Malformed("a column without a name"))?
             .to_owned(),
-        required: field["required"].as_bool().unwrap_or(false),
+        required: field["required"]
+            .as_bool()
+            .ok_or(Malformed("a column's `required` is not true or false"))?,
         column_type: column_type(&field["type"])?,
         initial_default: Some(&field["initial-default"])
             .filter(|value| !value.is_null())
@@ -208,10 +257,11 @@ fn sized_type(name: &str) -> Result<ColumnType, Error> {
                 .parse()
                 .map_err(|_| Malformed("a decimal's size"))
         };
-        return Ok(ColumnType::Decimal {
-            precision: size(precision)?,
-            scale: size(scale)?,
-        });
+        let (precision, scale) = (size(precision)?, size(scale)?);
+        if !(1..=38).contains(&precision) || scale > precision {
+            return Err(Malformed("a decimal's size"));
+        }
+        return Ok(ColumnType::Decimal { precision, scale });
     }
     if let Some(length) = within("fixed[", ']') {
         let length = length.trim().parse();
@@ -223,21 +273,9 @@ fn sized_type(name: &str) -> Result<ColumnType, Error> {
 }
 
 fn manifest_list(json: &Value) -> Result<Option<String>, Error> {
-    // No snapshot is an absent id, a null, or, from older writers, -1.
-    let Some(id) = json["current-snapshot-id"].as_i64().filter(|&id| id != -1) else {
-        return Ok(None);
-    };
-    let snapshot = json["snapshots"]
-        .as_array()
-        .and_then(|all| {
-            all.iter()
-                .find(|one| one["snapshot-id"].as_i64() == Some(id))
-        })
-        .ok_or(Malformed("the current snapshot is not among the snapshots"))?;
-    match snapshot["manifest-list"].as_str() {
-        Some(path) => Ok(Some(path.to_owned())),
-        None => Err(Unsupported("a snapshot without a manifest list".into())),
-    }
+    snapshot_id(&json["current-snapshot-id"])?
+        .map(|id| Ok(snapshot(json, id)?.1.to_owned()))
+        .transpose()
 }
 
 #[cfg(test)]
@@ -296,7 +334,7 @@ mod tests {
         let table = |snapshot: Value| {
             parse(json!({
                 "format-version": 1,
-                "schema": {"fields": [{"id": 1, "name": "a", "type": "int"}]},
+                "schema": {"fields": [{"id": 1, "name": "a", "required": true, "type": "int"}]},
                 "current-snapshot-id": snapshot,
             }))
         };
@@ -305,6 +343,96 @@ mod tests {
             assert_eq!((table.columns.len(), table.manifest_list), (1, None));
         }
         assert!(matches!(table(json!(5)), Err(Malformed(_))));
+    }
+
+    /// Taken for absent, the first would make a table with rows an empty one, and the second a
+    /// column that must have a value NULL.
+    #[test]
+    fn what_is_there_and_is_not_of_its_type_is_not_taken_for_absent() {
+        let table = |snapshot: Value, required: Value| {
+            let column = json!({"id": 1, "name": "a", "required": required, "type": "int"});
+            parse(json!({
+                "format-version": 1, "schema": {"fields": [column]}, "partition-spec": [],
+                "current-snapshot-id": snapshot,
+            }))
+        };
+        assert!(table(Value::Null, json!(true)).unwrap().columns[0].required);
+        for snapshot in [
+            json!("5"),
+            json!(5.5),
+            json!(1e30),
+            json!(u64::MAX),
+            json!([]),
+        ] {
+            let read = table(snapshot.clone(), json!(true));
+            assert!(matches!(read, Err(Malformed(_))), "{snapshot}: {read:?}");
+        }
+        for required in [json!("true"), Value::Null] {
+            let read = table(Value::Null, required);
+            assert!(matches!(read, Err(Malformed(_))), "{read:?}");
+        }
+    }
+
+    /// Version 1 may name a snapshot's manifests in it, which is not read; no version leaves both
+    /// out.
+    #[test]
+    fn a_snapshot_without_a_manifest_list_is_refused_only_if_it_names_its_manifests() {
+        let table = |manifests: Value| {
+            parse(json!({
+                "format-version": 1, "schema": {"fields": []}, "current-snapshot-id": 1,
+                "snapshots": [{"snapshot-id": 1, "manifests": manifests}],
+            }))
+        };
+        assert!(matches!(table(json!(["m"])), Err(Unsupported(_))));
+        assert!(matches!(table(Value::Null), Err(Malformed(_))));
+    }
+
+    #[test]
+    fn a_decimal_has_the_sizes_the_specification_allows() {
+        let of = |name: &str| column_type(&json!(name));
+        for (name, precision, scale) in [("decimal(1,0)", 1, 0), ("decimal(38, 38)", 38, 38)] {
+            assert_eq!(of(name), Ok(ColumnType::Decimal { precision, scale }));
+        }
+        for name in [
+            "decimal(0,0)",
+            "decimal(39,2)",
+            "decimal(5,6)",
+            "decimal(9)",
+        ] {
+            assert!(matches!(of(name), Err(Malformed(_))), "{name}");
+        }
+    }
+
+    /// A column a file leaves to its partition would be read as NULL.
+    #[test]
+    fn a_partition_spec_that_cannot_be_made_out_is_an_error() {
+        let field = json!({"field-id": 1000, "source-id": 1, "transform": "identity"});
+        let table = |spec: Value| {
+            parse(json!({
+                "format-version": 2, "schema": {"fields": []}, "partition-specs": [spec],
+            }))
+        };
+        table(json!({"spec-id": 0, "fields": [field]})).unwrap();
+        // A bucket's source bounds nothing, and version 3 may name several.
+        let bucket = json!({"field-id": 1000, "source-ids": [1, 2], "transform": "bucket[4]"});
+        table(json!({"spec-id": 0, "fields": [bucket]})).unwrap();
+        let with = |key: &str, value: Value| {
+            let mut field = field.clone();
+            field[key] = value;
+            json!({"spec-id": 0, "fields": [field]})
+        };
+        for spec in [
+            json!({"fields": [field]}),
+            json!({"spec-id": "0", "fields": [field]}),
+            json!({"spec-id": 0}),
+            with("source-id", Value::Null),
+            with("source-id", json!("1")),
+            with("field-id", json!("1000")),
+            with("transform", Value::Null),
+        ] {
+            let read = table(spec.clone());
+            assert!(matches!(read, Err(Malformed(_))), "{spec}: {read:?}");
+        }
     }
 
     /// A corrupt file may still inflate, and to JSON: its trailer tells.

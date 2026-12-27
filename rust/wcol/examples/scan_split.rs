@@ -18,8 +18,8 @@ use wcol_exec::tasks::scan::timings::Timings;
 use wcol_exec::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
 use wcol_exec::transport::spill::Grant;
 use wcol_parquet::Counters;
-use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
-use wcol_plan::plan::{ExecutionPlan, TaskProgram};
+use wcol_plan::plan::job_plan::{job_sources, plan_next, JobPlan, JsonGraph, PlanRequest, Stage};
+use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TableFile, TaskProgram};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -28,7 +28,7 @@ fn main() {
     };
     let (nodes, runs): (u32, usize) = (nodes.parse().unwrap(), runs.parse().unwrap());
     let file = std::fs::read(path).unwrap();
-    let footers = [footer(&file)];
+    let footer = footer(&file);
     let root = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../scripts/clickbench-queries.tsv"
@@ -57,11 +57,21 @@ fn main() {
                 continue;
             }
         };
-        let (exec, late) = match plan_job(&job, &footers, nodes, 1024, None, None) {
-            Ok(JobPlan::Json { exec, .. }) => (exec, false),
+        let host = PlanRequest {
+            max_nodes: nodes,
+            batch_rows: 1024,
+            job,
+            files: vec![TableFile::Parquet(footer.clone())],
+            iceberg: Vec::new(),
+            append: None,
+            min_bytes_per_node: None,
+            hash_reducers: None,
+        };
+        let (exec, late) = match plan_next(&host, &[]) {
+            Ok(JobPlan::Json(Stage::Last, JsonGraph { exec, .. })) => (exec, false),
             // A first step, such as rows picked by id then read back: only it is planned here,
             // since the next graph is planned from the rows it prints.
-            Ok(JobPlan::StepJson { exec, .. }) => (exec, true),
+            Ok(JobPlan::Json(Stage::Step, JsonGraph { exec, .. })) => (exec, true),
             Ok(_) => {
                 skip("not a rows plan");
                 continue;
@@ -71,7 +81,7 @@ fn main() {
                 continue;
             }
         };
-        let ExecutionPlan::Graph { tasks, .. } = exec else {
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
             skip("answered without a graph");
             continue;
         };

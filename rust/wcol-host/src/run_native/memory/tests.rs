@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 use wcol_aggregate::Reducer;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
@@ -8,6 +10,7 @@ fn floor(bytes: u64, outputs: u64) -> Floor {
     Floor {
         bytes,
         outputs,
+        run: 0,
         scan: None,
     }
 }
@@ -58,35 +61,47 @@ fn rows_graph() -> Vec<Floor> {
 
 #[test]
 fn scans_of_rows_that_do_not_fit_together_take_turns() {
-    // Seven eighths of the budget, 700, for the scans' 1,100 bytes, and 40 left to grow in.
-    let mut pool = Pool::new(800, 0, rows_graph()).unwrap();
-    assert_eq!(pool.memory().floors, 760);
-    assert!(pool.open(0) && pool.open(1));
-    assert!(!pool.open(2));
+    // An eighth of the budget, 110, is left to grow in, and 710 for the scans' 1,100 bytes.
+    let mut pool = Pool::new(880, 0, rows_graph()).unwrap();
+    assert_eq!(pool.memory().floors, 770);
+    assert_eq!(pool.open(0), Some(Room::Reserved));
+    assert_eq!(pool.open(1), Some(Room::Freed));
+    assert_eq!(pool.open(1), Some(Room::Reserved), "it opened already");
+    assert!(pool.open(2).is_none());
     // The third's floor would fit, with no room for either to grow.
-    assert!(!pool.open(3));
-    assert!(!pool.grant(0, plan(41, 0)));
+    assert!(pool.open(3).is_none());
+    assert!(!pool.grant(0, plan(111, 0)));
     // What a scan frees goes to those waiting, the second once both others end.
     pool.ended(1);
-    assert_eq!(pool.woken(), [2, 3]);
-    assert!(pool.open(3));
-    assert!(!pool.open(2));
-    assert!(!pool.grant(0, plan(41, 0)));
+    assert!(pool.open(3).is_some());
+    assert!(pool.open(2).is_none());
+    assert!(!pool.grant(0, plan(111, 0)));
     pool.ended(3);
-    assert_eq!(pool.woken(), [2]);
-    assert!(pool.open(2));
-    // None waits now, so the room left over is for growths: 40 and 200.
-    assert!(!pool.grant(0, plan(241, 0)));
-    assert!(pool.grant(0, plan(240, 0)));
-    assert_eq!(pool.memory().peak, 800);
+    assert!(pool.open(2).is_some());
+    // None waits now, so the room left over is for growths: 110 and 210.
+    assert!(!pool.grant(0, plan(321, 0)));
+    assert!(pool.grant(0, plan(320, 0)));
+    assert_eq!(pool.memory().peak, 880);
 }
 
 #[test]
 fn scans_of_rows_that_fit_together_are_all_reserved() {
     let mut pool = Pool::new(1_400, 0, rows_graph()).unwrap();
     assert_eq!(pool.memory().floors, 1_160);
-    assert!((0..4).all(|at| pool.open(at)));
+    assert!((0..4).all(|at| pool.open(at) == Some(Room::Reserved)));
     assert!(pool.grant(0, plan(240, 0)));
+}
+
+/// The eighth to grow in is free whatever the tasks past the scans reserve, as where many roots
+/// write a file each: scans that would fit beside them, and leave nothing, take turns.
+#[test]
+fn room_to_grow_is_kept_beside_large_roots() {
+    let graph = [vec![floor(500, 0)], rows_graph().split_off(1)].concat();
+    let mut pool = Pool::new(1_600, 0, graph).unwrap();
+    assert!(pool.open(1).is_some() && pool.open(2).is_some());
+    assert!(pool.open(3).is_none());
+    assert!(!pool.grant(0, plan(201, 0)));
+    assert!(pool.grant(0, plan(200, 0)));
 }
 
 #[test]
@@ -98,31 +113,29 @@ fn a_scan_opens_beside_another_where_one_could_still_grow() {
     // 350 for turns, and 50 more to grow in.
     let mut pool = Pool::new(400, 0, vec![scan; 5]).unwrap();
     // None has asked, so the third leaves room for half a floor: 50 and 50.
-    assert!((0..3).all(|at| pool.open(at)));
-    assert!(!pool.open(3));
+    assert!((0..3).all(|at| pool.open(at).is_some()));
+    assert!(pool.open(3).is_none());
     pool.ended(1);
-    assert_eq!(pool.grow(0, plan(60, 50)), Some(true));
+    assert_eq!(pool.grow(0, plan(60, 50)), Some(Grant::Granted));
     pool.grown(0);
     pool.ended(0);
     // One asked for 110, which the fourth leaves room for and the fifth, with 100, does not.
-    assert_eq!(pool.woken(), [3]);
-    assert!(pool.open(3));
-    assert!(!pool.open(4));
+    assert!(pool.open(3).is_some());
+    assert!(pool.open(4).is_none());
     pool.ended(2);
-    assert_eq!(pool.woken(), [4]);
-    assert!(pool.open(4));
+    assert!(pool.open(4).is_some());
 }
 
 /// A scan of rows alone waits for what another holds, and is refused only when told that no
 /// task runs. Any other task is refused at once.
 #[test]
 fn a_growth_of_a_scan_of_rows_waits_for_room() {
-    // The least that holds every scan at once, and 104 to grow in.
-    let mut pool = Pool::new(1_264, 0, rows_graph()).unwrap();
-    assert_eq!(pool.grow(1, plan(30, 50)), Some(true));
+    // The least that holds every scan at once, and 166 to grow in.
+    let mut pool = Pool::new(1_326, 0, rows_graph()).unwrap();
+    assert_eq!(pool.grow(1, plan(92, 50)), Some(Grant::Granted));
     assert_eq!(pool.grow(2, plan(40, 20)), None);
     assert_eq!(pool.grow(3, plan(90, 0)), None);
-    assert_eq!(pool.grow(0, plan(40, 0)), Some(false));
+    assert_eq!(pool.grow(0, plan(40, 0)), Some(Grant::Refused));
     assert!(pool.granted().is_empty());
     // The first has moved what it held, which leaves 74, and then ends.
     pool.grown(1);
@@ -153,8 +166,8 @@ fn a_growth_of_a_scan_beside_a_join_waits_for_another_scan_to_end() {
     };
     let mut pool = Pool::new(160, 0, vec![floor(20, 0), scan, scan, scan]).unwrap();
     // The join asks for more than the 20 free.
-    assert_eq!(pool.grow(0, rows), Some(false));
-    assert_eq!(pool.grow(1, plan(15, 0)), Some(true));
+    assert_eq!(pool.grow(0, rows), Some(Grant::Refused));
+    assert_eq!(pool.grow(1, plan(15, 0)), Some(Grant::Granted));
     assert_eq!(pool.grow(2, plan(15, 0)), None);
     assert_eq!(pool.grow(3, plan(200, 0)), None);
     assert!(pool.granted().is_empty());
@@ -170,27 +183,43 @@ fn a_growth_of_a_scan_beside_a_join_waits_for_another_scan_to_end() {
 /// may not, and no scan opens while a growth waits.
 #[test]
 fn a_scan_grows_into_the_room_no_other_opened_in() {
-    let mut pool = Pool::new(800, 0, rows_graph()).unwrap();
-    assert!(pool.open(1));
-    assert_eq!(pool.grow(0, plan(41, 0)), Some(false));
-    // 40 are free, and of the 300 left for turns it has 60.
-    assert_eq!(pool.grow(1, plan(50, 50)), Some(true));
-    assert!(!pool.open(3));
+    let mut pool = Pool::new(880, 0, rows_graph()).unwrap();
+    assert!(pool.open(1).is_some());
+    assert_eq!(pool.grow(0, plan(111, 0)), Some(Grant::Refused));
+    // 110 are free, and of the 310 left for turns it has 60.
+    assert_eq!(pool.grow(1, plan(50, 120)), Some(Grant::Granted));
+    assert!(pool.open(3).is_none());
     pool.grown(1);
     pool.ended(1);
-    assert_eq!(pool.woken(), [3]);
-    assert!(pool.open(3));
-    assert_eq!(pool.grow(3, plan(390, 0)), Some(true));
+    assert!(pool.open(3).is_some());
+    assert_eq!(pool.grow(3, plan(390, 0)), Some(Grant::Granted));
     assert_eq!(pool.ended(3), 690);
-    assert!(pool.open(2));
-    assert_eq!(pool.memory().peak, 800);
+    assert!(pool.open(2).is_some());
+    assert_eq!(pool.memory().peak, 880);
 
-    // 559 left for turns once the first opens, and 81 free.
+    // 503 left for turns once the first opens, and 137 free.
     let mut pool = Pool::new(1_100, 0, rows_graph()).unwrap();
-    assert!(pool.open(1));
+    assert!(pool.open(1).is_some());
     assert_eq!(pool.grow(1, plan(641, 0)), None);
-    assert!(!pool.open(3));
+    assert!(pool.open(3).is_none());
     assert_eq!(pool.refuse_waiting(), [1]);
+}
+
+/// Once the last scan has opened, no scan needs the room for turns: what a growth had of it goes
+/// back to what any task may grow into.
+#[test]
+fn what_a_growth_borrowed_is_any_tasks_once_every_scan_has_opened() {
+    // 903 for turns and 137 free, and then 103 for turns.
+    let mut pool = Pool::new(1_100, 0, rows_graph()).unwrap();
+    assert!(pool.open(1).is_some() && pool.open(2).is_some());
+    // The first scan has 3 of the room for turns. The second leaves 350 there, 300 of which
+    // the last takes.
+    assert_eq!(pool.grow(1, plan(0, 140)), Some(Grant::Granted));
+    pool.ended(2);
+    assert!(pool.open(3).is_some());
+    pool.grown(1);
+    assert_eq!(pool.grow(0, plan(291, 0)), Some(Grant::Refused));
+    assert_eq!(pool.grow(0, plan(290, 0)), Some(Grant::Granted));
 }
 
 /// Rows that would spill leave what the scans may ask for, up to half of what was free, until
@@ -224,13 +253,46 @@ fn rows_that_would_spill_leave_room_for_the_scans() {
     assert!(pool.grant(0, rows(50)));
 }
 
+/// Two tasks that spill have asked for all there is before the third asks at all: a run's room
+/// is left for it, which it may use for its rows or for what cannot spill, and no more.
+#[test]
+fn a_task_that_spills_has_room_for_a_run_whatever_its_neighbours_took() {
+    let spilling = Floor {
+        run: 10,
+        ..floor(20, 0)
+    };
+    let rows = |extra| GrowPlan {
+        or_spill_rows: true,
+        ..plan(extra, 0)
+    };
+    let mut pool = Pool::new(180, 0, vec![spilling; 3]).unwrap();
+    assert!(pool.grant(0, rows(50)));
+    // 70 are free, 10 of them for each of the others' runs, and then for the last's.
+    assert!(!pool.grant(0, rows(51)));
+    assert!(!pool.grant(1, rows(61)));
+    assert!(pool.grant(1, rows(60)));
+    assert!(!pool.grant(0, rows(1)));
+    assert!(pool.grant(2, rows(6)));
+    assert!(pool.grant(2, plan(4, 0)));
+    // One that ends needs no run, and frees what it had.
+    pool.ended(2);
+    assert!(pool.grant(0, rows(30)));
+
+    // Of little room, a quarter is kept for the runs: 4 for each of three.
+    let mut pool = Pool::new(108, 0, vec![spilling; 3]).unwrap();
+    assert!(!pool.grant(0, rows(41)));
+    assert!(pool.grant(0, rows(40)));
+    assert!(pool.grant(1, rows(4)));
+    assert!(pool.grant(2, rows(4)));
+}
+
 /// The least a graph of rows runs in: its largest scan beside its root and the output slots
 /// of every scan that ended. Its scans run one by one.
 #[test]
 fn scans_of_rows_are_refused_only_if_one_does_not_fit_alone() {
     let mut pool = Pool::new(560, 0, rows_graph()).unwrap();
     for scan in 1..4 {
-        assert!(pool.open(scan), "{scan}");
+        assert!(pool.open(scan).is_some(), "{scan}");
         pool.ended(scan);
     }
     assert!(matches!(
@@ -245,9 +307,9 @@ fn scans_of_rows_are_refused_only_if_one_does_not_fit_alone() {
 #[test]
 fn a_growth_is_granted_whole_or_refused() {
     let mut pool = Pool::new(100, 0, vec![floor(70, 0)]).unwrap();
-    assert_eq!(pool.grow(0, plan(20, 11)), Some(false));
-    assert_eq!(pool.grow(0, plan(20, 10)), Some(true));
-    assert_eq!(pool.grow(0, plan(1, 0)), Some(false));
+    assert_eq!(pool.grow(0, plan(20, 11)), Some(Grant::Refused));
+    assert_eq!(pool.grow(0, plan(20, 10)), Some(Grant::Granted));
+    assert_eq!(pool.grow(0, plan(1, 0)), Some(Grant::Refused));
     let memory = pool.memory();
     assert_eq!((memory.grants, memory.refusals), (1, 2));
     assert_eq!((memory.granted_bytes, memory.peak), (20, 100));
@@ -271,6 +333,71 @@ fn temporary_bytes_go_back_once_grown_and_extra_ones_when_the_task_ends() {
     assert_eq!(pool.ended(0), 100);
     assert!(pool.grant(0, plan(90, 0)));
     assert_eq!(pool.memory().peak, 100);
+}
+
+/// What the pool holds for a task between its calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in super::super) struct Standing {
+    /// Its floor is not reserved yet.
+    waits: bool,
+    /// Its growth waits for room, or is granted and its temporary bytes held.
+    growth: bool,
+    temporary: bool,
+    /// It has grown, or is granted a growth: its extra bytes held.
+    extra: bool,
+}
+
+impl Standing {
+    /// Every one the pool may hold for a task, of the 16 that can be written: one that has no
+    /// floor cannot grow, and a growth waits or is granted, its temporary bytes with its extra
+    /// ones.
+    pub(in super::super) fn legal() -> HashSet<Standing> {
+        let of = |[waits, growth, temporary, extra]: [bool; 4]| Standing {
+            waits,
+            growth,
+            temporary,
+            extra,
+        };
+        let (no, yes) = (false, true);
+        HashSet::from([
+            of([yes, no, no, no]),
+            of([no, no, no, no]),
+            of([no, yes, no, no]),
+            of([no, no, yes, yes]),
+            of([no, no, no, yes]),
+            of([no, yes, no, yes]),
+        ])
+    }
+}
+
+/// All of a pool that its answers depend on.
+#[derive(PartialEq, Eq, Hash)]
+pub(in super::super) struct PoolKey {
+    /// `free`, `turns`, `lent` and `scan_asked`.
+    bytes: [u64; 4],
+    growths: Vec<usize>,
+    tasks: Vec<(bool, u64, u64)>,
+}
+
+impl Pool {
+    pub(in super::super) fn key(&self) -> PoolKey {
+        PoolKey {
+            bytes: [self.free, self.turns, self.lent, self.scan_asked],
+            growths: self.growths.iter().map(|&(at, _)| at).collect(),
+            tasks: (self.tasks.iter())
+                .map(|held| (held.waits, held.extra, held.temporary))
+                .collect(),
+        }
+    }
+
+    pub(in super::super) fn standing(&self, at: usize) -> Standing {
+        Standing {
+            waits: self.tasks[at].waits,
+            growth: self.growths.iter().any(|&(of, _)| of == at),
+            temporary: self.tasks[at].temporary > 0,
+            extra: self.tasks[at].extra > 0,
+        }
+    }
 }
 
 /// A reducer of COUNT(*) and SUM(Price) by `group_by`, of ClickBench's column types: a text
@@ -306,7 +433,7 @@ fn reducer(group_by: u32, target: SpillTarget) -> HashReducerProgram {
         cut: wcol_aggregate::Cut::None,
         ties: Vec::new(),
         having: None,
-        spill: Some((target, 0)),
+        spill: (target, 0),
         emit_aggregates: None,
     }
 }

@@ -4,8 +4,8 @@
 mod fake_athena;
 mod warehouse;
 
-use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -19,8 +19,10 @@ use warehouse::{Served, TOKEN};
 use wcol_athena::Athena;
 use wcol_plan::plan::job::Dialect;
 use wcol_remote::s3::{Config, Credentials};
+use wcol_server::callers::Callers;
 use wcol_server::engine::Limits;
-use wcol_server::server::{Server, Settings, Tables};
+use wcol_server::server::{Mode, Server, Settings, Tables};
+use wcol_server::tables::Table;
 
 const SETTINGS: Settings = Settings {
     dialect: Dialect::DuckDb,
@@ -29,6 +31,7 @@ const SETTINGS: Settings = Settings {
         workers: 2,
         memory: 1 << 30,
         row_cap: 0,
+        answer: 64 << 20,
         ahead: 32 << 20,
         time: Some(Duration::from_secs(20)),
     },
@@ -77,17 +80,23 @@ fn start_beside(
         dialect,
         ..settings
     };
-    let athena = athena.map(|athena| {
-        beside(&format!(
-            "http://{}",
-            fake_athena::serve(Arc::clone(athena))
-        ))
-    });
-    let tables = Tables::Named(vec![table("events", "events"), table("trimmed", "trimmed")]);
-    let server = Server::new(client(served, TOKEN), tables, settings, athena).unwrap();
+    let tables = vec![table("events", "events"), table("trimmed", "trimmed")];
+    let mode = match athena {
+        Some(athena) => {
+            let endpoint = format!("http://{}", fake_athena::serve(Arc::clone(athena)));
+            Mode::Beside(Box::new(beside(&endpoint)), Tables::Named(tables))
+        }
+        None => Mode::Alone(tables),
+    };
+    start_of(served, mode, settings)
+}
+
+fn start_of(served: &Arc<Served>, mode: Mode, settings: Settings) -> String {
+    let server = Server::new(client(served, TOKEN), mode, settings).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    thread::spawn(move || server.serve(listener));
+    let callers = Callers::of(vec!["wcol.internal".into()]).unwrap();
+    thread::spawn(move || server.serve(listener, callers));
     address
 }
 
@@ -261,6 +270,158 @@ fn turns_a_crowd_away_and_stops_what_takes_too_long() {
         "{}",
         got.body
     );
+}
+
+/// However long the store says nothing.
+#[test]
+fn a_time_limit_holds_while_the_store_is_silent() {
+    let served = Arc::new(warehouse());
+    let mut settings = SETTINGS;
+    settings.limits.time = Some(Duration::from_millis(500));
+    let address = start(&served, settings);
+    let silent = served.failures.lock().unwrap();
+    let asked = Instant::now();
+    let got = ask(&address, SUM);
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert_eq!(got.status, 400, "{}", got.body);
+    assert!(got.body["error"].as_str().unwrap().contains("time limit"));
+    drop(silent);
+    assert_eq!(ask(&address, SUM).status, 200);
+}
+
+/// It leaves its turn to others, and Athena is not paid for it.
+#[test]
+fn a_query_whose_client_left_stops() {
+    let served = Arc::new(warehouse());
+    let athena = Arc::new(fake_athena::Athena::default());
+    let one = Settings {
+        at_once: 1,
+        ..SETTINGS
+    };
+    let address = start_beside(&served, one, Some(&athena));
+    let silent = served.failures.lock().unwrap();
+    let mut client = TcpStream::connect(address.strip_prefix("http://").unwrap()).unwrap();
+    let length = SUM.len();
+    let head = format!("POST /query HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {length}");
+    write!(client, "{head}\r\n\r\n{SUM}").unwrap();
+    // It runs, and has the one turn.
+    thread::sleep(Duration::from_millis(200));
+    let asked = Instant::now();
+    drop(client);
+    by(ask(&address, COUNT), "wcol", "");
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(athena.started.lock().unwrap().is_empty());
+    drop(silent);
+}
+
+/// One whose new version nothing is heard of holds up no other.
+#[test]
+fn each_table_is_looked_at_by_itself() {
+    let served = Arc::new(warehouse());
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("beside-a-silent-one.csv");
+    let write = |rows: &str| {
+        let next = path.with_extension("next");
+        std::fs::write(&next, format!("id\n{rows}")).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+    };
+    write("1\n");
+    let here = Table::Files(wcol::query::Table {
+        name: "here".into(),
+        files: vec![path.clone()],
+        types: Vec::new(),
+        uncut: false,
+    });
+    let mode = Mode::Alone(vec![table("events", "events"), here]);
+    let address = start_of(&served, mode, SETTINGS);
+    let silent = served.failures.lock().unwrap();
+    let mut tables = served.tables.lock().unwrap();
+    let other = tables["db/tables/trimmed"].clone();
+    tables.insert("db/tables/events".into(), other);
+    drop(tables);
+    thread::sleep(Duration::from_millis(200));
+    for rows in 2..5 {
+        write(&"1\n".repeat(rows));
+        let wanted = json!([[rows]]);
+        let sql = "SELECT COUNT(*) FROM here";
+        until(&address, sql, |got| got.body["rows"] == wanted);
+    }
+    drop(silent);
+}
+
+#[test]
+fn an_answer_over_the_limit_is_refused() {
+    let mut settings = SETTINGS;
+    settings.limits.answer = 1000;
+    let address = start(&Arc::new(warehouse()), settings);
+    let got = ask(&address, "SELECT id FROM events");
+    assert_eq!(got.status, 400, "{}", got.body);
+    assert!(got.body["error"].as_str().unwrap().contains("1000 bytes"));
+    assert_eq!(ask(&address, "SELECT id FROM events LIMIT 9").status, 200);
+}
+
+/// Some 4 MB, which is more than a connection holds that nobody reads.
+fn large() -> String {
+    format!("SELECT '{}' AS t FROM events", "x".repeat(14_000))
+}
+
+/// `request`'s connection once its answer has begun, of which no more is read: its status.
+fn unread(address: &str, head: &str, body: &str) -> (TcpStream, String) {
+    let mut client = TcpStream::connect(address.strip_prefix("http://").unwrap()).unwrap();
+    let length = body.len();
+    let head = format!("POST {head}\r\nHost: 127.0.0.1\r\nContent-Length: {length}");
+    write!(client, "{head}\r\n\r\n{body}").unwrap();
+    let mut line = [0; 12];
+    client.read_exact(&mut line).unwrap();
+    (client, String::from_utf8_lossy(&line[9..]).into_owned())
+}
+
+/// They are told to come back, at once, and small answers find room beside them.
+#[test]
+fn slow_readers_hold_up_nobody() {
+    let mut settings = SETTINGS;
+    settings.limits.answer = 5 << 20;
+    let address = start(&Arc::new(warehouse()), settings);
+    let slow: Vec<_> = (0..5)
+        .map(|_| unread(&address, "/query HTTP/1.1", &large()))
+        .collect();
+    for (_, status) in &slow {
+        assert_eq!(status, "200");
+    }
+    let asked = Instant::now();
+    let crowded = ask(&address, &large());
+    assert_eq!(crowded.status, 503);
+    assert_eq!(crowded.retry_after.as_deref(), Some("1"));
+    assert_eq!(ask(&address, COUNT).status, 200);
+    // Not as long as one waits for a turn.
+    assert!(
+        asked.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        asked.elapsed()
+    );
+    drop(slow);
+    until(&address, &large(), |got| got.status == 200);
+}
+
+#[test]
+fn a_web_page_from_elsewhere_is_not_heard() {
+    let address = start(&Arc::new(warehouse()), SETTINGS);
+    let asked = |header, value| {
+        let asked = post(&format!("{address}/query")).header(header, value);
+        got(asked.send(COUNT)).status
+    };
+    assert_eq!(asked("Origin", "https://evil.example"), 403);
+    assert_eq!(asked("Host", "evil.example"), 403);
+    assert_eq!(asked("Host", "wcol.internal:8080"), 200);
+    let health = get(&format!("{address}/health")).header("Host", "a-probe");
+    assert_eq!(health.call().unwrap().status(), 200);
 }
 
 /// Of heavy queries half as many run at once, so others are not turned away with them.
@@ -587,6 +748,157 @@ fn athenas_clients_reach_athena_with_what_is_not_answered_here() {
     }
 }
 
+/// What is said of a query and of its rows is held only while there is room for it.
+#[test]
+fn athenas_clients_are_told_no_more_than_there_is_room_for() {
+    let mut settings = SETTINGS;
+    settings.limits.answer = 14 << 20;
+    let athena = Arc::new(fake_athena::Athena::default());
+    let address = start_beside(&Arc::new(warehouse()), settings, Some(&athena));
+    let id = begin(&address, &large(), "a");
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+    let head = "/ HTTP/1.1\r\nX-Amz-Target: AmazonAthena.GetQueryResults";
+    let page = named(&id).to_string();
+    let slow: Vec<_> = (0..16).map(|_| unread(&address, head, &page)).collect();
+    let told = slow.iter().filter(|(_, status)| status == "200").count();
+    assert!((12..16).contains(&told), "{told}");
+    let (status, busy) = call(&address, "GetQueryResults", named(&id));
+    assert_eq!(
+        (status, &busy["__type"]),
+        (400, &json!("TooManyRequestsException"))
+    );
+    drop(slow);
+
+    // As many as Athena takes in one request, and nothing that it would not say.
+    let mut request = request(COUNT, "b");
+    request["QueryExecutionContext"]["More"] = json!("x");
+    let (_, body) = call(&address, "StartQueryExecution", request);
+    let id = body["QueryExecutionId"].as_str().unwrap();
+    let of = |count: usize| json!({ "QueryExecutionIds": vec![id; count] });
+    let (status, batch) = call(&address, "BatchGetQueryExecution", of(50));
+    assert_eq!(status, 200, "{batch}");
+    let context = json!({ "Database": "db", "Catalog": "AwsDataCatalog" });
+    let described = batch["QueryExecutions"].as_array().unwrap();
+    assert_eq!(described.len(), 50);
+    assert_eq!(described[0]["QueryExecutionContext"], context);
+    assert_eq!(call(&address, "BatchGetQueryExecution", of(51)).0, 400);
+    assert!(athena.started.lock().unwrap().is_empty());
+}
+
+/// Athena's answer would need the room that there is not, and be paid for. An answer to a client of
+/// Athena's own API stays there until it is fetched.
+#[test]
+fn athena_is_not_paid_for_what_finds_no_room() {
+    let athena = Arc::new(fake_athena::Athena::default());
+    let says = Says::Rows(vec![("id", "bigint")], vec![some(&["1"])]);
+    athena.answers.lock().unwrap().insert(large(), says);
+    let mut settings = SETTINGS;
+    settings.limits.answer = 5 << 20;
+    let address = start_beside(&Arc::new(warehouse()), settings, Some(&athena));
+    let slow: Vec<_> = (0..5)
+        .map(|_| unread(&address, "/query HTTP/1.1", &large()))
+        .collect();
+    let crowded = ask(&address, &large());
+    assert_eq!(crowded.status, 503);
+    assert_eq!(crowded.retry_after.as_deref(), Some("1"));
+    assert!(athena.started.lock().unwrap().is_empty());
+
+    let id = begin(&address, &large(), "a");
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+    assert_eq!(athena.started.lock().unwrap().len(), 1);
+    drop(slow);
+    let got = until(&address, &large(), |got| got.status == 200);
+    assert_eq!(got.engine.as_deref(), Some("wcol"));
+    assert_eq!(athena.started.lock().unwrap().len(), 1);
+}
+
+/// Nor for an answer that would be over the limit from there too. A subquery's rows are no answer:
+/// what is made of them may be small.
+#[test]
+fn athena_is_not_paid_for_an_answer_over_the_limit() {
+    let athena = Arc::new(fake_athena::Athena::default());
+    let all = "SELECT id FROM events";
+    let long = format!("CONCAT('{}', CAST(id AS VARCHAR))", "x".repeat(1100));
+    let part = format!(
+        "SELECT COUNT(*) AS n FROM events WHERE CAST(id AS VARCHAR) <> (SELECT MAX({long}) FROM events)"
+    );
+    let part = part.as_str();
+    let mut settings = SETTINGS;
+    settings.limits.answer = 1000;
+    for sql in [all, part] {
+        let says = Says::Rows(vec![("id", "bigint")], vec![some(&["1"])]);
+        athena.answers.lock().unwrap().insert(sql.into(), says);
+    }
+    let address = start_beside(&Arc::new(warehouse()), settings, Some(&athena));
+    let got = ask(&address, all);
+    assert_eq!(got.status, 400, "{}", got.body);
+    assert_eq!(
+        got.body["error"],
+        "the answer is over the limit of 1000 bytes"
+    );
+    assert!(athena.started.lock().unwrap().is_empty());
+    by(ask(&address, part), "athena", "a subquery");
+
+    let id = begin(&address, all, "a");
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+    assert_eq!(*athena.started.lock().unwrap(), [part, all]);
+}
+
+/// Nothing is started for it, here or in Athena, so nothing is there to be said again.
+#[test]
+fn what_is_not_athenas_request_is_refused() {
+    let athena = Arc::new(fake_athena::Athena::default());
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+    let refused = |operation: &str, request: Value| {
+        let (status, body) = call(&address, operation, request);
+        assert_eq!(status, 400, "{operation}: {body}");
+        assert_eq!(body["__type"], "InvalidRequestException");
+    };
+    let mut large = request(COUNT, "a");
+    large["QueryExecutionContext"]["Database"] = json!(vec![0; 100_000]);
+    refused("StartQueryExecution", large);
+    let mut no_text = request(COUNT, "b");
+    no_text["QueryString"] = json!([COUNT]);
+    refused("StartQueryExecution", no_text);
+    refused("GetQueryExecution", json!({ "QueryExecutionId": 1 }));
+    refused(
+        "BatchGetQueryExecution",
+        json!({ "QueryExecutionIds": [[]] }),
+    );
+    assert!(athena.started.lock().unwrap().is_empty());
+}
+
+/// A client asks again by the same token, which stands for one query.
+#[test]
+fn athenas_clients_may_ask_again() {
+    let athena = Arc::new(fake_athena::Athena::default());
+    let halves = "SELECT id / 2 AS half FROM events WHERE id = 105";
+    let says = Says::Rows(vec![("half", "bigint")], vec![some(&["52"])]);
+    athena.answers.lock().unwrap().insert(halves.into(), says);
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+    // The workgroup's settings are known from here on.
+    let id = begin(&address, COUNT, "a");
+
+    // As often as the server itself asks again.
+    *athena.busy.lock().unwrap() = 4;
+    let (status, busy) = call(&address, "StartQueryExecution", request(halves, "b"));
+    assert_eq!(status, 400, "{busy}");
+    let kind = busy["__type"].as_str().unwrap();
+    assert!(kind.ends_with("TooManyRequestsException"), "{busy}");
+    assert_eq!(begin(&address, halves, "b"), "0");
+    *athena.busy.lock().unwrap() = 1;
+    assert_eq!(begin(&address, halves, "c"), "1");
+
+    let (status, other) = call(&address, "StartQueryExecution", request(halves, "a"));
+    assert_eq!(status, 400, "{other}");
+    assert!(other["Message"].as_str().unwrap().contains("do not match"));
+
+    let mut page = named(&id);
+    page["NextToken"] = json!(u64::MAX.to_string());
+    let (status, page) = call(&address, "GetQueryResults", page);
+    assert_eq!((status, &page["ResultSet"]["Rows"]), (200, &json!([])));
+}
+
 /// An answer that cannot be left in S3 is none: some clients read it there alone.
 #[test]
 fn athena_answers_where_nothing_may_be_written() {
@@ -659,12 +971,8 @@ fn athena_must_read_the_queries_alike() {
             ..SETTINGS
         };
         let lake = client(&Arc::new(warehouse()), TOKEN);
-        let server = Server::new(
-            lake,
-            Tables::Named(vec![table(name, "events")]),
-            settings,
-            Some(athena),
-        );
+        let tables = Tables::Named(vec![table(name, "events")]);
+        let server = Server::new(lake, Mode::Beside(Box::new(athena), tables), settings);
         server.err().expect("it is refused").to_string()
     };
     let why = refused("e", Dialect::Trino);

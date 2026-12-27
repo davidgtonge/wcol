@@ -1,34 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  emptyNodeSessionLease,
-  graphSlotObjectName,
-  prepareNodeSession,
-  releaseNodeSession,
-  type GraphTaskEnv,
-} from "../cloudflare/src/node/node.ts";
-import { attemptSuperseded, checkDeploy, claimNode, lastEndOf, noteAborted, releaseNode, type AbortedAttempts } from "../cloudflare/src/node/session.ts";
-
-function nodeEnv(overrides: Partial<GraphTaskEnv> = {}): GraphTaskEnv {
-  return { WCOL_NODE: {} as DurableObjectNamespace, ...overrides };
-}
+import { alarmDue, attemptSuperseded, checkDeploy, claimNode, graphSlotObjectName, lastEndOf, releaseNode } from "../cloudflare/src/node/session.ts";
 
 test("each job attempt names its own node objects", () => {
   assert.equal(graphSlotObjectName("j1", 2, 3), "graph:j1:a2:s3");
   assert.notEqual(graphSlotObjectName("j1", 1, 3), graphSlotObjectName("j1", 2, 3));
-});
-
-test("prepareNodeSession resets wasm build tracking", () => {
-  const lease = emptyNodeSessionLease();
-  lease.wasmBuild = "old";
-  lease.jobId = "a";
-  lease.executionAttempt = 1;
-  prepareNodeSession(
-    lease,
-    nodeEnv({ WCOL_NODE_WASM_BUILD: "new" }),
-    { jobId: "a", executionAttempt: 1 },
-  );
-  assert.equal(lease.wasmBuild, "new");
 });
 
 test("a late cleanup cannot release a newer session", () => {
@@ -52,20 +28,21 @@ test("a node's hold remembers the execution that ended before the one it has", (
   assert.deepEqual(hold, { kind: "released", end: { id: 1, jobId: "j", executionAttempt: 1, step: 0, reason: "stream settled", at: 20 } });
   const second = claimNode(hold, 2, { jobId: "j", executionAttempt: 1 }, 30);
   assert.deepEqual(lastEndOf(second), lastEndOf(hold));
-  // Each execution has its own hash session and its own abort.
+  // Each execution has its own hash session, abort and Wasm.
   assert.notEqual(second.ingress, first.ingress);
   assert.notEqual(second.abort, first.abort);
+  assert.notEqual(second.wasm, first.wasm);
 });
 
-test("releaseNodeSession clears the job lease", () => {
-  const lease = emptyNodeSessionLease();
-  lease.wasmBuild = "b";
-  lease.jobId = "j";
-  lease.executionAttempt = 1;
-  releaseNodeSession(lease);
-  assert.equal(lease.jobId, null);
-  assert.equal(lease.executionAttempt, null);
-  assert.equal(lease.wasmBuild, "b");
+test("a node's alarm is due as the lease of what holds it ends, else its resident session, else never", () => {
+  const resident = { expiresAt: 7 };
+  const held = claimNode({ kind: "unclaimed" }, 1, { jobId: "j", executionAttempt: 1 }, 10);
+  const { hold: released } = releaseNode(held, 1, "resident graph load finished", 20);
+  assert.equal(alarmDue({ kind: "unclaimed" }, null), null);
+  assert.equal(alarmDue(held, null), held.execution.expiresAt);
+  assert.equal(alarmDue(held, resident), held.execution.expiresAt, "a session's time does not end the task that asks it");
+  assert.equal(alarmDue(released, resident), 7);
+  assert.equal(alarmDue(released, null), null);
 });
 
 test("a node instance from another deploy resets itself; unset ids never do", () => {
@@ -85,14 +62,14 @@ test("a node instance from another deploy resets itself; unset ids never do", ()
 });
 
 test("work for an aborted or older attempt is refused at once", () => {
-  const aborted: AbortedAttempts = new Map();
   const params = { jobId: "j", executionAttempt: 1 };
-  assert.equal(attemptSuperseded(aborted, null, params), false);
+  assert.equal(attemptSuperseded(null, null, params), false);
   // A newer attempt of the same job holds the node.
-  assert.equal(attemptSuperseded(aborted, { jobId: "j", executionAttempt: 2 }, params), true);
-  assert.equal(attemptSuperseded(aborted, { jobId: "other", executionAttempt: 5 }, params), false);
+  assert.equal(attemptSuperseded(null, { jobId: "j", executionAttempt: 2 }, params), true);
+  assert.equal(attemptSuperseded(null, { jobId: "other", executionAttempt: 5 }, params), false);
   // The abort arrived before the work.
-  noteAborted(aborted, "j", 1);
-  assert.equal(attemptSuperseded(aborted, null, params), true);
-  assert.equal(attemptSuperseded(aborted, null, { jobId: "j", executionAttempt: 2 }), false);
+  assert.equal(attemptSuperseded(params, null, params), true);
+  assert.equal(attemptSuperseded({ jobId: "j", executionAttempt: 2 }, null, params), true);
+  assert.equal(attemptSuperseded(params, null, { jobId: "j", executionAttempt: 2 }), false);
+  assert.equal(attemptSuperseded({ jobId: "other", executionAttempt: 5 }, null, params), false);
 });

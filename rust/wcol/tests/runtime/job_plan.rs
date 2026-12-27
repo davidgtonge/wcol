@@ -15,11 +15,11 @@ use std::sync::Arc;
 use duckdb::duckdb_answers;
 use jobs::{
     any_rows_at_limit, capped_json_body, executors, fixture_path, footer, footer_bytes, for_native,
-    hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, query,
-    same_answer, table_answer, thread_counts, FileRun,
+    hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, native_orders,
+    plan, query, request, same_answer, table_answer, thread_counts, FileRun, BATCH_ROWS,
 };
-use wcol::native_job::run_job;
-use wcol_data::error::ErrorClass;
+use wcol::native_job::{run_job, Runner};
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::stream_pool::{
     PoolPorts, ReadAt, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
@@ -30,16 +30,17 @@ use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::port_budget::{Slots, EDGE_BYTES};
 use wcol_exec::transport::spill::RunParts;
 use wcol_host::run_native::{
-    check_budget, run_native, Executor, NativeError, Order, Source, Threads,
+    check_budget, run_native, Executor, Memory, NativeError, Order, Source, Threads,
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{
-    job_sources, plan_job, plan_next, plan_rows, JobPlan, PlanRequest,
+    job_sources, plan_next, plan_rows, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage,
 };
+use wcol_plan::plan::output_plan::OutputDestination;
 use wcol_plan::plan::{
-    concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TableFile,
-    TaskProgram,
+    concat_program_from_footers, ExecutionGraph, ExecutionPlan, ExecutionTask, RootOutputKind,
+    TableFile, TaskProgram,
 };
 
 const NULLS: &str = "duckdb_nulls.parquet";
@@ -52,17 +53,26 @@ fn hits_subset() -> Vec<u8> {
     std::fs::read(hits_subset_path()).expect("committed hits sample")
 }
 
+/// The first graph of `body`'s job over `file`, as many of its `nodes` scans as it has row groups.
+fn spread_job(body: &str, file: &[u8], nodes: u32) -> JobPlan {
+    let request = PlanRequest {
+        min_bytes_per_node: Some(1),
+        ..request(body, &[file], nodes, BATCH_ROWS).unwrap()
+    };
+    plan_next(&request, &[]).unwrap()
+}
+
 /// How many of `plan`'s tasks run a scan program.
 fn scan_programs(plan: &JobPlan) -> usize {
     match plan {
-        JobPlan::Json { exec, .. } => scan_programs_in(exec),
+        JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) => scan_programs_in(exec),
         _ => 0,
     }
 }
 
 /// `exec`'s scan tasks, each with its program.
 fn scan_tasks(exec: &ExecutionPlan) -> Vec<(&ExecutionTask, &ScanProgram)> {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
         return Vec::new();
     };
     tasks
@@ -105,7 +115,8 @@ fn rows_graph(sql: &str) -> ExecutionPlan {
         min_bytes_per_node: None,
         hash_reducers: None,
     };
-    let JobPlan::Json { exec, .. } = plan_rows(&request, &[]).unwrap() else {
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = plan_rows(&request, &[]).unwrap()
+    else {
         panic!("one graph gives the rows");
     };
     exec
@@ -120,7 +131,7 @@ fn rows_in_no_order_have_no_root() {
         "SELECT UserID, EventTime, RegionID FROM t",
         "SELECT UserID, UserID AS u, EventTime FROM t WHERE RegionID = 229",
     ] {
-        let ExecutionPlan::Graph { tasks, edges, .. } = rows_graph(sql) else {
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = rows_graph(sql) else {
             panic!("{sql}: a metadata answer");
         };
         assert_eq!((tasks.len(), edges.len()), (2, 0), "{sql}");
@@ -215,7 +226,7 @@ fn run_graph(file: &[u8], exec: &ExecutionPlan) -> (RootOutputKind, Vec<Vec<u8>>
 }
 
 fn root_output(exec: &ExecutionPlan) -> RootOutputKind {
-    let ExecutionPlan::Graph { root_output, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { root_output, .. }) = exec else {
         panic!("expected a graph");
     };
     *root_output
@@ -238,6 +249,14 @@ fn export_job(file: &[u8], sql: Option<&str>, nodes: u32, target_file_bytes: u64
     export_plan(file, sql, nodes, target_file_bytes, "", "", None)
 }
 
+/// Where the exports of these tests ask to go.
+fn under_out() -> OutputDestination {
+    OutputDestination::Prefix {
+        bucket: "output".into(),
+        prefix: "out/".into(),
+    }
+}
+
 /// An export's graph, with `output` (`,"name":value...`) added to its output and `hints` to
 /// its body, planned with the host's `min_bytes_per_node`.
 fn export_plan(
@@ -255,23 +274,24 @@ fn export_plan(
     let body = format!(
         r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},{sql}"output":{{"format":"parquet","bucket":"output","prefix":"out/","targetRowGroupRows":4096,"targetFileBytes":{target_file_bytes}{output}}}{hints}}}"#
     );
-    let body = for_native(&body);
-    let (job, _) = job_sources(&body).unwrap();
-    let footers = [footer(file)];
-    let plan = plan_job(&job, &footers, nodes, 1024, min_bytes_per_node, None);
-    let Ok(JobPlan::Parquet { exec, prefix, .. }) = plan else {
+    let request = PlanRequest {
+        min_bytes_per_node,
+        ..request(&body, &[file], nodes, BATCH_ROWS).unwrap()
+    };
+    let Ok(JobPlan::Parquet(Stage::Last, ParquetGraph { exec, to, .. })) = plan_next(&request, &[])
+    else {
         panic!("expected a parquet plan");
     };
-    assert_eq!(prefix, "out/");
+    assert_eq!(to, under_out());
     exec
 }
 
 fn root_steps(exec: &ExecutionPlan) -> Vec<CoordinatorStep> {
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         root_task_id,
         ..
-    } = exec
+    }) = exec
     else {
         panic!("expected a graph");
     };
@@ -296,12 +316,15 @@ fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {
 fn json_row_cap_keeps_one_extra_row_and_respects_sql_limit() {
     let file = fixture();
     let capped = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(*) AS c FROM t GROUP BY d ORDER BY d","output":{"format":"json","rowCap":2}}"#;
-    let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = job(capped, &[&file], 4)
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec,
+            columns,
+            row_cap,
+            ..
+        },
+    ) = job(capped, &[&file], 4)
     else {
         panic!("expected json");
     };
@@ -315,12 +338,15 @@ fn json_row_cap_keeps_one_extra_row_and_respects_sql_limit() {
 
     // No cap: the plan asks for every row, and reserves nothing to pick among them.
     let uncapped = capped.replace(r#""rowCap":2"#, r#""rowCap":0"#);
-    let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = job(&uncapped, &[&file], 4)
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec,
+            columns,
+            row_cap,
+            ..
+        },
+    ) = job(&uncapped, &[&file], 4)
     else {
         panic!("expected json");
     };
@@ -333,7 +359,7 @@ fn json_row_cap_keeps_one_extra_row_and_respects_sql_limit() {
     assert!(!all.contains("truncated"));
 
     let limited = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d FROM t ORDER BY d LIMIT 1","output":{"format":"json","rowCap":1000}}"#;
-    let JobPlan::Json { exec, .. } = job(limited, &[&file], 1) else {
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = job(limited, &[&file], 1) else {
         panic!("expected json");
     };
     assert_eq!(
@@ -347,12 +373,15 @@ fn json_row_cap_keeps_one_extra_row_and_respects_sql_limit() {
 fn json_job_caps_rows() {
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(*) AS c FROM t GROUP BY d ORDER BY d","output":{"format":"json","rowCap":2}}"#;
-    let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = job(body, &[&file], 4)
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec,
+            columns,
+            row_cap,
+            ..
+        },
+    ) = job(body, &[&file], 4)
     else {
         panic!("expected json");
     };
@@ -390,7 +419,8 @@ fn an_identity_export_reads_a_table_of_any_name() {
         let body = format!(
             r#"{{"sources":{{{table:?}:{{"bucket":"output","key":"t.parquet"}}}},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
         );
-        let JobPlan::Parquet { exec, .. } = job(&body, &[&file], 1) else {
+        let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = job(&body, &[&file], 1)
+        else {
             panic!("expected parquet");
         };
         exec
@@ -420,7 +450,7 @@ fn scan_export_writes_one_part_per_node() {
     let file = std::fs::read(&path).expect("committed hits sample");
     let file = file.as_slice();
     let body = r#"{"sources":{"hits":{"bucket":"output","key":"hits.parquet"}},"sql":"SELECT CounterID, UserID, RegionID FROM hits WHERE RegionID = 229","output":{"format":"parquet","bucket":"output","prefix":"out/","targetFileBytes":1}}"#;
-    let JobPlan::Parquet { exec, .. } = job(body, &[file], 4) else {
+    let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = job(body, &[file], 4) else {
         panic!("expected parquet");
     };
     let (output, parts) = run_graph(file, &exec);
@@ -430,7 +460,8 @@ fn scan_export_writes_one_part_per_node() {
         let body = format!(
             r#"{{"sources":{{"hits":{{"key":"http://x/h.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}}}"#
         );
-        let JobPlan::Json { exec, columns, .. } = job(&body, &[bytes], 1) else {
+        let JobPlan::Json(Stage::Last, JsonGraph { exec, columns, .. }) = job(&body, &[bytes], 1)
+        else {
             panic!("json")
         };
         let json = match exec {
@@ -608,11 +639,10 @@ fn dates_and_timestamps_export_as_such_and_other_typed_columns_are_refused() {
         "SELECT MIN(t) AS lo FROM t WHERE i > 2",
         "SELECT uuid FROM t ORDER BY i",
     ] {
-        let body = for_native(&format!(
+        let body = format!(
             r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
-        ));
-        let (job, _) = job_sources(&body).unwrap();
-        let err = plan_job(&job, &[footer(&file)], 2, 1024, None, None)
+        );
+        let err = plan(&body, &[&file], 2, BATCH_ROWS)
             .err()
             .unwrap_or_else(|| panic!("{sql} was planned"));
         let message = err.as_str();
@@ -620,11 +650,8 @@ fn dates_and_timestamps_export_as_such_and_other_typed_columns_are_refused() {
         assert!(message.contains("cannot export"), "{sql}: {message}");
     }
     // A Hive path would hold a DATE's days.
-    let body = for_native(
-        r#"{"sources":{"t":{"bucket":"output","key":"t.parquet"}},"sql":"SELECT i, d FROM t","output":{"format":"parquet","bucket":"output","prefix":"out/","partitionBy":["d"]}}"#,
-    );
-    let (job, _) = job_sources(&body).unwrap();
-    let err = plan_job(&job, &[footer(&file)], 2, 1024, None, None).err();
+    let body = r#"{"sources":{"t":{"bucket":"output","key":"t.parquet"}},"sql":"SELECT i, d FROM t","output":{"format":"parquet","bucket":"output","prefix":"out/","partitionBy":["d"]}}"#;
+    let err = plan(body, &[&file], 2, BATCH_ROWS).err();
     assert!(err.is_some_and(|err| err.as_str().contains("partitionBy d is a DATE")));
 }
 
@@ -637,7 +664,7 @@ fn a_single_file_exports_shards_join_with_their_dictionaries() {
     let single_file = r#","layout":"single_file""#;
     let sql = "SELECT d, p FROM t";
     let exec = export_plan(&file, Some(sql), 2, 1, single_file, "", Some(1));
-    let ExecutionPlan::Graph { finalizer, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { finalizer, .. }) = &exec else {
         panic!("a graph");
     };
     let OutputFinalizer::ConcatParquet { partition_order } = finalizer else {
@@ -669,14 +696,16 @@ fn a_single_file_exports_shards_join_with_their_dictionaries() {
 fn distinct_group_job_plans_hash_reducers() {
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(DISTINCT p) AS c FROM t GROUP BY d","output":{"format":"json"},"hashReducers":2,"groupSpill":true}"#;
-    let body = &for_native(body);
-    let (job, _) = job_sources(body).unwrap();
-    let footers = vec![footer(&file)];
-    let JobPlan::Json { exec, .. } = plan_job(&job, &footers, 2, 1024, Some(1), Some(2)).unwrap()
+    let request = PlanRequest {
+        min_bytes_per_node: Some(1),
+        hash_reducers: Some(2),
+        ..request(body, &[&file], 2, BATCH_ROWS).unwrap()
+    };
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = plan_next(&request, &[]).unwrap()
     else {
         panic!("expected json");
     };
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
         panic!("expected graph");
     };
     assert!(
@@ -702,9 +731,9 @@ fn create_model_plans_its_select_as_a_row_graph() {
     };
     assert_eq!(name, "m");
     assert_eq!(options.clusters, 2);
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks, root_output, ..
-    } = exec
+    }) = exec
     else {
         panic!("model input should be a physical row graph");
     };
@@ -722,7 +751,7 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"}"#;
     let JobPlan::CreateModel {
-        exec: ExecutionPlan::Graph { tasks, edges, .. },
+        exec: ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }),
         ..
     } = job(body, &[&file], 1)
     else {
@@ -985,21 +1014,20 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
             .unwrap()
         })
         .collect();
-    let mut batch = wcol_data::OwnedWcolBatch::empty();
     let rows = ids.len();
-    batch.push_i64_column(pick[0].column, ids, vec![1; rows]);
-    batch.set_row_count(rows).unwrap();
+    let ids = wcol_data::OwnedColumn::i64(pick[0].column, ids, vec![1; rows]);
+    let batch = wcol_data::OwnedWcolBatch::of_columns(vec![ids]).unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch).unwrap();
     egress.push_end().unwrap();
     let picked = egress.drain_to_vec().unwrap();
     let planned = plan_sql(q23, &footer).unwrap();
     let (
-        ExecutionPlan::Graph {
+        ExecutionPlan::Graph(ExecutionGraph {
             tasks,
             root_task_id,
             ..
-        },
+        }),
         _,
     ) = plan_late_read(
         &planned,
@@ -1085,7 +1113,7 @@ fn ten_picks(columns: &[ResultColumn]) -> Vec<u8> {
 /// step's, holds the rows' ids. A late read's pick prints them alone; a fingerprint query's
 /// groups print their counts before them, which no two share here.
 fn picks(columns: &[ResultColumn], row_group: impl Fn(u32) -> u32) -> Vec<u8> {
-    use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
+    use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress};
     use wcol_exec::program::row_id::{row_id, RowPosition};
     let ids: Vec<i64> = (0..10u32)
         .map(|index| {
@@ -1099,11 +1127,15 @@ fn picks(columns: &[ResultColumn], row_group: impl Fn(u32) -> u32) -> Vec<u8> {
             .unwrap()
         })
         .collect();
-    let mut batch = OwnedWcolBatch::empty();
+    let mut made = Vec::new();
     for column in columns {
-        batch.push_i64_column(column.column, ids.clone(), vec![1; ids.len()]);
+        made.push(OwnedColumn::i64(
+            column.column,
+            ids.clone(),
+            vec![1; ids.len()],
+        ));
     }
-    batch.set_row_count(ids.len()).unwrap();
+    let batch = OwnedWcolBatch::of_columns(made).unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch).unwrap();
     egress.push_end().unwrap();
@@ -1157,10 +1189,12 @@ fn full_hits_plans_within_256_mib() {
     assert_eq!(requests.len(), 43);
     for (label, request) in &requests {
         let graphs = match plan(request).unwrap_or_else(|err| panic!("{label}: {err}")) {
-            JobPlan::Json { exec, .. } => vec![exec],
-            JobPlan::StepJson { exec, columns, .. } => {
+            JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) => vec![exec],
+            JobPlan::Json(Stage::Step, JsonGraph { exec, columns, .. }) => {
                 let picked = ten_picks(&columns);
-                let Ok(JobPlan::Json { exec: read, .. }) = plan_next(request, &[&picked]) else {
+                let Ok(JobPlan::Json(Stage::Last, JsonGraph { exec: read, .. })) =
+                    plan_next(request, &[&picked])
+                else {
                     panic!("{label}: the read-back is not the job's last graph");
                 };
                 vec![exec, read]
@@ -1169,7 +1203,7 @@ fn full_hits_plans_within_256_mib() {
         };
         for exec in graphs
             .iter()
-            .filter(|exec| matches!(exec, ExecutionPlan::Graph { .. }))
+            .filter(|exec| matches!(exec, ExecutionPlan::Graph(_)))
         {
             check_budget(exec, Threads::new(4), MEMORY)
                 .unwrap_or_else(|err| panic!("{label}: {err}"));
@@ -1188,7 +1222,7 @@ fn full_hits_groups_by_fingerprint_where_it_reads_many_rows() {
     let requests = full_hits_requests(None);
     let steps = requests
         .iter()
-        .filter(|(_, request)| matches!(plan(request), Ok(JobPlan::StepJson { .. })));
+        .filter(|(_, request)| matches!(plan(request), Ok(JobPlan::Json(Stage::Step, _))));
     let mut steps: Vec<&str> = steps.map(|(label, _)| label.as_str()).collect();
     steps.sort_unstable();
     assert_eq!(steps, ["Q12", "Q23", "Q33", "Q34"]);
@@ -1263,11 +1297,12 @@ fn q23_read_back(
         min_bytes_per_node: None,
         hash_reducers: None,
     };
-    let Ok(JobPlan::StepJson { columns, .. }) = plan(&request) else {
+    let Ok(JobPlan::Json(Stage::Step, JsonGraph { columns, .. })) = plan(&request) else {
         panic!("Q23 reads its rows late");
     };
     let picked = picks(&columns, row_group);
-    let Ok(JobPlan::Json { exec, .. }) = plan_next(&request, &[&picked]) else {
+    let Ok(JobPlan::Json(Stage::Last, JsonGraph { exec, .. })) = plan_next(&request, &[&picked])
+    else {
         panic!("Q23's read-back is the job's last graph");
     };
     exec
@@ -1312,7 +1347,7 @@ fn full_hits_wide_topk_reads_rows_late() {
     }
     // Ten winners in the largest row groups: each read-back scan stays near its budget.
     let picked = ten_picks(&columns);
-    let (ExecutionPlan::Graph { tasks, edges, .. }, columns) = plan_late_read(
+    let (ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }), columns) = plan_late_read(
         &planned,
         &objects,
         0,
@@ -1395,7 +1430,7 @@ fn shard_exports_write_the_rows_a_gather_writes() {
     let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s, AVG(p) AS a FROM t GROUP BY d";
     let rows = |hints: &str| {
         let exec = export_plan(&file, Some(sql), 3, 512 << 20, "", hints, Some(1));
-        let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
             panic!("a graph");
         };
         let reducers = tasks.iter().filter(|task| is_reducer(task)).count();
@@ -1419,7 +1454,8 @@ fn json_job_reports_the_aggregate_memory_estimate() {
     use wcol_plan::plan::physical_plan::GroupBytes;
     let file = fixture();
     let grouped = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d, COUNT(*) AS c FROM t GROUP BY d","output":{"format":"json"}}"#;
-    let JobPlan::Json { group_bytes, .. } = job(grouped, &[&file], 4) else {
+    let JobPlan::Json(Stage::Last, JsonGraph { group_bytes, .. }) = job(grouped, &[&file], 4)
+    else {
         panic!("expected json");
     };
     assert!(
@@ -1428,7 +1464,7 @@ fn json_job_reports_the_aggregate_memory_estimate() {
     );
 
     let rows = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT d FROM t LIMIT 3","output":{"format":"json"}}"#;
-    let JobPlan::Json { group_bytes, .. } = job(rows, &[&file], 4) else {
+    let JobPlan::Json(Stage::Last, JsonGraph { group_bytes, .. }) = job(rows, &[&file], 4) else {
         panic!("expected json");
     };
     let none = "a plan without an aggregate has none";
@@ -1446,10 +1482,13 @@ fn min_and_max_come_from_the_footer_and_match_a_scan() {
     let footer_only = |sql: &str| {
         matches!(
             job(&body(sql), &[&file], 4),
-            JobPlan::Json {
-                exec: ExecutionPlan::Footer(_),
-                ..
-            }
+            JobPlan::Json(
+                Stage::Last,
+                JsonGraph {
+                    exec: ExecutionPlan::Footer(_),
+                    ..
+                }
+            )
         )
     };
     assert!(footer_only("SELECT MIN(d), MAX(d), COUNT(*) FROM t"));
@@ -1575,12 +1614,15 @@ fn run_native_writes_the_same_rows_on_every_executor() {
             // Under the 1000-row cap: a capped unordered answer may keep any of its rows.
             ("SELECT d, p FROM t WHERE d < 3", false),
         ] {
-            let JobPlan::Json {
-                exec,
-                columns,
-                row_cap,
-                ..
-            } = json_job(&file, sql, nodes, "")
+            let JobPlan::Json(
+                Stage::Last,
+                JsonGraph {
+                    exec,
+                    columns,
+                    row_cap,
+                    ..
+                },
+            ) = json_job(&file, sql, nodes, "")
             else {
                 panic!("expected json");
             };
@@ -1855,18 +1897,11 @@ fn shard_writers_are_the_parquet_sinks() {
     ] {
         let single_file = r#","layout":"single_file""#;
         let exec = export_plan(&file, Some(sql), nodes, 1, single_file, hints, Some(1));
-        let ExecutionPlan::Graph {
-            tasks,
-            edges,
-            root_task_id,
-            finalizer,
-            ..
-        } = &exec
-        else {
+        let ExecutionPlan::Graph(graph) = &exec else {
             panic!("{sql}: a graph");
         };
-        let shards = parquet_export_shard_task_ids(tasks, edges);
-        match finalizer {
+        let shards = parquet_export_shard_task_ids(graph);
+        match &graph.finalizer {
             OutputFinalizer::ConcatParquet { partition_order } if writers > 1 => {
                 assert_eq!(partition_order, &shards, "{sql}{hints}: concat order")
             }
@@ -1876,18 +1911,18 @@ fn shard_writers_are_the_parquet_sinks() {
         assert_eq!(shards.len(), writers, "{sql}{hints} on {nodes}: {shards:?}");
         for id in &shards {
             assert!(
-                !edges.iter().any(|edge| edge.from == *id),
+                !graph.edges.iter().any(|edge| edge.from == *id),
                 "{sql}: {id} sends on"
             );
-            let task = tasks.iter().find(|task| task.id == *id).unwrap();
+            let task = graph.tasks.iter().find(|task| task.id == *id).unwrap();
             assert!(!is_reducer(task), "{sql}: a reducer writes");
         }
         if writers == 1 {
-            assert_eq!(shards, [*root_task_id], "{sql}: the gather's root");
+            assert_eq!(shards, [graph.root_task_id], "{sql}: the gather's root");
         } else {
             let fed: Vec<u32> = shards
                 .iter()
-                .map(|id| edges.iter().filter(|edge| edge.to == *id).count() as u32)
+                .map(|id| graph.edges.iter().filter(|edge| edge.to == *id).count() as u32)
                 .collect();
             assert!(fed.iter().all(|&inputs| inputs > 0), "{sql}: {fed:?}");
         }
@@ -1904,15 +1939,19 @@ fn late_answer(
 ) -> String {
     let body = &for_native(body);
     let request = late_request(file, body, nodes);
-    let JobPlan::StepJson { exec, .. } = plan_next(&request, &[]).unwrap() else {
+    let JobPlan::Json(Stage::Step, JsonGraph { exec, .. }) = plan_next(&request, &[]).unwrap()
+    else {
         panic!("{body}: rows are not read late");
     };
-    let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = plan_next(&request, &[&run(&exec)]).unwrap()
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec,
+            columns,
+            row_cap,
+            ..
+        },
+    ) = plan_next(&request, &[&run(&exec)]).unwrap()
     else {
         panic!("{body}: a read-back is the job's last graph");
     };
@@ -1941,7 +1980,7 @@ fn late_request(file: &[u8], body: &str, nodes: u32) -> PlanRequest {
 fn assert_reads_back(exec: &ExecutionPlan, body: &str) {
     use wcol_plan::plan::late_rows::READ_BACK_BATCH_ROWS;
     assert!(
-        matches!(exec, ExecutionPlan::Graph { .. }),
+        matches!(exec, ExecutionPlan::Graph(_)),
         "{body}: a read-back graph"
     );
     let reads: Vec<u32> = scan_tasks(exec)
@@ -2011,12 +2050,15 @@ fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>)
     );
     let body = for_native(&body);
     let request = late_request(file, &body, 4);
-    let Ok(JobPlan::StepParquet { exec, prefix, .. }) = plan_next(&request, &[]) else {
+    let Ok(JobPlan::Parquet(Stage::Step, ParquetGraph { exec, to, .. })) = plan_next(&request, &[])
+    else {
         panic!("{sql}: not exported late");
     };
-    assert_eq!(prefix, "out/");
+    assert_eq!(to, under_out());
     let picked = native(file, &exec, order).remove(0);
-    let Ok(JobPlan::Parquet { exec, .. }) = plan_next(&request, &[&picked]) else {
+    let Ok(JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. })) =
+        plan_next(&request, &[&picked])
+    else {
         panic!("{sql}: a read-back is the export's last graph");
     };
     assert_reads_back(&exec, &body);
@@ -2139,7 +2181,7 @@ fn aggregate_jobs_give_duckdbs_rows_in_every_order() {
         for nodes in [1, 3] {
             for hints in ["", r#","hashReducers":2"#] {
                 let plan = json_job(&file, sql, nodes, hints);
-                let JobPlan::Json { exec, .. } = &plan else {
+                let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = &plan else {
                     panic!("expected json");
                 };
                 assert!(combines_in(exec) > 0, "{sql}: no scan combines");
@@ -2175,14 +2217,14 @@ fn clickbench_aggregates_agree_on_one_two_and_four_nodes() {
             .trim_end_matches(';')
             .replace("FROM hits", "FROM t");
         let one = match plan(&sql, 1) {
-            Ok(plan @ JobPlan::Json { .. }) => plan,
+            Ok(plan @ JobPlan::Json(Stage::Last, _)) => plan,
             Ok(_) => continue,
             Err(err) => {
                 refused.push(format!("{label}: {err}"));
                 continue;
             }
         };
-        let JobPlan::Json { exec, .. } = &one else {
+        let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = &one else {
             unreachable!()
         };
         if combines_in(exec) == 0 || any_rows_at_limit(&sql) {
@@ -2232,12 +2274,15 @@ fn clickbench_aggregates_finish_within_their_floors() {
             .trim()
             .trim_end_matches(';')
             .replace("FROM hits", "FROM t");
-        let Ok(JobPlan::Json {
-            exec,
-            columns,
-            row_cap,
-            ..
-        }) = jobs::plan(&json_body(&sql, SMALL_TABLES), &[&file], 4, 1024)
+        let Ok(JobPlan::Json(
+            Stage::Last,
+            JsonGraph {
+                exec,
+                columns,
+                row_cap,
+                ..
+            },
+        )) = jobs::plan(&json_body(&sql, SMALL_TABLES), &[&file], 4, 1024)
         else {
             continue;
         };
@@ -2325,18 +2370,19 @@ fn run_native_runs_a_hash_job_to_its_gathers_rows() {
         let body = format!(
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}{hints}}}"#
         );
-        let body = for_native(&body);
-        let (job, _) = job_sources(&body).unwrap();
-        let JobPlan::Json {
-            exec,
-            columns,
-            row_cap,
-            ..
-        } = plan_job(&job, &[footer(&file)], 3, 1024, Some(1), None).unwrap()
+        let JobPlan::Json(
+            Stage::Last,
+            JsonGraph {
+                exec,
+                columns,
+                row_cap,
+                ..
+            },
+        ) = spread_job(&body, &file, 3)
         else {
             panic!("expected json");
         };
-        let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
             panic!("expected a graph");
         };
         assert!(tasks.iter().any(is_reducer), "{hints}: no hash reducer");
@@ -2367,14 +2413,10 @@ fn run_native_fails_a_graph_missing_a_producer() {
     let body = format!(
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
     );
-    let body = for_native(&body);
-    let (job, _) = job_sources(&body).unwrap();
-    let JobPlan::Json { mut exec, .. } =
-        plan_job(&job, &[footer(&file)], 3, 1024, Some(1), None).unwrap()
-    else {
+    let JobPlan::Json(Stage::Last, JsonGraph { mut exec, .. }) = spread_job(&body, &file, 3) else {
         panic!("expected json");
     };
-    let ExecutionPlan::Graph { tasks, edges, .. } = &mut exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = &mut exec else {
         panic!("expected a graph");
     };
     let gone = tasks.iter().find(|task| task.work.is_some()).unwrap().id;
@@ -2411,16 +2453,20 @@ fn a_native_plan_moves_edges_between_slots_on_threads() {
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2}}"#
     );
     let planned = |body: &str| {
-        let (job, _) = job_sources(body).unwrap();
-        let JobPlan::Json { exec, .. } =
-            plan_job(&job, &[footer(&file)], 3, 1024, Some(1), None).unwrap()
+        let host = PlanRequest {
+            // `request`'s is the native host's, whatever `body` says.
+            job: job_sources(body).unwrap().0,
+            min_bytes_per_node: Some(1),
+            ..request(body, &[&file], 3, BATCH_ROWS).unwrap()
+        };
+        let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = plan_next(&host, &[]).unwrap()
         else {
             panic!("expected json");
         };
         exec
     };
     let transports = |exec: &ExecutionPlan| {
-        let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
             panic!("expected a graph");
         };
         let slot = |id: u32| tasks.iter().find(|task| task.id == id).unwrap().slot;
@@ -2478,10 +2524,10 @@ fn many_reducers_carry_their_widest_group() {
     let expected = native_answer(&file, &plan(2), Order::Tiers);
     for reducers in [64, 128] {
         let plan = plan(reducers);
-        let JobPlan::Json { exec, .. } = &plan else {
+        let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = &plan else {
             panic!("expected json");
         };
-        let ExecutionPlan::Graph { tasks, .. } = exec else {
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
             panic!("a graph");
         };
         assert_eq!(
@@ -2550,12 +2596,15 @@ fn group_long_key(
     let long = vec![b'k'; len];
     let file = strings_fixture(&[b"a", &long, b"a", b"b"]);
     let sql = "SELECT s, COUNT(*) AS c FROM t GROUP BY s";
-    let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = json_job(&file, sql, 1, hints)
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec,
+            columns,
+            row_cap,
+            ..
+        },
+    ) = json_job(&file, sql, 1, hints)
     else {
         panic!("expected json");
     };
@@ -2657,12 +2706,15 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
             .ok()
         };
         let run = |planned: &JobPlan, mib: u64| {
-            let JobPlan::Json {
-                exec,
-                columns,
-                row_cap,
-                ..
-            } = planned
+            let JobPlan::Json(
+                Stage::Last,
+                JsonGraph {
+                    exec,
+                    columns,
+                    row_cap,
+                    ..
+                },
+            ) = planned
             else {
                 panic!("{sql}: expected json");
             };
@@ -2691,7 +2743,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                     let why = error.as_str();
                     assert_eq!(error.class(), ErrorClass::Refused, "{mib} MiB: {why}");
                     assert!(
-                        why.contains("memory budget refused") && why.contains("TooLarge"),
+                        why.contains("memory budget refused") && why.contains("page at byte"),
                         "{mib} MiB: {why}"
                     );
                     refused += 1;
@@ -2703,6 +2755,136 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
             grew > 0 && refused > 0,
             "{nodes} scans from {least} MiB: {grew} grew, {refused} refused"
         );
+    }
+}
+
+/// A source elsewhere whose first read is out for a while, and then ends the run: it sets
+/// `stop`, or, `fails`, the read fails.
+#[derive(Debug)]
+struct EndsAtAPage<'a> {
+    file: &'a [u8],
+    stop: &'a std::sync::atomic::AtomicBool,
+    fails: bool,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl wcol_host::run_native::RangeRead for EndsAtAPage<'_> {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> wcol_data::error::WcolResult<()> {
+        use std::sync::atomic::Ordering;
+        use wcol_data::error::WcolError;
+        let from = offset as usize;
+        let read = (self.file.get(from..from + buf.len()))
+            .ok_or_else(|| WcolError::new(ErrorClass::BadInput, "out of range"))?;
+        buf.copy_from_slice(read);
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if self.fails {
+                return Err(WcolError::new(
+                    ErrorClass::Retryable,
+                    "the source went away",
+                ));
+            }
+            self.stop.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+/// Eight scans that each grow for pages of 8 MiB, in the least budget their graph opens in,
+/// which has room for no growth. While one scan's first read is out, the other seven ask to
+/// grow and wait: no task runs, and none is refused, as the read that is out may free memory.
+/// A stop then ends the run as cancelled once the read lands, and a read that fails then fails
+/// it with the read's error. With neither, each growth is refused once nothing is out, on
+/// either executor, where the scans run side by side.
+#[test]
+fn a_stop_or_a_failed_read_ends_a_run_whose_scans_wait_to_grow() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use wcol::native_job::{json_job as native_job, NativeTable};
+    use wcol_host::run_native::run_until_stopped;
+    use wcol_plan::plan::job::PlannerHints;
+    const SCANS: u32 = 8;
+    let file = many_groups_fixture(SCANS as usize, 1 << 20);
+    let plan_within = |mib: u64| {
+        let hints = PlannerHints::native(Some(mib << 20));
+        let job = native_job(
+            &[NativeTable::one("t")],
+            "SELECT SUM(d), SUM(p) FROM t",
+            100,
+            hints,
+        );
+        wcol::native_job::plan(&PlanRequest {
+            max_nodes: SCANS,
+            batch_rows: 32_768,
+            job,
+            files: vec![TableFile::Parquet(footer(&file))],
+            iceberg: Vec::new(),
+            append: None,
+            min_bytes_per_node: Some(1),
+            hash_reducers: None,
+        })
+        .ok()
+    };
+    let threads = Threads::new(SCANS as usize);
+    let run = |planned: &JobPlan, mib: u64, fails: Option<bool>| {
+        let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = planned else {
+            panic!("expected json");
+        };
+        let stop = AtomicBool::new(false);
+        let source = EndsAtAPage {
+            file: &file,
+            stop: &stop,
+            fails: fails == Some(true),
+            reads: AtomicUsize::new(usize::from(fails.is_none())),
+        };
+        let sources = [Source::Remote(&source)];
+        run_until_stopped(
+            exec,
+            &sources,
+            threads,
+            mib << 20,
+            &stop,
+            |_| Ok(Vec::new()),
+        )
+        .map(|ran| ran.memory)
+    };
+    let refused = |ran: Result<Memory, NativeError>| match ran {
+        Err(NativeError::Task { error, .. }) => error.class() == ErrorClass::Refused,
+        _ => false,
+    };
+    let (mib, planned) = (4..=512)
+        .step_by(4)
+        .filter_map(|mib| Some((mib, plan_within(mib)?)))
+        .find(|(mib, plan)| !matches!(run(plan, *mib, None), Err(NativeError::OverBudget { .. })))
+        .expect("a plan that opens");
+    assert!(
+        refused(run(&planned, mib, None)),
+        "{mib} MiB has room to grow"
+    );
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = &planned else {
+        panic!("expected json");
+    };
+    for order in native_orders() {
+        let sources = [Source::Memory(&file)];
+        let ran = run_native(exec, &sources, order, mib << 20, |_| Vec::new());
+        let ran = ran.map(|ran| ran.memory);
+        match order {
+            // One scan claims every page before another opens, so its growths find room.
+            Order::Tiers => assert!(matches!(ran, Ok(memory) if memory.refusals == 0)),
+            Order::Seeded(_) => assert!(refused(ran), "{order:?}"),
+        }
+    }
+    for _ in 0..4 {
+        match run(&planned, mib, Some(false)) {
+            Err(NativeError::Cancelled) => {}
+            other => panic!("stopped at {mib} MiB: {other:?}"),
+        }
+        match run(&planned, mib, Some(true)) {
+            Err(NativeError::Task { error, .. }) => {
+                assert!(error.as_str().contains("the source went away"), "{error}");
+                assert_eq!(error.class(), ErrorClass::Retryable, "{mib} MiB");
+            }
+            other => panic!("a failed read at {mib} MiB: {other:?}"),
+        }
     }
 }
 
@@ -2729,7 +2911,7 @@ fn a_larger_budget_refuses_no_export_that_ran() {
                 mib << 20
             );
             let job = jobs::plan(&body, &[&file], 4, 1024).unwrap();
-            let JobPlan::Parquet { exec, .. } = job else {
+            let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = job else {
                 panic!("expected parquet");
             };
             assert_eq!(scan_programs_in(&exec), 4);
@@ -2887,10 +3069,7 @@ fn rows_over_an_empty_dictionary_reach_their_root_and_ranges() {
     let mut every = ordered.map(String::from).to_vec();
     every.sort();
     for nodes in [1, 4] {
-        let body = for_native(&json_body("SELECT s FROM t", ""));
-        let (job, _) = job_sources(&body).unwrap();
-        let plan = plan_job(&job, &[footer(&file)], nodes, 1024, Some(1), None);
-        let plan = plan.unwrap();
+        let plan = spread_job(&json_body("SELECT s FROM t", ""), &file, nodes);
         assert_eq!(scan_programs(&plan), nodes as usize);
         for order in executors() {
             let rows = json_rows(&native_answer(&file, &plan, order), true);
@@ -2926,7 +3105,7 @@ fn a_wide_rows_scan_reads_ahead_less_rather_than_cut_its_pages() {
                WHERE AdvEngineID = 0 LIMIT 10";
     // The coordinator's batches, whose outputs leave the pages less room than the tests'.
     let plan = jobs::plan(&json_body(sql, ""), &[&file], 1, LATE_BATCH_ROWS).unwrap();
-    let JobPlan::Json { exec, .. } = &plan else {
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = &plan else {
         panic!("expected json");
     };
     let [(_, scan)] = scan_tasks(exec)[..] else {
@@ -2965,7 +3144,7 @@ fn many_scans_carry_their_widest_group() {
             expected,
             "{scans}"
         );
-        let JobPlan::Json { exec, .. } = &plan else {
+        let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = &plan else {
             panic!("expected json");
         };
         let floors = check_budget(exec, Order::Tiers, u64::MAX).unwrap();
@@ -2981,7 +3160,9 @@ fn many_scans_carry_their_widest_group() {
 fn a_graph_over_the_budget_is_refused_with_its_floors() {
     let file = fixture();
     let sql = "SELECT d, COUNT(DISTINCT p) AS c, SUM(p) AS s FROM t GROUP BY d";
-    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) =
+        json_job(&file, sql, 3, r#","hashReducers":2"#)
+    else {
         panic!("expected json");
     };
     let floors = check_budget(&exec, Order::Tiers, u64::MAX).unwrap();
@@ -2994,29 +3175,108 @@ fn a_graph_over_the_budget_is_refused_with_its_floors() {
     ));
 }
 
-/// A threaded run whose reads fail while others are in flight fails with the read's error,
-/// rather than hanging, and drops no buffer an I/O thread still fills: the scope joins every
+/// A run whose reads fail while others are in flight fails with the read's error, rather than
+/// hanging, and drops no buffer an I/O thread still fills: a threaded run's scope joins every
 /// thread before a task goes. Here the source is cut short, so reads past its end fail.
 #[test]
-fn a_threaded_run_fails_with_reads_in_flight() {
+fn a_run_fails_with_reads_in_flight() {
     let file = fixture();
     let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
-    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) =
+        json_job(&file, sql, 3, r#","hashReducers":2"#)
+    else {
         panic!("expected json");
     };
     let cut = &file[..file.len() / 2];
-    for threads in thread_counts() {
-        match run_native(&exec, &[Source::Memory(cut)], threads, u64::MAX, |_| {
+    for executor in executors() {
+        match run_native(&exec, &[Source::Memory(cut)], executor, u64::MAX, |_| {
             Vec::new()
         }) {
             Err(NativeError::Task { error, .. }) => {
                 assert!(
                     error.as_str().contains("out of range"),
-                    "{threads:?}: {error}"
+                    "{executor:?}: {error}"
                 );
-                assert_eq!(error.class(), ErrorClass::BadInput, "{threads:?}: {error}");
+                assert_eq!(error.class(), ErrorClass::BadInput, "{executor:?}: {error}");
             }
-            other => panic!("{threads:?}: {other:?}"),
+            other => panic!("{executor:?}: {other:?}"),
+        }
+    }
+}
+
+/// A sink that its caller cannot make fails the run with the caller's own error, before a task
+/// reads.
+#[test]
+fn a_sink_that_cannot_be_made_fails_its_run() {
+    use std::sync::atomic::AtomicBool;
+    use wcol_host::run_native::run_until_stopped;
+    let file = fixture();
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) =
+        json_job(&file, "SELECT COUNT(DISTINCT p) AS u FROM t", 3, "")
+    else {
+        panic!("expected json");
+    };
+    let full = || WcolError::new(ErrorClass::Retryable, "no room for a file");
+    for executor in executors() {
+        let stop = AtomicBool::new(false);
+        let sources = [Source::Memory(&[])];
+        let sink = |_| Err::<Vec<u8>, _>(full());
+        let ran = run_until_stopped(&exec, &sources, executor, u64::MAX, &stop, sink);
+        let failed = ran.map(drop).expect_err("a run with no sink");
+        assert_eq!(WcolError::from(failed), full(), "{executor:?}");
+    }
+}
+
+/// A sink whose caller stops the run as a step writes to it, or as its task ends and flushes it.
+struct StopsAt<'a> {
+    flush: bool,
+    stop: &'a std::sync::atomic::AtomicBool,
+}
+
+impl std::io::Write for StopsAt<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !self.flush {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A stop before any task has run, or while one runs, cancels the run. One that comes as the
+/// last task is freed finds nothing left to stop, and the answer stands. The sink's task is the
+/// last to be freed on one thread; on more, one that fed it may still be ending its last pass,
+/// and the stop then cancels the run.
+#[test]
+fn a_stop_cancels_a_run_until_its_last_task_has_finished() {
+    use std::sync::atomic::AtomicBool;
+    use wcol_host::run_native::run_until_stopped;
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) =
+        json_job(&file, sql, 3, r#","hashReducers":2"#)
+    else {
+        panic!("expected json");
+    };
+    let sources = [Source::Memory(&file)];
+    for executor in executors() {
+        let side_by_side = matches!(executor, Executor::Threads(threads) if threads.workers > 1);
+        for (stopped, flush, cancels, answers) in [
+            (true, true, true, false),
+            (false, false, true, false),
+            (false, true, side_by_side, true),
+        ] {
+            let stop = AtomicBool::new(stopped);
+            let sink = |_| Ok(StopsAt { flush, stop: &stop });
+            let ran = run_until_stopped(&exec, &sources, executor, u64::MAX, &stop, sink);
+            let case = format!("{executor:?}, stopped: {stopped}, at the flush: {flush}");
+            match ran.map(drop) {
+                Err(NativeError::Cancelled) => assert!(cancels, "{case}"),
+                other => assert!(answers && other.is_ok(), "{case}: {other:?}"),
+            }
         }
     }
 }
@@ -3046,7 +3306,7 @@ impl std::io::Write for FullDisk {
 fn a_sink_on_a_full_disk_fails_a_run_that_may_be_retried() {
     let file = fixture();
     let sql = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
-    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, "") else {
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = json_job(&file, sql, 3, "") else {
         panic!("expected json");
     };
     for executor in executors() {
@@ -3094,7 +3354,9 @@ impl std::io::Write for PanicsAt {
 fn assert_a_panic_fails_the_run(sink: PanicsAt, message: &str) {
     let file = fixture();
     let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
-    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) =
+        json_job(&file, sql, 3, r#","hashReducers":2"#)
+    else {
         panic!("expected json");
     };
     for threads in thread_counts() {
@@ -3133,7 +3395,9 @@ fn a_thread_the_os_refuses_fails_the_run() {
     if let Ok(workers) = std::env::var(WORKERS) {
         let file = hits_subset();
         let sql = "SELECT COUNT(*) AS c FROM t WHERE AdvEngineID <> 0";
-        let JobPlan::Json { exec, .. } = json_job(&file, sql, SCANS as u32, "") else {
+        let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) =
+            json_job(&file, sql, SCANS as u32, "")
+        else {
             panic!("expected json");
         };
         assert_eq!(scan_programs_in(&exec), SCANS);
@@ -3209,7 +3473,7 @@ fn run_native_carries_streams_longer_than_a_slot() {
     let file = big_fixture(200_000);
     let exec = export_job(&file, Some("SELECT v FROM t ORDER BY v"), 1, 512 << 20);
     let (_, expected) = run_graph(&file, &exec);
-    let ExecutionPlan::Graph { edges, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { edges, .. }) = &exec else {
         panic!("expected a graph");
     };
     assert!(!edges.is_empty());
@@ -3247,14 +3511,15 @@ fn run_native_grows_each_table_to_its_share_and_spills_past_it() {
     let body = format!(
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true}}"#
     );
-    let body = for_native(&body);
-    let (job, _) = job_sources(&body).unwrap();
-    let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = plan_job(&job, &[footer(&file)], 1, 1024, Some(1), None).unwrap()
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec,
+            columns,
+            row_cap,
+            ..
+        },
+    ) = spread_job(&body, &file, 1)
     else {
         panic!("expected json");
     };
@@ -3334,14 +3599,15 @@ fn run_native_reads_long_spill_runs_back() {
     let body = format!(
         r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}},"hashReducers":2,"groupSpill":true,"targetGroupBytes":1048576}}"#
     );
-    let body = for_native(&body);
-    let (job, _) = job_sources(&body).unwrap();
-    let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = plan_job(&job, &[footer(&file)], 1, 1024, Some(1), None).unwrap()
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec,
+            columns,
+            row_cap,
+            ..
+        },
+    ) = spread_job(&body, &file, 1)
     else {
         panic!("expected json");
     };
@@ -3389,7 +3655,9 @@ fn a_grouping_step_plans_and_runs_within_a_hosts_memory() {
                SELECT * FROM g ORDER BY u DESC, RegionID, SearchEngineID LIMIT 10";
     let file = hits_subset();
     let body = for_native(&json_body(sql, &format!(r#","memoryBytes":{MEMORY}"#)));
-    let Ok(JobPlan::StepJson { exec, .. }) = plan_next(&late_request(&file, &body, 4), &[]) else {
+    let Ok(JobPlan::Json(Stage::Step, JsonGraph { exec, .. })) =
+        plan_next(&late_request(&file, &body, 4), &[])
+    else {
         panic!("the CTE is not a step");
     };
     check_budget(&exec, Threads::new(4), MEMORY).unwrap();
@@ -3420,12 +3688,12 @@ fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
     };
     let sql = "WITH g AS (SELECT RegionID, COUNT(*) AS c FROM t GROUP BY RegionID) \
                SELECT COUNT(*), MAX(c) FROM g WHERE c > 100";
-    let Ok(JobPlan::StepJson { exec, .. }) = plan(sql, &[]) else {
+    let Ok(JobPlan::Json(Stage::Step, JsonGraph { exec, .. })) = plan(sql, &[]) else {
         panic!("the CTE is not a step");
     };
     assert_eq!(root_output(&exec), RootOutputKind::Parquet);
     let table = table_footers(&native(&file, &exec, Order::Tiers));
-    let Ok(JobPlan::Json { exec, .. }) = plan(sql, &[&table]) else {
+    let Ok(JobPlan::Json(Stage::Last, JsonGraph { exec, .. })) = plan(sql, &[&table]) else {
         panic!("the query is not the job's last graph");
     };
     let sources: Vec<u16> = scan_tasks(&exec)
@@ -3444,16 +3712,16 @@ fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
     );
 
     let counted = plan("SELECT c FROM (SELECT COUNT(*) AS c FROM t)", &[]);
-    let Ok(JobPlan::StepJson { exec, .. }) = counted else {
+    let Ok(JobPlan::Json(Stage::Step, JsonGraph { exec, .. })) = counted else {
         panic!("the counted table is not a step");
     };
     assert_eq!(root_output(&exec), RootOutputKind::Parquet);
     let empty = "SELECT MAX(c) FROM (SELECT RegionID, COUNT(*) AS c FROM t WHERE CounterID < 0 GROUP BY RegionID)";
-    let Ok(JobPlan::StepJson { exec, .. }) = plan(empty, &[]) else {
+    let Ok(JobPlan::Json(Stage::Step, JsonGraph { exec, .. })) = plan(empty, &[]) else {
         panic!("the derived table is not a step");
     };
     let table = table_footers(&native(&file, &exec, Order::Tiers));
-    let Ok(JobPlan::Json { exec, .. }) = plan(empty, &[&table]) else {
+    let Ok(JobPlan::Json(Stage::Last, JsonGraph { exec, .. })) = plan(empty, &[&table]) else {
         panic!("the query does not read its table of no rows");
     };
     let scans = scan_tasks(&exec);
@@ -3555,12 +3823,15 @@ fn a_dictionary_past_its_likely_room_grows_by_a_grant() {
         ),
     ];
     for (sql, expected) in queries {
-        let JobPlan::Json {
-            exec,
-            columns,
-            row_cap,
-            ..
-        } = json_job(&file, sql, 1, "")
+        let JobPlan::Json(
+            Stage::Last,
+            JsonGraph {
+                exec,
+                columns,
+                row_cap,
+                ..
+            },
+        ) = json_job(&file, sql, 1, "")
         else {
             panic!("expected json");
         };
@@ -3582,7 +3853,7 @@ fn a_dictionary_past_its_likely_room_grows_by_a_grant() {
             match run(floors) {
                 Err(NativeError::Task { error, .. }) => assert!(
                     error.class() == ErrorClass::Refused
-                        && error.as_str().contains("DictionaryTooLarge"),
+                        && error.as_str().contains("the dictionary needs"),
                     "{sql} {executor:?}: {error}"
                 ),
                 other => panic!("{sql} {executor:?}: {:?}", other.map(|run| run.memory)),
@@ -3611,8 +3882,10 @@ fn files_answer(files: &[(&[u8], Arc<Plan>)], sql: &str, nodes: u32) -> String {
         ..late_request(files[0].0, &body, nodes)
     };
     let job = plan_next(&request, &[]).unwrap();
-    let [tiers, threads] = [Order::Tiers.into(), Threads::new(3).into()]
-        .map(|on| run_job(&sources, &request, &job, on, None).unwrap().json);
+    let [tiers, threads] = [Order::Tiers.into(), Threads::new(3).into()].map(|executor| {
+        let on = Runner::new(&sources, executor);
+        run_job(&on, &request, &job).unwrap().json
+    });
     assert!(same_answer(&tiers, &threads, true), "{sql}");
     tiers
 }
@@ -3686,8 +3959,9 @@ fn with_deleted(bytes: &[u8], whole: &Plan, column: &str, gone: impl Fn(i64) -> 
     let body = for_native(&capped_json_body(&sql, 0));
     let request = late_request(bytes, &body, 1);
     let job = plan_next(&request, &[]).unwrap();
-    let on = Order::Tiers.into();
-    let answer = run_job(&[Source::Memory(bytes)], &request, &job, on, None).unwrap();
+    let sources = [Source::Memory(bytes)];
+    let on = Runner::new(&sources, Order::Tiers.into());
+    let answer = run_job(&on, &request, &job).unwrap();
     let answer: serde_json::Value = serde_json::from_str(&answer.json).unwrap();
     let mut rows = answer["rows"].as_array().unwrap().iter();
     let deleted = whole.row_groups.iter().map(|&n| {
@@ -3864,7 +4138,7 @@ mod iceberg {
         };
         let sources: Vec<Source<'_>> = data.iter().map(|file| Source::Memory(file)).collect();
         let job = plan_next(&request, &[]).unwrap_or_else(|err| panic!("{sql}: {err}"));
-        let ran = run_job(&sources, &request, &job, Order::Tiers.into(), None);
+        let ran = run_job(&Runner::new(&sources, Order::Tiers.into()), &request, &job);
         let json = ran.unwrap_or_else(|err| panic!("{sql}: {err}")).json;
         serde_json::from_str::<serde_json::Value>(&json).unwrap()["rows"].clone()
     }

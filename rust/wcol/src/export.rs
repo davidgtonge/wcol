@@ -11,7 +11,6 @@
 mod join;
 mod split;
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -19,14 +18,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{Dialect, ExportTo, Job, JobRequest, PlannerHints};
-use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{self, plan_next, JobPlan, ParquetGraph, PlanRequest};
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
-use crate::native_job::{footer_counts, run_graph, run_steps, sinks, NativeTable};
+use crate::footer::footer_counts;
+use crate::native_job::{run_steps, NativeTable, Runner};
+use crate::query::path_failed;
 use split::SplitFiles;
 use wcol_host::file_at::{storage_failed, write_next};
-use wcol_host::run_native::{run_native, Executor, Source};
 
 /// Rows of a scan's batches, a quarter of a JSON job's: a scan that writes Parquet holds five
 /// batches' room from the start (`parquet_sink_bytes`), so they decide how little memory a wide
@@ -72,10 +72,7 @@ pub fn parquet_job(
             idempotency_key: None,
             sources: tables.iter().map(NativeTable::source).collect(),
             sql: Some(sql.into()),
-            to: ExportTo::Prefix {
-                bucket: "disk".into(),
-                prefix: "export".into(),
-            },
+            to: ExportTo::Host,
             partition_by: options.partition_by.clone(),
             layout: Some(layout),
             // The planner takes as many scans as files of this size need. One byte needs them all.
@@ -87,39 +84,49 @@ pub fn parquet_job(
     }
 }
 
-/// How far an export is, shared with a thread that may end the process before the export is
-/// whole. One lock is held both as the export gets its target's name and as it is said to be
-/// ending, so a folder that such a thread removes is never one that gets the name meanwhile:
-/// Windows renames no folder that has a file open, and there the thread removes it in place.
+/// How far a command's work is, shared with a thread that may end the process before that is done.
+/// One lock is held both as an export gets its target's name, which makes the work done, and as it
+/// is said to be ending. So an export that has its name is not ended, and a folder that such a
+/// thread removes is never one that gets the name meanwhile: Windows renames no folder that has a
+/// file open, and there the thread removes it in place.
 #[derive(Clone, Default)]
-pub struct Progress(Arc<Mutex<Stage>>);
+pub struct Progress(Arc<Mutex<Work>>);
 
-#[derive(Default)]
-enum Stage {
+/// A command's work, by how far it is.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum Work {
+    /// It has no export, or none that has begun.
     #[default]
-    NotBegun,
-    /// Its hidden folder is there.
+    Running,
+    /// It has an export, whose hidden folder is there.
     Unfinished(PathBuf),
+    /// An export has its target's name, or the work ended otherwise: with an answer or a failure.
+    Done,
     /// A thread is ending the process: no export begins, and none gets its name.
     Ending,
 }
 
 impl Progress {
-    fn stage(&self) -> MutexGuard<'_, Stage> {
+    fn work(&self) -> MutexGuard<'_, Work> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Have it be ending: the hidden folder of an export that is unfinished, for the caller to
-    /// remove.
-    pub fn end(&self) -> Option<PathBuf> {
-        match std::mem::replace(&mut *self.stage(), Stage::Ending) {
-            Stage::Unfinished(folder) => Some(folder),
-            Stage::NotBegun | Stage::Ending => None,
+    /// Have it be ending unless it is done: what it was, whose folder is the caller's to remove.
+    pub fn end(&self) -> Work {
+        let mut work = self.work();
+        match *work {
+            Work::Done => Work::Done,
+            _ => std::mem::replace(&mut *work, Work::Ending),
         }
     }
 
-    pub fn is_ending(&self) -> bool {
-        matches!(*self.stage(), Stage::Ending)
+    /// Have it be done, unless a thread is ending the process: whether it is.
+    pub fn done(&self) -> bool {
+        let mut work = self.work();
+        if *work != Work::Ending {
+            *work = Work::Done;
+        }
+        *work == Work::Done
     }
 }
 
@@ -139,8 +146,8 @@ impl Unfinished {
     /// Begin the export to `target`: refused if anything has its name, or its folder is not
     /// there. `progress` has its hidden folder from when that is there.
     pub fn begin(target: Target, progress: &Progress) -> WcolResult<Self> {
-        let mut stage = progress.stage();
-        if matches!(*stage, Stage::Ending) {
+        let mut work = progress.work();
+        if matches!(*work, Work::Ending) {
             return Err(ending());
         }
         let (Target::File(to) | Target::Folder(to)) = &target;
@@ -157,10 +164,10 @@ impl Unfinished {
         let folder = to.with_file_name(hidden);
         fs::create_dir(&folder).map_err(|err| match err.kind() {
             ErrorKind::NotFound => bad("the folder it goes in does not exist"),
-            _ => storage_failed(folder.display(), err),
+            _ => path_failed(to, err),
         })?;
-        *stage = Stage::Unfinished(folder.clone());
-        drop(stage);
+        *work = Work::Unfinished(folder.clone());
+        drop(work);
         Ok(Self {
             folder,
             target,
@@ -187,8 +194,8 @@ impl Unfinished {
     /// process is ending: the folder, or its first file.
     fn finish(self) -> WcolResult<()> {
         // Held until it has the name: what ends the process then finds no folder to remove.
-        let stage = self.progress.stage();
-        if matches!(*stage, Stage::Ending) {
+        let mut work = self.progress.work();
+        if matches!(*work, Work::Ending) {
             return Err(ending());
         }
         let named = match &self.target {
@@ -204,7 +211,11 @@ impl Unfinished {
             Target::Folder(to) => fs::rename(&self.folder, to),
         };
         let (Target::File(to) | Target::Folder(to)) = &self.target;
-        named.map_err(|err| storage_failed(to.display(), err))
+        named.map_err(|err| storage_failed(to.display(), err))?;
+        // First, as a process that ends once it is done leaves what is there.
+        let _ = fs::remove_dir_all(&self.folder);
+        *work = Work::Done;
+        Ok(())
     }
 }
 
@@ -291,51 +302,60 @@ pub struct Exported {
     pub tasks: usize,
 }
 
-/// Run `job`, which `request` planned of a [`parquet_job`], over `sources` on `executor`, each
-/// graph within `budget` (none: no limit), and write its rows to `to`, which then has its
-/// target's name. If it fails, nothing is left of it.
+/// An export all of whose files are whole, and that has yet to get its target's name.
+pub(crate) struct Whole {
+    to: Unfinished,
+    exported: Exported,
+}
+
+impl Whole {
+    /// Give it the name ([`Unfinished::finish`]).
+    pub fn name(self) -> WcolResult<Exported> {
+        self.to.finish()?;
+        Ok(self.exported)
+    }
+}
+
+/// Run `job`, which `request` planned of a [`parquet_job`], and write its rows to `to`, which then
+/// has its target's name. If it fails, nothing is left of it.
 pub fn run_export(
-    sources: &[Source],
+    on: &Runner,
     request: &PlanRequest,
     job: &JobPlan,
-    executor: Executor,
-    budget: Option<u64>,
     to: Unfinished,
 ) -> WcolResult<Exported> {
+    write_export(on, request, job, to)?.name()
+}
+
+/// [`run_export`], but for its target's name.
+pub(crate) fn write_export(
+    on: &Runner,
+    request: &PlanRequest,
+    job: &JobPlan,
+    to: Unfinished,
+) -> WcolResult<Whole> {
     let steps = run_steps(
         job,
         |steps| plan_next(request, steps),
-        |exec, tables| run_graph(sources, exec, executor, budget, tables),
+        |exec, tables| on.run_graph(exec, tables),
     )?;
-    let JobPlan::Parquet { exec, .. } = steps.last.as_ref().unwrap_or(job) else {
+    let JobPlan::Parquet(job_plan::Stage::Last, ParquetGraph { exec, .. }) =
+        steps.last.as_ref().unwrap_or(job)
+    else {
         return Err("not a job that exports Parquet".into());
     };
-    let ExecutionPlan::Graph {
-        tasks,
-        edges,
-        output: Some(output),
-        ..
-    } = exec
-    else {
-        return Err("an export with no graph, or no output plan".into());
+    let ExecutionPlan::Graph(graph) = exec else {
+        return Err("an export with no graph".into());
     };
+    let output = (graph.output.as_ref()).ok_or("an export with no output plan")?;
     // By id: the order their rows have where the export is sorted.
-    let mut writers: Vec<u32> = sinks(tasks, edges).collect();
+    let mut writers: Vec<u32> = graph.sinks().map(|task| task.id).collect();
     writers.sort_unstable();
     let failed = |err| storage_failed(to.folder.display(), err);
-    let outs =
-        (writers.iter().enumerate()).map(|(at, &task)| Ok((task, to.out(&output.layout, at)?)));
-    let mut outs: BTreeMap<u32, Out> = outs.collect::<io::Result<_>>().map_err(failed)?;
-    let sources: Vec<Source> = (sources.iter().copied())
-        .chain(steps.tables.sources())
-        .collect();
-    let mut run = run_native(
-        exec,
-        &sources,
-        executor,
-        budget.unwrap_or(u64::MAX),
-        |task| outs.remove(&task).expect("each sink is a writer"),
-    )?;
+    let mut run = on.run(exec, &steps.tables, |task| {
+        let at = writers.partition_point(|&before| before < task);
+        to.out(&output.layout, at).map_err(failed)
+    })?;
     run.sinks.sort_unstable_by_key(|sink| sink.task);
     let outs = run.sinks.into_iter().map(|sink| sink.out);
     let written = match &to.target {
@@ -344,7 +364,7 @@ pub fn run_export(
             let [file, parts @ ..] = &files[..] else {
                 return Err("an export that no task writes".into());
             };
-            join::join(file, parts, executor, budget)?;
+            join::join(file, parts, on.executor, on.memory)?;
             Written::file(file)?
         }
         // Each file is closed once counted: Windows renames no folder that has one open.
@@ -355,10 +375,10 @@ pub fn run_export(
             })
             .try_fold(Written::default(), |all, one| WcolResult::Ok(all.and(one?)))?,
     };
-    to.finish()?;
     let ran: usize = steps.graphs.iter().map(|graph| graph.kinds.len()).sum();
-    Ok(Exported {
-        written,
-        tasks: ran + tasks.len(),
+    let tasks = ran + graph.tasks.len();
+    Ok(Whole {
+        to,
+        exported: Exported { written, tasks },
     })
 }

@@ -7,12 +7,11 @@
 use std::borrow::Cow;
 
 use super::lower::same_name;
-use super::plan::{
-    cast_to, casts_to_text, decimal_literal, expr_to_literal, expression, output_name, result_scale,
+use super::plan::{decimal_literal, expr_to_literal, expression, output_name, result_scale};
+use super::{
+    AggFn, BinOp, CastKind, Expr, Function, Ident, JoinKind, PlanError, QuantileOf, Source, Written,
 };
-use super::{AggFn, BinOp, Expr, Ident, JoinKind, PlanError, QuantileOf, Source, Written};
 use wcol_data::catalog::TimeUnit;
-use wcol_exec::program::compute::CastTo;
 use wcol_exec::program::result_columns::Print;
 use wcol_predicate::Literal;
 
@@ -259,14 +258,20 @@ impl<'a> Scope<'_, 'a> {
                 let values = branches.iter().map(|(_, value)| value);
                 return self.common(values.chain(otherwise.as_deref()));
             }
-            Expr::Cast { to, .. } => cast(*to)?,
+            // An INTERVAL adds no type to the time it moves, whose TIMESTAMP the plan prints.
+            Expr::Cast { to, .. } if to.kind == CastKind::Interval => return Ok(None),
+            Expr::Cast { to, .. } => cast(to.kind)?,
             Expr::Subquery(subquery) => {
                 let columns = query_columns(&subquery.query, self.tables, self.reads)?;
                 let first = columns.into_iter().next();
                 return Ok(first.and_then(|(_, ty)| ty));
             }
-            Expr::Call { name, args } => return self.call(&name.0.to_ascii_lowercase(), args),
-            Expr::Star | Expr::StarBut(_) | Expr::StarOf(_) | Expr::ColumnOr { .. } => {
+            Expr::Call { function, args, .. } => return self.call(*function, args),
+            Expr::Star
+            | Expr::StarBut(_)
+            | Expr::StarOf(_)
+            | Expr::Resolved { .. }
+            | Expr::ColumnOr { .. } => {
                 return Err(PlanError::Unsupported(
                     "the type of a * or an unsettled name",
                 ))
@@ -317,25 +322,29 @@ impl<'a> Scope<'_, 'a> {
         })
     }
 
-    /// The type of DuckDB's function `name`, in lower case, of `args`.
-    fn call(&self, name: &str, args: &[Expr<'a>]) -> Result<Typed, PlanError> {
-        if let Some(expr) = expression(name, args) {
+    /// The type of `function` of `args`.
+    fn call(&self, function: Option<Function>, args: &[Expr<'a>]) -> Result<Typed, PlanError> {
+        use Function::*;
+        if let Some(expr) = expression(function, args) {
             return self.of(&expr);
         }
         let first = || args.first().map_or(Ok(None), |value| self.of(value));
-        Ok(Some(match name {
-            "lower" | "lcase" | "upper" | "ucase" | "trim" | "ltrim" | "rtrim" | "replace"
-            | "regexp_replace" | "substring" | "substr" | "right" => Text,
-            "length" | "char_length" | "character_length" | "strlen" | "date_diff" | "datediff"
-            | "date_sub" | "datesub" | "row_number" | "rank" | "dense_rank" | "grouping"
-            | "grouping_id" => Int53,
-            "extract" => match args {
+        Ok(Some(match function {
+            Some(
+                Lower | Upper | Trim | Ltrim | Rtrim | Replace | RegexpReplace | Substring | Right
+                | SplitPart | Strftime,
+            ) => Text,
+            Some(
+                Length | ByteLength | DateDiff | DateSub | Field(_) | RowNumber | Rank | DenseRank
+                | Ntile | Grouping,
+            ) => Int53,
+            Some(Extract) => match args {
                 [Expr::Str(field), _] if field.eq_ignore_ascii_case("epoch") => Float64,
                 _ => Int53,
             },
             // DuckDB gives the start of a DATE's month as a TIMESTAMP. A plain integer counts
             // seconds, and its minute's start may lie below 32 bits.
-            "date_trunc" => match args.get(1).map_or(Ok(None), |time| self.of(time))? {
+            Some(DateTrunc) => match args.get(1).map_or(Ok(None), |time| self.of(time))? {
                 Some(ResultType::Date) => ResultType::Timestamp {
                     unit: TimeUnit::Seconds,
                     utc: false,
@@ -343,30 +352,36 @@ impl<'a> Scope<'_, 'a> {
                 Some(Int32) => Int53,
                 time => return Ok(time),
             },
-            "floor" => Float64,
-            "ceil" | "ceiling" | "round" => match first()? {
+            Some(Floor | Sqrt | Ln | Log10 | Exp | Power | PercentRank | CumeDist) => Float64,
+            Some(Ceil | Round) => match first()? {
                 Some(Float32) => Float64,
                 other => return Ok(other),
             },
             // The least 32-bit integer's opposite is past them.
-            "abs" => match first()? {
+            Some(Abs) => match first()? {
                 Some(Int32) => Int53,
                 Some(Float32) => Float64,
                 other => return Ok(other),
             },
-            "sign" => Int32,
-            "mod" => match args {
+            Some(Sign) => Int32,
+            Some(Mod) => match args {
                 [left, right] => {
                     let sides = [(left, self.of(left)?), (right, self.of(right)?)];
                     return computed(BinOp::Rem, sides);
                 }
                 _ => return Err(PlanError::Invalid("MOD of other than two numbers")),
             },
-            "coalesce" | "greatest" | "least" => return self.common(args),
-            "todatetime" | "nullif" | "lag" | "lead" | "first_value" | "last_value" => {
+            Some(Coalesce | Greatest | Least) => return self.common(args),
+            Some(TryCast | ToDateTime | NullIf | Lag | Lead | FirstValue | LastValue) => {
                 return first()
             }
-            _ => {
+            // A pattern's match is a condition, not a value; an expression above, of other
+            // arguments, is none; and only a rewrite, after this, writes the last two.
+            Some(
+                Contains | EndsWith | Glob | ILike | LikeEscape | RegexpFullMatch | RegexpMatches
+                | StartsWith | Concat | ConcatWs | Epoch | Left | Log | Strpos | Between | High,
+            )
+            | None => {
                 return Err(PlanError::Unsupported(
                     "the type of a function WCOL does not compute",
                 ))
@@ -394,16 +409,15 @@ fn sum(of: ResultType) -> ResultType {
     }
 }
 
-fn cast(to: Ident<'_>) -> Result<ResultType, PlanError> {
-    let named = |name: &str| to.0.eq_ignore_ascii_case(name);
-    Ok(match cast_to(to) {
-        Some(CastTo::Int32) => Int32,
-        Some(CastTo::Int64) => Int64,
-        Some(CastTo::Float) => Float64,
-        _ if casts_to_text(to) => Text,
-        _ if named("date") => ResultType::Date,
-        _ if named("boolean") => Boolean,
-        _ => {
+fn cast(to: CastKind) -> Result<ResultType, PlanError> {
+    Ok(match to {
+        CastKind::Int32 => Int32,
+        CastKind::Int64 => Int64,
+        CastKind::Double => Float64,
+        CastKind::Text => Text,
+        CastKind::Date => ResultType::Date,
+        CastKind::Boolean => Boolean,
+        CastKind::Timestamp { .. } | CastKind::Interval | CastKind::Other => {
             return Err(PlanError::Unsupported(
                 "the type of a cast WCOL does not make",
             ))

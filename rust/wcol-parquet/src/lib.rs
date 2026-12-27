@@ -10,12 +10,7 @@
 //! but with memory bounded by its config as rows arrive, not sized at open. `writer.rs` says how
 //! its rules differ from the scanner's.
 #![deny(unsafe_code)]
-// Until the workspace's lint table asks for these of every crate.
-#![warn(
-    clippy::unwrap_used,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason
-)]
+#![warn(clippy::unwrap_used)]
 
 mod alloc;
 pub mod arena;
@@ -45,6 +40,7 @@ mod state;
 mod test_support;
 #[cfg(test)]
 mod testing;
+mod window;
 mod writer;
 
 use std::collections::TryReserveError;
@@ -67,7 +63,10 @@ pub use footer_plan::{
     plan_footer, Leaf, Plan,
 };
 pub use scanner::Scanner;
-pub use state::{plan_fusion, ColumnPlan, ColumnRole, Fusion, FusionPlan, Listed, PageKernel};
+pub use state::{
+    plan_fusion, ColumnPlan, ColumnPreds, ColumnRole, Fusion, FusionPlan, IntTest, Listed,
+    PageKernel,
+};
 #[cfg(feature = "test-support")]
 pub use test_support::open_plan;
 pub use writer::{sink_columns, FileFooter, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -116,8 +115,6 @@ pub enum Error {
     /// The scan's memory could not be allocated.
     OutOfMemory,
     Column(ColumnError),
-    /// The host failed this read.
-    Read(Op),
     /// Row groups given that the file does not have, none, more than the room asked for, or
     /// after there were to be no more.
     RowGroups,
@@ -159,8 +156,6 @@ pub enum Event<'a> {
     Poll,
     /// The read's buffer is filled.
     Done(Op),
-    /// The read could not be done. The scan fails.
-    Failed(Op),
     /// Row groups to scan, at least one and at most the room asked for, in any later step.
     RowGroups(&'a [usize]),
     /// No more row groups will be given.
@@ -214,19 +209,12 @@ impl std::fmt::Debug for Batch<'_> {
 
 impl<'a> Batch<'a> {
     /// Planned column `k`'s rows, as catalog column `column`, lent as long as the batch is: a
-    /// host may keep views of every column without keeping the `Batch`. Its dictionary, if its
-    /// rows are ids, is lent under `scope`, which names the row group to the host.
-    pub fn column(&self, k: usize, column: u32, scope: u32) -> WcolColumn<'a> {
+    /// host may keep views of every column without keeping the `Batch`.
+    pub fn column(&self, k: usize, column: u32) -> WcolColumn<'a> {
         let strings: &'a [u8] = self.strings;
         let outputs: &'a [Output] = self.outputs;
         let columns: &'a [ChunkReader] = self.columns;
-        let dictionary = columns[k]
-            .dictionary(self.dictionaries)
-            .map(|entries| DictRef::Lent {
-                scope,
-                column,
-                entries,
-            });
+        let dictionary = columns[k].dictionary(self.dictionaries).map(DictRef::Lent);
         let page = columns[k].page(self.arena);
         outputs[k].view(
             column,
@@ -244,7 +232,7 @@ impl<'a> Batch<'a> {
 }
 
 /// Why bytes in a page cannot be decoded. Kernels say what is wrong; the scanner adds where
-/// (the column and row group).
+/// ([`ColumnError`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Malformed {
     /// Data ends before what it declares.
@@ -278,10 +266,50 @@ pub enum Malformed {
     Checksum,
     /// A page header that does not parse, lacks a field, or contradicts itself or its column.
     Header,
-    /// An encoding, by its Thrift code, that the page's column cannot be decoded from.
+    /// An encoding, by its Thrift code, that Parquet has and the page's column is not decoded
+    /// from: WCOL's limit, and no fault of the page.
     Encoding(i32),
     /// A dictionary-encoded page in a column chunk without a dictionary.
     NoDictionary,
     /// A V2 page whose definition levels hold a different number of NULLs from its header.
     NullCount,
+}
+
+/// What is wrong with the page, "it", for whoever has the file.
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Truncated => "its data ends before all the values it says it holds",
+            Self::Varint => "a number in it is longer than its type allows",
+            Self::BitWidth(width) => {
+                return write!(
+                    f,
+                    "it gives each number {width} bits, more than Parquet allows"
+                )
+            }
+            Self::LevelOverflow => "a repeated number in it does not fit the bits it is given",
+            Self::DictionaryId(id) => {
+                return write!(f, "it uses entry {id} of a dictionary that has fewer")
+            }
+            Self::DeltaHeader => "it is delta-encoded in blocks of a size Parquet does not allow",
+            Self::Length => "a value's length is negative or past 4 GiB",
+            Self::Prefix => "a value repeats more of the value before it than there is",
+            Self::ValueTooLong => "a value is longer than the page can hold",
+            Self::Snappy => "its Snappy data is damaged",
+            Self::PageSize => "its data is not of the size its header gives",
+            Self::Gzip => "its gzip data is damaged",
+            Self::Zstd => "its ZSTD data is damaged",
+            Self::Checksum => "its data does not match its checksum",
+            Self::Header => "its header is damaged, or does not fit the column",
+            Self::Encoding(code) => {
+                let name = encoding::name(*code).unwrap_or("?");
+                return write!(
+                    f,
+                    "it is encoded as {name}, which WCOL does not read for this column's type"
+                );
+            }
+            Self::NoDictionary => "it uses a dictionary, and the column has none here",
+            Self::NullCount => "it holds a different number of NULLs than its header says",
+        })
+    }
 }

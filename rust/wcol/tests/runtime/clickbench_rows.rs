@@ -15,7 +15,7 @@ use jobs::{native, run_finaliser};
 use temp::TempPath;
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
-use wcol_data::{utf8_span, DictEntries, DictionaryValues, Entry, OwnedWcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictEntries, Entry, OwnedColumn, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
@@ -23,8 +23,8 @@ use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_host::run_native::Order;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::{
-    plan_query_graph, CrossSlot, ExecutionPlan, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
-    TaskProgram, WcolPhysicalPlan,
+    plan_query_graph, CrossSlot, ExecutionGraph, ExecutionPlan, PhysicalPlannerConfig, ScanPlan,
+    Shape, Sink, TaskProgram, WcolPhysicalPlan,
 };
 
 const BATCH_ROWS: u32 = 8_192;
@@ -185,7 +185,7 @@ fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
     if sql.contains("ORDER BY EventTime LIMIT 10") && sql.contains("SearchPhrase FROM") {
         assert_sort_key_survives_until_project(&plan, &exec, "EventTime");
     }
-    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
         panic!("{sql}: a graph");
     };
     tasks.iter().for_each(|task| no_sql(&task.program.encode()));
@@ -226,7 +226,7 @@ fn assert_sort_key_survives_until_project(
         !project.contains(&key_id),
         "{key} leaked into the final projection"
     );
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = exec else {
         panic!("a graph");
     };
     for task in tasks {
@@ -354,11 +354,12 @@ fn multiset_eq(mut left: Vec<Vec<Cell>>, mut right: Vec<Vec<Cell>>) {
 }
 
 fn sample_two_column_file() -> Vec<u8> {
-    let mut batch = OwnedWcolBatch::empty();
     // a is the output, b is the sort key. Ties on b sit on different row groups.
-    batch.push_i64_column(0, vec![10, 11, 20, 21, 30, 31], vec![1; 6]);
-    batch.push_i64_column(1, vec![1, 1, 2, 2, 3, 3], vec![1; 6]);
-    batch.set_row_count(6).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, vec![10, 11, 20, 21, 30, 31], vec![1; 6]),
+        OwnedColumn::i64(1, vec![1, 1, 2, 2, 3, 3], vec![1; 6]),
+    ])
+    .unwrap();
     let mut enc = ParquetEncode::open_typed(
         vec![
             ParquetSinkColumn {
@@ -393,22 +394,17 @@ fn sample_two_column_file() -> Vec<u8> {
 }
 
 fn dict_stream(text: &[u8]) -> Vec<u8> {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.set_scope(1);
-    batch.push_dict_id_column(
+    let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
         0,
         vec![0],
         vec![1],
-        DictionaryValues {
-            scope: 1,
-            column: 0,
-            entries: DictEntries::Bytes {
-                ends: Arc::from(vec![text.len() as u32]),
-                bytes: Arc::from(text.to_vec()),
-            },
+        DictEntries::Bytes {
+            ends: Arc::from(vec![text.len() as u32]),
+            bytes: Arc::from(text.to_vec()),
         },
-    );
-    batch.set_row_count(1).unwrap();
+    )])
+    .unwrap();
+    batch.set_scope(1);
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();
     egress.push_end().unwrap();

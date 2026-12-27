@@ -60,23 +60,23 @@ fn push_len(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(&(len as u32).to_le_bytes());
 }
 
-pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
+pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec<u8>> {
     match plan {
         ExecutionPlan::Footer(rows) => {
             let mut out = Vec::with_capacity(5 + rows.len());
             out.push(WIRE_TAG_FOOTER_ROWS);
             push_len(&mut out, rows.len());
             out.extend_from_slice(rows);
-            out
+            Ok(out)
         }
-        ExecutionPlan::Graph {
+        ExecutionPlan::Graph(ExecutionGraph {
             tasks,
             edges,
             root_task_id,
             root_output,
             output,
             finalizer,
-        } => {
+        }) => {
             let mut out = vec![WIRE_TAG_EXECUTION_GRAPH];
             push_len(&mut out, tasks.len());
             for task in tasks {
@@ -113,8 +113,8 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
                 RootOutputKind::Parquet => 1,
                 RootOutputKind::Json => 2,
             });
-            encode_output_trailer(&mut out, output.as_ref(), finalizer);
-            out
+            encode_output_trailer(&mut out, output.as_ref(), finalizer)?;
+            Ok(out)
         }
     }
 }
@@ -142,7 +142,7 @@ pub(super) fn encode_output_trailer(
     out: &mut Vec<u8>,
     output: Option<&OutputPlan>,
     finalizer: &OutputFinalizer,
-) {
+) -> WcolResult<()> {
     if let Some(plan) = output {
         out.push(1);
         out.push(match plan.layout {
@@ -150,8 +150,9 @@ pub(super) fn encode_output_trailer(
             crate::plan::output_plan::OutputLayout::Partitioned => 1,
             crate::plan::output_plan::OutputLayout::Hive => 2,
         });
-        push_wire_str(out, &plan.destination.bucket);
-        push_wire_str(out, &plan.destination.prefix);
+        let (bucket, prefix) = plan.destination.prefix()?;
+        push_wire_str(out, bucket);
+        push_wire_str(out, prefix);
     } else {
         out.push(0);
     }
@@ -165,4 +166,5 @@ pub(super) fn encode_output_trailer(
             }
         }
     }
+    Ok(())
 }

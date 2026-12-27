@@ -1,4 +1,5 @@
 use super::*;
+use crate::program::error::tests::assert_refuses_damage;
 use crate::program::stream_program::plan_operator;
 use crate::tasks::scan::program::csv::batch_rows;
 use crate::tasks::scan::program::{
@@ -242,4 +243,7 @@ fn a_scan_of_a_csv_file_round_trips() {
     let bytes = encode_scan_program(&program);
     let (_, mut cursor) = plan_operator(&bytes).unwrap();
     assert_eq!(decode_scan_program(&mut cursor).unwrap(), program);
+    assert_refuses_damage("scan program", &bytes, |bytes| {
+        Ok(decode_scan_program(&mut plan_operator(bytes)?.1)?)
+    });
 }

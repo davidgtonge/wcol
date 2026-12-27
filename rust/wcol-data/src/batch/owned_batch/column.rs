@@ -2,9 +2,7 @@
 //! it as plain values.
 
 use crate::batch::values::{FloatVec, IntVec};
-use crate::batch::wcol_batch::{
-    holds_null, text_end, DictRef, DictionaryValues, Entries, WcolColumn,
-};
+use crate::batch::wcol_batch::{holds_null, text_end, DictEntries, DictRef, Entries, WcolColumn};
 use crate::error::WcolResult;
 
 /// A column of an [`OwnedWcolBatch`].
@@ -22,14 +20,8 @@ pub struct OwnedColumn {
 pub enum OwnedData {
     I64(IntVec),
     F64(FloatVec),
-    DictId {
-        ids: Vec<u32>,
-        dict: DictionaryValues,
-    },
-    Utf8 {
-        offsets: Vec<u32>,
-        bytes: Vec<u8>,
-    },
+    DictId { ids: Vec<u32>, dict: DictEntries },
+    Utf8 { offsets: Vec<u32>, bytes: Vec<u8> },
 }
 
 impl OwnedData {
@@ -59,6 +51,44 @@ impl OwnedData {
 }
 
 impl OwnedColumn {
+    fn new(column: u32, nulls: Vec<u8>, data: OwnedData) -> Self {
+        Self {
+            column,
+            nulls,
+            data,
+        }
+    }
+
+    pub fn i64(column: u32, values: Vec<i64>, nulls: Vec<u8>) -> Self {
+        Self::new(column, nulls, OwnedData::I64(IntVec::I64(values)))
+    }
+
+    pub fn f64(column: u32, values: Vec<f64>, nulls: Vec<u8>) -> Self {
+        Self::new(column, nulls, OwnedData::F64(FloatVec::F64(values)))
+    }
+
+    /// Row `r`, where present, is entry `ids[r]` of `dict`.
+    pub fn dict_id(column: u32, ids: Vec<u32>, nulls: Vec<u8>, dict: DictEntries) -> Self {
+        Self::new(column, nulls, OwnedData::DictId { ids, dict })
+    }
+
+    /// Row `r` is `bytes[offsets[r]..offsets[r + 1]]`.
+    pub fn utf8(column: u32, offsets: Vec<u32>, bytes: Vec<u8>, nulls: Vec<u8>) -> Self {
+        Self::new(column, nulls, OwnedData::Utf8 { offsets, bytes })
+    }
+
+    /// Its rows, if it has a value and a presence for each.
+    pub(super) fn rows(&self) -> Option<usize> {
+        let rows = match &self.data {
+            OwnedData::I64(values) => values.view().len(),
+            OwnedData::F64(values) => values.view().len(),
+            OwnedData::DictId { ids, .. } => ids.len(),
+            // A leading 0, then each row's end.
+            OwnedData::Utf8 { offsets, .. } => offsets.len().checked_sub(1)?,
+        };
+        (self.nulls.len() == rows).then_some(rows)
+    }
+
     /// A view of it, its slices borrowed.
     pub(super) fn view(&self) -> WcolColumn<'_> {
         let (column, nulls) = (self.column, self.nulls.as_slice());
@@ -182,13 +212,13 @@ impl OwnedColumn {
 
     /// Bytes its buffers take on the heap, and its dictionary's entries, whoever else shares
     /// them, if `new` says they are not counted yet.
-    pub(super) fn heap_bytes(&self, new: &mut impl FnMut(&DictionaryValues) -> bool) -> usize {
+    pub(super) fn heap_bytes(&self, new: &mut impl FnMut(&DictEntries) -> bool) -> usize {
         let data = match &self.data {
             OwnedData::I64(values) => values.heap_bytes(),
             OwnedData::F64(values) => values.heap_bytes(),
             OwnedData::DictId { ids, dict } => {
                 let entries = match new(dict) {
-                    true => dict.entries.byte_len() + DICTIONARY_BYTES,
+                    true => dict.byte_len() + DICTIONARY_BYTES,
                     false => 0,
                 };
                 ids.capacity() * size_of::<u32>() + entries

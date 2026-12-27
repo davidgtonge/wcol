@@ -20,6 +20,7 @@ impl Columns<'_, '_> {
         left: &Expr<'_>,
         right: &Expr<'_>,
     ) -> Result<Vec<Predicate>, PlanError> {
+        let (left, right) = (&self.once(left)?, &self.once(right)?);
         let (operand, value, op) = match (fold::is_constant(left), fold::is_constant(right)) {
             // `literal op operand` is the comparison mirrored.
             (false, true) => (left, right, op),
@@ -77,9 +78,15 @@ impl Columns<'_, '_> {
         left: &Expr<'_>,
         right: &Expr<'_>,
     ) -> Result<(u32, u32), PlanError> {
-        let (ids, decimals) = self.beside(&[left, right], Self::resolve)?;
+        let (left, right) = (&self.once(left)?, &self.once(right)?);
+        let (ids, decimals) =
+            self.beside(&[left, right], &mut |cols, _, expr| cols.resolve(expr))?;
         let ids = match decimals {
-            Some(_) => return Ok(two(self.alike(&[left, right])?.0)),
+            Some(_) => {
+                return Ok(two(self
+                    .alike(&[left, right], &mut |cols, _, expr| cols.resolve(expr))?
+                    .0))
+            }
             None => ids,
         };
         let (left, right) = two(ids);

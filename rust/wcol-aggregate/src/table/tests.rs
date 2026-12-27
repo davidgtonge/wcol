@@ -141,7 +141,7 @@ fn groups_match_a_reference_whatever_the_batch_size() {
 /// new group does not fit, holding exactly the prefix, and that retrying that row changes
 /// nothing.
 fn fill_until_full(t: &mut GroupTable, rows: &Groups, part: Part) -> usize {
-    let Ok(Consumed::Full(n, out_of)) = upsert(t, rows.all()) else {
+    let Ok(Consumed::Stopped(n, Short::Of(out_of))) = upsert(t, rows.all()) else {
         panic!("expected the table to fill")
     };
     assert_eq!(out_of, part);
@@ -151,7 +151,7 @@ fn fill_until_full(t: &mut GroupTable, rows: &Groups, part: Part) -> usize {
     let (len, used) = (t.len(), key_bytes_used(t));
     assert_eq!(
         upsert(t, rows.batch(n..rows.len())),
-        Ok(Consumed::Full(0, part))
+        Ok(Consumed::Stopped(0, Short::Of(part)))
     );
     assert_eq!((groups(t), t.len(), key_bytes_used(t)), (prefix, len, used));
     n
@@ -179,7 +179,9 @@ fn a_table_grown_whenever_it_fills_holds_what_one_large_enough_does() {
     let rows = input(11, 3000, 700);
     let mut t = open(1, 14, 0, &AGGS, &CANONICAL).unwrap();
     let mut from = 0;
-    while let Consumed::Full(n, part) = upsert(&mut t, rows.batch(from..3000)).unwrap() {
+    while let Consumed::Stopped(n, Short::Of(part)) =
+        upsert(&mut t, rows.batch(from..3000)).unwrap()
+    {
         let before = groups(&t);
         let to = 2 * t.capacity(part);
         grow(&mut t, part, to).unwrap();
@@ -245,7 +247,7 @@ fn memory_reports_the_fullest_table_once_it_holds_fewer() {
     upsert(&mut t, input(3, 2000, 300).all()).unwrap();
     let full = memory(&t, 4);
     // Fewer groups after a clear, then after keeping two: still the fullest.
-    clear(&mut t);
+    clear(&mut t, Find::ByKey);
     upsert(&mut t, input(5, 100, 20).all()).unwrap();
     assert_eq!(memory(&t, 4), full);
     retain_ids(&mut t, &mut [3, 0]);
@@ -294,7 +296,10 @@ fn a_refused_growth_leaves_the_table_as_it_was() {
     assert_eq!(t.capacity(Part::Keys), 1000);
     // It is still full at the same row, and grows.
     let rest = rows.batch(n..rows.len());
-    assert_eq!(upsert(&mut t, rest), Ok(Consumed::Full(0, Part::Groups)));
+    assert_eq!(
+        upsert(&mut t, rest),
+        Ok(Consumed::Stopped(0, Short::Of(Part::Groups)))
+    );
     grow(&mut t, Part::Groups, 200).unwrap();
     assert_eq!(upsert(&mut t, rest), Ok(Consumed::All));
     assert_eq!(groups(&t), reference(rows.all()));
@@ -359,7 +364,7 @@ fn a_table_out_of_sketch_arena_stops_at_the_first_row_whose_sketches_do_not_fit(
     // A new group, and an existing one whose sketch must move, are both full, and change
     // nothing.
     let before = (t.len(), row_of(&t, 0).to_vec(), sketches(&t, 0));
-    let full = Ok(Consumed::Full(0, Part::Sketches));
+    let full = Ok(Consumed::Stopped(0, Short::Of(Part::Sketches)));
     assert_eq!(apply(&mut t, sketched(3, 0..1)), full);
     assert_eq!(apply(&mut t, sketched(1, 3..20)), full);
     assert_eq!((t.len(), row_of(&t, 0).to_vec(), sketches(&t, 0)), before);
@@ -367,7 +372,7 @@ fn a_table_out_of_sketch_arena_stops_at_the_first_row_whose_sketches_do_not_fit(
     assert_eq!(apply(&mut t, sketched(1, 0..4)), Ok(Consumed::All));
     assert_eq!(sketches(&t, 0), sketched(1, 0..4).2);
     // Clearing frees the arena.
-    clear(&mut t);
+    clear(&mut t, Find::ByKey);
     assert_eq!(apply(&mut t, sketched(3, 0..1)), Ok(Consumed::All));
     assert_eq!(apply(&mut t, sketched(4, 0..4)), Ok(Consumed::All));
     // Full again, then grown, the arena takes both rows, its slots where they were.
@@ -400,10 +405,10 @@ fn a_cleared_table_behaves_like_a_new_one() {
     }
     let mut used = open(64, 64 * 40, 0, &AGGS, &CANONICAL).unwrap();
     upsert(&mut used, long.all()).unwrap();
-    clear(&mut used);
+    clear(&mut used, Find::ByKey);
     let short = input(13, 50, 40);
     upsert(&mut used, short.all()).unwrap();
-    clear(&mut used);
+    clear(&mut used, Find::ByKey);
     upsert(&mut used, short.all()).unwrap();
     let mut fresh = open(64, 64 * 40, 0, &AGGS, &CANONICAL).unwrap();
     upsert(&mut fresh, short.all()).unwrap();
@@ -423,7 +428,7 @@ fn a_released_table_grown_again_behaves_like_a_new_one() {
     for (packing, rows) in inputs {
         let mut t = open(64, 64 * 20, 0, &AGGS, &packing).unwrap();
         upsert(&mut t, rows.batch(0..100)).unwrap();
-        clear(&mut t);
+        clear(&mut t, Find::ByKey);
         assert!(release(&mut t).unwrap() > 0);
         for (part, to) in [(Part::Groups, 64), (Part::Keys, 64 * 20)] {
             grow(&mut t, part, to).unwrap();
@@ -447,7 +452,7 @@ fn a_shrunk_table_behaves_like_a_new_one() {
         let mut t = open(128, 64 * 20, 0, &AGGS, &packing).unwrap();
         upsert(&mut t, rows.batch(0..100)).unwrap();
         let keys = t.capacity(Part::Keys);
-        clear(&mut t);
+        clear(&mut t, Find::ByKey);
         shrink_groups(&mut t, 48).unwrap();
         assert_eq!(t.capacity(Part::Groups), 48);
         if packing == CANONICAL {
@@ -714,7 +719,9 @@ fn a_table_of_packed_keys_holds_what_a_canonical_one_does() {
     let stored = rows.stored(&packing);
     let mut t = open(1, 0, 0, &AGGS, &packing).unwrap();
     let mut from = 0;
-    while let Consumed::Full(n, part) = upsert(&mut t, stored.batch(from..4000)).unwrap() {
+    while let Consumed::Stopped(n, Short::Of(part)) =
+        upsert(&mut t, stored.batch(from..4000)).unwrap()
+    {
         assert_eq!(part, Part::Groups, "packed keys grow with the groups");
         let to = 2 * t.capacity(part);
         grow(&mut t, part, to).unwrap();
@@ -755,8 +762,8 @@ fn retained_and_cleared_packed_tables_hold_what_canonical_ones_do() {
     retain_ids(&mut expect, &mut ids);
     both(&mut t, &mut expect, &canonical_input(2, 2000, 900));
     assert_eq!(unpacked(&t, &packing), groups(&expect));
-    clear(&mut t);
-    clear(&mut expect);
+    clear(&mut t, Find::ByKey);
+    clear(&mut expect, Find::ByKey);
     both(&mut t, &mut expect, &canonical_input(3, 500, 300));
     assert_eq!(unpacked(&t, &packing), groups(&expect));
 }
@@ -780,7 +787,7 @@ fn a_new_packed_group_without_room_for_its_sketches_is_taken_back() {
     let mut t = open(10, 0, 2 * 17, &aggs, &packing).unwrap();
     assert_eq!(apply(&mut t, 1, 0..3), Ok(Consumed::All));
     assert_eq!(apply(&mut t, 2, 0..2), Ok(Consumed::All));
-    let full = Ok(Consumed::Full(0, Part::Sketches));
+    let full = Ok(Consumed::Stopped(0, Short::Of(Part::Sketches)));
     assert_eq!(apply(&mut t, 3, 0..1), full);
     assert_eq!(t.len(), 2, "the new group is taken back");
     // Its slot is empty again: the others are found, and it goes in once there is room.

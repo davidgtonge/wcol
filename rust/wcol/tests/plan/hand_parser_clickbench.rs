@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::PathBuf;
 
-use wcol_exec::program::types::NodeId;
 use wcol_plan::plan::{lower_to_physical, plan_sql, ParquetMetadataCatalog, PhysicalPlannerConfig};
 
 fn root() -> PathBuf {
@@ -19,9 +18,7 @@ fn hand_parser_lowers_clickbench_queries_to_physical_plans() {
     }
     let tsv = root().join("scripts/clickbench-queries.tsv");
     let (_file, footer) = wcol_parquet::open_plan(&schema).unwrap();
-    let metadata =
-        ParquetMetadataCatalog::from_footers("hits", &[("hits_subset_500k.parquet", &footer)]);
-    let nodes = [NodeId(0), NodeId(1)];
+    let metadata = ParquetMetadataCatalog::from_footers(&[("hits_subset_500k.parquet", &footer)]);
     let config = PhysicalPlannerConfig::default();
 
     let mut lowered = 0usize;
@@ -41,7 +38,7 @@ fn hand_parser_lowers_clickbench_queries_to_physical_plans() {
                 continue;
             }
         };
-        lower_to_physical(&logical, &metadata, &nodes, &config)
+        lower_to_physical(&logical, &metadata, 2, &config)
             .unwrap_or_else(|err| panic!("physical plan failed for {sql}: {err}"));
         lowered += 1;
     }
@@ -66,7 +63,7 @@ fn a_column_the_table_lacks_is_the_requests_and_only_what_wcol_cannot_run_is_uns
         assert_eq!(unknown.class(), ErrorClass::BadInput, "{sql}");
         assert_eq!(unknown.as_str(), "unknown column \"NoSuchColumn\"", "{sql}");
     }
-    for sql in ["SELEKT 1", "SELECT sqrt(UserID) FROM hits"] {
+    for sql in ["SELEKT 1", "SELECT cbrt(UserID) FROM hits"] {
         let unsupported = plan_sql(sql, &footer).unwrap_err();
         assert_eq!(unsupported.class(), ErrorClass::Refused, "{sql}");
         assert!(

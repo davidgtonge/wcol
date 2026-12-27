@@ -1,7 +1,9 @@
 use super::wire::SCAN_WIRE_VERSION;
 use super::*;
-use crate::program::stream_program::plan_operator;
+use crate::program::compute::MathFn;
+use crate::program::error::tests::assert_refuses_damage;
 use crate::program::stream_program::OP_SCAN;
+use crate::program::stream_program::{decode_catalog, plan_operator};
 use crate::program::types::{AggKind, KeyOrder, SortTarget};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use wcol_data::catalog::{Logical, PhysicalType};
@@ -42,7 +44,10 @@ fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
             },
             Computed {
                 id: 4,
-                expr: ColumnExpr::Floor { column: 2 },
+                expr: ColumnExpr::Math {
+                    column: 2,
+                    f: MathFn::Floor,
+                },
             },
         ],
         filter,
@@ -241,7 +246,33 @@ fn every_output_round_trips() {
     ];
     for program in &programs {
         assert_eq!(&round_trip(program), program);
+        assert_refuses_damage("scan program", &encode_scan_program(program), |bytes| {
+            Ok(decode_scan_program(&mut plan_operator(bytes)?.1)?)
+        });
     }
+}
+
+/// A scan of a table in memory, by the parts of it that it may claim.
+#[cfg(feature = "native")]
+#[test]
+fn a_scan_of_a_table_in_memory_round_trips() {
+    let mut program = program(vec![gt(0, 1)], count_by(2, 8));
+    let part = |chunk, start| held::Part {
+        chunk,
+        start,
+        rows: 300,
+    };
+    program.source.input = ScanInput::Held(held::HeldInput {
+        source: 3,
+        columns: vec![0, 2],
+        parts: vec![part(0, 0), part(0, 300), part(1, 0)],
+        text_bytes: 1 << 20,
+        copied: 1,
+    });
+    assert_eq!(round_trip(&program), program);
+    assert_refuses_damage("scan program", &encode_scan_program(&program), |bytes| {
+        Ok(decode_scan_program(&mut plan_operator(bytes)?.1)?)
+    });
 }
 
 /// A model's scan: its projected rows kept for the k-means, as the planner sets it.
@@ -300,6 +331,6 @@ fn encode_body_len(program: &ScanProgram) -> usize {
     let bytes = encode_scan_program(program);
     let (_, mut cur) = plan_operator(&bytes).unwrap();
     cur.u32().unwrap();
-    cur.catalog().unwrap();
-    cur.u32().unwrap() as usize
+    decode_catalog(&mut cur).unwrap();
+    cur.bytes().unwrap().len()
 }

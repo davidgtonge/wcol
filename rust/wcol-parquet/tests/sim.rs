@@ -1,7 +1,7 @@
 //! The scanner, driven by a simulated host. The host completes reads late and out of order,
-//! repeats completions and sends stale ones, fails reads at random, and gives row groups in
-//! random units, sometimes late. Reads are small, so pages and headers straddle them; every
-//! bound is checked at every step.
+//! repeats completions and sends stale ones, and gives row groups in random units, sometimes
+//! late. Reads are small, so pages and headers straddle them; every bound is checked at every
+//! step.
 //!
 //! - Synthetic files of several row groups, given in any order, some columns planned and some
 //!   not: every planned column of every row group matches the values it was written from.
@@ -9,14 +9,13 @@
 //!   and recorded digests).
 //! - Every test file cut short, its footer intact and the bytes past the cut read as zeros,
 //!   ends in rows or an error, never a panic or a hang.
-//! - A failed read ends the scan in `Failed`; settings that cannot work, unsupported columns,
-//!   and row groups given wrongly are errors.
+//! - Settings that cannot work, unsupported columns, and row groups given wrongly are errors.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod oracle;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod rows;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -68,15 +67,12 @@ struct Seen {
 enum Next {
     Poll,
     Done(Op),
-    Failed(Op),
     Give,
     End,
 }
 
 /// Scan `bytes`, the file `footer` describes, through a simulated host that gives row groups
-/// `order` in random units. Each batch goes to `to`. With `fail`, the host may fail a read at
-/// random, and the scan must then end in that failure.
-#[allow(clippy::too_many_arguments)]
+/// `order` in random units. Each batch goes to `to`.
 fn scan(
     bytes: &[u8],
     footer: Footer,
@@ -84,15 +80,14 @@ fn scan(
     order: &[usize],
     rng: &mut Rng,
     seen: &mut Seen,
-    fail: bool,
     to: impl FnMut(&Batch),
 ) -> Result<(), Error> {
     let fusion = Fusion::default();
-    scan_fused(bytes, footer, config, fusion, order, rng, seen, fail, to).map(drop)
+    scan_fused(bytes, footer, config, fusion, order, rng, seen, to).map(drop)
 }
 
 /// [`scan`], the scanner evaluating `fusion`'s predicates: what it counted.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn scan_fused(
     bytes: &[u8],
     footer: Footer,
@@ -101,18 +96,17 @@ fn scan_fused(
     order: &[usize],
     rng: &mut Rng,
     seen: &mut Seen,
-    fail: bool,
     mut to: impl FnMut(&Batch),
 ) -> Result<Counters, Error> {
     let to = |batch: &Batch| {
         to(batch);
         None
     };
-    scan_bounded(bytes, footer, config, fusion, order, rng, seen, fail, to)
+    scan_bounded(bytes, footer, config, fusion, order, rng, seen, to)
 }
 
 /// [`scan_fused`], each batch's `to` giving the scanner a bound ([`Scanner::bound`]) or not.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn scan_bounded(
     bytes: &[u8],
     footer: Footer,
@@ -121,7 +115,6 @@ fn scan_bounded(
     order: &[usize],
     rng: &mut Rng,
     seen: &mut Seen,
-    fail: bool,
     mut to: impl FnMut(&Batch) -> Option<Predicate>,
 ) -> Result<Counters, Error> {
     let (window, batch_rows, columns) = (config.window, config.batch_rows, config.columns.len());
@@ -131,14 +124,12 @@ fn scan_bounded(
     let (mut in_flight, mut finished) = (Vec::new(), Vec::new());
     let (mut asked, mut given, mut answer) = (None, 0, Vec::new());
     let mut batched = vec![0u64; rows_of.len()];
-    let mut failing = None;
     let mut next = Next::Poll;
     seen.scans += 1;
     loop {
         let event = match next {
             Next::Poll => Event::Poll,
             Next::Done(op) => Event::Done(op),
-            Next::Failed(op) => Event::Failed(op),
             Next::Give => Event::RowGroups(&answer),
             Next::End => Event::NoMoreRowGroups,
         };
@@ -163,7 +154,7 @@ fn scan_bounded(
                 seen.batches += 1;
                 seen.short += usize::from(batch.rows < asked_rows);
                 for k in 0..columns {
-                    if let WcolColumn::DictId { dictionary, .. } = batch.column(k, k as u32, 0) {
+                    if let WcolColumn::DictId { dictionary, .. } = batch.column(k, k as u32) {
                         match dictionary.as_entries() {
                             Entries::Bytes(..) => seen.ids += 1,
                             _ => seen.number_ids += 1,
@@ -182,7 +173,7 @@ fn scan_bounded(
             Action::Wait => {}
             Action::Done => {
                 assert_eq!(given, order.len(), "done before every row group was given");
-                assert!(in_flight.is_empty() && failing.is_none());
+                assert!(in_flight.is_empty());
                 for &g in order {
                     assert_eq!(batched[g], rows_of[g], "row group {g}");
                 }
@@ -190,9 +181,6 @@ fn scan_bounded(
                 return Ok(scanner.counters());
             }
             Action::Failed(error) => {
-                if let Some(op) = failing {
-                    assert_eq!(error, Error::Read(op));
-                }
                 assert!(scanner.lent().is_none(), "a failed scan lends a batch");
                 let again = scanner.step(Event::Poll);
                 assert!(
@@ -245,28 +233,17 @@ fn scan_bounded(
             }
         } else if !in_flight.is_empty() && (wait || rng.one_in(2)) {
             let (op, read) = in_flight.swap_remove(rng.below(in_flight.len() as u64) as usize);
-            match fail && rng.one_in(30) {
-                true => {
-                    failing = Some(op);
-                    Next::Failed(op)
-                }
-                false => {
-                    let buf = scanner
-                        .read_buffer(op)
-                        .expect("a read in flight has its buffer");
-                    buf.copy_from_slice(read);
-                    finished.push(op);
-                    Next::Done(op)
-                }
-            }
+            let buf = scanner
+                .read_buffer(op)
+                .expect("a read in flight has its buffer");
+            buf.copy_from_slice(read);
+            finished.push(op);
+            Next::Done(op)
         } else if !finished.is_empty() && rng.one_in(6) {
             seen.stale += 1;
             let op = finished[rng.below(finished.len() as u64) as usize];
             assert!(scanner.read_buffer(op).is_none(), "a done read's buffer");
-            match rng.one_in(2) {
-                true => Next::Done(op),
-                false => Next::Failed(op),
-            }
+            Next::Done(op)
         } else {
             assert!(!wait, "the scan waits on nothing");
             Next::Poll
@@ -325,7 +302,7 @@ fn no_rows(file: &file::File, planned: &[usize]) -> Vec<Vec<Rows>> {
 /// `batch`'s rows after those `results` holds of its row group.
 fn append_batch(results: &mut [Vec<Rows>], batch: &Batch) {
     for (k, ours) in results[batch.row_group].iter_mut().enumerate() {
-        rows::append(ours, batch.column(k, k as u32, 0));
+        rows::append(ours, batch.column(k, k as u32));
     }
 }
 
@@ -359,7 +336,6 @@ fn synthetic_files_decode_to_what_was_written() {
             &order,
             &mut rng,
             &mut seen,
-            false,
             |batch| append_batch(&mut results, batch),
         )
         .unwrap();
@@ -408,18 +384,9 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
         };
         let mut ours = rows::empty(footer.layout(leaf).unwrap().physical);
         ours.name.clone_from(&footer.leaves()[leaf].name);
-        scan(
-            &bytes,
-            footer.clone(),
-            config,
-            &order,
-            rng,
-            seen,
-            false,
-            |batch| {
-                rows::append(&mut ours, batch.column(0, 0, 0));
-            },
-        )
+        scan(&bytes, footer.clone(), config, &order, rng, seen, |batch| {
+            rows::append(&mut ours, batch.column(0, 0));
+        })
         .unwrap();
         goldens.check(leaf, &ours);
     }
@@ -525,7 +492,6 @@ fn truncated_files_end_in_rows_or_an_error() {
                 &order,
                 &mut rng,
                 &mut seen,
-                false,
                 |_| {},
             );
             cut_file[cut..].copy_from_slice(&file[cut..]);
@@ -538,33 +504,6 @@ fn truncated_files_end_in_rows_or_an_error() {
         scans > 5000 && errors * 10 > scans * 9,
         "{scans} scans, {errors} errors"
     );
-}
-
-/// A failed read ends the scan in `Failed`, and every later step says so again.
-#[test]
-fn a_failed_read_fails_the_scan() {
-    let _watchdog = watchdog();
-    let mut rng = Rng(34);
-    let (mut seen, mut failed) = (Seen::default(), 0);
-    for _ in 0..200 {
-        let (file, config, order) = synthetic(&mut rng);
-        let scanned = scan(
-            &file.bytes,
-            file.footer,
-            config,
-            &order,
-            &mut rng,
-            &mut seen,
-            true,
-            |_| {},
-        );
-        match scanned {
-            Ok(()) => {}
-            Err(Error::Read(_)) => failed += 1,
-            Err(error) => panic!("{error:?}"),
-        }
-    }
-    assert!(failed > 50, "{failed}");
 }
 
 /// A footer whose row group has a row more or fewer than its pages hold, as a writer can give
@@ -604,7 +543,6 @@ fn rows_the_pages_do_not_hold_are_errors() {
             &order,
             &mut rng,
             &mut seen,
-            false,
             |_| {},
         );
         match scanned {
@@ -621,7 +559,8 @@ fn rows_the_pages_do_not_hold_are_errors() {
 }
 
 /// A page wholly past the footer's rows is `Bytes` even when the batch ending on the page
-/// before it lends that page's values, which keeps the page until its row group ends.
+/// before it lends that page's values, which keeps the page until its row group ends. The error
+/// says where the page before it starts.
 #[test]
 fn a_page_past_the_rows_after_lent_values_is_an_error() {
     let _watchdog = watchdog();
@@ -630,7 +569,7 @@ fn a_page_past_the_rows_after_lent_values_is_an_error() {
         .map(|i| Some(Value::Bytes(format!("value {i}").into_bytes())))
         .collect();
     let layouts = [(Physical::ByteArray, false)];
-    let pages = Pages::Fixed(&[(39, PLAIN), (1, PLAIN)]);
+    let pages = Pages::Fixed(&[(20, PLAIN), (19, PLAIN), (1, PLAIN)]);
     let file = file::file_of(&mut rng, &layouts, vec![truth], pages);
     let budgets = (
         file.page_bytes(),
@@ -651,12 +590,17 @@ fn a_page_past_the_rows_after_lent_values_is_an_error() {
         &[0],
         &mut rng,
         &mut seen,
-        false,
         |_| {},
     );
+    let start = file.row_groups[0].starts[0];
+    let (first, len) =
+        wcol_parquet::page::header(&file.bytes[start as usize..], file.row_groups[0].types[0])
+            .unwrap()
+            .unwrap();
     let bytes = Error::Column(ColumnError {
         column: 0,
         row_group: 0,
+        page: start + (len + first.stored) as u64,
         problem: Problem::Bytes,
     });
     assert_eq!(scanned, Err(bytes));
@@ -696,8 +640,7 @@ fn scan_pages(
         &[0],
         &mut rng,
         &mut Seen::default(),
-        false,
-        |batch| rows::append(&mut got, batch.column(0, 0, 0)),
+        |batch| rows::append(&mut got, batch.column(0, 0)),
     );
     (scanned, got, truth)
 }
@@ -708,11 +651,20 @@ fn assert_rows(got: &Rows, truth: &[Option<Value>]) {
     }
 }
 
-const TOO_LONG: Error = Error::Column(ColumnError {
-    column: 0,
-    row_group: 0,
-    problem: Problem::ValueTooLong,
-});
+/// The column, row group and problem a scan ended with.
+fn problem(scanned: Result<(), Error>) -> Option<(usize, usize, Problem)> {
+    match scanned {
+        Err(Error::Column(ColumnError {
+            column,
+            row_group,
+            problem,
+            ..
+        })) => Some((column, row_group, problem)),
+        _ => None,
+    }
+}
+
+const TOO_LONG: Option<(usize, usize, Problem)> = Some((0, 0, Problem::ValueTooLong));
 
 /// PLAIN values are lent from their page: a column whose footer leaves it no string region,
 /// listing only ids or only PLAIN, still holds them all.
@@ -739,7 +691,7 @@ fn packed_values_past_their_room_are_too_long() {
         .flat_map(|e| listings.map(|l| (e, l)))
     {
         let (scanned, got, _) = scan_pages(&[(40, encoding)], listing);
-        assert_eq!(scanned, Err(TOO_LONG), "encoding {encoding}");
+        assert_eq!(problem(scanned), TOO_LONG, "encoding {encoding}");
         assert_rows(&got, &[]);
     }
 }
@@ -761,7 +713,7 @@ fn lent_and_packed_pages_alternate_within_a_batch() {
     assert_eq!(scanned, Ok(()));
     assert_rows(&got, &truth);
     let (scanned, got, truth) = scan_pages(&pages, file::Listing::Ids);
-    assert_eq!(scanned, Err(TOO_LONG));
+    assert_eq!(problem(scanned), TOO_LONG);
     assert_rows(&got, &truth[..8]);
 }
 
@@ -812,15 +764,9 @@ fn a_footer_listing_no_ids_leaves_ids_no_room() {
             &order,
             &mut rng,
             &mut seen,
-            false,
             |_| {},
         );
-        let undeclared = ColumnError {
-            column: c,
-            row_group: g,
-            problem: Problem::UndeclaredIds,
-        };
-        assert_eq!(scanned, Err(Error::Column(undeclared)));
+        assert_eq!(problem(scanned), Some((c, g, Problem::UndeclaredIds)));
     }
 }
 
@@ -1036,7 +982,6 @@ fn row_groups_are_asked_for_as_soon_as_there_is_room() {
                 Next::Done(op) => Event::Done(op),
                 Next::Give => Event::RowGroups(&answer),
                 Next::End => Event::NoMoreRowGroups,
-                Next::Failed(_) => unreachable!(),
             };
             next = match scanner.step(event) {
                 Action::Read { op, offset, len } => {
@@ -1173,10 +1118,12 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
         header_bytes: HEADER_BYTES,
         queued_row_groups: 1,
     };
+    let start = file.row_groups[0].starts[0];
     let refused = |problem| {
         Err(Error::Column(ColumnError {
             column: 0,
             row_group: 0,
+            page: start,
             problem,
         }))
     };
@@ -1200,7 +1147,7 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
     assert_written(0, &file, &[0], &results);
     // The dictionary page's header says one byte less than it decompresses to, so its room
     // passes the check before the page is taken.
-    let start = file.row_groups[0].starts[0] as usize;
+    let start = start as usize;
     let column = file.row_groups[0].types[0];
     let (header, len) = wcol_parquet::page::header(&file.bytes[start..], column)
         .unwrap()
@@ -1362,7 +1309,6 @@ fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
             &[0],
             &mut rng,
             &mut Seen::default(),
-            false,
             |batch| {
                 let words = batch.selection().expect("a fused scan selects");
                 kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
@@ -1489,7 +1435,6 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
                 &order,
                 rng,
                 &mut seen,
-                false,
                 to,
             )
             .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"))
@@ -1502,7 +1447,7 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
             let words = batch.selection().expect("a fused scan selects");
             kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
             for (k, ours) in got.iter_mut().enumerate().skip(filtered_only) {
-                rows::append(ours, batch.column(k, k as u32, 0));
+                rows::append(ours, batch.column(k, k as u32));
             }
         });
         assert_eq!(kept, keep, "seed {seed}");
@@ -1689,13 +1634,12 @@ fn pages_failing_every_row_drop_their_rows_after_those_passed_over() {
             &order,
             &mut rng,
             &mut Seen::default(),
-            false,
             |batch| {
                 let words = batch.selection().expect("a fused scan selects");
                 kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
                 for (k, ours) in got.iter_mut().enumerate() {
                     if roles[k] != ColumnRole::FilterMask {
-                        rows::append(ours, batch.column(k, k as u32, 0));
+                        rows::append(ours, batch.column(k, k as u32));
                     }
                 }
             },
@@ -1820,12 +1764,11 @@ fn a_scan_keeps_only_the_rows_it_is_given() {
             &order,
             &mut rng,
             &mut Seen::default(),
-            false,
             |batch| {
                 let words = batch.selection().expect("a scan keeping some rows selects");
                 kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
                 for (k, ours) in got.iter_mut().enumerate() {
-                    rows::append(ours, batch.column(k, k as u32, 0));
+                    rows::append(ours, batch.column(k, k as u32));
                 }
             },
         )
@@ -1970,7 +1913,6 @@ fn a_bound_filters_the_row_groups_begun_after_it() {
             &order,
             &mut rng,
             &mut Seen::default(),
-            false,
             |batch| {
                 if group != Some(batch.row_group) {
                     group = Some(batch.row_group);
@@ -1982,7 +1924,7 @@ fn a_bound_filters_the_row_groups_begun_after_it() {
                 });
                 batches.push((batch.row_group, in_force, selected.collect()));
                 for (k, ours) in got.iter_mut().enumerate() {
-                    rows::append(ours, batch.column(k, k as u32, 0));
+                    rows::append(ours, batch.column(k, k as u32));
                 }
                 // Mostly a new bound, sometimes the same again, sometimes none.
                 match bounds.below(3) {
@@ -2168,7 +2110,6 @@ fn footer_budgets_hold_a_short_column_beside_a_long_one() {
             &[0],
             &mut rng,
             &mut seen,
-            false,
             |batch| rows += batch.rows,
         )
         .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));

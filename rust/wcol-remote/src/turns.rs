@@ -5,6 +5,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
+use wcol_data::stop::LOOK;
+
 pub struct Turns {
     state: Mutex<State>,
 }
@@ -31,16 +33,23 @@ impl Turns {
         }
     }
 
-    pub fn wait(&self) -> Turn<'_> {
-        loop {
-            if let Some(turn) = self.wait_for(Duration::MAX) {
-                return turn;
-            }
-        }
-    }
-
     /// A turn, if one comes within `most`.
     pub fn wait_for(&self, most: Duration) -> Option<Turn<'_>> {
+        self.wait(most, most, || false)
+    }
+
+    /// A turn, if one comes within `most` and before it is `given_up`.
+    pub fn wait_unless(&self, most: Duration, given_up: impl Fn() -> bool) -> Option<Turn<'_>> {
+        self.wait(most, LOOK, given_up)
+    }
+
+    /// [`Self::wait_unless`], which looks `every` so often whether it is given up.
+    fn wait(
+        &self,
+        most: Duration,
+        every: Duration,
+        given_up: impl Fn() -> bool,
+    ) -> Option<Turn<'_>> {
         let started = Instant::now();
         let mut state = self.lock();
         if state.free > 0 {
@@ -52,12 +61,12 @@ impl Turns {
         state.waiting.push_back((id, thread::current()));
         loop {
             drop(state);
-            thread::park_timeout(most.saturating_sub(started.elapsed()));
+            thread::park_timeout(most.saturating_sub(started.elapsed()).min(every));
             state = self.lock();
             let Some(at) = state.waiting.iter().position(|(other, _)| *other == id) else {
                 return Some(Turn(self));
             };
-            if started.elapsed() >= most {
+            if started.elapsed() >= most || given_up() {
                 state.waiting.remove(at);
                 return None;
             }
@@ -98,12 +107,12 @@ mod tests {
     #[test]
     fn turns_go_in_order_and_no_more_at_once() {
         let (turns, order) = (Turns::new(1), Mutex::new(Vec::new()));
-        let first = turns.wait();
+        let first = turns.wait_for(Duration::ZERO).unwrap();
         thread::scope(|scope| {
             for at in 0..5 {
                 let (turns, order) = (&turns, &order);
                 scope.spawn(move || {
-                    let _turn = turns.wait();
+                    let _turn = turns.wait_for(Duration::MAX).unwrap();
                     order.lock().unwrap().push(at);
                 });
                 while turns.waiting() <= at {
@@ -119,7 +128,7 @@ mod tests {
             for _ in 0..16 {
                 scope.spawn(|| {
                     for _ in 0..200 {
-                        let _turn = turns.wait();
+                        let _turn = turns.wait_for(Duration::MAX).unwrap();
                         assert!(now.fetch_add(1, Ordering::SeqCst) < 3);
                         thread::yield_now();
                         now.fetch_sub(1, Ordering::SeqCst);
@@ -133,8 +142,9 @@ mod tests {
     #[test]
     fn one_that_gives_up_leaves_its_place() {
         let turns = Turns::new(1);
-        let turn = turns.wait();
+        let turn = turns.wait_for(Duration::ZERO).unwrap();
         assert!(turns.wait_for(Duration::from_millis(5)).is_none());
+        assert!(turns.wait_unless(Duration::MAX, || true).is_none());
         assert_eq!(turns.waiting(), 0);
         drop(turn);
         assert!(turns.wait_for(Duration::ZERO).is_some());

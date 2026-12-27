@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::ops::Range;
 
 use wcol_aggregate::agg::{Input, KeptRows, Runs};
-use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded};
+use wcol_aggregate::combine::{CombineError, CombinerConfig, Combining, Forwarded};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::{key_hash, Fold};
@@ -179,7 +179,7 @@ impl Keyed {
         self.starts[first >> 5] |= 1 << (first & 31);
         let end = self
             .heads(schema, columns, rows.clone())
-            .map_err(|e| combine_error(e, inputs))?;
+            .map_err(combine_error)?;
         self.point_at_runs(rows.start..end);
         let n = self.n_keys;
         let scratch = build::Scratch {
@@ -197,18 +197,7 @@ impl Keyed {
                 keys: &mut self.keys,
                 hashes: &mut self.hashes[..n],
             },
-        )
-        .map_err(|fault| match fault {
-            build::Fault::Unproven => format!(
-                "a key of columns {:?} breaks what the plan proved of it: a value wider \
-                     than proven, or NULL",
-                inputs.keys
-            ),
-            build::Fault::Type(p) => format!(
-                "a key the combiner cannot hold: key part {p}'s column holds values of \
-                 another type"
-            ),
-        })?;
+        )?;
         self.stats.keys_built += n as u64;
         self.stats.key_bytes_constructed += u64::from(self.key_offsets[n]);
         Ok(end)
@@ -295,7 +284,7 @@ impl Keyed {
     }
 
     /// Give the segment's keys their groups, as many as the combiner holds.
-    pub(super) fn look_up(&mut self, combiner: &mut Combiner) -> Result<(), CombineError> {
+    pub(super) fn look_up(&mut self, combiner: &mut Combining<'_>) -> Result<(), CombineError> {
         let n = self.n_keys;
         self.stats.keys_hashed += n as u64;
         self.given = combiner.group_ids(
@@ -313,7 +302,7 @@ impl Keyed {
     /// rows before it are taken, and the rest are not.
     pub(super) fn update(
         &mut self,
-        combiner: &mut Combiner,
+        combiner: &mut Combining<'_>,
         aggs: &[AggInput],
         columns: Columns<'_, '_>,
         rows: Range<usize>,

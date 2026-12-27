@@ -21,6 +21,19 @@ pub enum ArithOp {
     Mul,
     Div,
     Rem,
+    /// `left` to the power `right`, of floats only: DuckDB's `pow`.
+    Pow,
+}
+
+/// What a [`ColumnExpr::Math`] takes of a number, a float, as DuckDB's function of its name does:
+/// outside its domain a NaN or an infinity, as IEEE 754 has it and DuckDB 2 gives them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathFn {
+    Floor,
+    Sqrt,
+    Ln,
+    Log10,
+    Exp,
 }
 
 /// A field of a date or time, as DuckDB's `EXTRACT` and `DATE_TRUNC` name it. A week is ISO
@@ -60,14 +73,31 @@ impl Ticks {
     }
 }
 
-/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE of a number, or its
-/// DATE of a TIMESTAMP counting this unit.
+/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE of a number or a
+/// text, or its DATE of a TIMESTAMP counting this unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastTo {
     Int32,
     Int64,
     Float,
     Date(TimeUnit),
+    /// [`Self::Int32`], [`Self::Int64`] or [`Self::Float`], NULL past the type's range, or of a
+    /// text that is no number of it: DuckDB's `TRY_CAST`.
+    TryInt32,
+    TryInt64,
+    TryFloat,
+}
+
+impl CastTo {
+    /// It, NULL where it would fail.
+    pub fn or_null(self) -> Self {
+        match self {
+            Self::Int32 => Self::TryInt32,
+            Self::Int64 => Self::TryInt64,
+            Self::Float => Self::TryFloat,
+            Self::Date(_) | Self::TryInt32 | Self::TryInt64 | Self::TryFloat => self,
+        }
+    }
 }
 
 /// A literal, which a constant column holds on every row: a float by its bits, as
@@ -107,6 +137,13 @@ pub enum TextMap {
     Substring {
         start: u32,
         length: Option<u32>,
+    },
+    /// The `part`th, the first 1, of the pieces between each `separator`, left to right, or
+    /// between code points where it is empty: a negative `part` counts from the last, and a
+    /// part there is none of, 0 among them, is empty. DuckDB's `split_part`.
+    SplitPart {
+        separator: String,
+        part: i64,
     },
     /// `before`, the value, then `after`: `||` of one text column and constants.
     Affix {
@@ -158,19 +195,18 @@ pub enum ColumnExpr {
         right: u32,
         of: Type,
     },
-    /// A number as type `to`: a float rounded half to even, as DuckDB casts one; past `to`'s
-    /// range the scan fails. Or the day a TIMESTAMP is in.
+    /// A text as the number of type `to` it is ([`wcol_data::number`]); one that is none fails
+    /// the scan. Or a number as type `to`: a float rounded half to even, as DuckDB casts one; past
+    /// `to`'s range the scan fails. Or the day a TIMESTAMP is in.
     Cast { column: u32, to: CastTo },
-    /// A number rounded down, a float: DuckDB's `floor`.
-    Floor { column: u32 },
+    /// `f` of a number, a float.
+    Math { column: u32, f: MathFn },
     /// A float rounded to `places` decimal places, as DuckDB's `round`
     /// ([`crate::program::types::round`]).
     Round { column: u32, places: i32 },
     /// Two numbers' or two texts' comparison as a value: 1 where it holds, 0 where not, NULL
     /// where either is.
     Compare { op: CmpOp, left: u32, right: u32 },
-    /// Seconds since the epoch, UTC, down to their minute.
-    TruncMinute { seconds: u32 },
     /// The minute of the hour, 0 to 59, of seconds since the epoch, UTC.
     MinuteOfHour { seconds: u32 },
     /// A field of a date or time: DuckDB's `EXTRACT`, an integer.
@@ -194,6 +230,23 @@ pub enum ColumnExpr {
         from: u32,
         to: u32,
         ticks: [Ticks; 2],
+    },
+    /// A date or time moved by an INTERVAL, a TIMESTAMP counting `unit`, no coarser than
+    /// `ticks`: `months` on, the day of the month clamped to a shorter month's end, and then
+    /// `add` of `unit` ([`wcol_data::date::shift`]). Past `i64` the scan fails, as DuckDB does.
+    AddInterval {
+        column: u32,
+        ticks: Ticks,
+        unit: TimeUnit,
+        months: i32,
+        add: i64,
+    },
+    /// A date or time written out by one format: DuckDB's `STRFTIME`
+    /// ([`crate::kernels::compute::Format`]).
+    Strftime {
+        column: u32,
+        ticks: Ticks,
+        format: String,
     },
     /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
@@ -239,11 +292,14 @@ impl ColumnExpr {
             | Self::Compare { .. }
             | Self::DateSub { .. }
             | Self::Concat { .. } => None,
-            Self::Cast { column, .. } | Self::Floor { column } | Self::Round { column, .. } => {
+            Self::Cast { column, .. } | Self::Math { column, .. } | Self::Round { column, .. } => {
                 Some(column)
             }
-            Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
-            Self::DatePart { column, .. } | Self::DateTrunc { column, .. } => Some(column),
+            Self::MinuteOfHour { seconds } => Some(seconds),
+            Self::DatePart { column, .. }
+            | Self::DateTrunc { column, .. }
+            | Self::AddInterval { column, .. }
+            | Self::Strftime { column, .. } => Some(column),
             Self::ByteLength { text }
             | Self::CharLength { text }
             | Self::Fingerprint { text }
@@ -268,11 +324,12 @@ impl ColumnExpr {
                 (*left, *right) = (to(*left), to(*right));
             }
             Self::Cast { column, .. }
-            | Self::Floor { column }
+            | Self::Math { column, .. }
             | Self::Round { column, .. }
             | Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
-            | Self::TruncMinute { seconds: column }
+            | Self::AddInterval { column, .. }
+            | Self::Strftime { column, .. }
             | Self::MinuteOfHour { seconds: column }
             | Self::ByteLength { text: column }
             | Self::CharLength { text: column }
@@ -334,27 +391,38 @@ impl ColumnExpr {
         .chain(tested)
     }
 
+    /// NULL on every row, of type `of`: a `CASE` without a branch.
+    pub fn null(of: Type) -> Self {
+        Self::Case {
+            branches: Vec::new(),
+            otherwise: None,
+            of,
+        }
+    }
+
     pub fn ty(&self) -> Type {
         match self {
-            Self::Constant(Value::Text(_)) | Self::MapText { .. } | Self::Concat { .. } => {
-                Type::Text
-            }
+            Self::Constant(Value::Text(_))
+            | Self::MapText { .. }
+            | Self::Strftime { .. }
+            | Self::Concat { .. } => Type::Text,
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
             Self::Constant(Value::Float(_))
-            | Self::Floor { .. }
+            | Self::Math { .. }
             | Self::Round { .. }
             | Self::Cast {
-                to: CastTo::Float, ..
+                to: CastTo::Float | CastTo::TryFloat,
+                ..
             } => Type::Float,
             Self::RowId
             | Self::Constant(Value::Int(_))
             | Self::Cast { .. }
             | Self::Compare { .. }
-            | Self::TruncMinute { .. }
             | Self::MinuteOfHour { .. }
             | Self::DatePart { .. }
             | Self::DateTrunc { .. }
             | Self::DateSub { .. }
+            | Self::AddInterval { .. }
             | Self::ByteLength { .. }
             | Self::CharLength { .. }
             | Self::Fingerprint { .. }

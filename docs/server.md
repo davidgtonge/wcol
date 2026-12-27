@@ -43,9 +43,9 @@ The cache is empty after a restart, and its file goes with the process. Files on
 WCOL_CATALOG_URI=https://catalog.example WCOL_CATALOG_TOKEN=... wcol-server --table orders=sales.orders
 ```
 
-`--table NAME=NAMESPACE.TABLE` names a table of an Iceberg REST catalog. `WCOL_CATALOG_WAREHOUSE` gives its warehouse, if it needs one. S3 and its credentials are found [as the AWS tools find them](athena.md#its-role).
+`--table NAME=NAMESPACE.TABLE` names a table of an Iceberg REST catalog. `WCOL_CATALOG_WAREHOUSE` gives its warehouse, if it needs one. S3 and its credentials are found as the AWS tools find them: `AWS_ACCESS_KEY_ID` and the variables beside it, a web identity, a container's role, or a profile of the shared files. The role of an EC2 machine is not used here. Without any, requests are not signed, which a public bucket allows.
 
-The catalog is asked every 5 s for each table's current version. The server keeps the tables' metadata and footers in memory, and blocks of their files in [the cache](#the-cache).
+The catalog is asked every 5 s for each table's current version, each table by itself, so one that is slow or cannot be reached holds up no other. The server keeps the tables' metadata and footers in memory, and blocks of their files in [the cache](#the-cache).
 
 ## Asking
 
@@ -57,9 +57,21 @@ The catalog is asked every 5 s for each table's current version. The server keep
 
 Status 503 means to ask again: the server is full, or a table could not be read just then. `server-timing` in an answer's headers says where its time went.
 
-**There is no authentication**, and anyone who can reach the server can read its tables. It listens to its own machine alone unless `--listen` says otherwise.
+A query stops when its time limit passes, even while S3 says nothing, or when its client closes the connection.
 
-With a query as its last argument, the server answers that one and ends.
+What is held for clients is bounded:
+
+- The SQL is at most 1 MiB, and must arrive within 30 s.
+- An answer is at most 64 MiB, or a 32nd of the memory if that is less. A larger one is refused.
+- There is room for four answers of that size at once. A query whose answer finds no room gets status 503 at once. Answers of up to 64 KiB need none.
+- A client has 5 minutes to read an answer, and may not stop reading for over 60 s.
+- A client must keep its connection open both ways until it has its answer. One that closes the half it sends on looks as if it had left, and its query stops.
+
+**There is no authentication**, and anyone who can reach the server can read its tables. It listens to its own machine alone unless `--listen` says otherwise. The container image listens on every address ([below](#in-a-container)).
+
+**By name**: a request must be sent to an address, such as `127.0.0.1` or `10.0.0.7`, or to `localhost`. To ask the server by another name, give that with `--host`, such as `--host wcol.internal`. Otherwise it answers with status 403. This keeps web pages that somebody near the server has open from asking it, as a page may turn a name of its own into the server's address. A page is heard only if its own address is `localhost`, this machine's or one of `--host`. `/health` answers by any name.
+
+With a query as its last argument, the server answers that one and ends. `--listen`, `--host`, `--at-once` and `--heavy` are for a server alone: their variables are then ignored.
 
 ## Settings
 
@@ -68,12 +80,13 @@ Each can be a flag, or be set in the environment. A flag goes first.
 | Flag | Variable | If not given | |
 |---|---|---|---|
 | `--listen` | `WCOL_LISTEN` | `127.0.0.1:8080` | The address |
+| `--host` | `WCOL_HOST` | none | Names by which clients may ask, separated by commas alone, without ports |
 | `--dialect` | `WCOL_DIALECT` | `duckdb` | Whose SQL the queries are: `duckdb` or [`trino`](sql.md) |
 | `--at-once` | `WCOL_AT_ONCE` | 4 | Queries that run at once, which share the memory equally |
 | `--threads` | `WCOL_THREADS` | the machine's cores | Each query's threads |
-| `--memory` | `WCOL_MEMORY` | most of the machine's, or the container's limit | Bytes for all queries that run at once |
+| `--memory` | `WCOL_MEMORY` | most of the machine's, or the container's limit | Bytes for all queries that run at once. Answers are held beside it |
 | `--heavy` | `WCOL_HEAVY` | 128 MiB | Bytes a query scans to be a heavy one |
-| `--time-limit` | `WCOL_TIME_LIMIT` | 30 | Seconds a query may run |
+| `--time-limit` | `WCOL_TIME_LIMIT` | 30 | Seconds a query may work, without the wait for its turn |
 | `--row-cap` | `WCOL_ROW_CAP` | 100,000 | The most rows of an answer |
 | `--cache` | `WCOL_CACHE` | 1 GiB | Bytes of disk for [the cache](#the-cache) |
 | `--cache-dir` | `WCOL_CACHE_DIR` | `TMPDIR`, or `/tmp` | The folder on disk for the cache |
@@ -89,11 +102,13 @@ docker build -f rust/wcol-server/Dockerfile -t wcol-server rust
 ```
 
 ```sh
-docker run -p 8080:8080 -v /data:/data:ro wcol-server --source hits=/data/hits.parquet
+docker run -p 127.0.0.1:8080:8080 -v /data:/data:ro wcol-server --source hits=/data/hits.parquet
 ```
 
 An image built on an ARM machine runs on ARM only (Graviton), and one built on x86-64 on that. On x86-64 it needs a processor of 2013 or later.
 
+- **Who can reach it**: in the image, `WCOL_LISTEN` is `0.0.0.0:8080`, every address of the container, and there is no authentication. `-p 127.0.0.1:8080:8080` lets only the host's own programs in, where `-p 8080:8080` lets in the host's whole network. Elsewhere, let only its clients reach the port, by a security group or a network policy, or put a proxy that authenticates before it.
+- **Its name**: containers that ask it by a service's name, such as `http://wcol:8080`, need `-e WCOL_HOST=wcol`.
 - **Disk**: the cache and what queries spill are under `/tmp`, unless `--cache-dir` puts the cache elsewhere. If the container's own disk is read-only, mount a volume there. Do not mount memory, as it would count towards the limit.
 - **Health**: ECS and Kubernetes ignore the image's own health check, so give `GET /health` on port 8080 to the load balancer or the pod's probes. For a check that is a command, there is `/usr/local/bin/wcol-server --health`.
 - **No shell**: the image has none, nor a package manager. `kubectl debug` can bring one beside it.

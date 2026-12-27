@@ -7,9 +7,9 @@
 use std::mem;
 
 use crate::kernels::compute::Computing;
+use crate::kernels::filter::BatchFilter;
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
-use crate::kernels::topk::{Offered, TopKOp};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::program::{Combine, Keep, Rows, ScanOutput};
@@ -22,9 +22,11 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use combine::CombineOutput;
 pub(crate) use memory::{output_bytes, rows_bytes, views_bytes};
+use topk::{Offered, TopKOp};
 
 pub(crate) mod combine;
 mod memory;
+mod topk;
 
 /// What a task's write put in a port's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,16 +91,52 @@ pub(crate) fn top_k_room(n: usize, columns: usize) -> Option<usize> {
     rows_bytes(n, n, columns)?.checked_mul(2)
 }
 
-/// `f` of `batch` with the columns `computing` last filled for it: of `batch` itself when the
-/// task computes none, so it pays one check a batch.
+/// Fill `stage` of `computing` for the rows of `batch` that `selected` keeps (mask words; all
+/// without), and give those of them that `filter`, which that stage is for, keeps.
+pub(crate) fn compute_and_filter<'s>(
+    batch: &WcolBatch<'_>,
+    computing: &mut Option<Box<Computing>>,
+    stage: usize,
+    filter: Option<&'s mut BatchFilter>,
+    selected: Option<&'s [u32]>,
+) -> WcolResult<Option<&'s [u32]>> {
+    let filled = match computing {
+        Some(computing) => Some(computing.fill_stage(stage, batch, selected)?),
+        None => None,
+    };
+    match (filter, filled) {
+        (None, _) => Ok(selected),
+        (Some(filter), None) => filter.select(batch, selected).map(Some),
+        (Some(filter), Some(filled)) => {
+            filled.with(|batch| filter.select(batch, selected).map(Some))
+        }
+    }
+}
+
+/// `f` of `batch` with every column `computing` computes, the last stage's filled now for the
+/// rows `selected` keeps: of `batch` itself when the task computes none, so it pays one check a
+/// batch.
 pub(crate) fn with_computed<T>(
+    batch: &WcolBatch<'_>,
+    computing: &mut Option<Box<Computing>>,
+    selected: Option<&[u32]>,
+    f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
+) -> WcolResult<T> {
+    match computing {
+        None => f(batch),
+        Some(computing) => computing.fill_last(batch, selected)?.with(f),
+    }
+}
+
+/// [`with_computed`] of a batch an output still holds, whose columns are filled.
+pub(crate) fn with_computed_again<T>(
     batch: &WcolBatch<'_>,
     computing: &mut Option<Box<Computing>>,
     f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
 ) -> WcolResult<T> {
     match computing {
         None => f(batch),
-        Some(computing) => computing.with(batch, f),
+        Some(computing) => computing.again(batch)?.with(f),
     }
 }
 
@@ -230,10 +268,7 @@ impl Output {
     pub(crate) fn end(&mut self) -> WcolResult<()> {
         match self {
             Output::Rows(rows) => rows.end(),
-            Output::Combine(combines) => {
-                combines.end();
-                Ok(())
-            }
+            Output::Combine(combines) => combines.end(),
         }
     }
 
@@ -388,10 +423,8 @@ impl Combines {
         self.item(port)?.write(port, out, batch)
     }
 
-    pub(crate) fn end(&mut self) {
-        for item in &mut self.items {
-            item.end();
-        }
+    pub(crate) fn end(&mut self) -> WcolResult<()> {
+        self.items.iter_mut().try_for_each(CombineOutput::end)
     }
 
     fn close(&mut self) {

@@ -1,6 +1,6 @@
 //! The host's wire: a planning request's bytes in, the planned job's bytes out.
 
-use super::{job_sources, plan_next, JobPlan, PlanRequest};
+use super::{job_sources, plan_next, JobPlan, PlanRequest, Stage};
 use crate::plan::execution_graph::{encode_execution_plan_wire, ExecutionPlan};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::iceberg_table::IcebergTable;
@@ -14,12 +14,15 @@ use wcol_exec::program::result_columns::{encode_result_columns, ResultColumn};
 use wcol_parquet::Plan;
 
 /// Execution graph wire plus its result-column trailer.
-pub fn encode_graph_with_columns(exec: &ExecutionPlan, columns: &[ResultColumn]) -> Vec<u8> {
-    let mut out = encode_execution_plan_wire(exec);
+pub fn encode_graph_with_columns(
+    exec: &ExecutionPlan,
+    columns: &[ResultColumn],
+) -> WcolResult<Vec<u8>> {
+    let mut out = encode_execution_plan_wire(exec)?;
     let columns = encode_result_columns(columns);
     out.extend_from_slice(&(columns.len() as u32).to_le_bytes());
     out.extend_from_slice(&columns);
-    out
+    Ok(out)
 }
 
 fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -40,7 +43,7 @@ fn push_group_bytes(out: &mut Vec<u8>, groups: GroupBytes) {
 /// - `0` json: `u32` row cap, bytes graph;
 /// - `1` parquet: str bucket, str prefix, bytes graph;
 /// - `3` model: str name, options, bytes graph;
-/// - `4` json step: `u32` row cap, bytes graph (a step, [`JobPlan::StepJson`]);
+/// - `4` json step: `u32` row cap, bytes graph (a step, [`Stage::Step`]);
 /// - `5` parquet step: as `1`, its graph a step.
 ///
 /// No kind is `2`: the kinds keep their numbers, which hosts match on.
@@ -48,53 +51,34 @@ fn push_group_bytes(out: &mut Vec<u8>, groups: GroupBytes) {
 /// Kinds `0`, `1`, `4` and `5` end with the group state's bytes ([`GroupBytes`]), a `u8`, `0` an
 /// estimate or `1` an upper bound, then the `u64`: the host uses them to pick where reducers
 /// run, and to refuse a query that would not fit.
-pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
+pub fn encode_job_plan(plan: &JobPlan) -> WcolResult<Vec<u8>> {
     let mut out = Vec::new();
     match plan {
-        JobPlan::Json {
-            exec,
-            columns,
-            row_cap,
-            group_bytes,
-        }
-        | JobPlan::StepJson {
-            exec,
-            columns,
-            row_cap,
-            group_bytes,
-        } => {
-            out.push(if matches!(plan, JobPlan::Json { .. }) {
-                0
-            } else {
-                4
+        JobPlan::Json(stage, graph) => {
+            out.push(match stage {
+                Stage::Last => 0,
+                Stage::Step => 4,
             });
-            out.extend_from_slice(&row_cap.to_le_bytes());
-            push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
-            push_group_bytes(&mut out, *group_bytes);
+            out.extend_from_slice(&graph.row_cap.to_le_bytes());
+            push_bytes(
+                &mut out,
+                &encode_graph_with_columns(&graph.exec, &graph.columns)?,
+            );
+            push_group_bytes(&mut out, graph.group_bytes);
         }
-        JobPlan::Parquet {
-            exec,
-            columns,
-            bucket,
-            prefix,
-            group_bytes,
-        }
-        | JobPlan::StepParquet {
-            exec,
-            columns,
-            bucket,
-            prefix,
-            group_bytes,
-        } => {
-            out.push(if matches!(plan, JobPlan::Parquet { .. }) {
-                1
-            } else {
-                5
+        JobPlan::Parquet(stage, graph) => {
+            out.push(match stage {
+                Stage::Last => 1,
+                Stage::Step => 5,
             });
+            let (bucket, prefix) = graph.to.prefix()?;
             push_bytes(&mut out, bucket.as_bytes());
             push_bytes(&mut out, prefix.as_bytes());
-            push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
-            push_group_bytes(&mut out, *group_bytes);
+            push_bytes(
+                &mut out,
+                &encode_graph_with_columns(&graph.exec, &graph.columns)?,
+            );
+            push_group_bytes(&mut out, graph.group_bytes);
         }
         JobPlan::CreateModel {
             exec,
@@ -108,10 +92,10 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
             out.extend_from_slice(&options.max_iterations.to_le_bytes());
             out.extend_from_slice(&options.seed.to_le_bytes());
             out.extend_from_slice(&options.tolerance.to_le_bytes());
-            push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
+            push_bytes(&mut out, &encode_graph_with_columns(exec, columns)?);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Host input: `u32` max nodes, `u32` batch rows, bytes job JSON, `u32` footer count, then
@@ -170,10 +154,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
 pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let mut cur = input;
     let steps = take_byte_list(&mut cur)?;
-    Ok(encode_job_plan(&plan_next(
-        &parse_plan_request(cur)?,
-        &steps,
-    )?))
+    encode_job_plan(&plan_next(&parse_plan_request(cur)?, &steps)?)
 }
 
 /// Host input: `u32` footer count, then per footer `u64` file_size + bytes thrift footer.

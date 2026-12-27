@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::TableFile;
 use wcol_remote::client::{Client, Store, Usage};
@@ -16,10 +17,9 @@ use wcol_remote::s3::{Config, Object, S3};
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
-use crate::native_job::{footer_range, is_csv, not_parquet};
+use crate::footer::{footer_range, is_csv, not_parquet};
 use crate::query::{
-    elsewhere, Elsewhere, OpenFile, Opened, Place, RemoteVersion, Table, Tables, ToOpen,
-    REMOTE_READS,
+    elsewhere, Elsewhere, OpenFile, Place, RemoteVersion, Table, Tables, ToOpen, REMOTE_READS,
 };
 use wcol_host::run_native::RangeRead;
 
@@ -58,8 +58,9 @@ impl Stores {
         }
     }
 
-    /// As [`Tables::open`], of tables whose files may also be in S3 or at URLs.
-    pub fn open(&self, tables: Vec<Table>) -> WcolResult<Tables> {
+    /// As [`Tables::open`], of tables whose files may also be in S3 or at URLs, which are waited for
+    /// `until` then.
+    pub fn open(&self, tables: Vec<Table>, until: &Until) -> WcolResult<Tables> {
         Tables::open_with(tables, |files| {
             let files = files.map(|file| self.named(file));
             let files = files.collect::<WcolResult<Vec<_>>>()?;
@@ -70,25 +71,20 @@ impl Stores {
             };
             concurrent::map(&files, at_once, |file| match file {
                 Named::Here(file) => OpenFile::here(*file),
-                Named::S3(s3, object) => parquet(s3, object.clone()),
-                Named::Web(web, address) => parquet(web, address.clone()),
+                Named::S3(s3, object) => parquet(s3, object.clone(), until),
+                Named::Web(web, address) => parquet(web, address.clone(), until),
             })
         })
     }
 
-    /// Whether each file of `tables` is still what its name stands for. An error if a server does
-    /// not say.
-    pub fn is_current(&self, tables: &Tables) -> WcolResult<bool> {
+    /// Whether each file of `tables` is still what its name stands for. An error if a server, asked
+    /// `until` then, does not say.
+    pub fn is_current(&self, tables: &Tables, until: &Until) -> WcolResult<bool> {
         if !tables.current_here() {
             return Ok(false);
         }
-        let elsewhere: Vec<_> = (tables.opened())
-            .filter_map(|file| match file {
-                Opened::Here(_) => None,
-                Opened::Elsewhere(file) => Some(file),
-            })
-            .collect();
-        let current = concurrent::map(&elsewhere, REMOTE_READS, |file| file.is_current())?;
+        let elsewhere: Vec<_> = tables.elsewhere().flatten().collect();
+        let current = concurrent::map(&elsewhere, REMOTE_READS, |file| file.is_current(until))?;
         Ok(current.into_iter().all(|current| current))
     }
 
@@ -140,11 +136,18 @@ fn one_parquet_file(path: &str, wild: &[char]) -> WcolResult<()> {
 }
 
 /// Open Parquet `file` of `client`'s.
-fn parquet<S: Store + 'static>(client: &Arc<Client<S>>, file: S::File) -> WcolResult<OpenFile> {
-    let (file, footer) = open_parquet(client, file)?;
+fn parquet<S: Store + 'static>(
+    client: &Arc<Client<S>>,
+    file: S::File,
+    until: &Until,
+) -> WcolResult<OpenFile> {
+    let (file, footer) = open_parquet(client, file, until)?;
     Ok(OpenFile {
         read: TableFile::Parquet(Arc::new(footer)),
-        from: Place::Elsewhere(Box::new(file)),
+        from: Place::Elsewhere {
+            name: file.0.to_string(),
+            file: Box::new(file),
+        },
     })
 }
 
@@ -152,14 +155,15 @@ fn parquet<S: Store + 'static>(client: &Arc<Client<S>>, file: S::File) -> WcolRe
 pub fn open_parquet<S: Store>(
     client: &Arc<Client<S>>,
     file: S::File,
+    until: &Until,
 ) -> WcolResult<(Ranges<S>, Plan)> {
-    let (file, tail) = RemoteFile::open(client, file, TAIL_BYTES)?;
-    let footer = footer(&file, &tail)?;
+    let (file, tail) = RemoteFile::open(client, file, TAIL_BYTES, until)?;
+    let footer = footer(&file, &tail, until)?;
     Ok((Ranges(file), footer))
 }
 
 /// The footer of `file`, which ends in `tail`.
-fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
+fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8], until: &Until) -> WcolResult<Plan> {
     let named = |why: WcolError| why.context(file);
     let size = file.size();
     let at = (tail.last_chunk().ok_or_else(not_parquet))
@@ -171,7 +175,7 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
         None | Some(0) => Cow::Borrowed(held),
         Some(before) => {
             let mut bytes = vec![0; before as usize];
-            file.read_exact_at(&mut bytes, at.start)?;
+            file.read_exact_at(&mut bytes, at.start, until)?;
             bytes.extend(held);
             Cow::Owned(bytes)
         }
@@ -191,7 +195,7 @@ impl<S: Store> std::fmt::Debug for Ranges<S> {
 
 impl<S: Store> RangeRead for Ranges<S> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
-        self.0.read_exact_at(buf, offset)
+        self.read_until(buf, offset, &Until::Never)
     }
 }
 
@@ -204,7 +208,11 @@ impl<S: Store> RemoteVersion for Ranges<S> {
         self.0.size()
     }
 
-    fn is_current(&self) -> WcolResult<bool> {
-        self.0.is_current()
+    fn is_current(&self, until: &Until) -> WcolResult<bool> {
+        self.0.is_current(until)
+    }
+
+    fn read_until(&self, buf: &mut [u8], offset: u64, until: &Until) -> WcolResult<()> {
+        self.0.read_exact_at(buf, offset, until)
     }
 }

@@ -4,13 +4,15 @@
 pub(crate) mod absent;
 #[cfg(feature = "csv")]
 pub mod csv;
+#[cfg(feature = "native")]
+pub mod held;
 pub mod ingest;
 pub mod scanner;
 mod wire;
 
 pub(crate) use wire::{decode_output, encode_output};
 pub use wire::{decode_scan_program, encode_scan_program};
-#[cfg(feature = "csv")]
+#[cfg(any(feature = "csv", feature = "native"))]
 use wire::{push_var_ids, read_source};
 
 use std::mem::size_of_val;
@@ -45,6 +47,8 @@ impl ScanSource {
                 .try_for_each(|group| shift_source(&mut group.source, start)),
             #[cfg(feature = "csv")]
             ScanInput::Csv(csv) => shift_source(&mut csv.source, start),
+            #[cfg(feature = "native")]
+            ScanInput::Held(held) => shift_source(&mut held.source, start),
         }
     }
 }
@@ -63,6 +67,8 @@ pub enum ScanInput {
     Parquet(RowGroups),
     #[cfg(feature = "csv")]
     Csv(csv::CsvInput),
+    #[cfg(feature = "native")]
+    Held(held::HeldInput),
 }
 
 /// Row groups' chunks, of one Parquet file or several, and the settings the scanner was sized with.
@@ -79,6 +85,8 @@ impl ScanInput {
             Self::Parquet(parquet) => parquet.groups.first().map(|group| group.source),
             #[cfg(feature = "csv")]
             Self::Csv(csv) => Some(csv.source),
+            #[cfg(feature = "native")]
+            Self::Held(held) => Some(held.source),
         }
     }
 
@@ -88,6 +96,8 @@ impl ScanInput {
             Self::Parquet(parquet) => chunk_columns(&parquet.groups),
             #[cfg(feature = "csv")]
             Self::Csv(csv) => csv.columns.clone(),
+            #[cfg(feature = "native")]
+            Self::Held(held) => held.columns.clone(),
         }
     }
 
@@ -106,6 +116,8 @@ impl ScanInput {
             Self::Parquet(parquet) => Some(parquet),
             #[cfg(feature = "csv")]
             Self::Csv(_) => None,
+            #[cfg(feature = "native")]
+            Self::Held(_) => None,
         }
     }
 
@@ -114,6 +126,8 @@ impl ScanInput {
             Self::Parquet(parquet) => Some(parquet),
             #[cfg(feature = "csv")]
             Self::Csv(_) => None,
+            #[cfg(feature = "native")]
+            Self::Held(_) => None,
         }
     }
 
@@ -124,6 +138,8 @@ impl ScanInput {
             Self::Parquet(parquet) => scan_budgets(&parquet.scan),
             #[cfg(feature = "csv")]
             Self::Csv(_) => csv::BUDGETS,
+            #[cfg(feature = "native")]
+            Self::Held(held) => held.budgets(),
         }
     }
 
@@ -135,6 +151,8 @@ impl ScanInput {
             }
             #[cfg(feature = "csv")]
             Self::Csv(csv) => vec_bytes(&csv.columns) + vec_bytes(&csv.splits),
+            #[cfg(feature = "native")]
+            Self::Held(held) => vec_bytes(&held.columns) + vec_bytes(&held.parts),
         }
     }
 }
@@ -251,6 +269,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
                 after: b,
             } => a.len() + b.len(),
             TextMap::Trim { of, .. } => of.len(),
+            TextMap::SplitPart { separator, .. } => separator.len(),
             TextMap::Lower | TextMap::Upper | TextMap::Substring { .. } => 0,
         },
         ColumnExpr::Case { branches, .. } => {
@@ -261,18 +280,19 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         }
         ColumnExpr::Constant(Value::Text(text)) => text.len(),
         ColumnExpr::Concat { parts } => vec_bytes(parts),
+        ColumnExpr::Strftime { format, .. } => format.len(),
         ColumnExpr::RowId
         | ColumnExpr::Constant(Value::Int(_) | Value::Float(_))
         | ColumnExpr::Arith { .. }
         | ColumnExpr::Cast { .. }
-        | ColumnExpr::Floor { .. }
+        | ColumnExpr::Math { .. }
         | ColumnExpr::Round { .. }
         | ColumnExpr::Compare { .. }
-        | ColumnExpr::TruncMinute { .. }
         | ColumnExpr::MinuteOfHour { .. }
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }
         | ColumnExpr::DateSub { .. }
+        | ColumnExpr::AddInterval { .. }
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. }
         | ColumnExpr::Fingerprint { .. }

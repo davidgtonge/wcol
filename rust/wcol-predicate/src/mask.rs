@@ -20,42 +20,26 @@ pub fn filter_word<T: Copy>(values: &[T], predicate: impl Fn(T) -> bool) -> u32 
     }
 }
 
-/// AND `bits` onto mask word `word_idx`. A word past the mask is a caller's row arithmetic
-/// gone wrong, and would pass rows unfiltered: checked in debug builds, at no cost in release.
-#[inline]
-pub fn and_word(mask: &mut [u32], word_idx: usize, bits: u32) {
-    debug_assert!(word_idx < mask.len(), "mask word {word_idx} past the mask");
-    if let Some(word) = mask.get_mut(word_idx) {
-        *word &= bits;
-    }
-}
-
 /// AND packed `bits` (the low `n` bits of a ≤32-row kernel) into `mask` at `start`.
 ///
-/// A 32-row block spans at most two words.
+/// A 32-row block spans at most two words. Panics on a row past the mask: that is a caller's
+/// row arithmetic gone wrong, and passing over it would keep rows unfiltered.
 #[inline]
 pub fn and_bits(mask: &mut [u32], start: usize, bits: u32, n: u32) {
-    debug_assert!(
-        n == 0 || start >> 5 < mask.len(),
-        "row {start} past the mask"
-    );
-    if n == 0 || mask.is_empty() {
+    debug_assert!(n <= 32);
+    if n == 0 {
         return;
     }
-    debug_assert!(n <= 32);
     let n = n.min(32);
     let bits = bits & low_ones(n);
     let word = start >> 5;
-    if word >= mask.len() {
-        return;
-    }
     let s = (start & 31) as u32;
     let first_n = (32 - s).min(n);
     let keep = low_ones(s) | !low_ones(s + first_n);
-    and_word(mask, word, (bits << s) | keep);
+    mask[word] &= (bits << s) | keep;
     if n > first_n {
         let rest = n - first_n;
-        and_word(mask, word + 1, (bits >> first_n) | !low_ones(rest));
+        mask[word + 1] &= (bits >> first_n) | !low_ones(rest);
     }
 }
 

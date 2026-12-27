@@ -15,7 +15,9 @@ use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
-use wcol_exec::program::types::{AggKind, Apply, GroupValue, Operand, Window, WindowFunction};
+use wcol_exec::program::types::{
+    AggKind, AggValue, Apply, GroupValue, Operand, Window, WindowFunction,
+};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
 
@@ -172,55 +174,81 @@ pub fn row_file(
     }))
 }
 
-/// The Parquet column of each of a row query's result columns `results`, in order and under its
-/// name: a scanned or computed one stored as `catalog` says, a window's as its function makes
-/// it, and each meaning what it prints as. The catalog types a computed column as the integer
-/// the scan holds, so only its result column says it is a DATE or a TIMESTAMP.
+/// The Parquet column of each of a row query's result columns `results`, in order: a scanned or
+/// computed one stored as `catalog` says, a window's as its function makes it ([`exported`]).
 pub fn row_export(
     catalog: &[CatalogColumn],
     windows: &[Window],
     results: &[ResultColumn],
 ) -> WcolResult<Vec<ExportColumn>> {
     let columns = results.iter().map(|result| {
-        let column = match (windows.iter()).find(|window| window.column == result.column) {
-            Some(window) => window_export(window, catalog)?,
-            None => export_column(result.column, catalog)?,
+        let window = windows.iter().find(|window| window.column == result.column);
+        let held = match window {
+            Some(window) => window_held(window, catalog)?,
+            None => held(result.column, catalog)?,
         };
-        // A scanned column that prints as its file types it keeps that type whole: a text's
-        // annotation, a DECIMAL's precision.
-        let (physical, logical) = match print(column.logical) == result.print {
-            true => (column.physical, column.logical),
-            false => printed(result.print, column.physical),
-        };
-        Ok(ExportColumn {
-            name: result.name.clone(),
-            physical,
-            logical,
-            ..column
-        })
+        Ok(exported(result, held))
     });
     columns.collect()
 }
 
-/// How a file stores and types values that print as `print`, held as `physical`: a DATE is an
-/// INT32, whatever integer held its days.
-fn printed(print: Print, physical: PhysicalType) -> (PhysicalType, Logical) {
-    let physical = match print {
+/// The Parquet column of `result`, whose values are held as `held`: it means what it prints as. A
+/// column that prints as its file types it keeps that type whole, a text's annotation or a
+/// DECIMAL's precision; the catalog types a computed one as the integer the scan holds, so only
+/// its result column says it is a DATE, which is an INT32, or a TIMESTAMP.
+fn exported(result: &ResultColumn, held: ExportColumn) -> ExportColumn {
+    let physical = match result.print {
         Print::Date => PhysicalType::Int32,
-        _ => physical,
+        _ => held.physical,
     };
-    (physical, logical(print, physical))
+    let logical = match print(held.logical) == result.print {
+        true => held.logical,
+        false => logical(result.print, physical),
+    };
+    ExportColumn {
+        name: result.name.clone(),
+        physical,
+        logical,
+        ..held
+    }
 }
 
-/// The Parquet column of `window`, which [`row_export`] names: a rank or count is INT64, a
-/// SUM of integers or booleans too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value
-/// is NULL. One that takes a column's values is typed as it, a plain number's as its SUM is,
-/// and NULL where it takes none.
-fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
+/// How a file holds the values of catalog column `id`.
+fn held(id: u32, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
+    let column = catalog
+        .get(id as usize)
+        .ok_or_else(|| format!("export column {id} is not in the catalog"))?;
+    Ok(ExportColumn {
+        name: String::new(),
+        optional: column.max_def > 0,
+        physical: column.physical,
+        type_length: column.type_length,
+        logical: column.logical,
+        field_id: None,
+    })
+}
+
+/// How a file holds a number computed: an INT64 or a DOUBLE, `optional` where it may be NULL.
+fn number(physical: PhysicalType, optional: bool) -> ExportColumn {
+    ExportColumn {
+        name: String::new(),
+        optional,
+        physical,
+        type_length: 0,
+        logical: Logical::None,
+        field_id: None,
+    }
+}
+
+/// How a file holds the values of `window`: a rank or count is INT64, PERCENT_RANK and CUME_DIST
+/// are DOUBLE, a SUM of integers or booleans is INT64, other SUMs and AVG are DOUBLE, and a SUM or
+/// AVG of no value is NULL. One that takes a column's values is typed as it, a plain number's as
+/// its SUM is, and NULL where it takes none.
+fn window_held(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
     if let Some(column) = window.function.picks() {
-        let column = export_column(column, catalog)?;
+        let column = held(column, catalog)?;
         let physical = match column.physical {
-            PhysicalType::Int32 if column.logical != Logical::Date => PhysicalType::Int64,
+            PhysicalType::Int32 => PhysicalType::Int64,
             PhysicalType::Float => PhysicalType::Double,
             physical => physical,
         };
@@ -230,21 +258,16 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
             ..column
         });
     }
-    let (physical, optional) = match window.function {
-        _ if sums_integers(window, catalog)? => (PhysicalType::Int64, true),
+    Ok(match window.function {
+        _ if sums_integers(window, catalog)? => number(PhysicalType::Int64, true),
         WindowFunction::Aggregate {
             kind: AggKind::Sum | AggKind::Avg,
             ..
-        } => (PhysicalType::Double, true),
-        _ => (PhysicalType::Int64, false),
-    };
-    Ok(ExportColumn {
-        name: String::new(),
-        optional,
-        physical,
-        type_length: 0,
-        logical: Logical::None,
-        field_id: None,
+        } => number(PhysicalType::Double, true),
+        WindowFunction::PercentRank | WindowFunction::CumeDist => {
+            number(PhysicalType::Double, false)
+        }
+        _ => number(PhysicalType::Int64, false),
     })
 }
 
@@ -273,10 +296,8 @@ pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
     let group_by = &merge.aggregate.group_by;
     let keys = group_by.len() as u32;
     let values = keys + merge.aggregate.aggregates.len() as u32;
-    let keep = merge
-        .aggregate
-        .keep
-        .map(|at| CoordinatorStep::Keep(values + at));
+    let truth = merge.aggregate.having.truth();
+    let keep = truth.map(|at| CoordinatorStep::Keep(values + at));
     let sort = merge
         .sort
         .iter()
@@ -302,99 +323,19 @@ pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
 }
 
 /// An aggregate export's finalizer steps: [`finalize_steps`], then the result columns in
-/// `SELECT` order, then one Parquet file. Columns are typed from the source: group keys keep
-/// their Parquet type (floats widen to DOUBLE, as the finalizer does); counts, a `SUM` of
-/// integers or booleans, and integer `MIN` / `MAX` are INT64; `AVG` and float aggregates are
-/// DOUBLE; a text's `MIN` or `MAX` is text. A computed value is typed as its base, an expression
-/// as the finaliser types it ([`floats`]). A DATE key, `MIN` or `MAX` is an INT32. Each has the
-/// logical type it prints as.
+/// `SELECT` order, then one Parquet file of them, each held as [`group_held`] says.
 pub fn export_steps(
     merge: &Merge,
     columns: &[ResultColumn],
     catalog: &[CatalogColumn],
     format: ExportFormat,
 ) -> WcolResult<Vec<CoordinatorStep>> {
-    let (group_by, aggregates) = (&merge.aggregate.group_by, &merge.aggregate.aggregates);
     let mut steps = finalize_steps(merge)?;
-    let leaf = |column: u32| {
-        catalog
-            .get(column as usize)
-            .ok_or_else(|| format!("column {column} is not in the catalog"))
-    };
-    let float = PhysicalType::is_float;
-    let mut export = Vec::with_capacity(columns.len());
-    for result in columns {
-        let index = result.column as usize;
-        let (physical, type_length, optional) = if index < group_by.len() {
-            let source = leaf(group_by[index])?;
-            if float(source.physical) {
-                (PhysicalType::Double, 0, true)
-            } else {
-                (source.physical, source.type_length, true)
-            }
-        } else {
-            let at = index - group_by.len();
-            let missing = || format!("result column {} is not in the plan", result.name);
-            let base = match at.checked_sub(aggregates.len()) {
-                None => Some(at),
-                Some(at) => match merge.aggregate.computed.get(at).ok_or_else(missing)? {
-                    GroupValue::AddMultiple(sum) => Some(sum.base as usize),
-                    // A key the group key left out: an integer, as the scan computed it; an
-                    // expression, as the finaliser types it.
-                    GroupValue::KeyPlus { .. } | GroupValue::Constant(_) | GroupValue::Apply(_) => {
-                        None
-                    }
-                },
-            };
-            let Some(base) = base else {
-                let value = Operand::Computed((at - aggregates.len()) as u32);
-                export.push(ExportColumn {
-                    name: result.name.clone(),
-                    optional: true,
-                    physical: if floats(value, merge, catalog) {
-                        PhysicalType::Double
-                    } else {
-                        PhysicalType::Int64
-                    },
-                    type_length: 0,
-                    logical: logical(result.print, PhysicalType::Int64),
-                    field_id: None,
-                });
-                continue;
-            };
-            let agg = aggregates.get(base).ok_or_else(missing)?;
-            match agg.kind {
-                AggKind::CountStar
-                | AggKind::Count
-                | AggKind::CountDistinct
-                | AggKind::ApproxDistinct => (PhysicalType::Int64, 0, false),
-                AggKind::Avg | AggKind::VarPop | AggKind::VarSamp => {
-                    (PhysicalType::Double, 0, true)
-                }
-                AggKind::Sum | AggKind::Min | AggKind::Max => {
-                    let column = agg.column.ok_or("aggregate has no column")?;
-                    let source = leaf(column)?;
-                    match source.physical {
-                        PhysicalType::Float | PhysicalType::Double => {
-                            (PhysicalType::Double, 0, true)
-                        }
-                        PhysicalType::Int32 | PhysicalType::Int64 => (PhysicalType::Int64, 0, true),
-                        _ if agg.kind == AggKind::Sum => (PhysicalType::Int64, 0, true),
-                        physical => (physical, source.type_length, true),
-                    }
-                }
-            }
-        };
-        let (physical, logical) = printed(result.print, physical);
-        export.push(ExportColumn {
-            name: result.name.clone(),
-            optional,
-            physical,
-            type_length,
-            logical,
-            field_id: None,
-        });
-    }
+    let export = columns.iter().map(|result| {
+        let held = group_held(row_operand(merge, result.column), merge, catalog)?;
+        Ok(exported(result, held))
+    });
+    let export = export.collect::<WcolResult<_>>()?;
     steps.push(CoordinatorStep::Project(
         columns.iter().map(|c| c.column).collect(),
     ));
@@ -405,49 +346,80 @@ pub fn export_steps(
     Ok(steps)
 }
 
-/// Whether `operand` of `merge`'s groups is a float, as the finaliser types it: an AVG, a
-/// float's SUM, MIN or MAX, a float key, or an expression [`ValueOp::floats`] makes one.
-fn floats(operand: Operand, merge: &Merge, catalog: &[CatalogColumn]) -> bool {
-    let aggregate = &merge.aggregate;
-    let float = |column: Option<u32>| {
-        let column = column.and_then(|column| catalog.get(column as usize));
-        column.is_some_and(|column| PhysicalType::is_float(column.physical))
-    };
-    match operand {
-        Operand::Key(at) => float(aggregate.group_by.get(at as usize).copied()),
-        Operand::Aggregate(at) => {
-            (aggregate.aggregates.get(at as usize)).is_some_and(|agg| match agg.kind {
-                AggKind::Avg | AggKind::VarPop | AggKind::VarSamp => true,
-                AggKind::Sum | AggKind::Min | AggKind::Max => float(agg.column),
-                AggKind::Count
-                | AggKind::CountStar
-                | AggKind::CountDistinct
-                | AggKind::ApproxDistinct => false,
-            })
-        }
-        Operand::Computed(at) => match aggregate.computed.get(at as usize) {
-            Some(&GroupValue::Apply(Apply { op, left, right })) => {
-                op.floats(floats(left, merge, catalog), floats(right, merge, catalog))
-            }
-            _ => false,
-        },
-        Operand::Int(_) => false,
-        Operand::Float(_) => true,
+/// What column `column` of a finalized group's row holds: its keys, then its aggregates, then the
+/// values computed from them.
+fn row_operand(merge: &Merge, column: u32) -> Operand {
+    let keys = merge.aggregate.group_by.len() as u32;
+    let aggregates = merge.aggregate.aggregates.len() as u32;
+    match column.checked_sub(keys) {
+        None => Operand::Key(column),
+        Some(at) if at < aggregates => Operand::Aggregate(at),
+        Some(at) => Operand::Computed(at - aggregates),
     }
 }
 
-/// The Parquet column of catalog column `id`, under its catalog name.
-fn export_column(id: u32, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
-    let column = catalog
-        .get(id as usize)
-        .ok_or_else(|| format!("export column {id} is not in the catalog"))?;
-    Ok(ExportColumn {
-        name: column.name.clone(),
-        optional: column.max_def > 0,
-        physical: column.physical,
-        type_length: column.type_length,
-        logical: column.logical,
-        field_id: None,
+/// How a file holds `operand` of `merge`'s groups, as the finaliser types it: a key as its column,
+/// a float widened to DOUBLE; a count, a SUM of integers or booleans, and an integer's MIN or MAX
+/// an INT64; an AVG and a float's aggregates a DOUBLE; a text's MIN or MAX text; an expression a
+/// DOUBLE where [`ValueOp::floats`] makes it a float, else an INT64. All but a count may be NULL.
+///
+/// [`ValueOp::floats`]: wcol_exec::program::types::ValueOp::floats
+fn group_held(
+    operand: Operand,
+    merge: &Merge,
+    catalog: &[CatalogColumn],
+) -> WcolResult<ExportColumn> {
+    let (int, float) = (PhysicalType::Int64, PhysicalType::Double);
+    let aggregate = &merge.aggregate;
+    let missing = || format!("{operand:?} is not in the plan");
+    let of_column = |id: u32| {
+        let column = held(id, catalog)?;
+        Ok::<_, WcolError>(match PhysicalType::is_float(column.physical) {
+            true => number(float, true),
+            false => ExportColumn {
+                optional: true,
+                logical: Logical::None,
+                ..column
+            },
+        })
+    };
+    Ok(match operand {
+        Operand::Int(_) => number(int, true),
+        Operand::Float(_) => number(float, true),
+        Operand::Key(at) => of_column(*aggregate.group_by.get(at as usize).ok_or_else(missing)?)?,
+        Operand::Aggregate(at) => {
+            let agg = aggregate.aggregates.get(at as usize).ok_or_else(missing)?;
+            match agg.kind.value() {
+                AggValue::Count => number(int, false),
+                AggValue::Float => number(float, true),
+                AggValue::OfColumn => {
+                    let column = of_column(agg.column.ok_or("aggregate has no column")?)?;
+                    let sums = agg.kind == AggKind::Sum && column.physical != float;
+                    match sums || PhysicalType::is_integer(column.physical) {
+                        true => number(int, true),
+                        false => column,
+                    }
+                }
+            }
+        }
+        Operand::Computed(at) => match aggregate.computed.get(at as usize).ok_or_else(missing)? {
+            GroupValue::AddMultiple(sum) => {
+                group_held(Operand::Aggregate(sum.base), merge, catalog)?
+            }
+            // A key the group key left out: an integer, as the scan computed it.
+            GroupValue::KeyPlus { .. } | GroupValue::Constant(_) => number(int, true),
+            GroupValue::Apply(Apply { op, left, right }) => {
+                let floats = |side| {
+                    let held = group_held(side, merge, catalog)?;
+                    Ok::<_, WcolError>(PhysicalType::is_float(held.physical))
+                };
+                let physical = match op.floats(floats(*left)?, floats(*right)?) {
+                    true => float,
+                    false => int,
+                };
+                number(physical, true)
+            }
+        },
     })
 }
 

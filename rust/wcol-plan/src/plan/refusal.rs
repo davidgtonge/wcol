@@ -22,6 +22,8 @@ pub enum Refusal {
     ScanTask(ScanTaskError),
     /// The reducer cannot run the job's aggregate.
     Reducer(Unsupported),
+    /// The job turned spill off, and a reducer runs only where it may spill.
+    GroupsMayNotSpill,
     /// The finaliser cannot read the job's partials.
     Finaliser(Unsupported),
 }
@@ -39,6 +41,9 @@ pub enum Unread {
     /// An unsigned integer of its physical type's full width, whose statistics do not prove
     /// every value below the sign bit, from which WCOL's signed integers would read it wrong.
     Unsigned { bits: u8 },
+    /// Of a table in memory, of a type that WCOL has none for.
+    #[cfg(feature = "native")]
+    Held { ty: String },
 }
 
 impl core::fmt::Display for Refusal {
@@ -58,12 +63,16 @@ impl core::fmt::Display for Refusal {
                      every value below 2^{}",
                     bits - 1
                 ),
+                #[cfg(feature = "native")]
+                Unread::Held { ty } => {
+                    write!(f, "column {name} is {ty}, which WCOL does not read")
+                }
             },
             Self::ScanTask(why) => write!(f, "{why}"),
-            Self::Reducer(why) => write!(f, "the reducer cannot run its aggregate ({why:?})"),
-            Self::Finaliser(why) => {
-                write!(f, "the finaliser cannot read its partials ({why:?})")
-            }
+            Self::GroupsMayNotSpill => f.write_str(
+                "groupSpill is false, and WCOL groups on reducers only where they may spill",
+            ),
+            Self::Reducer(why) | Self::Finaliser(why) => write!(f, "{why}"),
         }
     }
 }
@@ -122,7 +131,7 @@ impl From<sql_parser::PlanError> for WcolError {
     }
 }
 
-/// Footers that disagree, or a table the request does not give, are the request's; the
+/// Footers that disagree are the request's; the
 /// planner's own settings and checks are its bugs, as a logical plan that does not hold
 /// together is: only the SQL planner builds one. A sort whose boundaries the footers do not
 /// give WCOL is a valid query: WCOL refuses it.
@@ -132,15 +141,12 @@ impl From<physical_plan::PlaceError> for WcolError {
         let class = match error {
             // Chunks that overlap past the fetch limit: WCOL cannot fetch them, however often.
             E::Unsupported(_) | E::OverlappingChunks | E::RangeSort(_) => ErrorClass::Refused,
-            E::UnknownTable(_)
-            | E::DuplicateTable(_)
-            | E::DuplicateObject(_)
+            E::DuplicateObject(_)
             | E::MissingColumn { .. }
             | E::DuplicateColumn { .. }
             | E::InconsistentRows { .. }
             | E::Overflow => ErrorClass::BadInput,
             E::EmptyNodes
-            | E::DuplicateNode
             | E::BadConfig(_)
             | E::Invariant(_)
             | E::Aggregates(_)
@@ -159,7 +165,7 @@ mod tests {
     fn a_valid_request_wcol_cannot_plan_is_refused_and_an_invalid_one_is_bad_input() {
         let refused = PlaceError::RangeSort("sort-key sample is empty".into());
         assert_eq!(WcolError::from(refused).class(), ErrorClass::Refused);
-        let invalid = PlaceError::UnknownTable("t".into());
+        let invalid = PlaceError::DuplicateObject("t".into());
         assert_eq!(WcolError::from(invalid).class(), ErrorClass::BadInput);
         let wrong = WcolError::from(PlaceError::Invariant("empty aggregate"));
         assert_eq!(

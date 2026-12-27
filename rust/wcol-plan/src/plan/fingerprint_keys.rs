@@ -27,7 +27,7 @@
 
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::late_rows::{fits_row_ids, read_back_graph, LateQuery, LATE_MAX_ROWS};
-use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
+use crate::plan::logical::{Body, Having, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     few_valued_key, rows_read, ParquetMetadataCatalog, PhysicalPlannerConfig,
 };
@@ -36,7 +36,7 @@ use crate::plan::result::{i64_column_values, row_frames};
 use crate::plan::sql_parser::{break_ties_at_limit, NumberKind, OutputItem, OutputSource};
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{OwnedColumn, OwnedWcolBatch};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
@@ -113,7 +113,7 @@ pub(crate) fn top_counts(logical: &WcolLogicalPlan) -> Option<(u64, u64, u32)> {
         return None;
     };
     let ranked = few && most_first && logical.sort.iter().all(by_counts);
-    (ranked && counts && agg.having.is_none() && agg.keep.is_none()).then_some((skip, fetch, key))
+    (ranked && counts && agg.having == Having::Every).then_some((skip, fetch, key))
 }
 
 /// `planned` over a table of `catalog`'s columns and `metadata` as a fingerprint query, or
@@ -285,18 +285,19 @@ impl FingerprintQuery {
             Carried::Aggregate(index) => of_aggregate(index),
             Carried::Constant(_) => of_aggregate(aggregates) + at as u32,
         };
-        let mut beside = OwnedWcolBatch::empty();
+        let mut columns = Vec::new();
         let present = || vec![1; ids.len()];
         for (index, of) in (0..).zip(counts) {
-            beside.push_i64_column(of_aggregate(index), of, present());
+            columns.push(OwnedColumn::i64(of_aggregate(index), of, present()));
         }
         for (at, carried) in self.carried.iter().enumerate() {
             if let Carried::Constant(value) = *carried {
-                beside.push_i64_column(column(at, carried), vec![value; ids.len()], present());
+                let values = vec![value; ids.len()];
+                columns.push(OwnedColumn::i64(column(at, carried), values, present()));
             }
         }
-        beside.push_i64_column(self.row_id, ids.clone(), present());
-        beside.set_row_count(ids.len())?;
+        columns.push(OwnedColumn::i64(self.row_id, ids.clone(), present()));
+        let beside = OwnedWcolBatch::of_columns(columns)?;
         let beside = match ids.len() {
             0 => Vec::new(),
             _ => row_frames(beside)?,
@@ -340,7 +341,7 @@ pub(crate) fn has_row_ids(table: &Table<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::physical_plan::{ChunkMeta, LeafStats, ParquetObject, TableMeta};
+    use crate::plan::physical_plan::{ChunkMeta, LeafStats, ParquetObject};
     use crate::plan::query_dispatch::row_id_catalog_column;
     use crate::plan::sql_parser::{parse_query, plan_query, Column, Numbers};
     use wcol_data::catalog::PhysicalType;
@@ -363,14 +364,16 @@ mod tests {
         dictionary: Option<u64>,
         fewest_rows: u64,
     ) -> Option<FingerprintQuery> {
-        planned_reading(sql, dictionary, fewest_rows).unwrap()
+        planned_reading(sql, dictionary, fewest_rows, 40).unwrap()
     }
 
-    /// [`query_reading`], or why `sql` cannot be planned over the table.
+    /// [`query_reading`], or why `sql` cannot be planned over the table, whose footer gives `URL`
+    /// `last_rows` rows of its last row group's 40.
     fn planned_reading(
         sql: &str,
         dictionary: Option<u64>,
         fewest_rows: u64,
+        last_rows: u64,
     ) -> WcolResult<Option<FingerprintQuery>> {
         let columns = [
             ("ClientIP", ColumnKind::Number, PhysicalType::Int32),
@@ -406,23 +409,20 @@ mod tests {
             dictionary_bytes: None,
             int_range,
         };
-        let row_groups = [(0, 60, (1, 5)), (1, 40, (10, 20))];
+        let row_groups = [(0, [60, 60], (1, 5)), (1, [40, last_rows], (10, 20))];
         let chunks = row_groups.iter().flat_map(|&(row_group, rows, ips)| {
             [
-                chunk(row_group, rows, 0, Some(ips)),
-                chunk(row_group, rows, 1, None),
+                chunk(row_group, rows[0], 0, Some(ips)),
+                chunk(row_group, rows[1], 1, None),
             ]
         });
-        let hits = TableMeta {
-            table: "hits".to_string(),
-            objects: vec![ParquetObject {
-                object_id: "hits.parquet".to_string(),
-                chunks: chunks.collect(),
-                deleted: Vec::new(),
-            }],
+        let hits = ParquetObject {
+            object_id: "hits.parquet".to_string(),
+            chunks: chunks.collect(),
+            deleted: Vec::new(),
         };
         let metadata = ParquetMetadataCatalog {
-            tables: vec![hits],
+            objects: vec![hits],
             leaves: (columns.iter())
                 .zip([None, dictionary])
                 .map(|(column, dictionary_bytes)| LeafStats {
@@ -440,11 +440,14 @@ mod tests {
     /// not taken for a query that is no fingerprint query.
     #[test]
     fn a_table_that_cannot_be_read_fails_the_query() {
-        let sql = "SELECT URL, COUNT(*) AS c FROM other GROUP BY URL ORDER BY c DESC LIMIT 10";
-        let error = planned_reading(sql, None, 0).map(|_| ()).unwrap_err();
+        let sql = "SELECT URL, COUNT(*) AS c FROM hits WHERE ClientIP > 0 GROUP BY URL ORDER BY c DESC LIMIT 10";
+        let error = planned_reading(sql, None, 0, 39).map(|_| ()).unwrap_err();
         assert_eq!(
             (error.class(), error.as_str()),
-            (ErrorClass::BadInput, "unknown table other")
+            (
+                ErrorClass::BadInput,
+                "row group 1 in hits.parquet has conflicting row counts"
+            )
         );
     }
 

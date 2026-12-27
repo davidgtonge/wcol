@@ -1,7 +1,7 @@
 //! What a lent batch is built from besides the scanner's: dictionary copies and row ids.
 
 use wcol_data::error::WcolResult;
-use wcol_data::{DictRef, DictionaryValues, IntValues, WcolBatch, WcolColumn};
+use wcol_data::{DictEntries, DictRef, IntValues, WcolBatch, WcolColumn};
 use wcol_parquet::Batch;
 
 use crate::kernels::compute;
@@ -15,7 +15,7 @@ pub(super) struct Lending {
     pub(super) row_groups: Vec<RowGroupAt>,
     /// The copies of `row_group`'s dictionaries, by footer column, when the scan copies them
     /// ([`Dictionaries::Copied`]).
-    pub(super) copies: Option<Vec<Option<DictionaryValues>>>,
+    pub(super) copies: Option<Vec<Option<DictEntries>>>,
     /// Bytes this scan has copied out of dictionaries.
     pub(super) dict_copied: u64,
     /// Of those, the bytes of `row_group`'s, and the most any row group's took.
@@ -58,15 +58,14 @@ pub(super) fn begin(batch: &Batch<'_>, lending: &mut Lending) -> WcolResult<()> 
         *rows_lent = 0;
         *dict_held = 0;
     }
-    let scope = batch.row_group as u32;
     for (k, copy) in copies.iter_mut().flatten().enumerate() {
         if copy.is_some() || !lent_slot(roles, k) {
             continue;
         }
-        if let WcolColumn::DictId { dictionary, .. } = batch.column(k, columns[k], scope) {
+        if let WcolColumn::DictId { dictionary, .. } = batch.column(k, columns[k]) {
             // The scanner clears its row-group arena between steps; kept rows outlive them.
             let kept = dictionary.keep();
-            let copied = kept.entries.byte_len() as u64;
+            let copied = kept.byte_len() as u64;
             *dict_copied += copied;
             *dict_held += copied;
             *dict_held_peak = (*dict_held_peak).max(*dict_held);
@@ -107,15 +106,12 @@ pub(super) fn lend<'s, 'v>(
         roles,
         ..
     } = lending;
-    // Its place in the scan's footer: files number their row groups alike, and a scope names one
-    // row group's dictionaries.
-    let scope = batch.row_group as u32;
     views.reserve_exact(columns.len() + usize::from(row_ids.is_some()));
     for (k, &id) in columns.iter().enumerate() {
         if !lent_slot(roles, k) {
             continue;
         }
-        let view = batch.column(k, id, scope);
+        let view = batch.column(k, id);
         let copy = copies.as_ref().and_then(|copies| copies[k].as_ref());
         views.push(match (view, copy) {
             (
@@ -142,7 +138,9 @@ pub(super) fn lend<'s, 'v>(
     let views: &'v [WcolColumn<'s>] = views;
     WcolBatch {
         row_count: batch.rows,
-        dict_scope: scope,
+        // Its place in the scan's footer: files number their row groups alike, and a scope names
+        // one row group's dictionaries.
+        dict_scope: batch.row_group as u32,
         columns: views,
     }
 }

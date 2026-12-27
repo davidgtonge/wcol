@@ -15,7 +15,10 @@
 //! mimalloc is the native binaries' allocator: `wcol` declares it, and
 //! the counting allocator wraps it, so the bench and the speed gate measure what they run.
 
-#![allow(unsafe_code, reason = "a global allocator")]
+#![cfg_attr(
+    any(feature = "native", feature = "alloc-track-native"),
+    expect(unsafe_code, reason = "a global allocator")
+)]
 
 #[cfg(not(feature = "alloc-track-native"))]
 mod tracking {
@@ -144,7 +147,7 @@ mod tracking {
 
     struct Track;
 
-    #[allow(
+    #[expect(
         clippy::undocumented_unsafe_blocks,
         reason = "each call hands the caller's own arguments to `MiMalloc`; the counters only observe it"
     )]

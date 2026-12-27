@@ -3,26 +3,26 @@
 use wcol_data::catalog::TimeUnit;
 
 use super::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, TextMap, Ticks, Type,
-    Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, MathFn, TextMap,
+    Ticks, Type, Value,
 };
-use crate::program::codec::LogicalWireError;
 use crate::program::codec::{
     decode_cmp, decode_predicate, encode_cmp, encode_predicate, push_str, push_u64, push_var,
-    push_var_signed, read_str, read_u64, read_u8, read_var_list, read_var_signed, read_var_u32,
+    push_var_signed,
 };
+use crate::program::cursor::Cursor;
+use crate::program::error::{unknown, Malformed};
 
 const ROW_ID: u8 = 0;
 const CONSTANT: u8 = 1;
 const ARITH: u8 = 2;
-const TRUNC_MINUTE: u8 = 3;
 const MINUTE_OF_HOUR: u8 = 4;
 const BYTE_LENGTH: u8 = 5;
 const CASE: u8 = 6;
 const MAP_TEXT: u8 = 7;
 const CHAR_LENGTH: u8 = 8;
 const CAST: u8 = 9;
-const FLOOR: u8 = 10;
+// 10 was FLOOR's own, and stays unused: programs written with it may remain.
 const COMPARE: u8 = 11;
 const CONCAT: u8 = 12;
 const ROUND: u8 = 13;
@@ -30,20 +30,31 @@ const DATE_PART: u8 = 14;
 const DATE_TRUNC: u8 = 15;
 const FINGERPRINT: u8 = 16;
 const FINGERPRINT_HIGH: u8 = 17;
-const DATE_SUB: u8 = 18;
+const ADD_INTERVAL: u8 = 18;
+const STRFTIME: u8 = 19;
+const MATH: u8 = 20;
+const DATE_SUB: u8 = 21;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
 const FLOAT: u8 = 2;
 
-const ARITH_OPS: [ArithOp; 5] = [
+const ARITH_OPS: [ArithOp; 6] = [
     ArithOp::Add,
     ArithOp::Sub,
     ArithOp::Mul,
     ArithOp::Div,
     ArithOp::Rem,
+    ArithOp::Pow,
 ];
-const CASTS: [CastTo; 7] = [
+const MATH_FNS: [MathFn; 5] = [
+    MathFn::Floor,
+    MathFn::Sqrt,
+    MathFn::Ln,
+    MathFn::Log10,
+    MathFn::Exp,
+];
+const CASTS: [CastTo; 10] = [
     CastTo::Int32,
     CastTo::Int64,
     CastTo::Float,
@@ -51,6 +62,9 @@ const CASTS: [CastTo; 7] = [
     CastTo::Date(TimeUnit::Millis),
     CastTo::Date(TimeUnit::Micros),
     CastTo::Date(TimeUnit::Nanos),
+    CastTo::TryInt32,
+    CastTo::TryInt64,
+    CastTo::TryFloat,
 ];
 const FIELDS: [DateField; 12] = [
     DateField::Year,
@@ -77,6 +91,13 @@ const TICKS: [Ticks; 5] = [
     Ticks::Of(TimeUnit::Nanos),
 ];
 
+const UNITS: [TimeUnit; 4] = [
+    TimeUnit::Seconds,
+    TimeUnit::Millis,
+    TimeUnit::Micros,
+    TimeUnit::Nanos,
+];
+
 const REGEXP_REPLACE: u8 = 0;
 const LOWER: u8 = 1;
 const UPPER: u8 = 2;
@@ -84,13 +105,14 @@ const TRIM: u8 = 3;
 const REPLACE: u8 = 4;
 const SUBSTRING: u8 = 5;
 const AFFIX: u8 = 6;
+const SPLIT_PART: u8 = 9;
 
-fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
-    match read_u8(cur)? {
+fn read_type(cur: &mut Cursor<'_>) -> Result<Type, Malformed> {
+    match cur.u8()? {
         INT => Ok(Type::Int),
         TEXT => Ok(Type::Text),
         FLOAT => Ok(Type::Float),
-        _ => Err(LogicalWireError::UnknownTag),
+        tag => unknown("type of value", tag),
     }
 }
 
@@ -100,12 +122,6 @@ fn push_type(out: &mut Vec<u8>, ty: Type) {
         Type::Text => TEXT,
         Type::Float => FLOAT,
     });
-}
-
-/// The member of `all` at the place the next byte gives: its discriminant, in order.
-fn read_tag<T: Copy>(cur: &mut &[u8], all: &[T]) -> Result<T, LogicalWireError> {
-    let at = read_u8(cur)? as usize;
-    all.get(at).copied().ok_or(LogicalWireError::UnknownTag)
 }
 
 /// The place of `value` in `all`, which has each value of its type.
@@ -120,14 +136,6 @@ fn push_option(out: &mut Vec<u8>, value: Option<u32>) {
             out.push(1);
             push_var(out, u64::from(value));
         }
-    }
-}
-
-fn read_option(cur: &mut &[u8]) -> Result<Option<u32>, LogicalWireError> {
-    match read_u8(cur)? {
-        0 => Ok(None),
-        1 => Ok(Some(read_var_u32(cur)?)),
-        _ => Err(LogicalWireError::UnknownTag),
     }
 }
 
@@ -167,9 +175,10 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             push_var(out, u64::from(column));
             push_tag(out, &CASTS, to);
         }
-        &ColumnExpr::Floor { column } => {
-            out.push(FLOOR);
+        &ColumnExpr::Math { column, f } => {
+            out.push(MATH);
             push_var(out, u64::from(column));
+            out.push(f as u8);
         }
         &ColumnExpr::Round { column, places } => {
             out.push(ROUND);
@@ -181,10 +190,6 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             encode_cmp(op, out);
             push_var(out, u64::from(left));
             push_var(out, u64::from(right));
-        }
-        &ColumnExpr::TruncMinute { seconds } => {
-            out.push(TRUNC_MINUTE);
-            push_var(out, u64::from(seconds));
         }
         &ColumnExpr::MinuteOfHour { seconds } => {
             out.push(MINUTE_OF_HOUR);
@@ -219,6 +224,30 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             for ticks in ticks {
                 push_tag(out, &TICKS, ticks);
             }
+        }
+        &ColumnExpr::AddInterval {
+            column,
+            ticks,
+            unit,
+            months,
+            add,
+        } => {
+            out.push(ADD_INTERVAL);
+            push_var(out, u64::from(column));
+            push_tag(out, &TICKS, ticks);
+            push_tag(out, &UNITS, unit);
+            push_var_signed(out, i64::from(months));
+            push_var_signed(out, add);
+        }
+        ColumnExpr::Strftime {
+            column,
+            ticks,
+            format,
+        } => {
+            out.push(STRFTIME);
+            push_var(out, u64::from(*column));
+            push_tag(out, &TICKS, *ticks);
+            push_str(out, format);
         }
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
@@ -267,6 +296,11 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                     push_var(out, u64::from(start));
                     push_option(out, length);
                 }
+                TextMap::SplitPart { separator, part } => {
+                    out.push(SPLIT_PART);
+                    push_str(out, separator);
+                    push_var_signed(out, *part);
+                }
                 TextMap::Affix { before, after } => {
                     out.push(AFFIX);
                     push_str(out, before);
@@ -301,48 +335,46 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
     }
 }
 
-pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
-    let id = read_var_u32(cur)?;
-    let expr = match read_u8(cur)? {
+pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
+    let id = cur.var_u32()?;
+    let expr = match cur.u8()? {
         ROW_ID => ColumnExpr::RowId,
         CONSTANT => ColumnExpr::Constant(match read_type(cur)? {
-            Type::Int => Value::Int(read_var_signed(cur)?),
-            Type::Text => Value::Text(read_str(cur)?),
-            Type::Float => Value::Float(read_u64(cur)?),
+            Type::Int => Value::Int(cur.var_signed()?),
+            Type::Text => Value::Text(cur.text()?),
+            Type::Float => Value::Float(cur.u64()?),
         }),
         ARITH => ColumnExpr::Arith {
-            op: read_tag(cur, &ARITH_OPS)?,
-            left: read_var_u32(cur)?,
-            right: read_var_u32(cur)?,
+            op: cur.tag(&ARITH_OPS, "arithmetic operation")?,
+            left: cur.var_u32()?,
+            right: cur.var_u32()?,
             of: read_type(cur)?,
         },
         CAST => ColumnExpr::Cast {
-            column: read_var_u32(cur)?,
-            to: read_tag(cur, &CASTS)?,
+            column: cur.var_u32()?,
+            to: cur.tag(&CASTS, "cast")?,
         },
-        FLOOR => ColumnExpr::Floor {
-            column: read_var_u32(cur)?,
+        MATH => ColumnExpr::Math {
+            column: cur.var_u32()?,
+            f: cur.tag(&MATH_FNS, "math function")?,
         },
         ROUND => ColumnExpr::Round {
-            column: read_var_u32(cur)?,
-            places: read_var_u32(cur)? as i32,
+            column: cur.var_u32()?,
+            places: cur.var_u32()? as i32,
         },
         COMPARE => ColumnExpr::Compare {
             op: decode_cmp(cur)?,
-            left: read_var_u32(cur)?,
-            right: read_var_u32(cur)?,
-        },
-        TRUNC_MINUTE => ColumnExpr::TruncMinute {
-            seconds: read_var_u32(cur)?,
+            left: cur.var_u32()?,
+            right: cur.var_u32()?,
         },
         MINUTE_OF_HOUR => ColumnExpr::MinuteOfHour {
-            seconds: read_var_u32(cur)?,
+            seconds: cur.var_u32()?,
         },
         tag @ (DATE_PART | DATE_TRUNC) => {
             let (column, field, ticks) = (
-                read_var_u32(cur)?,
-                read_tag(cur, &FIELDS)?,
-                read_tag(cur, &TICKS)?,
+                cur.var_u32()?,
+                cur.tag(&FIELDS, "field of a date")?,
+                cur.tag(&TICKS, "unit of a date column")?,
             );
             match tag {
                 DATE_PART => ColumnExpr::DatePart {
@@ -358,70 +390,90 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
             }
         }
         DATE_SUB => ColumnExpr::DateSub {
-            field: read_tag(cur, &FIELDS)?,
-            from: read_var_u32(cur)?,
-            to: read_var_u32(cur)?,
-            ticks: [read_tag(cur, &TICKS)?, read_tag(cur, &TICKS)?],
+            field: cur.tag(&FIELDS, "field of a date")?,
+            from: cur.var_u32()?,
+            to: cur.var_u32()?,
+            ticks: [
+                cur.tag(&TICKS, "unit of a date column")?,
+                cur.tag(&TICKS, "unit of a date column")?,
+            ],
+        },
+        ADD_INTERVAL => ColumnExpr::AddInterval {
+            column: cur.var_u32()?,
+            ticks: cur.tag(&TICKS, "unit of a date column")?,
+            unit: cur.tag(&UNITS, "unit of an interval")?,
+            months: i32::try_from(cur.var_signed()?)
+                .map_err(|_| Malformed::Invalid("an interval's months past 32 bits"))?,
+            add: cur.var_signed()?,
+        },
+        STRFTIME => ColumnExpr::Strftime {
+            column: cur.var_u32()?,
+            ticks: cur.tag(&TICKS, "unit of a date column")?,
+            format: cur.text()?,
         },
         BYTE_LENGTH => ColumnExpr::ByteLength {
-            text: read_var_u32(cur)?,
+            text: cur.var_u32()?,
         },
         CHAR_LENGTH => ColumnExpr::CharLength {
-            text: read_var_u32(cur)?,
+            text: cur.var_u32()?,
         },
         FINGERPRINT => ColumnExpr::Fingerprint {
-            text: read_var_u32(cur)?,
+            text: cur.var_u32()?,
         },
         FINGERPRINT_HIGH => ColumnExpr::FingerprintHigh {
-            low: read_var_u32(cur)?,
+            low: cur.var_u32()?,
         },
         MAP_TEXT => ColumnExpr::MapText {
-            text: read_var_u32(cur)?,
-            map: match read_u8(cur)? {
+            text: cur.var_u32()?,
+            map: match cur.u8()? {
                 REGEXP_REPLACE => TextMap::RegexpReplace {
-                    matches: read_tag(cur, &MATCHES)?,
-                    pattern: read_str(cur)?,
-                    replacement: read_str(cur)?,
+                    matches: cur.tag(&MATCHES, "choice of matches")?,
+                    pattern: cur.text()?,
+                    replacement: cur.text()?,
                 },
                 LOWER => TextMap::Lower,
                 UPPER => TextMap::Upper,
                 TRIM => TextMap::Trim {
-                    ends: read_tag(cur, &ENDS)?,
-                    of: read_str(cur)?,
+                    ends: cur.tag(&ENDS, "choice of ends")?,
+                    of: cur.text()?,
                 },
                 REPLACE => TextMap::Replace {
-                    from: read_str(cur)?,
-                    to: read_str(cur)?,
+                    from: cur.text()?,
+                    to: cur.text()?,
                 },
                 SUBSTRING => TextMap::Substring {
-                    start: read_var_u32(cur)?,
-                    length: read_option(cur)?,
+                    start: cur.var_u32()?,
+                    length: cur.option("option's flag", Cursor::var_u32)?,
+                },
+                SPLIT_PART => TextMap::SplitPart {
+                    separator: cur.text()?,
+                    part: cur.var_signed()?,
                 },
                 AFFIX => TextMap::Affix {
-                    before: read_str(cur)?,
-                    after: read_str(cur)?,
+                    before: cur.text()?,
+                    after: cur.text()?,
                 },
-                _ => return Err(LogicalWireError::UnknownTag),
+                tag => return unknown("function of text", tag),
             },
         },
         CONCAT => ColumnExpr::Concat {
-            parts: read_var_list(cur, read_var_u32)?,
+            parts: cur.var_list(Cursor::var_u32)?,
         },
         CASE => {
             let of = read_type(cur)?;
-            let branch = |cur: &mut &[u8]| {
+            let branch = |cur: &mut Cursor<'_>| {
                 Ok(Branch {
-                    when: read_var_list(cur, decode_predicate)?,
-                    then: read_var_u32(cur)?,
+                    when: cur.var_list(decode_predicate)?,
+                    then: cur.var_u32()?,
                 })
             };
             ColumnExpr::Case {
-                branches: read_var_list(cur, branch)?,
-                otherwise: read_option(cur)?,
+                branches: cur.var_list(branch)?,
+                otherwise: cur.option("option's flag", Cursor::var_u32)?,
                 of,
             }
         }
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("computed column", tag),
     };
     Ok(Computed { id, expr })
 }

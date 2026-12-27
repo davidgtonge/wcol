@@ -7,11 +7,12 @@
 
 use crate::program::codec::{
     decode_sort_key, decode_window, encode_sort_key, encode_window, push_str, push_u32, push_u64,
-    read_list, read_str, read_u32, read_u64, read_u8, LogicalWireError,
 };
+use crate::program::cursor::Cursor;
+use crate::program::error::{unknown, Malformed};
 #[cfg(feature = "coordinator")]
 use crate::program::result_columns::{push_result_columns, read_result_columns, ResultColumn};
-use crate::program::stream_program::{encode_logical, read_logical};
+use crate::program::stream_program::{decode_logical, encode_logical};
 use crate::program::types::{SortKey, Window};
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_parquet::codec::Codec;
@@ -79,12 +80,12 @@ pub(crate) fn push_export_format(out: &mut Vec<u8>, format: ExportFormat) {
     push_u32(out, format.codec.code() as u32);
 }
 
-pub(crate) fn read_export_format(bytes: &mut &[u8]) -> Result<ExportFormat, LogicalWireError> {
+pub(crate) fn read_export_format(cur: &mut Cursor<'_>) -> Result<ExportFormat, Malformed> {
     Ok(ExportFormat {
-        row_group_rows: read_u32(bytes)?,
-        row_group_bytes: read_u32(bytes)?,
-        held_bytes: read_u32(bytes)?,
-        codec: Codec::from_code(read_i32(bytes)?).ok_or(LogicalWireError::UnknownTag)?,
+        row_group_rows: cur.u32()?,
+        row_group_bytes: cur.u32()?,
+        held_bytes: cur.u32()?,
+        codec: Codec::from_code(cur.i32()?).ok_or(Malformed::Invalid("codec is unknown"))?,
     })
 }
 
@@ -106,22 +107,16 @@ pub(crate) fn push_export_columns(out: &mut Vec<u8>, columns: &[ExportColumn]) {
     }
 }
 
-pub(crate) fn read_export_columns(
-    bytes: &mut &[u8],
-) -> Result<Vec<ExportColumn>, LogicalWireError> {
-    read_list(bytes, |bytes| {
+pub(crate) fn read_export_columns(cur: &mut Cursor<'_>) -> Result<Vec<ExportColumn>, Malformed> {
+    cur.list(|cur| {
         Ok(ExportColumn {
-            name: read_str(bytes)?,
-            optional: read_u8(bytes)? != 0,
-            physical: PhysicalType::from_code(read_i32(bytes)?)
-                .ok_or(LogicalWireError::UnknownTag)?,
-            type_length: read_i32(bytes)?,
-            logical: read_logical(bytes)?,
-            field_id: match read_u8(bytes)? {
-                0 => None,
-                1 => Some(read_i32(bytes)?),
-                _ => return Err(LogicalWireError::UnknownTag),
-            },
+            name: cur.text()?,
+            optional: cur.u8()? != 0,
+            physical: PhysicalType::from_code(cur.i32()?)
+                .ok_or(Malformed::Invalid("column physical type is invalid"))?,
+            type_length: cur.i32()?,
+            logical: decode_logical(cur)?,
+            field_id: cur.option("field id's flag", Cursor::i32)?,
         })
     })
 }
@@ -245,55 +240,44 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
     out
 }
 
-pub fn decode_coordinator_steps(
-    mut bytes: &[u8],
-) -> Result<Vec<CoordinatorStep>, LogicalWireError> {
-    let version = *bytes.first().ok_or(LogicalWireError::UnexpectedEnd)?;
-    bytes = &bytes[1..];
-    if version != COORDINATOR_WIRE_VERSION {
-        return Err(LogicalWireError::UnknownTag);
-    }
-    let steps = read_list(&mut bytes, decode_coordinator_step)?;
-    if !bytes.is_empty() {
-        return Err(LogicalWireError::UnknownTag);
-    }
+pub fn decode_coordinator_steps(bytes: &[u8]) -> Result<Vec<CoordinatorStep>, Malformed> {
+    let mut cur = Cursor::new(bytes);
+    cur.version(COORDINATOR_WIRE_VERSION)?;
+    let steps = cur.list(decode_coordinator_step)?;
+    cur.end()?;
     Ok(steps)
 }
 
-fn read_i32(bytes: &mut &[u8]) -> Result<i32, LogicalWireError> {
-    Ok(read_u32(bytes)? as i32)
-}
-
-fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, LogicalWireError> {
-    Ok(match read_u8(bytes)? {
-        1 => CoordinatorStep::Project(read_list(bytes, read_u32)?),
-        2 => CoordinatorStep::Sort(read_list(bytes, decode_sort_key)?),
+fn decode_coordinator_step(cur: &mut Cursor<'_>) -> Result<CoordinatorStep, Malformed> {
+    Ok(match cur.u8()? {
+        1 => CoordinatorStep::Project(cur.list(Cursor::u32)?),
+        2 => CoordinatorStep::Sort(cur.list(decode_sort_key)?),
         3 => {
-            let skip = read_u64(bytes)?;
-            let fetch = match read_u8(bytes)? {
+            let skip = cur.u64()?;
+            let fetch = match cur.u8()? {
                 0 => None,
-                _ => Some(read_u64(bytes)?),
+                _ => Some(cur.u64()?),
             };
             CoordinatorStep::Limit { skip, fetch }
         }
         4 => CoordinatorStep::Parquet {
-            format: read_export_format(bytes)?,
-            columns: read_export_columns(bytes)?,
+            format: read_export_format(cur)?,
+            columns: read_export_columns(cur)?,
         },
         5 => CoordinatorStep::RowsById {
-            row_id: read_u32(bytes)?,
-            ids: read_list(bytes, |bytes| Ok(read_u64(bytes)? as i64))?,
-            beside: read_list(bytes, read_u8)?,
+            row_id: cur.u32()?,
+            ids: cur.list(Cursor::i64)?,
+            beside: cur.list(Cursor::u8)?,
         },
-        7 => CoordinatorStep::Keep(read_u32(bytes)?),
-        8 => CoordinatorStep::Window(read_list(bytes, decode_window)?),
-        9 => CoordinatorStep::IntegerSums(read_list(bytes, read_u32)?),
+        7 => CoordinatorStep::Keep(cur.u32()?),
+        8 => CoordinatorStep::Window(cur.list(decode_window)?),
+        9 => CoordinatorStep::IntegerSums(cur.list(Cursor::u32)?),
         #[cfg(feature = "coordinator")]
         6 => CoordinatorStep::Json {
-            columns: read_result_columns(bytes)?,
-            row_cap: read_u32(bytes)?,
+            columns: read_result_columns(cur)?,
+            row_cap: cur.u32()?,
         },
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("finaliser step", tag),
     })
 }
 
@@ -305,10 +289,7 @@ mod tests {
     fn a_step_count_beyond_the_input_is_rejected_before_allocating() {
         let mut steps = vec![COORDINATOR_WIRE_VERSION];
         steps.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(
-            decode_coordinator_steps(&steps),
-            Err(LogicalWireError::UnexpectedEnd)
-        );
+        assert_eq!(decode_coordinator_steps(&steps), Err(Malformed::CutShort));
     }
 
     /// A column's logical type cut short is the program's end, and a flag that is neither of
@@ -331,13 +312,13 @@ mod tests {
         // The last bytes are the type's flag and the field id's absence.
         let flag = wire.len() - 2;
         assert_eq!(
-            read_export_columns(&mut &wire[..flag]),
-            Err(LogicalWireError::UnexpectedEnd)
+            read_export_columns(&mut Cursor::new(&wire[..flag])),
+            Err(Malformed::CutShort)
         );
         wire[flag] = 2;
         assert_eq!(
-            read_export_columns(&mut &wire[..]),
-            Err(LogicalWireError::Invalid("logical type flag is invalid"))
+            read_export_columns(&mut Cursor::new(&wire)),
+            unknown("logical type's flag", 2)
         );
     }
 
@@ -397,6 +378,14 @@ mod tests {
                         start: None,
                         end: Some(0),
                     },
+                },
+            ),
+            window(11, WindowFunction::PercentRank),
+            window(12, WindowFunction::CumeDist),
+            window(
+                13,
+                WindowFunction::Ntile {
+                    buckets: std::num::NonZeroU64::MAX,
                 },
             ),
         ])];

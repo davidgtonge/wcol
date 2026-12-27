@@ -6,7 +6,7 @@ fn reads_what_finds_the_same_as_it_is() {
         "",
         "google",
         r"^https?://(?:www\.)?([^/]+)/.*",
-        r"(?i)utm_source=([\w.-]+)|\d{4}-\d{2}",
+        r"(?i)utm_source=([a-z.-]+)|[0-9]{4}-[0-9]{2}",
         r"a+?b*?(c|d){2,3}\/\x41\t",
         "яндекс[а-я]+",
     ] {
@@ -19,19 +19,13 @@ fn reads_what_finds_the_same_as_it_is() {
 }
 
 #[test]
-fn a_space_is_a_vertical_tab_too_and_an_end_before_a_line_break() {
-    for (pattern, text, finds) in [
-        (r"\s+", r"[\t-\r ]+", r"[\t-\r ]+"),
-        (r"[\s,]\S", r"[[\t-\r ],][^\t-\r ]", r"[[\t-\r ],][^\t-\r ]"),
-        (r"^a$", r"^a$", r"^a(?:\n?\z)"),
-        (
-            r"(?i)a$|(b|\s$)",
-            r"(?i)a$|(b|[\t-\r ]$)",
-            r"(?i)a(?:\n?\z)|(b|[\t-\r ](?:\n?\z))",
-        ),
+fn an_end_is_before_a_line_break_too() {
+    for (pattern, finds) in [
+        (r"^a$", r"^a(?:\n?\z)"),
+        (r"(?i)a$|(b|c$)", r"(?i)a(?:\n?\z)|(b|c(?:\n?\z))"),
     ] {
         let read = Pattern::read(pattern).unwrap();
-        assert_eq!((read.text.as_str(), read.finds.as_str()), (text, finds));
+        assert_eq!((read.text.as_str(), read.finds.as_str()), (pattern, finds));
     }
 }
 
@@ -62,7 +56,10 @@ fn refuses_what_may_find_another() {
         "(?s)a",
         "(?i:a)",
         "(?i)[^a]",
-        r"(?i)\W",
+        // Of letters, digits and spaces past ASCII too.
+        r"\w+",
+        r"\D",
+        r"[\s,]",
         "(?P<n>a)",
         "(?<n>a)",
         // Parsed by neither engine here.

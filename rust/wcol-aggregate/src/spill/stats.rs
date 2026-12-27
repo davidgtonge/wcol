@@ -2,8 +2,8 @@
 
 use crate::table::Part;
 
-/// What a reducer's spill moved, counted as each write and read is issued: a failed one fails
-/// the job, so nothing counted is undone.
+/// What a reducer's spills moved: a run is counted once it is sealed, and a read as it is issued.
+/// A failed one fails the job, so nothing counted is undone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpillStats {
     /// Runs spilled from the table: the groups written to them and their bytes.
@@ -82,7 +82,7 @@ impl SpillStats {
 }
 
 impl Volume {
-    fn absorb(&mut self, other: Self) {
+    pub(super) fn absorb(&mut self, other: Self) {
         self.runs += other.runs;
         self.records += other.records;
         self.bytes += other.bytes;

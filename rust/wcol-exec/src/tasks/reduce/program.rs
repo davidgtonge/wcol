@@ -1,14 +1,18 @@
 //! The hash reducer program's wire.
 
 use crate::program::codec::{
-    decode_agg, decode_count_bound, decode_schema_inputs, encode_agg, encode_count_bound,
-    encode_schema_inputs, push_u32, push_u64, read_list,
+    decode_aggregates, decode_count_bound, decode_schema_inputs, encode_agg, encode_count_bound,
+    encode_schema_inputs, push_u32, push_u64,
 };
-use crate::program::stream_program::PlanCursor;
+use crate::program::cursor::Cursor;
+use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
 use crate::program::types::AggExpr;
 use wcol_aggregate::{CountBound, Cut};
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{WcolError, WcolResult};
+
+/// The body's first byte, which its layout's every change bumps: a host refuses a program of a
+/// planner that lays it out otherwise.
+const REDUCER_WIRE_VERSION: u8 = 1;
 
 /// The body of a hash reducer program, after its opcode, as [`decode_hash_reducer_program`]
 /// reads it: the same for both reducers.
@@ -26,6 +30,7 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         spill,
         emit_aggregates,
     } = program;
+    out.push(REDUCER_WIRE_VERSION);
     push_u32(out, *producer_count);
     encode_schema_inputs(out, catalog, group_by, aggregates);
     push_u64(out, *skip);
@@ -42,14 +47,9 @@ pub fn encode_hash_reducer_body(program: &HashReducerProgram, out: &mut Vec<u8>)
         push_u32(out, part);
     }
     encode_count_bound(out, *having);
-    match spill {
-        Some((target, partition)) => {
-            out.push(1);
-            encode_target(out, *target);
-            push_u32(out, *partition);
-        }
-        None => out.push(0),
-    }
+    let (target, partition) = *spill;
+    encode_target(out, target);
+    push_u32(out, partition);
     if let Some(aggs) = emit_aggregates {
         out.push(1);
         let mut encoded = Vec::new();
@@ -78,8 +78,9 @@ pub struct HashReducerProgram {
     pub ties: Vec<u32>,
     /// The HAVING it applies to its groups, which are whole ([`wcol_aggregate::Limit`]).
     pub having: Option<CountBound>,
-    /// The spill target and the partition, when spill is on.
-    pub spill: Option<(SpillTarget, u32)>,
+    /// How large its table grows before it spills, and the partition whose session its runs are
+    /// of. The planner refuses a job whose reducers may not spill.
+    pub spill: (SpillTarget, u32),
     /// When set, output frames are padded to this aggregate list, folded (the query's union
     /// schema), so complementary producers merge at the finaliser. Each of `aggregates` takes
     /// the next of it alike, unfolded, so a COUNT(DISTINCT c) and a COUNT(c) keep their places.
@@ -88,10 +89,15 @@ pub struct HashReducerProgram {
 }
 
 /// The body of a hash reducer program, after its opcode: the same for both reducers.
-pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashReducerProgram> {
+pub fn decode_hash_reducer_program(cur: &mut Cursor<'_>) -> Result<HashReducerProgram, WireError> {
+    read_program(cur).map_err(|why| ProgramKind::Reduce.malformed(why))
+}
+
+fn read_program(cur: &mut Cursor<'_>) -> Result<HashReducerProgram, Malformed> {
+    cur.version(REDUCER_WIRE_VERSION)?;
     let producer_count = cur.u32()?;
     if producer_count == 0 {
-        return Err(WcolError::from("hash reducer has no scan producers"));
+        return Err(Malformed::Invalid("no scan producers"));
     }
     let (catalog, group_by, aggregates) = decode_schema_inputs(cur)?;
     let skip = cur.u64()?;
@@ -100,31 +106,17 @@ pub fn decode_hash_reducer_program(cur: &mut PlanCursor<'_>) -> WcolResult<HashR
         _ => Some(cur.u64()?),
     };
     let cut = decode_cut(cur.u32()?);
-    let ties = (0..cur.u32()?)
-        .map(|_| cur.u32())
-        .collect::<WcolResult<Vec<u32>>>()?;
+    let ties = cur.list(Cursor::u32)?;
     let having = decode_count_bound(cur)?;
-    let spill = match cur.u8()? {
-        0 => None,
-        _ => Some((decode_target(cur)?, cur.u32()?)),
+    let spill = (decode_target(cur)?, cur.u32()?);
+    let emit_aggregates = match cur.exhausted() {
+        true => None,
+        false => match cur.u8()? {
+            1 => Some(decode_aggregates(cur)?),
+            tag => return unknown("flag of the aggregates sent", tag),
+        },
     };
-    let emit_aggregates = match cur.optional_u8()? {
-        None => None,
-        Some(1) => {
-            let agg_bytes = cur.u32()? as usize;
-            let mut agg_cur = cur.bytes(agg_bytes)?;
-            let aggs = read_list(&mut agg_cur, decode_agg)
-                .map_err(|err| WcolError::from(format!("emit aggregate: {err:?}")))?;
-            if !agg_cur.is_empty() {
-                return Err(WcolError::from("trailing bytes in emit aggregates"));
-            }
-            Some(aggs)
-        }
-        Some(_) => return Err(WcolError::from("unknown hash reducer emit tag")),
-    };
-    if !cur.exhausted() {
-        return Err(WcolError::from("trailing bytes after hash reducer"));
-    }
+    cur.end()?;
     Ok(HashReducerProgram {
         producer_count,
         catalog,
@@ -187,10 +179,11 @@ pub(crate) fn encode_target(out: &mut Vec<u8>, target: SpillTarget) {
     push_u64(out, bytes);
 }
 
-pub(crate) fn decode_target(cur: &mut PlanCursor<'_>) -> WcolResult<SpillTarget> {
+pub(crate) fn decode_target(cur: &mut Cursor<'_>) -> Result<SpillTarget, Malformed> {
     match (cur.u8()?, cur.u64()?) {
         (TARGET_BYTES, bytes) => Ok(SpillTarget::Bytes(bytes)),
         (TARGET_HOST_SHARE, 0) => Ok(SpillTarget::HostShare),
-        (tag, bytes) => Err(WcolError::from(format!("spill target {tag}: {bytes}"))),
+        (TARGET_HOST_SHARE, _) => Err(Malformed::Invalid("a host's share with bytes of its own")),
+        (tag, _) => unknown("spill target", tag),
     }
 }

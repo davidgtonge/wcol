@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use warehouse::{lake, name, warehouse, TOKEN};
 use wcol_data::error::ErrorClass;
+use wcol_data::stop::Until;
 use wcol_lake::{Lake, Snapshot};
 
 fn snapshot(lake: &Lake, table: &str) -> Snapshot {
     let of = name(table);
-    let location = lake.metadata_location(&of).unwrap();
+    let location = lake.metadata_location(&of, &Until::Never).unwrap();
     Snapshot {
         name: "t".into(),
         of,
@@ -26,7 +27,9 @@ fn names_the_files_a_query_may_need() {
     let lake = lake(&served, TOKEN);
     let events = snapshot(&lake, "events");
     let files = |sql: Option<&str>| {
-        let found = lake.find(&events, sql.map(Into::into)).unwrap();
+        let found = lake
+            .find(&events, sql.map(Into::into), &Until::Never)
+            .unwrap();
         found.files.len()
     };
     assert_eq!(files(None), 3);
@@ -52,6 +55,8 @@ fn a_table_moves_to_what_the_catalog_says() {
     assert_ne!(now, before);
     assert_eq!(now.location, events);
 
-    let gone = lake.metadata_location(&name("nope")).unwrap_err();
+    let gone = lake
+        .metadata_location(&name("nope"), &Until::Never)
+        .unwrap_err();
     assert_eq!(gone.class(), ErrorClass::BadInput);
 }

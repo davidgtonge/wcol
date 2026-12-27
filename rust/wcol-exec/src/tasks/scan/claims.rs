@@ -1,44 +1,39 @@
 //! The units a claiming scan asks its coordinator for: a Parquet scan's row groups, or a CSV
 //! scan's splits.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use wcol_data::error::WcolResult;
 
 use super::source::Next;
-use crate::program::types::{ClaimUnit, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
+use crate::program::types::{ticket_after, ClaimUnit, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 
 /// The units a claiming scan may be given.
 pub(super) struct Claims {
     /// Each unit's row groups, by footer index.
-    units: BTreeMap<u32, Vec<usize>>,
-    asking: Option<u32>,
+    units: HashMap<u32, Vec<usize>>,
+    pub(super) more: More,
     next_ticket: u32,
-    /// The coordinator said no unit is left.
-    ended: bool,
 }
 
 /// What may come besides the row groups at hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum More {
+    /// The scan claims nothing, or the coordinator said no unit is left.
     Nothing,
     Claimable,
-    Claiming,
+    /// The claim of this ticket is unanswered.
+    Claiming(u32),
 }
 
 pub(super) fn more(claims: Option<&Claims>) -> More {
-    match claims {
-        None => More::Nothing,
-        Some(claims) if claims.asking.is_some() => More::Claiming,
-        Some(claims) if claims.ended => More::Nothing,
-        Some(_) => More::Claimable,
-    }
+    claims.map_or(More::Nothing, |claims| claims.more)
 }
 
 impl Claims {
     /// `units` by the place in `members` of each row group or split they name.
     pub(super) fn new(units: &[ClaimUnit], members: &[u32]) -> WcolResult<Self> {
-        let index: BTreeMap<u32, usize> = members
+        let index: HashMap<u32, usize> = members
             .iter()
             .enumerate()
             .map(|(at, &member)| (member, at))
@@ -64,21 +59,16 @@ impl Claims {
             .collect::<WcolResult<_>>()?;
         Ok(Self {
             units,
-            asking: None,
+            more: More::Claimable,
             next_ticket: CLAIM_TICKETS.start,
-            ended: false,
         })
     }
 
     /// Ask the host for a unit.
     pub(super) fn ask(&mut self) -> Next<'static> {
         let ticket = self.next_ticket;
-        self.next_ticket = if ticket + 1 == CLAIM_TICKETS.end {
-            CLAIM_TICKETS.start
-        } else {
-            ticket + 1
-        };
-        self.asking = Some(ticket);
+        self.next_ticket = ticket_after(ticket, CLAIM_TICKETS);
+        self.more = More::Claiming(ticket);
         Next::Read {
             ticket,
             source: CLAIM_SOURCE,
@@ -90,17 +80,17 @@ impl Claims {
     /// The host's answer to claim `ticket`: a unit's row groups, by footer index, or none when
     /// no unit is left.
     pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<Vec<usize>> {
-        if self.asking != Some(ticket) {
+        if self.more != More::Claiming(ticket) {
             return Err(format!("unknown claim ticket {ticket}").into());
         }
-        self.asking = None;
+        self.more = More::Claimable;
         let id = u32::from_le_bytes(
             bytes
                 .try_into()
                 .map_err(|_| format!("a unit answer is 4 bytes, got {}", bytes.len()))?,
         );
         if id == NO_UNIT {
-            self.ended = true;
+            self.more = More::Nothing;
             self.units.clear();
             return Ok(Vec::new());
         }

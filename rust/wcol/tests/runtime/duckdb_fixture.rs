@@ -28,7 +28,7 @@ use jobs::{fixture_path, json_body, native_answer, plan, same_answer};
 use serde_json::{json, Value};
 use wcol_data::error::ErrorClass;
 use wcol_host::run_native::{run_native, Order, Source};
-use wcol_plan::plan::job_plan::JobPlan;
+use wcol_plan::plan::job_plan::{JobPlan, JsonGraph, Stage};
 
 /// Written by DuckDB 1.3.2, 12 rows in one row group:
 ///
@@ -474,7 +474,9 @@ fn a_value_past_its_types_width_fails_as_bad_input() {
             "does not fit in 128 bits",
         ),
     ] {
-        let Ok(JobPlan::Json { exec, .. }) = plan(&json_body(sql, ""), &[&file], 1, 1024) else {
+        let Ok(JobPlan::Json(Stage::Last, JsonGraph { exec, .. })) =
+            plan(&json_body(sql, ""), &[&file], 1, 1024)
+        else {
             panic!("{sql}: expected a json plan");
         };
         let run = run_native(

@@ -6,6 +6,7 @@
 //! bytes for ever, as nothing here goes stale: that of a file that may change says which version.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::unwrap_used)]
 
 mod blocks;
 mod kept;

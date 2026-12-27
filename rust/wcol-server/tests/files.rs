@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -16,6 +16,7 @@ use server::Reply;
 use warehouse::TOKEN;
 use wcol::query;
 use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_data::stop::Until;
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::tables::{Table, Version};
 
@@ -23,6 +24,7 @@ const LIMITS: Limits = Limits {
     workers: 2,
     memory: 1 << 30,
     row_cap: 0,
+    answer: u64::MAX,
     ahead: 32 << 20,
     time: None,
 };
@@ -45,8 +47,8 @@ fn files(name: &str, files: &[&Path]) -> Table {
 }
 
 fn rows(engine: &Engine, tables: &[Version], sql: &str) -> WcolResult<Value> {
-    let planned = engine.plan(tables, sql.into(), LIMITS)?;
-    let answer = planned.run(LIMITS.workers, &AtomicBool::new(false))?;
+    let planned = engine.plan(tables, sql.into(), LIMITS, &Until::Never)?;
+    let answer = planned.run(LIMITS.workers)??;
     let answer: Value = serde_json::from_str(&answer.json).unwrap();
     Ok(answer["rows"].clone())
 }
@@ -59,7 +61,7 @@ fn files_need_no_lake_and_join_the_tables_of_one() {
     let names = files("names", &[&names]);
 
     let alone = Engine { remote: None };
-    let version = alone.locate(&names, None).unwrap();
+    let version = alone.locate(&names, None, &Until::Never).unwrap();
     let sql = "SELECT name FROM names WHERE id > 120 ORDER BY name";
     assert_eq!(
         rows(&alone, &[version], sql).unwrap(),
@@ -67,7 +69,11 @@ fn files_need_no_lake_and_join_the_tables_of_one() {
     );
     let events = warehouse::table("events", "events");
     assert_eq!(
-        alone.locate(&events, None).err().unwrap().class(),
+        alone
+            .locate(&events, None, &Until::Never)
+            .err()
+            .unwrap()
+            .class(),
         ErrorClass::BadInput
     );
 
@@ -75,7 +81,7 @@ fn files_need_no_lake_and_join_the_tables_of_one() {
     let sql = "SELECT names.name FROM events JOIN names ON events.id = names.id ORDER BY name";
     // In either order, as the planner numbers their files together.
     for tables in [[&events, &names], [&names, &events]] {
-        let versions = tables.map(|table| engine.locate(table, None).unwrap());
+        let versions = tables.map(|table| engine.locate(table, None, &Until::Never).unwrap());
         assert_eq!(
             rows(&engine, &versions, sql).unwrap(),
             json!([["a"], ["b"]])
@@ -98,8 +104,8 @@ fn a_file_is_read_as_the_version_that_was_opened() {
     };
 
     std::fs::write(&path, "id\n1\n2\n").unwrap();
-    let first = engine.read(&table, None).unwrap();
-    let held = engine.read(&table, Some(&first)).unwrap();
+    let first = engine.read(&table, None, &Until::Never).unwrap();
+    let held = engine.read(&table, Some(&first), &Until::Never).unwrap();
     let is_same = |a: &Version, b: &Version| match (a, b) {
         (Version::Files(a), Version::Files(b)) => Arc::ptr_eq(a, b),
         _ => false,
@@ -109,14 +115,14 @@ fn a_file_is_read_as_the_version_that_was_opened() {
     let next = path.with_extension("next");
     std::fs::write(&next, "id\n10\n20\n30\n").unwrap();
     std::fs::rename(&next, &path).unwrap();
-    let second = engine.read(&table, Some(&first)).unwrap();
+    let second = engine.read(&table, Some(&first), &Until::Never).unwrap();
     assert!(!is_same(&first, &second));
     assert_eq!(sum(&first).unwrap(), json!([[3]]));
     assert_eq!(sum(&second).unwrap(), json!([[60]]));
 
     std::fs::write(&path, "id\n7\n").unwrap();
     assert_eq!(sum(&second).unwrap_err().class(), ErrorClass::Retryable);
-    let third = engine.read(&table, Some(&second)).unwrap();
+    let third = engine.read(&table, Some(&second), &Until::Never).unwrap();
     assert_eq!(sum(&third).unwrap(), json!([[7]]));
 }
 
@@ -169,21 +175,21 @@ fn a_file_at_a_url_is_kept_until_it_changes() {
     let sql = "SELECT * FROM t";
     let ask = |version: &Version| rows(&engine, std::slice::from_ref(version), sql);
 
-    let first = engine.read(&table(1), None).unwrap();
+    let first = engine.read(&table(1), None, &Until::Never).unwrap();
     let answer = ask(&first).unwrap();
     assert!(site.asked() > 0);
     assert_eq!(ask(&first).unwrap(), answer);
     assert_eq!(site.asked(), 0, "all of it is in the cache");
-    engine.read(&table(1), Some(&first)).unwrap();
+    engine.read(&table(1), Some(&first), &Until::Never).unwrap();
     assert_eq!(site.asked(), 1, "whether it changed");
 
     site.put("/t.parquet?id=1", "\"v2\"", FILES[1]);
-    let second = engine.read(&table(1), Some(&first)).unwrap();
+    let second = engine.read(&table(1), Some(&first), &Until::Never).unwrap();
     let changed = ask(&second).unwrap();
     assert_ne!(changed, answer);
 
     site.put("/t.parquet?id=2", "\"v2\"", FILES[0]);
-    let other = engine.read(&table(2), None).unwrap();
+    let other = engine.read(&table(2), None, &Until::Never).unwrap();
     assert_eq!(ask(&other).unwrap(), answer);
     assert_eq!(ask(&second).unwrap(), changed);
 }
@@ -193,7 +199,10 @@ fn a_file_at_a_url_is_kept_until_it_changes() {
 fn an_engine_of_files_here_reads_no_url() {
     let site = Arc::new(Site::default());
     let table = files("t", &[Path::new(&format!("{}/t.parquet", site.serve()))]);
-    let refused = Engine { remote: None }.locate(&table, None).err().unwrap();
+    let refused = Engine { remote: None }
+        .locate(&table, None, &Until::Never)
+        .err()
+        .unwrap();
     assert_eq!(refused.class(), ErrorClass::Refused);
     assert_eq!(site.asked(), 0);
 }
@@ -220,7 +229,10 @@ fn the_command_serves_files() {
     };
     let sql = "SELECT code FROM days WHERE day > '2013-07-14'";
     let one = |args: &[&str]| {
-        let ran = command().args(args).arg(sql).output().unwrap();
+        // As the image has it, whose server's settings are not for one query.
+        let mut command = command();
+        command.env("WCOL_LISTEN", "0.0.0.0:8080");
+        let ran = command.args(args).arg(sql).output().unwrap();
         assert!(ran.status.success(), "{ran:?}");
         serde_json::from_slice::<Value>(&ran.stdout).unwrap()["rows"].take()
     };
@@ -243,6 +255,21 @@ fn the_command_serves_files() {
     assert!(status["tables"]["days"]["age"].is_number(), "{status}");
     assert!(status["fetched"].is_null() && status["answered"].is_null());
 
-    let refused = command().args(["--types", "code=TIME"]).output().unwrap();
-    assert!(!refused.status.success());
+    for wrong in [["--types", "code=TIME"], ["--listen", "127.0.0.1:0"]] {
+        let refused = command().args(wrong).arg(sql).output().unwrap();
+        assert!(!refused.status.success(), "{wrong:?}");
+    }
+
+    // Whoever asks is told that it is gone, and not where it was.
+    std::fs::remove_file(&path).unwrap();
+    let folder = path.parent().unwrap().to_str().unwrap();
+    loop {
+        let status = ureq::get(&format!("http://{address}/status")).call();
+        let status = status.unwrap().into_body().read_to_string().unwrap();
+        assert!(!status.contains(folder), "{status}");
+        if status.contains("could not be read") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }

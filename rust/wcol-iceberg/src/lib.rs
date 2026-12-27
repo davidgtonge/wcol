@@ -8,10 +8,15 @@
 //! answer.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::unwrap_used)]
+
+use std::fmt;
 
 pub mod append;
 mod avro;
 mod avro_write;
+mod crc32;
+mod field_ids;
 mod inflate;
 mod manifest;
 mod partition;
@@ -19,19 +24,30 @@ mod room;
 mod table;
 mod vector;
 
-pub use manifest::{manifests, DataFile, DeleteFile, Deletes, Manifest, TableFiles};
+pub use manifest::{
+    manifests, Content, DataFile, DeleteFile, Deletes, Listed, Manifest, TableFiles,
+};
 pub use partition::{Bounds, Ranges};
 pub use room::Room;
 pub use table::{columns, Column, ColumnType, Table};
 pub use vector::vector_rows;
 
 /// Why a table's metadata could not be read.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// It is not what the Iceberg or Avro specification allows, or it is cut short.
-    #[error("malformed Iceberg metadata: {0}")]
     Malformed(&'static str),
     /// It is valid, and uses what WCOL does not read.
-    #[error("unsupported Iceberg table: {0}")]
     Unsupported(String),
 }
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed(what) => write!(f, "malformed Iceberg metadata: {what}"),
+            Self::Unsupported(what) => write!(f, "unsupported Iceberg table: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}

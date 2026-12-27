@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with twenty crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
+The Rust workspace is `rust/`, with twenty-two crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 
@@ -21,14 +21,16 @@ wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
 wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg
 wcol-host             wcol-plan (the graph's types only), wcol-exec, wcol-data
 wcol                  wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote
-wcol-athena           wcol-plan, wcol-remote, wcol-http, wcol-data
+wcol-request          wcol-http, wcol-data
+wcol-athena           wcol-plan, wcol-remote, wcol-request, wcol-http, wcol-data
 wcol-lake             wcol-plan, wcol-remote, wcol-cache, wcol-data
 wcol-node-wasm        wcol-exec
 wcol-coordinator-wasm wcol-exec, wcol-plan
 wcol-reducer-server   wcol-host, wcol-exec, wcol-data, wcol-http
-wcol-server           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-cache, wcol-lake, wcol-athena, wcol-http
+wcol-server           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-cache, wcol-lake, wcol-athena, wcol-request, wcol-http
+wcol-arrow            wcol, wcol-data
 wcol-nodejs           wcol, wcol-host, wcol-plan, wcol-exec, wcol-data
-wcol-python           wcol, wcol-host, wcol-data
+wcol-python           wcol, wcol-arrow, wcol-host, wcol-data
 ```
 
 `wcol-exec` does not depend on `wcol-plan`: the planner writes the programs that tasks run, and the tasks know nothing of SQL.
@@ -37,7 +39,7 @@ wcol-python           wcol, wcol-host, wcol-data
 
 ### Data and kernels
 
-**`wcol-data`** holds the representations every other crate shares: batches and their column views, dictionaries, the selection mask's layout, the column catalog, dates, and the wire that data travels on (WCS1 frames, and the row-frame and dictionary-frame payloads). The error type and its classes, `WcolError` and `ErrorClass`, are here too (`src/error.rs`).
+**`wcol-data`** holds the representations every other crate shares: batches and their column views, dictionaries, the selection mask's layout, the column catalog, dates, and the wire that data travels on (WCS1 frames, and the row-frame and dictionary-frame payloads). The error type and its classes, `WcolError` and `ErrorClass`, are here too (`src/error.rs`), and `Until`, which says how long work is wanted (`src/stop.rs`).
 
 **`wcol-predicate`** is the predicate vocabulary (`Predicate`), its compilation, and the kernels that evaluate a predicate over a batch into a selection mask. The planner writes predicates and task programs carry them.
 
@@ -53,6 +55,8 @@ wcol-python           wcol, wcol-host, wcol-data
 
 **`wcol-http`** is a minimal HTTP/1.1 server, one thread per connection, for `wcol-reducer-server` and `wcol-server`.
 
+**`wcol-request`** is what bounds a request of a server's, whoever answers it: how long it is wanted, with a thread that watches for its end (`Watch`), and the memory its answer holds until it is sent (`Room`). `wcol-server` and `wcol-athena` share one `Room`, so that Athena's answers and the server's own count together.
+
 ### Tasks
 
 **`wcol-exec`** holds the stateful tasks a query's graph runs (scan, reduce, join, finalise, page copy, and with the `kmeans` feature iterative), the kernels they call, the programs that configure them, the ports and spill protocol between a task and its host, and the Wasm exports. One rule keeps it in order: tasks call kernels, and kernels never call tasks. Each module uses only those below it, and `tests/architecture.test.ts` checks that too. The modules, highest first:
@@ -63,7 +67,7 @@ wcol-exec/src/
   stream_pool/    one task's session with its host, and each kind of task's step
   tasks/          scan/ reduce/ join/ finalise/ page_copy/ and the row sinks: state, events, actions
   transport/      ports, frames on edges, the spill protocol
-  kernels/        compute/ filter/ sort/ topk/ window/ project.rs range.rs kmeans/: borrowed in, caller-owned out
+  kernels/        compute/ filter/ sort/ window/ project.rs range.rs kmeans/: borrowed in, caller-owned out
   program/        the task programs and their wire
 ```
 
@@ -79,11 +83,15 @@ wcol-exec/src/
 
 **`wcol-lake`** says which files an Iceberg table of a catalog is of now, and which of those a query may need. The catalog is one of the Iceberg REST protocol, or AWS Glue. `wcol-plan` reads the metadata and names the next files to read; this crate fetches them and keeps them in memory. It opens no data file and runs no query, so it knows nothing of the native host.
 
-**`wcol-athena`** puts Amazon Athena beside a query server. It hands Athena what the server did not answer, and answers Athena's own API, so that Athena's clients need only the server's address. Of the server it knows one trait, `Here`: answer this SQL, or say why not. It has no engine.
+**`wcol-athena`** puts Amazon Athena beside a query server. It hands Athena what the server did not answer, and answers Athena's own API, so that Athena's clients need only the server's address. Of the server it knows one trait, `Here`: answer this SQL while the request lasts, or say why not. It has no engine.
 
 ### Programs
 
-**`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files as typed rows (`src/query.rs`) or, with the `arrow` feature, as Arrow record batches ([arrow.md](arrow.md)), Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
+**`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files (`src/query.rs`) as typed rows (`src/query/rows.rs`) or through Arrow's C interface (`src/arrow_c.rs`), which tables in memory come by too, Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
+
+**`wcol-arrow`** takes record batches of the `arrow` crates as tables and gives answers as them ([arrow.md](arrow.md)), over that interface. It is a crate of its own so that `wcol` depends on none of Arrow's, whose major versions come often.
+
+**`wcol-datafusion`** makes a WCOL query a table of DataFusion's ([datafusion.md](datafusion.md)), over `wcol-arrow`. It is a workspace of its own, `rust/wcol-datafusion/`, with its own lock file and toolchain: DataFusion needs a newer Rust than the rest is built with, and its many crates would slow every build here.
 
 **`wcol-node-wasm`** and **`wcol-coordinator-wasm`** are the two Wasm builds. Each only chooses which of `wcol-exec`'s exports to keep; the coordinator's adds the planner. The TypeScript hosts in `src/` and `cloudflare/` load them.
 
@@ -102,5 +110,5 @@ wcol-exec/src/
 - To change how Parquet is read or written, start in `rust/wcol-parquet/src/`.
 - To change grouping, aggregates or spill, start in `rust/wcol-aggregate/src/`, and read its `AGENTS.md` first.
 - To change how a graph is run natively (threads, memory, I/O), start in `rust/wcol-host/src/run_native/`, and read its `AGENTS.md` first.
-- To change the command, start in `rust/wcol/src/command.rs`.
+- To change the command, start in `rust/wcol/src/command.rs`; its options are in `command/args.rs`.
 - To see a whole query run, read a test in `rust/wcol/tests/` and follow it down.

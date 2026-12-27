@@ -65,7 +65,7 @@ impl Connection {
             if self.closed.load(Ordering::Relaxed) {
                 self.tables.close();
             }
-            let mut batches = query.record_batches(threads, Arc::clone(&stop))?;
+            let mut batches = wcol_arrow::record_batches(query, threads, Arc::clone(&stop))?;
             let first = batches.next().transpose();
             Ok((batches, first))
         };

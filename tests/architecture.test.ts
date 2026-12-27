@@ -28,14 +28,16 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-plan": ["wcol-aggregate", "wcol-data", "wcol-exec", "wcol-iceberg", "wcol-parquet", "wcol-predicate"],
   "wcol-host": ["wcol-data", "wcol-exec", "wcol-plan"],
   "wcol": ["wcol-data", "wcol-exec", "wcol-host", "wcol-parquet", "wcol-plan", "wcol-remote"],
-  "wcol-athena": ["wcol-data", "wcol-http", "wcol-plan", "wcol-remote"],
+  "wcol-request": ["wcol-data", "wcol-http"],
+  "wcol-athena": ["wcol-data", "wcol-http", "wcol-plan", "wcol-remote", "wcol-request"],
   "wcol-lake": ["wcol-cache", "wcol-data", "wcol-plan", "wcol-remote"],
+  "wcol-arrow": ["wcol", "wcol-data"],
   "wcol-node-wasm": ["wcol-exec"],
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
   "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],
-  "wcol-python": ["wcol", "wcol-data", "wcol-host"],
+  "wcol-python": ["wcol", "wcol-arrow", "wcol-data", "wcol-host"],
   "wcol-reducer-server": ["wcol-data", "wcol-exec", "wcol-host", "wcol-http"],
-  "wcol-server": ["wcol", "wcol-athena", "wcol-cache", "wcol-data", "wcol-exec", "wcol-host", "wcol-http", "wcol-lake", "wcol-parquet", "wcol-plan", "wcol-remote"],
+  "wcol-server": ["wcol", "wcol-athena", "wcol-cache", "wcol-data", "wcol-exec", "wcol-host", "wcol-http", "wcol-lake", "wcol-parquet", "wcol-plan", "wcol-remote", "wcol-request"],
 };
 
 /**
@@ -74,19 +76,44 @@ type Metadata = {
     readonly name: string;
     /** `kind` is null for what the crate itself is built on, not its tests or build script. */
     readonly dependencies: readonly { readonly name: string; readonly kind: string | null }[];
+    readonly targets: readonly { readonly kind: readonly string[]; readonly src_path: string }[];
   }[];
 };
 
+/** The crates of the workspace whose folder in `rust/` is `folder`, as Cargo sees them. */
+function cratesOf(folder: string): Metadata["packages"] {
+  const args = ["metadata", "--format-version", "1", "--no-deps", "--manifest-path", path.join(folder, "Cargo.toml")];
+  const { packages }: Metadata = JSON.parse(execFileSync("cargo", args, { cwd: rust, encoding: "utf8" }));
+  return packages;
+}
+
 describe("architecture (docs/crate-layout.md)", () => {
+  it("embeds in a Rust program with no procedural macro and no C to compile", () => {
+    const args = ["tree", "-p", "wcol", "--no-default-features", "--edges", "normal,build", "--prefix", "none", "--format", "{p}", "--locked"];
+    const tree = execFileSync("cargo", args, { cwd: rust, encoding: "utf8" });
+    const crates = new Set(tree.split("\n").filter(Boolean).map((line) => line.split(" ")[0]!));
+    assert.ok(crates.has("wcol-plan"), "read the tree");
+    assert.deepEqual(["syn", "quote", "proc-macro2", "cc"].filter((slow) => crates.has(slow)), []);
+  });
+
   it("builds each crate on the layers below it alone", () => {
-    const args = ["metadata", "--format-version", "1", "--no-deps"];
-    const { packages }: Metadata = JSON.parse(execFileSync("cargo", args, { cwd: rust, encoding: "utf8" }));
+    const packages = cratesOf(".");
     const crates = new Set(packages.map((crate) => crate.name));
     const layers = packages.map(({ name, dependencies }) => {
       const built = dependencies.filter((on) => on.kind === null && crates.has(on.name)).map((on) => on.name);
       return [name, [...new Set(built)].sort()];
     });
     assert.deepEqual(Object.fromEntries(layers), LAYERS);
+  });
+
+  // A lint table would ask it of tests and examples too, whose helpers may unwrap.
+  it("has each library and binary root ask clippy for unwrap_used", () => {
+    const notShipped = new Set(["test", "example", "bench", "custom-build"]);
+    const crates = [...cratesOf("."), ...cratesOf("wcol-datafusion")];
+    const shipped = crates.flatMap(({ targets }) => targets.filter(({ kind }) => !kind.some((of) => notShipped.has(of))));
+    assert.ok(shipped.length >= crates.length, "a crate has no library or binary");
+    const silent = shipped.filter(({ src_path }) => !/^#!\[warn\(clippy::unwrap_used\)\]$/m.test(fs.readFileSync(src_path, "utf8")));
+    assert.deepEqual(silent.map(({ src_path }) => path.relative(root, src_path)), [], "add #![warn(clippy::unwrap_used)]");
   });
 
   it("has each wcol-exec module use only those below it", () => {

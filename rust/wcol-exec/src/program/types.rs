@@ -1,6 +1,8 @@
 //! Plan values: the planner fills these in, programs carry them on the wire, and the tasks'
 //! kernels run them. They are not SQL.
 
+use std::num::NonZeroU64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
 
@@ -19,6 +21,47 @@ pub enum AggKind {
     VarPop,
     /// [`Self::VarPop`]'s, of a sample: over one less than the rows, NULL of fewer than two.
     VarSamp,
+}
+
+/// What an aggregate's value is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggValue {
+    /// A whole number, and never NULL.
+    Count,
+    /// A float, or NULL.
+    Float,
+    /// Of its column's type, or NULL.
+    OfColumn,
+}
+
+impl AggKind {
+    pub fn value(self) -> AggValue {
+        match self {
+            Self::CountStar | Self::Count | Self::CountDistinct | Self::ApproxDistinct => {
+                AggValue::Count
+            }
+            Self::Avg | Self::VarPop | Self::VarSamp => AggValue::Float,
+            Self::Sum | Self::Min | Self::Max => AggValue::OfColumn,
+        }
+    }
+}
+
+/// Its name in SQL.
+impl std::fmt::Display for AggKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::CountStar => "COUNT(*)",
+            Self::Count => "COUNT",
+            Self::Sum => "SUM",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+            Self::Avg => "AVG",
+            Self::CountDistinct => "COUNT(DISTINCT)",
+            Self::ApproxDistinct => "approx_count_distinct",
+            Self::VarPop => "VAR_POP",
+            Self::VarSamp => "VAR_SAMP",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,8 +311,8 @@ pub fn check_aggregates(aggregates: &[AggExpr]) -> Result<(), String> {
         .iter()
         .find(|agg| (agg.kind == AggKind::CountStar) != agg.column.is_none())
     {
-        Some(agg) if agg.column.is_none() => Err(format!("{:?} needs a column", agg.kind)),
-        Some(agg) => Err(format!("{:?} takes no column", agg.kind)),
+        Some(agg) if agg.column.is_none() => Err(format!("{} needs a column", agg.kind)),
+        Some(agg) => Err(format!("{} takes no column", agg.kind)),
         None => Ok(()),
     }
 }
@@ -336,9 +379,12 @@ impl Window {
                 column, default, ..
             } => (Some(column), default),
             WindowFunction::Pick { column, .. } => (Some(column), None),
-            WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
-                (None, None)
-            }
+            WindowFunction::RowNumber
+            | WindowFunction::Rank
+            | WindowFunction::DenseRank
+            | WindowFunction::PercentRank
+            | WindowFunction::CumeDist
+            | WindowFunction::Ntile { .. } => (None, None),
         };
         self.partition
             .iter()
@@ -354,6 +400,15 @@ pub enum WindowFunction {
     RowNumber,
     Rank,
     DenseRank,
+    /// `(rank - 1) / (rows - 1)` of the row's partition, 0 where it has one row.
+    PercentRank,
+    /// How much of the row's partition is at or before its last peer.
+    CumeDist,
+    /// `NTILE(buckets)`: the row's place among `buckets` runs of its partition, in order, whose
+    /// sizes differ by at most one row, the larger first.
+    Ntile {
+        buckets: NonZeroU64,
+    },
     /// `COUNT(*)`, without a column, or `COUNT`, `SUM` or `AVG` of `column`, over each row's
     /// frame.
     Aggregate {
@@ -432,8 +487,17 @@ pub struct ClaimUnit {
 /// unit's id (`u32`, little endian) for this scan, or [`NO_UNIT`] when none is left.
 pub const CLAIM_SOURCE: u16 = u16::MAX;
 pub const NO_UNIT: u32 = u32::MAX;
-/// A scan's claim tickets, apart from its read tickets.
+/// A scan's claim tickets, and those of its reads, apart from them.
 pub const CLAIM_TICKETS: std::ops::Range<u32> = 0x2000_0000..0x4000_0000;
+pub const READ_TICKETS: std::ops::Range<u32> = 0x6000_0000..0x8000_0000;
+
+/// The ticket of `tickets` after `ticket`: the first again after the last.
+pub(crate) fn ticket_after(ticket: u32, tickets: std::ops::Range<u32>) -> u32 {
+    match ticket + 1 {
+        next if next < tickets.end => next,
+        _ => tickets.start,
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -5,12 +5,14 @@ use std::sync::Arc;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
-use wcol_plan::plan::execution_graph::{EdgeStream, ExecutionPlan, RootOutputKind};
+use wcol_plan::plan::execution_graph::{EdgeStream, ExecutionGraph, ExecutionPlan, RootOutputKind};
 use wcol_plan::plan::job::{
     Dialect, ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
-use wcol_plan::plan::job_plan::{plan_job, JobPlan};
-use wcol_plan::plan::{PhysicalPlannerConfig, ScanPlan, Shape, TaskProgram, WcolPhysicalPlan};
+use wcol_plan::plan::job_plan::{plan_next, JobPlan, ParquetGraph, PlanRequest, Stage};
+use wcol_plan::plan::{
+    PhysicalPlannerConfig, ScanPlan, Shape, TableFile, TaskProgram, WcolPhysicalPlan,
+};
 
 fn duckdb_footer() -> Arc<Plan> {
     let path =
@@ -51,8 +53,18 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         dialect: Dialect::default(),
         hints,
     };
-    let planned = plan_job(&job, &[duckdb_footer()], 2, 1024, None, Some(2)).unwrap();
-    let JobPlan::Parquet { exec, .. } = planned else {
+    let host = PlanRequest {
+        max_nodes: 2,
+        batch_rows: 1024,
+        job,
+        files: vec![TableFile::Parquet(duckdb_footer())],
+        iceberg: Vec::new(),
+        append: None,
+        min_bytes_per_node: None,
+        hash_reducers: Some(2),
+    };
+    let planned = plan_next(&host, &[]).unwrap();
+    let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = planned else {
         panic!("expected parquet job plan");
     };
     exec
@@ -61,12 +73,12 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
 #[test]
 fn hash_parquet_without_order_by_emits_export_shards() {
     let exec = parquet_export("SELECT d, COUNT(*) AS c FROM t GROUP BY d");
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         edges,
         root_output,
         ..
-    } = exec
+    }) = exec
     else {
         panic!("expected graph");
     };
@@ -128,7 +140,7 @@ fn a_distinct_beside_other_aggregates_exported_as_parquet_is_merged_by_one_final
     // Each reducer family holds part of a group's values: no partition's shard holds it whole,
     // so one finaliser merges every reducer's groups, two families of two partitions.
     let exec = parquet_export("SELECT d, COUNT(DISTINCT p) AS u, COUNT(*) AS c FROM t GROUP BY d");
-    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
         panic!("expected graph");
     };
     let finalisers: Vec<(FinaliseInput, u32)> = tasks
@@ -146,7 +158,7 @@ fn a_distinct_beside_other_aggregates_exported_as_parquet_is_merged_by_one_final
 fn an_ungrouped_distinct_exported_as_parquet_is_merged_into_one_count() {
     // Each partition holds part of the one count, so no partition can write it alone.
     let exec = parquet_export("SELECT COUNT(DISTINCT p) AS u FROM t");
-    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+    let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
         panic!("expected graph");
     };
     let finalisers: Vec<(FinaliseInput, u32)> = tasks

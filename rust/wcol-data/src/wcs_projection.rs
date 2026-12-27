@@ -1,15 +1,14 @@
 //! WCS projection payloads ↔ [`OwnedWcolBatch`].
 
-use std::collections::HashMap;
-
+use crate::dictionary_frame::{Dictionaries, ScopedColumn};
 use crate::error::{WcolError, WcolResult};
 use crate::projection::decode_projection;
 use crate::wcs::{BATCH_KIND_PROJECTION, DATA_BATCH_PREFIX};
-use crate::{DictionaryValues, OwnedWcolBatch};
+use crate::OwnedWcolBatch;
 
 pub(crate) fn owned_batch_from_projection_body_with_dicts(
     body: &[u8],
-    dicts: &HashMap<(u32, u32), DictionaryValues>,
+    dicts: &Dictionaries,
 ) -> WcolResult<OwnedWcolBatch> {
     let Some((prefix, body)) = body.split_first_chunk::<DATA_BATCH_PREFIX>() else {
         return Err(WcolError::from("truncated data batch"));
@@ -22,10 +21,11 @@ pub(crate) fn owned_batch_from_projection_body_with_dicts(
     let Some(body) = body.get(..body_len) else {
         return Err(WcolError::from("truncated projection body"));
     };
-    let mut batch = decode_projection(body, |id| {
-        dicts.get(&(scope, id)).cloned().ok_or_else(|| {
+    let mut batch = decode_projection(body, |column| {
+        let dictionary = dicts.get(&ScopedColumn { scope, column }).cloned();
+        dictionary.ok_or_else(|| {
             WcolError::from(format!(
-                "dictionary frame missing for column {id} in scope {scope}"
+                "dictionary frame missing for column {column} in scope {scope}"
             ))
         })
     })?;

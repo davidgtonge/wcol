@@ -7,7 +7,7 @@
 use serde_json::{json, Map, Value as Json};
 
 use crate::room::{json_bytes, Room};
-use crate::table::{columns, Column};
+use crate::table::{columns, item, schema, snapshot, snapshot_id, Column};
 use crate::Error::{self, Malformed, Unsupported};
 
 mod list;
@@ -16,10 +16,35 @@ mod manifest;
 pub use list::{manifest_list, ManifestList};
 pub use manifest::{manifest, FileColumn, NewFile};
 
+/// The format versions WCOL appends to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatVersion {
+    V2,
+    /// Every row has an id, given by the snapshot that adds it.
+    V3,
+}
+
+impl FormatVersion {
+    fn of(number: i64) -> Option<Self> {
+        match number {
+            2 => Some(Self::V2),
+            3 => Some(Self::V3),
+            _ => None,
+        }
+    }
+
+    fn number(self) -> u8 {
+        match self {
+            Self::V2 => 2,
+            Self::V3 => 3,
+        }
+    }
+}
+
 /// A table as an append writes to it. A commit holds only while the table is still this.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
-    pub format_version: u8,
+    pub format_version: FormatVersion,
     pub uuid: String,
     pub location: String,
     /// Where new data files and metadata files go.
@@ -37,8 +62,10 @@ pub struct Target {
 pub struct Head {
     /// The main branch's snapshot: none of an empty table.
     parent: Option<Parent>,
+    /// The new snapshot's.
     sequence_number: i64,
     updated_ms: i64,
+    /// The first of the ids its rows get: 0 in version 2, which has none.
     next_row_id: i64,
     /// The main branch's ref, whose retention settings a commit keeps.
     main: Map<String, Json>,
@@ -70,18 +97,11 @@ impl Loaded {
 
     /// Whether the table has the snapshot `id`, on any branch.
     pub fn has_snapshot(&self, id: i64) -> bool {
-        self.snapshot(id).is_some()
-    }
-
-    fn snapshot(&self, id: i64) -> Option<&Json> {
-        let snapshots = self.0["snapshots"].as_array()?;
-        snapshots
-            .iter()
-            .find(|one| one["snapshot-id"].as_i64() == Some(id))
+        item(&self.0, "snapshots", "snapshot-id", id).is_some()
     }
 
     fn number(&self, key: &str) -> Result<i64, Error> {
-        let number = self.0[key].as_i64();
+        let number = self.0[key].as_i64().filter(|&number| number >= 0);
         number.ok_or(Malformed("table metadata lacks a number it must have"))
     }
 
@@ -90,17 +110,18 @@ impl Loaded {
         text.ok_or(Malformed("table metadata lacks a name it must have"))
     }
 
+    fn format_version(&self) -> Result<FormatVersion, Error> {
+        let version = self.number("format-version")?;
+        FormatVersion::of(version).ok_or_else(|| {
+            Unsupported(format!(
+                "WCOL appends to tables of format version 2 or 3, not {version}"
+            ))
+        })
+    }
+
     /// The table, if an append can write to it.
     pub fn target(&self) -> Result<Target, Error> {
-        let format_version = match self.number("format-version")? {
-            2 => 2,
-            3 => 3,
-            version => {
-                return Err(Unsupported(format!(
-                    "WCOL appends to tables of format version 2 or 3, not {version}"
-                )))
-            }
-        };
+        let format_version = self.format_version()?;
         let properties = &self.0["properties"];
         let encrypted = self.0["encryption-keys"]
             .as_array()
@@ -130,13 +151,7 @@ impl Loaded {
             return Err(Malformed("the ref main is not a branch"));
         }
         let schema_id = self.number("current-schema-id")?;
-        let schema = self.0["schemas"]
-            .as_array()
-            .and_then(|all| {
-                all.iter()
-                    .find(|one| one["schema-id"].as_i64() == Some(schema_id))
-            })
-            .ok_or(Malformed("the current schema is not among the schemas"))?;
+        let schema = schema(&self.0, schema_id)?;
         columns(schema)?;
         let location = self.text("location")?.trim_end_matches('/');
         let folder = |property: &str, name: &str| match properties[property].as_str() {
@@ -158,9 +173,7 @@ impl Loaded {
 
     /// Whether the entry of `list` whose `key` is `id` has no fields: no partitions, or no sort.
     fn has_no_fields(&self, list: &str, key: &str, id: i64) -> Result<bool, Error> {
-        let entry = self.0[list]
-            .as_array()
-            .and_then(|all| all.iter().find(|one| one[key].as_i64() == Some(id)))
+        let entry = item(&self.0, list, key, id)
             .ok_or(Malformed("a default that the table does not list"))?;
         let fields = entry["fields"].as_array();
         Ok(fields.ok_or(Malformed("a list without fields"))?.is_empty())
@@ -169,19 +182,14 @@ impl Loaded {
     /// What a snapshot added now builds on.
     pub fn head(&self) -> Result<Head, Error> {
         let main = &self.0["refs"]["main"];
-        let current = main["snapshot-id"]
-            .as_i64()
-            .or_else(|| self.0["current-snapshot-id"].as_i64())
-            .filter(|&id| id != -1);
+        let current = match snapshot_id(&main["snapshot-id"])? {
+            None => snapshot_id(&self.0["current-snapshot-id"])?,
+            current => current,
+        };
         let parent = match current {
             None => None,
             Some(id) => {
-                let snapshot = self
-                    .snapshot(id)
-                    .ok_or(Malformed("the current snapshot is not among the snapshots"))?;
-                let list = snapshot["manifest-list"]
-                    .as_str()
-                    .ok_or_else(|| Unsupported("a snapshot without a manifest list".to_owned()))?;
+                let (snapshot, list) = snapshot(&self.0, id)?;
                 let summary = snapshot["summary"].as_object().cloned();
                 Some(Parent {
                     id,
@@ -190,12 +198,15 @@ impl Loaded {
                 })
             }
         };
-        let v3 = self.number("format-version")? >= 3;
         Ok(Head {
             parent,
-            sequence_number: self.number("last-sequence-number")?,
+            sequence_number: (self.number("last-sequence-number")?.checked_add(1))
+                .ok_or(Malformed("a sequence number past 63 bits"))?,
             updated_ms: self.number("last-updated-ms")?,
-            next_row_id: if v3 { self.number("next-row-id")? } else { 0 },
+            next_row_id: match self.format_version()? {
+                FormatVersion::V2 => 0,
+                FormatVersion::V3 => self.number("next-row-id")?,
+            },
             main: main.as_object().cloned().unwrap_or_default(),
         })
     }
@@ -231,7 +242,7 @@ impl Target {
     /// As text, for [`Target::parse`].
     pub fn to_json(&self) -> Json {
         json!({
-            "format-version": self.format_version,
+            "format-version": self.format_version.number(),
             "table-uuid": self.uuid,
             "location": self.location,
             "data-path": self.data_path,
@@ -249,7 +260,7 @@ impl Target {
         let text = |key: &str| json[key].as_str().map(str::to_owned).ok_or(NOT_OURS);
         let number = |key: &str| json[key].as_i64().ok_or(NOT_OURS);
         Ok(Self {
-            format_version: u8::try_from(number("format-version")?).map_err(|_| NOT_OURS)?,
+            format_version: FormatVersion::of(number("format-version")?).ok_or(NOT_OURS)?,
             uuid: text("table-uuid")?,
             location: text("location")?,
             data_path: text("data-path")?,
@@ -262,7 +273,8 @@ impl Target {
     }
 }
 
-/// The manifest an append writes, as the manifest list names it.
+/// The manifest an append writes, as the manifest list names it. Its counts are of files the
+/// commit no longer has: the host keeps them from when the manifest was written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Added {
     pub path: String,
@@ -353,7 +365,7 @@ pub struct Snapshot<'a> {
 pub fn commit_request(target: &Target, head: &Head, added: &Added, snapshot: &Snapshot) -> String {
     let mut new = json!({
         "snapshot-id": snapshot.id,
-        "sequence-number": head.sequence_number + 1,
+        "sequence-number": head.sequence_number,
         "timestamp-ms": snapshot.now_ms.max(head.updated_ms),
         "manifest-list": snapshot.manifest_list,
         "summary": summary(head, added, snapshot.summary),

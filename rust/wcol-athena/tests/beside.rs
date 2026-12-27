@@ -2,30 +2,32 @@
 
 mod fake;
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fake::Says;
 use serde_json::{json, Value};
-use wcol_athena::{Answer, Athena, Beside, Here};
+use wcol_athena::{Answer, Athena, Beside, Here, Times};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::Reply;
 use wcol_plan::plan::ResultType;
 use wcol_remote::s3::{Config, Credentials, S3};
+use wcol_request::room::Room;
+use wcol_request::stop::Watch;
 
 const OURS: &str = "SELECT 1 AS n";
 const THEIRS: &str = "SELECT theirs";
 const WRONG: &str = "SELECT wrong";
 
-struct One;
+struct One(Arc<Room>);
 
 impl Here for One {
-    fn answer(&self, sql: &str, _: &AtomicBool) -> WcolResult<Answer> {
+    fn answer(&self, sql: &str, _: &mut Watch<'_>) -> WcolResult<Answer> {
         match sql {
             OURS => Ok(Answer {
                 json: r#"{"columns":["n"],"rows":[[1]]}"#.into(),
                 types: vec![ResultType::Int64],
+                share: self.0.share(),
             }),
             _ => Err(WcolError::new(ErrorClass::Refused, "not one of ours")),
         }
@@ -56,21 +58,29 @@ fn beside() -> (Arc<fake::Athena>, Arc<Beside>) {
     };
     let client = Athena::new(config("athena"), "db".into()).unwrap();
     let s3 = Arc::new(S3::new(config("s3"), 1));
-    let beside = Beside::new(client, s3, Duration::from_secs(5));
+    let times = Times {
+        hold: Duration::from_secs(5),
+        work: None,
+        room: Duration::ZERO,
+    };
+    let beside = Beside::new(client, s3, Arc::new(Room::new(1 << 20)), times).unwrap();
     (athena, Arc::new(beside))
+}
+
+fn here() -> Arc<One> {
+    Arc::new(One(Arc::new(Room::new(1 << 20))))
 }
 
 /// Which of the two answered `operation` of Athena's API, if it says, and what.
 fn asked(beside: &Arc<Beside>, operation: &str, request: &Value) -> (Option<String>, Value) {
     let target = format!("AmazonAthena.{operation}");
-    let Reply::Json(200, headers, body) = beside.api(Arc::new(One), &target, &request.to_string())
-    else {
+    let Reply::Json(200, headers, body) = beside.api(here(), &target, &request.to_string()) else {
         panic!("{operation} failed");
     };
     let engine = headers
         .into_iter()
         .find(|(name, _)| *name == "x-wcol-engine");
-    let body = serde_json::from_str(&body).unwrap();
+    let body = serde_json::from_str((*body).as_ref()).unwrap();
     (engine.map(|(_, engine)| engine), body)
 }
 
@@ -100,13 +110,15 @@ fn a_client_of_athenas_api_gets_either_ones_rows() {
 fn says_why_a_query_was_handed_over() {
     let (_, beside) = beside();
     let why = WcolError::new(ErrorClass::Refused, "not one of ours");
-    let handed = beside.delegate(THEIRS, 0, &why);
-    let answer: Value = serde_json::from_str(&handed.answer.unwrap().unwrap()).unwrap();
+    let handed = beside.delegate(THEIRS, 0, &why, &|| false);
+    let body = handed.answer.unwrap().unwrap();
+    let answer: Value = serde_json::from_str((*body).as_ref()).unwrap();
     assert_eq!(answer, json!({ "columns": ["n"], "rows": [[2]] }));
     let reason = ("x-wcol-reason", "not one of ours".to_owned());
     assert!(handed.headers.contains(&reason));
 
-    let failed = beside.delegate(WRONG, 0, &why).answer.unwrap().unwrap_err();
+    let handed = beside.delegate(WRONG, 0, &why, &|| false);
+    let failed = handed.answer.unwrap().err().unwrap();
     assert_eq!(failed.class(), ErrorClass::BadInput);
     assert!(failed.as_str().contains("no such column"), "{failed}");
 }

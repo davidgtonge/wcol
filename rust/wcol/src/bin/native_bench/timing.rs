@@ -68,7 +68,7 @@ macro_rules! spill {
 }
 
 /// Where a run's wall time went: taking the footer and planning (`planned`), opening the
-/// sessions, each task kind's steps, the host's copies on edges, and the rest.
+/// sessions, each task kind's passes, the host's copies on its edges included, and the rest.
 fn split(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Map<String, Value> {
     let mut split = Map::new();
     let mut counted = Duration::ZERO;
@@ -79,11 +79,10 @@ fn split(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Map<String, 
     };
     add("plan".into(), planned);
     for graph in graphs {
-        for (op, time) in graph.kinds.iter().zip(&graph.run.step_time) {
+        for (op, time) in graph.kinds.iter().zip(&graph.run.run_time) {
             add(op.to_string(), *time);
         }
         add("open".into(), graph.run.open_time);
-        add("edges".into(), graph.run.edge_time);
     }
     split.insert("other".into(), json!(ms(wall.saturating_sub(counted))));
     split
@@ -131,7 +130,7 @@ fn reduce(pipeline: &PipelineStats, spill: Value, table: Value) -> Value {
 }
 
 /// A run's time, spill, and split: taking the footer and planning (`planned`), opening the
-/// sessions, each task kind's steps, the host's copies on edges, and the rest of the wall time.
+/// sessions, each task kind's passes, and the rest of the wall time.
 pub fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
     let split = split(wall, planned, graphs);
     let tasks: usize = graphs.iter().map(|graph| graph.kinds.len()).sum();

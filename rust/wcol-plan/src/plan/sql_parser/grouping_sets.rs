@@ -10,7 +10,7 @@ use super::split::is_alias;
 use super::unnest::{derived, keep_names};
 use super::walk::visit_mut;
 use super::{
-    AggFn, Cte, Expr, Ident, Names, OrderItem, PlanError, SelectItem, SetOp, SetOpKind, Source,
+    AggFn, Cte, Expr, Function, Names, OrderItem, PlanError, SelectItem, SetOp, SetOpKind, Source,
     Subquery, Written,
 };
 use wcol_predicate::CmpOp;
@@ -35,7 +35,7 @@ pub(super) fn grouping_sets<'a>(
     let mut groups = query.clone();
     (groups.distinct, groups.offset, groups.limit) = (false, None, None);
     groups.order_by.clear();
-    let column = |at: usize| names.add(format!("#r{at}"));
+    let column = |at: usize| names.made_up(format!("#r{at}"));
     for (at, item) in groups.select.iter_mut().enumerate() {
         item.alias = Some(column(at));
     }
@@ -75,10 +75,7 @@ pub(super) fn grouping_sets<'a>(
     query.from.source = match <[Written<'a>; 1]>::try_from(operands) {
         Ok([only]) => derived(only),
         Err(operands) => {
-            let operands = operands.into_iter().map(|query| Subquery {
-                id: 0,
-                query: Box::new(query),
-            });
+            let operands = operands.into_iter().map(Subquery::made);
             let rows = Source::SetOp(SetOp {
                 op: SetOpKind::UnionAll,
                 operands: operands.collect(),
@@ -97,7 +94,7 @@ fn share_source<'a>(query: &mut Written<'a>, groups: &mut Written<'a>, names: &'
     if !matches!(groups.from.source, Source::Nested { .. }) {
         return;
     }
-    let name = names.add(format!("#s{}", names.len()));
+    let name = names.fresh("#t");
     let source = std::mem::replace(&mut groups.from.source, Source::Named(name));
     if let Source::Nested {
         id,
@@ -138,7 +135,12 @@ fn of_set<'a>(groups: &Written<'a>, set: &[usize]) -> Result<Written<'a>, PlanEr
                 return false;
             }
             match expr {
-                Expr::Call { name, args } if is_grouping(*name) => {
+                // Of its keys, a bit each, the first the highest, set of one that the row's set lacks.
+                Expr::Call {
+                    function: Some(Function::Grouping),
+                    args,
+                    ..
+                } => {
                     let mut bits = 0;
                     for arg in args.iter() {
                         if !groups.group_by.iter().any(|key| same(key, arg)) {
@@ -157,29 +159,16 @@ fn of_set<'a>(groups: &Written<'a>, set: &[usize]) -> Result<Written<'a>, PlanEr
     read.map(|()| query)
 }
 
-/// Whether `name` is GROUPING's: of its keys, a bit each, the first the highest, set of one that
-/// the row's set lacks.
-pub(super) fn is_grouping(name: Ident<'_>) -> bool {
-    ["grouping", "grouping_id"]
-        .iter()
-        .any(|own| name.0.eq_ignore_ascii_case(own))
-}
-
 /// The NULL of `key`'s type, which a group has whatever its rows: its least value among none.
 fn null_of<'a>(key: &Expr<'a>) -> Expr<'a> {
-    let never = Expr::Compare {
-        op: CmpOp::Eq,
-        left: Box::new(Expr::Int(0)),
-        right: Box::new(Expr::Int(1)),
-    };
-    Expr::Agg {
-        func: AggFn::Min,
-        distinct: false,
-        arg: Box::new(Expr::Case {
+    let never = Expr::compare(CmpOp::Eq, Expr::Int(0), Expr::Int(1));
+    Expr::aggregate(
+        AggFn::Min,
+        Expr::Case {
             branches: vec![(never, key.clone())],
             otherwise: None,
-        }),
-    }
+        },
+    )
 }
 
 #[cfg(test)]

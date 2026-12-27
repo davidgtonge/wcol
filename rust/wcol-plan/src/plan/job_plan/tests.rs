@@ -1,7 +1,10 @@
 use super::*;
+use crate::plan::execution_graph::ExecutionGraph;
 use crate::plan::job::parse_hints;
+use std::sync::Arc;
 use wcol_data::error::ErrorClass;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_parquet::Plan;
 
 pub(super) fn hint(config: &mut PhysicalPlannerConfig, body: &str) -> WcolResult<()> {
     let hints = parse_hints(&serde_json::from_str(body).unwrap())?;
@@ -14,6 +17,33 @@ fn hinted(body: &str) -> WcolResult<crate::plan::physical_plan::HashAggregateCon
     Ok(config.hash_aggregate)
 }
 
+/// A host's request for `job` over `footers`, on at most `max_nodes` scans.
+fn request(job: Job, footers: Vec<Arc<Plan>>, max_nodes: u32) -> PlanRequest {
+    PlanRequest {
+        max_nodes,
+        batch_rows: 1024,
+        job,
+        files: footers.into_iter().map(TableFile::Parquet).collect(),
+        iceberg: Vec::new(),
+        append: None,
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    }
+}
+
+/// The reducers of a job with `hints` whose host asks for `count` of them.
+fn reducers_of(hints: &str, count: u32) -> WcolResult<Option<u32>> {
+    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT 1 FROM t","output":{"format":"json"}}"#;
+    let mut job = job_sources(body).unwrap().0;
+    job.hints = parse_hints(&serde_json::from_str(hints).unwrap())?;
+    let host = PlanRequest {
+        hash_reducers: Some(count),
+        ..request(job, Vec::new(), 1)
+    };
+    let config = job_config(&host)?;
+    Ok(config.hash_aggregate.reducers.map(FixedReducers::get))
+}
+
 fn spill_after(body: &str) -> bool {
     hinted(body).unwrap().group_spill_enabled
 }
@@ -24,11 +54,33 @@ fn spill_after(body: &str) -> bool {
 fn create_model_without_kmeans_is_refused() {
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t"}"#;
     let (job, _) = job_sources(body).unwrap();
-    let Err(error) = plan_job(&job, &[], 4, 1024, None, None) else {
+    let Err(error) = plan_next(&request(job, Vec::new(), 4), &[]) else {
         panic!("CREATE MODEL planned without the kmeans feature");
     };
     assert_eq!(error.class(), ErrorClass::Refused);
     assert!(error.to_string().contains("kmeans feature"), "{error}");
+}
+
+/// A host's own files are planned by how many there are, and are never said to be anywhere.
+#[test]
+fn a_hosts_own_files_have_no_location() {
+    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT 1 FROM t","output":{"format":"json"}}"#;
+    let (mut job, _) = job_sources(body).unwrap();
+    let JobRequest::Json { sources, .. } = &mut job.request else {
+        panic!("a job of JSON");
+    };
+    sources[0].location = TableLocation::Host { files: 2 };
+    let unsaid = job_sources_json(&job.request).unwrap_err();
+    assert_eq!(unsaid.class(), ErrorClass::Bug);
+    let why = "table t is of the host's own files, which have no location";
+    assert_eq!(unsaid.as_str(), why);
+    let Err(short) = plan_next(&request(job, Vec::new(), 1), &[]) else {
+        panic!("planned without its two files");
+    };
+    assert_eq!(
+        short.as_str(),
+        "fewer files than the job has source objects"
+    );
 }
 
 /// A host's zero bytes per node is refused, whether the wire or a caller hands it over; before a
@@ -42,7 +94,11 @@ fn zero_bytes_per_node_is_refused_unless_the_wire_omits_it() {
         assert_eq!(error.class(), ErrorClass::BadInput);
         assert_eq!(error.as_str(), "min_bytes_per_node must be at least 1");
     };
-    refused(plan_job(&job, &[], 4, 1024, Some(0), None).map(drop));
+    let zero = PlanRequest {
+        min_bytes_per_node: Some(0),
+        ..request(job, Vec::new(), 4)
+    };
+    refused(plan_next(&zero, &[]).map(drop));
 
     // No steps; 4 nodes, 1024 rows a batch, the job; no footers, Iceberg tables or append.
     let mut request = [0u32, 4, 1024, body.len() as u32]
@@ -96,8 +152,7 @@ fn a_reducer_count_no_exchange_takes_is_bad_input_from_the_request_or_the_host()
     let past = "hashReducers 256 exceeds host limit of 128";
     for (count, text) in [(3, odd), (96, odd), (256, past)] {
         let hinted = hinted(&format!(r#"{{"hashReducers":{count}}}"#)).unwrap_err();
-        let hints = PlannerHints::default();
-        let host = job_config(1, None, Some(count), &hints).unwrap_err();
+        let host = reducers_of("{}", count).unwrap_err();
         for error in [hinted, host] {
             assert_eq!(
                 (error.class(), error.as_str()),
@@ -110,12 +165,7 @@ fn a_reducer_count_no_exchange_takes_is_bad_input_from_the_request_or_the_host()
         assert_eq!(fixed.reducers.map(FixedReducers::get), Some(count));
     }
     // The host's count is the job's, where both give one.
-    let hints = parse_hints(&serde_json::from_str(r#"{"hashReducers":2}"#).unwrap()).unwrap();
-    let config = job_config(1, None, Some(8), &hints).unwrap();
-    assert_eq!(
-        config.hash_aggregate.reducers.map(FixedReducers::get),
-        Some(8)
-    );
+    assert_eq!(reducers_of(r#"{"hashReducers":2}"#, 8).unwrap(), Some(8));
 }
 
 #[test]
@@ -185,16 +235,7 @@ fn typing_an_answer_refuses_sql_that_does_not_parse_as_planning_does() {
         min_bytes: Vec::new(),
         max_bytes: Vec::new(),
     };
-    let host = PlanRequest {
-        max_nodes: 1,
-        batch_rows: 1024,
-        job: job_sources(body).unwrap().0,
-        files: vec![TableFile::Parquet(Arc::new(footer))],
-        iceberg: Vec::new(),
-        append: None,
-        min_bytes_per_node: None,
-        hash_reducers: None,
-    };
+    let host = request(job_sources(body).unwrap().0, vec![Arc::new(footer)], 1);
     let typed = answer_types(&host, &[]).unwrap_err();
     assert_eq!(typed.class(), ErrorClass::Refused);
     assert!(typed.as_str().ends_with(" at 7"), "{typed}");
@@ -203,14 +244,14 @@ fn typing_an_answer_refuses_sql_that_does_not_parse_as_planning_does() {
 
 /// The fetches of the limits `plan`'s root runs.
 fn root_fetches(plan: &JobPlan) -> Vec<Option<u64>> {
-    let (JobPlan::Json { exec, .. } | JobPlan::StepJson { exec, .. }) = plan else {
+    let JobPlan::Json(_, JsonGraph { exec, .. }) = plan else {
         panic!("not a JSON job's graph");
     };
-    let ExecutionPlan::Graph {
+    let ExecutionPlan::Graph(ExecutionGraph {
         tasks,
         root_task_id,
         ..
-    } = exec
+    }) = exec
     else {
         panic!("a footer answer");
     };
@@ -237,7 +278,7 @@ fn a_row_cap_bounds_the_answers_root_and_no_subquerys() {
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json","rowCap":{cap}}}}}"#
         );
         let job = job_sources(&body).unwrap().0;
-        plan_job(&job, std::slice::from_ref(&footer), 2, 1024, None, None).unwrap()
+        plan_next(&request(job, vec![footer.clone()], 2), &[]).unwrap()
     };
     assert_eq!(root_fetches(&plan("SELECT n FROM t", 2)), [Some(3)]);
     assert_eq!(root_fetches(&plan("SELECT n FROM t LIMIT 2", 5)), [Some(2)]);
@@ -249,7 +290,7 @@ fn a_row_cap_bounds_the_answers_root_and_no_subquerys() {
         "SELECT n FROM t WHERE n IN (SELECT n FROM t WHERE n > 0)",
         2,
     );
-    assert!(matches!(listed, JobPlan::StepJson { .. }));
+    assert!(matches!(listed, JobPlan::Json(Stage::Step, _)));
     let fetches = root_fetches(&listed);
     assert!(!fetches.is_empty() && fetches.iter().all(|&fetch| fetch > Some(3)));
 }
@@ -267,22 +308,16 @@ fn a_partitioned_export_splits_by_the_output_columns_it_names() {
         let body = format!(
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":"SELECT n, g AS part FROM t WHERE n > 0","output":{{"format":"parquet","bucket":"out","prefix":"p/","partitionBy":["{by}"]}}}}"#
         );
-        let host = PlanRequest {
-            max_nodes: 2,
-            batch_rows: 1024,
-            job: job_sources(&body).unwrap().0,
-            files: vec![TableFile::Parquet(footer.clone())],
-            iceberg: Vec::new(),
-            append: None,
-            min_bytes_per_node: None,
-            hash_reducers: None,
-        };
+        let host = request(job_sources(&body).unwrap().0, vec![footer.clone()], 2);
         plan_next(&host, &[])
     };
-    let Ok(JobPlan::Parquet {
-        exec: ExecutionPlan::Graph { tasks, .. },
-        ..
-    }) = plan("part")
+    let Ok(JobPlan::Parquet(
+        Stage::Last,
+        ParquetGraph {
+            exec: ExecutionPlan::Graph(ExecutionGraph { tasks, .. }),
+            ..
+        },
+    )) = plan("part")
     else {
         panic!("no export's graph");
     };

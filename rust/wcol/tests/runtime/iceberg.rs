@@ -9,7 +9,7 @@ use compact_parquet_thrift::encode::{
 };
 use jobs::{footer, hits_subset_path};
 use serde_json::{json, Value};
-use wcol::native_job::run_job;
+use wcol::native_job::{run_job, Runner};
 use wcol_host::run_native::{Order, Source};
 use wcol_plan::plan::iceberg_table::IcebergTable;
 use wcol_plan::plan::job::parse_job;
@@ -24,8 +24,9 @@ enum JobTable {
     NoFiles,
 }
 
-const NO_FILES: &str =
-    r#"{"schema": {"fields": [{"id": 1, "name": "id", "type": "long"}]}, "files": 0}"#;
+const NO_FILES: &str = r#"{"schema": {"fields": [
+    {"id": 1, "name": "id", "type": "long", "required": true}
+]}, "files": 0}"#;
 
 /// The answer to `sql` over `tables`, each by its name, in the order of their names, on at most
 /// `nodes` scans.
@@ -65,7 +66,7 @@ fn answer(tables: &[(&str, &JobTable)], sql: &str, nodes: u32) -> Value {
     };
     let job = plan_next(&request, &[]).unwrap_or_else(|err| panic!("{sql}: {err}"));
     let sources: Vec<_> = files.into_iter().map(Source::Memory).collect();
-    let ran = run_job(&sources, &request, &job, Order::Tiers.into(), None);
+    let ran = run_job(&Runner::new(&sources, Order::Tiers.into()), &request, &job);
     let json = ran.unwrap_or_else(|err| panic!("{sql}: {err}")).json;
     serde_json::from_str::<Value>(&json).unwrap()["rows"].clone()
 }

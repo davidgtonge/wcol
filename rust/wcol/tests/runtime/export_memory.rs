@@ -11,15 +11,15 @@ mod jobs;
 
 use jobs::footer;
 use wcol::export::{parquet_job, run_export, Options, Progress, Target, Unfinished};
-use wcol::native_job::{plan, NativeTable};
+use wcol::native_job::{plan, NativeTable, Runner};
 use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
-use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
-use wcol_host::run_native::{check_budget, run_native, Executor, Order, Source};
+use wcol_data::{DictEntries, OwnedColumn, OwnedWcolBatch};
+use wcol_host::run_native::{check_budget, run_native, Order, Source};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::job::PlannerHints;
-use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{JobPlan, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::TableFile;
 
 /// Columns of the wide table: ClickBench's hits has 105.
@@ -54,28 +54,29 @@ fn wide_file(logical: Logical, distinct: usize, group_rows: usize) -> Vec<u8> {
     };
     let entries: Vec<_> = (0..1000).map(|n| format!("text {n}")).collect();
     let entries: Vec<_> = entries.iter().map(|text| text.as_bytes()).collect();
-    let dictionary = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::byte_arrays(&entries),
-    };
+    let dictionary = DictEntries::byte_arrays(&entries);
     let mut encode = ParquetEncode::open_typed(columns, config).unwrap();
     let mut file = Vec::new();
     for start in (0..ROWS).step_by(8192) {
         let rows = (ROWS - start).min(8192);
-        let mut batch = OwnedWcolBatch::empty();
+        let mut columns = Vec::new();
         for column in 0..COLUMNS {
             let numbers = (start..start + rows).map(|row| row * COLUMNS + column);
             let valid = vec![1; rows];
             if texts {
                 let ids = numbers.map(|number| (number % 1000) as u32).collect();
-                batch.push_dict_id_column(column as u32, ids, valid, dictionary.clone());
+                columns.push(OwnedColumn::dict_id(
+                    column as u32,
+                    ids,
+                    valid,
+                    dictionary.clone(),
+                ));
             } else {
                 let values = numbers.map(|number| (number % distinct) as i64).collect();
-                batch.push_i64_column(column as u32, values, valid);
+                columns.push(OwnedColumn::i64(column as u32, values, valid));
             }
         }
-        batch.set_row_count(rows).unwrap();
+        let batch = OwnedWcolBatch::of_columns(columns).unwrap();
         encode.push_rows(&batch).unwrap();
         encode.take_output(&mut file);
     }
@@ -133,10 +134,8 @@ fn a_wide_single_file_export_stays_within_its_floors() {
         let body = format!(
             r#"{{"host":"native","memoryBytes":{memory},"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
         );
-        let (job, _) = job_sources(&body).unwrap();
-        let footers = [footer(file)];
-        let plan = plan_job(&job, &footers, 1, batch_rows, None, None).unwrap();
-        let JobPlan::Parquet { exec, .. } = plan else {
+        let plan = jobs::plan(&body, &[file], 1, batch_rows).unwrap();
+        let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = plan else {
             panic!("{sql}: not a parquet plan");
         };
         let (peak, floors) = peak_and_floors(&exec, file);
@@ -170,14 +169,14 @@ fn exported(file: &[u8], rows: u32, scans: u32) -> WcolResult<(usize, usize)> {
         hash_reducers: None,
     };
     let job = plan(&request)?;
-    let JobPlan::Parquet { exec, .. } = &job else {
+    let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = &job else {
         panic!("not a parquet plan");
     };
     let (writing, _) = peak_and_floors(exec, file);
     let to = Unfinished::begin(target, &Progress::default())?;
-    let executor = Executor::Single(Order::Tiers);
     let sources = [Source::Memory(file)];
-    let (run, all) = counting::peak_of(|| run_export(&sources, &request, &job, executor, None, to));
+    let on = Runner::new(&sources, Order::Tiers.into());
+    let (run, all) = counting::peak_of(|| run_export(&on, &request, &job, to));
     let written = run?.written;
     std::fs::remove_file(path).unwrap();
     assert_eq!(written.rows, ROWS as u64);

@@ -1,10 +1,13 @@
 use super::*;
-use crate::plan::logical::Aggregate;
+use crate::plan::logical::{Aggregate, Having};
 use crate::plan::sql_parser::parse_query;
 use wcol_aggregate::CountBound;
+use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError};
+use wcol_exec::program::compute::MathFn;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, Ends, Matches, TextMap, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, TextMap, Ticks, Type,
+    Value,
 };
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, Apply, GroupValue, ValueOp};
 use wcol_predicate::Literal;
@@ -314,7 +317,14 @@ fn expressions_become_computed_columns_once_each() {
                     of: Type::Int,
                 }
             ),
-            computed(6, ColumnExpr::TruncMinute { seconds: 0 }),
+            computed(
+                6,
+                ColumnExpr::DateTrunc {
+                    column: 0,
+                    field: DateField::Minute,
+                    ticks: Ticks::Of(TimeUnit::Seconds),
+                }
+            ),
             computed(7, ColumnExpr::CharLength { text: 2 }),
             computed(8, ColumnExpr::ByteLength { text: 2 }),
         ]
@@ -363,7 +373,7 @@ fn having_bounds_one_count() {
         format!("SELECT CounterID, COUNT(*) FROM hits GROUP BY CounterID HAVING {having}")
     };
     let bound = |aggregate, min, max| {
-        Some(CountBound {
+        Having::Count(CountBound {
             aggregate,
             min,
             max,
@@ -392,12 +402,23 @@ fn having_bounds_one_count() {
     ] {
         let plan = plan(&q(condition)).unwrap();
         let agg = plan.aggregate().unwrap();
-        assert_eq!(
-            (agg.having, agg.keep.is_some()),
-            (None, true),
-            "{condition}"
-        );
+        assert!(matches!(agg.having, Having::Truth(_)), "{condition}");
     }
+    // Beside a COUNT(DISTINCT) the bound waits for the reducers' output, and a truth says the same.
+    let sql = "SELECT CounterID, COUNT(DISTINCT Income) FROM hits GROUP BY CounterID \
+               HAVING COUNT(*) > 1";
+    let pairs = plan(sql).unwrap().aggregate().unwrap().clone();
+    let of = CountBound {
+        aggregate: 1,
+        min: 2,
+        max: u64::MAX,
+    };
+    let beside = Having::CountOfPairs {
+        bound: of,
+        truth: 0,
+    };
+    assert_eq!(pairs.having, beside);
+    assert_eq!(pairs.folded().having, Having::Count(of));
     let refused = [
         q("COUNT(*) IN (1, 2)"),
         q("MIN(URL) > 1"),
@@ -576,6 +597,59 @@ fn a_number_past_doubles_range_compares_as_infinity_and_is_no_value() {
     }
 }
 
+/// Only a text's cast that fails is read of its branch's rows alone: a TRY_CAST fails for none,
+/// and a number's cast is one column for every branch.
+#[test]
+fn a_cast_but_of_a_text_that_fails_is_not_guarded() {
+    for cast in [
+        "CAST(Income AS BIGINT)",
+        "CAST(Income AS DOUBLE)",
+        "CAST(Income * 2 AS INTEGER)",
+        "TRY_CAST(Income * 2 AS INTEGER)",
+        "TRY_CAST(URL AS INTEGER)",
+        "TRY_CAST(URL AS DOUBLE)",
+    ] {
+        let sql = format!("SELECT CASE WHEN Income > 1 THEN {cast} END AS k FROM hits");
+        let computed = plan(&sql).unwrap().computed;
+        let cases = (computed.iter()).filter(|c| matches!(c.expr, ColumnExpr::Case { .. }));
+        assert_eq!(cases.count(), 1, "{sql}: {computed:?}");
+    }
+}
+
+/// Which rows each cast is read of takes as much of the plan as what it is a part of: a chain of
+/// twice as many branches or terms plans to about twice as much, not four times.
+#[test]
+fn the_guards_of_casts_grow_with_what_is_written() {
+    let joined = |n: i32, by: &str, term: &dyn Fn(i32) -> String| {
+        (0..n).map(term).collect::<Vec<_>>().join(by)
+    };
+    let value = |i| format!("WHEN Income = {i} THEN CAST(URL AS INTEGER) + {i}");
+    let condition = |i| format!("WHEN CAST(URL AS INTEGER) = {i} THEN {i}");
+    let term = |i| format!("CAST(URL AS INTEGER) + Income <> {i}");
+    let queries: [&dyn Fn(i32) -> String; 5] = [
+        &|n| format!("SELECT CASE {} END AS k FROM hits", joined(n, " ", &value)),
+        &|n| {
+            format!(
+                "SELECT CASE {} END AS k FROM hits",
+                joined(n, " ", &condition)
+            )
+        },
+        &|n| format!("SELECT URL FROM hits WHERE {}", joined(n, " AND ", &term)),
+        &|n| format!("SELECT URL FROM hits WHERE {}", joined(n, " OR ", &term)),
+        &|n| {
+            format!(
+                "SELECT COALESCE({}, 1) AS k FROM hits",
+                joined(n, ", ", &|i| { format!("CAST(URL AS INTEGER) + {i}") })
+            )
+        },
+    ];
+    for query in queries {
+        let size = |n| format!("{:?}", plan(&query(n)).unwrap().computed).len();
+        let (once, twice) = (size(150), size(300));
+        assert!(twice < once * 5 / 2, "{}: {once} to {twice}", query(2));
+    }
+}
+
 /// Arithmetic, casts, FLOOR and comparisons of numbers are number columns the scan
 /// computes, a literal a constant column, a negated literal still one; `/` and a float
 /// operand make a float. A comparison of two expressions in a branch tests its column for
@@ -604,7 +678,10 @@ fn arithmetic_and_casts_become_number_columns() {
             cast(4, CastTo::Float),
             int(50),
             arith(ArithOp::Div, 5, 6, Type::Float),
-            ColumnExpr::Floor { column: 7 },
+            ColumnExpr::Math {
+                column: 7,
+                f: MathFn::Floor,
+            },
             cast(8, CastTo::Int32),
             arith(ArithOp::Mul, 9, 6, Type::Int),
             int(-1),
@@ -635,7 +712,6 @@ fn arithmetic_and_casts_become_number_columns() {
     ));
 
     for sql in [
-        "SELECT CAST(URL AS INTEGER), COUNT(*) FROM hits GROUP BY 1",
         "SELECT CAST(Income AS SMALLINT), COUNT(*) FROM hits GROUP BY 1",
         "SELECT CAST(SUM(Income) AS BIGINT) FROM hits",
         "SELECT SUM(Income) % 2 FROM hits",
@@ -676,7 +752,10 @@ fn a_tables_floats_compute_and_round() {
                 column: 6,
                 places: 1
             },
-            ColumnExpr::Floor { column: 3 },
+            ColumnExpr::Math {
+                column: 3,
+                f: MathFn::Floor,
+            },
         ]
     );
     assert_eq!(planned.project(), Some(&[7, 1, 8][..]));
@@ -904,7 +983,7 @@ fn other_text_functions_are_refused() {
         "length_grapheme(URL)",
         "octet_length(URL)",
         "ltrim(URL, Title)",
-        "split_part(URL, '/', 3)",
+        "split_part(URL, Title, 1)",
         "regexp_extract(URL, '.', 0)",
         "concat_ws(Title, URL, 'a')",
     ] {
@@ -1268,8 +1347,7 @@ fn plans_a_sum_from_names_and_types() {
                 offset: 0,
             }],
             computed: Vec::new(),
-            having: None,
-            keep: None,
+            having: Having::Every,
         })
     );
 }
@@ -1433,7 +1511,7 @@ fn expressions_over_aggregates_are_values_of_each_group() {
         apply(ValueOp::Sub, a(3), a(4)),
     ];
     assert_eq!(agg.computed, computed);
-    assert_eq!((agg.having, agg.keep), (None, Some(5)));
+    assert_eq!(agg.having, Having::Truth(5));
     let targets: Vec<_> = logical
         .sort
         .iter()

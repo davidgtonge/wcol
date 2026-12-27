@@ -3,32 +3,24 @@
 
 use serde_json::json;
 
-use super::{long, optional, required, sync_marker, Added, Head, RowIds, Target};
+use super::{long, optional, required, sync_marker, Added, FormatVersion, Head, RowIds, Target};
 use crate::avro::{for_each_record, Record as Read, Value};
 use crate::avro_write::{container, Record};
+use crate::field_ids::listed;
+use crate::manifest::{Content, Listed};
 use crate::room::Room;
 use crate::Error::{self, Malformed, Unsupported};
 
-/// Field ids of a manifest list's records.
-mod listed {
-    pub const ALL: [i32; 20] = [
-        500, 501, 502, 517, 515, 516, 503, 504, 505, 506, 512, 513, 514, 507, 509, 518, 510, 511,
-        519, 520,
-    ];
-}
-
 /// A manifest as a manifest list holds it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Entry {
     path: String,
     length: i64,
-    spec_id: i64,
-    content: i64,
-    sequence_number: i64,
+    of_files: Listed,
     min_sequence_number: i64,
     added_snapshot_id: i64,
-    /// Added, existing and deleted files, then rows.
-    counts: [i64; 6],
+    files: Counts,
+    rows: Counts,
     partitions: Option<Vec<Partition>>,
     key_metadata: Option<Vec<u8>>,
     first_row_id: Option<i64>,
@@ -42,62 +34,72 @@ struct Partition {
     upper: Option<Vec<u8>>,
 }
 
-/// The ids of a manifest list's counts, in [`Entry::counts`]' order.
-const COUNTS: [(i32, &str); 6] = [
-    (504, "added_files_count"),
-    (505, "existing_files_count"),
-    (506, "deleted_files_count"),
-    (512, "added_rows_count"),
-    (513, "existing_rows_count"),
-    (514, "deleted_rows_count"),
+/// How many of a manifest's files, or of their rows, its commit added, kept and deleted.
+#[derive(Debug, Default)]
+struct Counts {
+    added: i64,
+    existing: i64,
+    deleted: i64,
+}
+
+/// The ids and names of a manifest list's counts, as [`Counts`] has them.
+const FILES: [(i32, &str); 3] = [
+    (listed::ADDED_FILES, "added_files_count"),
+    (listed::EXISTING_FILES, "existing_files_count"),
+    (listed::DELETED_FILES, "deleted_files_count"),
 ];
+const ROWS: [(i32, &str); 3] = [
+    (listed::ADDED_ROWS, "added_rows_count"),
+    (listed::EXISTING_ROWS, "existing_rows_count"),
+    (listed::DELETED_ROWS, "deleted_rows_count"),
+];
+
+impl Counts {
+    fn of(record: &Read<'_>, [added, existing, deleted]: [(i32, &str); 3]) -> Result<Self, Error> {
+        let count = |(id, _)| match record.long(id)? {
+            Some(count) if count < 0 => Err(Malformed("a manifest list's negative count")),
+            Some(count) => Ok(count),
+            // Version 1 may leave them out, and version 2 may not.
+            None => Err(Unsupported(
+                "a manifest list without the counts of its files and rows".into(),
+            )),
+        };
+        Ok(Self {
+            added: count(added)?,
+            existing: count(existing)?,
+            deleted: count(deleted)?,
+        })
+    }
+}
 
 fn entry(record: &Read<'_>) -> Result<Entry, Error> {
     const LACKING: Error = Malformed("a manifest list entry lacks what it must have");
-    let mut counts = [0; 6];
-    for (count, (id, _)) in counts.iter_mut().zip(COUNTS) {
-        // Version 1 may leave them out, and version 2 may not.
-        *count = record.long(id)?.ok_or_else(|| {
-            Unsupported("a manifest list without the counts of its files and rows".to_owned())
-        })?;
-    }
-    let bytes = |record: &Read<'_>, id| match record.get(id) {
-        Some(Value::Bytes(bytes)) => Some(bytes.to_vec()),
-        _ => None,
+    let bytes = |record: &Read<'_>, id| Ok(record.bytes(id)?.map(<[u8]>::to_vec));
+    let partition = |summary: &Value<'_>| match summary {
+        Value::Record(summary) => Ok(Partition {
+            contains_null: summary.boolean(listed::CONTAINS_NULL)?.ok_or(LACKING)?,
+            contains_nan: summary.boolean(listed::CONTAINS_NAN)?,
+            lower: bytes(summary, listed::LOWER_BOUND)?,
+            upper: bytes(summary, listed::UPPER_BOUND)?,
+        }),
+        _ => Err(LACKING),
     };
-    let boolean = |record: &Read<'_>, id| match record.get(id) {
-        Some(Value::Boolean(value)) => Some(*value),
-        _ => None,
-    };
-    let partitions = match record.get(507) {
-        Some(Value::Array(summaries)) => Some(
-            summaries
-                .iter()
-                .map(|summary| match summary {
-                    Value::Record(summary) => Ok(Partition {
-                        contains_null: boolean(summary, 509).ok_or(LACKING)?,
-                        contains_nan: boolean(summary, 518),
-                        lower: bytes(summary, 510),
-                        upper: bytes(summary, 511),
-                    }),
-                    _ => Err(LACKING),
-                })
-                .collect::<Result<_, _>>()?,
-        ),
-        _ => None,
+    let partitions = match record.get(listed::PARTITIONS) {
+        None => None,
+        Some(Value::Array(all)) => Some(all.iter().map(partition).collect::<Result<_, _>>()?),
+        Some(_) => return Err(LACKING),
     };
     Ok(Entry {
-        path: record.string(500)?.ok_or(LACKING)?.to_owned(),
-        length: record.long(501)?.ok_or(LACKING)?,
-        spec_id: record.long(502)?.unwrap_or(0),
-        content: record.long(517)?.unwrap_or(0),
-        sequence_number: record.long(515)?.unwrap_or(0),
-        min_sequence_number: record.long(516)?.unwrap_or(0),
-        added_snapshot_id: record.long(503)?.ok_or(LACKING)?,
-        counts,
+        path: record.string(listed::PATH)?.ok_or(LACKING)?.to_owned(),
+        length: record.long(listed::LENGTH)?.ok_or(LACKING)?,
+        of_files: Listed::of(record)?,
+        min_sequence_number: record.long(listed::MIN_SEQUENCE_NUMBER)?.unwrap_or(0),
+        added_snapshot_id: record.long(listed::ADDED_SNAPSHOT)?.ok_or(LACKING)?,
+        files: Counts::of(record, FILES)?,
+        rows: Counts::of(record, ROWS)?,
         partitions,
-        key_metadata: bytes(record, 519),
-        first_row_id: record.long(520)?,
+        key_metadata: bytes(record, listed::KEY_METADATA)?,
+        first_row_id: record.long(listed::FIRST_ROW)?,
     })
 }
 
@@ -117,51 +119,65 @@ fn entry_bytes(entry: &Entry) -> u64 {
     (2 * size_of::<Entry>() + 2 * summaries * size_of::<Partition>() + held + 4 * written) as u64
 }
 
-fn list_schema(format_version: u8) -> String {
+fn list_schema(format_version: FormatVersion) -> String {
     let summary = json!({"type": "record", "name": "r508", "fields": [
-        required(509, "contains_null", json!("boolean")),
-        optional(518, "contains_nan", json!("boolean")),
-        optional(510, "lower_bound", json!("bytes")),
-        optional(511, "upper_bound", json!("bytes")),
+        required(listed::CONTAINS_NULL, "contains_null", json!("boolean")),
+        optional(listed::CONTAINS_NAN, "contains_nan", json!("boolean")),
+        optional(listed::LOWER_BOUND, "lower_bound", json!("bytes")),
+        optional(listed::UPPER_BOUND, "upper_bound", json!("bytes")),
     ]});
     let mut fields = vec![
-        required(500, "manifest_path", json!("string")),
-        required(501, "manifest_length", json!("long")),
-        required(502, "partition_spec_id", json!("int")),
-        required(517, "content", json!("int")),
-        required(515, "sequence_number", json!("long")),
-        required(516, "min_sequence_number", json!("long")),
-        required(503, "added_snapshot_id", json!("long")),
+        required(listed::PATH, "manifest_path", json!("string")),
+        required(listed::LENGTH, "manifest_length", json!("long")),
+        required(listed::SPEC, "partition_spec_id", json!("int")),
+        required(listed::CONTENT, "content", json!("int")),
+        required(listed::SEQUENCE_NUMBER, "sequence_number", json!("long")),
+        required(
+            listed::MIN_SEQUENCE_NUMBER,
+            "min_sequence_number",
+            json!("long"),
+        ),
+        required(listed::ADDED_SNAPSHOT, "added_snapshot_id", json!("long")),
     ];
-    for (id, name) in COUNTS {
-        let of = if id < 512 { "int" } else { "long" };
-        fields.push(required(id, name, json!(of)));
+    for (counts, of) in [(FILES, "int"), (ROWS, "long")] {
+        fields.extend(counts.map(|(id, name)| required(id, name, json!(of))));
     }
     fields.push(optional(
-        507,
+        listed::PARTITIONS,
         "partitions",
-        json!({"type": "array", "items": summary, "element-id": 508}),
+        json!({"type": "array", "items": summary, "element-id": listed::PARTITION}),
     ));
-    fields.push(optional(519, "key_metadata", json!("bytes")));
-    if format_version >= 3 {
-        fields.push(optional(520, "first_row_id", json!("long")));
+    fields.push(optional(
+        listed::KEY_METADATA,
+        "key_metadata",
+        json!("bytes"),
+    ));
+    if format_version == FormatVersion::V3 {
+        fields.push(optional(listed::FIRST_ROW, "first_row_id", json!("long")));
     }
     json!({"type": "record", "name": "manifest_file", "fields": fields}).to_string()
 }
 
-fn write_entry(records: &mut Record, entry: &Entry, format_version: u8) {
+fn write_entry(records: &mut Record, entry: &Entry, format_version: FormatVersion) {
     records.bytes(entry.path.as_bytes());
     for value in [
         entry.length,
-        entry.spec_id,
-        entry.content,
-        entry.sequence_number,
+        entry.of_files.spec,
+        match entry.of_files.content {
+            Content::Data => 0,
+            Content::Deletes => 1,
+        },
+        entry.of_files.sequence_number,
         entry.min_sequence_number,
         entry.added_snapshot_id,
     ] {
         records.long(value);
     }
-    entry.counts.iter().for_each(|&count| records.long(count));
+    for counts in [&entry.files, &entry.rows] {
+        records.long(counts.added);
+        records.long(counts.existing);
+        records.long(counts.deleted);
+    }
     records.optional(entry.partitions.as_deref(), |records, partitions| {
         records.array(partitions, |records, partition| {
             records.boolean(partition.contains_null);
@@ -171,7 +187,7 @@ fn write_entry(records: &mut Record, entry: &Entry, format_version: u8) {
         });
     });
     records.optional(entry.key_metadata.as_deref(), Record::bytes);
-    if format_version >= 3 {
+    if format_version == FormatVersion::V3 {
         records.optional(entry.first_row_id, Record::long);
     }
 }
@@ -192,23 +208,33 @@ pub fn manifest_list(
     base: Option<&[u8]>,
     mut room: Room,
 ) -> Result<ManifestList, Error> {
-    let sequence_number = head.sequence_number + 1;
     let mut entries = vec![Entry {
         path: added.path.clone(),
         length: long(added.length)?,
-        spec_id: target.spec_id,
-        content: 0,
-        sequence_number,
-        min_sequence_number: sequence_number,
+        of_files: Listed {
+            spec: target.spec_id,
+            content: Content::Data,
+            sequence_number: head.sequence_number,
+        },
+        min_sequence_number: head.sequence_number,
         added_snapshot_id: snapshot_id,
-        counts: [long(added.files)?, 0, 0, long(added.records)?, 0, 0],
+        files: Counts {
+            added: long(added.files)?,
+            ..Counts::default()
+        },
+        rows: Counts {
+            added: long(added.records)?,
+            ..Counts::default()
+        },
         partitions: Some(Vec::new()),
         key_metadata: None,
         first_row_id: None,
     }];
+    // Each is written again.
+    let every_field: Vec<i32> = (listed::PATH..=listed::FIRST_ROW).collect();
     match (&head.parent, base) {
         (None, None) => {}
-        (Some(_), Some(base)) => for_each_record(base, &listed::ALL, &mut room, |record| {
+        (Some(_), Some(base)) => for_each_record(base, &every_field, &mut room, |record| {
             let entry = entry(record)?;
             let bytes = entry_bytes(&entry);
             entries.push(entry);
@@ -216,29 +242,32 @@ pub fn manifest_list(
         })?,
         _ => return Err(Malformed("a head and its manifest list do not agree")),
     }
-    let row_ids = (target.format_version >= 3).then(|| {
+    let row_ids = (target.format_version == FormatVersion::V3).then(|| {
         let mut next = head.next_row_id;
         // Data manifests without ids, ours and any from before the table was version 3.
-        let without = entries
-            .iter_mut()
-            .filter(|entry| entry.content == 0 && entry.first_row_id.is_none());
+        let without = entries.iter_mut().filter(|entry| {
+            entry.of_files.content == Content::Data && entry.first_row_id.is_none()
+        });
         for entry in without {
             entry.first_row_id = Some(next);
-            next += entry.counts[3] + entry.counts[4];
+            next = (entry.rows.added.checked_add(entry.rows.existing))
+                .and_then(|rows| next.checked_add(rows))
+                .ok_or(Malformed("row ids past 63 bits"))?;
         }
-        RowIds {
+        Ok(RowIds {
             first: head.next_row_id,
             added: next - head.next_row_id,
-        }
+        })
     });
+    let row_ids = row_ids.transpose()?;
     let mut records = Record::default();
     for entry in &entries {
         write_entry(&mut records, entry, target.format_version);
     }
     let mut metadata = vec![
         ("snapshot-id", snapshot_id.to_string()),
-        ("sequence-number", sequence_number.to_string()),
-        ("format-version", target.format_version.to_string()),
+        ("sequence-number", head.sequence_number.to_string()),
+        ("format-version", target.format_version.number().to_string()),
     ];
     if let Some(parent) = head.parent_id() {
         metadata.push(("parent-snapshot-id", parent.to_string()));
@@ -254,4 +283,81 @@ pub fn manifest_list(
         records,
     );
     Ok(ManifestList { file, row_ids })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::append::Parent;
+
+    /// The row ids an append to a version 3 table gives, over a list from before it was one, of
+    /// manifests of `rows` rows.
+    fn row_ids(rows: &[i64]) -> Result<Option<RowIds>, Error> {
+        let mut records = Record::default();
+        for &added in rows {
+            let entry = Entry {
+                path: String::new(),
+                length: 0,
+                of_files: Listed {
+                    spec: 0,
+                    content: Content::Data,
+                    sequence_number: 0,
+                },
+                min_sequence_number: 0,
+                added_snapshot_id: 0,
+                files: Counts::default(),
+                rows: Counts {
+                    added,
+                    ..Counts::default()
+                },
+                partitions: None,
+                key_metadata: None,
+                first_row_id: None,
+            };
+            write_entry(&mut records, &entry, FormatVersion::V2);
+        }
+        let schema = list_schema(FormatVersion::V2);
+        let base = container(&schema, &[], [7; 16], rows.len(), records);
+        let target = Target {
+            format_version: FormatVersion::V3,
+            uuid: String::new(),
+            location: String::new(),
+            data_path: String::new(),
+            metadata_path: String::new(),
+            schema_id: 0,
+            spec_id: 0,
+            sort_order_id: 0,
+            schema: json!({}),
+        };
+        let head = Head {
+            parent: Some(Parent {
+                id: 1,
+                manifest_list: String::new(),
+                summary: Default::default(),
+            }),
+            sequence_number: 1,
+            updated_ms: 0,
+            next_row_id: 100,
+            main: Default::default(),
+        };
+        let added = Added {
+            records: 5,
+            ..Added::default()
+        };
+        manifest_list(&target, &head, 2, &added, Some(&base), Room::WHOLE).map(|list| list.row_ids)
+    }
+
+    /// Ids counted from it would be given twice.
+    #[test]
+    fn a_list_of_row_counts_that_are_not_counts_is_malformed() {
+        let ids = RowIds {
+            first: 100,
+            added: 5 + 20 + 30,
+        };
+        assert_eq!(row_ids(&[20, 30]), Ok(Some(ids)));
+        for rows in [&[-20][..], &[i64::MAX], &[i64::MAX - 200, 200]] {
+            let ids = row_ids(rows);
+            assert!(matches!(ids, Err(Malformed(_))), "{rows:?}: {ids:?}");
+        }
+    }
 }

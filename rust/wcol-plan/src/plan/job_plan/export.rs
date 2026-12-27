@@ -1,14 +1,16 @@
 //! A Parquet export's graphs: where its files go, how they are laid out and written.
 
 use super::tables::job_tables;
-use super::{next_graph, JobPlan, Next, PlanRequest, Planned};
+use super::{next_graph, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
 use crate::plan::distributed::workers_for_target_file;
-use crate::plan::execution_graph::{attach_output_plan, ExecutionPlan, RootOutputKind};
+use crate::plan::execution_graph::{
+    attach_output_plan, parquet_export_shard_task_ids, ExecutionPlan, RootOutputKind,
+};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::job::{ExportTo, JobRequest};
 use crate::plan::output_plan::{
-    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, OutputFinalizer,
-    OutputLayout, OutputPlan,
+    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, OutputDestination,
+    OutputFinalizer, OutputLayout, OutputPlan,
 };
 use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
@@ -57,15 +59,18 @@ pub(super) fn plan_export(
         late,
     )? {
         Next::Subquery(exec, columns, group_bytes) => {
-            return Ok(destination.step(exec, columns, group_bytes))
+            let step = destination.graph(exec, columns, group_bytes);
+            return Ok(JobPlan::Parquet(Stage::Step, step));
         }
         // The pick carries the export's output plan, as the read-back does.
         Next::Pick(exec, columns, group_bytes) => {
-            return Ok(destination.step(destination.late(exec)?, columns, group_bytes))
+            let step = destination.graph(destination.late(exec)?, columns, group_bytes);
+            return Ok(JobPlan::Parquet(Stage::Step, step));
         }
         Next::ReadBack(mut exec, columns) => {
             destination.written_as(&mut exec)?;
-            return Ok(destination.export(destination.late(exec)?, columns, GroupBytes::NONE));
+            let last = destination.graph(destination.late(exec)?, columns, GroupBytes::NONE);
+            return Ok(JobPlan::Parquet(Stage::Last, last));
         }
         Next::OneRow(..) => return Err(refused("a SELECT without FROM has no Parquet export")),
         Next::Groups(..) => return Err("a fingerprint query's groups for an export".into()),
@@ -106,13 +111,13 @@ pub(super) fn plan_export(
     let finalizer = finalizer_for_single_file_layout(&exec, &layout);
     let mut exec = attach_output_plan(exec, destination.output(layout), finalizer)?;
     destination.written_as(&mut exec)?;
-    Ok(destination.export(exec, columns, plan.estimated_group_bytes))
+    let last = destination.graph(exec, columns, plan.estimated_group_bytes);
+    Ok(JobPlan::Parquet(Stage::Last, last))
 }
 
 /// Where a Parquet export's files go.
 struct Destination<'h> {
-    bucket: String,
-    prefix: String,
+    to: OutputDestination,
     /// The Iceberg table they are appended to, if they are.
     append: Option<&'h AppendTarget>,
     /// How they are laid out, where that is decided before the export is planned.
@@ -120,10 +125,10 @@ struct Destination<'h> {
 }
 
 impl<'h> Destination<'h> {
-    /// A job's files go under its prefix, laid out as it asks with `layout`. An append's go
-    /// where the table says, which the host knows (`append`); its steps' tables go to the
-    /// job's bucket, as every job's do. Iceberg takes any number of files, so they are not
-    /// joined into one.
+    /// A job's files go under its prefix, or where its host puts them, laid out as it asks with
+    /// `layout`. An append's go where the table says, which the host knows (`append`); its steps'
+    /// tables go to the job's bucket, as every job's do. Iceberg takes any number of files, so
+    /// they are not joined into one.
     fn of(
         to: &ExportTo,
         layout: &Option<OutputLayout>,
@@ -131,14 +136,23 @@ impl<'h> Destination<'h> {
     ) -> WcolResult<Self> {
         match to {
             ExportTo::Prefix { bucket, prefix } => Ok(Self {
-                bucket: bucket.clone(),
-                prefix: prefix.clone(),
+                to: OutputDestination::Prefix {
+                    bucket: bucket.clone(),
+                    prefix: prefix.clone(),
+                },
+                append: None,
+                layout: layout.clone(),
+            }),
+            ExportTo::Host => Ok(Self {
+                to: OutputDestination::Host,
                 append: None,
                 layout: layout.clone(),
             }),
             ExportTo::Append(_) => Ok(Self {
-                bucket: "output".to_owned(),
-                prefix: String::new(),
+                to: OutputDestination::Prefix {
+                    bucket: "output".to_owned(),
+                    prefix: String::new(),
+                },
                 append: Some(append.ok_or("an append without the table it appends to")?),
                 layout: Some(OutputLayout::Partitioned),
             }),
@@ -146,7 +160,10 @@ impl<'h> Destination<'h> {
     }
 
     fn output(&self, layout: OutputLayout) -> OutputPlan {
-        OutputPlan::parquet(self.bucket.clone(), self.prefix.clone(), layout)
+        OutputPlan {
+            destination: self.to.clone(),
+            layout,
+        }
     }
 
     /// `exec` with the output plan of a late read's graph, which no task finalises: its one
@@ -164,34 +181,17 @@ impl<'h> Destination<'h> {
         }
     }
 
-    /// A step of the export: a graph whose result a later one reads.
-    fn step(
+    /// The export's graph `exec`.
+    fn graph(
         &self,
         exec: ExecutionPlan,
         columns: Vec<ResultColumn>,
         group_bytes: GroupBytes,
-    ) -> JobPlan {
-        JobPlan::StepParquet {
+    ) -> ParquetGraph {
+        ParquetGraph {
             exec,
             columns,
-            bucket: self.bucket.clone(),
-            prefix: self.prefix.clone(),
-            group_bytes,
-        }
-    }
-
-    /// The export's last graph, which writes its files.
-    fn export(
-        &self,
-        exec: ExecutionPlan,
-        columns: Vec<ResultColumn>,
-        group_bytes: GroupBytes,
-    ) -> JobPlan {
-        JobPlan::Parquet {
-            exec,
-            columns,
-            bucket: self.bucket.clone(),
-            prefix: self.prefix.clone(),
+            to: self.to.clone(),
             group_bytes,
         }
     }
@@ -229,19 +229,13 @@ fn finalizer_for_single_file_layout(
     if !matches!(layout, OutputLayout::SingleFile) {
         return OutputFinalizer::None;
     }
-    let ExecutionPlan::Graph {
-        tasks,
-        edges,
-        root_output,
-        ..
-    } = exec
-    else {
+    let ExecutionPlan::Graph(graph) = exec else {
         return OutputFinalizer::None;
     };
-    if !matches!(root_output, RootOutputKind::Parquet) {
+    if graph.root_output != RootOutputKind::Parquet {
         return OutputFinalizer::None;
     }
-    let shard_ids = crate::plan::execution_graph::parquet_export_shard_task_ids(tasks, edges);
+    let shard_ids = parquet_export_shard_task_ids(graph);
     if shard_ids.len() > 1 {
         return concat_finalizer_for_graph_tasks(&shard_ids);
     }
@@ -288,8 +282,7 @@ mod tests {
         };
         let layout = Some(OutputLayout::SingleFile);
         let destination = Destination::of(&to, &layout, None).unwrap();
-        assert_eq!(destination.bucket, "b");
-        assert_eq!(destination.prefix, "p/");
+        assert_eq!(destination.to.prefix().unwrap(), ("b", "p/"));
         assert!(destination.append.is_none());
         assert_eq!(destination.layout, layout);
 

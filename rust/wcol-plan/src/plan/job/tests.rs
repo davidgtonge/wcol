@@ -191,7 +191,7 @@ fn create_model_is_a_sinkless_job_request() {
     let body = r#"{
           "idempotencyKey":"train-1",
           "sources":{"customers":{"bucket":"input","key":"customers.parquet"}},
-          "sql":"CREATE MODEL customer_segments OPTIONS (model_type='kmeans', num_clusters=12) AS SELECT income, spending FROM customers WHERE income > 0"
+          "sql":"CREATE MODEL customer_segments OPTIONS (model_type='kmeans', num_clusters=12) AS SELECT income, spending FROM Customers WHERE income > 0"
         }"#;
     let JobRequest::CreateModel {
         name,
@@ -207,7 +207,7 @@ fn create_model_is_a_sinkless_job_request() {
     assert_eq!(options.clusters, 12);
     assert_eq!(source.table, "customers");
     assert!(query_sql.starts_with("SELECT"));
-    let bad = body.replace("FROM customers", "FROM missing");
+    let bad = body.replace("FROM Customers", "FROM missing");
     assert!(parse_job_request(&bad)
         .unwrap_err()
         .contains("not a table in sources"));

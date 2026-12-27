@@ -9,7 +9,7 @@ wcol hits_subset_500k.parquet \
 {"columns":["RegionID","n"],"rows":[[229,235008],[2,89540],[1,21015]]}
 ```
 
-`wcol` reads Parquet and [CSV](#csv-files) files, answers one query, and stops. The files are on your machine, or [in S3 or at a URL](#files-in-s3-and-at-urls). It never changes a file. It prints the answer, or [writes it to Parquet files](transform.md#on-your-machine). These examples use the sample file from the [install](install.md) page.
+`wcol` reads Parquet and [CSV](#csv-files) files, answers one query, and stops. The files are on your machine, or [in S3 or at a URL](#files-in-s3-and-at-urls). It never changes a file. If a file changes while a query reads it, the query fails, so an answer never mixes two versions of a file. WCOL prints the answer, or [writes it to Parquet files](transform.md#on-your-machine). These examples use the sample file from the [install](install.md) page.
 
 In the query, the file is a table called `hits`. Use `--table` to give it a better name:
 
@@ -63,8 +63,6 @@ For S3, WCOL finds its settings where the AWS tools do. Environment variables co
 - **AWS Lambda.** It sets the variables itself, so there is nothing to do.
 - **Roles.** Without an access key in the variables, WCOL uses the role that EKS gives a service account (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`). Without one in the shared files either, it uses a container's role on ECS or EKS (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `AWS_CONTAINER_CREDENTIALS_FULL_URI`).
 - **Not used.** WCOL does not get credentials from SSO, an EC2 machine's role, or a profile that assumes a role or runs a program. To use one of those, run `aws configure export-credentials --format env` and set the variables that it prints.
-
-If a file changes while a query reads it, the query fails. It never mixes two versions of a file.
 
 These are refused, each with a message:
 
@@ -184,7 +182,7 @@ Temporary files go to the folder that `TMPDIR` names, or `/tmp`. Some Linux syst
 
 ## Files you do not trust
 
-A file of a few hundred bytes can claim billions of rows, which take minutes to add up. Set `--timeout` when a file or a query comes from someone else, so that it cannot run for ever. The time counts from when the command starts, and includes printing the answer. An answer that is still printing when it runs out is cut short, so check that the command exited with 0. An export that runs out of time leaves no file.
+A file of a few hundred bytes can claim billions of rows, which take minutes to add up. Set `--timeout` when a file or a query comes from someone else, so that it cannot run for ever. The time counts from when the command starts until the answer is printed or the export has its name. An answer that is still printing when it runs out is cut short, so check that the command exited with 0. An export that runs out of time leaves no file.
 
 ## Errors
 
@@ -192,9 +190,9 @@ A file of a few hundred bytes can claim billions of rows, which take minutes to 
 
 | Exit code | What went wrong | Try again? |
 |---|---|---|
-| 1 | The command, the query or a file is wrong: an option is misspelled, a column is unknown, a string in the query never ends, a file is not Parquet, `--output` names something that is there | Not until you have fixed it |
+| 1 | The command, the query or a file is wrong: an option is misspelled, a column is unknown, a string in the query never ends, a file is not Parquet, or is a folder, or one you may not read, `--output` names something that is there or a folder you may not write in | Not until you have fixed it |
 | 2 | WCOL does not do this: SQL it does not run, a query that needs more than `--memory` or `--timeout` allow | Not as it is. Change the query or the limits |
-| 3 | Something outside WCOL failed: a server is away, the disk is full, the answer could not be printed, as when the pipe it goes to is closed (`wcol ... \| head`) | Yes, later |
+| 3 | Something outside WCOL failed: a server is away, the disk is full, a file changed while the query read it, the system has no thread or open file left to give, the answer could not be printed. If that is because nothing reads the pipe it goes to any more, as in `wcol ... \| head -0`, it says nothing | Yes, later |
 | 4 | WCOL is at fault. That includes a panic in a task or a read on the query's worker threads, which is caught and reported as `panicked: ...`. Please [report it](https://github.com/davidgtonge/wcol/issues) | No |
 | 101 | WCOL panicked where no worker thread catches it: outside the query's tasks, or in a task under `--threads 0`, which runs them on the command's own thread. Also its fault: standard error has the panic's message. Please report it | No |
 
@@ -210,13 +208,18 @@ unknown column "Region"
 
 | Message | What to do |
 |---|---|
-| `usage: wcol <file.parquet \| file.csv> …` | The file or the query is missing, or an option is misspelled |
+| `usage: wcol <file.parquet \| file.csv> …` | The file or the query is missing, or there is an argument too many |
+| `unknown option …` | Check its spelling against [the options](#options). A file whose name starts with `-` is given as `./-…` |
+| `…=…: an option's value comes after a space, not =` | Write `--threads 4`, not `--threads=4` |
+| `…: it changed while a query read it` | Run the query again once nothing writes to the file |
 | `…: exists, and an export replaces nothing` | Give `--output` another name, or delete what is there |
 | `…: there is no such file (404 …)` | Check the bucket and the key, or the URL |
 | `…: access is denied (403 …)` | Check [the credentials](#files-in-s3-and-at-urls) and what they may read. If the request was not signed, the message says so |
 | `…: its bucket is in …, not …` | Set `AWS_REGION` to what the message says |
 | `…: its server …`, `…: no connection to its server …` | The server is slow, busy or away. WCOL has already asked four times, so try later |
 | `not a Parquet file` | Check the path. WCOL reads Parquet, and CSV if the name ends in `.csv` or `.tsv` |
+| `…: task 3: the scan task failed: column 'URL' in row group 2, page at byte … of the file: …` | That file is damaged, or its statistics are wrong. Write it again from its source |
+| `… which WCOL does not read …` | The file is valid, but stored in a way WCOL cannot decode. Write it with another encoding or codec, such as ZSTD |
 | `unknown column "…"` | Check the name. Case does not matter |
 | `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |
 | `sql is not supported by the planner: …` | WCOL [does not run this SQL](queries.md#write-this-instead). The rest of the message says which part |

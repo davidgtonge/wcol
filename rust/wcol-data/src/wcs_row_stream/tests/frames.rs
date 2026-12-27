@@ -8,8 +8,8 @@ fn wcs_egress_writes_whole_frames_of_at_most_a_slot() {
     const BATCHES: usize = 12;
     const ROWS: usize = 64;
     const SLOT: usize = 200;
-    let mut egresses: Vec<RowBatchWcsEgress> = (0..PARTITIONS)
-        .map(|_| RowBatchWcsEgress::with_frame_bytes(SLOT))
+    let mut egresses: Vec<RowBatchWcsEgress> = (0..PARTITIONS as u32)
+        .map(|part| RowBatchWcsEgress::of_partition(part, SLOT, SendDictionaries::Referenced))
         .collect();
     let mut wires = vec![Vec::new(); PARTITIONS];
     let mut frames = 0usize;
@@ -35,15 +35,14 @@ fn wcs_egress_writes_whole_frames_of_at_most_a_slot() {
             for row in 0..ROWS {
                 rows.push((batch * PARTITIONS * ROWS + part * ROWS + row) as i64);
             }
-            let mut owned = OwnedWcolBatch::empty();
-            owned.push_i64_column(0, rows, vec![1; ROWS]);
-            owned.set_row_count(ROWS).unwrap();
-            egress.push_batch_partition(owned, part as u32).unwrap();
+            let owned =
+                OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, rows, vec![1; ROWS])]).unwrap();
+            egress.push_batch(owned).unwrap();
             drain(egress, &mut wires[part]);
         }
     }
     for (part, egress) in egresses.iter_mut().enumerate() {
-        egress.push_end_partition(part as u32).unwrap();
+        egress.push_end().unwrap();
         drain(egress, &mut wires[part]);
     }
     assert!(frames > 4 * PARTITIONS, "{frames} frames");
@@ -74,14 +73,15 @@ fn wcs_egress_writes_whole_frames_of_at_most_a_slot() {
 fn frames_build_their_column_views_in_one_room() {
     const ROWS: usize = 4096;
     const SLOT: usize = 1024;
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, (0..ROWS as i64).collect(), vec![1; ROWS]);
-    batch.push_i64_column(
-        1,
-        (0..ROWS as i64).map(|v| v << 20).collect(),
-        vec![1; ROWS],
-    );
-    batch.set_row_count(ROWS).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, (0..ROWS as i64).collect(), vec![1; ROWS]),
+        OwnedColumn::i64(
+            1,
+            (0..ROWS as i64).map(|v| v << 20).collect(),
+            vec![1; ROWS],
+        ),
+    ])
+    .unwrap();
     let mut egress = RowBatchWcsEgress::with_frame_bytes(SLOT);
     egress.push_batch(batch).unwrap();
     let room = (egress.views.as_ptr(), egress.views.capacity());
@@ -97,9 +97,7 @@ fn frames_build_their_column_views_in_one_room() {
 
 #[test]
 fn direct_feed_includes_end() {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![9], vec![1]);
-    batch.set_row_count(1).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![9], vec![1])]).unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();
     egress.push_end().unwrap();
@@ -126,9 +124,8 @@ fn a_frame_no_row_stream_has_fails_the_reader() {
 
 #[test]
 fn fragmented_chunks_round_trip_one_batch() {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![1, 2, 3], vec![1; 3]);
-    batch.set_row_count(3).unwrap();
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![1, 2, 3], vec![1; 3])]).unwrap();
 
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();

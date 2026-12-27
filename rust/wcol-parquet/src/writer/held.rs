@@ -12,12 +12,17 @@ pub(super) struct Held {
     pub(super) rows: usize,
     /// A bit a row, set where it has a value; none for a required column.
     pub(super) present: Vec<u8>,
-    /// The rows' values, unless their batches gave `ids`.
-    pub(super) values: Values,
-    /// The dictionary `ids` index, shared with the batches that gave it; none for a column of
-    /// plain values.
-    pub(super) dictionary: Option<DictEntries>,
-    pub(super) ids: Vec<u32>,
+    pub(super) values: HeldValues,
+}
+
+/// The values of a column's held rows, as every batch of its row group so far gave them.
+pub(super) enum HeldValues {
+    Plain(Values),
+    /// Ids of the entries of `dictionary`, shared with the batches that gave it.
+    Ids {
+        dictionary: DictEntries,
+        ids: Vec<u32>,
+    },
 }
 
 /// A column's rows, ready to encode.
@@ -34,20 +39,35 @@ impl Held {
         Self {
             rows: 0,
             present: Vec::new(),
-            values: Values::new(schema.physical),
-            dictionary: None,
-            ids: Vec::new(),
+            values: HeldValues::Plain(Values::new(schema.physical)),
         }
     }
 
-    /// Append `column`'s rows `rows`. Returns the bytes their byte arrays now hold, 0 for any
-    /// other values.
+    /// The dictionary the rows' ids index; none if they are plain values.
+    pub(super) fn dictionary(&self) -> Option<&DictEntries> {
+        match &self.values {
+            HeldValues::Plain(_) => None,
+            HeldValues::Ids { dictionary, .. } => Some(dictionary),
+        }
+    }
+
+    /// Bytes the rows' byte arrays take, with their overhead; 0 for ids and any other values.
+    pub(super) fn value_bytes(&self) -> usize {
+        match &self.values {
+            HeldValues::Plain(Values::Bytes { ends, bytes }) => {
+                bytes.len() + ends.len() * BYTE_ARRAY_OVERHEAD
+            }
+            HeldValues::Plain(_) | HeldValues::Ids { .. } => 0,
+        }
+    }
+
+    /// Append `column`'s rows `rows`, plain or ids as the rows held are.
     pub(super) fn extend(
         &mut self,
         schema: &ParquetSinkColumn,
         column: &WcolColumn<'_>,
         rows: Selected<'_>,
-    ) -> WcolResult<usize> {
+    ) -> WcolResult<()> {
         let at = self.rows;
         self.rows += rows.len();
         let nulls = column.nulls();
@@ -60,20 +80,22 @@ impl Held {
             return Err(schema.null_in_required());
         }
         let rows = rows.filter(|&row| has_value(nulls, row));
-        let values = &mut self.values;
-        match column {
-            WcolColumn::I64 { values: from, .. } => {
+        match (&mut self.values, column) {
+            (HeldValues::Plain(values), WcolColumn::I64 { values: from, .. }) => {
                 values.extend(schema, rows.map(|row| Entry::Int(from.get(row))))
             }
-            WcolColumn::F64 { values: from, .. } => {
+            (HeldValues::Plain(values), WcolColumn::F64 { values: from, .. }) => {
                 values.extend(schema, rows.map(|row| Entry::Float(from.get(row))))
             }
-            WcolColumn::Utf8 { .. } => {
+            (HeldValues::Plain(values), WcolColumn::Utf8 { .. }) => {
                 values.extend(schema, rows.map(|row| Entry::Bytes(column.text(row))))
             }
-            WcolColumn::DictId { ids, .. } => {
-                self.ids.extend(rows.map(|row| ids[row]));
-                Ok(0)
+            (HeldValues::Ids { ids, .. }, WcolColumn::DictId { ids: from, .. }) => {
+                ids.extend(rows.map(|row| from[row]));
+                Ok(())
+            }
+            (HeldValues::Plain(_), WcolColumn::DictId { .. }) | (HeldValues::Ids { .. }, _) => {
+                Err("a row group holds plain values and ids of one column".into())
             }
         }
     }
@@ -81,28 +103,36 @@ impl Held {
     /// The rows as they are encoded: ids index only the dictionary entries they use, in
     /// first-use order. A row group holding a subset of a batch's rows (a filter's, or one
     /// partition's) would otherwise write the batch's whole dictionary.
-    pub(super) fn into_chunk(mut self, schema: &ParquetSinkColumn) -> WcolResult<Chunk> {
-        if let Some(dictionary) = &self.dictionary {
-            let entries = dictionary.as_entries();
-            let mut places = vec![u32::MAX; entries.len()];
-            let mut used = Vec::new();
-            for id in &mut self.ids {
-                let place = places.get_mut(*id as usize);
-                let place = place.ok_or("dictionary id out of range")?;
-                if *place == u32::MAX {
-                    *place = used.len() as u32;
-                    used.push(*id as usize);
+    pub(super) fn into_chunk(self, schema: &ParquetSinkColumn) -> WcolResult<Chunk> {
+        let (values, ids) = match self.values {
+            HeldValues::Plain(values) => (values, None),
+            HeldValues::Ids {
+                dictionary,
+                mut ids,
+            } => {
+                let entries = dictionary.as_entries();
+                let mut places = vec![u32::MAX; entries.len()];
+                let mut used = Vec::new();
+                for id in &mut ids {
+                    let place = places.get_mut(*id as usize);
+                    let place = place.ok_or("dictionary id out of range")?;
+                    if *place == u32::MAX {
+                        *place = used.len() as u32;
+                        used.push(*id as usize);
+                    }
+                    *id = *place;
                 }
-                *id = *place;
+                let mut values = Values::new(schema.physical);
+                let used = used.into_iter().filter_map(|id| entries.get(id));
+                values.extend(schema, used)?;
+                (values, Some(ids))
             }
-            let used = used.into_iter().filter_map(|id| entries.get(id));
-            self.values.extend(schema, used)?;
-        }
+        };
         Ok(Chunk {
             rows: self.rows,
             present: self.present,
-            values: self.values,
-            ids: self.dictionary.map(|_| self.ids),
+            values,
+            ids,
         })
     }
 }
@@ -151,13 +181,12 @@ impl Values {
         }
     }
 
-    /// Append `from`. Returns the bytes byte arrays now hold, 0 for any other values. The type
-    /// is matched once for all of them, not for each.
+    /// Append `from`. The type is matched once for all of them, not for each.
     pub(super) fn extend<'a>(
         &mut self,
         schema: &ParquetSinkColumn,
         mut from: impl Iterator<Item = Entry<'a>>,
-    ) -> WcolResult<usize> {
+    ) -> WcolResult<()> {
         let int = |value| match value {
             Entry::Int(value) => Ok(value),
             _ => Err(mismatch(schema)),
@@ -173,14 +202,14 @@ impl Values {
                     1 => true,
                     value => return Err(format!("boolean value {value} is not 0 or 1").into()),
                 });
-                Ok::<_, WcolError>(())
-            })?,
+                Ok(())
+            }),
             Self::I32(values) => from.try_for_each(|value| {
                 let value = int(value)?;
                 let narrow = i32::try_from(value);
                 values.push(narrow.map_err(|_| schema.past_int32(value))?);
-                Ok::<_, WcolError>(())
-            })?,
+                Ok(())
+            }),
             Self::I64(values) => from.try_for_each(|value| match value {
                 Entry::Int(value) => {
                     values.push(value);
@@ -194,36 +223,31 @@ impl Values {
                     Ok(())
                 }
                 Entry::Bytes(_) | Entry::Float(_) => Err(mismatch(schema)),
-            })?,
+            }),
             Self::F32(values) => {
-                from.try_for_each(|value| float(value).map(|v| values.push(v as f32)))?;
+                from.try_for_each(|value| float(value).map(|v| values.push(v as f32)))
             }
-            Self::F64(values) => from.try_for_each(|value| float(value).map(|v| values.push(v)))?,
-            Self::Bytes { ends, bytes } => {
-                let before = bytes.len() + ends.len() * BYTE_ARRAY_OVERHEAD;
-                from.try_for_each(|value| {
-                    let Entry::Bytes(value) = value else {
-                        return Err(mismatch(schema));
-                    };
-                    if schema.physical == PhysicalType::FixedLenByteArray
-                        && value.len() != schema.type_length as usize
-                    {
-                        return Err("value length does not match FIXED_LEN_BYTE_ARRAY".into());
-                    }
-                    if schema.field_id.is_some() && std::str::from_utf8(value).is_err() {
-                        return Err(WcolError::new(
-                            ErrorClass::BadInput,
-                            format!("column {} holds text that is not UTF-8", schema.name),
-                        ));
-                    }
-                    bytes.extend_from_slice(value);
-                    ends.push(bytes.len());
-                    Ok(())
-                })?;
-                return Ok(bytes.len() + ends.len() * BYTE_ARRAY_OVERHEAD - before);
-            }
+            Self::F64(values) => from.try_for_each(|value| float(value).map(|v| values.push(v))),
+            Self::Bytes { ends, bytes } => from.try_for_each(|value| {
+                let Entry::Bytes(value) = value else {
+                    return Err(mismatch(schema));
+                };
+                if schema.physical == PhysicalType::FixedLenByteArray
+                    && value.len() != schema.type_length as usize
+                {
+                    return Err("value length does not match FIXED_LEN_BYTE_ARRAY".into());
+                }
+                if schema.field_id.is_some() && std::str::from_utf8(value).is_err() {
+                    return Err(WcolError::new(
+                        ErrorClass::BadInput,
+                        format!("column {} holds text that is not UTF-8", schema.name),
+                    ));
+                }
+                bytes.extend_from_slice(value);
+                ends.push(bytes.len());
+                Ok(())
+            }),
         }
-        Ok(0)
     }
 
     pub(super) fn len(&self) -> usize {

@@ -10,11 +10,11 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 use wcol_cache::Blocks;
+use wcol_data::stop::Until;
 use wcol_host::file_at::temp_file;
 use wcol_lake::catalog::{self, Catalog, Rest};
 use wcol_lake::Lake;
@@ -86,13 +86,15 @@ fn ask(engine: &Engine, sql: &str) -> Value {
         workers: WORKERS,
         memory: MEMORY,
         row_cap: 0,
+        answer: u64::MAX,
         ahead: CACHE / 2,
         time: None,
     };
-    let answer = (engine.locate(&hits, None))
-        .and_then(|hits| engine.plan(&[hits], sql.into(), limits))
-        .and_then(|planned| planned.run(WORKERS, &AtomicBool::new(false)))
-        .expect(sql);
+    let answer = (engine.locate(&hits, None, &Until::Never))
+        .and_then(|hits| engine.plan(&[hits], sql.into(), limits, &Until::Never))
+        .and_then(|planned| planned.run(WORKERS))
+        .expect(sql)
+        .expect("an answer of any size");
     let mut answer: Value = serde_json::from_str(&answer.json).expect("JSON");
     answer["rows"].take()
 }

@@ -10,6 +10,7 @@ use wcol::query::RemoteVersion;
 use wcol::remote::Stores;
 use wcol_cache::Blocks;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 use wcol_host::file_at::{read_exact_at, write_all_at};
 use wcol_host::run_native::RangeRead;
 use wcol_lake::{Lake, Snapshot};
@@ -61,11 +62,11 @@ impl Remote {
     }
 
     /// Read what planning a query over `version` needs, to be kept for the queries to come.
-    pub fn warm(&self, version: &Snapshot) -> WcolResult<()> {
+    pub fn warm(&self, version: &Snapshot, until: &Until) -> WcolResult<()> {
         let lake = self.lake()?;
-        let mut files = lake.find(version, None)?.files;
+        let mut files = lake.find(version, None, until)?.files;
         files.truncate(WARM_FILES);
-        self.footers.of(&lake.s3, &[files]).map(drop)
+        self.footers.of(&lake.s3, &[files], until).map(drop)
     }
 
     /// Have as many connections open as a query may use, by way of a file of `version`. One opened
@@ -79,13 +80,19 @@ impl Remote {
         self.queries.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// `file` as the source of `query`.
-    pub fn cached<'a>(&'a self, file: &'a dyn RemoteVersion, query: u32) -> CachedFile<'a> {
+    /// `file` as the source of `query`, which wants it `until` then.
+    pub fn cached<'a>(
+        &'a self,
+        file: &'a dyn RemoteVersion,
+        query: u32,
+        until: &'a Until,
+    ) -> CachedFile<'a> {
         CachedFile {
             id: wcol_cache::File::new(file.identity(), file.size()),
             file,
             blocks: &self.blocks,
             query,
+            until,
         }
     }
 
@@ -104,12 +111,13 @@ pub struct CachedFile<'a> {
     id: wcol_cache::File,
     blocks: &'a Blocks,
     query: u32,
+    until: &'a Until,
 }
 
 impl CachedFile<'_> {
     fn fetch(&self, bytes: Range<u64>) -> WcolResult<Vec<u8>> {
         let mut fetched = vec![0; (bytes.end - bytes.start) as usize];
-        self.file.read_exact_at(&mut fetched, bytes.start)?;
+        (self.file).read_until(&mut fetched, bytes.start, self.until)?;
         Ok(fetched)
     }
 
@@ -134,7 +142,7 @@ impl std::fmt::Debug for CachedFile<'_> {
 impl RangeRead for CachedFile<'_> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
         let fetch = |bytes| self.fetch(bytes);
-        (self.blocks).read(&self.id, offset, buf, self.query, fetch)
+        (self.blocks).read(&self.id, offset, buf, self.query, self.until, fetch)
     }
 }
 

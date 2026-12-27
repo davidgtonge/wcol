@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::aws::Api;
 use wcol_remote::s3;
@@ -29,11 +30,11 @@ pub enum Catalog {
 }
 
 impl Catalog {
-    /// Where the current metadata of `table` is.
-    pub fn metadata_location(&self, table: &IcebergName) -> WcolResult<String> {
+    /// Where the current metadata of `table` is, asked `until` then.
+    pub fn metadata_location(&self, table: &IcebergName, until: &Until) -> WcolResult<String> {
         match self {
             Self::Rest(rest) => rest.metadata_location(table),
-            Self::Glue(glue) => glue.metadata_location(table),
+            Self::Glue(glue) => glue.metadata_location(table, until),
         }
     }
 }
@@ -46,14 +47,14 @@ impl Glue {
     /// shows before a query comes.
     pub fn with(config: s3::Config, database: &str) -> WcolResult<Self> {
         let api = Api::new(config, "AWSGlue")?;
-        api.ask("GetDatabase", &json!({ "Name": database }))?;
+        api.ask("GetDatabase", &json!({ "Name": database }), &Until::Never)?;
         Ok(Self(api))
     }
 
-    fn metadata_location(&self, table: &IcebergName) -> WcolResult<String> {
+    fn metadata_location(&self, table: &IcebergName, until: &Until) -> WcolResult<String> {
         let (database, name) = (table.namespace.join("."), &table.table);
         let asked = json!({ "DatabaseName": database, "Name": name });
-        let answer = self.0.ask("GetTable", &asked)?;
+        let answer = self.0.ask("GetTable", &asked, until)?;
         glue_location(&answer["Table"]).map_err(|why| {
             let why = format!("table {database}.{name} {why}");
             WcolError::new(ErrorClass::Refused, why)

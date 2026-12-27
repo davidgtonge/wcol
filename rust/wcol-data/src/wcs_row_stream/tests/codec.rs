@@ -2,15 +2,17 @@ use super::*;
 
 #[test]
 fn a_partition_stream_sends_only_the_entries_its_rows_reference() {
-    let scan_dict = dict_bytes(4, 3, &[b"a", b"bb", b"ccc", b"dddd", b"eeeee", b"ffffff"]);
+    let scan_dict = dict_bytes(&[b"a", b"bb", b"ccc", b"dddd", b"eeeee", b"ffffff"]);
     let batch = |scope: u32, ids: Vec<u32>, nulls: Vec<u8>| {
-        let rows = ids.len();
-        let mut dict = scan_dict.clone();
-        dict.scope = scope;
-        let mut batch = OwnedWcolBatch::empty();
+        let _rows = ids.len();
+        let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            3,
+            ids,
+            nulls,
+            scan_dict.clone(),
+        )])
+        .unwrap();
         batch.set_scope(scope);
-        batch.push_dict_id_column(3, ids, nulls, dict);
-        batch.set_row_count(rows).unwrap();
         batch
     };
     let sent = vec![
@@ -20,11 +22,11 @@ fn a_partition_stream_sends_only_the_entries_its_rows_reference() {
         // The next row group starts its own local numbering.
         batch(5, vec![0, 0], vec![0, 1]),
     ];
-    let mut egress = RowBatchWcsEgress::new();
+    let mut egress = partition_egress(1);
     for batch in &sent {
-        egress.push_batch_partition(batch.clone(), 1).unwrap();
+        egress.push_batch(batch.clone()).unwrap();
     }
-    egress.push_end_partition(1).unwrap();
+    egress.push_end().unwrap();
     let wire = egress.drain_to_vec().unwrap();
 
     let back = decode_partition(&wire);
@@ -47,33 +49,34 @@ fn a_partition_stream_sends_only_the_entries_its_rows_reference() {
 
 #[test]
 fn typed_batches_round_trip_one_byte_at_a_time() {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.set_scope(7);
-    batch.push_i64_column(0, vec![i64::MIN, 0, 42, 7], vec![1, 0, 1, 1]);
-    batch.push_f64_column(
-        1,
-        vec![
-            0.0,
-            -0.0,
-            f64::from_bits(0x7ff0_0000_0000_0001),
-            f64::INFINITY,
-        ],
-        vec![1, 1, 1, 0],
-    );
+    let mut columns = vec![
+        OwnedColumn::i64(0, vec![i64::MIN, 0, 42, 7], vec![1, 0, 1, 1]),
+        OwnedColumn::f64(
+            1,
+            vec![
+                0.0,
+                -0.0,
+                f64::from_bits(0x7ff0_0000_0000_0001),
+                f64::INFINITY,
+            ],
+            vec![1, 1, 1, 0],
+        ),
+    ];
     let mut bytes = Vec::new();
     let mut offsets = vec![0u32];
     for value in [b"".as_slice(), "héllo 你好".as_bytes(), b"a", b"x"] {
         bytes.extend_from_slice(value);
         offsets.push(bytes.len() as u32);
     }
-    batch.push_utf8_column(2, offsets, bytes, vec![1, 1, 0, 1]);
-    batch.push_dict_id_column(
+    columns.push(OwnedColumn::utf8(2, offsets, bytes, vec![1, 1, 0, 1]));
+    columns.push(OwnedColumn::dict_id(
         3,
         vec![0, 1, 2, 1],
         vec![1, 1, 1, 0],
-        dict_bytes(7, 3, &[b"aa", "héllo".as_bytes(), b""]),
-    );
-    batch.set_row_count(4).unwrap();
+        dict_bytes(&[b"aa", "héllo".as_bytes(), b""]),
+    ));
+    let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();
+    batch.set_scope(7);
 
     let back = round_trip(&[batch.clone()]);
     assert_eq!(back.len(), 1);
@@ -82,18 +85,30 @@ fn typed_batches_round_trip_one_byte_at_a_time() {
 
 #[test]
 fn dictionary_is_sent_once_and_scopes_do_not_mix() {
-    let mut first = OwnedWcolBatch::empty();
+    let mut first = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        0,
+        vec![0, 1],
+        vec![1, 1],
+        dict_bytes(&[b"a", b"b"]),
+    )])
+    .unwrap();
     first.set_scope(1);
-    first.push_dict_id_column(0, vec![0, 1], vec![1, 1], dict_bytes(1, 0, &[b"a", b"b"]));
-    first.set_row_count(2).unwrap();
-    let mut second = OwnedWcolBatch::empty();
+    let mut second = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        0,
+        vec![1],
+        vec![1],
+        dict_bytes(&[b"a", b"b"]),
+    )])
+    .unwrap();
     second.set_scope(1);
-    second.push_dict_id_column(0, vec![1], vec![1], dict_bytes(1, 0, &[b"a", b"b"]));
-    second.set_row_count(1).unwrap();
-    let mut other = OwnedWcolBatch::empty();
+    let mut other = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        0,
+        vec![0, 1],
+        vec![1, 1],
+        DictEntries::int64(&[9, 8]),
+    )])
+    .unwrap();
     other.set_scope(2);
-    other.push_dict_id_column(0, vec![0, 1], vec![1, 1], dict_int(2, 0, &[9, 8]));
-    other.set_row_count(2).unwrap();
 
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(first.clone()).unwrap();
@@ -147,10 +162,14 @@ fn dictionary_is_sent_once_and_scopes_do_not_mix() {
 fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
     let batch = |scope: u32, entries: &[&[u8]], ids: Vec<u32>| {
         let rows = ids.len();
-        let mut batch = OwnedWcolBatch::empty();
+        let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            0,
+            ids,
+            vec![1; rows],
+            dict_bytes(entries),
+        )])
+        .unwrap();
         batch.set_scope(scope);
-        batch.push_dict_id_column(0, ids, vec![1; rows], dict_bytes(scope, 0, entries));
-        batch.set_row_count(rows).unwrap();
         batch
     };
     // As many rows as entries, so each run of a scope sends its dictionary.
@@ -164,7 +183,8 @@ fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
         egress.push_batch(batch.clone()).unwrap();
     }
     assert_eq!(egress.scope, Some(1));
-    assert_eq!(egress.sent_dict_entries, HashMap::from([(0, 2)]));
+    let sent_entries = HashMap::from([(0, Sent::Entries(2))]);
+    assert_eq!(egress.dictionaries, SentDictionaries::Whole(sent_entries));
     egress.push_end().unwrap();
     let wire = egress.drain_to_vec().unwrap();
     let mut dictionaries = 0;
@@ -177,16 +197,20 @@ fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(&wire).unwrap();
     ingress.finish_feed().unwrap();
-    assert_eq!(ingress.dicts.keys().collect::<Vec<_>>(), [&(1, 0)]);
+    let left = ScopedColumn {
+        scope: 1,
+        column: 0,
+    };
+    assert_eq!(ingress.dicts.keys().collect::<Vec<_>>(), [&left]);
     for (sent, back) in sent.iter().zip(&ingress.take_batches()) {
         assert_same_batch(sent, back);
     }
 
-    let mut egress = RowBatchWcsEgress::new();
+    let mut egress = partition_egress(0);
     for batch in &sent {
-        egress.push_batch_partition(batch.clone(), 0).unwrap();
+        egress.push_batch(batch.clone()).unwrap();
     }
-    egress.push_end_partition(0).unwrap();
+    egress.push_end().unwrap();
     let back = decode_partition(&egress.drain_to_vec().unwrap());
     for (sent, back) in sent.iter().zip(&back) {
         assert_eq!(dict_values(back), dict_values(sent));
@@ -200,10 +224,14 @@ fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
 fn an_empty_dictionary_goes_as_a_frame_of_no_entries() {
     let batch = |scope: u32, entries: &[&[u8]], nulls: Vec<u8>| {
         let rows = nulls.len();
-        let mut batch = OwnedWcolBatch::empty();
+        let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            0,
+            vec![0; rows],
+            nulls,
+            dict_bytes(entries),
+        )])
+        .unwrap();
         batch.set_scope(scope);
-        batch.push_dict_id_column(0, vec![0; rows], nulls, dict_bytes(scope, 0, entries));
-        batch.set_row_count(rows).unwrap();
         batch
     };
     let sent = [
@@ -229,11 +257,11 @@ fn an_empty_dictionary_goes_as_a_frame_of_no_entries() {
         assert_same_batch(sent, back);
     }
 
-    let mut egress = RowBatchWcsEgress::new();
+    let mut egress = partition_egress(0);
     for batch in &sent {
-        egress.push_batch_partition(batch.clone(), 0).unwrap();
+        egress.push_batch(batch.clone()).unwrap();
     }
-    egress.push_end_partition(0).unwrap();
+    egress.push_end().unwrap();
     let back = decode_partition(&egress.drain_to_vec().unwrap());
     assert_eq!(back.len(), sent.len());
     for (sent, back) in sent.iter().zip(&back) {
@@ -245,13 +273,17 @@ fn an_empty_dictionary_goes_as_a_frame_of_no_entries() {
 /// entries; then the dictionary goes once and later rows send ids.
 #[test]
 fn a_dictionary_is_sent_once_its_rows_would_cost_as_much() {
-    let dict = dict_bytes(1, 0, &[b"a", b"b", b"c", b"d", b"e"]);
+    let dict = dict_bytes(&[b"a", b"b", b"c", b"d", b"e"]);
     let batch = |ids: Vec<u32>| {
-        let mut batch = OwnedWcolBatch::empty();
-        batch.set_scope(1);
         let rows = ids.len();
-        batch.push_dict_id_column(0, ids, vec![1; rows], dict.clone());
-        batch.set_row_count(rows).unwrap();
+        let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            0,
+            ids,
+            vec![1; rows],
+            dict.clone(),
+        )])
+        .unwrap();
+        batch.set_scope(1);
         batch
     };
     let batches = [batch(vec![4, 0]), batch(vec![1, 1]), batch(vec![2, 3])];
@@ -284,9 +316,8 @@ fn random_mixed_batches_round_trip() {
     };
     for _ in 0..24 {
         let rows = (next() % 6) as usize;
-        let mut batch = OwnedWcolBatch::empty();
+        let mut columns = Vec::new();
         let scope = (next() % 3) as u32 + 1;
-        batch.set_scope(scope);
         let mut i64s = Vec::with_capacity(rows);
         let mut i_nulls = Vec::with_capacity(rows);
         let mut f64s = Vec::with_capacity(rows);
@@ -315,16 +346,17 @@ fn random_mixed_batches_round_trip() {
             ids.push((next() % 3) as u32);
             d_nulls.push(if next() % 6 == 0 { 0 } else { 1 });
         }
-        batch.push_i64_column(0, i64s, i_nulls);
-        batch.push_f64_column(1, f64s, f_nulls);
-        batch.push_utf8_column(2, offsets, bytes, u_nulls);
-        batch.push_dict_id_column(
+        columns.push(OwnedColumn::i64(0, i64s, i_nulls));
+        columns.push(OwnedColumn::f64(1, f64s, f_nulls));
+        columns.push(OwnedColumn::utf8(2, offsets, bytes, u_nulls));
+        columns.push(OwnedColumn::dict_id(
             3,
             ids,
             d_nulls,
-            dict_bytes(scope, 3, &[b"a", "é".as_bytes(), b""]),
-        );
-        batch.set_row_count(rows).unwrap();
+            dict_bytes(&[b"a", "é".as_bytes(), b""]),
+        ));
+        let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();
+        batch.set_scope(scope);
         let back = round_trip(&[batch.clone()]);
         assert_eq!(back.len(), 1);
         assert_same_batch(&batch, &back[0]);
@@ -337,10 +369,14 @@ fn random_mixed_batches_round_trip() {
 #[test]
 fn interleaved_frames_passed_on_keep_each_source_s_dictionaries() {
     let batch = |scope: u32, entries: &[&[u8]]| {
-        let mut batch = OwnedWcolBatch::empty();
+        let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            0,
+            vec![1, 0],
+            vec![1; 2],
+            dict_bytes(entries),
+        )])
+        .unwrap();
         batch.set_scope(scope);
-        batch.push_dict_id_column(0, vec![1, 0], vec![1; 2], dict_bytes(scope, 0, entries));
-        batch.set_row_count(2).unwrap();
         batch
     };
     let sent = [
@@ -409,4 +445,40 @@ fn frames_passed_on_must_end_whole() {
     feed(&mut forward, &wire).unwrap();
     forward.finish_feed().unwrap();
     assert!(feed(&mut forward, &wire).is_err());
+}
+
+/// Two scopes' dictionaries of one column number and length, and one renumbered onto that
+/// number, each go and decode as themselves, on a single stream and on a partition's.
+#[test]
+fn dictionaries_of_one_column_number_stay_apart_on_a_stream() {
+    let batch = |scope: u32, column: u32, entries: &[&[u8]]| {
+        let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            column,
+            vec![1, 0, 1],
+            vec![1; 3],
+            dict_bytes(entries),
+        )])
+        .unwrap();
+        batch.renumber(scope, |_| Some(0)).unwrap();
+        batch
+    };
+    let sent = [
+        batch(1, 0, &[b"a", b"b"]),
+        batch(2, 0, &[b"c", b"d"]),
+        batch(3, 5, &[b"e", b"f"]),
+        batch(1, 0, &[b"a", b"b"]),
+    ];
+    for (sent, back) in sent.iter().zip(&round_trip(&sent)) {
+        assert_same_batch(sent, back);
+    }
+    let mut egress = partition_egress(0);
+    for batch in &sent {
+        egress.push_batch(batch.clone()).unwrap();
+    }
+    egress.push_end().unwrap();
+    let back = decode_partition(&egress.drain_to_vec().unwrap());
+    assert_eq!(back.len(), sent.len());
+    for (sent, back) in sent.iter().zip(&back) {
+        assert_eq!(dict_values(back), dict_values(sent));
+    }
 }

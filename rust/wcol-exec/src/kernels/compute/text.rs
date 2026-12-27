@@ -11,10 +11,7 @@ use std::sync::Arc;
 use wcol_aggregate::Fold;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
-use wcol_data::{
-    text_end, utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, WcolBatch,
-    WcolColumn,
-};
+use wcol_data::{text_end, utf8_span, DictEntries, DictionaryId, Entries, WcolBatch, WcolColumn};
 
 use crate::program::compute::{Ends, Matches, TextMap};
 pub(crate) use regex::REGEX_BYTES;
@@ -63,9 +60,10 @@ impl Growth {
             TextMap::Replace { from, to } if to.len() > from.len() && !from.is_empty() => {
                 times(to.len(), from.len())
             }
-            TextMap::Trim { .. } | TextMap::Replace { .. } | TextMap::Substring { .. } => {
-                times(1, 1)
-            }
+            TextMap::Trim { .. }
+            | TextMap::Replace { .. }
+            | TextMap::Substring { .. }
+            | TextMap::SplitPart { .. } => times(1, 1),
             TextMap::Affix { before, after } => Self {
                 text: before.len() + after.len(),
                 ..times(1, 1)
@@ -94,8 +92,10 @@ pub struct Text {
 
 /// A [`TextMap`], its pattern compiled.
 enum Map {
-    /// Boxed: its two engines and their caches are large.
-    Regexp(Box<Replace>),
+    /// The first match. Boxed: its two engines and their caches are large.
+    ReplaceFirst(Box<Replace>),
+    /// Each match.
+    ReplaceAll(Box<Replace>),
     Lower,
     Upper,
     Trim {
@@ -110,6 +110,10 @@ enum Map {
         skip: usize,
         length: Option<usize>,
     },
+    SplitPart {
+        separator: String,
+        part: i64,
+    },
     Affix {
         before: String,
         after: String,
@@ -123,7 +127,13 @@ impl Map {
                 pattern,
                 replacement,
                 matches,
-            } => Self::Regexp(Box::new(Replace::new(pattern, replacement, *matches)?)),
+            } => {
+                let replace = Box::new(Replace::new(pattern, replacement)?);
+                match matches {
+                    Matches::First => Self::ReplaceFirst(replace),
+                    Matches::All => Self::ReplaceAll(replace),
+                }
+            }
             TextMap::Lower => Self::Lower,
             TextMap::Upper => Self::Upper,
             TextMap::Trim { ends, of } => Self::Trim {
@@ -139,6 +149,10 @@ impl Map {
                     as usize,
                 length: length.map(|length| length as usize),
             },
+            TextMap::SplitPart { separator, part } => Self::SplitPart {
+                separator: separator.clone(),
+                part: *part,
+            },
             TextMap::Affix { before, after } => Self::Affix {
                 before: before.clone(),
                 after: after.clone(),
@@ -150,14 +164,16 @@ impl Map {
     /// ([`first_seen`]): only for a replacement the automata run, about five times the cost
     /// of a planned one.
     fn repeats_cost(&self) -> bool {
-        matches!(self, Self::Regexp(replace) if !replace.regex.planned())
+        matches!(self, Self::ReplaceFirst(replace) | Self::ReplaceAll(replace)
+            if !replace.regex.planned())
     }
 
     /// `value` mapped, onto `out`: the map is matched once a value, and its loop over the
     /// value's bytes is its own. A replacement takes any bytes; the others need UTF-8.
     fn map_into(&mut self, value: &[u8], out: &mut Vec<u8>) -> WcolResult<()> {
         match self {
-            Self::Regexp(replace) => replace.replace_into(value, out),
+            Self::ReplaceFirst(replace) => replace.replace_first(value, out),
+            Self::ReplaceAll(replace) => replace.replace_all(value, out),
             Self::Lower => cased_into(utf8(value)?, out, u8::to_ascii_lowercase, lower),
             Self::Upper => cased_into(utf8(value)?, out, u8::to_ascii_uppercase, upper),
             Self::Trim { ends, of } => {
@@ -175,6 +191,10 @@ impl Map {
                 let rest = &value[char_start(value, skip)..];
                 let end = length.map_or(rest.len(), |length| char_start(rest, length));
                 out.extend_from_slice(&rest.as_bytes()[..end]);
+            }
+            Self::SplitPart { separator, part } => {
+                let piece = split_part(utf8(value)?, separator, *part);
+                out.extend_from_slice(piece.as_bytes());
             }
             Self::Affix { before, after } => {
                 out.extend_from_slice(before.as_bytes());
@@ -263,6 +283,30 @@ fn replaced_into(value: &str, from: &str, to: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(&value.as_bytes()[done..]);
 }
 
+/// The piece of `value` that [`TextMap::SplitPart`] of `separator` and `part` gives.
+fn split_part<'a>(value: &'a str, separator: &str, part: i64) -> &'a str {
+    // Past `usize`, past every value's pieces.
+    let nth = usize::try_from(part.unsigned_abs()).unwrap_or(usize::MAX);
+    let Some(skip) = nth.checked_sub(1) else {
+        return "";
+    };
+    if separator.is_empty() {
+        let mut chars = value.char_indices();
+        let found = match part > 0 {
+            true => chars.nth(skip),
+            false => chars.nth_back(skip),
+        };
+        return found.map_or("", |(at, c)| &value[at..at + c.len_utf8()]);
+    }
+    // Counted from the first, as `rsplit` would pair overlapping separators from the end.
+    let skip = match part > 0 {
+        true => Some(skip),
+        false => value.split(separator).count().checked_sub(nth),
+    };
+    let piece = skip.and_then(|skip| value.split(separator).nth(skip));
+    piece.unwrap_or("")
+}
+
 /// Where `value`'s code point after the first `skip` starts: its end if it has no more.
 fn char_start(value: &str, skip: usize) -> usize {
     (value.char_indices().nth(skip)).map_or(value.len(), |(at, _)| at)
@@ -276,7 +320,7 @@ enum Held {
     /// kept while the input's batches have it.
     Mapped {
         from: DictionaryId,
-        dictionary: DictionaryValues,
+        dictionary: DictEntries,
     },
 }
 
@@ -288,7 +332,7 @@ pub(crate) enum TextView<'a> {
     },
     /// Over `dictionary`, by the input's ids.
     Mapped {
-        dictionary: &'a DictionaryValues,
+        dictionary: &'a DictEntries,
     },
 }
 
@@ -334,17 +378,13 @@ impl Text {
     ) -> WcolResult<()> {
         let rows = batch.row_count;
         match input {
-            WcolColumn::DictId { dictionary, .. } => {
-                let from = dictionary.id();
-                let entries = dictionary.as_entries();
-                let derived = |dictionary| DictionaryValues {
-                    scope: from.0,
-                    column,
-                    entries: dictionary,
-                };
+            WcolColumn::DictId {
+                column, dictionary, ..
+            } => {
+                let from = batch.dictionary_id(column, dictionary);
                 if !matches!(self.held, Held::Mapped { from: had, .. } if had == from) {
                     self.held = Held::Plain;
-                    let dictionary = derived(mapped(&mut self.map, self.growth, entries)?);
+                    let dictionary = mapped(&mut self.map, self.growth, dictionary.as_entries())?;
                     self.held = Held::Mapped { from, dictionary };
                 }
                 Ok(())

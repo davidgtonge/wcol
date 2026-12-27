@@ -7,9 +7,12 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_http::Body;
 use wcol_plan::plan::iceberg_table::tables_alone;
 use wcol_remote::s3::S3;
 use wcol_remote::turns::Turns;
+use wcol_request::room::{held, Room};
+use wcol_request::stop::{Stop, Watch};
 
 use crate::client::{Athena, CATALOG};
 use crate::executions::Executions;
@@ -21,6 +24,18 @@ const DELEGATED: usize = 128;
 /// The most of a reason that a header gives.
 const REASON_CHARS: usize = 200;
 
+/// How long the queries of Athena's own API take at most.
+#[derive(Clone, Copy, Debug)]
+pub struct Times {
+    /// How long a request to start a query, or after one that runs, waits for its end. Clients ask
+    /// only every second or so, and hear at once of one that has ended by then.
+    pub hold: Duration,
+    /// How long one may work here, `None` for as long as it takes.
+    pub work: Option<Duration>,
+    /// How long one's answer waits for room.
+    pub room: Duration,
+}
+
 /// Athena, and what has gone there.
 pub struct Beside {
     pub(crate) athena: Athena,
@@ -29,8 +44,8 @@ pub struct Beside {
     pub(crate) workgroups: Workgroups,
     /// Started through its API.
     pub(crate) executions: Executions,
-    /// How long a request to start a query, or after one that runs, waits for its end.
-    pub(crate) hold: Duration,
+    pub(crate) room: Arc<Room>,
+    pub(crate) times: Times,
     turns: Turns,
     /// Queries answered here.
     kept: AtomicU64,
@@ -44,24 +59,25 @@ pub struct Handed {
     /// Where it was answered and why, for the reply's headers.
     pub headers: Vec<(&'static str, String)>,
     /// `None` where too many wait for Athena already.
-    pub answer: Option<WcolResult<String>>,
+    pub answer: Option<WcolResult<Body>>,
 }
 
 impl Beside {
-    /// A request of Athena's API to start a query, or after one that runs, waits for its end as
-    /// long as `hold`.
-    pub fn new(athena: Athena, s3: Arc<S3>, hold: Duration) -> Self {
-        Self {
+    /// Answers are held while `room` has any for them. As much again is for those that the clients of
+    /// its API may ask for again.
+    pub fn new(athena: Athena, s3: Arc<S3>, room: Arc<Room>, times: Times) -> WcolResult<Self> {
+        Ok(Self {
             athena,
             s3,
             workgroups: Workgroups::default(),
-            executions: Executions::default(),
-            hold,
+            executions: Executions::new(room.size() as usize)?,
+            room,
+            times,
             turns: Turns::new(DELEGATED),
             kept: AtomicU64::new(0),
             delegated: AtomicU64::new(0),
             scanned: AtomicU64::new(0),
-        }
+        })
     }
 
     /// `sql` with each table that it names in Athena's database named alone.
@@ -74,8 +90,15 @@ impl Beside {
         self.kept.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Athena's answer to `sql`, which was not answered here, for `why`.
-    pub fn delegate(&self, sql: &str, row_cap: u32, why: &WcolError) -> Handed {
+    /// Athena's answer to `sql`, which was not answered here, for `why`, and is wanted until whoever
+    /// asked `is_gone`.
+    pub fn delegate(
+        &self,
+        sql: &str,
+        row_cap: u32,
+        why: &WcolError,
+        is_gone: &(dyn Fn() -> bool + Sync),
+    ) -> Handed {
         show_fault(why);
         let mut headers = vec![
             ("x-wcol-engine", "athena".into()),
@@ -88,11 +111,15 @@ impl Beside {
             };
         };
         self.delegated.fetch_add(1, Ordering::Relaxed);
-        let answer = self.athena.run(sql, row_cap).map(|answer| {
+        // For as long as Athena lets it run.
+        let (stop, mut share) = (Stop::default(), self.room.share());
+        let ran = Watch::new(&stop, None, is_gone)
+            .over(|until| self.athena.run(sql, row_cap, &mut share, until));
+        let answer = ran.map(|answer| {
             self.scanned.fetch_add(answer.scanned, Ordering::Relaxed);
             headers.push(("x-wcol-athena-query", header_text(&answer.id)));
             headers.push(("x-wcol-athena-scanned", answer.scanned.to_string()));
-            answer.json
+            held(Box::new(answer.json), share)
         });
         Handed {
             headers,

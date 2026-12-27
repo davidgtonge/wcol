@@ -1,6 +1,9 @@
+mod events;
+mod scratch;
+
 use super::*;
 use crate::agg::Agg;
-use crate::grow::{ask_to_grow, give_back, most, next_size, old_buffer, refused};
+use crate::grow::{give_back, most, next_size, old_buffer, refused};
 use crate::stream::MAX_FRAME;
 use crate::table::TableSize;
 use crate::testutil::spec;
@@ -121,17 +124,38 @@ fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
         block_memory: 8 * key_bytes,
         limit: Limit::default(),
     };
-    let mut r = Reducer::new(config).unwrap();
+    let r = Reducer::new(config).unwrap().common;
     assert_eq!(r.resident.table.capacity(Part::Keys), key_bytes);
-    ask_to_grow(&mut r, Part::Keys).unwrap();
-    let Some((_, Io::Grow { growth, .. })) = r.pending else {
-        panic!("no growth");
-    };
-    let Growth::Table { part, to } = growth else {
+    let grown = grow::growth(&r, Source::Streams, Part::Keys).unwrap();
+    let Some(Grown::Table { part, to }) = grown.map(|growth| growth.of) else {
         panic!("not the table's growth");
     };
     assert!(matches!(part, Part::Keys));
     assert_eq!(to, u32::MAX as usize);
+}
+
+/// A table that holds more groups than its config plans, as one does past its first spill when
+/// its columns are narrow, grows no further: the size it would step to is below its own.
+#[test]
+fn a_table_past_its_planned_groups_grows_no_further() {
+    let schema = Schema::new(1, 0, 0, vec![spec(2, Agg::SumInt)]).unwrap();
+    let config = Config {
+        schema: schema.clone(),
+        inputs: 1,
+        frame_bytes: MAX_FRAME,
+        emit: None,
+        groups: 2,
+        start_groups: 2,
+        key_bytes: 2 * schema.max_key_bytes(),
+        sketch_bytes: 0,
+        io_bytes: Config::min_io_bytes(&schema),
+        block_memory: 0,
+        limit: Limit::default(),
+    };
+    let mut r = Reducer::new(config).unwrap().common;
+    table::grow(&mut r.resident.table, Part::Groups, 1_000).unwrap();
+    let growth = grow::growth(&r, Source::Streams, Part::Groups).unwrap();
+    assert!(growth.is_none());
 }
 
 /// The receiving reducer's first spill finds its table past the config's size, every column
@@ -154,7 +178,7 @@ fn a_first_spill_at_the_widest_widths_reopens_the_table_at_its_opening_size() {
         block_memory: 1 << 20,
         limit: Limit::default(),
     };
-    let mut r = Reducer::new(config).unwrap();
+    let mut r = Reducer::new(config).unwrap().common;
     let TableSize {
         groups,
         key_bytes: keys,

@@ -2,12 +2,14 @@
 //! into, the day or time a text is as a DATE or TIMESTAMP, the number a BOOLEAN is, and whether
 //! a comparison of two holds.
 
-use super::plan::{casts_to_text, exact_number, expr_to_literal, timestamp, Exact};
-use super::{Expr, Ident, PlanError};
+use super::plan::{
+    exact_number, expr_to_literal, moved, timestamp, Exact, Interval, MICROS_PER_DAY,
+};
+use super::{CastKind, CastType, Expr, PlanError};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use wcol_data::catalog::TimeUnit;
-use wcol_data::date::days_from_text;
+use wcol_data::date::{days_from_text, shift};
 use wcol_predicate::{CmpOp, Literal};
 
 /// `left || right` of two texts, or NULL beside one or another NULL.
@@ -22,10 +24,10 @@ pub(super) fn joined<'a>(left: &Expr<'a>, right: &Expr<'a>) -> Option<Expr<'a>> 
 }
 
 /// `expr AS to`: itself where it is NULL, or a text cast to text.
-pub(super) fn cast<'a>(expr: Expr<'a>, to: Ident<'a>) -> Expr<'a> {
+pub(super) fn cast<'a>(expr: Expr<'a>, to: CastType<'a>) -> Expr<'a> {
     match expr {
         Expr::Null => expr,
-        Expr::Str(_) if casts_to_text(to) => expr,
+        Expr::Str(_) if to.kind == CastKind::Text => expr,
         _ => Expr::Cast {
             expr: Box::new(expr),
             to,
@@ -36,7 +38,7 @@ pub(super) fn cast<'a>(expr: Expr<'a>, to: Ident<'a>) -> Expr<'a> {
 /// The day `expr` is, counted from 1970-01-01: `DATE '2020-01-02'`, or a text cast to a DATE.
 pub(super) fn date(expr: &Expr<'_>) -> Option<i64> {
     match expr {
-        Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case("date") => match expr.as_ref() {
+        Expr::Cast { expr, to } if to.kind == CastKind::Date => match expr.as_ref() {
             Expr::Str(text) => day(text),
             _ => None,
         },
@@ -45,16 +47,33 @@ pub(super) fn date(expr: &Expr<'_>) -> Option<i64> {
 }
 
 /// The seconds from 1970-01-01 that `expr` is: a text cast to a TIMESTAMPTZ if `utc`, and to a
-/// TIMESTAMP if not.
+/// TIMESTAMP if not; or such a time, or a DATE, moved by an INTERVAL.
 pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
-    let ty = if utc { "timestamptz" } else { "timestamp" };
+    if let Some((from, by)) = moved(expr) {
+        return later(from, by, utc);
+    }
     match expr {
-        Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case(ty) => match expr.as_ref() {
-            Expr::Str(text) => Some(timestamp(text, utc)?.read_in(TimeUnit::Micros)),
-            _ => None,
-        },
+        Expr::Cast { expr, to } if to.kind == (CastKind::Timestamp { utc }) => {
+            match expr.as_ref() {
+                Expr::Str(text) => Some(timestamp(text, utc)?.read_in(TimeUnit::Micros)),
+                _ => None,
+            }
+        }
         _ => None,
     }
+}
+
+/// `from` moved `by`. A DATE's midnight makes a TIMESTAMP without a time zone, as does none
+/// with one: the days and months an instant moves by are a time zone's.
+fn later(from: &Expr<'_>, by: Interval, utc: bool) -> Option<Exact> {
+    if utc && (by.months != 0 || by.days != 0) {
+        return None;
+    }
+    let micros = match date(from) {
+        Some(days) if !utc => days.checked_mul(MICROS_PER_DAY)?,
+        _ => time(from, utc)?.micros()?,
+    };
+    shift(micros, MICROS_PER_DAY, by.months, by.fixed()?).map(Exact::of_micros)
 }
 
 /// Whether `expr` is one value for every row, and none that is NULL.
@@ -67,7 +86,7 @@ pub(super) fn is_constant(expr: &Expr<'_>) -> bool {
 /// `expr` as a comparison reads it: `TRUE` is 1 and `FALSE` 0, as a BOOLEAN column holds them.
 pub(super) fn operand(expr: Expr<'_>) -> Expr<'_> {
     match &expr {
-        Expr::Cast { expr: value, to } if to.0.eq_ignore_ascii_case("boolean") => match **value {
+        Expr::Cast { expr: value, to } if to.kind == CastKind::Boolean => match **value {
             Expr::Int(value @ (0 | 1)) => Expr::Int(value),
             _ => expr,
         },
@@ -95,11 +114,7 @@ pub(super) fn is_number(expr: &Expr<'_>) -> bool {
 /// `expr` as a condition: DuckDB casts a number to a BOOLEAN, true where it is not 0.
 pub(super) fn condition(expr: Expr<'_>) -> Expr<'_> {
     match is_number(&expr) {
-        true => Expr::Compare {
-            op: CmpOp::NotEq,
-            left: Box::new(operand(expr)),
-            right: Box::new(Expr::Int(0)),
-        },
+        true => Expr::compare(CmpOp::NotEq, operand(expr), Expr::Int(0)),
         false => expr,
     }
 }
@@ -169,7 +184,7 @@ mod tests {
     }
 
     fn date_of(day: &str) -> Expr<'_> {
-        cast(text(day), Ident("DATE"))
+        Expr::cast(text(day), "DATE")
     }
 
     #[test]
@@ -225,7 +240,7 @@ mod tests {
         assert_eq!(joined(&text("a"), &text("%")), Some(text("a%")));
         assert_eq!(joined(&text("a"), &Expr::Null), Some(Expr::Null));
         assert_eq!(joined(&text("a"), &Expr::Int(1)), None);
-        assert_eq!(cast(Expr::Null, Ident("DATE")), Expr::Null);
-        assert_eq!(cast(text("a"), Ident("VARCHAR")), text("a"));
+        assert_eq!(cast(Expr::Null, CastType::named("DATE")), Expr::Null);
+        assert_eq!(cast(text("a"), CastType::named("VARCHAR")), text("a"));
     }
 }

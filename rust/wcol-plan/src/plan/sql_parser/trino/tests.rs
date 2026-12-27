@@ -1,5 +1,5 @@
 use super::super::{parse_query, Names};
-use super::{read, Alike, SPACES};
+use super::{by_all, read, Alike, SPACES};
 
 const COLUMNS: [(&str, Alike); 6] = [
     ("id", Alike::Yes),
@@ -16,6 +16,18 @@ fn means(sql: &str, expected: &str) {
     let mut query = parse_query(sql).unwrap();
     assert_eq!(read(&mut query, &COLUMNS, &made_up), Ok(()), "{sql}");
     assert_eq!(query, parse_query(expected).unwrap(), "{sql}");
+}
+
+#[test]
+fn a_group_or_order_by_all_is_told_from_a_column_in_quotes() {
+    assert!(by_all("SELECT id FROM t GROUP BY All"));
+    assert!(by_all("SELECT id FROM t ORDER BY All DESC"));
+    for sql in [
+        r#"SELECT "all" FROM t GROUP BY "all""#,
+        "SELECT id FROM t GROUP BY id UNION ALL SELECT 'group by all'",
+    ] {
+        assert!(!by_all(sql), "{sql}");
+    }
 }
 
 fn refused(sql: &str, columns: &[(&str, Alike)]) -> Result<(), &'static str> {
@@ -58,8 +70,8 @@ fn reads_trinos_names() {
         ("date_trunc('hour', at)", "date_trunc('hour', at)"),
         ("trim(url, 'x')", "trim(url, 'x')"),
         (
-            "regexp_replace(url, '\\d', '<$0>')",
-            "regexp_replace(url, '\\d', '<\\0>', 'g')",
+            "regexp_replace(url, '[0-9]', '<$0>')",
+            "regexp_replace(url, '[0-9]', '<\\0>', 'g')",
         ),
         (
             "regexp_replace(url, 'a')",
@@ -164,6 +176,22 @@ fn names_columns_by_their_places() {
         let alike = [("id", Alike::Yes), ("url", Alike::Yes)];
         assert_eq!(read(&mut query, &alike, &made_up), Ok(()), "{sql}");
         assert_eq!(query, parse_query(expected).unwrap(), "{sql}");
+    }
+}
+
+#[test]
+fn a_cast_names_its_type_as_trino_does() {
+    for to in [
+        "float8",
+        "int4",
+        "text",
+        "datetime",
+        "timestamptz",
+        "TIMESTAMP WITH TIME ZONE",
+    ] {
+        let sql = format!("SELECT CAST('2020-01-01' AS {to}) AS c FROM t");
+        let why = "a cast but to INTEGER, BIGINT, DOUBLE, VARCHAR, DATE or TIMESTAMP";
+        assert_eq!(refused(&sql, &COLUMNS), Err(why), "{to}");
     }
 }
 

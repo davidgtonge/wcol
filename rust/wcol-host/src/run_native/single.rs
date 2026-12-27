@@ -5,20 +5,20 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use wcol_exec::transport::spill::{Grant, GrowPlan};
+use wcol_exec::transport::spill::GrowPlan;
 
-use super::claims::Claims;
 use super::io::{run_io, Completion, Io};
 use super::measure::Ended;
-use super::memory::{Memory, Pool};
+use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
-use super::run::{finish, park, start, wake, Enqueue};
-use super::task::{ended, waiting, Host, Slot};
+use super::run::{BadTransition, Idle, Passed, Taken};
+use super::table::Started;
+use super::task::{ended, waiting, Host, Slot, Table};
 use wcol_data::error::WcolResult;
 
-use super::{NativeError, Run, Source};
+use super::{NativeError, Prepared, Source};
 
 /// The most steps a seeded run delays a read or spill op.
 const MAX_IO_DELAY: u64 = 8;
@@ -31,23 +31,25 @@ pub enum Order {
     Seeded(u64),
 }
 
-/// Run the tasks in `slots`, each unopened or parked, to their end, each ended as it finishes,
-/// and its memory credited to `pool` then: the tasks, and what the pool did.
+/// Run the tasks of `prepared`, each unopened or parked, to their end, each ended as it finishes,
+/// and its memory credited to the pool then: the tasks, and what the pool did. Once `stop` is set
+/// the run fails when the task that runs ends its pass.
 pub(super) fn run<W: Write>(
-    mut slots: Vec<Slot<W>>,
-    claims: Claims,
-    pool: Pool,
+    prepared: Prepared<W, Order>,
     sources: &[Source],
-    order: Order,
+    stop: &AtomicBool,
 ) -> Result<(Vec<Ended<W>>, Memory), NativeError> {
-    let mut sched = Sched {
-        run: vec![Run::Idle; slots.len()],
-        tiers: slots.iter().map(Slot::tier).collect(),
-        completions: slots.iter().map(|_| VecDeque::new()).collect(),
-        sources,
+    let Prepared {
+        tasks,
         claims,
         pool,
-        ready: Vec::new(),
+        executor: order,
+    } = prepared;
+    let mut sched = Sched {
+        tiers: tasks.iter().map(Slot::tier).collect(),
+        table: Table::new(tasks, claims, pool),
+        sources,
+        stop,
         pending: Vec::new(),
         clock: 0,
         pick: match order {
@@ -55,63 +57,64 @@ pub(super) fn run<W: Write>(
             Order::Seeded(seed) => Some(SplitMix(seed)),
         },
     };
-    sched.wake(&(0..slots.len()).collect::<Vec<_>>());
     loop {
-        sched.deliver_due();
-        let Some(at) = sched.next_ready() else {
-            if let Some(due) = sched.pending.iter().map(|io| io.due).min() {
-                sched.clock = due;
-                continue;
+        sched.deliver_due()?;
+        let Some(index) = sched.next_ready() else {
+            let table = &mut sched.table;
+            match table.idle(sched.pending.len(), 0) {
+                Idle::Done => {
+                    let (slots, pool) = sched.table.into_slots();
+                    return Ok((ended(slots)?, pool.memory()));
+                }
+                // Only a completion due later can wake a task: go on to the first.
+                Idle::Wait => {
+                    let due = sched.pending.iter().map(|io| io.due).min();
+                    sched.clock = due.unwrap_or(sched.clock);
+                }
+                Idle::RefuseGrowths => table.refuse_growths()?,
+                Idle::Stalled => {
+                    let waiting = waiting(table.slots());
+                    return Err(NativeError::Stalled { waiting });
+                }
             }
-            let refused = sched.pool.refuse_waiting();
-            if !refused.is_empty() {
-                sched.answer_waiting(refused, Grant::Refused);
-                continue;
-            }
-            let waiting = waiting(&slots);
-            if waiting.is_empty() {
-                return Ok((ended(slots)?, sched.pool.memory()));
-            }
-            return Err(NativeError::Stalled { waiting });
+            continue;
         };
         sched.clock += 1;
-        if !sched.pool.open(at) {
-            // Queued again once a task ends.
+        let Some(Started { at, task, room }) = sched.table.start(index)? else {
             continue;
-        }
-        sched.run[at] = start(sched.run[at])?;
-        let mut task = slots[at].take_task()?;
-        loop {
-            let finished = task.run_until_blocked(at, &mut sched)?;
-            let run = sched.run[at];
-            let next = if finished { finish(run)? } else { park(run)? };
-            sched.run[at] = next;
-            if next != Run::Running {
-                break;
-            }
-        }
-        slots[at] = match sched.run[at] {
-            Run::Finished => {
-                let mut end = task.end()?;
-                end.held = sched.pool.ended(at);
-                sched.ready.extend(sched.pool.woken());
-                sched.grant_waiting();
-                Slot::Ended(end)
-            }
-            _ => Slot::Parked(task),
         };
+        let mut task = match task {
+            Taken::Open(task) => task,
+            Taken::Unopened(unopened) => {
+                let session = unopened.session(room)?;
+                unopened.opened(session)
+            }
+        };
+        loop {
+            let ran = task.run_until_blocked(at, &mut sched);
+            if sched.cancelled() {
+                return Err(NativeError::Cancelled);
+            }
+            let finished = ran?;
+            match sched.table.passed(at, task, finished)?.0 {
+                Passed::Again(again) => task = again,
+                Passed::Parked => break,
+                Passed::End(task) => {
+                    let end = task.end()?;
+                    sched.table.ended(at, end)?;
+                    break;
+                }
+            }
+        }
     }
 }
 
 /// The scheduling state, which the one thread owns.
-struct Sched<'a> {
-    run: Vec<Run>,
+struct Sched<'a, W> {
+    table: Table<W>,
     tiers: Vec<u32>,
-    completions: Vec<VecDeque<Completion>>,
     sources: &'a [Source<'a>],
-    claims: Claims,
-    pool: Pool,
-    ready: Vec<usize>,
+    stop: &'a AtomicBool,
     pending: Vec<Pending>,
     /// Task runs so far.
     clock: u64,
@@ -126,109 +129,125 @@ struct Pending {
     completion: Completion,
 }
 
-impl Sched<'_> {
+impl<W> Sched<'_, W> {
+    /// Where in the ready queue the task to run next is.
     fn next_ready(&mut self) -> Option<usize> {
-        let index = match &mut self.pick {
-            _ if self.ready.is_empty() => return None,
-            None => earliest_tier(&self.ready, &self.tiers)?,
-            Some(rng) => rng.below(self.ready.len() as u64) as usize,
-        };
-        Some(self.ready.swap_remove(index))
+        let ready = self.table.ready();
+        match &mut self.pick {
+            _ if ready.is_empty() => None,
+            None => earliest_tier(ready, &self.tiers),
+            Some(rng) => Some(rng.below(ready.len() as u64) as usize),
+        }
     }
 
-    /// Queue `completion` for task `at`: now, or after a seeded delay.
-    fn complete(&mut self, at: usize, completion: Completion) {
+    /// Give `completion` back to task `at`, which runs, or have it land after a seeded delay.
+    fn complete(&mut self, at: usize, completion: Completion) -> Option<Completion> {
         let delay = match &mut self.pick {
             None => 0,
             Some(rng) => rng.below(MAX_IO_DELAY + 1),
         };
         if delay == 0 {
-            self.completions[at].push_back(completion);
-        } else {
-            self.pending.push(Pending {
-                due: self.clock + delay,
-                task: at,
-                completion,
-            });
+            return Some(completion);
         }
+        self.pending.push(Pending {
+            due: self.clock + delay,
+            task: at,
+            completion,
+        });
+        None
     }
 
-    /// Answer the growths of `tasks`, which waited.
-    fn answer_waiting(&mut self, tasks: Vec<usize>, grant: Grant) {
-        for &at in &tasks {
-            self.completions[at].push_back(Completion::Grown(grant));
-        }
-        self.wake(&tasks);
-    }
-
-    /// Grant the waiting growths that memory given back has room for.
-    fn grant_waiting(&mut self) {
-        let granted = self.pool.granted();
-        self.answer_waiting(granted, Grant::Granted);
-    }
-
-    fn deliver_due(&mut self) {
+    fn deliver_due(&mut self) -> Result<(), BadTransition> {
         let clock = self.clock;
         let (due, later): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|io| io.due <= clock);
         self.pending = later;
         for io in due {
-            self.completions[io.task].push_back(io.completion);
-            self.wake(&[io.task]);
+            // A read that lands for a task that has ended is dropped here.
+            self.table.landed(io.task, io.completion)?;
         }
+        Ok(())
     }
 }
 
-impl Host for Sched<'_> {
+impl<W> Host for Sched<'_, W> {
     fn completions(&mut self, at: usize) -> VecDeque<Completion> {
-        std::mem::take(&mut self.completions[at])
+        self.table.completions(at)
     }
 
     fn wake(&mut self, tasks: &[usize]) {
         for &at in tasks {
-            let (run, enqueue) = wake(self.run[at]);
-            self.run[at] = run;
-            if enqueue == Enqueue::Yes {
-                self.ready.push(at);
-            }
+            self.table.wake(at);
         }
     }
 
     fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
-        self.claims.next(task)
+        self.table.claim(task)
     }
 
-    /// One thread has no submission queue to fill.
     // Nothing outside a run on one thread reads how far it has got.
     fn progressed(&mut self) {}
 
+    /// One thread has no submission queue to fill.
     fn reserve(&mut self, _at: usize) -> bool {
         true
     }
 
-    fn submit(&mut self, at: usize, job: Io) {
+    fn submit(&mut self, at: usize, job: Io) -> Option<Completion> {
         let completion = run_io(self.sources, job);
-        self.complete(at, completion);
+        self.complete(at, completion)
     }
 
-    fn spilled(&mut self, at: usize) {
-        let waited = Duration::ZERO;
-        self.complete(at, Completion::Spilled { waited });
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
+        let grant = self.table.grow(at, plan)?;
+        self.complete(at, Completion::Grown(grant))
     }
 
-    fn grow(&mut self, at: usize, plan: GrowPlan) {
-        if let Some(ok) = self.pool.grow(at, plan) {
-            self.complete(at, Completion::Grown(Grant::of(ok)));
-        }
-    }
-
-    fn grown(&mut self, at: usize) {
-        self.pool.grown(at);
-        self.grant_waiting();
+    fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
+        self.table.grown(at).map(drop)
     }
 
     fn cancelled(&self) -> bool {
-        false
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::claims::Claims;
+    use super::super::memory::{Floor, Pool, ScanFloor};
+    use super::super::tests::{parked, passing};
+    use super::*;
+
+    /// The memory a task gives back once it has grown is granted to a growth that waits for it,
+    /// before the task ends.
+    #[test]
+    fn a_growth_that_waits_has_what_another_gives_back() {
+        let plan = |extra_bytes, temporary_bytes| GrowPlan {
+            extra_bytes,
+            temporary_bytes,
+            or_spill_rows: false,
+        };
+        let scan = Floor {
+            scan: Some(ScanFloor::default()),
+            ..Floor::default()
+        };
+        let pool = Pool::new(10, 0, vec![scan; 2]).unwrap();
+        let tasks = vec![parked(passing(1, true)), parked(passing(2, true))];
+        let mut sched = Sched {
+            tiers: vec![0; 2],
+            table: Table::new(tasks, Claims::new(&[]), pool),
+            sources: &[],
+            stop: &AtomicBool::new(false),
+            pending: Vec::new(),
+            clock: 0,
+            pick: None,
+        };
+        assert!(sched.grow(0, plan(2, 8)).is_some());
+        assert!(sched.grow(1, plan(8, 0)).is_none(), "it waits");
+        assert!(sched.completions(1).is_empty());
+        sched.grown(0).unwrap();
+        assert_eq!(sched.completions(1).len(), 1);
     }
 }

@@ -44,10 +44,10 @@ fn row_ids_name_rows_of_the_scans_own_row_groups() {
 #[test]
 fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {
     assert_eq!(answer(4, 6, More::Claimable), Answer::Give(4));
-    assert_eq!(answer(4, 2, More::Claiming), Answer::Give(2));
+    assert_eq!(answer(4, 2, More::Claiming(1)), Answer::Give(2));
     assert_eq!(answer(1, 3, More::Nothing), Answer::Give(1));
     assert_eq!(answer(4, 0, More::Claimable), Answer::Claim);
-    assert_eq!(answer(4, 0, More::Claiming), Answer::Hold);
+    assert_eq!(answer(4, 0, More::Claiming(1)), Answer::Hold);
     assert_eq!(answer(4, 0, More::Nothing), Answer::NoMore);
 }
 
@@ -159,32 +159,6 @@ fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
         assert!(copied <= charged, "{physical:?}: {copied} > {charged}");
         assert!(charged < (growth + 1) * charge, "{physical:?}: {charged}");
     }
-}
-
-#[test]
-fn errors_name_the_catalog_column_and_the_file_row_group() {
-    let names = ["EventTime".to_string(), "URL".to_string()];
-    let error = Error::Column(ColumnError {
-        column: 1,
-        row_group: 1,
-        problem: Problem::HeaderTooLarge,
-    });
-    let described = describe(error, &names, &[at(0, 40), at(0, 41)]);
-    assert_eq!(
-        described.as_str(),
-        "scanner: column URL in row group 41: HeaderTooLarge"
-    );
-    // Past the scan's buffers: WCOL's limit on a valid file.
-    assert_eq!(described.class(), ErrorClass::Refused);
-    let invalid = Error::Column(ColumnError {
-        column: 0,
-        row_group: 0,
-        problem: Problem::Rows,
-    });
-    assert_eq!(
-        describe(invalid, &names, &[at(0, 40)]).class(),
-        ErrorClass::BadInput
-    );
 }
 
 /// Row groups 0..3 of planned columns 0 and 1, column 1's footer bounds 10..=19, none, and

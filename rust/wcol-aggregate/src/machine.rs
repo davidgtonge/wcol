@@ -1,533 +1,561 @@
 //! The step machine: applies the host's event, drives the reducer to its next operation and
 //! returns it as an action.
+//!
+//! [`advance`] alone moves the reducer from phase to phase, and only this module's functions say
+//! which comes next: what they call gets [`Common`], which has no phase in it, or its parts. A
+//! move that runs the next phase takes it whole, as that phase may use any of it. The others, and
+//! the work every move calls, take its parts one by one, `&` those they only read. A step
+//! returns only once the phase waits for the host, or is final:
+//!
+//! | [`Phase`] | Waits for | Goes on to |
+//! |---|---|---|
+//! | `Receiving` | input, a growth | `Spilling`, when a row finds no room; at the streams' end, *E* |
+//! | `Rebuilding` | a read, a growth | `Spilling`, when a row finds no room; at the partition's end, *E* |
+//! | `Spilling` | a write, a seal, room for blocks | as its [`Then`] says: `Receiving`, `Rebuilding` or *N* |
+//! | `Folding` | a growth | `Folding`, for what else it is short of; `Sending`; `Spilling`, when it is refused |
+//! | `Sending` | an output | `Sending`, the next frame; *N* after the last |
+//! | `Closing` | an output: the [`Last`] frames, an empty partial or End | `Closing`, `Finished` |
+//! | `Finished`, `Failed` | nothing | nothing |
+//!
+//! - *E*, a source's end ([`end_fill`]). If it spilled: `Spilling` the groups left, or *N* with
+//!   none left. If not: `Sending`; but pairs that need room to fold wait in `Folding` first, and
+//!   those whose group the next partition goes on folding go to *N*.
+//! - *N*, the next partition ([`next_partition`]): `Rebuilding`, or `Closing` once none is left,
+//!   or a cut to any has all its groups.
+//!
+//! A phase with nothing to wait for is passed over, as `Sending` no groups, and any phase may
+//! go to `Failed`. Each event in each phase is in [`advance`], [`run`] and [`answer_phase`], and
+//! is tried by `tests/events.rs`; what holds whenever a step returns is checked by `check.rs`.
 
 use core::ops::Range;
 
-use crate::grow::{ask_to_grow, ask_to_widen, grow, widen};
-use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES};
-use crate::table::{upsert, Batch, Consumed, GroupTable, TableRows};
+#[cfg(debug_assertions)]
+use crate::check;
+use crate::grow::{answered, ask, give_back, refit};
+use crate::receive::{input_stream, receive, Received};
+use crate::spill::{Fold, Parts, Rebuild, Rebuilt, Spills, Split, Target};
+use crate::stream::{self, HEADER_BYTES};
+use crate::table::{GroupTable, TableRows};
 use crate::{
-    bypass, frame, pack, schema, spill, Action, Charge, Error, Event, Growth, Io, Op, OutputFrame,
-    Partial, PendingFrame, Phase, ReduceStats, Reducer, Then, Workspace,
+    bypass, frame, spill, Action, At, Charge, Common, Error, Event, Folded, Input, Last, Meter, Op,
+    OutputFrame, Partial, Phase, RebuildWait, Receiving, Reducer, Room, Source, Spill, SpillWait,
+    Then,
 };
 
-/// Lend `stream` the host's next `len` bytes, from `origin`, at the start of `buf`, then step
-/// with [`Event::Poll`]. The reducer reads their frames where they lie, and copies only a frame
-/// a buffer's end cuts. `origin` says how much of each frame it checks ([`frame::Origin`]).
-pub fn input_lend(
-    r: &mut Reducer,
-    stream: usize,
-    buf: Box<[u8]>,
-    len: usize,
-    origin: frame::Origin,
-) -> Result<(), Error> {
-    let s = input_stream(r, stream)?;
-    stream::lend(s, buf, len, origin).map_err(|error| Error::Stream { stream, error })
+/// The host's answer to the operation a phase waits for. A failure ends the reducer in any.
+#[derive(Clone, Copy)]
+pub(crate) enum Answer {
+    Done,
+    Refused,
 }
 
-fn input_stream(r: &mut Reducer, stream: usize) -> Result<&mut StreamState, Error> {
-    let s = r.input.streams.get_mut(stream);
-    s.ok_or(Error::NoSuchStream(stream))
-}
-
-/// `stream`'s lent buffer back, once the reducer has read every whole frame in it. The
-/// reducer asks for input only then, so a host reclaims each stream's buffer on
-/// [`Action::NeedInput`].
-pub fn input_reclaim(r: &mut Reducer, stream: usize) -> Option<Box<[u8]>> {
-    r.input.streams.get_mut(stream).and_then(stream::reclaim)
-}
-
-/// Bytes the reducer copied from lent buffers: frames their ends cut.
-pub fn input_carried(r: &Reducer) -> u64 {
-    r.input.streams.iter().map(stream::carried).sum()
-}
+/// A step returned between two rows: [`receiving`] and [`rebuilding`] return only with a wait.
+const NOT_WAITING: Error = Error::Internal("a phase stopped with nothing to wait for");
 
 /// Apply `event`, run until the reducer needs something from the host, and say what.
 pub fn step(r: &mut Reducer, event: Event) -> Action<'_> {
-    r.meter.begin_step();
-    if !matches!(r.phase, Phase::Finished | Phase::Failed(_)) {
-        if let Err(error) = apply(r, event).and_then(|()| drive(r)) {
-            r.phase = Phase::Failed(error);
-            r.pending = None;
-        }
+    #[cfg(debug_assertions)]
+    let before = check::before(r, event);
+    r.common.meter.begin_step();
+    if let Err(error) = advance(r, event) {
+        r.phase = Phase::Failed(error);
     }
-    r.meter.end_step();
+    r.common.meter.end_step();
+    #[cfg(debug_assertions)]
+    check::after(r, before);
     action(r)
 }
 
-fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
-    match event {
-        Event::Poll => {}
+/// Apply `event`, then go from phase to phase, which only this assigns, until one waits for the
+/// host. A finished or failed reducer stays so whatever the event.
+fn advance(r: &mut Reducer, event: Event) -> Result<(), Error> {
+    if let Phase::Finished | Phase::Failed(_) = r.phase {
+        return Ok(());
+    }
+    if let Event::Done(op) | Event::Refused(op) | Event::IoFailed(op) = event {
+        // While only input is asked for, `r.op` is the next operation's, which no host has seen.
+        let between = matches!(
+            r.phase,
+            Phase::Receiving(Receiving {
+                at: At::Between,
+                ..
+            })
+        );
+        if op.0 > r.op.0 || (op == r.op && between) {
+            return Err(Error::NotAsked(op));
+        }
+    }
+    let answer = match event {
+        Event::Done(op) if op == r.op => Some(Answer::Done),
+        Event::Refused(op) if op == r.op => Some(Answer::Refused),
+        Event::IoFailed(op) if op == r.op => return Err(Error::Io(op)),
         Event::InputEnded { stream } => {
             stream::end(input_stream(r, stream)?);
+            None
         }
         Event::InputAbsent { stream } => {
-            let s = input_stream(r, stream)?;
-            stream::absent(s).map_err(|error| Error::Stream { stream, error })?;
+            stream::absent(input_stream(r, stream)?)
+                .map_err(|error| Error::Stream { stream, error })?;
+            None
         }
-        Event::Done(op) => {
-            if let Some((_, io)) = r.pending.filter(|(pending, _)| *pending == op) {
-                r.pending = None;
-                complete(r, io)?;
-            }
+        // A stale or repeated answer says nothing: what the phase waits for is asked again.
+        Event::Poll | Event::Done(_) | Event::Refused(_) | Event::IoFailed(_) => None,
+    };
+    let mut next = match answer {
+        Some(answer) => answer_phase(r, answer),
+        None => run(r),
+    };
+    loop {
+        // Matched, not `?`: that would copy a phase's bytes at every step, for the few that end
+        // one.
+        match next {
+            Ok(Some(phase)) => r.phase = phase,
+            Ok(None) => return Ok(()),
+            Err(error) => return Err(error),
         }
-        Event::IoFailed(op) => {
-            if r.pending.is_some_and(|(pending, _)| pending == op) {
-                return Err(Error::Io(op));
-            }
-        }
-        Event::Refused(op) => {
-            let Some((_, io)) = r.pending.filter(|&(pending, _)| pending == op) else {
-                return Ok(());
-            };
-            r.pending = None;
-            // Only a growth may be refused: a refused write or read failed.
-            let Io::Grow { growth, .. } = io else {
-                return Err(Error::Io(op));
-            };
-            match growth {
-                Growth::Table { part, .. } => {
-                    *r.meter.stats.spill.refused.of(part) += 1;
-                    spill::no_room(r, part, resume(r.phase))?;
-                }
-                Growth::Widen(w) => {
-                    r.meter.stats.spill.refused.widen += 1;
-                    spill::start_spill(r, resume(r.phase), Some(w))?;
-                }
-                Growth::Blocks => r.spills.blocks.refused = true,
-            }
-        }
-    }
-    Ok(())
-}
-
-/// What a spill the table needs in `phase` goes on with: the input, the partition being
-/// rebuilt, or, spilling the pairs a fold has no room for, the partitions it writes.
-pub(super) fn resume(phase: Phase) -> Then {
-    match phase {
-        Phase::Rebuilding => Then::Rebuild,
-        Phase::Folding => Then::Finish,
-        _ => Then::Receive,
+        next = run(r);
     }
 }
 
-/// Record a completed operation. The phase cannot change while an operation is pending, so
-/// each operation completes in the phase that issued it. A completed seal commits its run.
-fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
-    match (&mut r.phase, io) {
-        (Phase::Spilling { run, written, .. }, Io::Write { len, groups, .. }) => {
-            *written += groups;
-            run.bytes += len as u64;
-        }
-        (Phase::Rebuilding, Io::Read { keep, len, .. }) => {
-            let b = r
-                .rebuild
-                .as_mut()
-                .ok_or(Error::Internal("a read for no rebuild"))?;
-            spill::read_done(b, keep, len);
-        }
-        (Phase::Sending { next }, Io::Output { groups, .. }) => {
-            *next += groups;
-            r.frame_sent = true;
-        }
-        (&mut Phase::Sealing { run, then, widen }, Io::Seal { .. }) => {
-            spill::sealed(r, run, then, widen)?
+/// Run a phase that can go on without the host's answer, until it waits or ends: the phase after
+/// it, if it ends.
+fn run(r: &mut Reducer) -> Result<Option<Phase>, Error> {
+    let c = &mut r.common;
+    match &mut r.phase {
+        Phase::Receiving(from) => match from.at {
+            At::Between | At::Applying(_) => receiving(c, from, Room::Made),
+            At::Growing(..) => Ok(None),
+        },
+        Phase::Rebuilding { of, parts, wait } => match wait {
+            None => rebuilding(c, of, *parts, wait, Room::Made),
+            Some(_) => Ok(None),
+        },
+        Phase::Spilling { .. }
+        | Phase::Folding { .. }
+        | Phase::Sending { .. }
+        | Phase::Closing(_)
+        | Phase::Finished
+        | Phase::Failed(_) => Ok(None),
+    }
+}
+
+/// The host answered what the phase waits for: go on with it, to the phase after it, if it ends.
+/// Only bytes to hold may be refused: a refused write, read or output failed.
+fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error> {
+    let (op, c) = (r.op, &mut r.common);
+    r.op = Op(op.0 + 1);
+    match (&mut r.phase, answer) {
+        (Phase::Receiving(from), answer) => match from.at {
+            At::Growing(frame, growth) => {
+                from.at = At::Applying(frame);
+                let room = answered(c, growth, answer)?;
+                receiving(c, from, room)
+            }
+            At::Between | At::Applying(_) => Err(NOT_WAITING),
+        },
+        (Phase::Rebuilding { of, parts, wait }, answer) => match (wait.take(), answer) {
+            (Some(RebuildWait::Read(read)), Answer::Done) => {
+                spill::read_done(of, read.keep, read.len);
+                rebuilding(c, of, *parts, wait, Room::Made)
+            }
+            (Some(RebuildWait::Read(_)), Answer::Refused) => Err(Error::Io(op)),
+            (Some(RebuildWait::Grow(growth)), answer) => {
+                let room = answered(c, growth, answer)?;
+                rebuilding(c, of, *parts, wait, room)
+            }
+            (None, _) => Err(NOT_WAITING),
+        },
+        (Phase::Spilling { spill, then, wait }, answer) => {
+            match (*wait, answer) {
+                (SpillWait::Write { len, groups }, Answer::Done) => {
+                    spill.written += groups;
+                    spill.run.bytes += len as u64;
+                }
+                (SpillWait::KeepBlocks { extra }, Answer::Done) => c.spills.blocks.granted += extra,
+                (SpillWait::KeepBlocks { .. }, Answer::Refused) => spill.run.refused = true,
+                (SpillWait::Seal, Answer::Done) => return sealed(c, spill, then).map(Some),
+                (SpillWait::Write { .. } | SpillWait::Seal, Answer::Refused) => {
+                    return Err(Error::Io(op))
+                }
+            }
+            match write(c, spill)? {
+                Some(next) => {
+                    *wait = next;
+                    Ok(None)
+                }
+                None => sealed(c, spill, then).map(Some),
+            }
         }
         (
-            _,
-            Io::Grow {
-                growth: Growth::Blocks,
-                extra,
-                ..
-            },
-        ) => r.spills.blocks.granted += extra,
-        (
-            Phase::Receiving | Phase::Rebuilding | Phase::Folding,
-            Io::Grow {
+            &mut Phase::Folding {
+                source,
+                level,
                 growth,
-                extra,
-                from_blocks,
-                ..
             },
+            answer,
         ) => {
-            r.spills.blocks.granted -= from_blocks;
-            r.resident.held += extra + from_blocks;
-            match growth {
-                Growth::Table { part, to } => grow(&mut r.resident, &mut r.meter, part, to)?,
-                Growth::Widen(w) => widen(&mut r.resident.table, &mut r.meter, w)?,
-                Growth::Blocks => return Err(Error::Internal("blocks granted twice")),
-            }
+            let room = answered(c, growth, answer)?;
+            fold(c, source, level, room).map(Some)
         }
-        (Phase::Closing, Io::Output { .. }) => r.frame_sent = true,
-        (Phase::Closing, Io::End) => r.phase = Phase::Finished,
-        _ => return Err(Error::Internal("an operation completed in another phase")),
-    }
-    Ok(())
-}
-
-/// Run phases until an operation is pending, input is needed, or the reducer is done.
-fn drive(r: &mut Reducer) -> Result<(), Error> {
-    while r.pending.is_none() {
-        match r.phase {
-            Phase::Receiving => {
-                if !receive(r)? {
-                    return Ok(());
-                }
-            }
-            Phase::Spilling {
-                run,
-                written,
-                then,
-                widen,
-            } => {
-                r.meter.charge(Charge::Other);
-                spill::spill(r, run, written, then, widen)?;
-            }
-            Phase::Rebuilding => spill::rebuild(r)?,
-            Phase::Folding => spill::fold(r)?,
-            Phase::Sending { next } => {
-                r.meter.charge(Charge::Finalize);
-                spill::send(r, next)?;
-            }
-            Phase::Sealing { run, .. } => {
-                r.meter.charge(Charge::Other);
-                issue(r, Io::Seal { run: run.id });
-            }
-            Phase::Closing => {
-                r.meter.charge(Charge::Output);
-                close(r);
-            }
-            Phase::Finished | Phase::Failed(_) => return Ok(()),
+        (Phase::Sending { next, sent }, Answer::Done) => {
+            c.input.passed_rows = None;
+            send(c, *next + sent.groups).map(Some)
         }
+        (Phase::Closing(Last::PassedRows), Answer::Done) => {
+            c.input.passed_rows = None;
+            Ok(Some(close(&c.input, &mut c.meter)))
+        }
+        (Phase::Closing(Last::End), Answer::Done) => Ok(Some(Phase::Finished)),
+        (Phase::Sending { .. } | Phase::Closing(_), Answer::Refused) => Err(Error::Io(op)),
+        (Phase::Finished | Phase::Failed(_), _) => Ok(None),
     }
-    Ok(())
 }
 
 fn action(r: &mut Reducer) -> Action<'_> {
-    match (r.phase, r.pending) {
-        (Phase::Failed(error), _) => Action::Failed(error),
-        (Phase::Finished, _) => Action::Finished,
-        (_, None) => Action::NeedInput,
-        (_, Some((op, Io::Write { run, len, .. }))) => Action::Write {
-            op,
-            run,
-            bytes: &r.ws.spill[..len],
+    let (op, c) = (r.op, &mut r.common);
+    let (bytes, partial) = match &r.phase {
+        Phase::Receiving(from) => match &from.at {
+            At::Between => return Action::NeedInput,
+            At::Growing(_, growth) => return grow(op, growth),
+            At::Applying(_) => return Action::Failed(NOT_WAITING),
         },
-        (
-            _,
-            Some((
-                op,
-                Io::Read {
-                    run,
-                    offset,
-                    until,
-                    keep,
-                    len,
-                },
-            )),
-        ) => Action::Read {
-            op,
-            run,
-            offset,
-            until,
-            buf: &mut r.ws.read[keep..][..len],
-        },
-        (_, Some((op, Io::Seal { run }))) => Action::Seal { op, run },
-        (
-            _,
-            Some((
-                op,
-                Io::Grow {
-                    extra, temporary, ..
-                },
-            )),
-        ) => Action::Grow {
-            op,
-            extra_bytes: extra,
-            temporary_bytes: temporary,
-        },
-        (Phase::Sending { next }, Some((op, Io::Output { groups, bytes }))) => Action::Output {
-            op,
-            frame: OutputFrame {
-                bytes,
-                partial: Some(sent(r, next..next + groups)),
-            },
-        },
-        (_, Some((op, Io::Output { groups, bytes }))) => Action::Output {
-            op,
-            frame: OutputFrame {
-                bytes,
-                partial: Some(sent(r, 0..groups)),
-            },
-        },
-        (_, Some((op, Io::End))) => Action::Output {
-            op,
-            frame: OutputFrame::END,
-        },
-    }
-}
-
-pub(super) fn issue(r: &mut Reducer, io: Io) {
-    r.next_op += 1;
-    r.pending = Some((Op(r.next_op), io));
-}
-
-/// Apply the pending frame, or take the next one. False when every open stream needs bytes.
-fn receive(r: &mut Reducer) -> Result<bool, Error> {
-    if let Some(f) = r.frame {
-        apply_frame(r, f)?;
-        return Ok(true);
-    }
-    r.meter.charge(Charge::Inspect);
-    let mut waiting = false;
-    let mut ready = None;
-    let n = r.input.streams.len();
-    for stream in (r.input.next..n).chain(0..r.input.next) {
-        match stream::inspect(&r.input.streams[stream]) {
-            StreamStatus::FrameReady(frame) => {
-                ready = Some((stream, frame));
-                break;
+        Phase::Rebuilding { wait, .. } => match wait {
+            Some(RebuildWait::Read(read)) => {
+                return Action::Read {
+                    op,
+                    run: read.run,
+                    offset: read.offset,
+                    until: read.until,
+                    buf: &mut c.spills.reading.bytes[read.keep..][..read.len],
+                }
             }
-            StreamStatus::NeedBytes => waiting = true,
-            StreamStatus::Ended => {}
-            StreamStatus::Invalid(StreamError::OutOfMemory) => return Err(Error::OutOfMemory),
-            StreamStatus::Invalid(error) => return Err(Error::Stream { stream, error }),
-        }
-    }
-    match ready {
-        Some((stream, frame)) => {
-            r.input.next = (stream + 1) % n;
-            take_frame(r, stream, frame)?;
-        }
-        None if waiting => return Ok(false),
-        None => finish(r)?,
-    }
-    Ok(true)
-}
-
-/// One move on the pending frame: decode its next slice, apply the decoded rows (spilling if
-/// the table fills), or release it once every row is applied.
-fn apply_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
-    let (_, end) = f.decoded;
-    match (f.next == end, end == f.header.rows) {
-        (true, true) => {
-            r.meter.charge(Charge::Release);
-            release_frame(r, f)
-        }
-        (true, false) => {
-            r.meter.charge(Charge::Decode);
-            decode_slice(r, f);
-            Ok(())
-        }
-        (false, _) => {
-            r.meter.charge(Charge::Upsert);
-            apply_slice(r, f)
-        }
-    }
-}
-
-/// Every row of `f` is applied: count its passed rows and let its stream move on.
-fn release_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
-    stream::consume(&mut r.input.streams[f.stream], f.frame);
-    r.input.passed_rows = r
-        .input
-        .passed_rows
-        .checked_add(f.header.passed_rows)
-        .ok_or(Error::PassedRowsOverflow)?;
-    r.frame = None;
-    Ok(())
-}
-
-/// Copy `f`'s next slice of rows into the workspace.
-fn decode_slice(r: &mut Reducer, f: PendingFrame) {
-    let end = f.decoded.1;
-    let n = (f.header.rows - end).min(r.setup.dims.frame_rows);
-    let payload = stream::payload(&r.input.streams[f.stream], f.frame);
-    let ws = &mut r.ws;
-    let schema = &r.setup.config.schema;
-    frame::decode_rows(
-        payload,
-        schema,
-        &f.header,
-        end..end + n,
-        frame::RowsOut {
-            key_offsets: &mut ws.key_offsets,
-            hashes: &mut ws.hashes,
-            states: &mut ws.rows,
+            Some(RebuildWait::Grow(growth)) => return grow(op, growth),
+            None => return Action::Failed(NOT_WAITING),
         },
-    );
-    r.frame = Some(PendingFrame {
-        decoded: (end, end + n),
-        ..f
-    });
-}
-
-/// Apply `f`'s decoded rows not yet applied, growing the table or spilling when it fills.
-fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
-    let ((start, end), rw) = (f.decoded, r.setup.dims.row_words);
-    let (from, to) = (f.next - start, end - start);
-    let payload = stream::payload(&r.input.streams[f.stream], f.frame);
-    let batch = Batch {
-        key_offsets: &r.ws.key_offsets[from..=to],
-        keys: f.header.keys(payload),
-        hashes: &r.ws.hashes[from..to],
-        rows: &r.ws.rows[from * rw..to * rw],
-        sketches: f.header.sketches(payload),
+        Phase::Spilling { spill, wait, .. } => {
+            let run = spill.run.id;
+            return match *wait {
+                SpillWait::Write { len, .. } => Action::Write {
+                    op,
+                    run,
+                    bytes: &c.spills.writing.bytes[..len],
+                },
+                SpillWait::Seal => Action::Seal { op, run },
+                SpillWait::KeepBlocks { extra } => Action::Grow {
+                    op,
+                    extra_bytes: extra,
+                    temporary_bytes: 0,
+                },
+            };
+        }
+        Phase::Folding { growth, .. } => return grow(op, growth),
+        &Phase::Sending { next, sent } => (sent.bytes, Some(partial(c, next..next + sent.groups))),
+        Phase::Closing(Last::PassedRows) => {
+            let empty = frame::bytes(c.setup.config.written(), 0, 0, 0);
+            (HEADER_BYTES + empty, Some(partial(c, 0..0)))
+        }
+        Phase::Closing(Last::End) => (HEADER_BYTES, None),
+        Phase::Finished => return Action::Finished,
+        Phase::Failed(error) => return Action::Failed(*error),
     };
-    let before = r.resident.table.len();
-    let consumed = upsert(&mut r.resident.table, batch, &mut r.ws.ids).map_err(Error::Aggregate)?;
-    let applied = upserted(
-        &r.resident.table,
-        &mut r.meter.stats,
-        consumed,
-        before,
-        to - from,
-    )?;
-    match &mut r.intake {
-        bypass::Intake::ByKey { brought, saved } => {
-            let ends = &r.ws.key_offsets[from..=from + applied];
-            let fixed = bypass::fixed(rw);
-            let (b, s) = bypass::took(ends, &r.ws.ids[..applied], before, fixed);
-            (*brought, *saved) = (*brought + b, *saved + s);
+    let frame = OutputFrame { bytes, partial };
+    Action::Output { op, frame }
+}
+
+fn grow(op: Op, growth: &crate::Growth) -> Action<'static> {
+    Action::Grow {
+        op,
+        extra_bytes: growth.extra,
+        temporary_bytes: growth.temporary,
+    }
+}
+
+/// Take the streams' rows, once the table got `room` for the next, until the host must grow the
+/// table or bring input, or the phase ends. An empty table takes any row, so a spill lets the
+/// rows advance.
+fn receiving(c: &mut Common, from: &mut Receiving, mut room: Room) -> Result<Option<Phase>, Error> {
+    loop {
+        match (room, &from.at) {
+            (Room::Made, _) => {}
+            (Room::Grow(growth), &At::Applying(frame)) => {
+                from.at = At::Growing(frame, growth);
+                return Ok(None);
+            }
+            (Room::Spill(widen), &At::Applying(frame)) => {
+                let intake = bypass::next(from.intake, bypass::RECEIVING);
+                let then = Then::Receive {
+                    frame,
+                    intake,
+                    widen,
+                };
+                let parts = spill::of_streams(&c.setup.config.schema, &c.spills);
+                return start_spill(c, parts, then).map(Some);
+            }
+            (Room::Grow(_) | Room::Spill(_), At::Between | At::Growing(..)) => {
+                return Err(Error::Internal("room asked for with no row to take it"))
+            }
         }
-        bypass::Intake::Append { .. } => r.meter.stats.appended += applied as u64,
-    }
-    r.frame = Some(PendingFrame {
-        next: f.next + applied,
-        ..f
-    });
-    make_room(r, consumed)
-}
-
-/// The rows of `rows` an upsert applied to `table`, which held `before` groups, counted in
-/// `stats`.
-pub(crate) fn upserted(
-    table: &GroupTable,
-    stats: &mut ReduceStats,
-    consumed: Consumed,
-    before: usize,
-    rows: usize,
-) -> Result<usize, Error> {
-    let applied = match consumed {
-        Consumed::All => rows,
-        // `key_bytes` holds a longest key and `sketch_bytes` longest sketches, so an empty
-        // table takes any row. One whose columns are too narrow refits ([`ask_to_widen`]).
-        Consumed::Full(0, _) if table.is_empty() => {
-            return Err(Error::Internal("an empty table took no row"))
-        }
-        Consumed::Full(n, _) | Consumed::Narrow(n, _) => n,
-    };
-    let new = table.len().saturating_sub(before);
-    stats.new_groups += new as u64;
-    stats.old_groups += applied.saturating_sub(new) as u64;
-    Ok(applied)
-}
-
-/// Make room for the row an upsert stopped at: grow the table, widen a column, or spill. An
-/// empty table takes any row, so a spill lets the rows advance.
-pub(crate) fn make_room(r: &mut Reducer, consumed: Consumed) -> Result<(), Error> {
-    match consumed {
-        Consumed::All => Ok(()),
-        Consumed::Full(_, part) => ask_to_grow(r, part),
-        Consumed::Narrow(_, w) => ask_to_widen(r, w),
-    }
-}
-
-fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error> {
-    match frame.kind {
-        FrameKind::End => stream::consume(&mut r.input.streams[stream], frame),
-        FrameKind::Partial => {
-            r.meter.charge(Charge::Open);
-            let s = &r.input.streams[stream];
-            let payload = stream::payload(s, frame);
-            let header = frame::open(payload, &r.setup.config.schema, stream::origin(s))
-                .map_err(|error| Error::Decode { stream, error })?;
-            r.meter.stats.taken.note(payload.len(), header.rows);
-            r.frame = Some(PendingFrame {
-                stream,
-                frame,
-                header,
-                next: 0,
-                decoded: (0, 0),
-            });
-        }
-        kind => return Err(Error::UnexpectedFrame { stream, kind }),
-    }
-    Ok(())
-}
-
-/// Every stream has ended: output the resident groups, or, once groups spilled, spill them too
-/// and rebuild each partition.
-fn finish(r: &mut Reducer) -> Result<(), Error> {
-    r.meter.charge(Charge::Other);
-    let schema = &r.setup.config.schema;
-    if !schema.grouped() && r.resident.table.is_empty() {
-        // An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL. As a
-        // pair, its value is NULL, which a COUNT(DISTINCT) does not count.
-        let ws = &mut r.ws;
-        let (mut null, mut key) = ([0; pack::MAX_FIXED], [0; pack::MAX_FIXED]);
-        let len = schema::null_key(schema, &mut null);
-        let packing = schema.packing();
-        let stored = packing.stored_len(&pack::CANONICAL, &null[..len]);
-        packing.store(&pack::CANONICAL, &null[..len], &mut key);
-        let zeros = &mut ws.rows[..r.setup.dims.row_words];
-        zeros.fill(0);
-        let one = Batch {
-            key_offsets: &[0, stored as u32],
-            keys: &key,
-            hashes: &[schema::key_hash(schema, &key[..stored])],
-            rows: zeros,
-            sketches: &[],
-        };
-        // Empty states fit any widths.
-        upsert(&mut r.resident.table, one, &mut ws.ids).map_err(Error::Aggregate)?;
-    }
-    spill::end_intake(r)
-}
-
-/// Send an empty partial if no frame has been sent, then the End frame, each an output of its
-/// own.
-fn close(r: &mut Reducer) {
-    if r.frame_sent {
-        issue(r, Io::End);
-    } else {
-        let empty = frame::bytes(r.setup.config.written(), 0, 0, 0);
-        issue(
-            r,
-            Io::Output {
-                groups: 0,
-                bytes: HEADER_BYTES + empty,
-            },
+        let table = &mut c.resident.table;
+        let (decoded, scratch) = (&mut c.decoded, &mut c.scratch);
+        let received = receive(
+            &c.setup,
+            &mut c.input,
+            from,
+            table,
+            decoded,
+            scratch,
+            &mut c.meter,
         );
+        room = match received {
+            Ok(Received::Short(short)) => ask(c, Source::Streams, short)?,
+            Ok(Received::Starved) => return Ok(None),
+            Ok(Received::Ended) => {
+                let parts = spill::of_streams(&c.setup.config.schema, &c.spills);
+                return end_fill(c, Source::Streams, parts).map(Some);
+            }
+            Err(error) => return Err(error),
+        };
     }
+}
+
+/// [`receiving`], of a partition's rows, until the host must read more.
+fn rebuilding(
+    c: &mut Common,
+    of: &mut Rebuild,
+    parts: Parts,
+    wait: &mut Option<RebuildWait>,
+    mut room: Room,
+) -> Result<Option<Phase>, Error> {
+    loop {
+        match room {
+            Room::Made => {}
+            Room::Grow(growth) => {
+                *wait = Some(RebuildWait::Grow(growth));
+                return Ok(None);
+            }
+            Room::Spill(widen) => {
+                return start_spill(c, parts, Then::Rebuild { of: *of, widen }).map(Some)
+            }
+        }
+        let table = &mut c.resident.table;
+        let (decoded, ids) = (&mut c.decoded, &mut c.scratch.ids);
+        let rebuilt = spill::rebuild(
+            &c.setup,
+            of,
+            &mut c.spills,
+            table,
+            decoded,
+            ids,
+            &mut c.meter,
+        );
+        let source = Source::Partition {
+            bytes: of.bytes,
+            read: of.read,
+        };
+        room = match rebuilt {
+            Ok(Rebuilt::Short(short)) => ask(c, source, short)?,
+            Ok(Rebuilt::Read(read)) => {
+                *wait = Some(RebuildWait::Read(read));
+                return Ok(None);
+            }
+            Ok(Rebuilt::Ended) => {
+                debug_assert_eq!(of.read, of.bytes, "a partition's bytes, not all read");
+                return end_fill(c, source, parts).map(Some);
+            }
+            Err(error) => return Err(error),
+        };
+    }
+}
+
+/// The table has taken every row of `source`: output its groups, folding pairs into theirs, or,
+/// when spills split them, spill the rest of them too.
+fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error> {
+    match parts {
+        Parts::Unwritten(split) if c.setup.config.schema.pairs() => match split {
+            Split::Groups { level } => fold(c, source, level, Room::Made),
+            Split::Keys { fold: ends, .. } => {
+                c.meter.charge(Charge::Finalize);
+                let (s, row) = (&c.setup.config.schema, &mut c.scratch.record);
+                spill::fold_one(s, &mut c.resident, &mut c.folded, row)?;
+                match ends {
+                    Fold::Ends => output(c),
+                    Fold::Continues => {
+                        spill::output_done(s, &mut c.resident.table);
+                        next_partition(&c.input, &mut c.spills, &c.folded, &mut c.meter)
+                    }
+                }
+            }
+        },
+        Parts::Unwritten(_) => output(c),
+        Parts::Written(_) => start_spill(c, parts, Then::Finish),
+    }
+}
+
+/// Spill the resident groups to `parts`, then go on as `then`.
+fn start_spill(c: &mut Common, parts: Parts, then: Then) -> Result<Phase, Error> {
+    spill::provision(&c.setup.config, &mut c.spills, &mut c.scratch)?;
+    c.meter.charge(Charge::Finalize);
+    let (s, stats) = (&c.setup.config.schema, &mut c.meter.stats.spill);
+    let mut spill = spill::start(s, &mut c.resident, &mut c.spills, parts, stats)?;
+    match write(c, &mut spill)? {
+        Some(wait) => Ok(Phase::Spilling { spill, then, wait }),
+        None => sealed(c, &spill, &then),
+    }
+}
+
+/// Write `spill`'s blocks as far as the host need do nothing ([`spill::spill`]).
+fn write(c: &mut Common, spill: &mut Spill) -> Result<Option<SpillWait>, Error> {
+    c.meter.charge(Charge::Other);
+    spill::spill(&c.setup, &c.resident, &mut c.spills, spill, &mut c.scratch)
+}
+
+/// `spill`'s run is sealed, so its groups are the partitions': go on as `then`.
+fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
+    let (table, stats) = (&mut c.resident.table, &mut c.meter.stats.spill);
+    spill::commit(spill, &mut c.spills, table, then.find(), stats)?;
+    // Only the receiving reducer's first spill gives anything back: from it on, a receiving
+    // table grows no further than `most_held` (`receiving_room`).
+    if let Then::Receive { .. } = then {
+        give_back(&c.setup, &mut c.resident, &mut c.spills.blocks)?;
+    }
+    if let Some(w) = then.widen() {
+        refit(&c.setup, &mut c.resident, &mut c.meter, w)?;
+    }
+    match *then {
+        Then::Receive { frame, intake, .. } => {
+            let at = At::Applying(frame);
+            Ok(Phase::Receiving(Receiving { at, intake }))
+        }
+        Then::Rebuild { of, .. } => Ok(Phase::Rebuilding {
+            of,
+            parts: Parts::Written(spill.target),
+            wait: None,
+        }),
+        Then::Refold { .. } | Then::Finish => split(c, spill.target),
+    }
+}
+
+/// The source's groups are all in the partitions of `target`: rebuild them.
+fn split(c: &mut Common, target: Target) -> Result<Phase, Error> {
+    spill::settle_folds(&mut c.spills, target);
+    next_partition(&c.input, &mut c.spills, &c.folded, &mut c.meter)
+}
+
+/// Rebuild the next partition, or close once none is left.
+fn next_partition(
+    input: &Input,
+    spills: &mut Spills,
+    folded: &Folded,
+    meter: &mut Meter,
+) -> Result<Phase, Error> {
+    let next = spill::next_partition(spills, folded, &mut meter.stats.spill)?;
+    Ok(match next {
+        Some((of, parts)) => Phase::Rebuilding {
+            of,
+            parts,
+            wait: None,
+        },
+        None => close(input, meter),
+    })
+}
+
+/// Fold the pairs of `source` in the table, once it got `room` for what they add up to, and
+/// output their groups; or spill them, parted by group at `level`, so that each partition folds
+/// fewer.
+fn fold(c: &mut Common, source: Source, level: u8, mut room: Room) -> Result<Phase, Error> {
+    loop {
+        match room {
+            Room::Made => {}
+            Room::Grow(growth) => {
+                return Ok(Phase::Folding {
+                    source,
+                    level,
+                    growth,
+                })
+            }
+            Room::Spill(widen) => {
+                let parts = Parts::Unwritten(Split::Groups { level });
+                return start_spill(c, parts, Then::Refold { widen });
+            }
+        }
+        c.meter.charge(Charge::Finalize);
+        let (s, staged) = (&c.setup.config.schema, c.decoded.staging());
+        let short = spill::fold(s, &mut c.resident, &mut c.folded, staged, &mut c.scratch)?;
+        room = match short {
+            None => return output(c),
+            Some(short) => ask(c, source, short)?,
+        };
+    }
+}
+
+/// Output the table's groups, which are whole: those that never spilled, or a rebuilt
+/// partition's, or the one group its pairs folded into.
+fn output(c: &mut Common) -> Result<Phase, Error> {
+    let ids = &mut c.scratch.ids;
+    spill::unfold(&c.setup, &mut c.resident, &mut c.folded, ids, &mut c.meter)?;
+    c.meter.charge(Charge::Finalize);
+    spill::cut_groups(&c.setup, &mut c.resident, &mut c.owed, &mut c.scratch);
+    send(c, 0)
+}
+
+/// Send the table's groups from `next`, or, once every one is sent, go on to the next partition;
+/// but a cut to any that has output every group it keeps leaves the rest unread.
+fn send(c: &mut Common, next: usize) -> Result<Phase, Error> {
+    c.meter.charge(Charge::Finalize);
+    let row = &mut c.scratch.written;
+    if let Some(sent) = spill::send(&c.setup, &c.resident.table, next, row)? {
+        c.meter.charge(Charge::Output);
+        return Ok(Phase::Sending { next, sent });
+    }
+    spill::output_done(&c.setup.config.schema, &mut c.resident.table);
+    match c.owed {
+        Some(0) => Ok(close(&c.input, &mut c.meter)),
+        _ => next_partition(&c.input, &mut c.spills, &c.folded, &mut c.meter),
+    }
+}
+
+/// Send the End frame, after an empty partial if no frame has carried the passed rows.
+fn close(input: &Input, meter: &mut Meter) -> Phase {
+    meter.charge(Charge::Output);
+    Phase::Closing(match input.passed_rows {
+        Some(_) => Last::PassedRows,
+        None => Last::End,
+    })
 }
 
 /// The table's groups `ids` as a Partial frame, labelled as every output is. The first frame
 /// sent carries every input's passed rows; later frames carry none.
-fn sent(r: &mut Reducer, ids: Range<usize>) -> Partial<'_> {
+fn partial(r: &mut Common, ids: Range<usize>) -> Partial<'_> {
     Partial {
         schema: r.setup.config.written(),
         label: r.setup.dims.label,
-        passed: if r.frame_sent { 0 } else { r.input.passed_rows },
-        groups: table_rows(&r.resident.table, &r.setup.written_at, &mut r.ws, ids),
+        passed: r.input.passed_rows.unwrap_or(0),
+        groups: table_rows(
+            &r.resident.table,
+            &r.setup.written_at,
+            &mut r.scratch.written,
+            ids,
+        ),
     }
 }
 
 /// `table`'s groups `ids`, as rows of [`Config::written`], which have its aggregates `at` these
-/// words ([`Reducer::written_at`]).
+/// words ([`Setup::written_at`]), each read through `row`.
 ///
 /// [`Config::written`]: crate::Config::written
 pub(crate) fn table_rows<'a>(
     table: &'a GroupTable,
     at: &'a [usize],
-    ws: &'a mut Workspace,
+    row: &'a mut [u64],
     ids: Range<usize>,
 ) -> TableRows<'a, Range<u32>> {
+    // Its words of no aggregate of the table stay so.
+    row.fill(0);
     TableRows {
         table,
         // Ids are below `u32::MAX` ([`table::bytes_for`]).
         ids: ids.start as u32..ids.end as u32,
         at,
-        row: &mut ws.written,
+        row,
     }
 }

@@ -7,9 +7,8 @@
 import { chooseReducers, type ReducerChoice } from "./reducer-choice.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { jobSources, type JobSources } from "../../../src/runtime/coordinator/plan-dispatch.ts";
-import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/stage-timeline.ts";
-import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
-import { shouldArmAlarm, sinkTaskIds, sinksToReplay } from "../../../src/runtime/coordinator/job-replay.ts";
+import type { StageSpan } from "../../../src/runtime/coordinator/stage-timeline.ts";
+import { sinkTaskIds, sinksToReplay } from "../../../src/runtime/coordinator/job-replay.ts";
 import { classOf, messageOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
 import { badRequest, errorJson, failureOf, json } from "../http.ts";
@@ -17,9 +16,9 @@ import type { R2OutputBucket } from "../r2.ts";
 import { jobLimits, refuseUrlSources, withContainerReducers, type JobRequest } from "./job-request.ts";
 import {
   allowUnpinned,
+  graphOf,
   loadDescriptor,
   loadPrepared,
-  outputBucket,
   pinSources,
   pinsMatch,
   planPinned,
@@ -34,6 +33,7 @@ import { beginPublication, completeIfPublished, finishPublication, publicationOf
 import { type Committed, finishPrepared, readResult, resultFields, SUPERSEDED } from "./finish.ts";
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
+import { type AttemptTiming, readAttemptTiming } from "./attempt-timing.ts";
 import { type GraphRun, runPrepared } from "./run.ts";
 import type { GraphJobContext } from "./context.ts";
 import {
@@ -52,6 +52,7 @@ import {
   outputsKey,
   readJobRecord,
   requireJobRecord,
+  shouldArmAlarm,
   shownRecord,
 } from "./record.ts";
 
@@ -77,7 +78,7 @@ async function claimAttempt(ctx: GraphJobContext, jobId: string, attempt: number
     if (jobHasEnded(current) || current.executionAttempt !== attempt - 1 || current.publishing !== undefined) return false;
     const now = Date.now();
     await txn.put(jobKey(jobId), { ...current, executionAttempt: attempt, state: "running", leaseUntil: now + LEASE_MS, updatedAt: now } satisfies OpenJob);
-    await txn.setAlarm?.(now + ALARM_MS);
+    await txn.setAlarm(now + ALARM_MS);
     return true;
   });
 }
@@ -131,7 +132,7 @@ async function storedJob(ctx: GraphJobContext): Promise<GraphJobRecord | undefin
 async function durableOutputs(ctx: GraphJobContext, job: OpenJob): Promise<Map<number, CommittedObject[]>> {
   const byTask = new Map<number, CommittedObject[]>();
   if (!job.durableOutputs) return byTask;
-  const list = await outputBucket(ctx.env).get(outputsKey(job.jobId, job.durableOutputs.attempt));
+  const list = await ctx.env.OUTPUT.get(outputsKey(job.jobId, job.durableOutputs.attempt));
   for (const object of list?.body ? committedObjects(await list.text()) : []) {
     const objects = byTask.get(object.taskId);
     if (objects) objects.push(object);
@@ -146,7 +147,7 @@ async function verifiedOutputs(bucket: R2OutputBucket, outputs: ReadonlyMap<numb
   const limit = createLimiter(16);
   const present = (object: CommittedObject) =>
     limit(async () => {
-      const found = bucket.head ? await bucket.head(object.objectKey) : await bucket.get(object.objectKey, { range: { suffix: 1 } });
+      const found = await bucket.head(object.objectKey);
       return found != null && (found.size == null || found.size === object.bytes);
     });
   const verified = new Map<number, CommittedObject[]>();
@@ -162,7 +163,8 @@ async function verifiedOutputs(bucket: R2OutputBucket, outputs: ReadonlyMap<numb
  * finish, rather than running the graph again. A job of steps always runs again.
  */
 async function survivingRun(ctx: GraphJobContext, job: OpenJob, prepared: Prepared): Promise<GraphRun | undefined> {
-  const { graph, plan } = prepared;
+  const { plan } = prepared;
+  const graph = graphOf(plan);
   if (!graph || plan.kind !== "parquet") return undefined;
   // `graph` is a job of steps' first, and its outputs are its last graph's, numbered as that
   // one's tasks: the first's sinks among them do not say that every file is there.
@@ -170,7 +172,8 @@ async function survivingRun(ctx: GraphJobContext, job: OpenJob, prepared: Prepar
   const { store } = sinkTarget(ctx.env, prepared.descriptor, job.jobId, 0, undefined);
   const survivors = await verifiedOutputs(store, await durableOutputs(ctx, job));
   if (sinksToReplay(graph, new Set(survivors.keys())).length > 0) return undefined;
-  return { outputs: sinkTaskIds(graph).flatMap((taskId) => (survivors.get(taskId) ?? []).map((object) => ({ ...object, parts: 1 }))) };
+  const outputs = sinkTaskIds(graph).flatMap((taskId) => (survivors.get(taskId) ?? []).map((object) => ({ ...object, parts: 1 })));
+  return { kind: "objects", outputs, graph };
 }
 
 /**
@@ -255,35 +258,6 @@ async function recoveryFailed(ctx: GraphJobContext, jobId: string, attempt: numb
 // --- submission --------------------------------------------------------------------------------
 
 /**
- * What a job's status reports of `timing.json`: schedule counters and a per-stage summary, of
- * the attempt that wrote the file last. Each attempt writes it after it ends, so `timingAttempt`
- * is an earlier attempt than the job's until that one's lands: a failed one's, after a retry.
- */
-type AttemptTiming = {
-  timingAttempt: number;
-  schedule?: { openedEdges?: number };
-  stages?: StageSummary[];
-  usage?: AttemptUsage;
-};
-
-async function readAttemptTiming(ctx: GraphJobContext, jobId: string): Promise<AttemptTiming | undefined> {
-  const object = await ctx.env.OUTPUT?.get(`_jobs/${jobId}/timing.json`);
-  if (!object || object.body === null) return undefined;
-  try {
-    const { attempt, schedule, stages, usage } = JSON.parse(await object.text()) as Omit<AttemptTiming, "timingAttempt"> & { attempt?: unknown };
-    if (typeof attempt !== "number") return undefined;
-    return {
-      timingAttempt: attempt,
-      ...(schedule ? { schedule: { openedEdges: schedule.openedEdges } } : {}),
-      ...(stages ? { stages } : {}),
-      ...(usage ? { usage } : {}),
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * Plan the job and decide where its reducers run, reading each footer once. `auto` plans
  * with node budgets first; when the estimated group state needs containers it plans again
  * with the container's budget.
@@ -292,16 +266,15 @@ async function planReducers(
   ctx: GraphJobContext,
   request: JobRequest,
   pinned: PinnedTables,
-  fingerprint: string,
 ): Promise<{ prepared: Prepared; reducers: ReducerChoice }> {
   const wasm = await ctx.wasm.load();
   const planFor = (choice: ReducerChoice) =>
-    planPinned(wasm, ctx.settings, choice.runtime === "container" ? withContainerReducers(request, choice.instance) : request, pinned, fingerprint);
+    planPinned(wasm, ctx.settings, choice.runtime === "container" ? withContainerReducers(request, choice.instance) : request, pinned);
   if (request.reducers.runtime !== "auto") {
     const reducers = chooseReducers(request.reducers, 0);
     return { prepared: await planFor(reducers), reducers };
   }
-  const nodePlan = await planPinned(wasm, ctx.settings, request, pinned, fingerprint);
+  const nodePlan = await planPinned(wasm, ctx.settings, request, pinned);
   const plan = nodePlan.plan;
   const groupBytes = plan.kind === "json" || plan.kind === "parquet" ? (plan.groupBytes?.bytes ?? 0) : 0;
   const reducers = chooseReducers(request.reducers, groupBytes);
@@ -358,14 +331,13 @@ async function planSubmission(
   ctx: GraphJobContext,
   request: JobRequest,
   sources: JobSources,
-  fingerprint: string,
 ): Promise<{ prepared: Prepared; reducers: ReducerChoice; planSpan: StageSpan }> {
   const startMs = Date.now();
   const wasm = await ctx.wasm.load();
   const found = await withIcebergFiles(ctx.env, wasm, request.body, sources.sources);
   const append = sources.appendTo ? await planAppend(ctx.env, wasm, sources.appendTo) : undefined;
   const pinned = { objects: await pinSources(ctx.env, found.sources), icebergTables: found.tables, append };
-  const planned = await planReducers(ctx, request, pinned, fingerprint);
+  const planned = await planReducers(ctx, request, pinned);
   return { ...planned, planSpan: { stage: "plan", startMs, endMs: Date.now(), outcome: "ok" } };
 }
 
@@ -404,7 +376,7 @@ async function insertJob(ctx: GraphJobContext, record: GraphJobRecord, claim: { 
     if (named != null) return { by: "job id", jobId, fingerprint: requireJobRecord(named).requestFingerprint };
     await txn.put(jobKey(jobId), record);
     if (key) await txn.put(idempotencyKey(key), { jobId, fingerprint } satisfies IdempotencyRow);
-    await txn.setAlarm?.(record.createdAt + ALARM_MS);
+    await txn.setAlarm(record.createdAt + ALARM_MS);
     return undefined;
   });
 }
@@ -423,14 +395,14 @@ async function admitJob(ctx: GraphJobContext, request: JobRequest): Promise<Admi
     // Before planning: a request sent again is answered without reading its sources.
     const keyed = key ? readIdempotencyRow(await ctx.store.get(idempotencyKey(key))) : undefined;
     if (keyed) return repeatOf({ by: "idempotency key", ...keyed }, fingerprint);
-    const { prepared, reducers, planSpan } = await planSubmission(ctx, request, sources, fingerprint);
-    if (prepared.plan.kind === "model" && (await ctx.env.OUTPUT?.get(modelKey(prepared.plan.name)))) {
+    const { prepared, reducers, planSpan } = await planSubmission(ctx, request, sources);
+    if (prepared.plan.kind === "model" && (await ctx.env.OUTPUT.get(modelKey(prepared.plan.name)))) {
       return { kind: "conflict", error: `model ${prepared.plan.name} already exists` };
     }
     if (unpinned(prepared.descriptor) && !allowUnpinned(prepared.plan, ctx.settings)) {
       throw new WcolError("bad_input", "source has no etag; a recoverable job needs a pinned object");
     }
-    const digest = await sha256Hex(prepared.graphWire);
+    const digest = await sha256Hex(prepared.plan.graphWire);
     const record = newJobRecord(request, prepared, reducers, fingerprint, digest, Date.now());
     const holder = await insertJob(ctx, record, { key, fingerprint });
     if (holder) return repeatOf(holder, fingerprint);

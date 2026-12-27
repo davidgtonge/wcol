@@ -3,7 +3,7 @@
 
 mod warehouse;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use warehouse::{client, expected, table, warehouse};
 use warehouse::{Served, TOKEN};
 use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_data::stop::Until;
 use wcol_plan::plan::job::{Dialect, Sql};
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::tables::{Table, Version};
@@ -22,14 +23,17 @@ fn answer_on(lake: &Engine, tables: &[Table], sql: Sql, workers: usize) -> WcolR
         workers,
         memory: BUDGET,
         row_cap: 0,
+        answer: u64::MAX,
         ahead: 32 << 20,
         time: None,
     };
-    let tables =
-        (tables.iter().map(|table| lake.locate(table, None))).collect::<WcolResult<Vec<_>>>()?;
+    let tables = (tables
+        .iter()
+        .map(|table| lake.locate(table, None, &Until::Never)))
+    .collect::<WcolResult<Vec<_>>>()?;
     let answer = lake
-        .plan(&tables, sql, limits)?
-        .run(workers, &AtomicBool::new(false))?;
+        .plan(&tables, sql, limits, &Until::Never)?
+        .run(workers)??;
     Ok(serde_json::from_str(&answer.json).unwrap())
 }
 
@@ -141,7 +145,7 @@ fn a_query_finds_its_connections_open() {
     });
     let engine = client(&served, TOKEN);
     let events = table("t", "events");
-    let Version::Snapshot(snapshot) = engine.locate(&events, None).unwrap() else {
+    let Version::Snapshot(snapshot) = engine.locate(&events, None, &Until::Never).unwrap() else {
         panic!("an Iceberg table of files");
     };
     engine.remote.as_ref().unwrap().connect(&snapshot).unwrap();
@@ -316,7 +320,7 @@ fn answers_trinos_sql_as_trino_does() {
         (
             "events",
             "SELECT regexp_replace(user_name, '[a-z]', '<$0>') AS a, regexp_replace(user_name, 's|r') AS b,
-             regexp_extract(user_name, '([a-z]+)(\\d)', 2) AS c, regexp_extract(user_name, 'x') AS d,
+             regexp_extract(user_name, '([a-z]+)([0-9])', 2) AS c, regexp_extract(user_name, 'x') AS d,
              regexp_count(user_name, '[a-z]') AS e, regexp_extract(country, '.') AS f
              FROM t WHERE id IN (299, 300) ORDER BY id",
             json!(["a", "b", "c", "d", "e", "f"]),

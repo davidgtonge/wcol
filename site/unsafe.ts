@@ -36,7 +36,12 @@ const USES: readonly Use[] = [
   {
     what: "Signals such as Ctrl-C",
     why: "If you stop the command while it writes a file, it first removes the unfinished part",
-    files: ["wcol/src/command.rs"],
+    files: ["wcol/src/command/ending.rs"],
+  },
+  {
+    what: "File names that are not text",
+    why: "Cuts a list of names at its commas, whatever bytes the names have. Only the command has this",
+    files: ["wcol/src/command/args.rs"],
   },
   {
     what: "A server's background queries",
@@ -69,9 +74,9 @@ const USES: readonly Use[] = [
     files: ["wcol/src/package.rs"],
   },
   {
-    what: "Text in Arrow answers",
-    why: "WCOL checks that text is UTF-8, then tells the Arrow library not to check it again. Only the Python package has this, and a Rust program that turns on the arrow feature",
-    files: ["wcol/src/arrow.rs"],
+    what: "Arrow tables and answers",
+    why: "Arrow's own interface between libraries is C: addresses of a table's columns, and a function that frees them. Only the Python package uses this, and Rust programs that ask for Arrow",
+    files: ["wcol/src/arrow_c.rs", "wcol/src/arrow_c/table.rs", "wcol-arrow/src/lib.rs"],
   },
   {
     what: "Temporary files",

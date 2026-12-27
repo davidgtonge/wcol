@@ -11,16 +11,22 @@
 //! - `input`: the streams, lent. A stream's read cursor is its only progress; a frame
 //!   stays in its stream, and a lent buffer holding it stays lent, until every row of it has
 //!   been applied.
-//! - `frame`: the one frame being applied, and `next`, the first row of it not yet applied.
-//!   Nothing else tracks input progress. The frame is checked whole when it is taken, then
-//!   copied a slice of rows at a time into `ws.key_offsets`/`ws.rows`, whose keys and sketches
-//!   stay in the frame; which slice is held there is a cache, re-derivable from the frame.
 //! - `resident`: the table of groups, and the bytes it may take. `spills`: the groups spilled
 //!   and not yet output, by partition, each its newest segment, whose header links the one
-//!   before ([`spill`]). `rebuild`: the partition being read back, and where.
-//! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
-//! - `setup`: what is fixed at open. `ws`: buffers a step fills before it reads them, but for
-//!   what a pending operation or a fold's `ws.folded` holds. `meter`: what is counted and timed.
+//!   before ([`spill`]).
+//! - `phase`: what the reducer is doing, and the one operation it waits for, with all that only
+//!   that phase knows; [`machine`] has the moves between them. While receiving, that is the one
+//!   frame being applied; while rebuilding, the place of the partition's reader
+//!   ([`spill::Rebuild`]).
+//! - `decoded`: the rows of that frame, or of the reader's block, copied out and not yet
+//!   applied ([`decoded`]): nothing else tracks a source's progress by rows. A frame is checked
+//!   whole when it is taken, then copied a slice of rows at a time, its keys and sketches left
+//!   where they are.
+//! - `owed` and `folded`: what the output of one partition leaves for the next's.
+//! - `setup`: what is fixed at open. `meter`: what is counted and timed.
+//! - `scratch`: room for a call's own work. What a step leaves in it, no later one reads
+//!   (`tests/scratch.rs` fills it with garbage between steps). A buffer that outlives a step is
+//!   with its owner: the block being read back and the one being written, in `spills`.
 //!
 //! [`Reducer::bytes_for`] is the most a reducer holds, but for a carry of [`MAX_FRAME`] a stream
 //! allocates the first time a lent buffer cuts a frame. What it spilled is in it: a partition is
@@ -42,12 +48,7 @@
 //! [`MAX_FRAME`]: stream::MAX_FRAME
 // Denied, not forbidden, for one exception: the prefetch hint `table::index::prefetch`.
 #![deny(unsafe_code)]
-// Until the workspace's lint table asks for these of every crate.
-#![warn(
-    clippy::unwrap_used,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason
-)]
+#![warn(clippy::unwrap_used)]
 
 pub mod agg;
 pub mod arena;
@@ -55,10 +56,13 @@ mod budget;
 mod bypass;
 mod bytes;
 mod charge;
+#[cfg(debug_assertions)]
+mod check;
 mod checked;
 mod columns;
 pub mod combine;
 mod config;
+mod decoded;
 mod fold;
 pub mod frame;
 mod grow;
@@ -68,6 +72,7 @@ mod machine;
 pub mod pack;
 mod rank;
 mod raw;
+mod receive;
 mod run;
 pub mod schema;
 pub mod sketch;
@@ -91,16 +96,18 @@ use columns::Widen;
 pub use columns::Widths;
 pub use combine::CombineStats;
 pub use config::{Config, ConfigError, CountBound, Cut, Emit, Invalid, Limit};
+use decoded::Decoded;
 use frame::DecodeError;
 use grow::opening;
 pub use key::{fingerprint, Fold, Layout};
-pub use machine::{input_carried, input_lend, input_reclaim, step};
+pub use machine::step;
+pub use receive::{input_carried, input_lend, input_reclaim};
 use schema::Schema;
 pub use schema::{canonical_key_hash, key_hash};
 pub use spill::{SpillStats, Volume};
 pub use stats::ReduceStats;
-use stream::{Frame, FrameKind, StreamError, StreamState, HEADER_BYTES};
-use table::{GroupTable, Part, TableRows};
+use stream::{Frame, FrameKind, StreamError, StreamState};
+use table::{Find, GroupTable, Part, TableRows};
 
 /// An operation's identity. 64 bits, so ids never repeat within a job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,11 +190,6 @@ struct Partial<'a> {
 }
 
 impl<'a> OutputFrame<'a> {
-    const END: OutputFrame<'static> = OutputFrame {
-        bytes: HEADER_BYTES,
-        partial: None,
-    };
-
     /// Its bytes on the wire, header included: at most [`Config::frame_bytes`].
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -244,6 +246,8 @@ pub enum Error {
     /// The inputs' filter-passed rows add up to more than `u64::MAX`.
     PassedRowsOverflow,
     Io(Op),
+    /// The host answered an operation it had not been given: a fault of the host's.
+    NotAsked(Op),
     /// The allocator refused to grow a buffer within [`Reducer::bytes_for`].
     OutOfMemory,
     /// A group's key is longer than an output frame of [`Config::frame_bytes`] holds: a string
@@ -258,32 +262,27 @@ fn oom<E>(_: E) -> Error {
     Error::OutOfMemory
 }
 
-/// Everything a reducer holds between steps, a field for each owner.
+/// Everything a reducer holds between steps.
 pub struct Reducer {
+    common: Common,
+    /// Assigned by `machine::advance` alone, but for the error a step fails with.
+    phase: Phase,
+    /// The operation the phase waits for, or the next one's, which no host has seen.
+    op: Op,
+}
+
+/// What every phase works on, a field for each owner. A phase's work gets this, never the phase,
+/// so it cannot move the reducer on but by returning the next one.
+struct Common {
     setup: Setup,
     input: Input,
-    frame: Option<PendingFrame>,
-    /// How the receiving table's filling takes rows: by key, or appended once fillings combine
-    /// almost nothing ([`bypass`]).
-    intake: bypass::Intake,
     resident: Resident,
     spills: spill::Spills,
-    /// The partitions the spills of the receiving reducer, or of the partition being rebuilt,
-    /// write, once the first of them created them.
-    target: Option<spill::Target>,
-    rebuild: Option<spill::Rebuild>,
-    /// How the folded group of the table being output ends, and the folded group a partition
-    /// left for the next (its key this many bytes, in `ws.folded`).
-    fold: spill::Fold,
-    carried: Option<usize>,
-    /// The groups a cut to any may still output ([`Cut::Any`]).
+    /// The groups a cut to any may still output ([`Cut::Any`]); `None` when nothing bounds them.
     owed: Option<usize>,
-    /// The host has taken an output frame, so later ones carry no `passed_rows`.
-    frame_sent: bool,
-    phase: Phase,
-    pending: Option<(Op, Io)>,
-    next_op: u64,
-    ws: Workspace,
+    folded: Folded,
+    decoded: Decoded,
+    scratch: Scratch,
     meter: Meter,
 }
 
@@ -300,16 +299,18 @@ struct Input {
     streams: Box<[StreamState]>,
     /// The stream whose frames are looked for first, so every stream gets a turn.
     next: usize,
-    /// Filter-passed rows of every fully applied frame. Sent in the first output frame.
-    passed_rows: u64,
+    /// Filter-passed rows of every fully applied frame; none once the first output frame, which
+    /// carries them, is sent.
+    passed_rows: Option<u64>,
 }
 
 /// The resident groups, and the bytes they may take.
 struct Resident {
     table: GroupTable,
-    /// Resident group ids, [`spill::ORDER_WORDS`] words a group the table has room for: by
-    /// partition while spilling, and each pair's group, then each group's sizes, while pairs
-    /// fold ([`table::group_pairs`]).
+    /// [`spill::ORDER_WORDS`] words a group the table has room for. While a spill writes them, the
+    /// groups' ids by partition. At any other time room for one call: the ids of the groups an
+    /// output keeps, or each pair's group, then each group's sizes, as pairs fold
+    /// ([`table::group_pairs`]).
     order: Box<[u32]>,
     /// Bytes the table and `order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth, granted by the host or,
@@ -354,16 +355,151 @@ struct Rank {
     keep: usize,
 }
 
+/// Whose rows the table took, which bounds the bytes it may hold (`grow::table_room`).
+#[derive(Clone, Copy)]
+enum Source {
+    Streams,
+    /// A partition's: `read` of the `bytes` of its segments.
+    Partition {
+        bytes: u64,
+        read: u64,
+    },
+}
+
+/// Where taking the streams' rows is.
+struct Receiving {
+    at: At,
+    /// How the table's filling takes rows: by key, or appended once fillings combine almost
+    /// nothing ([`bypass`]).
+    intake: bypass::Intake,
+}
+
+enum At {
+    /// No frame is pending: every open stream needs bytes, once a step has looked.
+    Between,
+    /// Applying the frame's rows, which no step returns in the middle of.
+    Applying(PendingFrame),
+    /// The table grows for the frame's next row.
+    Growing(PendingFrame, Growth),
+}
+
+/// The frame whose rows [`Common::decoded`] takes.
 #[derive(Clone, Copy)]
 struct PendingFrame {
     stream: usize,
     frame: Frame,
     /// What [`frame::open`] found the frame's payload to be.
     header: frame::Header,
-    /// First row not yet applied to the table.
-    next: usize,
-    /// `ws.key_offsets`/`ws.rows` hold rows `decoded.0..decoded.1`, with `next` between them.
-    decoded: (usize, usize),
+}
+
+/// What the reducer is doing, with all that only that phase knows, and what it waits for the host
+/// to do: the operation [`Reducer::op`], or input. [`machine`] has the moves between them.
+enum Phase {
+    /// Taking the streams' rows into the table.
+    Receiving(Receiving),
+    /// Taking a partition's rows, spilled before, into the table. It waits whenever a step
+    /// returns.
+    Rebuilding {
+        of: spill::Rebuild,
+        parts: spill::Parts,
+        wait: Option<RebuildWait>,
+    },
+    /// Writing the resident groups to a run, then going on as `then`.
+    Spilling {
+        spill: Spill,
+        then: Then,
+        wait: SpillWait,
+    },
+    /// Folding the table's pairs into their groups, in place, once the table grows to hold what
+    /// the fold adds up to ([`spill::fold`]). Refused, its spill parts the pairs by group, at
+    /// `level`.
+    Folding {
+        source: Source,
+        level: u8,
+        growth: Growth,
+    },
+    /// Sending the table's groups in id order, a frame at a time read where they lie: `sent`,
+    /// from group `next`.
+    Sending {
+        next: usize,
+        sent: Sent,
+    },
+    /// Sending a last frame, every group being sent.
+    Closing(Last),
+    Finished,
+    Failed(Error),
+}
+
+/// A frame of no groups that ends the output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// An empty partial, to carry the passed rows ([`Input::passed_rows`]): no frame has.
+    PassedRows,
+    End,
+}
+
+#[derive(Clone, Copy)]
+enum RebuildWait {
+    /// Into the read buffer.
+    Read(spill::Read),
+    Grow(Growth),
+}
+
+#[derive(Clone, Copy)]
+enum SpillWait {
+    /// `len` bytes of spill buffer holding the next `groups` groups.
+    Write {
+        len: usize,
+        groups: usize,
+    },
+    Seal,
+    /// Room to keep blocks in memory: `extra` more bytes.
+    KeepBlocks {
+        extra: usize,
+    },
+}
+
+/// The table's next `groups` groups as one Partial frame, `bytes` long.
+#[derive(Clone, Copy)]
+struct Sent {
+    groups: usize,
+    bytes: usize,
+}
+
+/// A growth of the table, keeping `extra` more bytes from the host and `from_blocks` of the
+/// bytes it granted for blocks and they no longer hold, and holding `temporary` while it grows.
+#[derive(Clone, Copy)]
+struct Growth {
+    of: Grown,
+    extra: usize,
+    from_blocks: usize,
+    temporary: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Grown {
+    /// The table's `part`, to `to`.
+    Table { part: Part, to: usize },
+    /// A column of the table's states, to hold what a row needs.
+    Widen(Widen),
+}
+
+/// How a table out of room gets some.
+enum Room {
+    /// It has, in place.
+    Made,
+    /// By a growth, once the host grants it.
+    Grow(Growth),
+    /// Only by a spill, whose emptied table widens the column.
+    Spill(Option<Widen>),
+}
+
+/// A spill of the resident groups, by partition in their order, as `run`; `written` of them are
+/// committed. Once the run is sealed the groups are released.
+struct Spill {
+    run: Run,
+    written: usize,
+    target: spill::Target,
 }
 
 /// A spill run and the bytes written to it.
@@ -373,102 +509,49 @@ struct Run {
     bytes: u64,
     /// The run's leading bytes, kept in memory: the host holds the rest, from its offset 0.
     memory: u64,
+    /// The host refused bytes to keep a block of it: the rest of it goes to the host.
+    refused: bool,
 }
 
-#[derive(Clone, Copy)]
-enum Phase {
-    Receiving,
-    /// Writing the resident groups, by partition in their order, as `run`; `written` are
-    /// committed.
-    Spilling {
-        run: Run,
-        written: usize,
-        then: Then,
-        widen: Option<Widen>,
-    },
-    /// Waiting for `run` to be sealed; then the groups it holds are released, the column the
-    /// spill was for, if any, widens in the emptied table, and the reducer goes on as `then`.
-    Sealing {
-        run: Run,
-        then: Then,
-        widen: Option<Widen>,
-    },
-    /// Reading a partition's segments back into the table ([`Reducer::rebuild`]).
-    Rebuilding,
-    /// Folding the table's pairs into their groups, in place, once the table holds what the
-    /// fold adds up to ([`spill::fold`]).
-    Folding,
-    /// Sending the table's groups from group `next`, in id order, a frame at a time read where
-    /// they lie.
-    Sending {
-        next: usize,
-    },
-    /// Sending the End frame (after an empty partial if no frame has been sent).
-    Closing,
-    Finished,
-    Failed(Error),
-}
-
-/// What a reducer does once a spill is done.
-#[derive(Clone, Copy)]
+/// What a reducer does once a spill is done. `widen` is the column the spill was for, if any,
+/// which the emptied table widens first.
 enum Then {
-    /// Take input again.
-    Receive,
-    /// Read on in the partition being rebuilt.
-    Rebuild,
-    /// Rebuild the next partition: the spill took the last groups of the input, or of a
-    /// partition that split.
+    /// Apply the rest of the pending frame, whose next row found no room, to a filling that takes
+    /// rows as `intake` says.
+    Receive {
+        frame: PendingFrame,
+        intake: bypass::Intake,
+        widen: Option<Widen>,
+    },
+    /// Take the rest of the partition's rows.
+    Rebuild {
+        of: spill::Rebuild,
+        widen: Option<Widen>,
+    },
+    /// Rebuild the next partition: the source's pairs, all taken, found no room to fold in, and
+    /// each partition of them folds fewer.
+    Refold { widen: Option<Widen> },
+    /// Rebuild the next partition: the spill took the last of the source's groups.
     Finish,
 }
 
-/// An operation, carrying what its completion advances by.
-#[derive(Clone, Copy)]
-enum Io {
-    /// `len` bytes of spill buffer holding `groups` groups.
-    Write {
-        run: u64,
-        len: usize,
-        groups: usize,
-    },
-    /// Into the read buffer, after the `keep` bytes left from its last block; its segment ends
-    /// at `until`.
-    Read {
-        run: u64,
-        offset: u64,
-        until: u64,
-        keep: usize,
-        len: usize,
-    },
-    /// The table's next `groups` groups as one Partial frame, `bytes` long: none, of a reducer
-    /// that sent no group (`machine::close`).
-    Output {
-        groups: usize,
-        bytes: usize,
-    },
-    /// The End frame.
-    End,
-    Seal {
-        run: u64,
-    },
-    /// `growth`, keeping `extra` more bytes from the host and `from_blocks` of the bytes it
-    /// granted for blocks and they no longer hold, and holding `temporary` while it grows.
-    Grow {
-        growth: Growth,
-        extra: usize,
-        from_blocks: usize,
-        temporary: usize,
-    },
-}
+impl Then {
+    /// How the emptied table finds the groups it takes next.
+    fn find(&self) -> Find {
+        match self {
+            Then::Receive { intake, .. } => intake.find(),
+            Then::Rebuild { .. } | Then::Refold { .. } | Then::Finish => Find::ByKey,
+        }
+    }
 
-/// What a granted [`Io::Grow`] grows.
-#[derive(Clone, Copy)]
-enum Growth {
-    /// The table's `part`, to `to`.
-    Table { part: Part, to: usize },
-    /// A column of the table's states, to hold what a row needs.
-    Widen(Widen),
-    /// Room to keep spilled blocks in memory.
-    Blocks,
+    fn widen(&self) -> Option<Widen> {
+        match *self {
+            Then::Receive { widen, .. } | Then::Rebuild { widen, .. } | Then::Refold { widen } => {
+                widen
+            }
+            Then::Finish => None,
+        }
+    }
 }
 
 /// A group held out of the table: its key and the key's hash, its row, and its sketches. When
@@ -497,6 +580,15 @@ impl Group {
     }
 }
 
+/// The group the partitions of one group's pairs fold into, one after another ([`spill::Fold`]).
+struct Folded {
+    /// Room for it: none unless rows are pairs.
+    group: Group,
+    /// Its key's length, from its first pairs until it is output; `None` while there is no such
+    /// group.
+    key_len: Option<usize>,
+}
+
 /// A [`Group`]'s key bytes, row words and bytes of each of its arenas.
 fn group_sizes(key: Option<usize>, schema: &Schema) -> (usize, usize, usize) {
     match key {
@@ -505,43 +597,25 @@ fn group_sizes(key: Option<usize>, schema: &Schema) -> (usize, usize, usize) {
     }
 }
 
-struct Workspace {
-    /// A decoded slice of the pending frame or of a segment's block, its keys and sketches
-    /// where they lie; in a fold, a slice of pairs' contributions, their sketches in `sink`
-    /// ([`table::fold_pairs`]). At most `frame_rows` rows, laid out as a [`Batch`].
-    ///
-    /// [`Batch`]: table::Batch
-    key_offsets: Box<[u32]>,
-    hashes: Box<[u64]>,
-    rows: Box<[u64]>,
-    /// The groups of a decoded slice's rows ([`upsert`]).
+/// Room for one call's own work: each writes what it reads of it, and leaves nothing in it for
+/// the next. The groups of an output frame are read through `written` as the host reads them,
+/// each written there first.
+struct Scratch {
+    /// The groups of a batch's rows ([`upsert`]), at most a slice's ([`Decoded`]).
     ///
     /// [`upsert`]: table::upsert
     ids: Box<[u32]>,
+    /// The held states of a slice of pairs' contributions as they fold ([`table::fold_pairs`]).
     sink: Arena,
-    /// One spill write: a block, after its segment's header for a segment's first. Empty until
-    /// the first spill.
-    spill: Box<[u8]>,
-    /// A block's LZ4 encoding as it is written ([`run::zip_bytes`]), and an LZ4 block read,
-    /// decoded: a longest block. Empty until the first spill.
-    encoded: Box<[u8]>,
-    decoded: Box<[u8]>,
-    /// The read buffer, holding a segment's header and a longest block. Empty until the first
-    /// rebuild.
-    read: Box<[u8]>,
-    /// The one group of a table whose sketches are packed again ([`spill::no_room`]), and the
+    /// The one group of a table whose sketches are packed again ([`spill::repacked`]), and the
     /// buffer a rank cuts keys in.
     held: Group,
-    /// The group the partitions of one group's pairs fold into, one after another
-    /// ([`spill::Fold::Continues`]). Empty unless rows are pairs.
-    folded: Group,
     /// A group's row: a resident one's to output or spill.
     record: Box<[u64]>,
     /// A run header's column description.
     state: Box<[u8]>,
-    /// The widths of the segment being read, then of the run being written: one byte a column
-    /// ([`columns::Columns::gather`]).
-    widths: Box<[u8]>,
+    /// A block's LZ4 encoding as it is written ([`run::zip_bytes`]). Empty until the first spill.
+    zipped: Box<[u8]>,
     /// A row of [`Config::written`]: one an output frame is measured by, or is read from.
     written: Box<[u64]>,
     /// The highest counts of the resident groups a rank cuts: [`Rank::keep`] of them, or none.
@@ -566,74 +640,78 @@ impl Reducer {
             order: filled(mul(opening.groups, spill::ORDER_WORDS)?, 0)?,
             held: floor_held(&config)?,
         };
-        let ws = Workspace {
-            key_offsets: filled(dims.frame_rows + 1, 0)?,
-            hashes: filled(dims.frame_rows, 0)?,
-            rows: filled(mul(dims.frame_rows, rw)?, 0)?,
+        let scratch = Scratch {
             ids: filled(dims.frame_rows, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
-            spill: Box::default(),
-            encoded: Box::default(),
-            decoded: Box::default(),
-            read: Box::default(),
             held: Group::new(Some(held_key(&dims)), s)?,
-            folded: Group::new(dims.folded_key, s)?,
             record: filled(rw, 0)?,
             state: filled(8 * rw, 0)?,
-            widths: filled(2 * s.columns().columns(), 0)?,
+            zipped: Box::default(),
             written: filled(config.written().row_words(), 0)?,
             top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
         };
-        Ok(Self {
+        let common = Common {
             input: Input {
                 streams: streams.into_boxed_slice(),
                 next: 0,
-                passed_rows: 0,
+                passed_rows: Some(0),
             },
-            frame: None,
-            intake: bypass::Intake::FIRST,
             resident,
-            spills: spill::Spills::default(),
-            target: None,
-            rebuild: None,
-            fold: spill::Fold::Ends,
-            carried: None,
+            spills: spill::Spills::new(s)?,
             owed: dims.any,
-            frame_sent: false,
-            phase: Phase::Receiving,
-            pending: None,
-            next_op: 0,
-            ws,
+            folded: Folded {
+                group: Group::new(dims.folded_key, s)?,
+                key_len: None,
+            },
+            decoded: Decoded::new(&dims)?,
+            scratch,
             meter: Meter::new(),
             setup: Setup {
                 dims,
                 written_at: written_at(&config)?,
                 config,
             },
+        };
+        Ok(Self {
+            common,
+            phase: Phase::Receiving(Receiving {
+                at: At::Between,
+                intake: bypass::Intake::FIRST,
+            }),
+            op: Op(1),
         })
     }
 
     pub fn stats(&self) -> ReduceStats {
         let mut table = self.table_memory();
         table.order = table::Bytes {
-            allocated: 4 * self.resident.order.len() as u64,
+            allocated: 4 * self.common.resident.order.len() as u64,
             live: 4 * spill::ORDER_WORDS as u64 * table.groups,
         };
+        let stats = self.common.meter.stats;
         ReduceStats {
             table,
-            ..self.meter.stats
+            // Each step's every nanosecond is in one bucket.
+            step_ns: stats.accounted_ns(),
+            ..stats
         }
     }
 
     fn table_memory(&self) -> table::TableMemory {
-        table::memory(&self.resident.table, self.setup.config.schema.key_fixed())
+        table::memory(
+            &self.common.resident.table,
+            self.common.setup.config.schema.key_fixed(),
+        )
     }
 
     /// The bytes of the pending [`Action::Write`], where they lie in the spill block, or none:
     /// a host that writes them out from there reads them while the write waits.
     pub fn pending_write(&self) -> &[u8] {
-        match self.pending {
-            Some((_, Io::Write { len, .. })) => &self.ws.spill[..len],
+        match self.phase {
+            Phase::Spilling {
+                wait: SpillWait::Write { len, .. },
+                ..
+            } => &self.common.spills.writing.bytes[..len],
             _ => &[],
         }
     }

@@ -1,15 +1,14 @@
 use super::RowSortKey;
 use super::*;
-use crate::kernels::topk::TopKOp;
 use std::collections::HashSet;
 use std::sync::Arc;
 use wcol_data::error::ErrorClass;
+use wcol_data::OwnedColumn;
 use wcol_data::{utf8_span, SelectionMask};
 use wcol_predicate::float_key::float_key;
 
 fn i64_batch(ids: &[i64], keys: &[Option<i64>]) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, ids.to_vec(), vec![1; ids.len()]);
+    let mut columns = vec![OwnedColumn::i64(0, ids.to_vec(), vec![1; ids.len()])];
     let mut values = Vec::new();
     let mut nulls = Vec::new();
     for key in keys {
@@ -24,14 +23,12 @@ fn i64_batch(ids: &[i64], keys: &[Option<i64>]) -> OwnedWcolBatch {
             }
         }
     }
-    batch.push_i64_column(1, values, nulls);
-    batch.set_row_count(ids.len()).unwrap();
-    batch
+    columns.push(OwnedColumn::i64(1, values, nulls));
+    OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
 fn utf8_batch(ids: &[i64], keys: &[Option<&[u8]>]) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, ids.to_vec(), vec![1; ids.len()]);
+    let mut columns = vec![OwnedColumn::i64(0, ids.to_vec(), vec![1; ids.len()])];
     let mut offsets = vec![0u32];
     let mut bytes = Vec::new();
     let mut nulls = Vec::new();
@@ -45,9 +42,8 @@ fn utf8_batch(ids: &[i64], keys: &[Option<&[u8]>]) -> OwnedWcolBatch {
         }
         offsets.push(bytes.len() as u32);
     }
-    batch.push_utf8_column(1, offsets, bytes, nulls);
-    batch.set_row_count(ids.len()).unwrap();
-    batch
+    columns.push(OwnedColumn::utf8(1, offsets, bytes, nulls));
+    OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
 fn ids_of(batch: &OwnedWcolBatch) -> Vec<i64> {
@@ -163,40 +159,34 @@ fn integer_and_string_order_matches_a_reference_sort() {
 
 #[test]
 fn dictionary_ids_sort_as_their_values_across_scopes() {
-    let mut left = OwnedWcolBatch::empty();
-    left.set_scope(1);
-    left.push_i64_column(0, vec![0, 1], vec![1, 1]);
-    left.push_dict_id_column(
-        1,
-        vec![0, 1],
-        vec![1, 1],
-        wcol_data::DictionaryValues {
-            scope: 1,
-            column: 1,
-            entries: wcol_data::DictEntries::Bytes {
+    let mut left = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, vec![0, 1], vec![1, 1]),
+        OwnedColumn::dict_id(
+            1,
+            vec![0, 1],
+            vec![1, 1],
+            wcol_data::DictEntries::Bytes {
                 ends: Arc::from(vec![1, 2]),
                 bytes: Arc::from(b"ba".to_vec()),
             },
-        },
-    );
-    left.set_row_count(2).unwrap();
-    let mut right = OwnedWcolBatch::empty();
-    right.set_scope(2);
-    right.push_i64_column(0, vec![2], vec![1]);
-    right.push_dict_id_column(
-        1,
-        vec![0],
-        vec![1],
-        wcol_data::DictionaryValues {
-            scope: 2,
-            column: 1,
-            entries: wcol_data::DictEntries::Bytes {
+        ),
+    ])
+    .unwrap();
+    left.set_scope(1);
+    let mut right = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, vec![2], vec![1]),
+        OwnedColumn::dict_id(
+            1,
+            vec![0],
+            vec![1],
+            wcol_data::DictEntries::Bytes {
                 ends: Arc::from(vec![1]),
                 bytes: Arc::from(b"a".to_vec()),
             },
-        },
-    );
-    right.set_row_count(1).unwrap();
+        ),
+    ])
+    .unwrap();
+    right.set_scope(2);
     let sorted = sort_rows(
         &[left, right],
         &[RowSortKey {
@@ -212,10 +202,11 @@ fn dictionary_ids_sort_as_their_values_across_scopes() {
 
 #[test]
 fn float_nan_and_signed_zero_follow_float_key() {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![0, 1, 2, 3], vec![1; 4]);
-    batch.push_f64_column(1, vec![-0.0, f64::NAN, 1.0, 0.0], vec![1, 1, 1, 1]);
-    batch.set_row_count(4).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, vec![0, 1, 2, 3], vec![1; 4]),
+        OwnedColumn::f64(1, vec![-0.0, f64::NAN, 1.0, 0.0], vec![1, 1, 1, 1]),
+    ])
+    .unwrap();
     let sorted = sort_rows(
         &[batch],
         &[RowSortKey {
@@ -228,56 +219,6 @@ fn float_nan_and_signed_zero_follow_float_key() {
     assert_eq!(float_key(-0.0), float_key(0.0));
     assert_eq!(&got[..2], &[0, 3]);
     assert_eq!(got[3], 1);
-}
-
-#[test]
-fn topk_matches_sort_then_limit_for_every_n() {
-    let keys = [Some(5i64), None, Some(1), Some(5), Some(-2), Some(1), None];
-    let batch = i64_batch(&[0, 1, 2, 3, 4, 5, 6], &keys);
-    let sorted = sort_rows(
-        std::slice::from_ref(&batch),
-        &[RowSortKey {
-            column: 1,
-            order: KeyOrder::DESCENDING,
-        }],
-    )
-    .unwrap();
-    let sorted_ids = ids_of(&sorted);
-    for n in 0..=keys.len() {
-        let top = TopKOp::take(
-            vec![RowSortKey {
-                column: 1,
-                order: KeyOrder::DESCENDING,
-            }],
-            n,
-            std::slice::from_ref(&batch),
-        )
-        .unwrap();
-        assert_eq!(ids_of(&top), sorted_ids[..n]);
-    }
-}
-
-#[test]
-fn topk_orders_strings_as_sort_does_across_batches() {
-    // Bytes order ('ab' before 'b', 'Å' after 'z'), NULLs last, equal keys in arrival order.
-    let text = |s: &'static str| Some(s.as_bytes());
-    let batches = [
-        utf8_batch(&[0, 1, 2], &[text("b"), None, text("ab")]),
-        utf8_batch(
-            &[3, 4, 5, 6],
-            &[text("Ålpha"), text(""), text("ab"), text("z")],
-        ),
-    ];
-    let key = RowSortKey {
-        column: 1,
-        order: KeyOrder::ASCENDING,
-    };
-    let sorted = ids_of(&sort_rows(&batches, &[key]).unwrap());
-    assert_eq!(sorted, vec![4, 2, 5, 0, 6, 3, 1]);
-    for n in 0..=sorted.len() {
-        let top = TopKOp::take(vec![key], n, &batches).unwrap();
-        assert_eq!(ids_of(&top), sorted[..n], "top {n}");
-    }
 }
 
 /// `batches`' rows by column 1, the plan's integer sum, as one batch.
@@ -393,22 +334,19 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
     // dictionary's, and its last row, a repeat of id 1, not selected.
     let first = utf8_batch(&[2, 1], &[Some(b"two"), Some(b"one")]);
     let second = utf8_batch(&[3], &[None]);
-    let mut other = OwnedWcolBatch::empty();
-    other.push_i64_column(0, vec![3, 1, 2, 1], vec![1; 4]);
-    other.push_dict_id_column(
-        2,
-        vec![0, 1, 0, 1],
-        vec![1; 4],
-        wcol_data::DictionaryValues {
-            scope: 0,
-            column: 2,
-            entries: wcol_data::DictEntries::Bytes {
+    let mut other = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, vec![3, 1, 2, 1], vec![1; 4]),
+        OwnedColumn::dict_id(
+            2,
+            vec![0, 1, 0, 1],
+            vec![1; 4],
+            wcol_data::DictEntries::Bytes {
                 ends: Arc::from(vec![1, 2]),
                 bytes: Arc::from(b"xy".to_vec()),
             },
-        },
-    );
-    other.set_row_count(4).unwrap();
+        ),
+    ])
+    .unwrap();
     let mut mask = SelectionMask::with_rows(4);
     (0..3).for_each(|row| mask.set_selected(row, true));
     other.set_selection_mask(mask);
@@ -486,14 +424,19 @@ fn rows_alike_on_their_columns_hash_alike() {
     let floats = [0.0, -0.0, f64::NAN, nan, 1.5, 7.0, 0.0];
     let present = [1, 1, 1, 1, 1, 0, 0];
     let mut batch = i64_batch(&[1; 7], &[Some(5); 7]);
-    batch.push_f64_column(9, floats.to_vec(), present.to_vec());
     let texts: Vec<&[u8]> = vec![b"a", b"a", b"", b"", b"b", b"", b""];
     let offsets = texts.iter().scan(0, |end, text| {
         *end += text.len() as u32;
         Some(*end)
     });
     let offsets = std::iter::once(0).chain(offsets).collect();
-    batch.push_utf8_column(10, offsets, texts.concat(), present.to_vec());
+    let more = vec![
+        OwnedColumn::f64(9, floats.to_vec(), present.to_vec()),
+        OwnedColumn::utf8(10, offsets, texts.concat(), present.to_vec()),
+    ];
+    batch
+        .append_columns(OwnedWcolBatch::of_columns(more).unwrap())
+        .unwrap();
     let rows = GatheredRows::gather(vec![batch], &[]).unwrap();
     for columns in [&[9][..], &[10], &[9, 10], &[10, 9]] {
         let hashes = rows.hashes(columns).unwrap();
@@ -529,7 +472,7 @@ fn text_past_4_gib_is_refused() {
     let mut column = plain_col(0, Resolved::Bytes);
     push_bytes(&mut column, &vec![b'a'; 1 << 20], 1).unwrap();
     let order = vec![0; 4097];
-    let refused = push_ordered(&mut OwnedWcolBatch::empty(), &column, &order).unwrap_err();
+    let refused = ordered(&column, &order).err().unwrap();
     assert_eq!(refused.class(), ErrorClass::Refused);
     // A column of another type than its rows' is still a broken invariant.
     let mut numbers = plain_col(0, Resolved::I64);

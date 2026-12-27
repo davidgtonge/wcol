@@ -6,6 +6,7 @@
 //! that is for whoever runs the query.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::unwrap_used)]
 
 pub mod catalog;
 
@@ -13,6 +14,7 @@ use std::sync::Arc;
 
 use wcol_cache::Kept;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 use wcol_plan::plan::iceberg_table::{read_table, IcebergTable, MetadataFile, TableRead};
 use wcol_plan::plan::job::{IcebergName, Sql};
 use wcol_remote::concurrent;
@@ -60,8 +62,8 @@ impl Lake {
     }
 
     /// The metadata file of `table` as the catalog has it now.
-    pub fn metadata_location(&self, table: &IcebergName) -> WcolResult<String> {
-        self.catalog.metadata_location(table)
+    pub fn metadata_location(&self, table: &IcebergName, until: &Until) -> WcolResult<String> {
+        self.catalog.metadata_location(table, until)
     }
 
     /// Have `count` connections open to where the files of `version` are.
@@ -71,7 +73,12 @@ impl Lake {
 
     /// What planning needs of `version`, and its data files: of those, for `sql`, the ones that may
     /// hold rows it keeps.
-    pub fn find(&self, version: &Snapshot, sql: Option<Sql<'_>>) -> WcolResult<Found> {
+    pub fn find(
+        &self,
+        version: &Snapshot,
+        sql: Option<Sql<'_>>,
+        until: &Until,
+    ) -> WcolResult<Found> {
         let mut next = vec![MetadataFile {
             path: version.location.clone(),
             range: None,
@@ -79,7 +86,7 @@ impl Lake {
         let mut read: Vec<Arc<Vec<u8>>> = Vec::new();
         loop {
             read.extend(concurrent::map(&next, REQUESTS, |file| {
-                self.metadata(file)
+                self.metadata(file, until)
             })?);
             let bytes: Vec<&[u8]> = read.iter().map(|file| file.as_slice()).collect();
             match read_table(&version.name, sql, &bytes)? {
@@ -95,25 +102,25 @@ impl Lake {
         }
     }
 
-    fn metadata(&self, file: &MetadataFile) -> WcolResult<Arc<Vec<u8>>> {
+    fn metadata(&self, file: &MetadataFile, until: &Until) -> WcolResult<Arc<Vec<u8>>> {
         let name = format!("{}{:?}", file.path, file.range);
         self.metadata.get(name, || {
-            let bytes = self.read_metadata(file)?;
+            let bytes = self.read_metadata(file, until)?;
             Ok((bytes.len() as u64, Arc::new(bytes)))
         })
     }
 
-    fn read_metadata(&self, file: &MetadataFile) -> WcolResult<Vec<u8>> {
+    fn read_metadata(&self, file: &MetadataFile, until: &Until) -> WcolResult<Vec<u8>> {
         let object = Object::parse(&file.path)?;
         let Some((offset, length)) = file.range else {
-            return self.s3.whole(&object, METADATA_FILE_BYTES);
+            return self.s3.whole(&object, METADATA_FILE_BYTES, until);
         };
         if length > METADATA_FILE_BYTES {
             let why = format!("{object}: {length} bytes of deleted rows");
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
         let mut bytes = vec![0; length as usize];
-        self.s3.range(&object, offset, &mut bytes)?;
+        self.s3.range(&object, offset, &mut bytes, until)?;
         Ok(bytes)
     }
 }

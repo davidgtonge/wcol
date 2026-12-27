@@ -3,7 +3,9 @@
 
 use wcol_data::error::WcolResult;
 use wcol_data::mask::for_each_set;
-use wcol_data::{DictionaryId, WcolColumn};
+use wcol_data::{DictionaryId, WcolBatch, WcolColumn};
+
+use super::row_text;
 
 /// A text column's fingerprints, a batch's rows: each row's low half, its own column, and
 /// its high half, which the column after it lends ([`super::Kind::FingerprintHigh`]). So a
@@ -40,10 +42,11 @@ impl Fingerprints {
         &mut self,
         id: u32,
         input: WcolColumn<'_>,
-        rows: usize,
+        batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
         nulls: &mut [u8],
     ) -> WcolResult<()> {
+        let rows = batch.row_count;
         match input {
             WcolColumn::Utf8 {
                 offsets,
@@ -52,13 +55,7 @@ impl Fingerprints {
                 nulls: present,
                 ..
             } => {
-                let span = |row: usize| match lengths {
-                    Some(lengths) => {
-                        let rest = bytes.get(*offsets.get(row)? as usize..)?;
-                        rest.get(..*lengths.get(row)? as usize)
-                    }
-                    None => bytes.get(*offsets.get(row)? as usize..*offsets.get(row + 1)? as usize),
-                };
+                let span = |row: usize| row_text(offsets, lengths, bytes, row);
                 let (low, high) = (&mut self.low[..rows], &mut self.high[..rows]);
                 let mut hash =
                     |row: usize| (low[row], high[row]) = halves(span(row).unwrap_or(&[]));
@@ -74,19 +71,20 @@ impl Fingerprints {
                 Ok(())
             }
             WcolColumn::DictId {
+                column,
                 ids,
                 nulls: present,
                 dictionary,
-                ..
             } => {
-                if self.from != Some(dictionary.id()) {
+                let from = Some(batch.dictionary_id(column, dictionary));
+                if self.from != from {
                     let entries = dictionary.as_entries();
                     self.entries.clear();
                     for at in 0..entries.len() {
                         let text = entries.bytes(at).ok_or("a text dictionary entry")?;
                         self.entries.push(halves(text));
                     }
-                    self.from = Some(dictionary.id());
+                    self.from = from;
                 }
                 // A NULL row's id may be any. Each row is a lookup, so dropped rows take one too.
                 let out = self.low[..rows].iter_mut().zip(&mut self.high[..rows]);

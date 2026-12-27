@@ -105,7 +105,7 @@ the final sinks.
    A group is finished when a pair of another group arrives, or the pairs end, so a group never
    spans two frames and nothing needs coalescing. Intermediate passes (`Sink::Run`) write pairs
    unfolded. Resident groups take the same final pass over the table, in table order, cut
-   first by `rank::cut_table` when ranked: `spill::output_table` matches on the schema's keys
+   first by `rank::cut_table` when ranked: `machine::end_fill` matches on the schema's keys
    to choose.
 5. **Ranking** (Q13) reuses the rank: over the final runs it offers folded groups and outputs
    the records it keeps; over their order, `rank::cut_table` cuts them first. The rank aggregate is checked against
@@ -130,7 +130,7 @@ the final sinks.
   a pair's value starts.
 - `fold.rs` (new): `contribute`.
 - `lib.rs`, `spill.rs`: a pass's `Source` (the table sorted, or a rank's kept groups); the fold
-  of a run of pairs into the sinks, `fold_run`; the folded group's buffers in `Workspace` and
+  of a run of pairs into the sinks, `fold_run`; the folded group's buffers in `Folded` and
   `bytes_for`.
 - `rank.rs`: unchanged; it sees folded counts.
 - `wcol-engine`: `exec/reducer_v2` (the schema) and `ops/query/batch` (the shared text rule).
@@ -158,7 +158,7 @@ the final sinks.
    groups do: HAVING, the owed cut and `rank::cut_table`, then frames read where they lie. A
    pair spilled into two runs still counts once: the fold happens only once a partition's
    rebuild has met every copy of a key, as before. One group's pairs split by key over several
-   partitions (`Fold::Continues`) fold into `ws.folded` and go back into the table at the last.
+   partitions (`Fold::Continues`) fold into `Common::folded` and go back into the table at the last.
 
    What this needs is known before folding: a count or sum column as wide as all its pairs'
    values add up to, a COUNT(DISTINCT)'s count as wide as the pairs, and arena room for the

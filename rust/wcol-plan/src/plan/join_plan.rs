@@ -57,10 +57,7 @@ pub(crate) fn plan_join<'s>(
     };
     let (kind, sides) = (join.kind, join.sides);
     let read = [sources.table(sides[0].0 .0)?, sources.table(sides[1].0 .0)?];
-    let tables = [
-        read[0].planned(sides[0].0 .0)?,
-        read[1].planned(sides[1].0 .0)?,
-    ];
+    let tables = [read[0].planned()?, read[1].planned()?];
     let leaves = [tables[0].files.leaves()?, tables[1].files.leaves()?];
     let columns: Vec<Column<'_>> = (sides.iter().zip(read).zip(leaves))
         .flat_map(|(((_, name), table), leaves)| {
@@ -182,14 +179,18 @@ impl PlannedJoin<'_> {
         let producers = (0..tasks)
             .map(|task| producer(task, batch_rows, &catalog, joined, stage.clone()))
             .collect();
-        let exec = shape_graph(&plan, producers, config, &result)?;
+        let graph = shape_graph(&plan, producers, config, &result)?;
 
         let side_scans = self.side_scans(roles, tasks, batch_rows, config)?;
         let ports = side_scans.each_ref().map(|scans| scans.len() as u32);
         let join = |stage: ScanProgram| self.program(roles, ports, stage);
-        let exec = build_join_graph(exec, side_scans, join, config)?;
+        let graph = build_join_graph(graph, side_scans, join, config)?;
         let columns = StepColumns::new(result, output);
-        Ok((exec, WcolPhysicalPlan::Scans(plan), columns))
+        Ok((
+            ExecutionPlan::Graph(graph),
+            WcolPhysicalPlan::Scans(plan),
+            columns,
+        ))
     }
 
     /// The joined rows' columns: each table's, those of a side the join pads with NULLs

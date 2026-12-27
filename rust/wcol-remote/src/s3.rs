@@ -9,6 +9,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use crate::client::{Client, Method, Patience, Refusal, Store};
 use crate::identity::Identity;
 use crate::sign::{amz_time, authorization, body_hash, Asked};
+use wcol_data::stop::Until;
 
 pub use crate::client::{Headers, Usage};
 pub use crate::sign::Credentials;
@@ -77,8 +78,14 @@ impl S3 {
     }
 
     /// Have `object` hold `bytes`, as `headers` say, such as how it is encrypted: lowercase names.
-    pub fn put(&self, object: &Object, bytes: &[u8], headers: Headers) -> WcolResult<()> {
-        self.write(object, bytes, headers)
+    pub fn put(
+        &self,
+        object: &Object,
+        bytes: &[u8],
+        headers: Headers,
+        until: &Until,
+    ) -> WcolResult<()> {
+        self.write(object, bytes, headers, until)
     }
 }
 

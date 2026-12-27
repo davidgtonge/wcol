@@ -8,17 +8,12 @@ use std::sync::Arc;
 fn a_dictionarys_rows_and_plain_ones_append_to_one_batch() {
     let nulls = || vec![1, 0, 1];
     let entries = [5i32, -6].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let dict = DictionaryValues {
-        scope: 0,
-        column: 7,
-        entries: DictEntries::Int32(Arc::new(entries)),
-    };
-    let mut ids = OwnedWcolBatch::empty();
-    ids.push_dict_id_column(7, vec![1, 9, 0], nulls(), dict);
-    ids.set_row_count(3).unwrap();
-    let mut plain = OwnedWcolBatch::empty();
-    plain.push_i64_column(7, vec![1 << 40, 0, 3], nulls());
-    plain.set_row_count(3).unwrap();
+    let dict = DictEntries::Int32(Arc::new(entries));
+    let ids =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(7, vec![1, 9, 0], nulls(), dict)])
+            .unwrap();
+    let plain = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(7, vec![1 << 40, 0, 3], nulls())])
+        .unwrap();
     let values = |batches: [&OwnedWcolBatch; 2]| {
         let mut all = batches[0].with_room(1).unwrap();
         for batch in batches {
@@ -120,14 +115,14 @@ fn copies_and_expansions_keep_the_physical_width() {
     }
 
     let entries: Vec<u8> = [10i32, -20].iter().flat_map(|v| v.to_le_bytes()).collect();
-    let mut batch = OwnedWcolBatch::empty();
-    let dict = DictionaryValues {
-        scope: 0,
-        column: 4,
-        entries: DictEntries::Int32(Arc::new(entries)),
-    };
-    batch.push_dict_id_column(4, vec![1, 0, 1], nulls.to_vec(), dict);
-    batch.set_row_count(3).unwrap();
+    let dict = DictEntries::Int32(Arc::new(entries));
+    let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        4,
+        vec![1, 0, 1],
+        nulls.to_vec(),
+        dict,
+    )])
+    .unwrap();
     batch.expand_dicts(&[4]).unwrap();
     let mut buf = Vec::new();
     let WcolColumn::I64 { values, .. } = batch.view_with(&mut buf).columns[0] else {
@@ -140,21 +135,21 @@ fn copies_and_expansions_keep_the_physical_width() {
 /// shared dictionary is shared, not copied.
 #[test]
 fn from_view_copies_the_rows_its_words_select() {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![10, 11, 12, 13], vec![1, 1, 0, 1]);
-    let dictionary = DictionaryValues {
-        scope: 2,
-        column: 1,
-        entries: DictEntries::byte_arrays(&[b"a", b"b"]),
-    };
-    batch.push_dict_id_column(1, vec![0, 1, 1, 0], vec![1; 4], dictionary);
-    batch.push_utf8_column(
+    let mut columns = vec![OwnedColumn::i64(0, vec![10, 11, 12, 13], vec![1, 1, 0, 1])];
+    let dictionary = DictEntries::byte_arrays(&[b"a", b"b"]);
+    columns.push(OwnedColumn::dict_id(
+        1,
+        vec![0, 1, 1, 0],
+        vec![1; 4],
+        dictionary,
+    ));
+    columns.push(OwnedColumn::utf8(
         2,
         vec![0, 1, 3, 6, 10],
         b"abbcccdddd".to_vec(),
         vec![1, 0, 1, 1],
-    );
-    batch.set_row_count(4).unwrap();
+    ));
+    let batch = OwnedWcolBatch::of_columns(columns).unwrap();
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
     let out = OwnedWcolBatch::from_view(&view, Some(&[0b1010])).unwrap();
@@ -189,11 +184,11 @@ fn from_view_copies_the_rows_its_words_select() {
         panic!("dictionary columns");
     };
     let bytes = |dictionary: DictRef<'_>| match dictionary {
-        DictRef::Shared(values) => match &values.entries {
+        DictRef::Shared(values) => match values {
             DictEntries::Bytes { bytes, .. } => Arc::as_ptr(bytes),
             _ => panic!("byte entries"),
         },
-        DictRef::Lent { .. } => panic!("an owned batch shares its dictionaries"),
+        DictRef::Lent(_) => panic!("an owned batch shares its dictionaries"),
     };
     assert_eq!(bytes(kept), bytes(dictionary));
 }
@@ -206,11 +201,7 @@ fn a_copy_holds_exactly_the_text_counted_before_it() {
     let page = b"https://example.com/onetwothree";
     let (starts, lengths) = ([0u32, 8, 20, 0], [8u32, 12, 11, 0]);
     let nulls = [1u8, 1, 1, 0];
-    let dictionary = DictionaryValues {
-        scope: 0,
-        column: 1,
-        entries: DictEntries::byte_arrays(&[&b"short"[..], &b"a longer entry"[..]]),
-    };
+    let dictionary = DictEntries::byte_arrays(&[&b"short"[..], &b"a longer entry"[..]]);
     // A NULL row's id indexes nothing.
     let ids = [1u32, 0, 1, 7];
     let columns = [
@@ -251,20 +242,24 @@ fn a_copy_holds_exactly_the_text_counted_before_it() {
 #[test]
 fn a_refill_keeps_each_column_s_room_and_takes_the_new_dictionary() {
     let source = |scope: u32, words: &[&[u8]], text: bool| {
-        let mut batch = OwnedWcolBatch::empty();
-        batch.set_scope(scope);
-        batch.push_i64_column(0, vec![10 + i64::from(scope), 20], vec![1, 0]);
-        let dictionary = DictionaryValues {
-            scope,
-            column: 1,
-            entries: DictEntries::byte_arrays(words),
-        };
-        batch.push_dict_id_column(1, vec![1, 0], vec![1, 1], dictionary);
+        let mut columns = vec![OwnedColumn::i64(
+            0,
+            vec![10 + i64::from(scope), 20],
+            vec![1, 0],
+        )];
+        let dictionary = DictEntries::byte_arrays(words);
+        columns.push(OwnedColumn::dict_id(1, vec![1, 0], vec![1, 1], dictionary));
         match text {
-            true => batch.push_utf8_column(2, vec![0, 3, 5], b"abcde".to_vec(), vec![1, 1]),
-            false => batch.push_i64_column(2, vec![7, 8], vec![1, 1]),
+            true => columns.push(OwnedColumn::utf8(
+                2,
+                vec![0, 3, 5],
+                b"abcde".to_vec(),
+                vec![1, 1],
+            )),
+            false => columns.push(OwnedColumn::i64(2, vec![7, 8], vec![1, 1])),
         }
-        batch.set_row_count(2).unwrap();
+        let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();
+        batch.set_scope(scope);
         batch
     };
     let room = |batch: &OwnedWcolBatch| {
@@ -315,26 +310,20 @@ fn a_refill_keeps_each_column_s_room_and_takes_the_new_dictionary() {
 /// it had none, and a FLOAT's likewise: together they are at 64, whichever comes first.
 #[test]
 fn rows_with_a_dictionary_and_without_concatenate_at_64_bits() {
-    let resolved = |entries: DictEntries| {
-        let dict = DictionaryValues {
-            scope: 1,
-            column: 0,
-            entries,
-        };
-        let mut ids = OwnedWcolBatch::empty();
-        ids.push_dict_id_column(0, vec![1, 9, 0], vec![1, 0, 1], dict);
-        ids.set_row_count(3).unwrap();
+    let resolved = |dict: DictEntries| {
+        let ids = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            0,
+            vec![1, 9, 0],
+            vec![1, 0, 1],
+            dict,
+        )])
+        .unwrap();
         let mut rows = OwnedWcolBatch::empty();
         rows.refill_resolved(&ids.view_with(&mut Vec::new()), &[0, 1, 2])
             .unwrap();
         rows
     };
-    let plain = |push: &dyn Fn(&mut OwnedWcolBatch)| {
-        let mut rows = OwnedWcolBatch::empty();
-        push(&mut rows);
-        rows.set_row_count(2).unwrap();
-        rows
-    };
+    let plain = |column| OwnedWcolBatch::of_columns(vec![column]).unwrap();
     let both = |a: &OwnedWcolBatch, b: &OwnedWcolBatch| {
         [[a, b], [b, a]].map(|rows| OwnedWcolBatch::concat(&rows).unwrap())
     };
@@ -343,7 +332,7 @@ fn rows_with_a_dictionary_and_without_concatenate_at_64_bits() {
     let int32 = [7i32, -5].iter().flat_map(|v| v.to_le_bytes()).collect();
     let ints = both(
         &resolved(DictEntries::Int32(Arc::new(int32))),
-        &plain(&|rows| rows.push_i64_column(0, vec![1 << 40, 0], vec![1, 0])),
+        &plain(OwnedColumn::i64(0, vec![1 << 40, 0], vec![1, 0])),
     );
     let want = [[-5, 0, 7, 1 << 40, 0], [1 << 40, 0, -5, 0, 7]];
     for ((rows, want), nulls) in ints.iter().zip(&want).zip(nulls) {
@@ -358,7 +347,7 @@ fn rows_with_a_dictionary_and_without_concatenate_at_64_bits() {
     let float = [2f32, 0.5].iter().flat_map(|v| v.to_le_bytes()).collect();
     let floats = both(
         &resolved(DictEntries::Float(Arc::new(float))),
-        &plain(&|rows| rows.push_f64_column(0, vec![0.1, 0.0], vec![1, 0])),
+        &plain(OwnedColumn::f64(0, vec![0.1, 0.0], vec![1, 0])),
     );
     let want = [[0.5, 0.0, 2.0, 0.1, 0.0], [0.1, 0.0, 0.5, 0.0, 2.0]];
     for ((rows, want), nulls) in floats.iter().zip(&want).zip(nulls) {
@@ -376,16 +365,13 @@ fn rows_with_a_dictionary_and_without_concatenate_at_64_bits() {
 /// the order given, its room exact.
 #[test]
 fn resolved_rows_keep_no_dictionary_and_concatenate_in_order() {
-    let dictionary = DictionaryValues {
-        scope: 1,
-        column: 1,
-        entries: DictEntries::byte_arrays(&[&b"short"[..], b"a longer string"]),
-    };
-    let mut source = OwnedWcolBatch::empty();
-    source.push_i64_column(0, vec![1, 2, 3], vec![1, 0, 1]);
-    source.push_dict_id_column(1, vec![1, 0, 1], vec![1, 1, 0], dictionary);
-    source.push_utf8_column(2, vec![0, 2, 2, 5], b"abcde".to_vec(), vec![1, 1, 1]);
-    source.set_row_count(3).unwrap();
+    let dictionary = DictEntries::byte_arrays(&[&b"short"[..], b"a longer string"]);
+    let source = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, vec![1, 2, 3], vec![1, 0, 1]),
+        OwnedColumn::dict_id(1, vec![1, 0, 1], vec![1, 1, 0], dictionary),
+        OwnedColumn::utf8(2, vec![0, 2, 2, 5], b"abcde".to_vec(), vec![1, 1, 1]),
+    ])
+    .unwrap();
     let mut columns = Vec::new();
     let view = source.view_with(&mut columns);
     let rows: Vec<OwnedWcolBatch> = [2, 0, 1]
@@ -410,12 +396,21 @@ fn resolved_rows_keep_no_dictionary_and_concatenate_in_order() {
     kept.refill_resolved(&view, &[1]).unwrap();
     assert_eq!(kept.heap_bytes(), room);
 
-    let mut want = OwnedWcolBatch::empty();
-    want.push_i64_column(0, vec![3, 1, 2], vec![1, 1, 0]);
+    let mut columns = vec![OwnedColumn::i64(0, vec![3, 1, 2], vec![1, 1, 0])];
     let strings = b"a longer stringshort".to_vec();
-    want.push_utf8_column(1, vec![0, 0, 15, 20], strings, vec![0, 1, 1]);
-    want.push_utf8_column(2, vec![0, 3, 5, 5], b"cdeab".to_vec(), vec![1, 1, 1]);
-    want.set_row_count(3).unwrap();
+    columns.push(OwnedColumn::utf8(
+        1,
+        vec![0, 0, 15, 20],
+        strings,
+        vec![0, 1, 1],
+    ));
+    columns.push(OwnedColumn::utf8(
+        2,
+        vec![0, 3, 5, 5],
+        b"cdeab".to_vec(),
+        vec![1, 1, 1],
+    ));
+    let want = OwnedWcolBatch::of_columns(columns).unwrap();
     let (mut got_columns, mut want_columns) = (Vec::new(), Vec::new());
     assert_eq!(
         all.view_with(&mut got_columns).columns,
@@ -444,20 +439,19 @@ fn resolved_rows_keep_no_dictionary_and_concatenate_in_order() {
 fn text_past_4_gib_is_refused() {
     use crate::error::ErrorClass;
     let text = vec![b'a'; 1 << 20];
-    let mut plain = OwnedWcolBatch::empty();
-    plain.push_utf8_column(7, vec![0, 1 << 20], text.clone(), vec![1]);
-    plain.set_row_count(1).unwrap();
-    let dict = DictionaryValues {
-        scope: 0,
-        column: 7,
-        entries: DictEntries::Bytes {
-            ends: Arc::new(vec![1 << 20]),
-            bytes: Arc::new(text),
-        },
+    let plain = OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(
+        7,
+        vec![0, 1 << 20],
+        text.clone(),
+        vec![1],
+    )])
+    .unwrap();
+    let dict = DictEntries::Bytes {
+        ends: Arc::new(vec![1 << 20]),
+        bytes: Arc::new(text),
     };
-    let mut ids = OwnedWcolBatch::empty();
-    ids.push_dict_id_column(7, vec![0], vec![1], dict);
-    ids.set_row_count(1).unwrap();
+    let ids =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(7, vec![0], vec![1], dict)]).unwrap();
     let refused = |result: WcolResult<()>, what: &str| {
         let err = result.unwrap_err();
         assert_eq!((err.class(), err.as_str()), (ErrorClass::Refused, what));
@@ -485,13 +479,9 @@ fn text_past_4_gib_is_refused() {
 /// the most it holds, so a copy asks for more room than there is instead of too little.
 #[test]
 fn text_counted_past_4_gib_does_not_wrap() {
-    let dictionary = DictionaryValues {
-        scope: 0,
-        column: 7,
-        entries: DictEntries::Bytes {
-            ends: Arc::new(vec![1 << 20]),
-            bytes: Arc::new(vec![b'a'; 1 << 20]),
-        },
+    let dictionary = DictEntries::Bytes {
+        ends: Arc::new(vec![1 << 20]),
+        bytes: Arc::new(vec![b'a'; 1 << 20]),
     };
     let (ids, nulls) = (vec![0; 4097], vec![1; 4097]);
     let column = WcolColumn::DictId {
@@ -511,4 +501,47 @@ fn text_counted_past_4_gib_does_not_wrap() {
     let but_one = [vec![u32::MAX; 128], vec![0]].concat();
     let selected = OwnedWcolBatch::text_bytes(&view, Some(&but_one));
     assert_eq!(selected, counted((2 * 4096) << 20));
+}
+
+/// A batch is made of columns that each hold a value and a presence for each of its rows, or
+/// not at all: no rows of columns that have some, and no more or fewer of either.
+#[test]
+fn a_batch_of_rows_its_columns_do_not_hold_is_refused() {
+    // A column of `values` rows and `nulls` presences.
+    type Column = fn(usize, Vec<u8>) -> OwnedColumn;
+    let kinds: [Column; 4] = [
+        |values, nulls| OwnedColumn::i64(0, vec![0; values], nulls),
+        |values, nulls| OwnedColumn::f64(0, vec![0.0; values], nulls),
+        |values, nulls| OwnedColumn::utf8(0, vec![0; values + 1], Vec::new(), nulls),
+        |values, nulls| OwnedColumn::dict_id(0, vec![0; values], nulls, DictEntries::int64(&[5])),
+    ];
+    for column in kinds {
+        for (values, nulls, rows, aligned) in [
+            (2, 2, 2, true),
+            (0, 0, 0, true),
+            (2, 2, 0, false),
+            (2, 0, 2, false),
+            (2, 1, 2, false),
+            (1, 2, 2, false),
+            (2, 2, 1, false),
+        ] {
+            let second = vec![OwnedColumn::i64(1, vec![0; rows], vec![1; rows])];
+            let columns = [second, vec![column(values, vec![1; nulls])]].concat();
+            let made = OwnedWcolBatch::of_columns(columns).map(|batch| batch.row_count());
+            assert_eq!(
+                made.ok(),
+                aligned.then_some(rows),
+                "{values} {nulls} {rows}"
+            );
+        }
+    }
+    let no_offsets = OwnedColumn::utf8(0, Vec::new(), Vec::new(), Vec::new());
+    assert!(OwnedWcolBatch::of_columns(vec![no_offsets]).is_err());
+    let said = |rows| OwnedWcolBatch::of_rows(rows, vec![OwnedColumn::i64(0, vec![7], vec![1])]);
+    assert_eq!(
+        [0, 1, 2].map(|rows| said(rows).is_ok()),
+        [false, true, false]
+    );
+    let no_column = OwnedWcolBatch::of_rows(3, Vec::new()).unwrap();
+    assert_eq!(no_column.row_count(), 3);
 }

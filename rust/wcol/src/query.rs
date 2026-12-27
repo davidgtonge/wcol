@@ -1,41 +1,37 @@
-//! One SQL query over tables of Parquet or CSV files, for the `wcol` command and for a program that
-//! has WCOL inside it. The files are on this machine's disk, or, for the command, in S3 or at URLs
-//! (`remote`). Its answer is the JSON a caller gets ([`Query::json`]), Parquet files
+//! One SQL query over tables of Parquet or CSV files, or of Arrow's in memory, for the `wcol`
+//! command and for a program that has WCOL inside it. The files are on this machine's disk, or, for
+//! the command, in S3 or at URLs (`remote`). Its answer is the JSON a caller gets ([`Query::json`]), Parquet files
 //! ([`Query::export`]), or its rows as they are made, a batch of typed columns at a time
 //! ([`Query::rows`]).
 
+mod rows;
+
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
-use wcol_exec::program::result_columns::{Print, ResultColumn};
-use wcol_exec::tasks::finalise::json::check_time_of_day;
+use wcol_data::stop::Until;
+use wcol_data::OwnedColumn;
+use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_plan::plan::job::{check_table_names, Job, NamedObject, PlannerHints};
-use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
-use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
+use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::{ResultType, TableFile};
 
-use crate::export::{self, parquet_job, run_export, Exported, Options, Target, Unfinished};
+use crate::arrow_c::ArrowTable;
+use crate::export::{self, parquet_job, write_export, Exported, Options, Target, Unfinished};
 use crate::file_version::FileVersion;
+use crate::footer::table_file;
 use crate::native_job::{
-    self, default_scans, graph_run, json_job, last_graph, plan, remote_scans, run_job, run_steps,
-    table_file, JobRun, NativeTable,
+    default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner, NEVER,
 };
-use wcol_host::run_native::{run_until_stopped, Executor, RangeRead, Source, Threads, IO_PLACES};
+use wcol_host::run_native::{Executor, RangeRead, Source, Threads, IO_PLACES};
 
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
 const BATCH_ROWS: u32 = 32_768;
-
-/// The most rows of a batch [`Query::rows`] gives, and bytes, where its memory allows them: a
-/// library that reads batches takes about as long for a small one as for a large one.
-const ANSWER_ROWS: usize = 65_536;
-const ANSWER_BYTES: u64 = 4 << 20;
-/// The most of its memory that all of an answer's batches take, as one part of so many.
-const ANSWER_PART: u64 = 8;
 
 /// The most threads that read files elsewhere, each of which waits for a server and not for this
 /// machine's disk: as many as a run has places for reads.
@@ -64,11 +60,20 @@ pub struct Limits {
     pub memory: u64,
 }
 
-/// Tables of files, open and what planning needs of them read, for any number of queries.
+/// Tables of files, open and what planning needs of them read, and tables in memory, for any
+/// number of queries.
 pub struct Tables {
-    tables: Vec<Table>,
-    /// The tables' files, table by table.
+    tables: Vec<Named>,
+    /// The tables' files, table by table, a table in memory as one.
     files: Vec<OpenFile>,
+}
+
+/// A table as a job names it.
+struct Named {
+    name: String,
+    /// How many of [`Tables::files`] are its own.
+    files: usize,
+    types: Vec<(String, Logical)>,
 }
 
 /// A file to open.
@@ -94,8 +99,16 @@ pub(crate) enum Place {
         version: FileVersion,
     },
     /// A read of it fails if it is no longer the version that was opened.
-    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
-    Elsewhere(Box<dyn RemoteVersion>),
+    #[cfg_attr(
+        not(feature = "remote"),
+        expect(dead_code, reason = "only the `remote` feature opens a file elsewhere")
+    )]
+    Elsewhere {
+        name: String,
+        file: Box<dyn RemoteVersion>,
+    },
+    /// In memory, which nothing writes to while it is held.
+    Memory(Arc<dyn HeldTable>),
 }
 
 /// One version of a file elsewhere.
@@ -104,17 +117,14 @@ pub trait RemoteVersion: RangeRead {
     /// it may hold a signature.
     fn identity(&self) -> &str;
     fn size(&self) -> u64;
-    /// Whether its server, which is asked, has this version still.
-    fn is_current(&self) -> WcolResult<bool>;
+    /// Whether its server, which is asked `until` then, has this version still.
+    fn is_current(&self, until: &Until) -> WcolResult<bool>;
+    /// [`RangeRead::read_exact_at`], waited for `until` then.
+    fn read_until(&self, buf: &mut [u8], offset: u64, until: &Until) -> WcolResult<()>;
 }
 
-/// A file as a table has it open.
-pub enum Opened<'a> {
-    Here(&'a File),
-    Elsewhere(&'a dyn RemoteVersion),
-}
-
-/// A query. It may run more than once.
+/// A query. It may run more than once. Each run ends with an error if one of its files was written
+/// to since it was opened ([`ErrorClass::Retryable`]).
 pub struct Query {
     pub tables: Arc<Tables>,
     pub sql: String,
@@ -154,7 +164,32 @@ impl Tables {
             let uncut = table.uncut;
             (table.files.iter()).map(move |path| ToOpen { path, uncut })
         }))?;
-        Ok(Self { files, tables })
+        let named = |table: Table| Named {
+            name: table.name,
+            files: table.files.len(),
+            types: table.types,
+        };
+        Ok(Self {
+            files,
+            tables: tables.into_iter().map(named).collect(),
+        })
+    }
+
+    /// These and `table`, as `name`: an Arrow table, whose columns queries read where they lie.
+    /// What it holds is not of a query's memory.
+    pub fn with_arrow(mut self, name: impl Into<String>, table: ArrowTable) -> WcolResult<Self> {
+        self.tables.push(Named {
+            name: name.into(),
+            files: 1,
+            types: Vec::new(),
+        });
+        check_table_names(self.tables.iter().map(|table| table.name.as_str()))?;
+        let (file, held) = table.into_parts();
+        self.files.push(OpenFile {
+            read: TableFile::Held(Arc::new(file)),
+            from: Place::Memory(Arc::new(held)),
+        });
+        Ok(self)
     }
 
     /// Whether each file is still the one its path names, with nothing written to it. Of one that
@@ -172,33 +207,27 @@ impl Tables {
                 let now = std::fs::metadata(path).and_then(|file| FileVersion::of(&file));
                 now.is_ok_and(|now| now == *version)
             }
-            Place::Elsewhere(_) => true,
+            Place::Elsewhere { .. } | Place::Memory(_) => true,
         })
     }
 
-    /// Refuse what was read of files that were written to while they were open. Each read of one
-    /// that is elsewhere has said so itself.
-    pub fn check_unwritten(&self) -> WcolResult<()> {
-        self.files.iter().try_for_each(|open| match &open.from {
-            Place::Here {
-                path,
-                file,
-                version,
-            } => {
-                let now = file.metadata().and_then(|file| FileVersion::of(&file));
-                if now.is_ok_and(|now| now.same_bytes(version)) {
-                    return Ok(());
-                }
-                let why = "it was written to while a query read it";
-                Err(WcolError::new(ErrorClass::Retryable, why).context(path.display()))
-            }
-            Place::Elsewhere(_) => Ok(()),
-        })
+    /// `why` a query of these failed, led by the name of the file it is about, if it is about one:
+    /// the tables a job's steps wrote come after these, and have none.
+    fn naming(&self, why: WcolError) -> WcolError {
+        let source = why.source().map(usize::from);
+        match source
+            .and_then(|at| self.files.get(at))
+            .map(|open| &open.from)
+        {
+            Some(Place::Here { path, .. }) => why.context(path.display()),
+            Some(Place::Elsewhere { name, .. }) => why.context(name),
+            Some(Place::Memory(_)) | None => why,
+        }
     }
 
     /// Whether any file is not on this machine.
     pub fn any_elsewhere(&self) -> bool {
-        (self.files.iter()).any(|open| matches!(open.from, Place::Elsewhere(_)))
+        (self.files.iter()).any(|open| matches!(open.from, Place::Elsewhere { .. }))
     }
 
     /// The scans of a query on `workers` within `memory` bytes, if it is not told.
@@ -226,19 +255,11 @@ impl Tables {
         self.files.iter().map(|open| &open.read)
     }
 
-    /// The files as a run's sources, table by table.
-    pub fn sources(&self) -> impl Iterator<Item = Source<'_>> {
-        self.opened().map(|file| match file {
-            Opened::Here(file) => Source::File(file),
-            Opened::Elsewhere(file) => Source::Remote(file),
-        })
-    }
-
-    /// The files, table by table.
-    pub fn opened(&self) -> impl Iterator<Item = Opened<'_>> {
+    /// Each file, table by table: what is open of it if it is elsewhere, `None` if it is here.
+    pub fn elsewhere(&self) -> impl Iterator<Item = Option<&dyn RemoteVersion>> {
         self.files.iter().map(|open| match &open.from {
-            Place::Here { file, .. } => Opened::Here(file),
-            Place::Elsewhere(file) => Opened::Elsewhere(&**file),
+            Place::Elsewhere { file, .. } => Some(&**file),
+            Place::Here { .. } | Place::Memory(_) => None,
         })
     }
 
@@ -250,7 +271,7 @@ impl Tables {
     fn named(&self) -> Vec<NativeTable<'_>> {
         let tables = self.tables.iter().map(|table| NativeTable {
             name: &table.name,
-            files: table.files.len(),
+            files: table.files,
             types: table.types.clone(),
         });
         tables.collect()
@@ -281,16 +302,30 @@ impl Query {
         }
     }
 
-    fn sources(&self) -> impl Iterator<Item = Source<'_>> {
-        self.tables.sources()
+    /// What `run` plans and gives of its files, [`read`] on `executor` until `stop` is set. A
+    /// failure is led by the name of the file it is about.
+    fn run<T>(
+        &self,
+        executor: Executor,
+        stop: &AtomicBool,
+        run: impl FnOnce(&Runner) -> WcolResult<T>,
+    ) -> WcolResult<T> {
+        let ran = read(&[&self.tables], |sources| {
+            run(&Runner {
+                memory: self.limits.memory,
+                stop,
+                ..Runner::new(sources, executor)
+            })
+        });
+        ran.map_err(|why| self.tables.naming(why))
     }
 
     /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them).
     pub fn json(&self, row_cap: u32, executor: Executor) -> WcolResult<JobRun> {
         let request = self.request(self.rows_job(row_cap), BATCH_ROWS);
-        let job = plan(&request)?;
-        let sources: Vec<Source> = self.sources().collect();
-        run_job(&sources, &request, &job, executor, Some(self.limits.memory))
+        self.run(executor, &NEVER, |on| {
+            run_job(on, &request, &plan(&request)?)
+        })
     }
 
     /// Run it on `executor`, writing its rows as Parquet to `target`, as `options` say. Once it
@@ -311,74 +346,55 @@ impl Query {
             self.hints(),
         );
         let request = self.request(job, export::BATCH_ROWS);
-        let job = plan(&request)?;
-        let to = begin()?;
-        let sources: Vec<Source> = self.sources().collect();
-        let memory = Some(self.limits.memory);
-        run_export(&sources, &request, &job, executor, memory, to)
-    }
-
-    /// Run it on `threads`. `begin` is given the answer's columns, once they are known, and what
-    /// it returns each batch of its rows as it is made: in order, from one thread at a time, if
-    /// the query orders them, else from several at once. A thread waits while its call does, the
-    /// run holding no more than its memory, and it ends early, with an error, once `stop` is set
-    /// or a call fails. As it may last, it ends with an error too if one of its files was written
-    /// to since it was opened.
-    pub fn rows<To: Fn(Batch) -> WcolResult<()> + Sync>(
-        &self,
-        threads: Threads,
-        stop: &AtomicBool,
-        begin: impl FnOnce(Vec<Column>) -> WcolResult<To>,
-    ) -> WcolResult<()> {
-        let request = self.request(self.rows_job(0), BATCH_ROWS);
-        let memory = self.limits.memory;
-        let next = |steps: &[&[u8]]| plan_rows(&request, steps);
-        let job = next(&[])?;
-        let steps = run_steps(&job, next, |exec, tables| {
-            let outs = tables.outs(exec)?;
-            let sources: Vec<Source> = self.sources().chain(tables.sources()).collect();
-            let run = run_until_stopped(exec, &sources, threads, memory, stop, outs)?;
-            graph_run(exec, run)
+        let whole = self.run(executor, &NEVER, |on| {
+            let job = plan(&request)?;
+            write_export(on, &request, &job, begin()?)
         })?;
-        let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
-        let types = answer_types(&request, last.columns)?;
-        let batch_bytes = answer_batch_bytes(memory, sinks(last.exec));
-        let answer = Reader {
-            batch_bytes: batch_bytes as usize,
-            to: begin(named(last.columns, &types))?,
-            ids: last.columns.iter().map(|column| column.column).collect(),
-            types: (types.into_iter().zip(last.columns))
-                .map(|(ty, column)| (ty, column.print))
-                .collect(),
-            failed: OnceLock::new(),
-        };
-        let rows = || Rows {
-            frames: RowBatchWcsIngress::new(),
-            filling: None,
-            answer: &answer,
-        };
-        let ran = match last.exec {
-            ExecutionPlan::Footer(frames) => {
-                let mut rows = rows();
-                rows.take(frames).and_then(|()| rows.hand_over())
-            }
-            graph => {
-                let sources: Vec<Source> = self.sources().chain(steps.tables.sources()).collect();
-                let memory = memory - 2 * batch_bytes * sinks(graph);
-                run_until_stopped(graph, &sources, threads, memory, stop, |_| rows())
-                    .map(drop)
-                    .map_err(WcolError::from)
-            }
-        };
-        match answer.failed.into_inner() {
-            Some(why) => Err(why),
-            // First, as it is why what was read of such a file made no sense.
-            None => self.tables.check_unwritten().and(ran),
-        }
+        // Not before the files it read are known not to have changed.
+        whole.name()
     }
 }
 
+/// What `read` makes of the files of `tables`, which are given as sources here alone, one after
+/// another. What was made of a file that was written to since it was opened, answer or failure, is
+/// refused, as some of it may be the old file's and some the new one's: the error is of that source.
+/// Each read of one that is elsewhere has said so itself, in the same words.
+pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Source]) -> WcolResult<T>) -> WcolResult<T> {
+    let files = || tables.iter().flat_map(|tables| &tables.files);
+    let sources: Vec<Source> = files().map(OpenFile::source).collect();
+    let made = read(&sources);
+    for (at, open) in files().enumerate() {
+        if open.is_written_to() {
+            let why = WcolError::new(ErrorClass::Retryable, "it changed while a query read it");
+            return Err(match u16::try_from(at) {
+                Ok(at) => why.of_source(at),
+                Err(_) => why,
+            });
+        }
+    }
+    made
+}
+
 impl OpenFile {
+    fn source(&self) -> Source<'_> {
+        match &self.from {
+            Place::Here { file, .. } => Source::File(file),
+            Place::Elsewhere { file, .. } => Source::Remote(&**file),
+            Place::Memory(table) => Source::Held(table),
+        }
+    }
+
+    /// Whether it was written to since it was opened, as far as this machine knows.
+    fn is_written_to(&self) -> bool {
+        match &self.from {
+            Place::Here { file, version, .. } => {
+                let now = file.metadata().and_then(|file| FileVersion::of(&file));
+                !now.is_ok_and(|now| now.same_bytes(version))
+            }
+            Place::Elsewhere { .. } | Place::Memory(_) => false,
+        }
+    }
+
     pub fn here(ToOpen { path, uncut }: ToOpen<'_>) -> WcolResult<Self> {
         if is_elsewhere(path) {
             // Without its name, as a URL's query may be a signature.
@@ -386,13 +402,15 @@ impl OpenFile {
                 "files in S3 and at URLs are read only for one who runs WCOL, not by a library";
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
-        let bad = |err: io::Error| {
-            WcolError::new(ErrorClass::BadInput, err.to_string()).context(path.display())
-        };
-        let file = File::open(path).map_err(bad)?;
+        let failed = |err| path_failed(path, err);
+        // Asked first: Unix opens a folder as a file, and Windows says of one that access is denied.
+        if path.is_dir() {
+            return Err(failed(ErrorKind::IsADirectory.into()));
+        }
+        let file = File::open(path).map_err(failed)?;
         // Before it is read: a file written to in between is then not current.
         let version = file.metadata().and_then(|file| FileVersion::of(&file));
-        let version = version.map_err(bad)?;
+        let version = version.map_err(failed)?;
         let read = table_file(path, &file).map_err(|why| why.context(path.display()))?;
         Ok(Self {
             read: if uncut { read.uncut() } else { read },
@@ -405,8 +423,30 @@ impl OpenFile {
     }
 }
 
+/// Why nothing was opened or made at `path`, which the user named: their mistake if `err` is of
+/// that name or of what they may do there, and otherwise the system's, as where too many files are
+/// open, which may pass.
+pub(crate) fn path_failed(path: &Path, err: io::Error) -> WcolError {
+    let class = match err.kind() {
+        ErrorKind::NotFound
+        | ErrorKind::PermissionDenied
+        | ErrorKind::ReadOnlyFilesystem
+        | ErrorKind::IsADirectory
+        | ErrorKind::NotADirectory
+        | ErrorKind::InvalidFilename
+        | ErrorKind::InvalidInput => ErrorClass::BadInput,
+        // A name in bytes that a file system of text, as macOS's is, does not take.
+        _ if cfg!(unix) && err.raw_os_error() == Some(libc::EILSEQ) => ErrorClass::BadInput,
+        _ => ErrorClass::Retryable,
+    };
+    WcolError::new(class, err.to_string()).context(path.display())
+}
+
 /// The name of a file that is not on this machine, by what its scheme says reads it.
-#[cfg_attr(not(feature = "remote"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "remote", test)),
+    expect(dead_code, reason = "only the `remote` feature opens a file elsewhere")
+)]
 pub(crate) enum Elsewhere<'a> {
     S3(&'a str),
     Web(&'a str),
@@ -429,179 +469,6 @@ pub(crate) fn elsewhere(path: &Path) -> Option<Elsewhere<'_>> {
 /// Whether `path` names a file in S3 or at a URL, and not one on this machine.
 pub fn is_elsewhere(path: &Path) -> bool {
     elsewhere(path).is_some()
-}
-
-/// `columns`, each with its type.
-fn named(columns: &[ResultColumn], types: &[ResultType]) -> Vec<Column> {
-    let named = |(column, ty): (&ResultColumn, &ResultType)| Column {
-        name: column.name.clone(),
-        ty: *ty,
-    };
-    columns.iter().zip(types).map(named).collect()
-}
-
-/// How many of `exec`'s tasks send their rows to its caller: those no other reads.
-fn sinks(exec: &ExecutionPlan) -> u64 {
-    match exec {
-        ExecutionPlan::Footer(_) => 1,
-        ExecutionPlan::Graph { tasks, edges, .. } => native_job::sinks(tasks, edges).count() as u64,
-    }
-}
-
-/// The most bytes of a batch, of an answer in `memory` that `sinks` make: each has one it fills
-/// and one that waits for the reader, within [`ANSWER_PART`] of the memory.
-fn answer_batch_bytes(memory: u64, sinks: u64) -> u64 {
-    ANSWER_BYTES.min(memory / (ANSWER_PART * 2 * sinks.max(1)))
-}
-
-/// Where a graph's sinks' rows go.
-struct Reader<To> {
-    /// The most bytes of a batch, unless one frame has more.
-    batch_bytes: usize,
-    to: To,
-    /// The answer's columns, by the ids their rows carry. One may be there twice.
-    ids: Vec<u32>,
-    /// The type of each, and how its plan prints it.
-    types: Vec<(ResultType, Print)>,
-    /// Why it first took no more, which the run's own error says only in words.
-    failed: OnceLock<WcolError>,
-}
-
-/// Where a sink writes its row frames, which fill one batch after another.
-struct Rows<'a, To> {
-    frames: RowBatchWcsIngress,
-    filling: Option<OwnedWcolBatch>,
-    answer: &'a Reader<To>,
-}
-
-impl<To: Fn(Batch) -> WcolResult<()>> Rows<'_, To> {
-    fn take(&mut self, frames: &[u8]) -> WcolResult<()> {
-        self.frames.feed(frames)?;
-        for frame in self.frames.take_batches() {
-            let fits = |filling: &OwnedWcolBatch| {
-                filling.row_count() + frame.row_count() <= ANSWER_ROWS
-                    && filling.plain_bytes() + frame.plain_bytes() <= self.answer.batch_bytes
-            };
-            if !self.filling.as_ref().is_some_and(fits) {
-                self.hand_over()?;
-            }
-            let filling = match &mut self.filling {
-                Some(filling) => filling,
-                None => {
-                    let row = (frame.plain_bytes() / frame.row_count().max(1)).max(1);
-                    let rows = ANSWER_ROWS.min(self.answer.batch_bytes / row);
-                    self.filling.insert(frame.with_room(rows)?)
-                }
-            };
-            filling.append(&frame)?;
-        }
-        Ok(())
-    }
-
-    /// Give the reader the batch that was filling, if it has rows.
-    fn hand_over(&mut self) -> WcolResult<()> {
-        let Reader { to, ids, types, .. } = self.answer;
-        let Some(mut batch) = self.filling.take().filter(|batch| batch.row_count() > 0) else {
-            return Ok(());
-        };
-        batch.shrink();
-        let Batch { rows, columns } = in_order(batch, ids)?;
-        let columns = (columns.into_iter().zip(types))
-            .map(|(column, (ty, print))| typed(column, *ty, *print))
-            .collect::<WcolResult<_>>()?;
-        to(Batch { rows, columns })
-    }
-
-    /// Keep why it took no more, if it is the first to: the run's own error says it in words.
-    fn told(&self, done: WcolResult<()>) -> io::Result<()> {
-        done.map_err(|why| {
-            // Only the first is kept.
-            let _ = self.answer.failed.set(why.clone());
-            io::Error::other(why)
-        })
-    }
-}
-
-impl<To: Fn(Batch) -> WcolResult<()>> io::Write for Rows<'_, To> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let taken = self.take(bytes);
-        self.told(taken).map(|()| bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let handed = self.hand_over();
-        self.told(handed)
-    }
-}
-
-/// `column`, which its plan prints as `print`, held as `ty` is. A subquery without a row is a
-/// NULL of no type to the plan, which holds an integer beside it as one.
-fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedColumn> {
-    let past = || WcolError::new(ErrorClass::Refused, PAST);
-    let data = match (&column.data, ty) {
-        (OwnedData::I64(values), ResultType::Float64) => {
-            let values = values.view().iter().map(|value| value as f64);
-            OwnedData::F64(FloatVec::F64(values.collect()))
-        }
-        (OwnedData::I64(values), ResultType::Decimal { scale, .. }) if print == Print::Plain => {
-            let units = 10i64.checked_pow(scale.into()).ok_or_else(past)?;
-            let scaled = |(value, valid): (i64, &u8)| match valid {
-                0 => Ok(0),
-                _ => value.checked_mul(units).ok_or_else(past),
-            };
-            let values = values.view().iter().zip(&column.nulls).map(scaled);
-            OwnedData::I64(IntVec::I64(values.collect::<WcolResult<_>>()?))
-        }
-        (OwnedData::F64(_), ResultType::Decimal { .. }) if has_value(&column.nulls) => {
-            return Err(past())
-        }
-        _ => {
-            check(&column, ty, print)?;
-            return Ok(column);
-        }
-    };
-    Ok(OwnedColumn { data, ..column })
-}
-
-/// Why a DECIMAL that JSON prints as the double nearest it is no typed value.
-const PAST: &str = "a DECIMAL past 64 bits as a typed value: write CAST(x AS DOUBLE)";
-
-/// Whether a presence vector marks a row that is not NULL.
-fn has_value(nulls: &[u8]) -> bool {
-    nulls.iter().any(|valid| *valid != 0)
-}
-
-/// Refuse the values of a column of `ty`, printed as `print`, that no reader should have to: a
-/// time outside the day, as the JSON does, and, of a type that is not what the plan prints, any
-/// but NULL.
-fn check(column: &OwnedColumn, ty: ResultType, print: Print) -> WcolResult<()> {
-    if ty.print() != print && has_value(&column.nulls) {
-        return Err(format!("a column of {ty:?} has values that print as {print:?}").into());
-    }
-    let (ResultType::Time { unit, .. }, OwnedData::I64(values)) = (ty, &column.data) else {
-        return Ok(());
-    };
-    (values.view().iter().zip(&column.nulls))
-        .filter(|(_, valid)| **valid != 0)
-        .try_for_each(|(value, _)| check_time_of_day(value, unit))
-}
-
-/// `batch`'s columns in the order of `ids`.
-fn in_order(batch: OwnedWcolBatch, ids: &[u32]) -> WcolResult<Batch> {
-    let rows = batch.row_count();
-    let mut held = batch.into_columns();
-    let columns = ids.iter().enumerate().map(|(at, id)| {
-        let found = held.iter().position(|column| column.column == *id);
-        let found = found.ok_or_else(|| format!("the rows have no column {id}"))?;
-        Ok(match ids[at + 1..].contains(id) {
-            true => held[found].clone(),
-            false => held.swap_remove(found),
-        })
-    });
-    Ok(Batch {
-        rows,
-        columns: columns.collect::<WcolResult<_>>()?,
-    })
 }
 
 #[cfg(test)]

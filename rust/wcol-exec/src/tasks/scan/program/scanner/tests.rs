@@ -105,6 +105,22 @@ fn groups_without_a_footer_are_errors() {
     );
 }
 
+/// Groups that make no footer are their planner's bug, said in the footer's own words.
+#[test]
+fn groups_that_are_no_footer_say_why_in_words() {
+    let chunk = FooterError::Chunk {
+        row_group: 1,
+        column: 2,
+    };
+    let failed = WcolError::from(Unscannable::Footer(chunk));
+    assert_eq!(failed.class(), ErrorClass::Bug);
+    assert_eq!(
+        failed.as_str(),
+        "scanner: the scan's footer: the chunk of column 2 in row group 1 has an offset, size, \
+         codec or type that is missing or wrong, or lies outside the file's data"
+    );
+}
+
 #[test]
 fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
     // The limit leaves this small scan room for everything the footer bounds.
@@ -410,65 +426,90 @@ fn a_scan_that_scanner_v2_cannot_run_is_an_error() {
     let mut lz4 = two_row_groups();
     lz4[1].chunks[0].codec = LZ4_RAW;
     let footer = groups_footer(&lz4, None, &catalog()).unwrap();
-    assert!(matches!(
-        size_scan(&footer, reads(), 1024, Dictionaries::Lent, SCAN_BYTES_LIMIT),
-        Err(Unscannable::Scanner(Error::Unsupported {
-            column: 1,
-            row_group: Some(1),
-            why: Unsupported::Codec(LZ4_RAW),
-        }))
-    ));
-}
-
-/// A scan the scanner cannot size fails with the class its error has when a scan runs: only
-/// what it does not scan of a valid file is refused. Its settings are the task's, so a bug;
-/// memory may be there another time; and a chunk that is wrong is the file's.
-#[test]
-fn a_scan_the_scanner_cannot_size_keeps_its_error_s_class() {
-    use wcol_parquet::column::{ColumnError, Problem};
-    use wcol_parquet::Setting;
-    let column = |problem| {
-        Error::Column(ColumnError {
-            column: 1,
-            row_group: 0,
-            problem,
-        })
-    };
-    let lz4 = Error::Unsupported {
+    let error = Error::Unsupported {
         column: 1,
         row_group: Some(1),
         why: Unsupported::Codec(LZ4_RAW),
     };
+    assert_eq!(
+        size_scan(&footer, reads(), 1024, Dictionaries::Lent, SCAN_BYTES_LIMIT),
+        Err(footer.unscannable(error))
+    );
+}
+
+/// A scanner's error names the column, by its catalog name, the row group in the file and where
+/// in it the page starts, and says what is wrong in words. Only what the scanner does not scan of
+/// a valid file is refused; memory may be there another time; a chunk that is wrong is the
+/// file's; and its settings are the task's, so a bug.
+#[test]
+fn a_scanner_s_error_says_what_is_wrong_and_where() {
+    use wcol_parquet::column::{ColumnError, Problem};
+    use wcol_parquet::{Malformed, Setting};
+    let names = ["EventTime".to_string(), "URL".to_string()];
+    let row_groups = [40, 41].map(|row_group| RowGroupAt {
+        source: 3,
+        row_group,
+    });
+    let column = |problem| {
+        Error::Column(ColumnError {
+            column: 1,
+            row_group: 1,
+            page: 3 << OFFSET_BITS | 48_211,
+            problem,
+        })
+    };
+    let unsupported = |row_group, why| Error::Unsupported {
+        column: 0,
+        row_group,
+        why,
+    };
     let cases = [
         (
-            lz4,
+            unsupported(Some(0), Unsupported::Codec(LZ4_RAW)),
             ErrorClass::Refused,
-            "Unsupported { column: 1, row_group: Some(1), why: Codec(7) }",
+            "column 'EventTime' in row group 40: it is compressed with LZ4, which WCOL does not \
+             read",
+        ),
+        (
+            unsupported(None, Unsupported::Nested),
+            ErrorClass::Refused,
+            "column 'EventTime': it is nested, and WCOL reads flat columns",
         ),
         (
             column(Problem::HeaderTooLarge),
             ErrorClass::Refused,
-            "Column(ColumnError { column: 1, row_group: 0, problem: HeaderTooLarge })",
+            "column 'URL' in row group 41, page at byte 48211 of the file: its header \
+             is longer than the scan has room for",
         ),
         (
-            column(Problem::Rows),
-            ErrorClass::BadInput,
-            "Column(ColumnError { column: 1, row_group: 0, problem: Rows })",
+            column(Malformed::Encoding(9).into()),
+            ErrorClass::Refused,
+            "column 'URL' in row group 41, page at byte 48211 of the file: it is encoded as \
+             BYTE_STREAM_SPLIT, which WCOL does not read for this column's type",
         ),
-        (Error::OutOfMemory, ErrorClass::Retryable, "OutOfMemory"),
+        (
+            column(Malformed::DictionaryId(7).into()),
+            ErrorClass::BadInput,
+            "column 'URL' in row group 41, page at byte 48211 of the file: it uses \
+             entry 7 of a dictionary that has fewer",
+        ),
+        (
+            Error::OutOfMemory,
+            ErrorClass::Retryable,
+            "there is not enough memory to read the file",
+        ),
         (
             Error::Config(Setting::Window),
             ErrorClass::Bug,
-            "Config(Window)",
+            "scanner: Config(Window)",
         ),
-        (Error::RowGroups, ErrorClass::Bug, "RowGroups"),
+        (Error::RowGroups, ErrorClass::Bug, "scanner: RowGroups"),
     ];
     for (error, class, text) in cases {
-        let failed = WcolError::from(Unscannable::Scanner(error));
-        assert_eq!(failed.class(), class, "{error:?}");
-        assert_eq!(
-            failed.as_str(),
-            format!("the scanner cannot scan its row groups: {text}")
-        );
+        let described = describe(error, &names, &row_groups);
+        assert_eq!((described.class(), described.as_str()), (class, text));
+        assert_eq!(described.source(), text.contains("row group").then_some(3));
+        let unscannable = WcolError::from(Unscannable::Scanner(described.clone()));
+        assert_eq!(unscannable, described);
     }
 }

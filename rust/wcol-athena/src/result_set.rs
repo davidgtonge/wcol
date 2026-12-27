@@ -47,6 +47,14 @@ impl ResultSet {
         Ok(Self { names, types, rows })
     }
 
+    /// The most memory that `answer` takes, near enough, while it is read ([`Self::new`]) and written
+    /// ([`Self::csv`]), itself aside. Each cell but the first has a comma before it.
+    pub fn bytes_of(answer: &str) -> u64 {
+        let cells = answer.bytes().filter(|byte| *byte == b',').count();
+        let held = size_of::<&RawValue>() + size_of::<Option<Box<str>>>();
+        (2 * answer.len() + cells * held) as u64
+    }
+
     /// The memory it takes, near enough to bound what is kept by.
     pub fn bytes(&self) -> usize {
         let row = |row: &Row| {
@@ -87,7 +95,7 @@ impl ResultSet {
             "UpdateCount": 0,
             "ResultSet": { "Rows": page, "ResultSetMetadata": { "ColumnInfo": columns } },
         });
-        if from + most < self.rows.len() + 1 {
+        if from.saturating_add(most) < self.rows.len() + 1 {
             answer["NextToken"] = json!((from + most).to_string());
         }
         Ok(answer)

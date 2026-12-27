@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { strict as assert } from "node:assert";
 import { after, before, describe, it, type TestContext } from "node:test";
 import { RENEW_MS } from "../cloudflare/src/coordinator/record.ts";
@@ -34,8 +35,8 @@ const GROUPS = 100_000;
 
 type ClusterOptions = NonNullable<Parameters<typeof inProcessCluster>[1]>;
 
-const cluster = (output: ReturnType<typeof jobBucket>, options: Pick<ClusterOptions, "containers" | "replaced"> = {}) =>
-  inProcessCluster(output, { env: { WCOL_STALL_MS: String(STALL_MS) }, ...options });
+const cluster = (output: ReturnType<typeof jobBucket>, { env, ...options }: Pick<ClusterOptions, "containers" | "env" | "replaced" | "before"> = {}) =>
+  inProcessCluster(output, { env: { WCOL_STALL_MS: String(STALL_MS), ...env }, ...options });
 
 /**
  * The lease renews every `RENEW_MS` (30 s), so a long job sees many renewals. Tick it every
@@ -77,6 +78,28 @@ const spillingBody = (jobId: string, reducers: "node" | "container") => ({
   sql: "SELECT g, COUNT(*) AS c FROM t GROUP BY g ORDER BY c DESC, g LIMIT 3",
   targetGroupBytes: 64 * 1024,
 });
+
+const modelBody = (jobId: string, maxNodes: number) => ({
+  jobId,
+  sources: { t: { bucket: "output", key: SOURCE } },
+  sql: "CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2, max_iterations=3) AS SELECT k, g FROM t",
+  maxNodes,
+  minBytesPerNode: 1,
+});
+
+/** The status of a model job, submitted, once it has ended and everything it started has settled. */
+async function endedModel(jobs: ReturnType<typeof cluster>, body: ReturnType<typeof modelBody>): Promise<Record<string, unknown>> {
+  const accepted = await jobs.submit(body);
+  assert.equal(accepted.status, 202, JSON.stringify(accepted.body).slice(0, 500));
+  for (;;) {
+    const record = await jobs.status(body.jobId);
+    if (record.state === "completed" || record.state === "failed") {
+      await jobs.idle();
+      return jobs.status(body.jobId);
+    }
+    await sleep(50);
+  }
+}
 
 /** Each key's count and sum of `v`, as the job must answer them. */
 function expectedRows(): unknown[] {
@@ -187,5 +210,28 @@ describe("attempt liveness", () => {
     assert.equal(answer.body.errorClass, "bug");
     // A stall window, then the attempt's bounded abort (5 s), then the answer.
     assert.ok(elapsed < 10 * STALL_MS, `the stall took ${elapsed} ms to end the job`);
+  });
+
+  for (const maxNodes of [1, 2]) {
+    it(`fails a model as stalled soon after a load on ${maxNodes} node(s) stops answering`, { timeout: 30_000 }, async () => {
+      const jobs = cluster(jobBucket(source, { readMs: 20, stopAfter: 12 }));
+      const started = Date.now();
+      const record = await endedModel(jobs, modelBody(`stopped-load-${maxNodes}`, maxNodes));
+      const elapsed = Date.now() - started;
+      assert.equal(record.error, "stalled: no task progress for 1000ms");
+      assert.equal(record.errorClass, "bug");
+      assert.ok(elapsed < 10 * STALL_MS, `the stall took ${elapsed} ms to end the job`);
+    });
+  }
+
+  it("lets a model whose rounds each last longer than a stall window finish, as its nodes answer in turn", { timeout: 60_000 }, async () => {
+    const before: ClusterOptions["before"] = async ({ method }) => {
+      if (method === "runResidentKMeansRound") await sleep(0.7 * STALL_MS);
+    };
+    const jobs = cluster(jobBucket(source), { before, env: { WCOL_DISPATCH_CONCURRENCY: "1" } });
+    const record = await endedModel(jobs, modelBody("slow-rounds", 2));
+    assert.equal(record.state, "completed", JSON.stringify(record));
+    const rounds = (record.stages as { stage: string; count: number }[] | undefined)?.find((stage) => stage.stage === "iterativeRound");
+    assert.ok(rounds && rounds.count >= 2, JSON.stringify(record));
   });
 });

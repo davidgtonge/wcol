@@ -4,7 +4,8 @@
 use wcol_data::catalog::{ColumnKind, PhysicalType};
 use wcol_data::mask::{count, for_each_set, full_mask};
 use wcol_data::{
-    DictEntries, DictRef, DictionaryValues, FloatValues, IntValues, WcolBatch, WcolColumn,
+    DictEntries, DictRef, FloatValues, IntValues, OwnedColumn, OwnedWcolBatch, WcolBatch,
+    WcolColumn,
 };
 use wcol_predicate::float::FloatPred;
 use wcol_predicate::integer::IntPred;
@@ -355,7 +356,7 @@ fn compiled_text_pred_variants_cover_the_enum() {
     ));
     assert!(matches!(
         compile_text_compare(CmpOp::Eq, "").unwrap(),
-        TextPred::Empty(true)
+        TextPred::Eq(_)
     ));
     assert!(matches!(compile_text_in(&[], false), TextPred::Never));
     let small = |values: &[&str], not: bool| {
@@ -453,11 +454,7 @@ fn numeric_dictionary_skips_null_ids() {
         value: Literal::Int(7),
     };
     let filters = compile(&[spec], &[int_meta()]).unwrap();
-    let dictionary = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&[7, 8]),
-    };
+    let dictionary = DictEntries::int64(&[7, 8]);
     let ids = [0u32, 99, 1];
     let nulls = [1u8, 0, 1];
     let view = WcolColumn::DictId {
@@ -482,11 +479,7 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
         [1u32, 0, 0, 0, 0],
     );
     let (offsets, bytes) = ([0u32, 1, 1, 3, 3, 3], b"abc");
-    let dictionary = DictionaryValues {
-        scope: 0,
-        column: 0,
-        entries: DictEntries::int64(&[7, 8]),
-    };
+    let dictionary = DictEntries::int64(&[7, 8]);
     let columns = [
         (
             int_meta(),
@@ -532,6 +525,61 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
             mask[0] &= !(1 << 0 | 1 << 4);
             apply(&filters, column, &mut mask);
             assert_eq!(selected(&mask), kept, "{column:?} negated: {negated}");
+        }
+    }
+}
+
+/// A filter keeps its dictionary's tests between batches, and takes no other for it: one of
+/// another scope at the same column number, one renumbered onto that number, or the first again,
+/// each of as many entries.
+#[test]
+fn a_filter_tells_dictionaries_of_one_column_number_apart() {
+    let of = |values: [i64; 2]| {
+        [
+            (int_meta(), DictEntries::int64(&values)),
+            (float_meta(), DictEntries::double(&values.map(|v| v as f64))),
+            (
+                text_meta(),
+                DictEntries::byte_arrays(&values.map(|v| v.to_string())),
+            ),
+        ]
+    };
+    let equal = |value| Predicate::Compare {
+        column: 0,
+        op: CmpOp::Eq,
+        value,
+    };
+    let like = Predicate::Like {
+        column: 0,
+        pattern: "%7%".into(),
+        negated: false,
+    };
+    let specs = [equal(Literal::Int(7)), equal(Literal::float(7.0)), like];
+    let batches = [
+        (1, 0, [7, 8], [0, 2]),
+        (2, 0, [8, 7], [1, 3]),
+        (3, 5, [7, 9], [0, 2]),
+        (4, 5, [9, 7], [1, 3]),
+        (1, 0, [7, 8], [0, 2]),
+    ];
+    for (kind, spec) in specs.into_iter().enumerate() {
+        let filters = compile(&[spec], &[of([0, 0])[kind].0]).unwrap();
+        let mut scratch = scratch_for(&filters);
+        for (scope, column, values, kept) in batches {
+            let (_, dictionary) = of(values)[kind].clone();
+            let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+                column,
+                vec![0, 1, 0, 1],
+                vec![1; 4],
+                dictionary,
+            )])
+            .unwrap();
+            batch.renumber(scope, |_| Some(0)).unwrap();
+            let mut mask = full_mask(4);
+            let mut columns = Vec::new();
+            let view = batch.view_with(&mut columns);
+            evaluate_conjunction(&filters, &mut scratch, &view, &mut mask).unwrap();
+            assert_eq!(selected(&mask), kept, "kind {kind}, scope {scope}");
         }
     }
 }

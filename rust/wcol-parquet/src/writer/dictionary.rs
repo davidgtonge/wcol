@@ -4,7 +4,8 @@
 use wcol_data::catalog::PhysicalType;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::{Chunk, Held, ParquetSinkColumn, Values};
+use super::held::{Chunk, Values};
+use super::ParquetSinkColumn;
 
 /// The values between two looks at whether a dictionary pays: one of few repeats is given up
 /// after the first.
@@ -37,7 +38,7 @@ impl Dictionary {
 
     /// Append `run`, a column's next rows of plain values. False, and without them, if the
     /// dictionary would then take more than `most` bytes or not pay.
-    pub(super) fn extend(&mut self, run: &Held, most: usize) -> bool {
+    pub(super) fn extend(&mut self, run: &Chunk, most: usize) -> bool {
         let (entries, ids) = (self.entries.len(), self.ids.len());
         let values = run.values.len();
         for start in (0..values).step_by(LOOK) {

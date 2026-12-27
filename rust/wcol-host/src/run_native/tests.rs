@@ -1,6 +1,6 @@
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
-use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
+use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 
 use std::fs::File;
@@ -54,9 +54,8 @@ pub(super) fn row_stream(values: std::ops::Range<i64>) -> Vec<Vec<u8>> {
     let mut egress = RowBatchWcsEgress::with_frame_bytes(SLOT as usize);
     values
         .map(|value| {
-            let mut batch = OwnedWcolBatch::empty();
-            batch.push_i64_column(0, vec![value], vec![1]);
-            batch.set_row_count(1).unwrap();
+            let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![value], vec![1])])
+                .unwrap();
             egress.push_batch(batch).unwrap();
             if value == last {
                 egress.push_end().unwrap();
@@ -84,11 +83,16 @@ pub(super) fn feed_last(session: &mut StreamPoolSession, bytes: &[u8]) {
 }
 
 /// A task that passes its rows on.
-fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
+pub(super) fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
+    passing_to(id, sink.then(Vec::new))
+}
+
+/// A task that passes its rows on, to `sink` if it has one.
+pub(super) fn passing_to<W>(id: u32, sink: Option<W>) -> Task<W> {
     let ports = TaskPorts {
         inputs: 1,
         outputs: 1,
-        sink,
+        sink: sink.is_some(),
         tier: 0,
     };
     Task {
@@ -98,7 +102,7 @@ fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
         outs: Vec::new(),
         ins: Vec::new(),
         spill: Spill::default(),
-        sink: sink.then(Vec::new),
+        sink,
         measured: Measured::default(),
     }
 }
@@ -112,7 +116,7 @@ fn fed(id: u32, bytes: &[u8]) -> Task<Vec<u8>> {
 }
 
 /// A stream of one row, whole.
-fn one_row() -> Vec<u8> {
+pub(super) fn one_row() -> Vec<u8> {
     row_stream(7..8).concat()
 }
 
@@ -121,7 +125,12 @@ fn chain(mut producer: Task<Vec<u8>>, mut consumer: Task<Vec<u8>>) -> Vec<Slot<V
     let (out, into) = edge::edge(0, 0, 1, 0);
     producer.outs.push(out);
     consumer.ins.push(into);
-    vec![Slot::Parked(producer), Slot::Parked(consumer)]
+    vec![parked(producer), parked(consumer)]
+}
+
+/// An open task in its slot, as an executor starts with it: queued.
+pub(super) fn parked<W>(task: Task<W>) -> Slot<W> {
+    Slot::Parked { task, queued: true }
 }
 
 /// An executor running a graph of tasks with no sources and no claims.
@@ -131,27 +140,28 @@ type Executes = fn(Vec<Slot<Vec<u8>>>) -> Result<(), NativeError>;
 fn executors() -> [(&'static str, Executes); 2] {
     [
         ("one thread", |tasks| {
-            let pool = unbounded(tasks.len());
-            single::run(tasks, Claims::new(&[]), pool, &[], Order::Tiers).map(drop)
+            let going = AtomicBool::new(false);
+            single::run(prepared(tasks, Order::Tiers), &[], &going).map(drop)
         }),
         ("threads", |tasks| {
-            let pool = unbounded(tasks.len());
-            threads::run(
-                tasks,
-                Claims::new(&[]),
-                pool,
-                &[],
-                Threads::new(3),
-                None,
-                &AtomicBool::new(false),
-            )
-            .map(drop)
+            let going = AtomicBool::new(false);
+            threads::run(prepared(tasks, Threads::new(3)), &[], None, &going).map(drop)
         }),
     ]
 }
 
+/// `tasks` with no claims, whose growths are all granted, to run on `executor`.
+fn prepared<W, E>(tasks: Vec<Slot<W>>, executor: E) -> Prepared<W, E> {
+    Prepared {
+        claims: Claims::new(&[]),
+        pool: unbounded(tasks.len()),
+        tasks,
+        executor,
+    }
+}
+
 /// A pool for `tasks` tasks that grants every growth.
-fn unbounded(tasks: usize) -> Pool {
+pub(super) fn unbounded(tasks: usize) -> Pool {
     Pool::new(u64::MAX, 0, vec![Floor::default(); tasks]).unwrap()
 }
 
@@ -183,7 +193,7 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
 }
 
 /// Task 0, whose program does not decode, feeding task 1 on one edge.
-fn unopenable() -> Vec<Slot<Vec<u8>>> {
+pub(super) fn unopenable() -> Vec<Slot<Vec<u8>>> {
     let (out, into) = edge::edge(0, 0, 1, 0);
     let mut consumer = passing(1, true);
     consumer.ins.push(into);
@@ -204,20 +214,48 @@ fn unopenable() -> Vec<Slot<Vec<u8>>> {
         ins: Vec::new(),
         spill: Spill::default(),
         sink: None,
+        opening: Opening::Program,
     };
-    vec![Slot::Unopened(producer), Slot::Parked(consumer)]
+    vec![Slot::Unopened(producer), parked(consumer)]
+}
+
+/// A task that opens in room that others freed has the allocator give the OS back what it keeps
+/// of that, and one whose room was always its own does not.
+#[cfg(feature = "native")]
+#[test]
+fn a_task_that_opens_in_freed_room_gives_back_what_was_freed() {
+    use libmimalloc_sys::mi_register_deferred_free;
+    use std::cell::Cell;
+    use std::ffi::{c_ulonglong, c_void};
+    thread_local! {
+        /// How often mimalloc was made to give back all it can, on this thread.
+        static FORCED: Cell<u32> = const { Cell::new(0) };
+    }
+    unsafe extern "C" fn collects(force: bool, _: c_ulonglong, _: *mut c_void) {
+        FORCED.set(FORCED.get() + u32::from(force));
+    }
+    crate::alloc_track::init_thread();
+    // SAFETY: any thread may call `collects`, which uses nothing but its own count.
+    unsafe { mi_register_deferred_free(Some(collects), std::ptr::null_mut()) };
+    let Some(Slot::Unopened(task)) = unopenable().into_iter().next() else {
+        panic!("the producer is not open yet");
+    };
+    for (room, forced) in [(memory::Room::Reserved, 0), (memory::Room::Freed, 1)] {
+        assert!(task.session(room).is_err());
+        assert_eq!(FORCED.get(), forced, "{room:?}");
+    }
 }
 
 /// A task that fails to open stays in its slot with its edge ends until the run has failed,
 /// so the run fails with its open, never with its consumer finding the end gone first.
 #[test]
 fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
-    let mut slots = unopenable();
-    assert!(matches!(
-        slots[0].take_task(),
-        Err(NativeError::Open { task: 0, .. })
-    ));
-    assert!(matches!(slots[0], Slot::Unopened(_)));
+    let Some(Slot::Unopened(producer)) = unopenable().into_iter().next() else {
+        panic!("the producer is not open yet");
+    };
+    // Its open fails and takes nothing of it: an executor puts it back.
+    let open = producer.session(memory::Room::Reserved).map(drop);
+    assert!(matches!(open, Err(NativeError::Open { task: 0, .. })));
     for (name, run) in executors() {
         // The consumer races the failed open on threads: run it often.
         for _ in 0..50 {
@@ -239,9 +277,48 @@ fn only_parked_tasks_are_what_a_stall_waits_on() {
         task::waiting(&slots),
         [(1, Wait::Nothing), (2, Wait::Input)]
     );
-    slots[0] = Slot::Running;
+    slots[0] = Slot::Running { woken: false };
     assert_eq!(task::waiting(&slots), [(2, Wait::Input)]);
     assert_eq!(task::waiting::<Vec<u8>>(&[]), []);
+}
+
+/// A read that lands for a task that has finished waits for nothing: the table gives it back to
+/// drop, with those that landed since the task's last pass, and keeps none. Until its pass
+/// finishes it, a completion waits for the task.
+#[test]
+fn a_completion_for_a_finished_task_comes_back_to_drop() {
+    let read = |ticket| io::Completion::Read {
+        ticket,
+        buf: vec![0u8; 8].into_boxed_slice(),
+        len: 8,
+    };
+    let mut table = task::Table::new(
+        vec![parked(passing(1, true))],
+        Claims::new(&[]),
+        unbounded(1),
+    );
+    let Ok(Some(table::Started {
+        at: 0,
+        task: run::Taken::Open(task),
+        ..
+    })) = table.start(0)
+    else {
+        panic!("the one ready task, which is open, starts");
+    };
+    let is_late = |landed| matches!(landed, Ok(table::Landed::Late(_)));
+    assert!(!is_late(table.landed(0, read(1))));
+    assert_eq!(table.completions(0).len(), 1);
+    assert!(!is_late(table.landed(0, read(2))));
+    let Ok((run::Passed::End(task), late)) = table.passed(0, task, true) else {
+        panic!("a finished task is its worker's to end");
+    };
+    assert_eq!(late.len(), 1);
+    assert!(is_late(table.landed(0, read(3))), "kept while it ends");
+    let end = task.end().unwrap();
+    assert!(table.ended(0, end).is_ok());
+    assert!(is_late(table.landed(0, read(4))), "kept once ended");
+    assert!(table.completions(0).is_empty());
+    assert_eq!((table.unfinished(), table.wake(0)), (0, run::Enqueue::No));
 }
 
 /// A file and the same bytes in memory read alike, into a buffer of the read's length, and a
@@ -257,15 +334,14 @@ fn a_file_reads_as_its_bytes_in_memory() {
     std::fs::remove_file(&path).unwrap();
     for source in [Source::File(&file), Source::Memory(&bytes)] {
         let mut buf = [0u8; 300];
-        source.read_exact_at(&mut buf, 9_000).unwrap();
+        let read = source.bytes().unwrap();
+        read.read_exact_at(&mut buf, 9_000).unwrap();
         assert_eq!(buf, bytes[9_000..9_300], "{source:?}");
-        let past = source.read_exact_at(&mut buf, 9_800).unwrap_err();
+        let past = read.read_exact_at(&mut buf, 9_800).unwrap_err();
         assert!(past.as_str().contains("out of range"), "{source:?}: {past}");
         assert_eq!(past.class(), ErrorClass::BadInput);
     }
-    let failed = Source::File(&unreadable)
-        .read_exact_at(&mut [0], 0)
-        .unwrap_err();
+    let failed = unreadable.read_exact_at(&mut [0], 0).unwrap_err();
     assert_eq!(failed.class(), ErrorClass::Retryable, "{failed}");
 }
 
@@ -286,7 +362,7 @@ fn crossing(
     let (receiving, into) = edge::receiving(0, ring(bell.clone()));
     producer.outs.push(out);
     consumer.ins.push(into);
-    let tasks = vec![Slot::Parked(producer), Slot::Parked(consumer)];
+    let tasks = vec![parked(producer), parked(consumer)];
     (tasks, sending, receiving)
 }
 
@@ -335,16 +411,8 @@ fn a_crossing_edge_carries_its_stream_through_a_transport_outside_the_executor()
     let (events, outside) = outside(2, 8);
     let ended = std::thread::scope(|scope| {
         scope.spawn(move || relay(bell_rx, sending, receiving, events));
-        let pool = unbounded(tasks.len());
-        threads::run(
-            tasks,
-            Claims::new(&[]),
-            pool,
-            &[],
-            Threads::new(2),
-            Some(outside),
-            &AtomicBool::new(false),
-        )
+        let going = AtomicBool::new(false);
+        threads::run(prepared(tasks, Threads::new(2)), &[], Some(outside), &going)
     })
     .unwrap();
     let ended: Vec<_> = ended.0.into_iter().map(|end| (end.id, end.sink)).collect();
@@ -372,16 +440,8 @@ fn a_run_stalls_only_once_its_crossing_ends_are_released() {
                     events.send(Event::Release);
                 }
             });
-            let pool = unbounded(tasks.len());
-            threads::run(
-                tasks,
-                Claims::new(&[]),
-                pool,
-                &[],
-                Threads::new(2),
-                Some(outside),
-                &AtomicBool::new(false),
-            )
+            let going = AtomicBool::new(false);
+            threads::run(prepared(tasks, Threads::new(2)), &[], Some(outside), &going)
         });
         let expected = if fail {
             NativeError::Closed("closed".into())

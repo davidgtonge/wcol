@@ -16,9 +16,10 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::addresses::Addresses;
 use crate::concurrent;
-use crate::ticks::{is_tick, Ticks};
+use crate::ticks::{is_tick, wanted, Ticks};
 use crate::traffic::{Next, Open, Progress, Traffic};
 use crate::turns::Turns;
+use wcol_data::stop::Until;
 
 /// How long the hosts' addresses are used before they are looked up again, as a store may move.
 const ADDRESSES_FRESH: Duration = Duration::from_secs(30);
@@ -222,8 +223,8 @@ impl<S: Store> Client<S> {
     }
 
     /// All of `file`, which may have at most `most` bytes.
-    pub fn whole(&self, file: &S::File, most: u64) -> WcolResult<Vec<u8>> {
-        let bytes = self.attempts(file, |_| {
+    pub fn whole(&self, file: &S::File, most: u64, until: &Until) -> WcolResult<Vec<u8>> {
+        let bytes = self.attempts(file, until, |_| {
             let mut body = self.get(file, Part::Whole, None)?.body;
             let (mut bytes, mut piece) = (Vec::new(), [0; RECEIVE_BYTES]);
             while bytes.len() as u64 <= most {
@@ -242,8 +243,14 @@ impl<S: Store> Client<S> {
     }
 
     /// Fill `buf` with `file`'s bytes from `offset`.
-    pub fn range(&self, file: &S::File, offset: u64, buf: &mut [u8]) -> WcolResult<()> {
-        self.range_of(file, None, offset, buf)
+    pub fn range(
+        &self,
+        file: &S::File,
+        offset: u64,
+        buf: &mut [u8],
+        until: &Until,
+    ) -> WcolResult<()> {
+        self.range_of(file, None, offset, buf, until)
     }
 
     /// As [`Self::range`], of `version` if one is given.
@@ -253,13 +260,14 @@ impl<S: Store> Client<S> {
         version: Option<&Version>,
         offset: u64,
         buf: &mut [u8],
+        until: &Until,
     ) -> WcolResult<()> {
         if buf.is_empty() {
             return Ok(());
         }
         // What has come of it, and of which version: an attempt asks for the rest of that one.
         let (mut arrived, mut seen) = (0, None);
-        self.attempts(file, |repeats| {
+        self.attempts(file, until, |repeats| {
             let part = Part::Range {
                 offset: offset + arrived as u64,
                 length: (buf.len() - arrived) as u64,
@@ -277,7 +285,8 @@ impl<S: Store> Client<S> {
     /// Have `count` connections open, by as many requests at once for a byte of `file`: each takes
     /// one that is open, or opens one.
     pub fn connect(&self, file: &S::File, count: usize) -> WcolResult<()> {
-        concurrent::map(&vec![(); count], count, |()| self.range(file, 0, &mut [0])).map(drop)
+        let one = |(): &()| self.range(file, 0, &mut [0], &Until::Never);
+        concurrent::map(&vec![(); count], count, one).map(drop)
     }
 
     /// The whole address of `file`, which is not for a message.
@@ -286,8 +295,13 @@ impl<S: Store> Client<S> {
     }
 
     /// `file`'s version, and its last `length` bytes, or all of them if it has fewer.
-    pub fn last(&self, file: &S::File, length: u64) -> WcolResult<(Version, Vec<u8>)> {
-        self.attempts(file, |repeats| {
+    pub fn last(
+        &self,
+        file: &S::File,
+        length: u64,
+        until: &Until,
+    ) -> WcolResult<(Version, Vec<u8>)> {
+        self.attempts(file, until, |repeats| {
             let mut answer = self.get(file, Part::Last(length), None)?;
             let version = answer.version.ok_or_else(sizeless)?;
             let mut bytes = vec![0; length.min(version.size) as usize];
@@ -297,8 +311,14 @@ impl<S: Store> Client<S> {
     }
 
     /// Have `file` hold `bytes`, as `headers` say.
-    pub(crate) fn write(&self, file: &S::File, bytes: &[u8], headers: Headers) -> WcolResult<()> {
-        self.attempts(file, |_| {
+    pub(crate) fn write(
+        &self,
+        file: &S::File,
+        bytes: &[u8],
+        headers: Headers,
+        until: &Until,
+    ) -> WcolResult<()> {
+        self.attempts(file, until, |_| {
             let url = self.store.url(file)?;
             let mut headers = headers.clone();
             headers.push(("host", host(&url)));
@@ -316,18 +336,27 @@ impl<S: Store> Client<S> {
         })
     }
 
-    /// `ask` for something of `file` until it has it or asking again would not help. It is told how
-    /// often it was asked again as an answer was slow.
+    /// `ask` for something of `file` until it has it, asking again would not help, or it is wanted no
+    /// longer than `until`. It is told how often it was asked again as an answer was slow.
     fn attempts<T>(
         &self,
         file: &S::File,
+        until: &Until,
         mut ask: impl FnMut(u32) -> Result<T, Failed>,
     ) -> WcolResult<T> {
         let mut wait = self.patience.backoff;
         let (mut attempt, mut repeats) = (1, 0);
         loop {
-            let turn = self.turns.wait();
-            let got = ask(repeats);
+            let turn = match until {
+                Until::Never => self.turns.wait_for(Duration::MAX),
+                Until::Set(_) => self.turns.wait_unless(Duration::MAX, || until.is_over()),
+            };
+            // One may come as its query stops.
+            let Some(turn) = turn.filter(|_| !until.is_over()) else {
+                let why = format!("{file}: it is no longer wanted");
+                return Err(WcolError::new(ErrorClass::Retryable, why));
+            };
+            let got = wanted(until, || ask(repeats));
             drop(turn);
             let (class, why) = match got {
                 Ok(got) => return Ok(got),
@@ -425,6 +454,11 @@ impl<S: Store> Client<S> {
             (200, Part::Range { .. } | Part::Last(_)) => Err(Failed::WholeFile),
             // A store that compares no `ETag` may say 416, of a version that is shorter.
             (412, _) | (416, Part::Range { .. }) if version.is_some() => Err(changed()),
+            // As a table's old files are, once newer ones are in their place.
+            (404 | 410, _) if version.is_some() => {
+                let why = "it was removed while a query read it";
+                Err(Failed::Lasting(ErrorClass::Retryable, why.into()))
+            }
             (416, _) if refused_size(&response) == Some(0) => {
                 Err(Failed::Lasting(ErrorClass::BadInput, "it is empty".into()))
             }

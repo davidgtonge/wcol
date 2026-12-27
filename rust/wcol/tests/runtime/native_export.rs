@@ -7,8 +7,10 @@ mod duckdb;
 mod jobs;
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use duckdb::duckdb_answers;
 use jobs::{
@@ -16,9 +18,9 @@ use jobs::{
     table_answer, thread_counts, FileRun,
 };
 use wcol::export::{
-    parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Written,
+    parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Work, Written,
 };
-use wcol::native_job::{footer, plan, table_file, NativeTable};
+use wcol::native_job::{footer, plan, table_file, NativeTable, Runner};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::run_native::{Executor, Order, Source, Threads};
@@ -26,7 +28,7 @@ use wcol_parquet::footer::Leaf;
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
-use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{JobPlan, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::TableFile;
 
 const RANGES: &str = "ranges/duckdb_ranges.parquet";
@@ -116,7 +118,11 @@ fn export(
     let job = plan(&request)?;
     let to = Unfinished::begin(target, &Progress::default())?;
     let sources = [Source::File(&file)];
-    run_export(&sources, &request, &job, executor, Some(budget), to)
+    let on = Runner {
+        memory: budget,
+        ..Runner::new(&sources, executor)
+    };
+    run_export(&on, &request, &job, to)
 }
 
 /// The rows of `sql` over the export at `path`, one file after another, as JSON arrays.
@@ -279,15 +285,12 @@ fn window_rows_have_several_writers() {
         };
         let job = plan(&request).unwrap();
         let to = Unfinished::begin(target, &Progress::default()).unwrap();
-        run_export(
-            &[Source::File(&file)],
-            &request,
-            &job,
-            threads(),
-            Some(BUDGET),
-            to,
-        )
-        .unwrap();
+        let sources = [Source::File(&file)];
+        let on = Runner {
+            memory: BUDGET,
+            ..Runner::new(&sources, threads())
+        };
+        run_export(&on, &request, &job, to).unwrap();
         let mut rows = read_back(path, "SELECT * FROM t");
         rows.sort_unstable();
         (rows, files(path).len())
@@ -560,7 +563,8 @@ fn export_after(name: &str, meanwhile: impl FnOnce(&Path, &Progress)) -> (Folder
     let to = Unfinished::begin(target, &progress).unwrap();
     meanwhile(&path, &progress);
     let sources = [Source::File(&source)];
-    let why = run_export(&sources, &request, &job, threads(), None, to).unwrap_err();
+    let on = Runner::new(&sources, threads());
+    let why = run_export(&on, &request, &job, to).unwrap_err();
     (folder, why)
 }
 
@@ -579,18 +583,42 @@ fn a_name_taken_meanwhile_is_kept() {
 fn an_export_gets_no_name_once_the_process_is_ending() {
     let ending = WcolError::new(ErrorClass::Retryable, "the process is ending");
     let hidden = |_: &Path, progress: &Progress| {
-        let folder = progress.end().expect("the hidden folder");
-        assert!(folder.is_dir());
+        assert!(matches!(progress.end(), Work::Unfinished(folder) if folder.is_dir()));
     };
     let (folder, why) = export_after("ending", hidden);
     assert_eq!(why, ending);
     assert!(folder.names().is_empty());
 
     let progress = Progress::default();
-    assert_eq!(progress.end(), None);
+    assert_eq!(progress.end(), Work::Running);
     let begun = Unfinished::begin(Target::File(folder.join("out.parquet")), &progress);
     assert_eq!(begun.err(), Some(ending));
     assert!(folder.names().is_empty());
+}
+
+/// The limit is on the work: once an answer is printed or an export has its name, a message that
+/// waits for its reader does not make it a failure.
+#[test]
+fn a_command_that_is_done_is_not_out_of_time() {
+    let folder = Folder::new("done");
+    let source = fixture_path(RANGES);
+    let query = [source.to_str().unwrap(), "SELECT COUNT(*) AS n FROM hits"];
+    for output in [&[][..], &["--output", "out.parquet"]] {
+        let (read, full) = std::io::pipe().unwrap();
+        let mut fill = full.try_clone().unwrap();
+        // It waits, once the pipe is full, for the reader to go.
+        let filling = std::thread::spawn(move || while fill.write_all(&[0; 4096]).is_ok() {});
+        let args = [&query[..], &["--timeout", "1"], output].concat();
+        let mut command = wcol(&args);
+        let command = command.current_dir(&folder.0).stderr(full);
+        let mut child = command.stdout(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(child.try_wait().unwrap(), None, "{output:?}: it waits");
+        drop(read);
+        filling.join().unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(0), "{output:?}");
+    }
+    assert_eq!(folder.names(), ["out.parquet"]);
 }
 
 /// An export that fails as it runs leaves nothing: here, pages of the source are not what they
@@ -806,7 +834,7 @@ fn an_ignored_signal_stops_nothing() {
 /// A Parquet file of four million rows, which take a while to export.
 #[cfg(unix)]
 fn many_rows() -> Vec<u8> {
-    use wcol_data::OwnedWcolBatch;
+    use wcol_data::{OwnedColumn, OwnedWcolBatch};
     use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
     const ROWS: i64 = 1 << 16;
     let column = ParquetSinkColumn {
@@ -825,13 +853,12 @@ fn many_rows() -> Vec<u8> {
     let mut encode = ParquetEncode::open_typed(vec![column], config).unwrap();
     let mut file = Vec::new();
     for at in 0..64 {
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_i64_column(
+        let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(
             0,
             (at * ROWS..(at + 1) * ROWS).collect(),
             vec![1; ROWS as usize],
-        );
-        batch.set_row_count(ROWS as usize).unwrap();
+        )])
+        .unwrap();
         encode.push_rows(&batch).unwrap();
         encode.take_output(&mut file);
     }
@@ -975,12 +1002,15 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
         plan(&export_request(&source, &opened, sql, &target, &options, BUDGET).unwrap()).unwrap()
     };
     // The late read's pick is a step that prints row ids; one pass has no step.
-    let JobPlan::StepParquet { columns, .. } = planned(&late) else {
+    let JobPlan::Parquet(Stage::Step, ParquetGraph { columns, .. }) = planned(&late) else {
         panic!("{late} is read late");
     };
     assert_eq!(columns[0].name, "__row_id");
     let one_pass = format!("SELECT {LIST}");
-    assert!(matches!(planned(&one_pass), JobPlan::Parquet { .. }));
+    assert!(matches!(
+        planned(&one_pass),
+        JobPlan::Parquet(Stage::Last, _)
+    ));
 
     let executor = Executor::Single(Order::Tiers);
     export(
@@ -1012,7 +1042,10 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
     assert_eq!(written, file_columns(&whole));
     // A computed column is never read late: one root types it, as it prints.
     let computed = format!("SELECT EventTime + 1 AS next, {LIST} ORDER BY EventTime LIMIT 10");
-    assert!(matches!(planned(&computed), JobPlan::Parquet { .. }));
+    assert!(matches!(
+        planned(&computed),
+        JobPlan::Parquet(Stage::Last, _)
+    ));
 
     let run = FileRun {
         table: "t",
@@ -1079,7 +1112,7 @@ fn a_column_a_file_cannot_type_is_refused() {
 /// not a bug of the engine's.
 #[test]
 fn a_date_past_what_a_file_holds_is_refused() {
-    use wcol_data::OwnedWcolBatch;
+    use wcol_data::{OwnedColumn, OwnedWcolBatch};
     use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
     let column = ParquetSinkColumn {
         name: "ts".into(),
@@ -1094,9 +1127,8 @@ fn a_date_past_what_a_file_holds_is_refused() {
     };
     let mut encode =
         ParquetEncode::open_typed(vec![column], ParquetEncodeConfig::default()).unwrap();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![0, 1 << 60], vec![1, 1]);
-    batch.set_row_count(2).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![0, 1 << 60], vec![1, 1])])
+        .unwrap();
     encode.push_rows(&batch).unwrap();
     encode.finish_file().unwrap();
     let mut file = Vec::new();
@@ -1143,7 +1175,11 @@ fn export_tables(
     let job = plan(&request)?;
     let to = Unfinished::begin(target, &Progress::default())?;
     let sources: Vec<_> = files.iter().map(Source::File).collect();
-    run_export(&sources, &request, &job, threads(), Some(BUDGET), to)
+    let on = Runner {
+        memory: BUDGET,
+        ..Runner::new(&sources, threads())
+    };
+    run_export(&on, &request, &job, to)
 }
 
 /// A window SUM is typed by its column in the scans' catalog, whatever the scans read: a file

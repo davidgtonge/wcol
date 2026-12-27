@@ -4,7 +4,7 @@
 //! A [`Server`](server::Server) answers a bounded number of queries at once
 //! ([`Turns`](wcol_remote::turns::Turns)), each over its tables as they were last looked at
 //! ([`versions`]), the heavy ones in the background ([`background`]). An [`Engine`](engine::Engine)
-//! plans and runs each.
+//! plans and runs each, until it is to stop. What bounds a request is `wcol-request`'s.
 //!
 //! Of a catalog's Iceberg tables, a [`Lake`](wcol_lake::Lake) says which files they are of. Their
 //! footers are kept in memory between queries ([`footers`]). All files elsewhere are
@@ -13,7 +13,10 @@
 //!
 //! It can stand in front of Amazon Athena, which then answers what it does not (`wcol-athena`).
 
+#![warn(clippy::unwrap_used)]
+
 mod background;
+pub mod callers;
 pub mod engine;
 pub mod footers;
 mod prefetch;

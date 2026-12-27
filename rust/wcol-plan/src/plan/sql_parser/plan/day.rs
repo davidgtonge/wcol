@@ -1,8 +1,9 @@
 //! The day a time is in, DuckDB's cast to a DATE, and the names of a date's fields.
 
-use super::{fold, Columns, PlanError};
+use super::{fold, interval, Columns, Interval, PlanError};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::TimeUnit;
+use wcol_exec::kernels::compute::Format;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type, Value};
 use wcol_exec::program::result_columns::Print;
 
@@ -12,7 +13,7 @@ const FIELD: PlanError = PlanError::Unsupported(
 );
 
 /// The field DuckDB's date functions name `name`, in lower case.
-pub(super) fn field(name: &str) -> Option<DateField> {
+pub(in crate::plan::sql_parser) fn field(name: &str) -> Option<DateField> {
     Some(match name {
         "year" => DateField::Year,
         "quarter" => DateField::Quarter,
@@ -52,6 +53,54 @@ impl Columns<'_, '_> {
         }
     }
 
+    /// `time` moved `by`, DuckDB's `+` of a DATE or TIMESTAMP and an INTERVAL: a TIMESTAMP in
+    /// microseconds, or in nanoseconds of one in them.
+    pub(super) fn later(&mut self, time: &Expr<'_>, by: Interval) -> Result<u32, PlanError> {
+        const ZONED: PlanError = PlanError::Unsupported(
+            "days or more added to a TIMESTAMP with a time zone, in which their lengths are",
+        );
+        let calendar = by.months != 0 || by.days != 0;
+        // A TIMESTAMP or TIMESTAMPTZ literal is no column, so it is refused before it would be
+        // resolved.
+        if calendar && fold::time(time, true).is_some() {
+            return Err(ZONED);
+        }
+        let literal = [false, true]
+            .iter()
+            .any(|&utc| fold::time(time, utc).is_some());
+        if literal && interval::moved(time).is_none() {
+            return Err(PlanError::Unsupported(
+                "a TIMESTAMP literal in a column of the answer, moved by an INTERVAL or not",
+            ));
+        }
+        let column = self.resolve(time)?;
+        let (ticks, utc) = match self.print(column) {
+            Print::Date => (Ticks::Days, false),
+            Print::Timestamp { unit, utc } => (Ticks::Of(unit), utc),
+            _ => return Err(interval::ALONE),
+        };
+        if utc && calendar {
+            return Err(ZONED);
+        }
+        let unit = match ticks {
+            Ticks::Of(TimeUnit::Nanos) => TimeUnit::Nanos,
+            _ => TimeUnit::Micros,
+        };
+        let per_micro = Ticks::Of(unit).per_day() / interval::DAY;
+        let add = (by.fixed())
+            .and_then(|micros| micros.checked_mul(per_micro))
+            .ok_or(PlanError::Unsupported(
+                "an INTERVAL past the range of a TIMESTAMP",
+            ))?;
+        self.add(ColumnExpr::AddInterval {
+            column,
+            ticks,
+            unit,
+            months: by.months,
+            add,
+        })
+    }
+
     /// DuckDB's `EXTRACT(field FROM value)`, or its `DATE_TRUNC('field', value)` (`trunc`), of
     /// a DATE or TIMESTAMP; or the minute of an integer of seconds since the epoch, UTC, as
     /// ClickBench's `toDateTime` reads one.
@@ -65,18 +114,27 @@ impl Columns<'_, '_> {
         if field == "epoch" && !trunc {
             return self.epoch(value);
         }
-        let field = self::field(&field).ok_or(FIELD)?;
+        self.date_part(self::field(&field).ok_or(FIELD)?, value, trunc)
+    }
+
+    /// [`Self::date`] of a `field`.
+    pub(super) fn date_part(
+        &mut self,
+        field: DateField,
+        value: &Expr<'_>,
+        trunc: bool,
+    ) -> Result<ColumnExpr, PlanError> {
         let column = self.resolve(value)?;
-        if field == DateField::Minute
+        let of_seconds = field == DateField::Minute
             && self.print(column) == Print::Plain
-            && self.ty(column) == Some(Type::Int)
-        {
-            return Ok(match trunc {
-                true => ColumnExpr::TruncMinute { seconds: column },
-                false => ColumnExpr::MinuteOfHour { seconds: column },
-            });
+            && self.ty(column) == Some(Type::Int);
+        if of_seconds && !trunc {
+            return Ok(ColumnExpr::MinuteOfHour { seconds: column });
         }
-        let ticks = self.ticks(column)?;
+        let ticks = match of_seconds {
+            true => Ticks::Of(TimeUnit::Seconds),
+            false => self.ticks(column)?,
+        };
         Ok(match trunc {
             true => ColumnExpr::DateTrunc {
                 column,
@@ -117,6 +175,37 @@ impl Columns<'_, '_> {
                 "a date field of other than a date or time",
             )),
         }
+    }
+
+    /// DuckDB's `STRFTIME(time, format)` of a DATE or TIMESTAMP, and a format that is one
+    /// text for every row.
+    pub(super) fn strftime(
+        &mut self,
+        time: &Expr<'_>,
+        format: &Expr<'_>,
+    ) -> Result<ColumnExpr, PlanError> {
+        let format = self.constant_text(format).ok_or(PlanError::Unsupported(
+            "STRFTIME of other than one format for every row",
+        ))?;
+        Format::new(&format).map_err(|why| {
+            PlanError::UnsupportedFor("a STRFTIME format WCOL does not write", why.into())
+        })?;
+        let column = self.resolve(time)?;
+        let ticks = match self.print(column) {
+            Print::Date => Ticks::Days,
+            // An instant's is written in UTC, as its fields are read.
+            Print::Timestamp { unit, .. } => Ticks::Of(unit),
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "STRFTIME of other than a DATE or TIMESTAMP",
+                ))
+            }
+        };
+        Ok(ColumnExpr::Strftime {
+            column,
+            ticks,
+            format,
+        })
     }
 
     /// The seconds from 1970-01-01 to the DATE or TIMESTAMP `time`, a DOUBLE.

@@ -46,7 +46,7 @@ Checked against the code on `reducer-v2` and the fork's worktree (`wcol-phase6`)
   `scanner-v2-integration`, uncommitted as of 2026-12-06) lends scanner
   batches to the engine's graph as `WcolBatch` views. The engine's `BatchFilter` already runs on
   those views. The fork's `program/scan_v2.rs` sizes a scan (`SCAN_BYTES_LIMIT`, 60 MiB).
-- **v2's table** takes canonical keys and state rows, and reports `Consumed::Full` without
+- **v2's table** takes canonical keys and state rows, and reports `Consumed::Stopped` without
   allocating. It is crate-private today. v2 cannot hash a value into a sketch: sketches arrive
   already built by the engine's `Hll` (xxh3 of the value as an `i64`).
 - **The row tail** after finalisation (project, sort, limit, Parquet or rows) is built by

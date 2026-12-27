@@ -40,7 +40,7 @@ use wcol_aggregate::schema::{read_key, Schema};
 use wcol_aggregate::stream::MAX_PAYLOAD;
 
 use crate::kernels::sort::{
-    cmp_rows, push_decimal_text, push_ordered, ColData, PlainCol, Resolved, RowSortKey,
+    cmp_rows, ordered, ordered_decimals, ColData, PlainCol, Resolved, RowSortKey,
 };
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::error::{WcolError, WcolResult};
@@ -168,15 +168,22 @@ pub(crate) struct FinalValues {
     skip: usize,
     /// At most how many rows past `skip` the rows are; `None`: every one.
     fetch: Option<usize>,
-    /// The groups a streaming order has seen: it keeps those at `skip..skip + fetch`.
-    landed: usize,
+    taking: Taking,
     /// The column of the truth that keeps a group, if any: a group it does not keep is dropped
     /// as it lands, before any order or limit sees it.
     keep: Option<usize>,
-    /// The worst row the last pass kept: a group that lands behind it is dropped as it lands.
-    /// `None` before a pass, and after a take.
-    worst: Option<usize>,
     seen: Vec<Seen>,
+}
+
+/// How the groups that land become rows, and where it is with them.
+#[derive(Clone, Copy)]
+enum Taking {
+    /// An order of groups with no sort: each take is a frame's rows, those of the groups at
+    /// `skip..skip + fetch` of the `landed` it has seen.
+    Streams { landed: usize },
+    /// Every other order: the groups are held, and `worst` is the worst row the last pass kept,
+    /// behind which a group is dropped as it lands. `None` before a pass, and after a take.
+    Sorts { worst: Option<usize> },
 }
 
 impl FinalValues {
@@ -206,7 +213,7 @@ impl FinalValues {
         {
             return Err(format!("sort column {} was not decoded", key.column).into());
         }
-        let group_key = (0..schema.key_parts()).map(|part| {
+        let group_key = (0..parts).map(|part| {
             let key = RowSortKey {
                 column: part as u32,
                 order: KeyOrder {
@@ -216,6 +223,11 @@ impl FinalValues {
             };
             (part, key)
         });
+        // A query without GROUP BY has one row, which leaves once.
+        let taking = match parts > 0 && order.sort.is_empty() {
+            true => Taking::Streams { landed: 0 },
+            false => Taking::Sorts { worst: None },
+        };
         let sort = order.sort.iter().map(|key| (key.column as usize, *key));
         let at_most = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
         Ok(Self {
@@ -226,9 +238,8 @@ impl FinalValues {
             order: sort.chain(group_key).collect(),
             skip: at_most(order.skip),
             fetch: order.fetch.map(at_most),
-            landed: 0,
+            taking,
             keep,
-            worst: None,
             schema,
             computed,
         })
@@ -245,18 +256,7 @@ impl FinalValues {
     /// output frame. Their keys are as the schema's tables store them.
     pub(crate) fn push_groups(&mut self, mut groups: impl Rows) -> Result<(), ValuesError> {
         let (rw, mut canonical) = (self.schema.row_words(), [0; MAX_FIXED]);
-        let streams = self.streams();
-        // Under a keep, which groups land within a streaming limit is known as each is kept.
-        let window = streams && self.keep.is_none();
-        let rows = if window {
-            let window = |at: usize| at.saturating_sub(self.landed).min(groups.count());
-            let rows = window(self.skip)..window(self.kept().unwrap_or(usize::MAX));
-            self.landed = self.landed.saturating_add(groups.count());
-            rows
-        } else {
-            0..groups.count()
-        };
-        for row in rows {
+        for row in self.landing(groups.count()) {
             let schema = &self.schema;
             let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
             let key = schema.packing().unpack(groups.key(row), &mut canonical);
@@ -291,28 +291,10 @@ impl FinalValues {
                 }
             }
             self.rows += 1;
-            let last = self.rows - 1;
-            let kept = self.keep.is_none_or(|column| {
-                last_number(&self.columns[column]).is_some_and(|truth| truth != Num::Int(0))
-            });
-            let dropped = if !kept {
-                true
-            } else if streams && !window {
-                self.landed += 1;
-                self.landed <= self.skip || self.kept().is_some_and(|n| self.landed > n)
-            } else if self
-                .worst
-                .is_some_and(|worst| cmp_rows(&self.columns, &self.order, last, worst).is_ge())
-            {
-                self.note(last..self.rows);
-                true
-            } else {
-                false
-            };
-            if dropped {
-                self.rows = last;
+            if !self.keeps_last() {
+                self.rows -= 1;
                 for column in &mut self.columns {
-                    truncate(column, last);
+                    truncate(column, self.rows);
                 }
             }
         }
@@ -324,6 +306,51 @@ impl FinalValues {
         Ok(())
     }
 
+    /// Which of the next `count` groups to read: under a streaming limit, those within it.
+    /// Under a keep too, that is known only as each is kept ([`Self::keeps_last`]).
+    fn landing(&mut self, count: usize) -> std::ops::Range<usize> {
+        let kept = self.kept().unwrap_or(usize::MAX);
+        match &mut self.taking {
+            Taking::Streams { landed } if self.keep.is_none() => {
+                let within = |at: usize| at.saturating_sub(*landed).min(count);
+                let rows = within(self.skip)..within(kept);
+                *landed = landed.saturating_add(count);
+                rows
+            }
+            Taking::Streams { .. } | Taking::Sorts { .. } => 0..count,
+        }
+    }
+
+    /// Whether the group just pushed stays: one the keep keeps, within a streaming limit, or not
+    /// behind the worst a sort's limit kept, which says what it said of the columns first.
+    #[inline]
+    fn keeps_last(&mut self) -> bool {
+        let kept = self.keep.is_none_or(|column| {
+            last_number(&self.columns[column]).is_some_and(|truth| truth != Num::Int(0))
+        });
+        if !kept {
+            return false;
+        }
+        let most = self.kept();
+        match &mut self.taking {
+            // [`Self::landing`] read only those within it.
+            Taking::Streams { .. } if self.keep.is_none() => true,
+            Taking::Streams { landed } => {
+                *landed += 1;
+                *landed > self.skip && most.is_none_or(|n| *landed <= n)
+            }
+            Taking::Sorts { worst: None } => true,
+            Taking::Sorts { worst: Some(worst) } => {
+                let last = self.rows - 1;
+                let ahead = cmp_rows(&self.columns, &self.order, last, *worst).is_lt();
+                if !ahead {
+                    self.note(last..self.rows);
+                }
+                ahead
+            }
+        }
+    }
+
     /// The rows the order keeps of the groups pushed since the last take, in order; the columns
     /// start again empty.
     pub(crate) fn take(&mut self) -> Result<OwnedWcolBatch, ValuesError> {
@@ -331,13 +358,15 @@ impl FinalValues {
         let seen = std::mem::replace(&mut self.seen, vec![Seen::default(); self.kinds.len()]);
         let mut columns = std::mem::replace(&mut self.columns, empty(&self.kinds));
         let rows = std::mem::take(&mut self.rows);
-        self.worst = None;
-        // A streaming order's groups are already those its limit keeps.
-        let (from, end) = if self.streams() {
-            (0, rows)
-        } else {
-            let end = self.kept().map_or(rows, |n| n.min(rows));
-            (self.skip.min(end), end)
+        let kept = self.kept();
+        let (from, end) = match &mut self.taking {
+            // Its groups are already those its limit keeps.
+            Taking::Streams { .. } => (0, rows),
+            Taking::Sorts { worst } => {
+                *worst = None;
+                let end = kept.map_or(rows, |n| n.min(rows));
+                (self.skip.min(end), end)
+            }
         };
         let mut order: Vec<usize> = (0..rows).collect();
         order.sort_unstable_by(by(&columns, &self.order));
@@ -350,20 +379,13 @@ impl FinalValues {
                 column.data = ColData::I64(vec![0; rows]);
             }
         }
-        let mut batch = OwnedWcolBatch::empty();
-        for (column, seen) in columns.iter().zip(&seen) {
-            match &column.data {
-                ColData::Wide(values) if seen.past_i64 => {
-                    push_decimal_text(&mut batch, column, values, order)
-                }
-                _ => push_ordered(&mut batch, column, order),
-            }
-            .map_err(ValuesError::Batch)?;
-        }
-        batch
-            .set_row_count(order.len())
-            .map_err(ValuesError::Batch)?;
-        Ok(batch)
+        let made = (columns.iter().zip(&seen)).map(|(column, seen)| match &column.data {
+            ColData::Wide(values) if seen.past_i64 => ordered_decimals(column, values, order),
+            _ => ordered(column, order),
+        });
+        (made.collect::<Result<_, _>>())
+            .and_then(|made| OwnedWcolBatch::of_rows(order.len(), made))
+            .map_err(ValuesError::Batch)
     }
 
     /// Whether each frame's rows may go on as it lands: an order of groups (a query without
@@ -372,9 +394,7 @@ impl FinalValues {
     /// column of NULLs keeps the schema's type rather than becoming an integer one, and a SUM is
     /// text in a frame where some group's outgrows `i64`.
     pub(crate) fn streams(&self) -> bool {
-        let groups = self.schema.key_parts();
-        let sorts = self.order.len() > groups;
-        groups > 0 && !sorts
+        matches!(self.taking, Taking::Streams { .. })
     }
 
     /// What the rows held may take until they leave, besides what [`frame_bytes`] counts for
@@ -423,7 +443,8 @@ impl FinalValues {
             retain(column, &kept);
         }
         self.rows = n;
-        self.worst = worst.map(|worst| kept.partition_point(|&row| row < worst));
+        let worst = worst.map(|worst| kept.partition_point(|&row| row < worst));
+        self.taking = Taking::Sorts { worst };
     }
 
     /// Note what `rows` of those held say of the types of the columns that a NULL in every

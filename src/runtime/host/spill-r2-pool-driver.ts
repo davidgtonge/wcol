@@ -23,9 +23,15 @@ function readSpillAppend(wasm: PoolWasm, handle: number): Uint8Array {
   return wasmMemoryU8(wasm, wasm.wcs_sp_spill_append_ptr(handle), len).slice();
 }
 
-function completeSpill(wasm: PoolWasm, handle: number, ok: boolean): void {
-  const rc = wasm.wcs_sp_spill_complete(handle, ok ? 1 : 0);
+function completeSpill(wasm: PoolWasm, handle: number): void {
+  const rc = wasm.wcs_sp_spill_complete(handle, 1);
   if (rc !== 0) throw wasmLastError(wasm, "wcs_sp_spill_complete failed");
+}
+
+/** Tell the task its operation failed, and throw why: the task itself knows only that it did. */
+function failSpill(wasm: PoolWasm, handle: number, error: unknown): never {
+  wasm.wcs_sp_spill_complete(handle, 0);
+  throw error;
 }
 
 /**
@@ -166,10 +172,10 @@ export function createRunUploads(
   let open: { runKey: string; upload: ReturnType<SpillBucket["createMultipartUpload"]>; parts: Promise<R2UploadedPart>[] } | undefined;
   let failure: { error: unknown } | undefined;
 
-  const options = (recordCount: number) => ({
+  const options = {
     httpMetadata: { contentType: "application/octet-stream" },
-    customMetadata: { "wcol-spill-run": "1", "wcol-spill-records": String(recordCount) },
-  });
+    customMetadata: { "wcol-spill-run": "1" },
+  };
   const track = <T>(upload: Promise<T>): Promise<T> => {
     // Awaited later by the run's read; record the first failure now so the next op fails fast.
     upload.catch((error) => {
@@ -215,14 +221,14 @@ export function createRunUploads(
       throwIfFailed();
       const key = objectKeyOf(plan.objectKey);
       if (plan.part === 1 && plan.last) {
-        const { done } = await inSlot(copy, (body) => bucket.put(key, body, options(plan.recordCount)));
+        const { done } = await inSlot(copy, (body) => bucket.put(key, body, options));
         runs.set(plan.objectKey, track(done.then(() => undefined)));
         return;
       }
       if (plan.part === 1) {
         open = {
           runKey: plan.objectKey,
-          upload: track(bucket.createMultipartUpload(key, options(plan.recordCount))),
+          upload: track(bucket.createMultipartUpload(key, options)),
           parts: [],
         };
       }
@@ -309,10 +315,9 @@ export function createPoolSpillDriver(
         try {
           uploads.throwIfFailed();
         } catch (error) {
-          completeSpill(wasm, handle, false);
-          throw error;
+          failSpill(wasm, handle, error);
         }
-        completeSpill(wasm, handle, true);
+        completeSpill(wasm, handle);
         return;
       }
       if (op === SPILL_OP_RUN_PUT) {
@@ -320,8 +325,7 @@ export function createPoolSpillDriver(
         const wasmPtr = wasm.wcs_sp_spill_run_upload_ptr(handle);
         const wasmLen = wasm.wcs_sp_spill_run_upload_len(handle);
         if (wasmLen !== plan.byteLength) {
-          completeSpill(wasm, handle, false);
-          throw new WcolError("bug", "sorted run part length mismatch");
+          failSpill(wasm, handle, new WcolError("bug", "sorted run part length mismatch"));
         }
         const putStarted = Date.now();
         try {
@@ -332,10 +336,9 @@ export function createPoolSpillDriver(
             io.putBytes += wasmLen;
             io.putMs += Date.now() - putStarted;
           }
-          completeSpill(wasm, handle, true);
+          completeSpill(wasm, handle);
         } catch (error) {
-          completeSpill(wasm, handle, false);
-          throw error;
+          failSpill(wasm, handle, error);
         }
         return;
       }
@@ -357,15 +360,13 @@ export function createPoolSpillDriver(
           const slot = wasm.wcs_sp_spill_read_slot(handle, bytes.byteLength);
           if (!slot) throw wasmLastError(wasm, "spill read slot failed");
           wasmMemoryU8(wasm, slot, bytes.byteLength).set(bytes);
-          completeSpill(wasm, handle, true);
+          completeSpill(wasm, handle);
         } catch (error) {
-          completeSpill(wasm, handle, false);
-          throw error;
+          failSpill(wasm, handle, error);
         }
         return;
       }
-      completeSpill(wasm, handle, false);
-      throw new WcolError("bug", `unsupported stream pool spill op ${op}`);
+      failSpill(wasm, handle, new WcolError("bug", `unsupported stream pool spill op ${op}`));
     },
   };
 }

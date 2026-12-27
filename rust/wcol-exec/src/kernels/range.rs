@@ -118,18 +118,22 @@ fn key_columns<'v>(view: &WcolBatch<'v>, keys: &[SortKey]) -> WcolResult<Vec<&'v
         .collect()
 }
 
-/// The partition of `row`: the first whose upper split sorts after it, else the last.
+/// The partition of `row`: the first whose upper split sorts after it, else the last. The
+/// splits strictly increase, so a binary search finds it.
 fn partition_for_row(
     keys: &[&WcolColumn<'_>],
     row: usize,
     plan: &RangePartitionPlan,
 ) -> Result<usize, &'static str> {
-    for (index, split) in plan.splits.iter().enumerate() {
-        if cmp_row_split(keys, row, &plan.keys, split)? == Ordering::Less {
-            return Ok(index);
+    let (mut first, mut end) = (0, plan.splits.len());
+    while first < end {
+        let middle = first.midpoint(end);
+        match cmp_row_split(keys, row, &plan.keys, &plan.splits[middle])? {
+            Ordering::Less => end = middle,
+            Ordering::Equal | Ordering::Greater => first = middle + 1,
         }
     }
-    Ok(plan.splits.len())
+    Ok(first)
 }
 
 /// `row`'s keys against `split`'s, as [`compare_composite`] orders two keys.
@@ -141,12 +145,11 @@ fn cmp_row_split(
 ) -> Result<Ordering, &'static str> {
     for ((column, key), bound) in columns.iter().zip(keys).zip(split) {
         let value = column.entry(row)?;
-        let ordering = cmp_sort_presence(value.is_some(), bound.is_some(), key.order, || {
-            match (value, bound) {
-                (Some(value), Some(bound)) => cmp_literal(value, bound),
-                _ => Ordering::Equal,
-            }
-        });
+        let values = match (value, bound) {
+            (Some(value), Some(bound)) => cmp_literal(value, bound)?,
+            _ => Ordering::Equal,
+        };
+        let ordering = cmp_sort_presence(value.is_some(), bound.is_some(), key.order, || values);
         if ordering != Ordering::Equal {
             return Ok(ordering);
         }
@@ -154,14 +157,17 @@ fn cmp_row_split(
     Ok(Ordering::Equal)
 }
 
-/// A key's value against a split's, text by its bytes, as the sort compares it.
-fn cmp_literal(value: Entry<'_>, bound: &Literal) -> Ordering {
-    match (value, bound) {
-        (Entry::Int(value), _) => Literal::Int(value).cmp_value(bound),
-        (Entry::Float(value), _) => Literal::float(value).cmp_value(bound),
+/// A key's value against a split's, text by its bytes, as the sort compares it. The planner
+/// takes a column's splits from its own statistics, so they are of its type.
+fn cmp_literal(value: Entry<'_>, bound: &Literal) -> Result<Ordering, &'static str> {
+    Ok(match (value, bound) {
+        (Entry::Int(value), Literal::Int(_)) => Literal::Int(value).cmp_value(bound),
+        (Entry::Float(value), Literal::Float(_)) => Literal::float(value).cmp_value(bound),
         (Entry::Bytes(bytes), Literal::Text(text)) => bytes.cmp(text.as_bytes()),
-        (Entry::Bytes(_), _) => Ordering::Equal,
-    }
+        (Entry::Int(_) | Entry::Float(_) | Entry::Bytes(_), _) => {
+            return Err("a range partition split is not of its key's type")
+        }
+    })
 }
 
 /// Two composite keys in `keys`' order, as the sort orders rows: split points, and the
@@ -193,7 +199,9 @@ pub fn compare_composite<T>(
 mod tests {
     use super::*;
     use crate::program::types::{KeyOrder, SortKey, SortTarget};
+    use wcol_data::error::ErrorClass;
     use wcol_data::IntValues;
+    use wcol_data::OwnedColumn;
 
     mod sort_order;
 
@@ -208,7 +216,6 @@ mod tests {
     }
 
     fn i64_batch(values: &[Option<i64>]) -> OwnedWcolBatch {
-        let mut batch = OwnedWcolBatch::empty();
         let mut data = Vec::new();
         let mut nulls = Vec::new();
         for value in values {
@@ -223,9 +230,7 @@ mod tests {
                 }
             }
         }
-        batch.push_i64_column(0, data, nulls);
-        batch.set_row_count(values.len()).unwrap();
-        batch
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, data, nulls)]).unwrap()
     }
 
     #[test]
@@ -242,6 +247,66 @@ mod tests {
         match &high.columns[0] {
             WcolColumn::I64 { values, .. } => assert_eq!(*values, IntValues::I64(&[10])),
             _ => panic!("expected i64"),
+        }
+    }
+
+    /// However many splits there are, a row goes to the first partition whose split is past it: a
+    /// row equal to a split to the one after it, and one past them all to the last.
+    #[test]
+    fn a_row_goes_to_the_first_partition_whose_split_is_past_it() {
+        let rows: Vec<Option<i64>> = (-1..40).map(Some).chain([None]).collect();
+        let batch = i64_batch(&rows);
+        for descending in [false, true] {
+            for splits in 1..=9_i64 {
+                let mut bounds: Vec<i64> = (1..=splits).map(|split| split * 4).collect();
+                if descending {
+                    bounds.reverse();
+                }
+                let literals = bounds.iter().map(|&bound| vec![Some(Literal::Int(bound))]);
+                let plan = RangePartitionPlan::new(
+                    vec![key(descending, true)],
+                    splits as u32 + 1,
+                    literals.collect(),
+                )
+                .unwrap();
+                let past =
+                    |row: i64, bound: i64| if descending { row > bound } else { row < bound };
+                let mut expected = vec![0; bounds.len() + 1];
+                for row in &rows {
+                    // A NULL sorts first.
+                    let partition = row.map_or(0, |row| {
+                        let first = bounds.iter().position(|&bound| past(row, bound));
+                        first.unwrap_or(bounds.len())
+                    });
+                    expected[partition] += 1;
+                }
+                let parts = split_owned_batch(&plan, &batch).unwrap();
+                let found: Vec<usize> = parts.iter().map(OwnedWcolBatch::row_count).collect();
+                assert_eq!(found, expected, "{splits} splits, descending: {descending}");
+            }
+        }
+    }
+
+    /// A split of another type than its key's is the planner's bug: no row has a place by it.
+    #[test]
+    fn a_split_of_another_type_than_its_key_is_a_bug() {
+        let text = OwnedColumn::utf8(0, vec![0, 1], b"a".to_vec(), vec![1]);
+        let text = OwnedWcolBatch::of_columns(vec![text]).unwrap();
+        let int = i64_batch(&[Some(1)]);
+        let float = Literal::float(1.5);
+        for (batch, split) in [
+            (&text, Literal::Int(5)),
+            (&text, float.clone()),
+            (&int, Literal::Text("a".into())),
+            (&int, float),
+        ] {
+            let plan = RangePartitionPlan::new(vec![key(false, false)], 2, vec![vec![Some(split)]]);
+            let error = split_owned_batch(&plan.unwrap(), batch).err().unwrap();
+            assert_eq!(error.class(), ErrorClass::Bug);
+            assert_eq!(
+                error.as_str(),
+                "a range partition split is not of its key's type"
+            );
         }
     }
 

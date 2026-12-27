@@ -1,8 +1,10 @@
 //! A condition as the predicates the scan tests.
 
+use super::guard::Rows;
 use super::literal::{column_literal, ColumnLiteral};
 use super::pattern::{like, matching};
 use super::{Columns, PlanError};
+use crate::plan::sql_parser::lower::between;
 use crate::plan::sql_parser::Expr;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -38,11 +40,15 @@ pub(super) fn collect_filters(
     cols: &mut Columns<'_, '_>,
 ) -> Result<Vec<Predicate>, PlanError> {
     let terms = terms(pred);
-    let mut out = Vec::with_capacity(terms.len());
-    for term in terms {
-        collect_filter(term, cols, &mut out)?;
-    }
-    Ok(out)
+    cols.within(Rows::default(), |cols| {
+        let mut out = Vec::with_capacity(terms.len());
+        for term in terms {
+            let before = out.len();
+            collect_filter(term, cols, &mut out)?;
+            cols.keep(&out[before..]);
+        }
+        Ok(out)
+    })
 }
 
 pub(super) fn collect_filter(
@@ -58,6 +64,15 @@ pub(super) fn collect_filter(
         }
         Expr::Compare { left, right, .. } if matches!(**left, Expr::Null) => {
             out.extend(no_row(cols.resolve(right)?))
+        }
+        Expr::Between {
+            left,
+            low,
+            high,
+            negated,
+        } => {
+            let (low, high) = ((**low).clone(), (**high).clone());
+            collect_filter(&between(cols.once(left)?, low, high, *negated), cols, out)?
         }
         Expr::Compare { op, left, right } => out.extend(cols.comparison(*op, left, right)?),
         Expr::In {
@@ -135,16 +150,19 @@ fn disjunction(
         Expr::Or(left, right) => Some((left, right)),
         _ => None,
     });
-    let mut branches = Vec::with_capacity(terms.len());
-    for term in terms {
-        let mut branch = collect_filters(term, cols)?;
-        match branch.as_mut_slice() {
-            [] => return Ok(None),
-            [Predicate::Or(inner)] => branches.append(inner),
-            _ => branches.push(branch),
+    cols.within(Rows::default(), |cols| {
+        let mut branches = Vec::with_capacity(terms.len());
+        for term in terms {
+            let mut branch = collect_filters(term, cols)?;
+            cols.take(&branch);
+            match branch.as_mut_slice() {
+                [] => return Ok(None),
+                [Predicate::Or(inner)] => branches.append(inner),
+                _ => branches.push(branch),
+            }
         }
-    }
-    Ok(Some(one_list(&branches).unwrap_or(Predicate::Or(branches))))
+        Ok(Some(one_list(&branches).unwrap_or(Predicate::Or(branches))))
+    })
 }
 
 /// An OR of equalities and IN lists on one column, as one IN list of their values, which one

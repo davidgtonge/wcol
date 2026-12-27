@@ -22,7 +22,7 @@ use super::grouping_sets::grouping_sets;
 use super::kept_rows::kept_rows;
 use super::lift::lift;
 use super::lower::same_name;
-use super::nest_join::{nest_join, rows_apart};
+use super::nest_join::{check_equated, nest_join, rows_apart};
 use super::one_row::one_row;
 use super::over_groups::expressions_apart;
 use super::plan::output_name;
@@ -53,6 +53,7 @@ pub fn unnest<'a>(
     names: &'a Names,
 ) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), tables, names)?;
+    check_equated(&query)?;
     quantiles_counted(&mut query, names)?;
     expressions_apart(&mut query, names);
     constant_keys(&mut query);
@@ -237,7 +238,7 @@ fn fused_join<'a>(
     let sides = [left_name, right_name].into_iter().zip(selects);
     for ((side, items), given) in sides.zip(given) {
         for (item, given) in items.into_iter().zip(given) {
-            let joined = names.add(format!("#{}", select.len()));
+            let joined = names.made_up(format!("#{}", select.len()));
             renamed.push((side, item.name(), given.then_some(joined)));
             select.push(SelectItem {
                 expr: item.expr,
@@ -355,10 +356,7 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
     });
     let filter = Expr::InQuery {
         left: Box::new(key),
-        query: Subquery {
-            id: 0,
-            query: Box::new(keys),
-        },
+        query: Subquery::made(keys),
         negated: false,
     };
     let others = query.where_.take().map_or_else(Vec::new, conjuncts);
@@ -506,11 +504,13 @@ pub(super) fn reads<'a>(expr: &Expr<'a>, found: &impl Fn(&Expr<'a>) -> bool) -> 
 }
 
 /// The names of the tables and WITH queries `query`, and each query in it, reads.
-fn names_read<'a>(query: &mut Written<'a>, names: &mut Vec<Ident<'a>>) {
-    names.extend(source_name(&query.from.source));
-    if let Source::Join(join) = &query.from.source {
-        names.extend(source_name(&join.left.source));
-        names.extend(source_name(&join.right.source));
+pub(super) fn names_read<'a>(query: &mut Written<'a>, names: &mut Vec<Ident<'a>>) {
+    let mut sources = vec![&query.from.source];
+    while let Some(source) = sources.pop() {
+        names.extend(source_name(source));
+        if let Source::Join(join) = source {
+            sources.extend([&join.left.source, &join.right.source]);
+        }
     }
     for (_, nested) in nested_mut(query) {
         names_read(nested, names);

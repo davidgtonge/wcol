@@ -13,10 +13,14 @@ use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::Cut;
 use wcol_data::error::{ErrorClass, WcolError};
 
+use crate::program::error::tests::{assert_refuses_damage, changed};
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
+use crate::program::Cursor;
 use crate::stream_pool::{PoolPorts, StreamPoolSession, STEP_FAILED};
-use crate::tasks::reduce::program::{decode_hash_reducer_program, HashReducerProgram, SpillTarget};
+use crate::tasks::reduce::program::{
+    decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
+};
 use crate::testutil::{
     self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
     SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
@@ -43,7 +47,7 @@ fn program(run: Run) -> Vec<u8> {
         fetch: run.fetch,
         cut: run.rank.map_or(Cut::None, |rank| Cut::Rank(rank as usize)),
         ties: Vec::new(),
-        spill: Some((SpillTarget::Bytes(run.spill), 2)),
+        spill: (SpillTarget::Bytes(run.spill), 2),
         emit_aggregates: None,
         having: None,
     };
@@ -76,6 +80,41 @@ fn a_cut_decodes_as_it_was_planned_at_one_length() {
     }
 }
 
+#[test]
+fn a_damaged_reducer_program_is_refused() {
+    let decode = |bytes: &[u8]| Ok(decode_hash_reducer_program(&mut plan_operator(bytes)?.1)?);
+    let bytes = program(SPILLED);
+    assert_refuses_damage("reducer program", &bytes, decode);
+    // The aggregates sent, where they are not its own, end the program: without them it is whole.
+    let mut sending = decode(&bytes).unwrap();
+    sending.emit_aggregates = Some(sending.aggregates.clone());
+    let sent = super::encode_program(&sending);
+    for len in bytes.len() + 1..sent.len() {
+        assert!(decode(&sent[..len]).is_err(), "cut at {len}");
+    }
+    // Damaged, they are refused or read as others: never as none, nor as the rest of it changed.
+    for damaged in changed(&sent, bytes.len()) {
+        if let Ok(mut read) = decode(&damaged) {
+            assert!(read.emit_aggregates.is_some());
+            read.emit_aggregates.clone_from(&sending.emit_aggregates);
+            assert_eq!(read, sending);
+        }
+    }
+}
+
+/// A body another version laid out is refused, not read as this one's.
+#[test]
+fn a_program_of_another_version_is_refused() {
+    let bytes = program(RESIDENT);
+    let (_, mut planned) = plan_operator(&bytes).unwrap();
+    let planned = decode_hash_reducer_program(&mut planned).unwrap();
+    let mut body = Vec::new();
+    encode_hash_reducer_body(&planned, &mut body);
+    body[0] += 1;
+    let refused = decode_hash_reducer_program(&mut Cursor::new(&body)).unwrap_err();
+    assert!(refused.to_string().contains("version 2"), "{refused}");
+}
+
 /// A spill target encodes at one length, sized or not, so a program its host sizes is as long
 /// as its planned one; a reducer whose host did not size its table does not open.
 #[test]
@@ -84,7 +123,7 @@ fn a_spill_target_keeps_its_length_and_an_host_sharereducer_does_not_open() {
     let with = |target| {
         let (_, mut body) = plan_operator(&planned).unwrap();
         let mut reducer = decode_hash_reducer_program(&mut body).unwrap();
-        reducer.spill = Some((target, 2));
+        reducer.spill = (target, 2);
         super::encode_program(&reducer)
     };
     let (sized, host_share) = (
@@ -94,7 +133,7 @@ fn a_spill_target_keeps_its_length_and_an_host_sharereducer_does_not_open() {
     assert_eq!(sized.len(), host_share.len());
     let (_, mut body) = plan_operator(&host_share).unwrap();
     let decoded = decode_hash_reducer_program(&mut body).unwrap();
-    assert_eq!(decoded.spill, Some((SpillTarget::HostShare, 2)));
+    assert_eq!(decoded.spill, (SpillTarget::HostShare, 2));
     let parts = RunParts::Equal(RUN_PART_BYTES);
     let open = StreamPoolSession::open_graph(
         &host_share,
@@ -286,6 +325,26 @@ fn a_spilling_reducer_on_a_file_host_puts_each_write_as_a_part() {
     assert_eq!(file.commits, r2.commits);
 }
 
+/// A write that a full part cuts goes on where the part ended, however many parts cut it: the
+/// runs and the output are those of a host that takes each write whole.
+#[test]
+fn a_write_cut_by_full_parts_goes_on_where_each_ended() {
+    let inputs = scans(GROUPS, 2, 6000);
+    let run_in = |parts| {
+        let mut host = SpillHost::default();
+        let serve = |s: &mut StreamPoolSession| host.serve(s);
+        let (out, _) = testutil::run_pool_in(parts, &program(SPILLED), &inputs, serve).unwrap();
+        (out, host.runs, host.puts)
+    };
+    let (out, runs, writes) = run_in(RunParts::Any);
+    let longest = writes.iter().map(|put| put.3).max().unwrap();
+    for part in [longest / 7 + 1, longest - 1, longest, longest + 1] {
+        let (cut, cut_runs, puts) = run_in(RunParts::Equal(part));
+        assert!(puts.iter().any(|put| !put.2), "no part of {part} filled");
+        assert!(cut == out && cut_runs == runs, "parts of {part}");
+    }
+}
+
 /// Workers opens its pools through the FFI, which takes runs in R2's equal parts: a spilling
 /// reducer's parts are R2-shaped, as with a part buffer.
 #[test]
@@ -352,7 +411,7 @@ fn a_failed_spill_operation_fails_the_pool() {
     };
     let inputs = scans(GROUPS, 2, 6000);
     let error = run_pool(&program(SPILLED), &inputs, &mut host).unwrap_err();
-    assert!(error.as_str().contains("Io("), "{error}");
+    assert!(error.as_str().contains("a spill file"), "{error}");
     assert_eq!(error.class(), ErrorClass::Retryable);
 }
 
@@ -520,6 +579,8 @@ fn a_reducer_failure_takes_its_class_from_where_it_started() {
         class(Error::Aggregate(AggError::Overflow)),
         ErrorClass::BadInput
     );
+    // A column that is REQUIRED has no NULL in any file, so one that lacks a value is WCOL's.
+    assert_eq!(class(Error::Aggregate(AggError::Unproven)), ErrorClass::Bug);
     assert_eq!(class(Error::Internal("broken")), ErrorClass::Bug);
 }
 
@@ -532,10 +593,7 @@ fn an_input_the_reducer_refuses_is_a_reducer_failure() {
     task.lend(0, buf(), 0, origin).unwrap();
     let again = task.lend(0, buf(), 0, origin).unwrap_err();
     assert_eq!(again.class(), ErrorClass::Bug);
-    assert_eq!(
-        again.to_string(),
-        "the reducer failed: Stream { stream: 0, error: StillLent }"
-    );
+    assert_eq!(again.to_string(), "a task's rows: StillLent");
     let no_port = task.lend(INPUTS, buf(), 0, origin).unwrap_err();
     assert_eq!(no_port.class(), ErrorClass::Bug);
     assert_eq!(
@@ -548,14 +606,43 @@ fn an_input_the_reducer_refuses_is_a_reducer_failure() {
 /// allocator refuses may fit another time; any other config the planner should not have made.
 #[test]
 fn a_config_s_failure_takes_its_class_from_what_refused_it() {
-    use crate::tasks::reduce::{config_class, ConfigError, Unsupported};
+    use crate::tasks::reduce::{ConfigError, Unsupported};
     use wcol_aggregate::Invalid;
-    let class = |error| (config_class(error), Unsupported::Config(error).class());
-    let both = |class| (class, class);
-    assert_eq!(class(ConfigError::TooLarge), both(ErrorClass::Refused));
-    assert_eq!(class(ConfigError::OutOfMemory), both(ErrorClass::Retryable));
+    let class = |error| Unsupported::Config(error).class();
+    assert_eq!(class(ConfigError::TooLarge), ErrorClass::Refused);
+    assert_eq!(class(ConfigError::OutOfMemory), ErrorClass::Retryable);
     let invalid = ConfigError::Invalid(Invalid::KeyParts);
-    assert_eq!(class(invalid), both(ErrorClass::Bug));
+    assert_eq!(class(invalid), ErrorClass::Bug);
+}
+
+/// What a query's writer can act on is said in words; a bug keeps its name in the code.
+#[test]
+fn a_failure_says_what_its_reader_can_use() {
+    use crate::tasks::reduce::{failure, ConfigError, Unsupported};
+    use wcol_aggregate::{agg::AggError, stream::StreamError, Error, Invalid};
+    let config = |error| WcolError::from(Unsupported::Config(error));
+    let stream = |error| failure(Error::Stream { stream: 0, error });
+    let said = [
+        config(ConfigError::Invalid(Invalid::RowTooLarge)),
+        config(ConfigError::Invalid(Invalid::Ties)),
+        stream(StreamError::MissingEnd),
+        stream(StreamError::BadMagic),
+        failure(Error::OutOfMemory),
+        failure(Error::Aggregate(AggError::Overflow)),
+        failure(Error::Aggregate(AggError::Full)),
+    ];
+    assert_eq!(
+        said.each_ref().map(WcolError::as_str),
+        [
+            "it has more aggregates than a row of groups holds",
+            "Config(Invalid(Ties))",
+            "a task's rows ended early: the task that sends them was lost",
+            "a task's rows: BadMagic",
+            "the reducer failed: there is not enough memory for its groups",
+            "a SUM, or an integer computed from the aggregates, does not fit in 128 bits",
+            "an aggregate failed: Full",
+        ]
+    );
 }
 
 #[test]

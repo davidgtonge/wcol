@@ -1,7 +1,7 @@
 //! Physical plan for locality-aware R2 reads.
 //!
 //! [`lower_to_physical`] is a pure function of the logical plan, cached Parquet
-//! metadata, the node list, and [`PhysicalPlannerConfig`]. It does not read
+//! metadata, the number of nodes, and [`PhysicalPlannerConfig`]. It does not read
 //! files, open the network, or inspect coordinator state.
 //!
 //! A row group is the placement unit: columns that a filter or aggregate must
@@ -9,8 +9,7 @@
 //! assignment, and only up to the configured gap and request size.
 
 use std::collections::BTreeMap;
-
-use thiserror::Error;
+use std::fmt;
 
 use wcol_exec::program::types::{
     AggExpr, AggKind, GroupValue, NodeId, SortKey, SortTarget, Window,
@@ -19,67 +18,106 @@ use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_predicate::{Literal, Predicate};
 
 /// Failure while building a [`WcolPhysicalPlan`].
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum PlaceError {
-    #[error("physical planning needs at least one node")]
     EmptyNodes,
-    #[error("node ids must be unique")]
-    DuplicateNode,
-    #[error("planner config: {0}")]
     BadConfig(BadConfig),
-    #[error("unknown table {0}")]
-    UnknownTable(String),
-    #[error("duplicate table {0}")]
-    DuplicateTable(String),
-    #[error("duplicate object id {0}")]
     DuplicateObject(String),
-    #[error("table {table} is missing column {column} of row group {row_group} in {object}")]
     MissingColumn {
         table: String,
         object: String,
         row_group: u32,
         column: u32,
     },
-    #[error("duplicate column {column} in row group {row_group} of {object}")]
     DuplicateColumn {
         object: String,
         row_group: u32,
         column: u32,
     },
-    #[error("row group {row_group} in {object} has conflicting row counts")]
-    InconsistentRows { object: String, row_group: u32 },
-    #[error("byte range overflows")]
+    InconsistentRows {
+        object: String,
+        row_group: u32,
+    },
     Overflow,
-    #[error("{0}")]
     Unsupported(&'static str),
     /// A logical plan that does not hold together (`check`): only the SQL planner
     /// builds one, so the planner's own mistake.
-    #[error("{0}")]
     Invariant(&'static str),
     /// An aggregate with a column it does not take, or without the one it needs: the SQL
     /// planner's mistake too.
-    #[error("{0}")]
     Aggregates(String),
-    #[error("range sort boundary planning failed: {0}")]
     RangeSort(String),
     /// A range sort planned for what it does not take: the planner's own mistake.
-    #[error("range sort boundary planning failed: {0}")]
     RangeSortInvariant(&'static str),
-    #[error("overlapping column chunks need a fetch over max_request_bytes")]
     OverlappingChunks,
 }
 
+impl fmt::Display for PlaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyNodes => f.write_str("physical planning needs at least one node"),
+            Self::BadConfig(what) => write!(f, "planner config: {what}"),
+            Self::DuplicateObject(what) => write!(f, "duplicate object id {what}"),
+            Self::MissingColumn {
+                table,
+                object,
+                row_group,
+                column,
+            } => write!(
+                f,
+                "table {table} is missing column {column} of row group {row_group} in {object}"
+            ),
+            Self::DuplicateColumn {
+                object,
+                row_group,
+                column,
+            } => write!(
+                f,
+                "duplicate column {column} in row group {row_group} of {object}"
+            ),
+            Self::InconsistentRows { object, row_group } => write!(
+                f,
+                "row group {row_group} in {object} has conflicting row counts"
+            ),
+            Self::Overflow => f.write_str("byte range overflows"),
+            Self::Unsupported(what) => write!(f, "{what}"),
+            Self::Invariant(what) => write!(f, "{what}"),
+            Self::Aggregates(what) => write!(f, "{what}"),
+            Self::RangeSort(what) => write!(f, "range sort boundary planning failed: {what}"),
+            Self::RangeSortInvariant(what) => {
+                write!(f, "range sort boundary planning failed: {what}")
+            }
+            Self::OverlappingChunks => {
+                f.write_str("overlapping column chunks need a fetch over max_request_bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PlaceError {}
+
 /// What a [`PhysicalPlannerConfig`] its host made may not hold.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum BadConfig {
     /// The setting named is 0.
-    #[error("{0} must be positive")]
     Zero(&'static str),
-    #[error("max_nodes exceeds per-node input stream limit")]
     NodesPastStreams,
-    #[error("hash_aggregate.max_reducers exceeds the per-node input stream limit")]
     ReducersPastStreams,
 }
+
+impl fmt::Display for BadConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Zero(what) => write!(f, "{what} must be positive"),
+            Self::NodesPastStreams => f.write_str("max_nodes exceeds per-node input stream limit"),
+            Self::ReducersPastStreams => {
+                f.write_str("hash_aggregate.max_reducers exceeds the per-node input stream limit")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BadConfig {}
 
 mod catalog;
 mod config;
@@ -175,10 +213,11 @@ pub struct Fetch {
     pub row_groups: Vec<u32>,
 }
 
+/// `logical` placed on nodes `0..nodes`, over the table whose footers `metadata` is of.
 pub fn lower_to_physical(
     logical: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
-    nodes: &[NodeId],
+    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<WcolPhysicalPlan, PlaceError> {
     check_placed(logical, nodes, config)?;
@@ -207,14 +246,14 @@ pub fn lower_to_physical(
     Ok(WcolPhysicalPlan::Scans(plan))
 }
 
-/// `logical` over a CSV file of `splits`, each one's bytes and about its rows: a split is placed
+/// `logical` over a CSV file or a table in memory of `splits`, each one's bytes and about its rows: a split is placed
 /// as a row group is, and none is left out, as nothing says what it holds.
-#[cfg(feature = "csv")]
+#[cfg(any(feature = "csv", feature = "native"))]
 pub fn lower_splits(
     logical: &WcolLogicalPlan,
     splits: impl Iterator<Item = (u64, u64)>,
     metadata: &ParquetMetadataCatalog,
-    nodes: &[NodeId],
+    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<ScanPlan, PlaceError> {
     check_placed(logical, nodes, config)?;
@@ -229,12 +268,17 @@ pub fn lower_splits(
         weight: bytes,
     };
     let units = (0..).zip(splits).map(unit).collect();
-    let nodes = match ends_early(logical) {
-        true => &nodes[..1],
-        false => nodes,
-    };
     let metadata = metadata.with_computed(&logical.computed);
     place_units(logical, units, &metadata, nodes, config)
+}
+
+/// How many of `nodes` may read a CSV file's splits for `logical`: one if it [`ends_early`].
+#[cfg(feature = "csv")]
+pub fn split_nodes(logical: &WcolLogicalPlan, nodes: u32) -> u32 {
+    match ends_early(logical) {
+        true => nodes.min(1),
+        false => nodes,
+    }
 }
 
 /// Whether a scan of `logical` ends once it has the rows of a LIMIT, whatever it has not read.
@@ -250,21 +294,16 @@ fn ends_early(logical: &WcolLogicalPlan) -> bool {
     matches!(kept, wcol_exec::tasks::scan::program::Keep::Any(_))
 }
 
-/// Whether `logical` can be placed on `nodes` at all.
+/// Whether `logical` can be placed on `nodes` nodes at all.
 fn check_placed(
     logical: &WcolLogicalPlan,
-    nodes: &[NodeId],
+    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<(), PlaceError> {
-    if nodes.is_empty() {
+    if nodes == 0 {
         return Err(PlaceError::EmptyNodes);
     }
     config.validate()?;
-    let mut seen = nodes.to_vec();
-    seen.sort();
-    if seen.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(PlaceError::DuplicateNode);
-    }
     check(logical)
 }
 
@@ -274,26 +313,25 @@ fn place_units(
     logical: &WcolLogicalPlan,
     mut units: Vec<Unit>,
     metadata: &ParquetMetadataCatalog,
-    nodes: &[NodeId],
+    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<ScanPlan, PlaceError> {
     let planned_bytes = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.weight));
-    let cap = (nodes.len() as u32).min(config.max_nodes).max(1);
+    let cap = nodes.min(config.max_nodes).max(1);
     let mut capped = config.clone();
     capped.max_nodes = cap;
     // An object gets a node of its own while there are enough: the scans of one object balance
     // at run time, which those of several do not.
     let objects = object_count(&units).min(cap as usize);
     let count = (planned_node_slots(planned_bytes, &capped) as usize).max(objects);
-    let placed: Vec<NodeId> = nodes.iter().copied().take(count).collect();
-    let nodes = placed.as_slice();
+    let nodes = count.min(nodes as usize);
     place(&mut units, nodes);
 
     let source_rows = rows_of(&units);
     let (shape, estimated_group_bytes) =
-        shape_after(logical, nodes.len(), source_rows, config, metadata)?;
+        shape_after(logical, nodes, source_rows, config, metadata)?;
     Ok(ScanPlan {
         shape,
         scans: scans_by_node(units)?,

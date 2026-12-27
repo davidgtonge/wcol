@@ -42,8 +42,8 @@ Checked in `wcol-phase6`:
   - `TopKOp` keeps a bounded heap. Its `push_batch` and `finish` are private and become
     `pub(crate)`.
   - `split_owned_batch` splits a batch by range.
-  - `RowBatchWcsEgress` writes row frames, for one port or per partition (`push_batch`,
-    `push_batch_partition`, `push_end`, `poll_write`).
+  - `RowBatchWcsEgress` writes row frames, for one port or a partition (`push_batch`,
+    `push_end`, `poll_write`).
   - `ParquetEncode` has direct methods (`push_rows`, `finish_file`, `take_output`).
     `PartitionedParquetEncode` has them privately, behind `Operator::poll`.
 - **Combine:** v2's `Combiner` (`bytes_for`, `new`, `pass`, `group_ids`, `update`, `flush`,
@@ -452,8 +452,7 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
     `for_v2::query`.
   - **A build** takes the kept rows from a row on until its rows or key bytes are full
     (`batch_rows` rows, and string bytes of the longest key a frame holds plus 64 KiB). A key
-    longer than a frame holds is an error naming the key's columns, as the combiner's
-    `KeyTooLong` would be.
+    longer than a frame holds is an error, as the combiner's `KeyTooLong` would be.
 - **A full combiner mid-batch (the user's choice 1, the batch lent again).** `group_ids` or
   `update` taking fewer than the batch's rows records the batch row to go on from, and flushes.
   Once its frames have gone, the task takes the same batch again with
@@ -1000,9 +999,10 @@ exchanges as for any column. Scan wire version 3.
   time into buffers opened once, and lent with the batch's columns as ordinary `WcolColumn`
   views. A scan that computes none checks one `is_empty` a batch and lends its batch as before.
 - A `WHERE` predicate of a computed column runs after the scan's filter, on the batch with
-  its computed columns (`ScanTask`'s `late` filter, a `BatchFilter` as the first is), so the
-  columns are computed, and checked, on the rows the first filter keeps, before it drops
-  some: like a `CASE` value, an overflow there can fail where DuckDB's would not.
+  the columns it tests (`ScanTask`'s `late` filter, a `BatchFilter` as the first is), which are
+  computed for the rows the first filter keeps. The other columns are computed after it, for the
+  rows it keeps too (`Computing::staged`), so none fails for a row that `WHERE` drops. A join
+  computes its columns the same way: what its residual tests, what its filter does, the rest.
 - Arithmetic (`+`, `-`, `*`, `/`, `%`), `CAST` (or `::`) to INTEGER, BIGINT or DOUBLE,
   `FLOOR`, `ROUND(x, places)` of a float (half away from zero of the value it holds, as
   DuckDB's: 42.525, held as a little less, gives 42.52; of an integer it is the integer) and a
@@ -1076,9 +1076,13 @@ exchanges as for any column. Scan wire version 3.
   division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
   start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as
   one (`Columns::print`). `CAST(x AS DATE)` of a TIMESTAMP (`CastTo::Date`) is the days
-  before its day, which print as a DATE. A minute of plain integers is still `TruncMinute` and
-  `MinuteOfHour`, so ClickBench's plans are unchanged; `TruncMinute` shares `DateTrunc`'s
-  loop. `MOD(a, b)` is `a % b`.
+  before its day, which print as a DATE. Plain integers have a minute too, read as seconds:
+  `DateTrunc` of seconds, or `MinuteOfHour`. `MOD(a, b)` is `a % b`.
+- A DATE or TIMESTAMP moved by a constant INTERVAL (`ColumnExpr::AddInterval`) is one more
+  such loop: months by the civil calendar, then a count of microseconds or nanoseconds, by
+  `wcol_data::date::shift`, which also folds a literal one as it is planned. `STRFTIME`
+  (`ColumnExpr::Strftime`, `kernels/compute/strftime.rs`) reads its one format once and writes
+  each row's text after the one before it, in a buffer of the format's widest per row.
 - A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).
 - `strlen(text)` counts bytes and `length(text)` characters, as DuckDB's do: Unicode code
   points, the bytes that do not continue one, counted in a loop over the bytes without

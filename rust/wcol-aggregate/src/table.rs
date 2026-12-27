@@ -60,7 +60,7 @@ mod resize;
 mod rows;
 
 pub use batch::Batch;
-pub(crate) use batch::{Consumed, KeyBatch, Part};
+pub(crate) use batch::{Consumed, KeyBatch, Part, Short};
 #[cfg(test)]
 pub(crate) use index::tag_of;
 pub(crate) use index::{index_full, slot_count, Find};
@@ -79,8 +79,8 @@ pub(crate) use resize::{
 
 pub(crate) struct GroupTable {
     len: usize,
-    /// How [`group`] gives a key its group: set only while the table is empty, so its groups
-    /// are all found one way.
+    /// How [`group`] gives a key its group: only [`clear`] changes it, so a table's groups are
+    /// all found one way.
     find: Find,
     /// Groups the table has room for: its keys', rows' and hashes' capacity.
     groups: usize,
@@ -153,6 +153,12 @@ impl GroupTable {
         self.keys.hash(id)
     }
 
+    /// Every group's key's hash, in id order: as many as there are groups, or it panics, so that a
+    /// walk of them beside the ids misses none.
+    pub(crate) fn hashes(&self) -> &[u64] {
+        &self.keys.hashes[..self.len]
+    }
+
     /// Group `id`'s states into `out`, a row as [`crate::agg::spans`] lays it out.
     pub fn row(&self, id: usize, out: &mut [u64]) {
         assert!(id < self.len, "group {id} of {}", self.len);
@@ -217,13 +223,8 @@ impl GroupTable {
         self.sketches.bytes()
     }
 
-    /// Have the empty table find its groups as `find` says.
-    pub(crate) fn set_find(&mut self, find: Find) {
-        assert!(
-            self.is_empty(),
-            "a table holding groups changed how it finds them"
-        );
-        self.find = find;
+    pub(crate) fn find(&self) -> Find {
+        self.find
     }
 }
 
@@ -411,9 +412,10 @@ fn forget_from(t: &mut GroupTable, from: usize) {
 }
 
 /// Merge each row of `batch`, its keys as the table stores them, into its key's group,
-/// inserting groups while the groups and the key arena have room, `ids` holding each row's group. The batch's states merge a column at a
-/// time ([`Columns::merge`]) up to the first row a column cannot take at its width
-/// ([`Consumed::Narrow`]) or whose sketches do not fit the arena: every column then holds
+/// inserting groups while the groups and the key arena have room, `ids` holding each row's
+/// group. The batch's states merge a column at a time ([`Columns::merge`]) up to the first row a
+/// column cannot take at its width
+/// ([`Short::Wide`]) or whose sketches do not fit the arena: every column then holds
 /// exactly the rows before it, and the groups those rows did not reach are taken back, so the
 /// caller resumes at that row.
 ///
@@ -434,7 +436,7 @@ pub(crate) fn upsert(
     let (fresh, states) = (if t.len - before == m { m } else { 0 }, &mut t.states);
     match states.merge(ids, fresh, rows, &mut t.sketches, batch.sketches)? {
         Merged::All => Ok(match full {
-            Some(part) => Consumed::Full(m, part),
+            Some(part) => Consumed::Stopped(m, Short::Of(part)),
             None => Consumed::All,
         }),
         Merged::Stopped(k, stop) => {
@@ -446,8 +448,8 @@ pub(crate) fn upsert(
                 .filter(|&end| end > before);
             forget_from(t, made.max().unwrap_or(before));
             Ok(match stop {
-                Stop::Sketches => Consumed::Full(k, Part::Sketches),
-                Stop::Widen(widen) => Consumed::Narrow(k, widen),
+                Stop::Sketches => Consumed::Stopped(k, Short::Of(Part::Sketches)),
+                Stop::Widen(widen) => Consumed::Stopped(k, Short::Wide(widen)),
             })
         }
     }

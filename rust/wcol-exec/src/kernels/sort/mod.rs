@@ -13,8 +13,8 @@ use wcol_data::{Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 
 mod plain;
 pub(crate) use plain::{
-    cmp_cell, cmp_rows, cmp_sort_presence, plain_col, push_bytes, push_decimal_text, push_ordered,
-    push_resolved_null, ColData, PlainCol, Resolved,
+    cmp_cell, cmp_rows, cmp_sort_presence, order_rows, ordered, ordered_decimals, plain_col,
+    push_bytes, push_resolved_null, ColData, PlainCol, Resolved,
 };
 
 /// The bytes the planner gives one range-sort partition to sort in memory
@@ -68,7 +68,7 @@ impl GatheredRows {
     ///
     /// A column is of the type its batches hold, the same in each: a table's text is text
     /// whatever it spells. Those of `sums` are the plan's integer sums, which
-    /// [`plain::push_wide_integer_column`] wrote: `i64`, or exact decimal text in a batch where one
+    /// [`plain::wide_integers`] wrote: `i64`, or exact decimal text in a batch where one
     /// outgrew it. They order as integers, not as bytes ("9" after "10"), and where every one
     /// fits `i64` after all they are `i64`.
     pub(crate) fn gather(mut batches: Vec<OwnedWcolBatch>, sums: &[u32]) -> WcolResult<Self> {
@@ -193,7 +193,7 @@ impl GatheredRows {
             })
             .collect::<Result<_, _>>()?;
         let mut order = (self.order.take()).unwrap_or_else(|| (0..self.rows).collect());
-        order.sort_by(|&a, &b| cmp_rows(&self.columns, &keys, a, b));
+        order_rows(&mut order, &self.columns, &keys);
         self.order = Some(order);
         Ok(())
     }
@@ -235,15 +235,12 @@ impl GatheredRows {
             room = room.saturating_sub(takes);
             next.push(row);
         }
-        let mut out = OwnedWcolBatch::empty();
-        for col in &self.columns {
-            match &col.data {
-                // Some value outgrew `i64`, so every batch of the column is text.
-                ColData::Wide(values) => push_decimal_text(&mut out, col, values, &next)?,
-                _ => push_ordered(&mut out, col, &next)?,
-            }
-        }
-        out.set_row_count(next.len())?;
+        let columns = self.columns.iter().map(|col| match &col.data {
+            // Some value outgrew `i64`, so every batch of the column is text.
+            ColData::Wide(values) => ordered_decimals(col, values, &next),
+            _ => ordered(col, &next),
+        });
+        let out = OwnedWcolBatch::of_rows(next.len(), columns.collect::<Result<_, _>>()?)?;
         self.left += next.len();
         Ok(Some(out))
     }
@@ -252,12 +249,8 @@ impl GatheredRows {
     /// once it is.
     pub(crate) fn into_batch(self) -> WcolResult<OwnedWcolBatch> {
         let order = self.order.unwrap_or_else(|| (0..self.rows).collect());
-        let mut out = OwnedWcolBatch::empty();
-        for col in self.columns {
-            push_ordered(&mut out, &col, &order)?;
-        }
-        out.set_row_count(order.len())?;
-        Ok(out)
+        let columns = self.columns.into_iter().map(|col| ordered(&col, &order));
+        OwnedWcolBatch::of_rows(order.len(), columns.collect::<Result<_, _>>()?)
     }
 }
 
@@ -327,7 +320,7 @@ fn column_kinds(batches: &[OwnedWcolBatch], sums: &[u32]) -> WcolResult<Vec<(u32
 }
 
 /// `text` as an integer if it is one in canonical form (no sign on zero, no leading zeros):
-/// the form [`plain::push_wide_integer_column`] writes.
+/// the form [`plain::wide_integers`] writes.
 fn canonical_integer(text: &[u8]) -> Option<i128> {
     let digits = text.strip_prefix(b"-").unwrap_or(text);
     let canonical = match digits {

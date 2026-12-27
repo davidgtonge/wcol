@@ -1,5 +1,6 @@
 //! Syntax tree of the hand-written SQL subset.
 
+use super::Function;
 use super::NumberKind;
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -271,10 +272,94 @@ impl Names {
         Ident(self.name.get_or_init(|| name.into()))
     }
 
-    /// How many there are.
-    pub(super) fn len(&self) -> usize {
+    /// [`Self::add`] of a `name` the rewrites make up, which a query may not write
+    /// ([`is_made_up`]).
+    pub(super) fn made_up(&self, name: String) -> Ident<'_> {
+        debug_assert!(is_made_up(&name), "{name} is not one of MADE_UP");
+        self.add(name)
+    }
+
+    /// A name no other here is: `stem` and how many names there are. No name [`Self::add`]ed is
+    /// such a stem and a number, so a table or column named so is told from any other.
+    pub(super) fn fresh(&self, stem: &str) -> Ident<'_> {
+        self.made_up(format!("{stem}{}", self.len()))
+    }
+
+    fn len(&self) -> usize {
         let rest = self.rest.get().map_or(0, |rest| rest.len());
         usize::from(self.name.get().is_some()) + rest
+    }
+}
+
+/// What the names the rewrites make up begin with, past their `#`: most then have a number, or
+/// two with a point between them.
+const MADE_UP: [&str; 18] = [
+    "", "a", "all", "between", "g", "high", "j", "k", "o", "q", "r", "s", "side", "t", "u", "upto",
+    "v", "w",
+];
+
+/// Whether `name`, in either case, is one that the rewrites make up. Any other of `#`, such as
+/// `# of rows`, is a query's to write.
+pub(super) fn is_made_up(name: &str) -> bool {
+    name.strip_prefix('#').is_some_and(|name| {
+        let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        !name.is_empty() && MADE_UP.iter().any(|own| own.eq_ignore_ascii_case(stem))
+    })
+}
+
+/// The type a CAST names.
+#[derive(Debug, Clone, Copy)]
+pub struct CastType<'a> {
+    pub kind: CastKind,
+    /// As written, which Trino's SQL is read by: it has fewer names for a type than DuckDB.
+    #[cfg_attr(
+        not(feature = "trino"),
+        expect(dead_code, reason = "only Trino's SQL is read by it")
+    )]
+    pub name: &'a str,
+}
+
+/// DuckDB's type, of those WCOL casts to or knows a constant of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastKind {
+    Int32,
+    Int64,
+    Double,
+    Text,
+    Boolean,
+    Date,
+    Timestamp {
+        utc: bool,
+    },
+    Interval,
+    /// Any other, or no type at all.
+    Other,
+}
+
+/// By any of its names a type is one, so `CAST(x AS INT)` is a key's `CAST(x AS integer)`. A cast
+/// to any [`CastKind::Other`] is refused, so which it is needs no telling.
+impl PartialEq for CastType<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
+impl<'a> CastType<'a> {
+    /// The type of `name`, any of DuckDB's for it and in either case.
+    pub(super) fn named(name: &'a str) -> Self {
+        let kind = match name.to_ascii_lowercase().as_str() {
+            "integer" | "int" | "int4" | "int32" | "integral" | "signed" => CastKind::Int32,
+            "bigint" | "int8" | "int64" | "long" | "oid" => CastKind::Int64,
+            "double" | "float8" => CastKind::Double,
+            "varchar" | "text" | "string" | "char" | "bpchar" | "nvarchar" => CastKind::Text,
+            "boolean" | "bool" | "logical" => CastKind::Boolean,
+            "date" => CastKind::Date,
+            "timestamp" | "datetime" | "timestamp_us" => CastKind::Timestamp { utc: false },
+            "timestamptz" | "timestamp with time zone" => CastKind::Timestamp { utc: true },
+            "interval" => CastKind::Interval,
+            _ => CastKind::Other,
+        };
+        Self { kind, name }
     }
 }
 
@@ -370,7 +455,10 @@ pub enum Expr<'a> {
 
     /// Function call: name(args...), e.g. length(URL), DATE_TRUNC('minute', EventTime)
     Call {
+        /// As written, which names its column.
         name: Ident<'a>,
+        /// The one of that name, if WCOL knows one.
+        function: Option<Function>,
         args: Vec<Expr<'a>>,
     },
 
@@ -387,7 +475,8 @@ pub enum Expr<'a> {
         right: Box<Expr<'a>>,
     },
 
-    /// `left [NOT] BETWEEN low AND high`, which planning lowers to comparisons.
+    /// `left [NOT] BETWEEN low AND high`, which lowering makes comparisons where it is a
+    /// term of a clause's condition, and the planner elsewhere.
     Between {
         left: Box<Expr<'a>>,
         low: Box<Expr<'a>>,
@@ -409,10 +498,10 @@ pub enum Expr<'a> {
         otherwise: Option<Box<Expr<'a>>>,
     },
 
-    /// `CAST(expr AS to)` or `expr::to`: `to` the type's name, its first word.
+    /// `CAST(expr AS to)` or `expr::to`.
     Cast {
         expr: Box<Expr<'a>>,
-        to: Ident<'a>,
+        to: CastType<'a>,
     },
     /// `(SELECT ...)`: the one value of a subquery's one column, NULL without a row.
     Subquery(Subquery<'a>),
@@ -430,6 +519,12 @@ pub enum Expr<'a> {
     /// NULL, as written, or as a subquery answers it: its value without a row, or a value among
     /// its rows.
     Null,
+    /// A value planning has resolved: the column it is, and what it is as a number. Only planning
+    /// writes one, of an operand it reads more than once.
+    Resolved {
+        column: u32,
+        kind: NumberKind,
+    },
     /// A name that only the table's columns settle: `column`, an [`Expr::Ident`] or
     /// [`Expr::Qualified`], where there is one, else `otherwise`, what the query itself names
     /// so. Lowering gives it ([`super::lower`]), and planning, which knows the columns, settles
@@ -440,6 +535,58 @@ pub enum Expr<'a> {
     },
     /// `function OVER (...)`: a window function's value at each row.
     Window(Box<Window<'a>>),
+}
+
+/// The expressions the parser, the rewrites and planning make.
+impl<'a> Expr<'a> {
+    pub(super) fn binary(op: BinOp, left: Self, right: Self) -> Self {
+        let (left, right) = (Box::new(left), Box::new(right));
+        Self::Binary { op, left, right }
+    }
+
+    pub(super) fn compare(op: CmpOp, left: Self, right: Self) -> Self {
+        let (left, right) = (Box::new(left), Box::new(right));
+        Self::Compare { op, left, right }
+    }
+
+    /// `func(arg)`, of all its values.
+    pub(super) fn aggregate(func: AggFn, arg: Self) -> Self {
+        Self::Agg {
+            func,
+            distinct: false,
+            arg: Box::new(arg),
+        }
+    }
+
+    pub(super) fn call(name: &'a str, args: impl Into<Vec<Self>>) -> Self {
+        Self::Call {
+            name: Ident(name),
+            function: Function::named(name),
+            args: args.into(),
+        }
+    }
+
+    /// `expr` cast to the type of that name.
+    pub(in crate::plan) fn cast(expr: Self, to: &'a str) -> Self {
+        Self::Cast {
+            expr: Box::new(expr),
+            to: CastType::named(to),
+        }
+    }
+
+    pub(super) fn is_null(expr: Self) -> Self {
+        Self::IsNull {
+            left: Box::new(expr),
+            negated: false,
+        }
+    }
+
+    pub(super) fn not_null(expr: Self) -> Self {
+        Self::IsNull {
+            left: Box::new(expr),
+            negated: true,
+        }
+    }
 }
 
 /// `function OVER ([PARTITION BY ...] [ORDER BY ...] [frame])`: `function` a call, such as
@@ -458,12 +605,36 @@ pub struct Window<'a> {
     pub alias: Option<Expr<'a>>,
 }
 
+impl<'a> Window<'a> {
+    /// `function OVER (PARTITION BY partition ORDER BY order)`.
+    pub(super) fn new(
+        function: Expr<'a>,
+        partition: Vec<Expr<'a>>,
+        order: Vec<OrderItem<'a>>,
+    ) -> Self {
+        Self {
+            function,
+            partition,
+            order,
+            frame: None,
+            at_most: None,
+            alias: None,
+        }
+    }
+}
+
 /// `ROWS` or `RANGE` `BETWEEN start AND end`; `start` alone ends at the current row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFrame {
-    pub rows: bool,
+    pub unit: FrameUnit,
     pub start: FrameBound,
     pub end: FrameBound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameUnit {
+    Rows,
+    Range,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,6 +656,16 @@ pub struct Subquery<'a> {
     pub query: Box<Written<'a>>,
 }
 
+impl<'a> Subquery<'a> {
+    /// One a rewrite makes, without a number until [`super::unnest()`] gives every query one.
+    pub(super) fn made(query: Written<'a>) -> Self {
+        Self {
+            id: 0,
+            query: Box::new(query),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggFn {
     Count,
@@ -495,6 +676,24 @@ pub enum AggFn {
     ApproxDistinct,
     Spread(Spread),
     Quantile(Quantile),
+}
+
+impl AggFn {
+    /// The one a call of `name` is, if any but a quantile, which takes other arguments.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        const ALL: [(&str, AggFn); 6] = [
+            ("count", AggFn::Count),
+            ("sum", AggFn::Sum),
+            ("avg", AggFn::Avg),
+            ("min", AggFn::Min),
+            ("max", AggFn::Max),
+            ("approx_count_distinct", AggFn::ApproxDistinct),
+        ];
+        (ALL.into_iter())
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .map(|(_, func)| func)
+            .or_else(|| Spread::named(name).map(Self::Spread))
+    }
 }
 
 /// An aggregate of how far numbers lie from their mean, or pairs of numbers from both means,
@@ -523,8 +722,7 @@ pub enum Over {
 }
 
 impl Spread {
-    /// The one a call of `name` is, if any.
-    pub(super) fn named(name: &str) -> Option<Self> {
+    fn named(name: &str) -> Option<Self> {
         use {Over::*, SpreadOf::*};
         const ALL: [(&str, SpreadOf); 9] = [
             ("stddev", Deviation(Sample)),

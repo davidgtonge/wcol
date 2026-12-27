@@ -12,14 +12,12 @@ use wcol_data::emptied_views;
 use wcol_data::error::WcolResult;
 use wcol_data::mask::words_for;
 
-use wcol_data::{
-    DictEntries, DictRef, DictionaryValues, EntryKind, FloatValues, IntValues, WcolBatch,
-    WcolColumn,
-};
+use wcol_data::{DictEntries, DictRef, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
 
 use crate::kernels::filter::BatchFilter;
 use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Type, Value};
 use crate::program::row_id::{row_id, RowPosition};
+use wcol_predicate::Predicate;
 
 mod case;
 mod compare;
@@ -27,6 +25,8 @@ mod concat;
 mod fingerprint;
 mod ints;
 mod number;
+mod read_number;
+mod strftime;
 mod text;
 use case::Case;
 use compare::TextCompare;
@@ -34,6 +34,9 @@ use concat::{Concat, DIGITS};
 use fingerprint::Fingerprints;
 use ints::{Held, Ints};
 use number::Number;
+use read_number::ReadNumber;
+pub use strftime::Format;
+use strftime::Strftime;
 pub(crate) use text::REGEX_BYTES;
 pub use text::{parses, Growth, Regex, RegexError, Replace};
 use text::{seen_bytes, Text, TextView};
@@ -47,12 +50,23 @@ pub struct Limits {
     pub text_bytes: usize,
 }
 
+/// Column `id`'s format, read.
+fn format_of(id: u32, format: &str) -> WcolResult<Format> {
+    Format::new(format).map_err(|why| format!("STRFTIME column {id}'s format: {why}").into())
+}
+
 /// An `Arc<Vec<u8>>`'s block: its counts and the vector.
 const ARC_BYTES: usize = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
 
-/// A scan's computed columns, in the order each may read the ones before it.
+/// A task's computed columns, in the order each may read the ones before it, and in stages: those
+/// each of its filters tests, computed before it, and at last the others. So a column is computed
+/// for the rows kept so far alone, and one that fails for another row fails nothing.
 pub(crate) struct Computing {
     columns: Vec<Column>,
+    /// Where each stage ends in `columns`.
+    ends: Vec<usize>,
+    /// The rows of the batch every stage was last filled for: none while one is not.
+    filled: Option<usize>,
     /// Room for a batch's views with the computed ones, kept across batches.
     room: Vec<WcolColumn<'static>>,
 }
@@ -63,6 +77,30 @@ pub(crate) struct Computing {
 struct Bound {
     rows: usize,
     dictionary: usize,
+}
+
+/// `computed` in stages, and where each ends: for each of `filters` what it tests that none before
+/// it does, with what that reads, and then the rest.
+fn staged(computed: &[Computed], filters: &[&[Predicate]]) -> (Vec<Computed>, Vec<usize>) {
+    let mut rest = computed.to_vec();
+    let mut columns = Vec::with_capacity(rest.len());
+    let mut ends = Vec::with_capacity(filters.len() + 1);
+    for filter in filters {
+        let mut tested: Vec<u32> = filter.iter().flat_map(Predicate::columns).collect();
+        // A column reads only those before it.
+        for column in rest.iter().rev() {
+            if tested.contains(&column.id) {
+                tested.extend(column.expr.inputs());
+            }
+        }
+        let (now, later) = (rest.into_iter()).partition(|column| tested.contains(&column.id));
+        columns.extend::<Vec<_>>(now);
+        ends.push(columns.len());
+        rest = later;
+    }
+    columns.append(&mut rest);
+    ends.push(columns.len());
+    (columns, ends)
 }
 
 /// Each of `computed`'s [`Bound`]s, in order; a column the scan reads has `limits`'.
@@ -109,6 +147,12 @@ fn bounds(computed: &[Computed], limits: Limits) -> Vec<Bound> {
                     .fold(0, usize::saturating_add),
                 dictionary: 0,
             },
+            // A format no scan takes is refused as the column opens.
+            ColumnExpr::Strftime { format, .. } => Bound {
+                rows: Format::new(format)
+                    .map_or(0, |format| limits.batch_rows.saturating_mul(format.width())),
+                dictionary: 0,
+            },
             _ => Bound::default(),
         };
         bounds.push(bound);
@@ -132,16 +176,17 @@ enum Kind {
     Text(Box<Text>),
     Case(Box<Case>),
     Number(Box<Number>),
+    ReadNumber(Box<ReadNumber>),
     Fingerprint(Box<Fingerprints>),
     /// The high halves the fingerprint column it reads holds: no rows of its own.
     FingerprintHigh,
     TextCompare(Box<TextCompare>),
     Concat(Box<Concat>),
-    /// The same text on every row: each row's id 0, of a dictionary of it alone, which takes
-    /// each batch's scope.
+    Strftime(Box<Strftime>),
+    /// The same text on every row: each row's id 0, of a dictionary of it alone.
     Word {
         ids: Vec<u32>,
-        dictionary: DictionaryValues,
+        dictionary: DictEntries,
     },
 }
 
@@ -159,8 +204,8 @@ enum Input {
 /// neither.
 fn input_of(
     column: &Computed,
-    read: impl Fn(u32) -> bool,
-    before: impl Fn(u32) -> Option<usize>,
+    read: &dyn Fn(u32) -> bool,
+    before: &dyn Fn(u32) -> Option<usize>,
 ) -> WcolResult<Input> {
     let Computed { id, expr } = column;
     if *expr == ColumnExpr::RowId {
@@ -182,15 +227,42 @@ fn input_of(
     })
 }
 
+/// The name of the column that `id`'s values are from: its own, or, of a `CASE` that gives one
+/// column's values or NULL, that one's.
+fn name_of(id: u32, computed: &[Computed], catalog: &[CatalogColumn]) -> Option<String> {
+    let expr = |id: u32| computed.iter().find(|c| c.id == id).map(|c| &c.expr);
+    let Some(own) = expr(id) else {
+        return catalog.get(id as usize).map(|column| column.name.clone());
+    };
+    let ColumnExpr::Case {
+        branches,
+        otherwise,
+        ..
+    } = own
+    else {
+        return None;
+    };
+    let mut from = None;
+    for value in branches.iter().map(|branch| branch.then).chain(*otherwise) {
+        let null =
+            matches!(expr(value), Some(ColumnExpr::Case { branches, .. }) if branches.is_empty());
+        if !null && from.replace(value).is_some() {
+            return None;
+        }
+    }
+    name_of(from?, computed, catalog)
+}
+
 impl Kind {
     /// What `column`, one of `computed` over a scan of `catalog`, computes, with room for
     /// batches of `batch_rows` rows and `rows` bytes of text. `fingerprint` says whether a
-    /// column before it is a fingerprint's low half.
+    /// column before it is a fingerprint's low half; `dyn`, so that this is compiled once and not
+    /// for each kind of task that opens columns.
     fn open(
         column: &Computed,
         computed: &[Computed],
         catalog: &[CatalogColumn],
-        fingerprint: impl Fn(u32) -> bool,
+        fingerprint: &dyn Fn(u32) -> bool,
         batch_rows: usize,
         rows: usize,
     ) -> WcolResult<Self> {
@@ -209,15 +281,19 @@ impl Kind {
             ColumnExpr::Compare { op, left, right } if of_text(*left) => {
                 Self::TextCompare(Box::new(TextCompare::new(*op, *left, *right, batch_rows)))
             }
+            ColumnExpr::Cast { column, to } if of_text(*column) => {
+                let named = name_of(*column, computed, catalog);
+                Self::ReadNumber(Box::new(ReadNumber::new(*to, named, batch_rows)?))
+            }
             ColumnExpr::Arith { .. }
             | ColumnExpr::Cast { .. }
-            | ColumnExpr::Floor { .. }
+            | ColumnExpr::Math { .. }
             | ColumnExpr::Round { .. }
             | ColumnExpr::Compare { .. }
-            | ColumnExpr::TruncMinute { .. }
             | ColumnExpr::DatePart { .. }
             | ColumnExpr::DateTrunc { .. }
-            | ColumnExpr::DateSub { .. } => {
+            | ColumnExpr::DateSub { .. }
+            | ColumnExpr::AddInterval { .. } => {
                 let constant = |id: u32| match computed.iter().find(|c| c.id == id)?.expr {
                     ColumnExpr::Constant(Value::Int(value)) => Some(value),
                     _ => None,
@@ -226,6 +302,10 @@ impl Kind {
             }
             ColumnExpr::Concat { parts } => {
                 Self::Concat(Box::new(Concat::new(parts, batch_rows, rows)))
+            }
+            ColumnExpr::Strftime { ticks, format, .. } => {
+                let format = format_of(*id, format)?;
+                Self::Strftime(Box::new(Strftime::new(format, ticks.per_day(), batch_rows)))
             }
             ColumnExpr::Fingerprint { .. } => {
                 Self::Fingerprint(Box::new(Fingerprints::new(batch_rows)))
@@ -245,21 +325,45 @@ impl Kind {
             }
             ColumnExpr::Constant(Value::Text(text)) => Self::Word {
                 ids: vec![0; batch_rows],
-                dictionary: DictionaryValues {
-                    scope: 0,
-                    column: *id,
-                    entries: DictEntries::byte_arrays(&[text.as_bytes()]),
-                },
+                dictionary: DictEntries::byte_arrays(&[text.as_bytes()]),
             },
             _ => Self::Int(Ints::new(expr, 0, batch_rows)),
         })
     }
 }
 
+/// What the [`Kind`] of a column of `expr` holds in a box: itself, and what a `CASE` or a `||`
+/// lists of its values or parts. A comparison and a cast are each counted as the larger of their
+/// two kinds.
+fn boxed_bytes(expr: &ColumnExpr) -> usize {
+    match expr {
+        ColumnExpr::Fingerprint { .. } => size_of::<Fingerprints>(),
+        ColumnExpr::Compare { .. } => size_of::<Number>().max(size_of::<TextCompare>()),
+        ColumnExpr::Cast { .. } => size_of::<Number>().max(size_of::<ReadNumber>()),
+        ColumnExpr::Arith { .. }
+        | ColumnExpr::Math { .. }
+        | ColumnExpr::Round { .. }
+        | ColumnExpr::DatePart { .. }
+        | ColumnExpr::DateTrunc { .. }
+        | ColumnExpr::DateSub { .. }
+        | ColumnExpr::AddInterval { .. } => size_of::<Number>(),
+        ColumnExpr::MapText { .. } => size_of::<Text>(),
+        ColumnExpr::Case { branches, .. } => Case::own_bytes(branches.len() + 1),
+        ColumnExpr::Concat { parts } => size_of::<Concat>() + size_of_val(&parts[..]),
+        ColumnExpr::Strftime { .. } => size_of::<Strftime>(),
+        ColumnExpr::MinuteOfHour { .. }
+        | ColumnExpr::ByteLength { .. }
+        | ColumnExpr::CharLength { .. }
+        | ColumnExpr::FingerprintHigh { .. }
+        | ColumnExpr::RowId
+        | ColumnExpr::Constant(_) => 0,
+    }
+}
+
 impl Computing {
     /// Open `computed` over a scan of `catalog` that reads the columns `read` says, in
-    /// `limits`: each column it reads must be a read column or a computed column before it,
-    /// and each id new.
+    /// `limits`, all in one stage: each column it reads must be a read column or a computed
+    /// column before it, and each id new.
     pub(crate) fn open(
         computed: &[Computed],
         catalog: &[CatalogColumn],
@@ -271,7 +375,7 @@ impl Computing {
         let mut columns: Vec<Column> = Vec::with_capacity(computed.len());
         for (column, bound) in computed.iter().zip(bounds) {
             let before = |from: u32| columns.iter().position(|column| column.id == from);
-            let input = input_of(column, &read, before)?;
+            let input = input_of(column, &read, &before)?;
             let fingerprint = |low: u32| {
                 before(low).is_some_and(|at| matches!(columns[at].kind, Kind::Fingerprint(_)))
             };
@@ -279,7 +383,7 @@ impl Computing {
                 column,
                 computed,
                 catalog,
-                fingerprint,
+                &fingerprint,
                 batch_rows,
                 bound.rows,
             )?;
@@ -291,31 +395,53 @@ impl Computing {
             });
         }
         Ok(Self {
+            ends: vec![columns.len()],
+            filled: None,
             columns,
             room: Vec::new(),
         })
     }
 
-    /// What `computed` holds at most in `limits`: each column's rows, and the dictionary it
-    /// derives from its input's. The scanner charges a dictionary of `n` entries at least
-    /// `4n` bytes, and a text one its entries' bytes and 4 bytes an entry besides: a derived
-    /// integer entry takes 8, a replaced text entry the most its replacement writes and 4.
-    /// A text `CASE` holds its values' rows or their dictionaries back to back ([`Bound`]),
-    /// its predicates a byte for each entry of their columns' dictionaries, and a mask of the
-    /// rows left. A mapped text column holds the most its map writes of its input's rows or
-    /// dictionary; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of a
-    /// batch's values [`seen_bytes`]. A `||` holds its parts' rows back to back, and a mask.
-    pub(crate) fn bytes_for(computed: &[Computed], limits: Limits) -> usize {
+    /// [`Self::open`], with a stage for what each of `filters` tests before the last.
+    pub(crate) fn staged(
+        computed: &[Computed],
+        filters: &[&[Predicate]],
+        catalog: &[CatalogColumn],
+        read: impl Fn(u32) -> bool,
+        limits: Limits,
+    ) -> WcolResult<Self> {
+        let (computed, ends) = staged(computed, filters);
+        let opened = Self::open(&computed, catalog, read, limits)?;
+        Ok(Self { ends, ..opened })
+    }
+
+    /// What `computed` holds at most in `limits`: each column itself ([`boxed_bytes`]), its rows,
+    /// and the dictionary it derives from its input's. The scanner charges a dictionary of `n`
+    /// entries at least `4n` bytes, and a text one its entries' bytes and 4 bytes an entry
+    /// besides: a derived integer entry takes 8, a replaced text entry the most its replacement
+    /// writes and 4. A text `CASE` holds its values' rows or their dictionaries back to back
+    /// ([`Bound`]), its predicates a byte for each entry of their columns' dictionaries, and a
+    /// mask of the rows left. A mapped text column holds the most its map writes of its input's
+    /// rows or dictionary; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of
+    /// a batch's values [`seen_bytes`]. A number read from text holds each dictionary entry's,
+    /// and its column's name. A `||` holds its parts' rows back to back, and a mask.
+    pub(crate) fn bytes_for(
+        computed: &[Computed],
+        catalog: &[CatalogColumn],
+        limits: Limits,
+    ) -> usize {
         let Limits {
             batch_rows,
             dictionary_bytes,
             ..
         } = limits;
-        let dictionary = size_of::<DictionaryValues>() + 2 * ARC_BYTES;
+        let dictionary = size_of::<DictEntries>() + 2 * ARC_BYTES;
         let entries = dictionary_bytes / 4;
         let ints = batch_rows * (size_of::<i64>() + 1);
         let texts = (batch_rows + 1) * size_of::<u32>() + batch_rows;
         let ids = batch_rows * (size_of::<u32>() + 1);
+        let of_text =
+            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
         let tests = |branches: &[_]| {
             (branches.iter())
                 .map(|branch: &Branch| BatchFilter::bytes_for(&branch.when, batch_rows, entries))
@@ -331,18 +457,23 @@ impl Computing {
                 | ColumnExpr::CharLength { .. } => ints + 2 * dictionary_bytes + dictionary,
                 // Both halves of each row, and of each dictionary entry.
                 ColumnExpr::Fingerprint { .. } => 2 * ints + 4 * dictionary_bytes,
+                // A number or none, 16 bytes, of each entry.
+                ColumnExpr::Cast { column, .. } if of_text(*column) => {
+                    let name = name_of(*column, computed, catalog).map_or(0, |name| name.len());
+                    ints + 4 * dictionary_bytes + name
+                }
                 ColumnExpr::FingerprintHigh { .. } => 0,
                 ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_) | Value::Float(_)) => ints,
                 // Its rows, and each operand's widened, which is more than two texts' mask.
                 ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
-                | ColumnExpr::Floor { .. }
+                | ColumnExpr::Math { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
-                | ColumnExpr::TruncMinute { .. }
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
-                | ColumnExpr::DateSub { .. } => {
+                | ColumnExpr::DateSub { .. }
+                | ColumnExpr::AddInterval { .. } => {
                     ints + column.expr.inputs().count() * batch_rows * size_of::<i64>()
                 }
                 ColumnExpr::Constant(Value::Text(_)) => ids + bound.dictionary + dictionary,
@@ -360,8 +491,9 @@ impl Computing {
                     of: Type::Int | Type::Float,
                     ..
                 } => ints.saturating_add(tests(branches)),
-                ColumnExpr::Concat { .. } => (texts + words_for(batch_rows) * size_of::<u32>())
-                    .saturating_add(bound.rows.max(1)),
+                ColumnExpr::Concat { .. } | ColumnExpr::Strftime { .. } => (texts
+                    + words_for(batch_rows) * size_of::<u32>())
+                .saturating_add(bound.rows.max(1)),
                 ColumnExpr::Case {
                     branches,
                     of: Type::Text,
@@ -373,19 +505,27 @@ impl Computing {
                         .saturating_add(tests(branches))
                 }
             })
+            .zip(computed)
+            .map(|(held, column)| {
+                held.saturating_add(size_of::<Column>() + boxed_bytes(&column.expr))
+            })
             .fold(0, usize::saturating_add)
     }
 
-    /// Compute every column for `batch`'s rows that `selected` keeps (mask words; all
-    /// without). An expression that can fail is checked on those rows alone: others may hold
-    /// whatever the scanner left in them.
-    pub(crate) fn fill(
-        &mut self,
-        batch: &WcolBatch<'_>,
+    /// Compute the columns of `stage`, after those of the stages before it, for `batch`'s rows
+    /// that `selected` keeps (mask words; all without), to lend after its own. An expression
+    /// that can fail is checked on those rows alone: others may hold whatever the scanner left
+    /// in them.
+    pub(crate) fn fill_stage<'c, 'b>(
+        &'c mut self,
+        stage: usize,
+        batch: &'c WcolBatch<'b>,
         selected: Option<&[u32]>,
-    ) -> WcolResult<()> {
+    ) -> WcolResult<Filled<'c, 'b>> {
         let rows = batch.row_count;
-        for at in 0..self.columns.len() {
+        self.filled = None;
+        let first = stage.checked_sub(1).map_or(0, |before| self.ends[before]);
+        for at in first..self.ends[stage] {
             let (done, rest) = self.columns.split_at_mut(at);
             let column = &mut rest[0];
             let input = match column.input {
@@ -398,9 +538,15 @@ impl Computing {
             }
             let (id, nulls) = (column.id, &mut column.nulls[..]);
             match (&mut column.kind, input) {
-                (Kind::Int(ints), input) => ints.compute(id, input, rows, nulls)?,
+                (Kind::Int(ints), input) => ints.compute(id, input, batch, nulls)?,
+                (Kind::Strftime(written), Some(input)) => {
+                    written.compute(id, input, rows, selected, nulls)?
+                }
+                (Kind::Strftime(_), None) => {
+                    return Err(format!("STRFTIME column {id} has no input").into())
+                }
                 (Kind::Fingerprint(prints), Some(input)) => {
-                    prints.compute(id, input, rows, selected, nulls)?
+                    prints.compute(id, input, batch, selected, nulls)?
                 }
                 (Kind::Fingerprint(_), None) => {
                     return Err(format!("fingerprint column {id} has no input").into())
@@ -419,6 +565,12 @@ impl Computing {
                 (Kind::Number(number), _) => with_lent(&mut self.room, done, batch, |lent| {
                     number.compute(id, lent, selected, nulls)
                 })?,
+                (Kind::ReadNumber(read), Some(input)) => {
+                    read.compute(id, input, batch, selected, nulls)?
+                }
+                (Kind::ReadNumber(_), None) => {
+                    return Err(format!("cast column {id} has no input").into())
+                }
                 (Kind::TextCompare(compare), _) => {
                     with_lent(&mut self.room, done, batch, |lent| {
                         compare.compute(id, lent, selected, nulls)
@@ -427,20 +579,55 @@ impl Computing {
                 (Kind::Concat(concat), _) => with_lent(&mut self.room, done, batch, |lent| {
                     concat.compute(id, lent, selected, nulls)
                 })?,
-                (Kind::Word { dictionary, .. }, _) => dictionary.scope = batch.dict_scope,
-                (Kind::Float(_), _) => {}
+                (Kind::Word { .. } | Kind::Float(_), _) => {}
             }
         }
-        Ok(())
+        if stage + 1 == self.ends.len() {
+            self.filled = Some(rows);
+        }
+        Ok(Filled {
+            columns: &self.columns[..self.ends[stage]],
+            room: &mut self.room,
+            batch,
+        })
     }
 
-    /// `f` of `batch` with the computed columns [`Self::fill`] last wrote for it after its own.
-    pub(crate) fn with<T>(
-        &mut self,
-        batch: &WcolBatch<'_>,
-        f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
-    ) -> WcolResult<T> {
-        with_lent(&mut self.room, &self.columns, batch, f)
+    /// [`Self::fill_stage`] of the last.
+    pub(crate) fn fill_last<'c, 'b>(
+        &'c mut self,
+        batch: &'c WcolBatch<'b>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<Filled<'c, 'b>> {
+        self.fill_stage(self.ends.len() - 1, batch, selected)
+    }
+
+    /// The columns as they were last filled, for `batch` lent again.
+    pub(crate) fn again<'c, 'b>(
+        &'c mut self,
+        batch: &'c WcolBatch<'b>,
+    ) -> WcolResult<Filled<'c, 'b>> {
+        if self.filled != Some(batch.row_count) {
+            return Err("computed columns not filled for the batch they are lent with".into());
+        }
+        Ok(Filled {
+            columns: &self.columns,
+            room: &mut self.room,
+            batch,
+        })
+    }
+}
+
+/// A batch and the computed columns filled for it.
+pub(crate) struct Filled<'c, 'b> {
+    batch: &'c WcolBatch<'b>,
+    columns: &'c [Column],
+    room: &'c mut Vec<WcolColumn<'static>>,
+}
+
+impl Filled<'_, '_> {
+    /// `f` of the batch with the columns after its own.
+    pub(crate) fn with<T>(self, f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>) -> WcolResult<T> {
+        with_lent(self.room, self.columns, self.batch, f)
     }
 }
 
@@ -482,6 +669,20 @@ fn read_column<'a>(batch: &WcolBatch<'a>, id: u32) -> WcolResult<WcolColumn<'a>>
         .find(|column| column.column() == id)
         .copied()
         .ok_or_else(|| format!("column {id} was not decoded").into())
+}
+
+/// Row `row`'s bytes: none where its span lies outside them, as one the scanner left unset may.
+fn row_text<'a>(
+    offsets: &[u32],
+    lengths: Option<&[u32]>,
+    bytes: &'a [u8],
+    row: usize,
+) -> Option<&'a [u8]> {
+    let start = *offsets.get(row)? as usize;
+    match lengths {
+        Some(lengths) => bytes.get(start..)?.get(..*lengths.get(row)? as usize),
+        None => bytes.get(start..*offsets.get(row + 1)? as usize),
+    }
 }
 
 /// Whether `column`'s rows are text: plain, or ids of a dictionary of it.
@@ -546,6 +747,8 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
         },
         Kind::Case(case) => case.view(id, rows, nulls),
         Kind::Number(number) => number.view(id, rows, nulls),
+        Kind::ReadNumber(read) => read.view(id, rows, nulls),
+        Kind::Strftime(written) => written.view(id, rows, nulls),
         Kind::Fingerprint(prints) => WcolColumn::I64 {
             column: id,
             values: IntValues::I64(&prints.low[..rows]),

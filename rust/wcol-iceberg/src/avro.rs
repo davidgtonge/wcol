@@ -39,7 +39,7 @@ pub(crate) enum Value<'a> {
 }
 
 /// A record's wanted fields by id.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct Record<'a>(Vec<(i32, Value<'a>)>);
 
 impl<'a> Record<'a> {
@@ -47,6 +47,11 @@ impl<'a> Record<'a> {
     pub(crate) fn get(&self, id: i32) -> Option<&Value<'a>> {
         let (_, value) = self.0.iter().find(|(field, _)| *field == id)?;
         Some(value).filter(|value| **value != Value::Null)
+    }
+
+    /// Whether the record has the field `id`, and it is null.
+    pub(crate) fn is_null(&self, id: i32) -> bool {
+        self.0.contains(&(id, Value::Null))
     }
 
     pub(crate) fn long(&self, id: i32) -> Result<Option<i64>, Error> {
@@ -57,14 +62,26 @@ impl<'a> Record<'a> {
         }
     }
 
-    pub(crate) fn string(&self, id: i32) -> Result<Option<&'a str>, Error> {
+    pub(crate) fn boolean(&self, id: i32) -> Result<Option<bool>, Error> {
         match self.get(id) {
             None => Ok(None),
-            Some(Value::Bytes(bytes)) => std::str::from_utf8(bytes)
-                .map(Some)
-                .map_err(|_| Malformed("a manifest string that is not UTF-8")),
+            Some(Value::Boolean(value)) => Ok(Some(*value)),
+            Some(_) => Err(Malformed("a manifest field that is not a boolean")),
+        }
+    }
+
+    /// A string's, or bytes.
+    pub(crate) fn bytes(&self, id: i32) -> Result<Option<&'a [u8]>, Error> {
+        match self.get(id) {
+            None => Ok(None),
+            Some(Value::Bytes(bytes)) => Ok(Some(bytes)),
             Some(_) => Err(Malformed("a manifest field that is not a string")),
         }
+    }
+
+    pub(crate) fn string(&self, id: i32) -> Result<Option<&'a str>, Error> {
+        let text = self.bytes(id)?.map(std::str::from_utf8).transpose();
+        text.map_err(|_| Malformed("a manifest string that is not UTF-8"))
     }
 }
 

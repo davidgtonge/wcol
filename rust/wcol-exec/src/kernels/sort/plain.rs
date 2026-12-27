@@ -5,7 +5,7 @@ use super::{text_end, RowSortKey};
 use crate::program::types::KeyOrder;
 use wcol_aggregate::Fold;
 use wcol_data::error::WcolResult;
-use wcol_data::OwnedWcolBatch;
+use wcol_data::OwnedColumn;
 use wcol_predicate::float_key::float_key;
 
 pub(crate) enum ColData {
@@ -154,6 +154,11 @@ pub(crate) fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> WcolR
     Ok(())
 }
 
+/// Put the rows `order` names in the order of `keys`, those tied on every key as they were.
+pub(crate) fn order_rows(order: &mut [usize], columns: &[PlainCol], keys: &[(usize, RowSortKey)]) {
+    order.sort_by(|&a, &b| cmp_rows(columns, keys, a, b));
+}
+
 pub(crate) fn cmp_rows(
     columns: &[PlainCol],
     keys: &[(usize, RowSortKey)],
@@ -221,54 +226,41 @@ pub(crate) fn cmp_sort_presence(
     }
 }
 
-/// `column`'s rows in `order`, a column of `out`.
-pub(crate) fn push_ordered(
-    out: &mut OwnedWcolBatch,
-    column: &PlainCol,
-    order: &[usize],
-) -> WcolResult<()> {
+/// `column`'s rows in `order`.
+pub(crate) fn ordered(column: &PlainCol, order: &[usize]) -> WcolResult<OwnedColumn> {
     let PlainCol { id, data, nulls } = column.ordered(order)?;
-    match data {
-        ColData::I64(values) => out.push_i64_column(id, values, nulls),
-        ColData::F64(values) => out.push_f64_column(id, values, nulls),
-        ColData::Wide(values) => push_wide_integer_column(out, id, &values, nulls)?,
-        ColData::Bytes { offsets, bytes } => out.push_utf8_column(id, offsets, bytes, nulls),
-    }
-    Ok(())
+    Ok(match data {
+        ColData::I64(values) => OwnedColumn::i64(id, values, nulls),
+        ColData::F64(values) => OwnedColumn::f64(id, values, nulls),
+        ColData::Wide(values) => wide_integers(id, &values, nulls)?,
+        ColData::Bytes { offsets, bytes } => OwnedColumn::utf8(id, offsets, bytes, nulls),
+    })
 }
 
-/// `values` of `column` in `order` as exact decimal text, as [`push_wide_integer_column`]
-/// writes a SUM that outgrew `i64`: one that did in some row, in `order` or not.
-pub(crate) fn push_decimal_text(
-    batch: &mut OwnedWcolBatch,
+/// `values` of `column` in `order` as exact decimal text, as [`wide_integers`] writes a SUM
+/// that outgrew `i64`: one that did in some row, in `order` or not.
+pub(crate) fn ordered_decimals(
     column: &PlainCol,
     values: &[i128],
     order: &[usize],
-) -> WcolResult<()> {
+) -> WcolResult<OwnedColumn> {
     let rows = order.iter().map(|&row| (values[row], column.nulls[row]));
     let (offsets, bytes) = decimal_text(rows)?;
     let nulls = order.iter().map(|&row| column.nulls[row]).collect();
-    batch.push_utf8_column(column.id, offsets, bytes, nulls);
-    Ok(())
+    Ok(OwnedColumn::utf8(column.id, offsets, bytes, nulls))
 }
 
 /// An integer column that may outgrow `i64`: `i64` when every value fits, else exact
 /// decimal text (DuckDB's HUGEINT for a SUM), never a rounded float. A sort over rows reads
 /// such text back as integers where its plan names the column
 /// ([`GatheredRows::gather`](super::GatheredRows::gather)), so ORDER BY stays numeric.
-pub(super) fn push_wide_integer_column(
-    batch: &mut OwnedWcolBatch,
-    column: u32,
-    values: &[i128],
-    valid: Vec<u8>,
-) -> WcolResult<()> {
+fn wide_integers(column: u32, values: &[i128], valid: Vec<u8>) -> WcolResult<OwnedColumn> {
     if values.iter().all(|value| i64::try_from(*value).is_ok()) {
-        batch.push_i64_column(column, values.iter().map(|v| *v as i64).collect(), valid);
-        return Ok(());
+        let values = values.iter().map(|v| *v as i64).collect();
+        return Ok(OwnedColumn::i64(column, values, valid));
     }
     let (offsets, bytes) = decimal_text(values.iter().copied().zip(valid.iter().copied()))?;
-    batch.push_utf8_column(column, offsets, bytes, valid);
-    Ok(())
+    Ok(OwnedColumn::utf8(column, offsets, bytes, valid))
 }
 
 /// Each row's value, where it is present, as decimal text: the rows' offsets and bytes.

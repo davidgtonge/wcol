@@ -31,7 +31,7 @@ pub(crate) struct RowHashes {
 impl RowHashes {
     /// The hashes of keys of columns `keys`, typed by `catalog`, grouped as a GROUP BY of them.
     pub(crate) fn new(keys: &[u32], catalog: &[CatalogColumn]) -> WcolResult<Self> {
-        let schema = schema(keys, &[], catalog).map_err(|why| format!("{why:?}"))?;
+        let schema = schema(keys, &[], catalog)?;
         Ok(Self {
             schema,
             inputs: Inputs {
@@ -47,6 +47,12 @@ impl RowHashes {
             keys: Vec::new(),
             hashes: Vec::new(),
         })
+    }
+
+    /// What hashing `batch_rows` rows holds: [`ROW_HASH_BYTES`] and a key's fixed part each. A
+    /// text key's bytes are its column's.
+    pub(crate) fn bytes_for(&self, batch_rows: usize) -> Option<usize> {
+        batch_rows.checked_mul(ROW_HASH_BYTES + self.schema.min_stored_key_bytes())
     }
 
     /// The hash of each of `rows`' keys in `batch`, in order.
@@ -93,8 +99,7 @@ impl RowHashes {
                 keys: &mut self.keys,
                 hashes: &mut self.hashes,
             },
-        )
-        .map_err(|fault| format!("a row's key of columns {:?}: {fault:?}", self.inputs.keys))?;
+        )?;
         Ok(&self.hashes)
     }
 }

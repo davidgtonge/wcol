@@ -62,7 +62,7 @@ function printed(literal: string): Cell {
   if (literal.startsWith("'")) return literal.slice(1, -1).replaceAll("''", "'");
   if (literal === "NULL") return null;
   if (literal === "true" || literal === "false") return literal === "true" ? 1 : 0;
-  if (literal === "nan") return "NaN";
+  if (literal === "nan" || literal === "-nan") return "NaN";
   if (literal === "inf" || literal === "-inf") return literal.replace("inf", "Infinity");
   const value = Number(literal);
   assert(!Number.isNaN(value), `DuckDB printed ${literal}, which is no literal`);

@@ -249,41 +249,16 @@ impl DictEntries {
     }
 }
 
-/// Which dictionary a column's ids index: its row group (scope), its column, and how many
-/// entries it has. A scan gives each row group's column one dictionary, and a stream's
-/// dictionary only grows by appending, so the count tells a grown one apart and tables
-/// built for its first entries stay right for them.
-pub type DictionaryId = (u32, u32, usize);
-
-/// One installed dictionary for a `(dict_scope, column_id)` pair.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DictionaryValues {
+/// Which dictionary a column's ids index ([`WcolBatch::dictionary_id`]): its batch's scope (a
+/// row group), its column, and how many entries it has. A scan gives each row group's column one
+/// dictionary, and a stream's dictionary only grows by appending, so the count tells a grown one
+/// apart and tables built for its first entries stay right for them. The entries themselves say
+/// none of this: a batch and its columns are where it is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DictionaryId {
     pub scope: u32,
     pub column: u32,
-    pub entries: DictEntries,
-}
-
-impl DictionaryValues {
-    pub fn as_entries(&self) -> Entries<'_> {
-        self.entries.as_entries()
-    }
-
-    pub fn entry_count(&self) -> usize {
-        self.as_entries().len()
-    }
-
-    pub fn id(&self) -> DictionaryId {
-        (self.scope, self.column, self.entry_count())
-    }
-
-    /// The entries at `ids`, in that order, under the same scope and column.
-    pub fn subset(&self, ids: &[u32]) -> WcolResult<Self> {
-        Ok(Self {
-            scope: self.scope,
-            column: self.column,
-            entries: self.as_entries().subset(ids)?,
-        })
-    }
+    pub entries: usize,
 }
 
 /// The dictionary a column's ids index.
@@ -291,20 +266,16 @@ impl DictionaryValues {
 pub enum DictRef<'a> {
     /// Lent until the lender's next step, as the scanner holds it: a row kept past then copies
     /// it. The lender gives a row group's column one dictionary.
-    Lent {
-        scope: u32,
-        column: u32,
-        entries: Entries<'a>,
-    },
+    Lent(Entries<'a>),
     /// Owned, so rows kept from it share it.
-    Shared(&'a DictionaryValues),
+    Shared(&'a DictEntries),
 }
 
 impl<'a> DictRef<'a> {
     pub fn as_entries(self) -> Entries<'a> {
         match self {
-            DictRef::Lent { entries, .. } => entries,
-            DictRef::Shared(dictionary) => dictionary.as_entries(),
+            DictRef::Lent(entries) => entries,
+            DictRef::Shared(entries) => entries.as_entries(),
         }
     }
 
@@ -312,30 +283,11 @@ impl<'a> DictRef<'a> {
         self.as_entries().len()
     }
 
-    pub fn id(self) -> DictionaryId {
-        match self {
-            DictRef::Lent {
-                scope,
-                column,
-                entries,
-            } => (scope, column, entries.len()),
-            DictRef::Shared(dictionary) => dictionary.id(),
-        }
-    }
-
     /// The dictionary, owned: shared when it is, copied when lent.
-    pub fn keep(self) -> DictionaryValues {
+    pub fn keep(self) -> DictEntries {
         match self {
-            DictRef::Lent {
-                scope,
-                column,
-                entries,
-            } => DictionaryValues {
-                scope,
-                column,
-                entries: DictEntries::copy(entries),
-            },
-            DictRef::Shared(dictionary) => dictionary.clone(),
+            DictRef::Lent(entries) => DictEntries::copy(entries),
+            DictRef::Shared(entries) => entries.clone(),
         }
     }
 }
@@ -355,6 +307,13 @@ pub enum WcolColumn<'a> {
         values: FloatValues<'a>,
         nulls: &'a [u8],
     },
+    /// Row `r`, where present, is entry `ids[r]` of `dictionary`: a present row's id is below
+    /// the dictionary's length, and a NULL row's means nothing. Whoever makes one keeps that: a
+    /// Parquet scan checks every id it decodes against the chunk's one dictionary, and fails
+    /// with the file's error before it lends a batch; rows from another worker are checked as
+    /// their frame is decoded ([`crate::RowBatchWcsIngress`]); a column derived from one has an
+    /// entry for each of its input's. So a reader that finds no entry has found a bug, not bad
+    /// input.
     DictId {
         column: u32,
         ids: &'a [u32],
@@ -525,8 +484,20 @@ impl<'a> WcolColumn<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WcolBatch<'a> {
     pub row_count: usize,
+    /// The scope of its columns' dictionaries, all of them ([`DictionaryId`]).
     pub dict_scope: u32,
     pub columns: &'a [WcolColumn<'a>],
+}
+
+impl WcolBatch<'_> {
+    /// Which dictionary `dictionary` is, that of its column `column`.
+    pub fn dictionary_id(&self, column: u32, dictionary: DictRef<'_>) -> DictionaryId {
+        DictionaryId {
+            scope: self.dict_scope,
+            column,
+            entries: dictionary.entry_count(),
+        }
+    }
 }
 
 /// `views` emptied, for views of another lifetime: its room, not its contents, outlives them.
@@ -574,11 +545,7 @@ mod tests {
 
     #[test]
     fn a_dictionary_ids_entry_is_checked_unless_its_row_is_null() {
-        let dictionary = DictionaryValues {
-            scope: 0,
-            column: 0,
-            entries: DictEntries::byte_arrays(&["a", "bc"]),
-        };
+        let dictionary = DictEntries::byte_arrays(&["a", "bc"]);
         let column = WcolColumn::DictId {
             column: 0,
             ids: &[1, 2, 2],

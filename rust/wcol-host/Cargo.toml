@@ -11,7 +11,8 @@ workspace = true
 [dependencies]
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["native"] }
-wcol-plan = { path = "../wcol-plan" }
+# `native` as of `wcol-exec`: the inputs a scan may have are the same to both.
+wcol-plan = { path = "../wcol-plan", features = ["native"] }
 # The process's CPU time and resident peak (`getrusage`), and the machine's memory.
 libc = "0.2"
 # The native binaries' allocator (`alloc_track`), C built by `cc` as libzstd is.

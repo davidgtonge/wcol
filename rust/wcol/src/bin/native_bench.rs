@@ -37,13 +37,15 @@
 //! - **`runs`, each timed with counting off:** its time, the process's CPU time, floors, the
 //!   most the host reserved, growths granted and refused, spilled bytes, the time tasks waited
 //!   on their spill puts and reads, workers' idle time,
-//!   and where the time went: taking the footer and planning, opening the sessions, steps by
-//!   task kind, the host's copies on edges, and the rest (scheduling, reads, spill, sinks).
+//!   and where the time went: taking the footer and planning, opening the sessions, the tasks'
+//!   passes by kind, the host's copies on their edges included, and the rest (scheduling, reads, spill, sinks).
 //!   Each run plans, from the footer the process read and parsed when it started, before any
 //!   run, as DuckDB's executions in one process share their Parquet metadata under
 //!   `parquet_metadata_cache`.
 //!
 //! `scripts/native-bench.ts` checks the answers against DuckDB and times it.
+
+#![warn(clippy::unwrap_used)]
 
 #[path = "native_bench/timing.rs"]
 mod timing;
@@ -55,7 +57,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Out};
+use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Out, Runner};
 use wcol_data::error::ErrorClass;
 use wcol_host::alloc_track;
 use wcol_host::run_native::{Executor, NativeRun, Order, Source, Threads};
@@ -100,6 +102,16 @@ struct Args {
     hints: PlannerHints,
     budget: Option<u64>,
     reread_footer: bool,
+}
+
+impl Args {
+    /// What a query of `sources` runs on.
+    fn runner<'a>(&self, sources: &'a [Source<'a>]) -> Runner<'a> {
+        Runner {
+            memory: self.budget.unwrap_or(u64::MAX),
+            ..Runner::new(sources, self.executor)
+        }
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -278,13 +290,7 @@ fn counted(
     let ((ran, before, after), process) = sampled(|| {
         alloc_track::reset_peak();
         let before = alloc_track::snapshot();
-        let ran = run_job(
-            &[Source::File(file)],
-            &request,
-            &job,
-            args.executor,
-            args.budget,
-        );
+        let ran = run_job(&args.runner(&[Source::File(file)]), &request, &job);
         (ran, before, alloc_track::snapshot())
     });
     let ran = ran.map_err(|why| report("run failed", why.to_string()))?;
@@ -295,11 +301,13 @@ fn counted(
             .collect()
     };
     // Every byte the engine allocates is counted in a reservation: a task's floor and grants,
-    // or the host's own. A job's peak past its graphs' reservations is memory none counted.
+    // or the host's own. A job's peak past its graphs' reservations, and past its answer, which
+    // this program keeps whole, twice over while a buffer of it grows, is memory none counted.
     let peak = after.peak_bytes.saturating_sub(before.live_bytes) as u64;
     let reserved = ran.graphs.iter().map(|graph| graph.run.memory.peak).max();
-    if let Some(reserved) = reserved.filter(|&reserved| peak > reserved) {
-        let why = format!("the engine's peak, {peak} bytes, passed the {reserved} reserved");
+    let answer = 2 * ran.answer_bytes();
+    if let Some(reserved) = reserved.filter(|&reserved| peak > reserved + answer) {
+        let why = format!("the engine's peak, {peak} bytes, passed the {reserved} reserved and {answer} for its answer");
         return Err(report("run failed", why));
     }
     let memory = json!({
@@ -339,13 +347,7 @@ fn timed(
             Err(why) => return (report("plan failed", why.to_string()), None),
         };
         let planned = started.elapsed();
-        let ran = match run_job(
-            &[Source::File(file)],
-            &request,
-            &job,
-            args.executor,
-            args.budget,
-        ) {
+        let ran = match run_job(&args.runner(&[Source::File(file)]), &request, &job) {
             Ok(ran) => ran,
             Err(why) => return (report("run failed", why.to_string()), None),
         };
@@ -493,12 +495,14 @@ impl Paging {
 #[cfg(target_os = "macos")]
 fn paging() -> Option<Paging> {
     // SAFETY: `host_statistics64` writes at most `count` words of the struct it is given, and
-    // zeroes are a valid one. The host port is this task's own; `mach_host_self` is
-    // deprecated in libc for the mach2 crate, which this crate does not use.
+    // zeroes are a valid one. The host port is this task's own.
     let s = unsafe {
         let mut s: libc::vm_statistics64 = std::mem::zeroed();
         let mut count = libc::HOST_VM_INFO64_COUNT;
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated in libc for the mach2 crate, which this crate does not use"
+        )]
         let host = libc::mach_host_self();
         let out = (&mut s as *mut libc::vm_statistics64).cast();
         let read = libc::host_statistics64(host, libc::HOST_VM_INFO64, out, &mut count);

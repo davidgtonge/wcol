@@ -5,10 +5,10 @@
 use super::fold::{cast, condition, is_number, joined, operand};
 use super::fuse::names_key;
 use super::plan::Miss;
-use super::walk::visit_mut;
+use super::walk::{children_mut, visit_mut};
 use super::{
     AggFn, Answer, BinOp, Expr, Ident, JoinKind, JoinReads, OrderItem, PlanError, Query, Reads,
-    SelectItem, Subquery, Window,
+    SelectItem, Subquery,
 };
 use wcol_predicate::CmpOp;
 
@@ -254,7 +254,7 @@ pub(super) fn lower<'a, From>(
         written.push(written_item(item, read));
     }
     let lowered = |expr: &Expr<'a>, aliases| lower_expr(expr, names(aliases));
-    let truth = |expr: &Expr<'a>, aliases| lowered(expr, aliases).map(condition);
+    let truth = |expr: &Expr<'a>, aliases| lowered(expr, aliases).map(condition).map(compared);
     let key = |expr: &Expr<'a>, aliases| match expr {
         Expr::Int(ordinal) => select_ordinal(*ordinal, &select),
         expr => lowered(expr, aliases),
@@ -283,12 +283,42 @@ pub(super) fn lower<'a, From>(
     let where_ = (query.where_.as_ref())
         .map(|expr| truth(expr, Aliases::None))
         .transpose()?;
+    let on = match read {
+        Read::Join { on: Some(on), .. } => Some(truth(on, Aliases::None)?),
+        _ => None,
+    };
+    let (from, alias, where_) = reads(read, query.alias, where_, on)?;
+    let query = Query {
+        distinct: false,
+        select,
+        from,
+        alias,
+        where_,
+        group_by,
+        sets: Vec::new(),
+        having,
+        qualify: None,
+        order_by,
+        offset: query.offset,
+        limit: query.limit,
+    };
+    Ok((query, written))
+}
+
+/// What a query of `read` named `alias` reads, under what name, and its WHERE: `where_` and the
+/// filters of the queries merged into it, but for those that a join asks in its ON, with `on`.
+fn reads<'a>(
+    read: &Read<'_, 'a>,
+    alias: Option<Ident<'a>>,
+    where_: Option<Expr<'a>>,
+    on: Option<Expr<'a>>,
+) -> Result<(Reads<'a>, Option<Ident<'a>>, Option<Expr<'a>>), PlanError> {
     let and = |inner: Option<Expr<'a>>, outer: Option<Expr<'a>>| match (inner, outer) {
         (Some(inner), Some(outer)) => Some(Expr::And(Box::new(inner), Box::new(outer))),
         (inner, outer) => inner.or(outer),
     };
-    let (from, alias, where_) = match read {
-        Read::Table { table, .. } => (Reads::Table(*table), query.alias, where_),
+    Ok(match read {
+        Read::Table { table, .. } => (Reads::Table(*table), alias, where_),
         Read::Nested { nested, .. } => {
             let inner = &nested.query;
             (
@@ -300,8 +330,7 @@ pub(super) fn lower<'a, From>(
         // A merged side's filter is its own, and its table the join's: the left side's joins
         // the WHERE, the right side's the ON, which a join that keeps unmatched rows applies
         // before it pairs them.
-        Read::Join { sides, kind, on } => {
-            let on = on.map(|on| truth(on, Aliases::None)).transpose()?;
+        Read::Join { sides, kind, .. } => {
             let mut filters = [where_, on];
             let mut tables = [(Ident(""), Ident("")); 2];
             for (at, ((name, read), table)) in sides.iter().zip(&mut tables).enumerate() {
@@ -326,22 +355,7 @@ pub(super) fn lower<'a, From>(
             };
             (Reads::Join(Box::new(join)), None, where_)
         }
-    };
-    let query = Query {
-        distinct: false,
-        select,
-        from,
-        alias,
-        where_,
-        group_by,
-        sets: Vec::new(),
-        having,
-        qualify: None,
-        order_by,
-        offset: query.offset,
-        limit: query.limit,
-    };
-    Ok((query, written))
+    })
 }
 
 /// `item` as written, which names its result column: a nested query's column is named as
@@ -460,7 +474,14 @@ pub fn one_value<T>(values: &[T]) -> Result<Option<&T>, PlanError> {
 fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, PlanError> {
     let lower = |expr: &Expr<'a>| lower_expr(expr, names);
     let boxed = |expr: &Expr<'a>| lower(expr).map(Box::new);
-    let all = |exprs: &[Expr<'a>]| exprs.iter().map(lower).collect::<Result<Vec<_>, _>>();
+    // What is computed of its parts, whatever they are.
+    let of_parts = || -> Result<_, PlanError> {
+        let mut lowered = expr.clone();
+        for part in children_mut(&mut lowered) {
+            *part = lower(part)?;
+        }
+        Ok(lowered)
+    };
     Ok(match expr {
         Expr::Ident(name) => names.resolve(None, *name)?,
         Expr::Qualified { table, column } => names.resolve(Some(*table), *column)?,
@@ -470,6 +491,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         | Expr::Number(_)
         | Expr::Str(_)
         | Expr::Null
+        | Expr::Resolved { .. }
         | Expr::ColumnOr { .. } => expr.clone(),
         Expr::StarOf(_) => return Err(PlanError::Unsupported("a t.* but as a SELECT item")),
         // A subquery not yet answered stays, for the planner to refuse.
@@ -496,11 +518,9 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             func: AggFn::Count,
             distinct: false,
             arg,
-        } if matches!(**arg, Expr::Int(_) | Expr::Number(_) | Expr::Str(_)) => Expr::Agg {
-            func: AggFn::Count,
-            distinct: false,
-            arg: Box::new(Expr::Star),
-        },
+        } if matches!(**arg, Expr::Int(_) | Expr::Number(_) | Expr::Str(_)) => {
+            Expr::aggregate(AggFn::Count, Expr::Star)
+        }
         Expr::Agg {
             func,
             distinct,
@@ -518,48 +538,10 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             }
         }
         Expr::And(..) | Expr::Or(..) | Expr::Binary { .. } => lower(expr)?,
-        Expr::NotDistinct { left, right } => Expr::NotDistinct {
-            left: boxed(left)?,
-            right: boxed(right)?,
-        },
-        Expr::Compare { op, left, right } => Expr::Compare {
-            op: *op,
-            left: Box::new(operand(lower(left)?)),
-            right: Box::new(operand(lower(right)?)),
-        },
-        Expr::Like {
-            left,
-            pattern,
-            negated,
-        } => Expr::Like {
-            left: boxed(left)?,
-            pattern: boxed(pattern)?,
-            negated: *negated,
-        },
-        Expr::IsNull { left, negated } => Expr::IsNull {
-            left: boxed(left)?,
-            negated: *negated,
-        },
-        Expr::Between {
-            left,
-            low,
-            high,
-            negated,
-        } => between(lower(left)?, lower(low)?, lower(high)?, *negated),
+        Expr::Compare { op, left, right } => {
+            Expr::compare(*op, operand(lower(left)?), operand(lower(right)?))
+        }
         Expr::Not(negated) => negate(lower(negated)?),
-        Expr::Call { name, args } => Expr::Call {
-            name: *name,
-            args: all(args)?,
-        },
-        Expr::In {
-            left,
-            values,
-            negated,
-        } => Expr::In {
-            left: boxed(left)?,
-            values: all(values)?,
-            negated: *negated,
-        },
         Expr::Case {
             branches,
             otherwise,
@@ -569,37 +551,52 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
                 .collect::<Result<_, PlanError>>()?,
             otherwise: otherwise.as_deref().map(boxed).transpose()?,
         },
-        Expr::Window(window) => Expr::Window(Box::new(Window {
-            function: lower(&window.function)?,
-            partition: all(&window.partition)?,
-            order: (window.order.iter())
-                .map(|item| {
-                    Ok(OrderItem {
-                        expr: lower(&item.expr)?,
-                        desc: item.desc,
-                        nulls_first: item.nulls_first,
-                    })
-                })
-                .collect::<Result<_, PlanError>>()?,
-            frame: window.frame,
-            at_most: window.at_most,
-            // What a column of that name is, if what the query reads may have one.
-            alias: match window.alias {
-                Some(Expr::Ident(name)) => names.column(None, name, None).ok(),
-                _ => None,
-            },
-        })),
+        Expr::Window(_) => {
+            let mut lowered = of_parts()?;
+            if let Expr::Window(window) = &mut lowered {
+                // What a column of that name is, if what the query reads may have one.
+                window.alias = match window.alias {
+                    Some(Expr::Ident(name)) => names.column(None, name, None).ok(),
+                    _ => None,
+                };
+            }
+            lowered
+        }
+        Expr::NotDistinct { .. }
+        | Expr::Like { .. }
+        | Expr::IsNull { .. }
+        | Expr::Between { .. }
+        | Expr::Call { .. }
+        | Expr::In { .. } => of_parts()?,
         Expr::Cast { expr, to } => cast(lower(expr)?, *to),
     })
 }
 
+/// `condition`, each BETWEEN that is a term of it as its two comparisons, which a join may test
+/// on either side. One in a value stays whole: its value copied for each comparison would double
+/// at each level of nesting, so the planner resolves it once.
+fn compared(condition: Expr<'_>) -> Expr<'_> {
+    match condition {
+        Expr::And(left, right) => Expr::And(Box::new(compared(*left)), Box::new(compared(*right))),
+        Expr::Or(left, right) => Expr::Or(Box::new(compared(*left)), Box::new(compared(*right))),
+        Expr::Between {
+            left,
+            low,
+            high,
+            negated,
+        } => between(*left, *low, *high, negated),
+        other => other,
+    }
+}
+
 /// `left BETWEEN low AND high`, its two bounds, negated by [`negate`] for `NOT BETWEEN`.
-fn between<'a>(left: Expr<'a>, low: Expr<'a>, high: Expr<'a>, negated: bool) -> Expr<'a> {
-    let bound = |op, right| Expr::Compare {
-        op,
-        left: Box::new(left.clone()),
-        right: Box::new(right),
-    };
+pub(super) fn between<'a>(
+    left: Expr<'a>,
+    low: Expr<'a>,
+    high: Expr<'a>,
+    negated: bool,
+) -> Expr<'a> {
+    let bound = |op, right| Expr::compare(op, left.clone(), right);
     let between = Expr::And(
         Box::new(bound(CmpOp::GtEq, low)),
         Box::new(bound(CmpOp::LtEq, high)),
@@ -643,6 +640,17 @@ fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
         },
         Expr::IsNull { left, negated } => Expr::IsNull {
             left,
+            negated: !negated,
+        },
+        Expr::Between {
+            left,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            left,
+            low,
+            high,
             negated: !negated,
         },
         Expr::And(left, right) => Expr::Or(not(left), not(right)),

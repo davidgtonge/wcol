@@ -3,8 +3,8 @@
 use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
 
+use crate::crc32::crc32;
 use crate::room::Room;
-use crate::vector::crc32;
 use crate::Error::{self, Malformed};
 
 /// What inflating gave: so many bytes at the start of `out`, from so many of those deflated.

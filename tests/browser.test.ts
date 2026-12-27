@@ -16,7 +16,7 @@ import { movedSink, runThread, type ThreadMethods } from "../src/browser/thread.
 import { canRunThreads, type OpenThread } from "../src/browser/threads.ts";
 import { classOf, isSecondary, WcolError } from "../src/runtime/error-class.ts";
 import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
-import { querySpill } from "../src/browser/spill.ts";
+import { hasPrivateStorage, openSpillFile, querySpill } from "../src/browser/spill.ts";
 import { blobSource, footerCache, urlSource } from "../src/browser/source.ts";
 import type { QuerySource } from "../src/runtime/coordinator/job-flow.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
@@ -115,7 +115,7 @@ test("a thread lets go of a graph that has run, and its failures keep their clas
   port1.start();
   port2.start();
   try {
-    await thread("begin", { module: await coordinatorModule(), rowMemoryBytes: MIB });
+    await thread("begin", { module: await coordinatorModule(), memory: { rowMemoryBytes: MIB, budgetShare: 1 } });
     const noTask = (error: unknown) => error instanceof Error && error.message === "the thread has no task 7" && classOf(error) === "bug";
     await assert.rejects(thread("seal", 7), noTask);
     await thread("release", undefined);
@@ -140,7 +140,7 @@ test("an edge its sender's thread cut fails its task with a failure that only fo
   for (const port of [port1, port2, between.port2]) port.start();
   try {
     await thread("connect", { ports: [null, between.port1] }, [between.port1]);
-    await thread("begin", { module: await coordinatorModule(), rowMemoryBytes: MIB });
+    await thread("begin", { module: await coordinatorModule(), memory: { rowMemoryBytes: MIB, budgetShare: 1 } });
     const { id: taskId, slot, kind, program } = planned.root;
     await thread("prepare", { task: { taskId, slot, kind, program }, inputs: 2, output: { kind: "sink" } });
     // As a scan here whose write met a pipe its consumer had closed: `createScanEdges` then cuts
@@ -167,7 +167,7 @@ test("a task's output its thread cut reaches the finalizer as a failure that onl
   const planned = await planTasks(t, { columns: "i::BIGINT AS k", scans: 2, scanRows: 2048, sql: "SELECT k FROM t" });
   const threads = await startNodeThreads(1);
   try {
-    const { remote } = await threads.graph({ read: async () => ({ bytes: new Uint8Array(), fresh: true }), nextUnit: () => null, memory: () => undefined }, MIB);
+    const { remote } = await threads.graph({ read: async () => ({ bytes: new Uint8Array(), fresh: true }), nextUnit: () => null, memory: () => undefined }, { rowMemoryBytes: MIB, budgetShare: 1 });
     const { id: taskId, slot, kind, program } = planned.root;
     let body: ReadableStream<Uint8Array> | undefined;
     const task = await remote.prepareTask({ taskId, slot, kind, program }, 2, { kind: "stream", attach: (stream) => (body = stream) });
@@ -238,6 +238,7 @@ test("threads give the answers one gives", async () => {
     "SELECT COUNT(*) FROM hits",
     "SELECT SUM(ResolutionWidth), MIN(URL) FROM hits WHERE AdvEngineID <> 0",
     "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 10",
+    "SELECT RegionID, COUNT(*) AS c, SUM(Age), COUNT(DISTINCT UserID), COUNT(DISTINCT URL) FROM hits GROUP BY RegionID ORDER BY c DESC, RegionID LIMIT 10",
     "SELECT URL, COUNT(*) AS c FROM hits WHERE RegionID = -1 GROUP BY URL",
     "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime, WatchID LIMIT 10",
     "SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID",
@@ -247,6 +248,18 @@ test("threads give the answers one gives", async () => {
     const one = await query(sql, source);
     for (const threads of [2, 3]) assert.equal((await queryOnThreads(threads, sql, source)).text, one.text, `${threads} threads: ${sql}`);
   }
+});
+
+test("an INTERVAL moves dates, and STRFTIME writes them, as DuckDB does", async () => {
+  const source = blobSource(await openAsBlob(path.join(ROOT, "tests/fixtures/features/days.parquet")));
+  const { text } = await query("SELECT EventDate + INTERVAL '1 month 2 hours' AS due, STRFTIME(EventDate, '%a %d %b %Y') AS day FROM hits WHERE UserID = -9181512033394222426", source);
+  assert.deepEqual((JSON.parse(text) as { rows: unknown[][] }).rows, [["2013-07-20 02:00:00", "Thu 20 Jun 2013"]]);
+});
+
+test("SQRT, LN, POWER, SPLIT_PART and TRY_CAST give what DuckDB gives", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const { text } = await query("SELECT ROUND(SUM(SQRT(ResolutionWidth)), 3), ROUND(MAX(LN(ResolutionWidth + 1)), 6), SUM(POWER(Age, 2)), MAX(SPLIT_PART(URL, '/', 3)), COUNT(TRY_CAST(UserID / 1000000000 AS INTEGER)) FROM hits", source);
+  assert.deepEqual((JSON.parse(text) as { rows: unknown[][] }).rows, [[19861769.534, 8.796036, 619117113, "wildberries.ru", 264550]]);
 });
 
 test("threads read a file themselves, and count what they read", async () => {
@@ -369,6 +382,31 @@ test("a query whose groups outgrow their memory spills them, and answers as one 
   }
 });
 
+test("distinct counts of several columns share the memory of one", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT URL, COUNT(DISTINCT WatchID) AS w, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY URL ORDER BY w DESC, URL LIMIT 10";
+  const [tight, roomy] = [await query(sql, source, 128 * MIB), await query(sql, source)];
+  assert.equal(tight.text, roomy.text);
+  assert.ok(tight.stats.peakMemoryBytes <= 128 * MIB, `held ${tight.stats.peakMemoryBytes} bytes`);
+});
+
+test("a join beside a distinct count keeps the memory its rows have alone", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT p.RegionID, COUNT(*) AS n, COUNT(DISTINCT q.UserID) AS u FROM hits p JOIN hits q ON p.WatchID = q.WatchID GROUP BY p.RegionID ORDER BY n DESC, u DESC, p.RegionID LIMIT 10";
+  const { stats } = await queryOnThreads(4, sql, source, 512 * MIB);
+  assert.equal(stats.spilledBytes, 0);
+});
+
+test("distinct counts that fit in the budget run where nothing can be spilled, though one group has most of them", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT SearchPhrase, COUNT(DISTINCT WatchID) AS w, COUNT(DISTINCT URL), COUNT(DISTINCT Title) FROM hits GROUP BY SearchPhrase ORDER BY w DESC, SearchPhrase LIMIT 10";
+  const request = { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
+  const threads = { count: 4, start: () => startNodeThreads(4) };
+  const { text, stats } = await runBrowserQuery({ ...HOST, request, source, threads, openSpill: null });
+  assert.equal(text, (await query(sql, source)).text);
+  assert.equal(stats.spilledBytes, 0);
+});
+
 test("a join whose rows outgrow their memory spills them, and answers as one that has room", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
   const sql = "SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID";
@@ -393,14 +431,52 @@ test("a query that outgrows its budget for all it spills is stopped, and its spi
   assert.equal(open, 0);
 });
 
-test("a query that cannot open a spill file fails with why", async () => {
+test("a query that cannot open a spill file fails with why, of groups and of a join's rows", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
-  const request = { sql: "SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL ORDER BY c DESC LIMIT 1", table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
-  const openSpill = async () => {
-    throw new Error("no private storage");
+  const broken = async () => {
+    throw new Error("the disk is full");
   };
-  const run = runBrowserQuery({ ...HOST, limits: { memoryBytes: 64 * MIB }, request, source, openSpill });
-  await assert.rejects(run, /no private storage/);
+  const cases: [sql: string, memoryBytes: number][] = [
+    ["SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL ORDER BY c DESC LIMIT 1", 64 * MIB],
+    ["SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID", 224 * MIB],
+  ];
+  for (const [sql, memoryBytes] of cases) {
+    const request = { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
+    const run = (openSpill: (() => Promise<never>) | null) => runBrowserQuery({ ...HOST, limits: { memoryBytes }, request, source, openSpill });
+    await assert.rejects(run(broken), /the disk is full/, sql);
+    await assert.rejects(run(null), (error) => /needs more than its memory, and this page has no private storage/.test(String(error)) && classOf(error) === "refused", sql);
+  }
+});
+
+test("private storage is what a spill file opens in", async (t) => {
+  const files = new Set<string>();
+  const directory = (createSyncAccessHandle: () => Promise<object>) => ({
+    getDirectoryHandle: async () => directory(createSyncAccessHandle),
+    getFileHandle: async (name: string) => {
+      files.add(name);
+      return { createSyncAccessHandle };
+    },
+    removeEntry: async (name: string) => void files.delete(name),
+  });
+  const refuses = async () => {
+    throw new Error("no access handle here");
+  };
+  const pages: [what: string, storage: object, has: boolean][] = [
+    ["no storage", {}, false],
+    ["a directory refused", { getDirectory: refuses }, false],
+    ["a directory whose files do not open", { getDirectory: async () => directory(refuses) }, false],
+    ["one whose files open", { getDirectory: async () => directory(async () => ({ close() {} })) }, true],
+  ];
+  const own = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => own && Object.defineProperty(globalThis, "navigator", own));
+  for (const [what, storage, has] of pages) {
+    const locks = { request: async (_name: string, held: () => Promise<unknown>) => held() };
+    Object.defineProperty(globalThis, "navigator", { value: { storage, locks }, configurable: true });
+    assert.equal(await hasPrivateStorage(), has, what);
+    assert.equal(files.size, 0, `${what} is left a file`);
+    // A thread opens its own, and is told why it cannot.
+    if (!has) await assert.rejects(openSpillFile(), (error) => /no private storage/.test(String(error)) && classOf(error) === "refused", what);
+  }
 });
 
 test("a spill run is read back across the parts it was written in, beside another's", async () => {
@@ -515,6 +591,97 @@ test("a warm query of a URL reads no footer, until its file changes", async () =
     await served.close();
     fs.rmSync(dir, { recursive: true });
   }
+});
+
+/** One file served in ranges, with only the headers given: a browser hides those that are not exposed. */
+function replaceable(first: { text: string; headers?: Record<string, string>; sized?: boolean }) {
+  let file = first;
+  const server = http.createServer((request, response) => {
+    const bytes = Buffer.from(file.text);
+    const [, start, end] = (/bytes=(\d+)-(\d*)/.exec(request.headers.range ?? "") ?? []).map(Number);
+    if (start === undefined || start >= bytes.byteLength) {
+      response.writeHead(416).end();
+      return;
+    }
+    if (request.method === "HEAD") {
+      response.writeHead(206, { ...file.headers, "Content-Length": String(bytes.byteLength) }).end();
+      return;
+    }
+    const range = file.sized === false ? undefined : { "Content-Range": `bytes ${start}-${end}/${bytes.byteLength}` };
+    response.writeHead(206, { ...file.headers, ...range }).end(bytes.subarray(start, (end ?? start) + 1));
+  });
+  return { server, replace: (next: typeof first) => void (file = next) };
+}
+
+test("a read of a file replaced since it was opened fails, by what its server exposes", async () => {
+  const etag = (tag: string) => ({ headers: { ETag: tag } });
+  const [noon, later] = ["Sun, 27 Dec 2026 12:00:00 GMT", "Sun, 27 Dec 2026 12:00:01 GMT"];
+  const modified = (at: string, tag?: string) => ({ headers: { "Last-Modified": at, ...(tag && { ETag: tag }) } });
+  const old = "the old file";
+  type File = Parameters<typeof replaceable>[0];
+  const cases: { what: string; opened: File; now: File; changed: boolean }[] = [
+    { what: "another ETag, of the same size", opened: { text: old, ...etag('"1"') }, now: { text: "the new file", ...etag('"2"') }, changed: true },
+    { what: "another ETag, and no size", opened: { text: old, sized: false, ...etag('"1"') }, now: { text: "the new file", sized: false, ...etag('"2"') }, changed: true },
+    { what: "a weak ETag, as a file just written may have", opened: { text: old, ...etag('"1"') }, now: { text: "the new file", ...etag('W/"1"') }, changed: true },
+    { what: "another size, and no ETag", opened: { text: old }, now: { text: "the new, longer file" }, changed: true },
+    { what: "a shorter file, and neither", opened: { text: old, sized: false }, now: { text: "new", sized: false }, changed: true },
+    { what: "another Last-Modified, of the same size, and no ETag", opened: { text: old, ...modified(noon) }, now: { text: "the new file", ...modified(later) }, changed: true },
+    { what: "another Last-Modified, and a weak ETag", opened: { text: old, ...modified(noon, 'W/"1"') }, now: { text: "the new file", ...modified(later, 'W/"1"') }, changed: true },
+    { what: "a Last-Modified no longer sent", opened: { text: old, ...modified(noon) }, now: { text: "the new file" }, changed: true },
+    { what: "one Last-Modified, and an ETag no longer weak", opened: { text: old, ...modified(noon, 'W/"1"') }, now: { text: old, ...modified(noon, '"1"') }, changed: false },
+    { what: "another Last-Modified under one strong ETag, as another machine may send", opened: { text: old, ...modified(noon, '"1"') }, now: { text: old, ...modified(later, '"1"') }, changed: false },
+    { what: "the same file", opened: { text: old, ...etag('"1"') }, now: { text: old, ...etag('"1"') }, changed: false },
+    { what: "a weak ETag throughout, which says nothing", opened: { text: old, ...etag('W/"1"') }, now: { text: old, ...etag('W/"2"') }, changed: false },
+  ];
+  for (const { what, opened, now, changed } of cases) {
+    const { server, replace } = replaceable(opened);
+    const served = await listening(server);
+    try {
+      const source = await urlSource(`${served.url}/t.parquet`);
+      assert.equal(String.fromCharCode(...(await source.read(4, 3))), "old", what);
+      replace(now);
+      const read = source.read(4, 3);
+      if (changed) await assert.rejects(read, (error) => /changed while the query read it/.test(String(error)) && classOf(error) === "retryable", what);
+      else assert.equal(String.fromCharCode(...(await read)), "old", what);
+    } finally {
+      await served.close();
+    }
+  }
+});
+
+test("a query whose URL's file is replaced before it reads the columns fails, and asked again reads the new one", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-replaced-"));
+  const file = path.join(dir, "t.parquet");
+  fs.copyFileSync(path.join(ROOT, "tests/fixtures/duckdb_nulls.parquet"), file);
+  const served = await listening(rangeServer([{ prefix: "/", dir }]));
+  const url = `${served.url}/t.parquet`;
+  const sql = "SELECT COUNT(DISTINCT d) FROM hits";
+  // Asked between the footer and the first column.
+  const replace = async () => {
+    const later = new Date(fs.statSync(file).mtimeMs + 1000);
+    fs.utimesSync(file, later, later);
+    return true;
+  };
+  try {
+    await assert.rejects(queryUrl(sql, await urlSource(url), replace), (error) => /changed while the query read it/.test(String(error)) && classOf(error) === "retryable");
+    assert.equal(JSON.parse((await queryUrl(sql, await urlSource(url), async () => true)).text).rows.length, 1);
+  } finally {
+    await served.close();
+    fs.rmSync(dir, { recursive: true });
+  }
+});
+
+test("only a strong ETag names a version that a footer is kept by", async () => {
+  const named = async (headers: Record<string, string>) => {
+    const served = await listening(replaceable({ text: "a file", headers }).server);
+    try {
+      return (await urlSource(`${served.url}/t.parquet`)).version !== undefined;
+    } finally {
+      await served.close();
+    }
+  };
+  const modified = { "Last-Modified": "Sun, 27 Dec 2026 12:00:00 GMT" };
+  assert.deepEqual([await named({ ...modified, ETag: '"1"' }), await named({ ...modified, ETag: 'W/"1"' }), await named(modified), await named({})], [true, false, false, false]);
 });
 
 // Node's fetch has no HTTP cache to wait on, so this checks what a browser is asked for.

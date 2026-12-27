@@ -1,6 +1,6 @@
 use super::update::widest;
 use super::*;
-use crate::agg::{self, merge_row, row_words, AggError, Input, IntRows, State};
+use crate::agg::{self, merge_row, row_words, AggError, Input, IntRows, State, TextRows};
 use crate::arena::Arena;
 use crate::testutil::{runs_of, write_at, Rng, NO_GROUP};
 
@@ -229,7 +229,7 @@ fn a_merge_stops_where_a_column_must_widen_and_resumes_there_once() {
                     let case = format!("seed {seed}, stopped at {}", from + k);
                     let prefix = oracle(groups, &rows[..from + k]);
                     assert_eq!(rows_of(&c, groups), prefix, "{case}");
-                    assert!(c.widened_bytes(w).unwrap() > c.group_bytes(), "{case}");
+                    assert!(c.widened_bytes(w) > c.group_bytes(), "{case}");
                     c.widen(w, groups).unwrap();
                     (from, widened) = (from + k, widened + 1);
                 }
@@ -411,6 +411,32 @@ fn aggregates_sharing_a_count_that_count_otherwise_are_unproven() {
     assert_eq!(
         c.update(groups.runs(), &inputs(&[0, 1, 1])),
         Err(AggError::Unproven)
+    );
+}
+
+/// A held state whose column is not one of words fails the update and the merge: passed over, its
+/// rows would be lost from the answer.
+#[test]
+fn a_held_state_in_a_column_of_another_kind_is_a_mismatch() {
+    let layout = Layout::new(&[Agg::MinText], &[false]);
+    let mut c = Columns::new(&layout, 1, Widths::Widest).unwrap();
+    c.extend(1);
+    c.stores[0] = Store::Values(Values::new(Op::Count, 8, 1).unwrap());
+    let mut arena = Arena::new(64).unwrap();
+    let text = Input::Text {
+        values: TextRows {
+            starts: &[0],
+            lengths: Some(&[1]),
+            bytes: b"a",
+        },
+        present: &[1],
+    };
+    let mismatch = Err(AggError::Mismatch);
+    let updated = c.update_held(&mut arena, runs_of(&[0]).runs(), &[(text, 0)]);
+    assert_eq!(updated, mismatch);
+    assert_eq!(
+        c.merge(&[0], 0, &[0, 0], &mut arena, &[]).map(drop),
+        mismatch.map(drop)
     );
 }
 

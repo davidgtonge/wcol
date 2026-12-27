@@ -3,34 +3,26 @@
 //! arena and dictionary budgets. Columns decoded together by the batch rule, through the
 //! scanner, are in `sim.rs`.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod oracle;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod rows;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod support;
 
 use oracle::first_difference;
 use support::{Rng, Value};
-use wcol_data::{DictRef, Entries, WcolColumn};
+use wcol_data::{DictRef, WcolColumn};
 use wcol_parquet::arena::Arena;
 use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::column::{
-    ChunkReader, Context, Dictionaries, Fill, IdRoom, Load, Output, Place, Problem,
+    ChunkReader, Dictionaries, Fill, Filling, IdRoom, Load, Loading, Output, Place, Problem,
 };
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::Chunk;
 use wcol_parquet::page::ColumnType;
+use wcol_parquet::selection::Selection;
 use wcol_parquet::{ColumnPlan, Counters, SourceNs};
-
-/// A column's dictionary, lent as the scanner lends it.
-fn lent(entries: Option<Entries<'_>>) -> Option<DictRef<'_>> {
-    entries.map(|entries| DictRef::Lent {
-        scope: 0,
-        column: 0,
-        entries,
-    })
-}
 
 /// The most rows a read takes.
 const MOST: usize = 256;
@@ -51,6 +43,65 @@ const FEED: Feed = Feed {
     piece: usize::MAX,
     strings: 1 << 16,
 };
+
+/// A scan's memory, for a chunk decoded alone and not filtered.
+struct Scan<'a> {
+    arena: &'a mut Arena,
+    dictionaries: &'a mut Dictionaries,
+    decompressor: Decompressor,
+    header: Vec<u8>,
+    strings: Vec<u8>,
+    selection: Selection,
+    plan: ColumnPlan,
+    counters: Counters,
+    source_ns: SourceNs,
+}
+
+impl<'a> Scan<'a> {
+    fn new(
+        arena: &'a mut Arena,
+        dictionaries: &'a mut Dictionaries,
+        column: ColumnType,
+        feed: Feed,
+    ) -> Self {
+        Self {
+            arena,
+            dictionaries,
+            decompressor: Decompressor::new([column.codec]).unwrap(),
+            header: vec![0; feed.header],
+            strings: vec![0; feed.strings],
+            // More rows than any batch here has.
+            selection: Selection::all(512),
+            plan: ColumnPlan::keep(),
+            counters: Counters::default(),
+            source_ns: SourceNs::default(),
+        }
+    }
+
+    fn loading(&mut self) -> Loading<'_> {
+        Loading {
+            arena: self.arena,
+            dictionaries: self.dictionaries,
+            decompressor: &mut self.decompressor,
+            header: &mut self.header,
+            plan: &self.plan,
+            counters: &mut self.counters,
+            source_ns: &mut self.source_ns,
+        }
+    }
+
+    fn filling(&mut self) -> Filling<'_> {
+        Filling {
+            arena: self.arena,
+            dictionaries: self.dictionaries,
+            strings: &mut self.strings,
+            selection: &mut self.selection,
+            plan: &self.plan,
+            counters: &mut self.counters,
+            source_ns: &mut self.source_ns,
+        }
+    }
+}
 
 /// A byte-array chunk of 500 rows, with a dictionary and several dictionary-encoded pages or
 /// without one, in a file of its own.
@@ -210,19 +261,7 @@ fn read_chunk(
     dictionaries: &mut Dictionaries,
     feed: Feed,
 ) -> Result<Vec<u64>, Problem> {
-    let mut decompressor = Decompressor::new([column.codec]).unwrap();
-    let (mut header, mut strings) = (vec![0; feed.header], vec![0; feed.strings]);
-    let mut cx = Context {
-        arena,
-        dictionaries,
-        decompressor: &mut decompressor,
-        header: &mut header,
-        strings: &mut strings,
-        plan: &ColumnPlan::keep(),
-        selection: None,
-        counters: &mut Counters::default(),
-        source_ns: &mut SourceNs::default(),
-    };
+    let mut scan = Scan::new(arena, dictionaries, column, feed);
     let mut reader = ChunkReader::new(
         Place {
             index: 0,
@@ -237,10 +276,10 @@ fn read_chunk(
     let mut asks = Vec::new();
     let (mut input, mut input_at): (&[u8], u64) = (&[], 0);
     while reader.rows_left() > 0 {
-        let fill = reader.fill(MOST, &mut out, &mut cx);
+        let fill = reader.fill(MOST, &mut out, &mut scan.filling());
         if fill.map_err(|e| e.problem)? == Fill::NeedPage {
             while let Load::Need { at } = reader
-                .load(input, input_at, &mut cx)
+                .load(input, input_at, &mut scan.loading())
                 .map_err(|e| e.problem)?
             {
                 let from = at as usize;
@@ -251,7 +290,7 @@ fn read_chunk(
                 asks.push(at);
             }
         }
-        out.keep_from(out.rows(), cx.strings);
+        out.keep_from(out.rows(), &mut scan.strings);
     }
     Ok(asks)
 }
@@ -355,19 +394,7 @@ fn a_read_page_gives_its_room_back_at_once() {
     };
     let mut arena = Arena::new(800, 2).unwrap();
     let mut dictionaries = Dictionaries::new(0).unwrap();
-    let mut decompressor = Decompressor::default();
-    let (mut header, mut strings) = (vec![0; HEADER_BYTES], Vec::new());
-    let mut cx = Context {
-        arena: &mut arena,
-        dictionaries: &mut dictionaries,
-        decompressor: &mut decompressor,
-        header: &mut header,
-        strings: &mut strings,
-        plan: &ColumnPlan::keep(),
-        selection: None,
-        counters: &mut Counters::default(),
-        source_ns: &mut SourceNs::default(),
-    };
+    let mut scan = Scan::new(&mut arena, &mut dictionaries, column, FEED);
     for (slot, start) in [(0, 4), (1, 4 + page.len() as u64)] {
         let mut reader = ChunkReader::new(
             Place {
@@ -380,8 +407,11 @@ fn a_read_page_gives_its_room_back_at_once() {
             100,
         );
         let mut out = Output::new(column.physical, 100, IdRoom::Rows).unwrap();
-        assert_eq!(reader.load(&file, 0, &mut cx), Ok(Load::Ready));
-        assert_eq!(reader.fill(100, &mut out, &mut cx), Ok(Fill::Reached));
+        assert_eq!(reader.load(&file, 0, &mut scan.loading()), Ok(Load::Ready));
+        assert_eq!(
+            reader.fill(100, &mut out, &mut scan.filling()),
+            Ok(Fill::Reached)
+        );
         assert_eq!(out.rows(), 100);
     }
 }
@@ -491,19 +521,7 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
         };
         let mut arena = Arena::new(chunk.largest.max(chunk.dictionary_size), 1).unwrap();
         let mut dictionaries = Dictionaries::new(chunk.dictionary_room).unwrap();
-        let mut decompressor = Decompressor::default();
-        let mut header = vec![0; HEADER_BYTES];
-        let mut cx = Context {
-            arena: &mut arena,
-            dictionaries: &mut dictionaries,
-            decompressor: &mut decompressor,
-            header: &mut header,
-            strings: &mut [],
-            plan: &ColumnPlan::keep(),
-            selection: None,
-            counters: &mut Counters::default(),
-            source_ns: &mut SourceNs::default(),
-        };
+        let mut scan = Scan::new(&mut arena, &mut dictionaries, column, FEED);
         let mut reader = ChunkReader::new(
             Place {
                 index: 0,
@@ -518,8 +536,8 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
         let mut got = rows::empty(column.physical);
         while reader.rows_left() > 0 {
             let left = reader.rows_left() as usize;
-            while reader.fill(batch, &mut out, &mut cx) == Ok(Fill::NeedPage) {
-                assert_eq!(reader.load(&file, 0, &mut cx), Ok(Load::Ready));
+            while reader.fill(batch, &mut out, &mut scan.filling()) == Ok(Fill::NeedPage) {
+                assert_eq!(reader.load(&file, 0, &mut scan.loading()), Ok(Load::Ready));
             }
             assert_eq!(out.rows(), batch.min(left));
             let view = out.view(
@@ -527,7 +545,7 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
                 out.rows(),
                 &[],
                 None,
-                lent(reader.dictionary(cx.dictionaries)),
+                reader.dictionary(scan.dictionaries).map(DictRef::Lent),
             );
             rows::append(&mut got, view);
             if whole {
@@ -565,18 +583,7 @@ fn ids_without_room_are_an_error() {
     let (chunk, file, at, _) = dictionary_chunk(&mut rng, column, 300);
     let mut arena = Arena::new(chunk.largest.max(chunk.dictionary_size), 1).unwrap();
     let mut dictionaries = Dictionaries::new(chunk.dictionary_room).unwrap();
-    let (mut decompressor, mut header) = (Decompressor::default(), vec![0; HEADER_BYTES]);
-    let mut cx = Context {
-        arena: &mut arena,
-        dictionaries: &mut dictionaries,
-        decompressor: &mut decompressor,
-        header: &mut header,
-        strings: &mut [],
-        plan: &ColumnPlan::keep(),
-        selection: None,
-        counters: &mut Counters::default(),
-        source_ns: &mut SourceNs::default(),
-    };
+    let mut scan = Scan::new(&mut arena, &mut dictionaries, column, FEED);
     let mut reader = ChunkReader::new(
         Place {
             index: 0,
@@ -589,8 +596,10 @@ fn ids_without_room_are_an_error() {
     );
     let mut out = Output::new(column.physical, 300, IdRoom::None).unwrap();
     let failed = loop {
-        match reader.fill(300, &mut out, &mut cx) {
-            Ok(Fill::NeedPage) => assert_eq!(reader.load(&file, 0, &mut cx), Ok(Load::Ready)),
+        match reader.fill(300, &mut out, &mut scan.filling()) {
+            Ok(Fill::NeedPage) => {
+                assert_eq!(reader.load(&file, 0, &mut scan.loading()), Ok(Load::Ready))
+            }
             other => break other,
         }
     };
@@ -607,8 +616,7 @@ fn any_bytes_may_be_given_at_any_time() {
     let truth: Vec<Option<Value>> = values.into_iter().map(Some).collect();
     let mut arena = Arena::new(chunk.largest.max(chunk.dictionary_size), 1).unwrap();
     let mut dictionaries = Dictionaries::new(chunk.dictionary_room).unwrap();
-    let mut decompressor = Decompressor::default();
-    let (mut header, mut strings) = (vec![0; HEADER_BYTES], vec![0; 1 << 16]);
+    let mut scan = Scan::new(&mut arena, &mut dictionaries, column, FEED);
     let mut reader = ChunkReader::new(
         Place {
             index: 0,
@@ -623,25 +631,14 @@ fn any_bytes_may_be_given_at_any_time() {
     let mut rows = rows::empty(column.physical);
     let (mut batches, mut pages) = (0, 0);
     while reader.rows_left() > 0 {
-        let mut cx = Context {
-            arena: &mut arena,
-            dictionaries: &mut dictionaries,
-            decompressor: &mut decompressor,
-            header: &mut header,
-            strings: &mut strings,
-            plan: &ColumnPlan::keep(),
-            selection: None,
-            counters: &mut Counters::default(),
-            source_ns: &mut SourceNs::default(),
-        };
-        while reader.fill(MOST, &mut out, &mut cx) == Ok(Fill::NeedPage) {
-            let Ok(Load::Need { at }) = reader.load(&[], 0, &mut cx) else {
+        while reader.fill(MOST, &mut out, &mut scan.filling()) == Ok(Fill::NeedPage) {
+            let Ok(Load::Need { at }) = reader.load(&[], 0, &mut scan.loading()) else {
                 panic!("given no bytes, a column needs some");
             };
             let past = (at + 1) as usize;
-            let need = reader.load(&file[past..], past as u64, &mut cx);
+            let need = reader.load(&file[past..], past as u64, &mut scan.loading());
             assert_eq!(need, Ok(Load::Need { at }));
-            assert_eq!(reader.load(&file, 0, &mut cx), Ok(Load::Ready));
+            assert_eq!(reader.load(&file, 0, &mut scan.loading()), Ok(Load::Ready));
             pages += 1;
         }
         rows::append(
@@ -649,12 +646,12 @@ fn any_bytes_may_be_given_at_any_time() {
             out.view(
                 0,
                 out.rows(),
-                &strings,
+                &scan.strings,
                 None,
-                lent(reader.dictionary(&dictionaries)),
+                reader.dictionary(scan.dictionaries).map(DictRef::Lent),
             ),
         );
-        out.keep_from(out.rows(), &mut strings);
+        out.keep_from(out.rows(), &mut scan.strings);
         batches += 1;
     }
     assert!(batches > 1 && pages > 2, "{batches} batches, {pages} pages");
@@ -670,19 +667,7 @@ fn a_row_group_of_no_rows_is_not_read() {
     let (column, _, chunk, _, at) = bad_chunk_case(true);
     let mut arena = Arena::new(chunk.largest, 1).unwrap();
     let mut dictionaries = Dictionaries::new(0).unwrap();
-    let mut decompressor = Decompressor::default();
-    let (mut header, mut strings) = (vec![0; HEADER_BYTES], Vec::new());
-    let mut cx = Context {
-        arena: &mut arena,
-        dictionaries: &mut dictionaries,
-        decompressor: &mut decompressor,
-        header: &mut header,
-        strings: &mut strings,
-        plan: &ColumnPlan::keep(),
-        selection: None,
-        counters: &mut Counters::default(),
-        source_ns: &mut SourceNs::default(),
-    };
+    let mut scan = Scan::new(&mut arena, &mut dictionaries, column, FEED);
     let mut reader = ChunkReader::new(
         Place {
             index: 0,
@@ -694,7 +679,10 @@ fn a_row_group_of_no_rows_is_not_read() {
         0,
     );
     let mut out = Output::new(column.physical, MOST, IdRoom::Rows).unwrap();
-    assert_eq!(reader.load(&[], 0, &mut cx), Ok(Load::Ready));
-    assert_eq!(reader.fill(MOST, &mut out, &mut cx), Ok(Fill::Reached));
+    assert_eq!(reader.load(&[], 0, &mut scan.loading()), Ok(Load::Ready));
+    assert_eq!(
+        reader.fill(MOST, &mut out, &mut scan.filling()),
+        Ok(Fill::Reached)
+    );
     assert_eq!((out.rows(), reader.rows_left()), (0, 0));
 }

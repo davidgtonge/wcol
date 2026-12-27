@@ -92,19 +92,8 @@ pub struct GraphRun {
 }
 
 impl GraphRun {
-    /// The rows the graph's one sink, its root, printed.
-    fn root(&self) -> WcolResult<&[u8]> {
-        match self.run.sinks.as_slice() {
-            [SinkOutput {
-                out: Out::Rows(rows),
-                ..
-            }] => Ok(rows),
-            sinks => Err(format!("{} sinks where the root's rows are one", sinks.len()).into()),
-        }
-    }
-
-    /// As [`Self::root`], for the caller to keep: the sink goes with its rows, so that the run is
-    /// not taken for one that printed none.
+    /// Take the rows that the graph's one sink, its root, printed. The sink goes with them, so that
+    /// the run is not taken for one that printed none.
     fn take_root(&mut self) -> WcolResult<Vec<u8>> {
         match (self.run.sinks.pop(), self.run.sinks.as_slice()) {
             (
@@ -194,23 +183,11 @@ fn table_graph(exec: &ExecutionPlan) -> Option<&ExecutionGraph> {
 }
 
 /// A job's answer, as the JSON a caller gets, and the graphs run for it in order: none for an
-/// answer from the footer, its steps' before its last, whose sink the answer was taken from.
+/// answer from the footer, its steps' before its last. The rows their roots printed are taken
+/// from them.
 pub struct JobRun {
     pub json: String,
     pub graphs: Vec<GraphRun>,
-}
-
-impl JobRun {
-    /// Memory that holds the answer, whole, and the rows its steps' roots wrote. It is the
-    /// caller's, in no reservation.
-    pub fn answer_bytes(&self) -> u64 {
-        let sinks = self.graphs.iter().flat_map(|graph| &graph.run.sinks);
-        let rows = sinks.map(|sink| match &sink.out {
-            Out::Rows(rows) => rows.capacity(),
-            Out::Table(_) => 0,
-        });
-        (rows.sum::<usize>() + self.json.capacity()) as u64
-    }
 }
 
 /// A table of a native job: its name, how many files it has, and its columns read as other
@@ -353,11 +330,11 @@ pub(crate) fn run_steps(
     | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. }) = last.as_ref().unwrap_or(job)
     {
         let kept = tables.files.len();
-        let graph = run_graph(exec, &mut tables)?;
+        let mut graph = run_graph(exec, &mut tables)?;
         steps.push(if table_graph(exec).is_some() {
             tables.footers(kept)?
         } else {
-            graph.root()?.to_vec()
+            graph.take_root()?
         });
         graphs.push(graph);
         let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();

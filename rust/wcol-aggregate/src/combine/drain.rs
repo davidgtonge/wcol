@@ -129,8 +129,6 @@ impl Combiner {
 impl Local {
     /// Write the flush's next frame into `out`, if one waits. With the last, the table is empty
     /// again, or gone for what forwards from here on ([`Local::refill`]).
-    // Kept out of `next_frame_into`, as `Forward::join` is.
-    #[inline(never)]
     fn next_frame(
         &mut self,
         c: &mut Common,
@@ -257,9 +255,6 @@ impl Forward {
     /// Put `partition`'s forwarded rows, its run of the order from `next`, in its frame open in
     /// `out`, opening one there if it has none, as many as fit; then close the frame if it is
     /// full, or these rows cannot join it. Returns how many rows went in, and what was written.
-    // Kept out of `next_frame`, so the row-at-a-time key reads are inlined into the loop
-    // that writes them.
-    #[inline(never)]
     fn join(
         &mut self,
         c: &mut Common,

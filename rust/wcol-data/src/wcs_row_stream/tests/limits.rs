@@ -3,7 +3,6 @@ use super::*;
 #[test]
 fn large_batch_splits_on_row_boundaries_and_round_trips() {
     const ROWS: usize = 1500;
-    let mut batch = OwnedWcolBatch::empty();
     let mut bytes = Vec::new();
     let mut offsets = vec![0u32];
     for row in 0..ROWS {
@@ -11,8 +10,9 @@ fn large_batch_splits_on_row_boundaries_and_round_trips() {
         bytes.extend(text.into_bytes());
         offsets.push(bytes.len() as u32);
     }
-    batch.push_utf8_column(0, offsets, bytes, vec![1; ROWS]);
-    batch.set_row_count(ROWS).unwrap();
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(0, offsets, bytes, vec![1; ROWS])])
+            .unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();
     egress.push_end().unwrap();
@@ -60,10 +60,14 @@ fn large_string_dictionary_installs_in_multiple_frames() {
         .collect();
     let refs: Vec<&[u8]> = strings.iter().map(Vec::as_slice).collect();
     let dict = dict_bytes(&refs);
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_dict_id_column(2, (0..2_000).collect(), vec![1; 2_000], dict);
-    batch.set_row_count(2_000).unwrap();
-    let back = round_trip(&[batch.clone()]);
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        2,
+        (0..2_000).collect(),
+        vec![1; 2_000],
+        dict,
+    )])
+    .unwrap();
+    let back = round_trip(std::slice::from_ref(&batch));
     assert_eq!(back.len(), 1);
     assert_same_batch(&batch, &back[0]);
 }
@@ -71,20 +75,25 @@ fn large_string_dictionary_installs_in_multiple_frames() {
 #[test]
 fn composite_key_columns_round_trip() {
     let dict = dict_bytes(&[b"engine-a", b"engine-b"]);
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_dict_id_column(0, vec![0, 1, 0], vec![1; 3], dict);
-    batch.push_i64_column(1, vec![10, 20, 30], vec![1; 3]);
-    batch.set_row_count(3).unwrap();
-    let back = round_trip(&[batch.clone()]);
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::dict_id(0, vec![0, 1, 0], vec![1; 3], dict),
+        OwnedColumn::i64(1, vec![10, 20, 30], vec![1; 3]),
+    ])
+    .unwrap();
+    let back = round_trip(std::slice::from_ref(&batch));
     assert_same_batch(&batch, &back[0]);
 }
 
 #[test]
 fn single_row_over_the_frame_limit_is_rejected() {
-    let mut batch = OwnedWcolBatch::empty();
     let bytes = vec![b'a'; WCS_MAX_PAYLOAD];
-    batch.push_utf8_column(0, vec![0, bytes.len() as u32], bytes, vec![1]);
-    batch.set_row_count(1).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(
+        0,
+        vec![0, bytes.len() as u32],
+        bytes,
+        vec![1],
+    )])
+    .unwrap();
     let err = RowBatchWcsEgress::new()
         .push_batch(batch.clone())
         .unwrap_err();
@@ -100,9 +109,13 @@ fn a_dictionary_goes_as_frames_each_written_into_its_slot() {
         .collect();
     let refs: Vec<&[u8]> = strings.iter().map(Vec::as_slice).collect();
     let dict = dict_bytes(&refs);
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_dict_id_column(1, (0..20_000).collect(), vec![1; 20_000], dict);
-    batch.set_row_count(20_000).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        1,
+        (0..20_000).collect(),
+        vec![1; 20_000],
+        dict,
+    )])
+    .unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();
     let header = crate::wcs::WCS_HEADER_BYTES;
@@ -119,9 +132,8 @@ fn a_dictionary_goes_as_frames_each_written_into_its_slot() {
 fn oversized_dictionary_entry_fails_before_a_frame_is_queued() {
     let huge = vec![b'x'; WCS_MAX_PAYLOAD];
     let dict = dict_bytes(&[&huge]);
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_dict_id_column(1, vec![0], vec![1], dict);
-    batch.set_row_count(1).unwrap();
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(1, vec![0], vec![1], dict)]).unwrap();
     let mut egress = RowBatchWcsEgress::new();
     let err = egress.push_batch(batch.clone()).unwrap_err();
     assert!(err.as_str().contains("dictionary_entry_too_large"), "{err}");
@@ -135,9 +147,9 @@ fn oversized_dictionary_entry_fails_before_a_frame_is_queued() {
 fn later_oversized_dictionary_entry_keeps_failing() {
     let huge = vec![b'y'; WCS_MAX_PAYLOAD];
     let dict = dict_bytes(&[b"ok", &huge]);
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_dict_id_column(1, vec![0, 0], vec![1, 1], dict);
-    batch.set_row_count(2).unwrap();
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(1, vec![0, 0], vec![1, 1], dict)])
+            .unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();
     let err = egress.drain_to_vec().unwrap_err();
@@ -167,9 +179,13 @@ fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
             .collect();
         let refs: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
         let dict = dict_bytes(&refs);
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_dict_id_column(1, vec![0; ENTRIES], vec![1; ENTRIES], dict);
-        batch.set_row_count(ENTRIES).unwrap();
+        let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            1,
+            vec![0; ENTRIES],
+            vec![1; ENTRIES],
+            dict,
+        )])
+        .unwrap();
         let mut egress = RowBatchWcsEgress::new();
         egress.push_batch(batch.clone()).unwrap();
         egress.push_end().unwrap();
@@ -226,23 +242,22 @@ fn decoded_from(batch: OwnedWcolBatch, frame: usize) -> (usize, usize) {
 fn row_frames_decode_to_at_most_nine_times_their_bytes() {
     const ROWS: usize = 4096;
     let small = || (0..ROWS as i64).map(|row| row % 100).collect::<Vec<_>>();
-    let mut ints = OwnedWcolBatch::empty();
-    ints.push_i64_column(0, small(), vec![1; ROWS]);
-    let mut wide = OwnedWcolBatch::empty();
-    (0..105).for_each(|column| wide.push_i64_column(column, vec![1], vec![1]));
-    let mut empty = OwnedWcolBatch::empty();
-    empty.push_utf8_column(0, vec![0; ROWS + 1], Vec::new(), vec![1; ROWS]);
-    let mut ids = OwnedWcolBatch::empty();
+    let wide = (0..105).map(|column| OwnedColumn::i64(column, vec![1], vec![1]));
+    let empty = OwnedColumn::utf8(0, vec![0; ROWS + 1], Vec::new(), vec![1; ROWS]);
     let entries = vec![&b"a"[..]; 200];
-    let ids_of = (0..ROWS as u32).map(|row| row % 200).collect();
-    ids.push_dict_id_column(0, ids_of, vec![1; ROWS], dict_bytes(&entries));
-    for (name, mut batch, rows) in [
-        ("integers", ints, ROWS),
-        ("a wide row", wide, 1),
-        ("empty strings", empty, ROWS),
-        ("dictionary ids", ids, ROWS),
+    let ids = (0..ROWS as u32).map(|row| row % 200).collect();
+    let ids = OwnedColumn::dict_id(0, ids, vec![1; ROWS], dict_bytes(&entries));
+    for (name, columns, _rows) in [
+        (
+            "integers",
+            vec![OwnedColumn::i64(0, small(), vec![1; ROWS])],
+            ROWS,
+        ),
+        ("a wide row", wide.collect(), 1),
+        ("empty strings", vec![empty], ROWS),
+        ("dictionary ids", vec![ids], ROWS),
     ] {
-        batch.set_row_count(rows).unwrap();
+        let batch = OwnedWcolBatch::of_columns(columns).unwrap();
         let (wire, heap) = decoded_from(batch, 16 << 10);
         assert!(
             heap <= DECODED_PER_FRAME_BYTE * wire,
@@ -250,9 +265,8 @@ fn row_frames_decode_to_at_most_nine_times_their_bytes() {
         );
     }
     // The bound is tight: one-byte integers decode to nearly nine times their frames.
-    let mut ints = OwnedWcolBatch::empty();
-    ints.push_i64_column(0, small(), vec![1; ROWS]);
-    ints.set_row_count(ROWS).unwrap();
+    let ints =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, small(), vec![1; ROWS])]).unwrap();
     let (wire, heap) = decoded_from(ints, 16 << 10);
     assert!(
         heap > (DECODED_PER_FRAME_BYTE - 1) * wire,
@@ -270,11 +284,15 @@ fn a_dictionary_s_table_holds_at_most_twice_its_entries() {
         .map(|entry| format!("entry-{entry}").into_bytes())
         .collect();
     let values: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
-    let mut batch = OwnedWcolBatch::empty();
     // As many rows as entries: the dictionary pays, and goes whole, a chunk a frame.
     let ids = (0..ENTRIES as u32).collect();
-    batch.push_dict_id_column(0, ids, vec![1; ENTRIES], dict_bytes(&values));
-    batch.set_row_count(ENTRIES).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        0,
+        ids,
+        vec![1; ENTRIES],
+        dict_bytes(&values),
+    )])
+    .unwrap();
     let mut egress = RowBatchWcsEgress::with_frame_bytes(1 << 10);
     egress.push_batch(batch).unwrap();
     let mut ingress = RowBatchWcsIngress::new();

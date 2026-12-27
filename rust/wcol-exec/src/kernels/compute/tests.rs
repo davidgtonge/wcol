@@ -2,7 +2,7 @@ use super::*;
 use crate::program::compute::{ArithOp, CastTo, DateField, MathFn, Ticks};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::ErrorClass;
-use wcol_data::{utf8_span, DictEntries, Entry, OwnedWcolBatch};
+use wcol_data::{utf8_span, DictEntries, Entry, OwnedColumn, OwnedWcolBatch};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// Batches of up to `batch_rows` rows, of text and dictionaries far within their room.
@@ -84,7 +84,16 @@ impl Computing {
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
     ) -> WcolResult<()> {
-        (0..self.ends.len()).try_for_each(|stage| self.fill_stage(stage, batch, selected))
+        (0..self.ends.len()).try_for_each(|stage| self.fill_stage(stage, batch, selected).map(drop))
+    }
+
+    /// `f` of `batch` with the columns last filled.
+    pub(super) fn with<T>(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
+    ) -> WcolResult<T> {
+        self.again(batch)?.with(f)
     }
 }
 
@@ -586,10 +595,14 @@ fn an_expression_tells_dictionaries_of_one_column_number_apart() {
         (4, 7, ["one", "3"], ["ONE", "3"]),
         (1, 0, ["one", "3"], ["ONE", "3"]),
     ] {
-        let mut batch = OwnedWcolBatch::empty();
         let dictionary = DictEntries::byte_arrays(&words);
-        batch.push_dict_id_column(column, vec![1, 0, 1], vec![1, 1, 0], dictionary);
-        batch.set_row_count(3).unwrap();
+        let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+            column,
+            vec![1, 0, 1],
+            vec![1, 1, 0],
+            dictionary,
+        )])
+        .unwrap();
         batch.renumber(scope, |_| Some(0)).unwrap();
         let mut columns = Vec::new();
         let batch = batch.view_with(&mut columns);
@@ -640,11 +653,21 @@ fn a_column_is_computed_after_the_filters_that_do_not_test_it() {
         columns: &columns,
     };
     let mut computing = Computing::staged(&exprs, &[&first], &[], |id| id < 3, limits(2)).unwrap();
-    computing.fill_stage(0, &batch, None).unwrap();
-    let tested = computing.with_stage(0, &batch, |lent| Ok(ints(&lent.columns[4])));
+    assert!(computing.again(&batch).is_err(), "none is filled");
+    let tested = computing.fill_stage(0, &batch, None).unwrap();
+    let tested = tested.with(|lent| Ok(ints(&lent.columns[4])));
     assert_eq!(tested.unwrap(), [Some(2), Some(4)]);
+    assert!(computing.again(&batch).is_err(), "the last stage is not");
     assert!(computing.fill_stage(1, &batch, None).is_err());
-    computing.fill_stage(1, &batch, Some(&[0b10])).unwrap();
-    let rest = computing.with(&batch, |lent| Ok(ints(&lent.columns[6])));
+    assert!(computing.again(&batch).is_err(), "it failed");
+    let rest = computing.fill_last(&batch, Some(&[0b10])).unwrap();
+    let rest = rest.with(|lent| Ok(ints(&lent.columns[6])));
     assert_eq!(rest.unwrap()[1], Some(4));
+    let again = computing.with(&batch, |lent| Ok(ints(&lent.columns[6])));
+    assert_eq!(again.unwrap()[1], Some(4));
+    let one = WcolBatch {
+        row_count: 1,
+        ..batch
+    };
+    assert!(computing.again(&one).is_err(), "another batch's rows");
 }

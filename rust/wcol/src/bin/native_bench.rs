@@ -37,8 +37,8 @@
 //! - **`runs`, each timed with counting off:** its time, the process's CPU time, floors, the
 //!   most the host reserved, growths granted and refused, spilled bytes, the time tasks waited
 //!   on their spill puts and reads, workers' idle time,
-//!   and where the time went: taking the footer and planning, opening the sessions, steps by
-//!   task kind, the host's copies on edges, and the rest (scheduling, reads, spill, sinks).
+//!   and where the time went: taking the footer and planning, opening the sessions, the tasks'
+//!   passes by kind, the host's copies on their edges included, and the rest (scheduling, reads, spill, sinks).
 //!   Each run plans, from the footer the process read and parsed when it started, before any
 //!   run, as DuckDB's executions in one process share their Parquet metadata under
 //!   `parquet_metadata_cache`.

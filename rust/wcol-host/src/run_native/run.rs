@@ -33,6 +33,8 @@ pub enum Life<U, T, E> {
     /// it first runs.
     Unopened(U),
     /// Unfinished, and no thread runs it: blocked, or, `queued`, on the ready queue once.
+    /// `queued` repeats what the queue holds, as asking the queue took up to 0.17% more
+    /// instructions on one thread: only [`Table`](super::table::Table) changes them, together.
     Parked { task: T, queued: bool },
     /// A worker holds it. `woken` since its pass began, it runs again before it parks.
     Running { woken: bool },

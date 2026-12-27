@@ -1,6 +1,6 @@
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
-use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
+use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 
 use std::fs::File;
@@ -54,9 +54,8 @@ pub(super) fn row_stream(values: std::ops::Range<i64>) -> Vec<Vec<u8>> {
     let mut egress = RowBatchWcsEgress::with_frame_bytes(SLOT as usize);
     values
         .map(|value| {
-            let mut batch = OwnedWcolBatch::empty();
-            batch.push_i64_column(0, vec![value], vec![1]);
-            batch.set_row_count(1).unwrap();
+            let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![value], vec![1])])
+                .unwrap();
             egress.push_batch(batch).unwrap();
             if value == last {
                 egress.push_end().unwrap();
@@ -218,6 +217,33 @@ pub(super) fn unopenable() -> Vec<Slot<Vec<u8>>> {
         opening: Opening::Program,
     };
     vec![Slot::Unopened(producer), parked(consumer)]
+}
+
+/// A task that opens in room that others freed has the allocator give the OS back what it keeps
+/// of that, and one whose room was always its own does not.
+#[cfg(feature = "native")]
+#[test]
+fn a_task_that_opens_in_freed_room_gives_back_what_was_freed() {
+    use libmimalloc_sys::mi_register_deferred_free;
+    use std::cell::Cell;
+    use std::ffi::{c_ulonglong, c_void};
+    thread_local! {
+        /// How often mimalloc was made to give back all it can, on this thread.
+        static FORCED: Cell<u32> = const { Cell::new(0) };
+    }
+    unsafe extern "C" fn collects(force: bool, _: c_ulonglong, _: *mut c_void) {
+        FORCED.set(FORCED.get() + u32::from(force));
+    }
+    crate::alloc_track::init_thread();
+    // SAFETY: any thread may call `collects`, which uses nothing but its own count.
+    unsafe { mi_register_deferred_free(Some(collects), std::ptr::null_mut()) };
+    let Some(Slot::Unopened(task)) = unopenable().into_iter().next() else {
+        panic!("the producer is not open yet");
+    };
+    for (room, forced) in [(memory::Room::Reserved, 0), (memory::Room::Freed, 1)] {
+        assert!(task.session(room).is_err());
+        assert_eq!(FORCED.get(), forced, "{room:?}");
+    }
 }
 
 /// A task that fails to open stays in its slot with its edge ends until the run has failed,

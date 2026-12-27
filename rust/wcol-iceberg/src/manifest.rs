@@ -2,7 +2,7 @@
 
 use crate::avro::{for_each_record, Record, Value};
 use crate::field_ids::{entry, listed};
-use crate::partition::{range_bytes, Bounds, Ranges};
+use crate::partition::{range_bytes, Bounds, Ranges, Spec};
 use crate::room::Room;
 use crate::table::{Column, ColumnType, Table};
 use crate::Error::{self, Malformed, Unsupported};
@@ -47,11 +47,7 @@ pub enum Content {
 pub struct Manifest {
     pub path: String,
     pub length: u64,
-    /// Its commit's, which files it added inherit.
-    sequence_number: i64,
-    pub content: Content,
-    /// How its files are partitioned.
-    spec: i64,
+    pub of_files: Listed,
     /// Of the rows of its files, what their partitions say of the columns asked for.
     pub ranges: Ranges,
 }
@@ -67,8 +63,6 @@ pub struct TableFiles {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataFile {
     pub path: String,
-    pub length: u64,
-    pub records: u64,
     /// When its rows were added: only deletes of this sequence number or a later one apply.
     pub sequence_number: i64,
     /// Of the columns asked for ([`TableFiles::read`]), where it is known: what its writer said,
@@ -108,21 +102,18 @@ fn listed_bytes<T>(path: &str) -> u64 {
     (2 * size_of::<T>() + 4 * path.len()) as u64
 }
 
-/// The manifests that `list`, the manifest list of `table`'s snapshot, names, with the ranges of
-/// `ranged`'s columns, kept in `room`.
-pub fn manifests(
-    table: &Table,
-    list: &[u8],
-    ranged: &[&Column],
-    room: &mut Room,
-) -> Result<Vec<Manifest>, Error> {
-    let mut manifests = Vec::new();
-    for_each_record(list, &LISTED, room, |record| {
-        let of_spec = record.long(listed::SPEC)?.unwrap_or(0);
-        let ranges = match record.get(listed::PARTITIONS) {
-            Some(Value::Array(summaries)) => table.spec(of_spec)?.summarised(summaries, ranged),
-            _ => Vec::new(),
-        };
+/// What a manifest list says of all of a manifest's files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// How they are partitioned.
+    pub(crate) spec: i64,
+    pub content: Content,
+    /// Its commit's, which files it added inherit.
+    pub(crate) sequence_number: i64,
+}
+
+impl Listed {
+    pub(crate) fn of(record: &Record<'_>) -> Result<Self, Error> {
         let content = match record.long(listed::CONTENT)?.unwrap_or(0) {
             0 => Content::Data,
             1 => Content::Deletes,
@@ -136,14 +127,37 @@ pub fn manifests(
                 return Err(Malformed("a manifest of deletes without a sequence number"))
             }
         };
+        Ok(Self {
+            spec: record.long(listed::SPEC)?.unwrap_or(0),
+            content,
+            sequence_number,
+        })
+    }
+}
+
+/// The manifests that `list`, the manifest list of `table`'s snapshot, names, with the ranges of
+/// `ranged`'s columns, kept in `room`.
+pub fn manifests(
+    table: &Table,
+    list: &[u8],
+    ranged: &[&Column],
+    room: &mut Room,
+) -> Result<Vec<Manifest>, Error> {
+    let mut manifests = Vec::new();
+    for_each_record(list, &LISTED, room, |record| {
+        let of_files = Listed::of(record)?;
+        let ranges = match record.get(listed::PARTITIONS) {
+            Some(Value::Array(summaries)) => {
+                table.spec(of_files.spec)?.summarised(summaries, ranged)
+            }
+            _ => Vec::new(),
+        };
         let path = required_string(record, listed::PATH)?;
         let bytes = listed_bytes::<Manifest>(&path) + range_bytes(&ranges);
         manifests.push(Manifest {
             path,
             length: count(record, listed::LENGTH)?,
-            sequence_number,
-            content,
-            spec: of_spec,
+            of_files,
             ranges,
         });
         Ok(bytes)
@@ -154,11 +168,18 @@ pub fn manifests(
 impl DeleteFile {
     /// Whether it may delete rows of `file`.
     pub fn applies(&self, file: &DataFile) -> bool {
-        let named = match &self.deletes {
-            Deletes::Positions { data_file } => data_file.as_ref(),
-            Deletes::Vector { data_file, .. } => Some(data_file),
-        };
-        file.sequence_number <= self.sequence_number && named.is_none_or(|path| *path == file.path)
+        let named = self.deletes.data_file();
+        file.sequence_number <= self.sequence_number && named.is_none_or(|path| path == file.path)
+    }
+}
+
+impl Deletes {
+    /// The one data file they are of, if it is named.
+    fn data_file(&self) -> Option<&str> {
+        match self {
+            Self::Positions { data_file } => data_file.as_deref(),
+            Self::Vector { data_file, .. } => Some(data_file),
+        }
     }
 }
 
@@ -178,7 +199,7 @@ impl TableFiles {
         if (bytes.len() as u64) < manifest.length {
             return Err(Malformed("a manifest is shorter than its list says"));
         }
-        let spec = table.spec(manifest.spec)?;
+        let spec = table.spec(manifest.of_files.spec)?;
         let mut wanted = ENTRY.to_vec();
         if !ranged.is_empty() {
             wanted.extend(entry::LOWER_BOUNDS.iter().chain(&entry::UPPER_BOUNDS));
@@ -188,91 +209,115 @@ impl TableFiles {
             wanted.extend(spec.fields.iter().map(|field| field.id));
         }
         for_each_record(bytes, &wanted, room, |record| {
-            let inherits = match record.long(entry::STATUS)? {
-                Some(0) => false,
-                Some(1) => true,
-                // Deleted by the commit that wrote the manifest.
-                Some(2) => return Ok(0),
-                _ => return Err(Malformed("a manifest entry without a status")),
-            };
-            let sequence_number = match record.long(entry::SEQUENCE_NUMBER)? {
-                Some(number) => number,
-                // Version 1 numbers nothing, and its manifests are all of number 0.
-                None if inherits || manifest.sequence_number == 0 => manifest.sequence_number,
-                None => return Err(Malformed("a file kept without its sequence number")),
+            let Some(sequence_number) = live(record, &manifest.of_files)? else {
+                return Ok(0);
             };
             let Some(Value::Record(file)) = record.get(entry::DATA_FILE) else {
                 return Err(Malformed("a manifest entry without a file"));
             };
-            let partition = match file.get(entry::PARTITION) {
-                Some(Value::Record(partition)) => partition,
-                _ if spec.fields.is_empty() => &Record::default(),
-                _ => return Err(Malformed("a file without its partition")),
-            };
-            let ranges = || {
-                let said = ranged.iter();
-                let said = said.filter_map(|column| Some((column.id, range(file, column)?)));
-                said.chain(spec.of_file(partition, ranged)).collect()
-            };
-            let partitioned = spec.columns_held(partition);
-            self.add(file, sequence_number, manifest.content, ranges, partitioned)
+            if file.get(entry::KEY_METADATA).is_some() {
+                return Err(Unsupported("encrypted files".into()));
+            }
+            match manifest.of_files.content {
+                Content::Data => {
+                    let file = data_file(file, sequence_number, spec, ranged)?;
+                    // Its columns here, then as text for the host and as what it gives back.
+                    let bytes = listed_bytes::<DataFile>(&file.path)
+                        + range_bytes(&file.ranges)
+                        + 32 * file.partitioned.capacity() as u64;
+                    self.data.push(file);
+                    Ok(bytes)
+                }
+                Content::Deletes => {
+                    let file = delete_file(file, sequence_number)?;
+                    let named = file.deletes.data_file().map_or(0, str::len);
+                    let bytes = listed_bytes::<DeleteFile>(&file.path) + named as u64;
+                    self.deletes.push(file);
+                    Ok(bytes)
+                }
+            }
         })
     }
+}
 
-    /// Add `file`, and return the bytes it takes here.
-    fn add(
-        &mut self,
-        file: &Record<'_>,
-        sequence_number: i64,
-        listed_as: Content,
-        ranges: impl FnOnce() -> Ranges,
-        partitioned: Vec<i32>,
-    ) -> Result<u64, Error> {
-        if file.get(entry::KEY_METADATA).is_some() {
-            return Err(Unsupported("encrypted files".into()));
-        }
-        let path = required_string(file, entry::PATH)?;
-        let referenced = file.string(entry::REFERENCED_FILE)?.map_or(0, str::len);
-        let mut bytes = listed_bytes::<DeleteFile>(&path) + referenced as u64;
-        let length = count(file, entry::LENGTH)?;
-        let records = count(file, entry::RECORDS)?;
-        let content = file.long(entry::CONTENT)?.unwrap_or(0);
-        if (content != 0) != (listed_as == Content::Deletes) {
-            return Err(Malformed("a file its manifest's content does not allow"));
-        }
-        let format = required_string(file, entry::FORMAT)?.to_ascii_lowercase();
-        match (content, format.as_str()) {
-            (0, "parquet") => {
-                let ranges = ranges();
-                bytes += range_bytes(&ranges);
-                // Here, then as text for the host and as what it gives back.
-                bytes += 32 * partitioned.capacity() as u64;
-                self.data.push(DataFile {
-                    path,
-                    length,
-                    records,
-                    sequence_number,
-                    ranges,
-                    partitioned,
-                });
-            }
-            (1, "parquet" | "puffin") => self.deletes.push(DeleteFile {
-                path,
-                length,
-                records,
-                sequence_number,
-                deletes: positions(file, &format)?,
-            }),
-            (2, _) => return Err(Unsupported("equality deletes".into())),
-            (0 | 1, _) => return Err(Unsupported(format!("{format} files"))),
-            _ => {
-                return Err(Unsupported(format!(
-                    "a file of content {content}, which is neither data nor deletes"
-                )))
-            }
-        }
-        Ok(bytes)
+/// The sequence number of `record`'s file, one of a manifest's `of_files`: none of a file that the
+/// commit which wrote the manifest deleted.
+fn live(record: &Record<'_>, of_files: &Listed) -> Result<Option<i64>, Error> {
+    let inherits = match record.long(entry::STATUS)? {
+        Some(0) => false,
+        Some(1) => true,
+        Some(2) => return Ok(None),
+        _ => return Err(Malformed("a manifest entry without a status")),
+    };
+    match record.long(entry::SEQUENCE_NUMBER)? {
+        Some(number) => Ok(Some(number)),
+        // Version 1 numbers nothing, and its manifests are all of number 0.
+        None if inherits || of_files.sequence_number == 0 => Ok(Some(of_files.sequence_number)),
+        None => Err(Malformed("a file kept without its sequence number")),
     }
+}
+
+/// The data file `file`, partitioned by `spec`, with the ranges of `ranged`'s columns.
+fn data_file(
+    file: &Record<'_>,
+    sequence_number: i64,
+    spec: &Spec,
+    ranged: &[&Column],
+) -> Result<DataFile, Error> {
+    if file.long(entry::CONTENT)?.unwrap_or(0) != 0 {
+        return Err(Malformed("a file of deletes among data files"));
+    }
+    match format(file)?.as_str() {
+        "parquet" => {}
+        other => return Err(Unsupported(format!("{other} files"))),
+    }
+    let partition = match file.get(entry::PARTITION) {
+        Some(Value::Record(partition)) => partition,
+        _ if spec.fields.is_empty() => &Record::default(),
+        _ => return Err(Malformed("a file without its partition")),
+    };
+    let said = ranged.iter();
+    let said = said.filter_map(|column| Some((column.id, range(file, column)?)));
+    Ok(DataFile {
+        path: required_string(file, entry::PATH)?,
+        sequence_number,
+        ranges: said.chain(spec.of_file(partition, ranged)).collect(),
+        partitioned: spec.columns_held(partition),
+    })
+}
+
+fn delete_file(file: &Record<'_>, sequence_number: i64) -> Result<DeleteFile, Error> {
+    let data_file = || Ok(file.string(entry::REFERENCED_FILE)?.map(str::to_owned));
+    let format = format(file)?;
+    let deletes = match (file.long(entry::CONTENT)?.unwrap_or(0), format.as_str()) {
+        (0, _) => return Err(Malformed("a data file among files of deletes")),
+        (1, "parquet") => Deletes::Positions {
+            data_file: data_file()?,
+        },
+        (1, "puffin") => Deletes::Vector {
+            data_file: data_file()?.ok_or(Malformed("a deletion vector of no data file"))?,
+            offset: count(file, entry::VECTOR_OFFSET)?,
+            length: count(file, entry::VECTOR_LENGTH)?,
+        },
+        (1, _) => return Err(Unsupported(format!("{format} files"))),
+        (2, _) => return Err(Unsupported("equality deletes".into())),
+        (content, _) => {
+            return Err(Unsupported(format!(
+                "a file of content {content}, which is neither data nor deletes"
+            )))
+        }
+    };
+    Ok(DeleteFile {
+        path: required_string(file, entry::PATH)?,
+        length: count(file, entry::LENGTH)?,
+        records: count(file, entry::RECORDS)?,
+        sequence_number,
+        deletes,
+    })
+}
+
+fn format(file: &Record<'_>) -> Result<String, Error> {
+    Ok(required_string(file, entry::FORMAT)?.to_ascii_lowercase())
 }
 
 /// The least and greatest values `file` may hold of `column`, if its writer said.
@@ -301,19 +346,6 @@ fn range(file: &Record<'_>, column: &Column) -> Option<Bounds> {
             (lower <= upper).then_some(Bounds::Int(lower, upper))
         }
     }
-}
-
-/// How a file of deleted positions holds them.
-fn positions(file: &Record<'_>, format: &str) -> Result<Deletes, Error> {
-    let data_file = file.string(entry::REFERENCED_FILE)?.map(str::to_owned);
-    if format == "parquet" {
-        return Ok(Deletes::Positions { data_file });
-    }
-    Ok(Deletes::Vector {
-        data_file: data_file.ok_or(Malformed("a deletion vector of no data file"))?,
-        offset: count(file, entry::VECTOR_OFFSET)?,
-        length: count(file, entry::VECTOR_LENGTH)?,
-    })
 }
 
 fn required_string(record: &Record<'_>, id: i32) -> Result<String, Error> {

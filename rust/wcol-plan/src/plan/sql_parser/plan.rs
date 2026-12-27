@@ -43,7 +43,6 @@ use output::{group_items, row_items};
 use scaled::Groups;
 
 pub(super) use aggregate::has_aggregate;
-pub(super) use columns::{cast_to, casts_to_text};
 pub(super) use day::field as date_field;
 pub use decimal::NumberKind;
 pub(super) use exact::{exact_number, timestamp, Exact};

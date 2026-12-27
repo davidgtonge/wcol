@@ -1,0 +1,42 @@
+//! The tables that queries read, each of files on this machine or an Iceberg one, and what each was
+//! when it was last looked at.
+
+use std::sync::Arc;
+
+use wcol::query;
+use wcol_plan::plan::job::IcebergName;
+
+/// A table under its name in the SQL.
+#[derive(Clone, Debug)]
+pub enum Table {
+    /// Of Parquet files of one schema, or a CSV file, on this machine.
+    Files(query::Table),
+    /// Of the catalog's.
+    Iceberg { name: String, of: IcebergName },
+}
+
+impl Table {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Files(table) => &table.name,
+            Self::Iceberg { name, .. } => name,
+        }
+    }
+}
+
+/// A table as it was at one time.
+#[derive(Clone)]
+pub enum Version {
+    /// Its files, open, and what planning needs of them.
+    Files(Arc<query::Tables>),
+    Snapshot(Snapshot),
+}
+
+/// An Iceberg table as of one of its snapshots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub name: String,
+    pub of: IcebergName,
+    /// Its metadata file.
+    pub location: String,
+}

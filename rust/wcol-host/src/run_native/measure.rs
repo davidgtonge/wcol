@@ -29,10 +29,9 @@ pub struct NativeRun<W> {
     /// Time opening every task's session, summed across the threads that opened them: programs
     /// decoded, slots and tables allocated.
     pub open_time: Duration,
-    /// Time in each task's steps, in plan order.
-    pub step_time: Vec<Duration>,
-    /// Time the host spent moving buffers on edges, summed across threads.
-    pub edge_time: Duration,
+    /// Time in each task's passes, its steps and the host's buffer moves on its edges, in plan
+    /// order.
+    pub run_time: Vec<Duration>,
     /// Buffers the edges carried from producer to consumer.
     pub edge_moves: u64,
     /// Time workers waited with no task to run, summed across workers: zero on one thread.
@@ -76,8 +75,7 @@ pub(super) struct Waited {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Measured {
     pub(super) open_time: Duration,
-    pub(super) step_time: Duration,
-    pub(super) edge_time: Duration,
+    pub(super) run_time: Duration,
     /// Buffers its input ports took.
     pub(super) edge_moves: u64,
     /// Bytes of those buffers.
@@ -134,8 +132,7 @@ pub(super) fn finish_run<W>(
         spilled_bytes: 0,
         spill_wait: Duration::ZERO,
         open_time: Duration::ZERO,
-        step_time: Vec::with_capacity(tasks.len()),
-        edge_time: Duration::ZERO,
+        run_time: Vec::with_capacity(tasks.len()),
         edge_moves: 0,
         idle_time: waited.idle,
         lock_wait: waited.lock,
@@ -164,9 +161,8 @@ pub(super) fn finish_run<W>(
         run.task_input_bytes.push(task.measured.input_bytes);
         run.task_output_bytes.push(task.measured.output_bytes);
         run.open_time += task.measured.open_time;
-        run.step_time.push(task.measured.step_time);
+        run.run_time.push(task.measured.run_time);
         run.task_open_bytes.push(task.measured.open_bytes);
-        run.edge_time += task.measured.edge_time;
         run.edge_moves += task.measured.edge_moves;
         run.spilled_bytes += task.spilled_bytes;
         run.spill_wait += task.measured.spill_wait;

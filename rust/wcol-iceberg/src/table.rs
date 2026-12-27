@@ -176,9 +176,14 @@ pub(crate) fn schema(json: &Value, id: i64) -> Result<&Value, Error> {
 pub(crate) fn snapshot(json: &Value, id: i64) -> Result<(&Value, &str), Error> {
     let snapshot = item(json, "snapshots", "snapshot-id", id)
         .ok_or(Malformed("the current snapshot is not among the snapshots"))?;
-    let list = snapshot["manifest-list"].as_str();
-    let list = list.ok_or_else(|| Unsupported("a snapshot without a manifest list".into()))?;
-    Ok((snapshot, list))
+    match (&snapshot["manifest-list"], &snapshot["manifests"]) {
+        (Value::String(list), _) => Ok((snapshot, list)),
+        // Version 1 may name the manifests in place of a list of them.
+        (Value::Null, Value::Array(_)) => {
+            Err(Unsupported("a snapshot without a manifest list".into()))
+        }
+        _ => Err(Malformed("a snapshot without a manifest list")),
+    }
 }
 
 /// A schema's top-level columns, in order.
@@ -206,11 +211,9 @@ fn column(field: &Value) -> Result<Column, Error> {
             .as_str()
             .ok_or(Malformed("a column without a name"))?
             .to_owned(),
-        required: match &field["required"] {
-            Value::Null => false,
-            required => (required.as_bool())
-                .ok_or(Malformed("a column's `required` is not true or false"))?,
-        },
+        required: field["required"]
+            .as_bool()
+            .ok_or(Malformed("a column's `required` is not true or false"))?,
         column_type: column_type(&field["type"])?,
         initial_default: Some(&field["initial-default"])
             .filter(|value| !value.is_null())
@@ -331,7 +334,7 @@ mod tests {
         let table = |snapshot: Value| {
             parse(json!({
                 "format-version": 1,
-                "schema": {"fields": [{"id": 1, "name": "a", "type": "int"}]},
+                "schema": {"fields": [{"id": 1, "name": "a", "required": true, "type": "int"}]},
                 "current-snapshot-id": snapshot,
             }))
         };
@@ -364,8 +367,24 @@ mod tests {
             let read = table(snapshot.clone(), json!(true));
             assert!(matches!(read, Err(Malformed(_))), "{snapshot}: {read:?}");
         }
-        let read = table(Value::Null, json!("true"));
-        assert!(matches!(read, Err(Malformed(_))), "{read:?}");
+        for required in [json!("true"), Value::Null] {
+            let read = table(Value::Null, required);
+            assert!(matches!(read, Err(Malformed(_))), "{read:?}");
+        }
+    }
+
+    /// Version 1 may name a snapshot's manifests in it, which is not read; no version leaves both
+    /// out.
+    #[test]
+    fn a_snapshot_without_a_manifest_list_is_refused_only_if_it_names_its_manifests() {
+        let table = |manifests: Value| {
+            parse(json!({
+                "format-version": 1, "schema": {"fields": []}, "current-snapshot-id": 1,
+                "snapshots": [{"snapshot-id": 1, "manifests": manifests}],
+            }))
+        };
+        assert!(matches!(table(json!(["m"])), Err(Unsupported(_))));
+        assert!(matches!(table(Value::Null), Err(Malformed(_))));
     }
 
     #[test]

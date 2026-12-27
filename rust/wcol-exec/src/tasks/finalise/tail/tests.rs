@@ -1,28 +1,34 @@
 use super::*;
 use crate::program::types::{KeyOrder, SortKey, SortTarget};
+use wcol_data::OwnedColumn;
 use wcol_data::{utf8_span, WcolColumn};
 
 const ID: u32 = 7;
 
 /// A batch of one text column, `ID`.
 fn texts(values: &[&str]) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
     let mut offsets = vec![0];
     for value in values {
         offsets.push(offsets[offsets.len() - 1] + value.len() as u32);
     }
     let bytes = values.concat().into_bytes();
-    batch.push_utf8_column(ID, offsets, bytes, vec![1; values.len()]);
-    batch.set_row_count(values.len()).unwrap();
-    batch
+    OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(
+        ID,
+        offsets,
+        bytes,
+        vec![1; values.len()],
+    )])
+    .unwrap()
 }
 
 /// A batch of one integer column, `ID`.
 fn integers(values: &[i64]) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(ID, values.to_vec(), vec![1; values.len()]);
-    batch.set_row_count(values.len()).unwrap();
-    batch
+    OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(
+        ID,
+        values.to_vec(),
+        vec![1; values.len()],
+    )])
+    .unwrap()
 }
 
 /// What a tail of `steps` sends on of `batches`: each row's `ID`, as text.

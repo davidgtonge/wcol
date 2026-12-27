@@ -432,10 +432,7 @@ fn casts_bind_tighter_than_arithmetic() {
     fn item(sql: &str) -> Expr<'_> {
         parse_query(sql).unwrap().select.remove(0).expr
     }
-    let cast = |expr: Expr<'static>, to| Expr::Cast {
-        expr: Box::new(expr),
-        to: Ident(to),
-    };
+    let cast = |expr: Expr<'static>, to| Expr::cast(expr, to);
     let binary = |op, left, right| Expr::Binary {
         op,
         left: Box::new(left),
@@ -487,14 +484,53 @@ fn concat_binds_looser_than_arithmetic() {
 }
 
 #[test]
+fn a_type_has_every_name_of_duckdb_s() {
+    use CastKind::*;
+    for (kind, names) in [
+        (
+            Int32,
+            "INTEGER, int, Int4, INT32, INTEGRAL, SIGNED, \"integer\"",
+        ),
+        (Int64, "BIGINT, int8, INT64, LONG, OID, \"Long\""),
+        (Double, "DOUBLE, double precision, FLOAT8, \"double\""),
+        (Text, "VARCHAR, text, STRING, CHAR, BPCHAR, NVARCHAR"),
+        (Boolean, "BOOLEAN, bool, LOGICAL"),
+        (Date, "DATE, \"date\""),
+        (
+            Timestamp { utc: false },
+            "TIMESTAMP, datetime, TIMESTAMP_US, timestamp without time zone",
+        ),
+        (
+            Timestamp { utc: true },
+            "TIMESTAMPTZ, TIMESTAMP WITH TIME ZONE, \"timestamp with time zone\"",
+        ),
+        (Interval, "INTERVAL"),
+        (Other, "TINYINT, FLOAT, UUID, TIMESTAMP_S, nothing"),
+    ] {
+        for name in names.split(", ") {
+            for sql in [
+                format!("SELECT CAST(a AS {name}) FROM t"),
+                format!("SELECT a::{name} FROM t"),
+            ] {
+                let query = parse_query(&sql).unwrap();
+                let Expr::Cast { to, .. } = query.select[0].expr else {
+                    panic!("expected a cast: {sql}")
+                };
+                assert_eq!(to.kind, kind, "{sql}");
+            }
+        }
+    }
+    assert!(parse_query("SELECT CAST(a AS TIMESTAMP WITH ZONE) FROM t").is_err());
+}
+
+#[test]
 fn a_date_literal_is_its_string_cast() {
     let q = parse_query("SELECT COUNT(*) FROM t WHERE EventDate >= DATE '2013-07-01'").unwrap();
     let Some(Expr::Compare { right, .. }) = &q.where_ else {
         panic!("expected comparison")
     };
-    let day = Box::new(Expr::Str("2013-07-01".into()));
-    let to = Ident("DATE");
-    assert_eq!(right.as_ref(), &Expr::Cast { expr: day, to });
+    let day = Expr::Str("2013-07-01".into());
+    assert_eq!(right.as_ref(), &Expr::cast(day, "DATE"));
 }
 
 #[test]
@@ -1400,6 +1436,69 @@ fn nulls_sort_last_unless_said() {
         ]
     );
     assert!(parse_query("SELECT a FROM t ORDER BY a NULLS").is_err());
+}
+
+#[test]
+#[cfg(feature = "iceberg")]
+fn names_every_table_a_query_reads() {
+    let named = |sql| {
+        let mut names: Vec<_> = (super::names_read(sql).unwrap().iter())
+            .map(|name| name.0)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.join(" ")
+    };
+    assert_eq!(named("SELECT a FROM t WHERE b = 'u'"), "t");
+    assert_eq!(named("SELECT 1"), "");
+    // `b` is read below the inner of two joins.
+    let sql = "SELECT * FROM a JOIN (SELECT k FROM b) AS n ON a.k = n.k JOIN c ON c.k = a.k
+               WHERE a.v > (SELECT AVG(v) FROM d) AND a.k IN (SELECT k FROM e)";
+    assert_eq!(named(sql), "a b c d e");
+    let sql = "WITH w AS (SELECT k FROM a) SELECT k FROM w UNION ALL SELECT k FROM b";
+    assert_eq!(named(sql), "a b w");
+}
+
+#[test]
+#[cfg(feature = "iceberg")]
+fn a_table_may_be_named_with_its_database() {
+    let within = ["awsdatacatalog", "sales"];
+    let alone = |sql| super::tables_alone(sql, &within);
+    let cases = [
+        ("SELECT a FROM orders", "SELECT a FROM orders"),
+        (
+            r#"SELECT "sales"."orders"."a" FROM "AwsDataCatalog"."sales"."orders" LIMIT 1"#,
+            r#"SELECT         "orders"."a" FROM                          "orders" LIMIT 1"#,
+        ),
+        (
+            "SELECT o.a FROM Sales . orders o JOIN sales.lines AS l ON o.k = l.k",
+            "SELECT o.a FROM         orders o JOIN       lines AS l ON o.k = l.k",
+        ),
+        (
+            "WITH w AS (SELECT a FROM sales.orders) SELECT a FROM w WHERE a > (SELECT 1 FROM sales.lines)",
+            "WITH w AS (SELECT a FROM       orders) SELECT a FROM w WHERE a > (SELECT 1 FROM       lines)",
+        ),
+        // A text is none.
+        ("SELECT a FROM t WHERE b = 'sales.orders'", "SELECT a FROM t WHERE b = 'sales.orders'"),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(alone(sql).unwrap(), expected);
+    }
+    for sql in [
+        "SELECT a FROM hr.orders",
+        "SELECT a FROM other.sales.orders",
+        "SELECT a FROM x.awsdatacatalog.sales.orders",
+        "SELECT hr.orders.a FROM orders",
+        "SELECT a FROM orders JOIN hr.orders AS o ON orders.a = o.a",
+        // It is the table, where `orders` alone would be the query.
+        "WITH orders AS (SELECT 1 AS a) SELECT a FROM sales.orders",
+        "WITH Orders AS (SELECT a FROM sales.orders) SELECT a FROM orders",
+    ] {
+        assert!(alone(sql).is_err(), "{sql}");
+    }
+    // Without a database that is known, none is taken for another.
+    let why = parse_query("SELECT a FROM sales.orders").unwrap_err();
+    assert_eq!(why.at, 14);
 }
 
 /// The lexer gives the parser a number's digits alone, so an integer that does not parse is

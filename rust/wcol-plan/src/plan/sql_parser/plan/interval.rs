@@ -2,7 +2,7 @@
 //! `INTERVAL '1 year'` and `INTERVAL 5 DAY` as their text cast to an INTERVAL.
 
 use super::PlanError;
-use crate::plan::sql_parser::{BinOp, Expr};
+use crate::plan::sql_parser::{BinOp, CastKind, Expr};
 
 /// The microseconds of a day.
 pub(in crate::plan::sql_parser) const DAY: i64 = 86_400_000_000;
@@ -96,12 +96,10 @@ pub(in crate::plan::sql_parser) fn unit(name: &str) -> Option<(i64, i64, i64)> {
 /// read the text.
 fn written(expr: &Expr<'_>) -> Option<Option<Interval>> {
     match expr {
-        Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case("interval") => {
-            Some(match expr.as_ref() {
-                Expr::Str(text) => Interval::read(text),
-                _ => None,
-            })
-        }
+        Expr::Cast { expr, to } if to.kind == CastKind::Interval => Some(match expr.as_ref() {
+            Expr::Str(text) => Interval::read(text),
+            _ => None,
+        }),
         _ => None,
     }
 }

@@ -8,5 +8,4 @@ pub mod kmeans;
 pub mod project;
 pub mod range;
 pub mod sort;
-pub mod topk;
 pub mod window;

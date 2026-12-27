@@ -15,7 +15,7 @@ use wcol::native_job::{plan, NativeTable, Runner};
 use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
-use wcol_data::{DictEntries, OwnedWcolBatch};
+use wcol_data::{DictEntries, OwnedColumn, OwnedWcolBatch};
 use wcol_host::run_native::{check_budget, run_native, Order, Source};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::job::PlannerHints;
@@ -59,19 +59,24 @@ fn wide_file(logical: Logical, distinct: usize, group_rows: usize) -> Vec<u8> {
     let mut file = Vec::new();
     for start in (0..ROWS).step_by(8192) {
         let rows = (ROWS - start).min(8192);
-        let mut batch = OwnedWcolBatch::empty();
+        let mut columns = Vec::new();
         for column in 0..COLUMNS {
             let numbers = (start..start + rows).map(|row| row * COLUMNS + column);
             let valid = vec![1; rows];
             if texts {
                 let ids = numbers.map(|number| (number % 1000) as u32).collect();
-                batch.push_dict_id_column(column as u32, ids, valid, dictionary.clone());
+                columns.push(OwnedColumn::dict_id(
+                    column as u32,
+                    ids,
+                    valid,
+                    dictionary.clone(),
+                ));
             } else {
                 let values = numbers.map(|number| (number % distinct) as i64).collect();
-                batch.push_i64_column(column as u32, values, valid);
+                columns.push(OwnedColumn::i64(column as u32, values, valid));
             }
         }
-        batch.set_row_count(rows).unwrap();
+        let batch = OwnedWcolBatch::of_columns(columns).unwrap();
         encode.push_rows(&batch).unwrap();
         encode.take_output(&mut file);
     }

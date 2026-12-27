@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use wcol_data::catalog::PhysicalType;
 
-use wcol_data::{DictEntries, OwnedWcolBatch};
+use wcol_data::{DictEntries, OwnedColumn, OwnedWcolBatch};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 /// Text a file holds at most, in bytes.
@@ -169,19 +169,20 @@ impl Table {
             text_bytes += text.len();
 
             let all = || vec![1; n];
-            let mut batch = OwnedWcolBatch::empty();
-            batch.push_i64_column(0, rows.clone().map(|row| row as i64).collect(), all());
-            batch.push_i64_column(1, k, k_nulls);
-            batch.push_i64_column(2, j, j_nulls);
+            let mut columns = vec![
+                OwnedColumn::i64(0, rows.clone().map(|row| row as i64).collect(), all()),
+                OwnedColumn::i64(1, k, k_nulls),
+                OwnedColumn::i64(2, j, j_nulls),
+            ];
             let v = (0..n).map(|_| rng.below(2001) as i64 - 1000).collect();
-            batch.push_i64_column(3, v, all());
+            columns.push(OwnedColumn::i64(3, v, all()));
             let f = (0..n).map(|_| rng.below(2001) as f64 - 1000.0).collect();
-            batch.push_f64_column(4, f, all());
-            batch.push_utf8_column(5, offsets, text, s_nulls);
+            columns.push(OwnedColumn::f64(4, f, all()));
+            columns.push(OwnedColumn::utf8(5, offsets, text, s_nulls));
             let ids = (0..n).map(|_| rng.below(word_count) as u32).collect();
             let words = words.clone();
-            batch.push_dict_id_column(6, ids, all(), words);
-            batch.set_row_count(n).map_err(|err| err.to_string())?;
+            columns.push(OwnedColumn::dict_id(6, ids, all(), words));
+            let batch = OwnedWcolBatch::of_columns(columns).map_err(|err| err.to_string())?;
             encode.push_rows(&batch).map_err(|err| err.to_string())?;
             encode.take_output(&mut out);
         }

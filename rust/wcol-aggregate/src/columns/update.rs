@@ -29,7 +29,8 @@ impl Columns {
     /// `Overflow` past [`MAX_COUNT`], `TooLong` for a text value past [`MAX_TEXT`], and
     /// `Mismatch` for inputs that are not the aggregates', or a held state's column of another
     /// kind.
-    // Called once a batch, and kept out of its caller, so the loop over rows has the registers.
+    // Called once a batch, and kept out of its caller, so the loop over rows has the registers:
+    // inlined, a query of sketches took 1.76% more instructions (A3, on arm64, 2026-12-27).
     #[inline(never)]
     pub(crate) fn update_held(
         &mut self,
@@ -134,9 +135,9 @@ impl Columns {
     /// an aggregate sharing a count has a NULL among the batch's kept rows; `Overflow` when a
     /// count would pass [`MAX_COUNT`] or an integer sum not fit, that state unchanged but the
     /// batch's earlier runs and other aggregates applied, so it is terminal.
-    ///
-    /// Never inlined: a batch's call is nothing to its loops, and in a function of their own
-    /// their registers and layout do not shift with whatever else the scan inlines.
+    // Never inlined: a batch's call is nothing to its loops, and in a function of their own
+    // their registers and layout do not shift with whatever else the scan inlines. Inlined, a
+    // change to the scan's keying alone gave Q2 2.35% more instructions (2026-12-15).
     #[inline(never)]
     pub(crate) fn update(&mut self, runs: Runs, inputs: &[(Input, i8)]) -> Result<(), AggError> {
         use Input::*;

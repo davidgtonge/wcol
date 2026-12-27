@@ -1014,10 +1014,9 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
             .unwrap()
         })
         .collect();
-    let mut batch = wcol_data::OwnedWcolBatch::empty();
     let rows = ids.len();
-    batch.push_i64_column(pick[0].column, ids, vec![1; rows]);
-    batch.set_row_count(rows).unwrap();
+    let ids = wcol_data::OwnedColumn::i64(pick[0].column, ids, vec![1; rows]);
+    let batch = wcol_data::OwnedWcolBatch::of_columns(vec![ids]).unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch).unwrap();
     egress.push_end().unwrap();
@@ -1114,7 +1113,7 @@ fn ten_picks(columns: &[ResultColumn]) -> Vec<u8> {
 /// step's, holds the rows' ids. A late read's pick prints them alone; a fingerprint query's
 /// groups print their counts before them, which no two share here.
 fn picks(columns: &[ResultColumn], row_group: impl Fn(u32) -> u32) -> Vec<u8> {
-    use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
+    use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress};
     use wcol_exec::program::row_id::{row_id, RowPosition};
     let ids: Vec<i64> = (0..10u32)
         .map(|index| {
@@ -1128,11 +1127,15 @@ fn picks(columns: &[ResultColumn], row_group: impl Fn(u32) -> u32) -> Vec<u8> {
             .unwrap()
         })
         .collect();
-    let mut batch = OwnedWcolBatch::empty();
+    let mut made = Vec::new();
     for column in columns {
-        batch.push_i64_column(column.column, ids.clone(), vec![1; ids.len()]);
+        made.push(OwnedColumn::i64(
+            column.column,
+            ids.clone(),
+            vec![1; ids.len()],
+        ));
     }
-    batch.set_row_count(ids.len()).unwrap();
+    let batch = OwnedWcolBatch::of_columns(made).unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch).unwrap();
     egress.push_end().unwrap();

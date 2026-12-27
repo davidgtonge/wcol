@@ -30,8 +30,6 @@ const DENSE_FIRST: u32 = u32::MAX;
 /// nothing else: [`reindex`] indexes the pairs again, and [`fold_pairs`] folds them.
 ///
 /// [`reindex`]: super::reindex
-// Not part of [`crate::spill::fold`]: its loop over pairs then has every register.
-#[inline(never)]
 pub(crate) fn group_pairs(t: &mut GroupTable, s: &Schema, order: &mut [u32]) -> usize {
     let n = t.len;
     assert!(n < PRESENT as usize, "{n} pairs");

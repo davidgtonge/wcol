@@ -53,16 +53,18 @@ impl ProjectOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::OwnedColumn;
 
     #[test]
     fn project_drops_unlisted_columns_and_keeps_the_mask() {
         let project = ProjectOp::from_columns(vec![1, 2, 3]).unwrap();
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_i64_column(0, vec![0, 2, 0, 5], vec![1, 1, 1, 1]);
-        batch.push_i64_column(1, vec![10, 20, 30, 40], vec![1, 1, 1, 1]);
-        batch.push_i64_column(2, vec![11, 21, 31, 41], vec![1, 1, 1, 1]);
-        batch.push_i64_column(3, vec![1, 2, 3, 4], vec![1, 1, 1, 1]);
-        batch.set_row_count(4).unwrap();
+        let batch = OwnedWcolBatch::of_columns(vec![
+            OwnedColumn::i64(0, vec![0, 2, 0, 5], vec![1, 1, 1, 1]),
+            OwnedColumn::i64(1, vec![10, 20, 30, 40], vec![1, 1, 1, 1]),
+            OwnedColumn::i64(2, vec![11, 21, 31, 41], vec![1, 1, 1, 1]),
+            OwnedColumn::i64(3, vec![1, 2, 3, 4], vec![1, 1, 1, 1]),
+        ])
+        .unwrap();
         let mut mask = SelectionMask::with_rows(4);
         mask.set_selected(1, true);
         mask.set_selected(3, true);

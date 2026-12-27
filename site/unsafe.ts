@@ -44,6 +44,16 @@ const USES: readonly Use[] = [
     files: ["wcol/src/command/args.rs"],
   },
   {
+    what: "A server's background queries",
+    why: "Asks Linux to run a long query at low priority on half the cores, so that short ones do not wait. Only WCOL's server has this",
+    files: ["wcol-server/src/background.rs"],
+  },
+  {
+    what: "The signal that stops a container",
+    why: "Linux drops it unless the program says what to do. Only WCOL's server has this",
+    files: ["wcol-server/src/main.rs"],
+  },
+  {
     what: "Calls to and from Node.js",
     why: "Its interface is C. Only the Node.js package has these",
     files: ["wcol-nodejs/src/napi.rs"],

@@ -16,9 +16,11 @@ mod addresses;
 pub mod client;
 pub mod concurrent;
 mod file;
+pub mod identity;
 pub mod s3;
 mod settings;
 pub mod sign;
+pub mod stop;
 #[cfg(test)]
 mod tests;
 mod ticks;

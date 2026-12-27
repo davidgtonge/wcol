@@ -8,7 +8,7 @@ use super::{room, Form, Open, Reading, Rebuild, Spills};
 use crate::agg;
 use crate::decoded::Decoded;
 use crate::frame::RowsOut;
-use crate::machine::take;
+use crate::receive::take;
 use crate::run::{self, Next};
 use crate::schema::Schema;
 use crate::table::{GroupTable, Short};

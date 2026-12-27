@@ -9,7 +9,7 @@
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{OwnedWcolBatch, WcolBatch, WcolColumn};
+use wcol_data::{OwnedColumn, OwnedWcolBatch, WcolBatch, WcolColumn};
 
 use super::program::{KeyPair, Renamed};
 use crate::tasks::output::combine::RowHashes;
@@ -155,20 +155,18 @@ impl BuildTable {
 
 /// A batch of no rows of the build side's `columns`, typed by `catalog`, as its rows would be
 /// held plain: for a table no build row reached, which still has its NULL row.
-pub(crate) fn no_rows(columns: &[Renamed], catalog: &[CatalogColumn]) -> OwnedWcolBatch {
-    let mut rows = OwnedWcolBatch::empty();
-    for &Renamed { to, .. } in columns {
-        match catalog.get(to as usize) {
-            Some(column) if column.kind == ColumnKind::Text => {
-                rows.push_utf8_column(to, vec![0], Vec::new(), Vec::new())
-            }
-            Some(column) if column.physical.is_float() => {
-                rows.push_f64_column(to, Vec::new(), Vec::new())
-            }
-            _ => rows.push_i64_column(to, Vec::new(), Vec::new()),
+pub(crate) fn no_rows(
+    columns: &[Renamed],
+    catalog: &[CatalogColumn],
+) -> WcolResult<OwnedWcolBatch> {
+    let empty = |&Renamed { to, .. }: &Renamed| match catalog.get(to as usize) {
+        Some(column) if column.kind == ColumnKind::Text => {
+            OwnedColumn::utf8(to, vec![0], Vec::new(), Vec::new())
         }
-    }
-    rows
+        Some(column) if column.physical.is_float() => OwnedColumn::f64(to, Vec::new(), Vec::new()),
+        _ => OwnedColumn::i64(to, Vec::new(), Vec::new()),
+    };
+    OwnedWcolBatch::of_columns(columns.iter().map(empty).collect())
 }
 
 /// What a table of `rows` build rows holds besides them, by a key of `parts` parts whose text is

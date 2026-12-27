@@ -125,7 +125,7 @@ fn a_file_that_changes_fails_the_query_that_reads_it() {
                 let query = open(&path, sql);
                 fs::write(&path, bytes).unwrap();
                 let why = format!("{}: it changed while a query read it", path.display());
-                let changed = WcolError::new(ErrorClass::Retryable, why);
+                let changed = WcolError::new(ErrorClass::Retryable, why).of_source(0);
                 assert_eq!(run(&query, &folder.0), Err(changed), "{way}: {sql}");
                 assert_eq!(folder.names(), ["source.parquet"], "{way}: {sql}");
             }

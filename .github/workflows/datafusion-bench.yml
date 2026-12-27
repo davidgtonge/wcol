@@ -44,9 +44,14 @@ jobs:
       DUCKDB_VERSION: v2.0.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Built for the runner's own processor, what is kept crashes on another kind.
+      - name: Processor
+        run: |
+          echo "PROCESSOR=$(lscpu | sed -n 's/^Model name: *//p' | tr -cs '[:alnum:]\n' -)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust/wcol-datafusion/bench
+          key: ${{ env.PROCESSOR }}
       - name: Build
         working-directory: rust/wcol-datafusion/bench
         env:
@@ -55,6 +60,9 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --release -- -D warnings
           cargo build --locked --release
+          cp target/release/wcol-datafusion-bench "$RUNNER_TEMP/mimalloc"
+          cargo build --locked --release --no-default-features
+          cp target/release/wcol-datafusion-bench "$RUNNER_TEMP/system"
       - name: 10 million rows of hits
         run: |
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/duckdb.tar.gz" "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/${{ matrix.duckdb }}"
@@ -62,11 +70,14 @@ jobs:
           tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP" && ./duckdb < "$GITHUB_WORKSPACE/rust/wcol-datafusion/bench/hits.sql"
       - name: ClickBench
+        # With `pipefail`, which the default lacks: a query that fails has to fail the job.
+        shell: bash
         env:
           RUNS: ${{ inputs.runs || 7 }}
         run: |
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/table.md"
-          echo >> "$RUNNER_TEMP/table.md"
-          rust/wcol-datafusion/bench/target/release/wcol-datafusion-bench \
-            "$RUNNER_TEMP/hits_10m.parquet" clickbench/wcol/queries.sql "$RUNS" | tee -a "$RUNNER_TEMP/table.md"
+          for allocator in mimalloc system; do
+            printf '\n%s\n\n' "Allocator: $allocator"
+            "$RUNNER_TEMP/$allocator" "$RUNNER_TEMP/hits_10m.parquet" clickbench/wcol/queries.sql "$RUNS"
+          done | tee -a "$RUNNER_TEMP/table.md"
           cat "$RUNNER_TEMP/table.md" >> "$GITHUB_STEP_SUMMARY"

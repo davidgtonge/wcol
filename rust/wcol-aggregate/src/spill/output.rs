@@ -11,8 +11,8 @@ use crate::rank;
 use crate::schema::{group_hash, Schema};
 use crate::stream::HEADER_BYTES;
 use crate::table::{
-    self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, FoldError, GroupTable, Part,
-    Short,
+    self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, FoldError, GroupTable,
+    Part, Short,
 };
 use crate::{Error, Folded, Group, Meter, Resident, Scratch, Sent, Setup};
 
@@ -165,7 +165,7 @@ pub(crate) fn unfold(
         return Ok(());
     };
     let (s, g) = (&setup.config.schema, &folded.group);
-    clear(&mut resident.table);
+    clear(&mut resident.table, Find::ByKey);
     loop {
         let batch = Batch {
             key_offsets: &[0, len as u32],
@@ -211,7 +211,7 @@ pub(crate) fn send(
 /// The table's groups are output, or carried: empty it, storing keys as the schema does again
 /// where its pairs folded ([`table::store_as`]), for the next partition.
 pub(crate) fn output_done(s: &Schema, table: &mut GroupTable) {
-    clear(table);
+    clear(table, Find::ByKey);
     table::store_as(table, s.packing());
 }
 

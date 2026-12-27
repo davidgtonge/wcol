@@ -1,5 +1,4 @@
 use super::*;
-use http::Method;
 use wcol_aggregate::{canonical_key_hash, frame, pack, schema, table};
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 use wcol_data::error::ErrorClass;
@@ -8,6 +7,7 @@ use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::tasks::reduce::encode_program;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::transport::port_budget::Slots;
+use wcol_http::Method;
 
 /// The INT32 column the reducer groups by.
 fn region() -> CatalogColumn {
@@ -96,14 +96,16 @@ fn call(state: &Arc<State>, method: Method, target: &str, body: &mut dyn Read) -
         Request {
             method,
             target,
+            headers: Vec::new(),
             body,
+            is_gone: &|| false,
         },
     )
 }
 
 fn code(reply: Reply) -> u16 {
     match reply {
-        Reply::Text(code, _) => code,
+        Reply::Text(code, _) | Reply::Json(code, ..) => code,
         Reply::Stream(_) => 200,
     }
 }
@@ -311,7 +313,7 @@ fn a_program_past_its_length_is_refused_before_it_is_held() {
 fn said(reply: Reply) -> (u16, String) {
     match reply {
         Reply::Text(code, text) => (code, text),
-        Reply::Stream(_) => panic!("a stream, not a short answer"),
+        Reply::Json(..) | Reply::Stream(_) => panic!("not a short answer"),
     }
 }
 

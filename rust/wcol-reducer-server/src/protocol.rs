@@ -8,7 +8,7 @@ use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_host::run_native::NativeError;
 
-use crate::http::Method;
+use wcol_http::Method;
 
 /// What a request asks for, its arguments parsed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

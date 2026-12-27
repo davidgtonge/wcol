@@ -172,6 +172,8 @@ impl fmt::Display for Left {
 /// A part of a plan that WCOL can do.
 pub struct Part {
     pub select: Select,
+    /// DataFusion's own for the same rows.
+    pub plan: LogicalPlan,
     /// The table that it is over.
     pub scan: TableScan,
 }
@@ -184,20 +186,30 @@ pub fn part(plan: &LogicalPlan) -> Option<Result<Part, Left>> {
         matches!(select.of, Rows::Groups(_)).then_some((select, scan))
     };
     let part = match plan {
-        LogicalPlan::Aggregate(_) => Select::of(plan),
-        LogicalPlan::Filter(_) => Ok(grouped(plan)?),
+        LogicalPlan::Aggregate(_) => Select::of(plan).map(|part| (part, plan.clone())),
+        LogicalPlan::Filter(_) => Ok((grouped(plan)?, plan.clone())),
         LogicalPlan::Sort(Sort {
             expr,
             input,
             fetch: Some(fetch),
-        }) => Select::of(input).and_then(|(select, scan)| Ok((select.first(expr, *fetch)?, scan))),
+        }) => Select::of(input).and_then(|(select, scan)| {
+            let first = select.first(expr, *fetch)?;
+            Ok(((first, scan), plan.clone()))
+        }),
         LogicalPlan::Limit(limit) => {
             let (select, scan) = grouped(&limit.input)?;
-            Ok((select.limited(most(limit)?), scan))
+            let most = most(limit)?;
+            // Without its OFFSET, which stays above.
+            let first = LogicalPlan::Limit(Limit {
+                skip: None,
+                fetch: Some(Box::new(datafusion_expr::lit(i64::try_from(most).ok()?))),
+                input: Arc::clone(&limit.input),
+            });
+            Ok(((select.limited(most), scan), first))
         }
         _ => return None,
     };
-    Some(part.map(|(select, scan)| Part { select, scan }))
+    Some(part.map(|((select, scan), plan)| Part { select, plan, scan }))
 }
 
 /// `plan`, which is a [`part`], with that done by `answer`, whose columns are [`Select::fields`].

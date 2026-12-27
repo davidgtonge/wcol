@@ -1,5 +1,6 @@
 //! The files of DataFusion's Parquet tables, open for WCOL.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -36,15 +37,22 @@ pub struct Files {
 
 struct Kept {
     paths: Vec<PathBuf>,
-    tables: Arc<Tables>,
+    open: Arc<Open>,
     bytes: usize,
+}
+
+/// A table that is open, and what queries found of it that is so for as long as it is.
+pub struct Open {
+    pub tables: Arc<Tables>,
+    /// The type that WCOL gives each column as, of those that were read.
+    types: Mutex<HashMap<String, DataType>>,
 }
 
 impl Files {
     /// The table of the files at `paths`. It may read their metadata, and so block.
-    pub fn open(&self, paths: Vec<PathBuf>) -> WcolResult<Arc<Tables>> {
-        if let Some(tables) = self.current(&paths) {
-            return Ok(tables);
+    pub fn open(&self, paths: Vec<PathBuf>) -> WcolResult<Arc<Open>> {
+        if let Some(open) = self.current(&paths) {
+            return Ok(open);
         }
         let table = Table {
             name: NAME.into(),
@@ -53,25 +61,28 @@ impl Files {
             uncut: false,
         };
         self.make_room(paths.len());
-        let tables = Arc::new(Tables::open(vec![table])?);
+        let open = Arc::new(Open {
+            tables: Arc::new(Tables::open(vec![table])?),
+            types: Mutex::default(),
+        });
         self.keep(Kept {
             paths,
-            bytes: metadata_bytes(&tables),
-            tables: Arc::clone(&tables),
+            bytes: metadata_bytes(&open.tables),
+            open: Arc::clone(&open),
         });
-        Ok(tables)
+        Ok(open)
     }
 
-    fn current(&self, paths: &[PathBuf]) -> Option<Arc<Tables>> {
+    fn current(&self, paths: &[PathBuf]) -> Option<Arc<Open>> {
         let of = |kept: &Kept| kept.paths == paths;
-        let tables = {
+        let open = {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             let at = kept.iter().position(of)?;
             kept[at..].rotate_left(1);
-            Arc::clone(&kept.last()?.tables)
+            Arc::clone(&kept.last()?.open)
         };
         // Asks the disk, with nothing locked.
-        tables.current().then_some(tables)
+        open.tables.current().then_some(open)
     }
 
     fn keep(&self, new: Kept) {
@@ -167,9 +178,9 @@ pub fn decoded(tables: &Tables) -> Result<(), Left> {
     all_read.then_some(()).ok_or(Left::Table(why))
 }
 
-/// Whether `tables` has each column of `scan`, and those of its filters, by the same name and of the
+/// Whether `open` has each column of `scan`, and those of its filters, by the same name and of the
 /// type that DataFusion reads it as.
-pub fn same_columns(scan: &TableScan, tables: &Arc<Tables>, limits: Limits) -> Result<(), Left> {
+pub fn same_columns(scan: &TableScan, open: &Open, limits: Limits) -> Result<(), Left> {
     let table = scan.source.schema();
     let read = scan.projected_schema.fields().iter();
     let mut names: Vec<&str> = read.map(|field| field.name().as_str()).collect();
@@ -183,7 +194,7 @@ pub fn same_columns(scan: &TableScan, tables: &Arc<Tables>, limits: Limits) -> R
         return Ok(());
     }
     // WCOL takes no table whose files' columns differ from its first's.
-    let leaves = match tables.files().next() {
+    let leaves = match open.tables.files().next() {
         Some(TableFile::Parquet(footer)) => footer.leaves.as_slice(),
         _ => &[],
     };
@@ -197,20 +208,35 @@ pub fn same_columns(scan: &TableScan, tables: &Arc<Tables>, limits: Limits) -> R
     if let Some(name) = names.iter().find(|name| !is_the_one(name)) {
         return Err(Left::Column(name.to_string()));
     }
-    let quoted: Vec<String> = names.iter().map(|name| filter::quoted(name)).collect();
-    let query = Query {
-        tables: Arc::clone(tables),
-        sql: format!("SELECT {} FROM {NAME}", quoted.join(", ")),
-        limits,
-    };
-    let refused = |why: wcol::WcolError| Left::Refused(why.as_str().into());
-    let given = wcol_arrow::answer_schema(query, Threads::new(1)).map_err(refused)?;
-    for (name, given) in names.iter().zip(given.fields()) {
-        if !type_of(&table, name).is_some_and(|ty| is_read_as(&ty, given.data_type())) {
+    for (name, given) in names.iter().zip(open.types_of(&names, limits)?) {
+        if !type_of(&table, name).is_some_and(|ty| is_read_as(&ty, &given)) {
             return Err(Left::Column(name.to_string()));
         }
     }
     Ok(())
+}
+
+impl Open {
+    /// The type of each column of `names`. WCOL is asked for those that no query has read, by
+    /// planning one, which a short query would feel.
+    fn types_of(&self, names: &[&str], limits: Limits) -> Result<Vec<DataType>, Left> {
+        let mut types = self.types.lock().unwrap_or_else(PoisonError::into_inner);
+        let unknown = names.iter().filter(|name| !types.contains_key(**name));
+        let unknown: Vec<&str> = unknown.copied().collect();
+        if !unknown.is_empty() {
+            let quoted: Vec<String> = unknown.iter().map(|name| filter::quoted(name)).collect();
+            let query = Query {
+                tables: Arc::clone(&self.tables),
+                sql: format!("SELECT {} FROM {NAME}", quoted.join(", ")),
+                limits,
+            };
+            let refused = |why: wcol::WcolError| Left::Refused(why.as_str().into());
+            let given = wcol_arrow::answer_schema(query, Threads::new(1)).map_err(refused)?;
+            let given = given.fields().iter().map(|field| field.data_type().clone());
+            types.extend(unknown.into_iter().map(String::from).zip(given));
+        }
+        Ok(names.iter().map(|name| types[*name].clone()).collect())
+    }
 }
 
 fn type_of(schema: &Schema, name: &str) -> Option<DataType> {

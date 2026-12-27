@@ -18,7 +18,7 @@ const CASES: [Cases; 4] = [
             // Each scan writes its rows.
             ("SELECT * FROM t WHERE n % 10 = 0", 3),
             // Workers each sort and write a range.
-            ("SELECT n, s FROM t WHERE n % 10 = 0 ORDER BY n DESC", 2),
+            ("SELECT n, s FROM t WHERE n % 10 = 0 ORDER BY n DESC", 3),
             // One root sorts, or stops.
             ("SELECT s, n FROM t ORDER BY s, n LIMIT 700", 1),
             // Aggregates: of groups, and of all rows.
@@ -141,11 +141,11 @@ fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     };
     let ranges = fixture_path(RANGES);
     sorted(&ranges, written, Target::File(source.clone()), threads());
-    // Its integers have bounds, and two workers.
+    // Its integers have bounds, and a worker for each scan the host may run.
     let many = folder.join("bounded");
     let by_integer = "SELECT n FROM t ORDER BY n DESC";
     let exported = sorted(&source, by_integer, Target::Folder(many), threads());
-    assert_eq!(exported.written.files, 2);
+    assert_eq!(exported.written.files, 3);
     let queries = [
         "SELECT n FROM t ORDER BY x, n",
         "SELECT n FROM t ORDER BY x DESC, n",
@@ -427,6 +427,19 @@ fn options_size_the_files_and_row_groups() {
     let target = Target::Folder(few.clone());
     let exported = export(&source, sql, target, &options, threads(), BUDGET).unwrap();
     assert_eq!(exported.written.files, 1);
+    // A sorted folder's range workers are no more than the files asked for.
+    let sorted = "SELECT * FROM t ORDER BY n";
+    // The planner takes a value for 16 bytes.
+    let columns = footer(&File::open(&source).unwrap()).unwrap().leaves.len() as u64;
+    for (bytes, files) in [(1, 3), (6144 * 16 * columns / 2, 2)] {
+        let options = Options {
+            target_file_bytes: NonZeroU64::new(bytes),
+            ..Options::default()
+        };
+        let target = Target::Folder(folder.join(&format!("sorted{files}")));
+        let exported = export(&source, sorted, target, &options, threads(), BUDGET).unwrap();
+        assert_eq!(exported.written.files, files);
+    }
     let options = Options {
         target_row_group_rows: NonZeroU32::new(1000),
         ..Options::default()

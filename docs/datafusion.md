@@ -45,7 +45,7 @@ faster" is against the better of DataFusion with its filters pushed down and wit
 
 | Kind | WCOL does it | ClickBench's | Times faster |
 | --- | --- | --- | --- |
-| The first groups, with `COUNT`, `MIN`, `MAX` or no aggregate | yes | 16 queries | 0.9 to 8.8 |
+| The first groups, with `COUNT`, `MIN`, `MAX` or no aggregate | yes | 16 queries | 1.0 to 8.8 |
 | The first rows by an order, with a filter | yes | Q23 to Q26 | 1.3 to 2.4 |
 | The first rows by an order of a whole table | no | none | not measured |
 | The first groups with `SUM`, `AVG`, `COUNT(DISTINCT)`, or `MIN` or `MAX` of text | no | Q9, Q21, Q22, Q27, Q28, Q30 to Q32 | |
@@ -54,8 +54,10 @@ faster" is against the better of DataFusion with its filters pushed down and wit
 | Groups without a `LIMIT` | no | none | not measured |
 | One group of all rows | no | Q0 to Q3, Q6, Q20, Q29 | |
 
-- **The one slower is Q41,** by a tenth: 24 ms for 22. It and the other short queries, Q36 to Q42,
-  take up to twice the CPU time of DataFusion, which reads their few row groups on fewer threads.
+- **Q41 is level.** It and the other short queries, Q36 to Q42, take up to twice the CPU time of
+  DataFusion, which reads their few row groups on fewer threads.
+- **Planning takes about a millisecond more** for a short query, and up to four for one that reads
+  every row group of a large file: WCOL plans its part, and DataFusion the same one to stand by.
 - **What WCOL may answer otherwise stays with DataFusion,** as [below](#ordinary-sql-over-a-wcol-table),
   and so does a table with partition columns, encrypted files, files not on this machine's disk, or
   files whose columns differ from each other's. So does a column whose name has capitals where the
@@ -65,18 +67,21 @@ faster" is against the better of DataFusion with its filters pushed down and wit
   `wcol`'s feature `zstd`, and gzip with `gzip`. DataFusion reads both, so without the features these
   files are just no faster.
 - **It is decided as a query is planned.** `EXPLAIN` shows WCOL's part as `WcolExec`, with its SQL,
-  and `EXPLAIN VERBOSE` says why there is none. Once WCOL runs a query, an error of its is the
-  query's.
+  and `EXPLAIN VERBOSE` says why there is none.
+- **What WCOL refuses as it runs, DataFusion does.** No plan can tell how long a text is, or how much
+  memory is left. WCOL refuses a query if the keys of a group are together longer than 64 KiB, if a row
+  of the first rows by an order is, with what it is ordered by, or if it needs more memory than it is
+  given. Then DataFusion's own plan of the part runs, from the start, and `EXPLAIN ANALYZE` says so
+  with WCOL's reason, as `wcol_refused`. The query takes the time of both, so leave a `GROUP BY` of
+  whole documents to a session without WCOL. Any other error of WCOL's is the query's, and so is any
+  after its first rows.
 - **A table of more than 100 files stays too.** WCOL has each file open for as long as it reads the
   table, and up to 100 between queries, out of those that your program may have open. macOS lets a
   program have 256 unless told otherwise.
 - **Which rows are given may differ** from DataFusion's among those that tie at a `LIMIT`.
-- **Long text may fail,** where DataFusion answers. It is an error if the keys of a group are together
-  longer than 64 KiB, or if a row of the first rows by an order is, with what it is ordered by. No
-  plan can tell: leave such queries, as a `GROUP BY` of whole documents, to a session without WCOL.
 - **Memory is the session's pool's:** half of it at most, taken when the query starts. If the pool has
-  less left, WCOL asks for half as much until it is given it, and plans the query again for that. It
-  fails if there is not 64 MiB, and a pool under 128 MiB is DataFusion's alone. Without a limit on the
+  less left, WCOL asks for half as much until it is given it, and plans the query again for that. With
+  less than 64 MiB left it refuses the query, and a pool under 128 MiB is DataFusion's alone. Without a limit on the
   pool, it is up to half of the machine's.
 - **It writes to temporary files** past that, in the system's folder for them (`TMPDIR`). The folders
   and the limit of the session's disk manager are not WCOL's, so set `TMPDIR` too if you chose a

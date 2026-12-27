@@ -1,6 +1,9 @@
+use super::write::{header_len, SIZING_STEP};
 use super::*;
-
-use crate::{DictEntries, DictRef, Entries};
+use crate::error::{WcolError, WcolResult};
+use crate::{
+    DictEntries, DictRef, Entries, FloatValues, IntValues, OwnedWcolBatch, WcolBatch, WcolColumn,
+};
 
 /// `body`'s batch, its dictionary columns' dictionaries of `entries` entries.
 fn decode_with(body: &[u8], entries: usize) -> WcolResult<OwnedWcolBatch> {

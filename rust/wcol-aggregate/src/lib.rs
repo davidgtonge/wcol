@@ -305,9 +305,10 @@ struct Input {
 /// The resident groups, and the bytes they may take.
 struct Resident {
     table: GroupTable,
-    /// Resident group ids, [`spill::ORDER_WORDS`] words a group the table has room for: by
-    /// partition while spilling, and each pair's group, then each group's sizes, while pairs
-    /// fold ([`table::group_pairs`]).
+    /// [`spill::ORDER_WORDS`] words a group the table has room for. While a spill writes them, the
+    /// groups' ids by partition. At any other time room for one call: the ids of the groups an
+    /// output keeps, or each pair's group, then each group's sizes, as pairs fold
+    /// ([`table::group_pairs`]).
     order: Box<[u32]>,
     /// Bytes the table and `order` may hold: the floor's, the table at its opening size with
     /// every column at its widest, and the extra bytes of every growth, granted by the host or,

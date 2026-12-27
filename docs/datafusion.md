@@ -52,32 +52,44 @@ with the system's allocator:
 | `COUNT(DISTINCT)` of a whole table or what a filter keeps | Q4, Q5 | 1.3 | 1.1 to 1.4 | 1.2 to 1.5 | 1.0 to 1.4 |
 | `COUNT`, `MIN` or `MAX` of what a filter keeps | Q1, Q20 | 1.3 to 1.8 | 1.1 to 1.7 | 1.8 to 1.9 | 1.4 to 1.8 |
 
-These stay with DataFusion. "Times faster" is what WCOL would be, with mimalloc, on an Intel Xeon
-6975P-C and a Neoverse-N2. Those runs are of before the bench kept its builds apart by processor, so
-the Xeon may have run some code that was built for another:
+These are WCOL's from 30 million rows. The figures are for 30 and 100 million, on an Intel Xeon
+Platinum 8573C and a Neoverse-V3:
 
-| Kind that WCOL does not do | ClickBench's | Xeon | Neoverse |
+| Kind that WCOL does over a larger table | ClickBench's | Rows | Xeon, mimalloc | Xeon, system | Neoverse, mimalloc | Neoverse, system |
+| --- | --- | --- | --- | --- | --- | --- |
+| The first groups, with `COUNT(DISTINCT)` | Q8 to Q11, Q13, Q22 | 30M | 1.1 to 1.6 | 1.0 to 1.7 | 1.4 to 1.7 | 1.2 to 1.8 |
+| | | 100M | 1.1 to 1.5 | 1.1 to 1.7 | 1.2 to 1.5 | 1.2 to 1.7 |
+| The first groups by one key of 16 bits or fewer, with `COUNT`, `MIN` or `MAX` | Q7 | 30M | 1.1 | 1.1 | 1.6 | 1.5 |
+| | | 100M | 1.3 | 1.3 | 2.2 | 2.3 |
+| `SUM` or `AVG` of a whole table | Q2, Q3, Q29 | 30M | 1.1 to 1.2 | 1.1 to 1.2 | 1.2 to 1.4 | 1.2 to 1.3 |
+| | | 100M | 1.2 to 1.3 | 1.2 to 1.3 | 1.2 to 1.5 | 1.2 to 1.4 |
+
+These stay with DataFusion at any size. The figures are what WCOL would be on the same two, with
+either allocator:
+
+| Kind that WCOL does not do | ClickBench's | 10M rows | 100M rows |
 | --- | --- | --- | --- |
-| The first groups, with `COUNT(DISTINCT)` | Q8 to Q11, Q13, Q22 | 0.8 to 1.7 | 1.0 to 1.6 |
-| The first groups, with any other `SUM` or `AVG` | Q30 to Q32 | 0.8 to 1.1 | 0.9 to 1.2 |
-| The first groups by one key of 16 bits or fewer | Q7 | 0.9 | 1.5 |
-| `SUM` or `AVG` of a whole table or what a filter keeps | Q2, Q3, Q29 | 0.9 to 1.0 | 1.1 to 1.2 |
-| `COUNT`, `MIN` or `MAX` of a whole table | Q0, Q6 | 0.6 | 0.6 |
+| The first groups, with any other `SUM` or `AVG` | Q30 to Q32 | 0.8 to 1.4 | 0.6 to 1.4 |
+| `COUNT`, `MIN` or `MAX` of a whole table | Q0, Q6 | 0.6 to 0.8 | 0.5 to 0.8 |
+| `SUM` or `AVG` of what a filter keeps | none | not measured | not measured |
 | The first rows by an order of a whole table | none | not measured | not measured |
-| Groups without a `LIMIT` | none | not measured | not measured |
+| Groups without a `LIMIT` or an order | none | not measured | not measured |
 
 - **The least gained is on Q14:** 1.03 times faster on the EPYC with mimalloc, and 0.92 with the
   system's allocator. The short queries, Q36 to Q42, take up to 2.1 times the CPU time of DataFusion
   there, which reads their few row groups on fewer threads.
-- **A small table stays with DataFusion:** under 3 million rows, and under 10 million for a
-  `COUNT(DISTINCT)` of a whole table or what a filter keeps. Opening WCOL's scans takes longer there
-  than it wins. DataFusion knows the rows from the files' footers before either plans, and
-  `EXPLAIN VERBOSE` says how many there are. A session that collects no statistics does not know, so
-  WCOL does its small tables too, and may be slower.
+- **A small table stays with DataFusion:** under 3 million rows, under 10 million for a
+  `COUNT(DISTINCT)` of a whole table or what a filter keeps, and under 30 million for the kinds of
+  the second table, some of whose queries take up to 1.7 times as long at 10 million. Opening WCOL's
+  scans takes longer there than it wins. DataFusion knows the rows from the files' footers before
+  either plans, and `EXPLAIN VERBOSE` says how many there are. A session that collects no statistics
+  does not know, so WCOL does its small tables too, and may be slower.
 - **From 3 to 5 million rows WCOL is 1.5 to 1.8 times faster,** by geometric mean of the 11 queries
   timed there that it is given, on the Xeon and the Neoverse. With the system's allocator three may
   still lose: Q1 took up to 1.2 times as long, and Q12 and Q21 up to 1.04. Of the
   `COUNT(DISTINCT)`s, Q5 won there and Q4 took up to 1.5 times as long.
+- **A `COUNT(DISTINCT)` by groups may take more CPU time** at 30 million rows, while it ends sooner:
+  Q9 to Q11 take up to 1.2 times that of DataFusion. At 100 million they take at most 1.1 times.
 - **mimalloc makes both faster, and WCOL by more.** The 43 queries together take DataFusion 12 to
   15% less time with it than with the system's allocator, and 13 to 17% less with WCOL beside it. On
   the smallest tables that WCOL does, it matters more.

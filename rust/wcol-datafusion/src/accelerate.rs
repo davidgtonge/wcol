@@ -67,17 +67,27 @@ fn least_rows(kind: Kind) -> Option<usize> {
             works_out: Aggregates::Distinct,
             ..
         } => Some(10_000_000),
+        Kind::FirstGroups(Aggregates::Distinct)
+        | Kind::FirstBySmallKey(Aggregates::Counts)
+        | Kind::Whole {
+            works_out: Aggregates::Sums,
+            filtered: false,
+        } => Some(30_000_000),
         // Of every row, DataFusion has counts, MIN and MAX in the files' metadata.
         Kind::Whole {
             works_out: Aggregates::None | Aggregates::Counts,
             filtered: false,
         }
         | Kind::Whole {
-            works_out: Aggregates::Lengths | Aggregates::Sums,
+            works_out: Aggregates::Lengths,
             ..
         }
+        | Kind::Whole {
+            works_out: Aggregates::Sums,
+            filtered: true,
+        }
         | Kind::First { filtered: false }
-        | Kind::FirstGroups(Aggregates::Sums | Aggregates::Distinct)
+        | Kind::FirstGroups(Aggregates::Sums)
         | Kind::FirstBySmallKey(_)
         | Kind::Groups(_) => None,
     }

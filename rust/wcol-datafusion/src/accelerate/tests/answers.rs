@@ -299,24 +299,24 @@ async fn what_is_left_says_why() {
             "faster at Whole { works_out: Counts, filtered: false }",
         ),
         (
-            "SELECT i16, COUNT(*) FROM t GROUP BY i16 LIMIT 100000",
-            "at FirstBySmallKey(Counts)",
+            "SELECT i16, SUM(i32) FROM t GROUP BY i16 LIMIT 100000",
+            "at FirstBySmallKey(Sums)",
         ),
         (
             "SELECT text, SUM(i32) FROM t GROUP BY text LIMIT 100000",
             "at FirstGroups(Sums)",
         ),
         (
-            "SELECT text, COUNT(DISTINCT i32), COUNT(*) FROM t GROUP BY text LIMIT 100000",
-            "at FirstGroups(Distinct)",
+            "SELECT text, COUNT(DISTINCT i32), COUNT(*) FROM t GROUP BY text",
+            "at Groups(Distinct)",
         ),
         (
             "SELECT text, COUNT(*) FROM t GROUP BY text",
             "at Groups(Counts)",
         ),
         (
-            "SELECT text, COUNT(DISTINCT i32) AS c FROM t GROUP BY text ORDER BY c LIMIT 3",
-            "(Distinct)",
+            "SELECT SUM(i32) FROM t WHERE i32 > 3",
+            "works_out: Sums, filtered: true",
         ),
         (
             "SELECT SUM(LENGTH(text)) FROM t WHERE i32 > 3",

@@ -119,7 +119,7 @@ fn or_zero<'a>(lookup: &Lookup<'a>) -> Expr<'a> {
     let mut value = lookup.value.clone();
     visit_mut(&mut value, &mut |expr| {
         if matches!(*expr, Expr::Ident(name) if count(name)) {
-            *expr = Expr::call("coalesce", [expr.clone(), Expr::Int(0)]);
+            *expr = Expr::coalesce([expr.clone(), Expr::Int(0)]);
             return false;
         }
         true

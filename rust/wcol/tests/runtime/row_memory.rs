@@ -143,6 +143,51 @@ fn a_scan_holds_an_in_list_within_its_floor() {
     }
 }
 
+/// A scan that sends its rows to the parts of a join holds each batch's split within its floor: the
+/// rows' numbers, each part's list of its own, and their keys. One column of one key hides least of
+/// them, and `IN` a subquery's whole column joins on it.
+#[test]
+fn a_scan_splits_rows_by_hash_within_its_floor() {
+    let sql = "SELECT COUNT(*) FROM hits WHERE WatchID IN (SELECT WatchID FROM hits)";
+    for batch_rows in [BATCH_ROWS / 4, BATCH_ROWS] {
+        if let Err(why) = run_batches(sql, 1, Executor::Single(Order::Tiers), batch_rows) {
+            panic!("in batches of {batch_rows}: {why}");
+        }
+    }
+}
+
+/// A scan holds each column it computes within its floor, not its rows alone: each quantile here
+/// is a few columns, among them a `CASE`, so eight are more than the floor has to spare.
+#[test]
+fn a_scan_holds_the_columns_it_computes_within_its_floor() {
+    let quantile = |tenth: u32| {
+        format!("QUANTILE_CONT(CAST(RegionID AS DOUBLE) / {}, 0.{tenth}) FILTER (WHERE CounterID > {tenth})", tenth + 1)
+    };
+    let quantiles: Vec<String> = (1..=8).map(quantile).collect();
+    let sql = format!("SELECT {} FROM hits", quantiles.join(", "));
+    if let Err(why) = run(&sql, 1, Executor::Single(Order::Tiers)) {
+        panic!("{why}");
+    }
+}
+
+/// So are the numbers it reads from a dictionary's texts, a column for each type and each way to
+/// fail: twelve columns' rows are more than the floor has to spare.
+#[test]
+fn a_scan_holds_the_numbers_it_reads_from_text_within_its_floor() {
+    let mut casts = Vec::new();
+    for text in ["HitColor", "FlashMinor2"] {
+        for ty in ["INTEGER", "BIGINT", "DOUBLE"] {
+            casts.push(format!("MAX(CAST({text} AS {ty}))"));
+            casts.push(format!("MAX(TRY_CAST({text} AS {ty}))"));
+        }
+    }
+    let numbers = "HitColor <> 'g' AND FlashMinor2 = '700'";
+    let sql = format!("SELECT {} FROM hits WHERE {numbers}", casts.join(", "));
+    if let Err(why) = run(&sql, 1, Executor::Single(Order::Tiers)) {
+        panic!("{why}");
+    }
+}
+
 /// A join holds an input slot's rows within its floor, however small the batches they come in:
 /// a slot of small batches holds many.
 #[test]

@@ -49,6 +49,12 @@ impl RowHashes {
         })
     }
 
+    /// What hashing `batch_rows` rows holds: [`ROW_HASH_BYTES`] and a key's fixed part each. A
+    /// text key's bytes are its column's.
+    pub(crate) fn bytes_for(&self, batch_rows: usize) -> Option<usize> {
+        batch_rows.checked_mul(ROW_HASH_BYTES + self.schema.min_stored_key_bytes())
+    }
+
     /// The hash of each of `rows`' keys in `batch`, in order.
     pub(crate) fn hash(&mut self, batch: &WcolBatch<'_>, rows: &[u32]) -> WcolResult<&[u64]> {
         place(&mut self.places, &self.inputs, batch)?;

@@ -6,9 +6,8 @@ fn bounds(transform: &str, of: ColumnType, lower: Part<'_>, upper: Part<'_>) -> 
     let json = serde_json::json!({"partition-specs": [{"spec-id": 3, "fields": [
         {"source-id": 7, "field-id": 1000, "name": "p", "transform": transform}
     ]}]});
-    let specs = specs(&json);
-    assert!(spec(&specs, 0).is_none());
-    spec(&specs, 3).unwrap().fields[0].bounds(of, lower, upper)
+    let specs = specs(&json).unwrap();
+    specs[0].fields[0].of?.bounds(of, lower, upper)
 }
 
 /// The first days of months, by another calendar's count.

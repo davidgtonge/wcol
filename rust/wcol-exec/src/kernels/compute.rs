@@ -330,6 +330,34 @@ impl Kind {
     }
 }
 
+/// What the [`Kind`] of a column of `expr` holds in a box: itself, and what a `CASE` or a `||`
+/// lists of its values or parts. A comparison and a cast are each counted as the larger of their
+/// two kinds.
+fn boxed_bytes(expr: &ColumnExpr) -> usize {
+    match expr {
+        ColumnExpr::Fingerprint { .. } => size_of::<Fingerprints>(),
+        ColumnExpr::Compare { .. } => size_of::<Number>().max(size_of::<TextCompare>()),
+        ColumnExpr::Cast { .. } => size_of::<Number>().max(size_of::<ReadNumber>()),
+        ColumnExpr::Arith { .. }
+        | ColumnExpr::Math { .. }
+        | ColumnExpr::Round { .. }
+        | ColumnExpr::DatePart { .. }
+        | ColumnExpr::DateTrunc { .. }
+        | ColumnExpr::DateSub { .. }
+        | ColumnExpr::AddInterval { .. } => size_of::<Number>(),
+        ColumnExpr::MapText { .. } => size_of::<Text>(),
+        ColumnExpr::Case { branches, .. } => Case::own_bytes(branches.len() + 1),
+        ColumnExpr::Concat { parts } => size_of::<Concat>() + size_of_val(&parts[..]),
+        ColumnExpr::Strftime { .. } => size_of::<Strftime>(),
+        ColumnExpr::MinuteOfHour { .. }
+        | ColumnExpr::ByteLength { .. }
+        | ColumnExpr::CharLength { .. }
+        | ColumnExpr::FingerprintHigh { .. }
+        | ColumnExpr::RowId
+        | ColumnExpr::Constant(_) => 0,
+    }
+}
+
 impl Computing {
     /// Open `computed` over a scan of `catalog` that reads the columns `read` says, in
     /// `limits`, all in one stage: each column it reads must be a read column or a computed
@@ -384,16 +412,16 @@ impl Computing {
         Ok(Self { ends, ..opened })
     }
 
-    /// What `computed` holds at most in `limits`: each column's rows, and the dictionary it
-    /// derives from its input's. The scanner charges a dictionary of `n` entries at least
-    /// `4n` bytes, and a text one its entries' bytes and 4 bytes an entry besides: a derived
-    /// integer entry takes 8, a replaced text entry the most its replacement writes and 4.
-    /// A text `CASE` holds its values' rows or their dictionaries back to back ([`Bound`]),
-    /// its predicates a byte for each entry of their columns' dictionaries, and a mask of the
-    /// rows left. A mapped text column holds the most its map writes of its input's rows or
-    /// dictionary; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of a
-    /// batch's values [`seen_bytes`]. A number read from text holds each dictionary entry's. A `||`
-    /// holds its parts' rows back to back, and a mask.
+    /// What `computed` holds at most in `limits`: each column itself ([`boxed_bytes`]), its rows,
+    /// and the dictionary it derives from its input's. The scanner charges a dictionary of `n`
+    /// entries at least `4n` bytes, and a text one its entries' bytes and 4 bytes an entry
+    /// besides: a derived integer entry takes 8, a replaced text entry the most its replacement
+    /// writes and 4. A text `CASE` holds its values' rows or their dictionaries back to back
+    /// ([`Bound`]), its predicates a byte for each entry of their columns' dictionaries, and a
+    /// mask of the rows left. A mapped text column holds the most its map writes of its input's
+    /// rows or dictionary; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of
+    /// a batch's values [`seen_bytes`]. A number read from text holds each dictionary entry's,
+    /// and its column's name. A `||` holds its parts' rows back to back, and a mask.
     pub(crate) fn bytes_for(
         computed: &[Computed],
         catalog: &[CatalogColumn],
@@ -427,7 +455,10 @@ impl Computing {
                 // Both halves of each row, and of each dictionary entry.
                 ColumnExpr::Fingerprint { .. } => 2 * ints + 4 * dictionary_bytes,
                 // A number or none, 16 bytes, of each entry.
-                ColumnExpr::Cast { column, .. } if of_text(*column) => ints + 4 * dictionary_bytes,
+                ColumnExpr::Cast { column, .. } if of_text(*column) => {
+                    let name = name_of(*column, computed, catalog).map_or(0, |name| name.len());
+                    ints + 4 * dictionary_bytes + name
+                }
                 ColumnExpr::FingerprintHigh { .. } => 0,
                 ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_) | Value::Float(_)) => ints,
                 // Its rows, and each operand's widened, which is more than two texts' mask.
@@ -470,6 +501,10 @@ impl Computing {
                         .saturating_add(bound.rows.max(joined))
                         .saturating_add(tests(branches))
                 }
+            })
+            .zip(computed)
+            .map(|(held, column)| {
+                held.saturating_add(size_of::<Column>() + boxed_bytes(&column.expr))
             })
             .fold(0, usize::saturating_add)
     }

@@ -15,18 +15,19 @@ import { createStageTimeline, type StageSpan } from "../../../src/runtime/coordi
 import { r2Bucket } from "../node/node.ts";
 import { attemptKey, forgetWork, nextUnit, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { coloOnce } from "../colo.ts";
-import { FOOTER_READS, planNext, type Prepared, readSources, writtenFooter } from "./plan.ts";
+import { FOOTER_READS, graphOf, planNext, type Prepared, readSources, writtenFooter } from "./plan.ts";
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { createInProcessRemote, type TaskSink } from "../../../src/runtime/coordinator/in-process.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sinkTarget } from "./iceberg-append.ts";
 import { r2BindingSession } from "../r2.ts";
 import type { GraphJobContext, LiveAttempt } from "./context.ts";
-import { type GraphJobRecord } from "./record.ts";
+import type { GraphJobRecord, ModelTrainingSummary } from "./record.ts";
+import type { ModelArtifact } from "./publish.ts";
 import { liveGraph } from "./live.ts";
 import { takesEdges } from "../../../src/runtime/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
-import { runKMeansModel } from "./kmeans.ts";
+import { residentTasks, runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";
 import { recordFailure } from "./ledger.ts";
 import { beatingYield, watchStall } from "./renewal.ts";
@@ -34,24 +35,19 @@ import { rememberSlots } from "./slots.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** What one execution of a prepared graph produced, for `finishPrepared` to commit. */
-export type GraphRun = {
-  jsonText?: string;
-  outputs: ObjectPart[];
-  /** The graph that wrote `outputs`: the job's last. */
-  graph?: GraphPlan;
-  model?: {
-    artifact: { centroids: number[]; features: string[]; means: number[]; scales: number[]; options: Record<string, number> };
-    summary: { iterations: number; converged: boolean; inertia: number };
-  };
-};
+export type GraphRun =
+  | { kind: "json"; text: string }
+  /** A Parquet job's files, and the graph that wrote them: the job's last. */
+  | { kind: "objects"; outputs: ObjectPart[]; graph: GraphPlan }
+  | { kind: "model"; name: string; artifact: ModelArtifact; summary: ModelTrainingSummary };
 
 /** Show this attempt in the console, replacing the job's previous one. */
 function registerLive(ctx: GraphJobContext, jobId: string, attempt: number, prepared: Prepared, report: AttemptReport): void {
-  const graph = prepared.graph?.kind === "graph" ? liveGraph(prepared.graph, takesEdges) : { tasks: [], edges: [], rootTaskId: 0 };
+  const graph = graphOf(prepared.plan);
   const entry: LiveAttempt = {
     attempt,
     startedAt: Date.now(),
-    graph,
+    graph: graph ? liveGraph(graph, takesEdges) : { tasks: [], edges: [], rootTaskId: 0 },
     timeline: report.timeline,
     facts: report.facts,
     coordinatorColo: null,
@@ -77,13 +73,14 @@ export async function runPrepared(
   failTaskId: number | undefined,
   planSpan?: StageSpan,
 ): Promise<GraphRun> {
+  const graph = graphOf(prepared.plan);
   // Retry and recovery both arrive here: stop the attempt this one supersedes first.
-  if (attempt > 1 && prepared.graph) await abortAttempt(ctx.env, job, prepared.graph, attempt - 1, `superseded by attempt ${attempt}`);
+  if (attempt > 1 && graph) await abortAttempt(ctx.env, job, graph, attempt - 1, `superseded by attempt ${attempt}`);
   const timeline = createStageTimeline();
   if (planSpan) timeline.record(planSpan);
   // Queue each balancing scan's planned units for this attempt before any scan asks.
   const work = attemptKey(job.jobId, attempt);
-  registerWork(ctx.work, work, prepared.graph?.tasks ?? []);
+  registerWork(ctx.work, work, graph?.tasks ?? []);
   const report: AttemptReport = { timeline, facts: new Map() };
   registerLive(ctx, job.jobId, attempt, prepared, report);
   let failure: unknown;
@@ -103,7 +100,7 @@ export async function runPrepared(
     };
     // Off the critical path: the colo lookup is one fetch per isolate.
     void coloOnce().then((colo) => console.log(JSON.stringify({ ...fields, colo })));
-    ctx.waitUntil(writeAttemptTiming(ctx, job, attempt, prepared.graph, report, failure).catch(() => undefined));
+    ctx.waitUntil(writeAttemptTiming(ctx, job, attempt, graph, report, failure).catch(() => undefined));
   }
 }
 
@@ -175,6 +172,32 @@ async function keptTable(
   };
 }
 
+/**
+ * Train a job's model under a stall watch, as each graph run has: a model whose nodes go quiet is
+ * failed at once, and only then are its nodes told to stop, which ends the calls it waits on.
+ */
+async function runModel(
+  ctx: GraphJobContext,
+  job: GraphJobRecord,
+  prepared: Prepared,
+  graph: GraphPlan,
+  attempt: number,
+  report: AttemptReport,
+  wasm: WcolStreamWasm,
+): Promise<GraphRun> {
+  const watch = watchStall(ctx, job.jobId, attempt);
+  try {
+    const training = report.timeline.span("iterativeModel", {}, () => runKMeansModel(ctx, job, prepared, attempt, report, wasm));
+    const ended = await Promise.race([training, watch.stalled]);
+    if (!(ended instanceof WcolError)) return ended;
+    await recordFailure(ctx, job.jobId, attempt, ended).catch(() => undefined);
+    await abortAttempt(ctx.env, job, { tasks: residentTasks(graph) }, attempt, ended.message);
+    throw ended;
+  } finally {
+    watch.stop();
+  }
+}
+
 async function runAttempt(
   ctx: GraphJobContext,
   job: GraphJobRecord,
@@ -186,9 +209,8 @@ async function runAttempt(
   const wasm = await ctx.wasm.load();
   const plan = prepared.plan;
   if (plan.kind === "model") {
-    if (!prepared.graph || plan.graph.kind !== "graph") throw new WcolError("bug", "CREATE MODEL requires a row execution graph");
-    const run = () => runKMeansModel(ctx, job, prepared, attempt, report, wasm);
-    return await report.timeline.span("iterativeModel", {}, run);
+    if (plan.graph.kind !== "graph") throw new WcolError("bug", "CREATE MODEL requires a row execution graph");
+    return await runModel(ctx, job, prepared, plan.graph, attempt, report, wasm);
   }
   const limits = {
     openingConcurrency: ctx.settings.dispatchConcurrency,
@@ -243,5 +265,5 @@ async function runAttempt(
     prepared.descriptor.byteCap,
   );
   await rememberSlots(ctx, job.jobId, attempt, invoked);
-  return answer.kind === "json" ? { jsonText: answer.text, outputs: [] } : { outputs: answer.outputs, graph: answer.graph };
+  return answer.kind === "json" ? answer : { kind: "objects", outputs: answer.outputs, graph: answer.graph };
 }

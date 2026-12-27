@@ -196,11 +196,11 @@ function taskState(name: string, alarms: Alarms, waitUntil: WaitUntil, container
 
 /**
  * Node objects by name. A stub's calls reach the object's current instance, a `prepareTask`
- * after `prepareMs`. When `replaced` says so of an object whose `prepareTask` has returned, a
+ * after `prepareMs` and a K-means round after `roundMs`. When `replaced` says so of an object whose `prepareTask` has returned, a
  * new instance on the same storage takes its later calls, and the one that was prepared runs
  * on: nothing tells its caller.
  */
-function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string) => boolean, prepareMs: number) {
+function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string) => boolean, prepareMs: number, roundMs: number) {
   const instances = new Map<string, WcolNode>();
   const current = (name: string): WcolNode => {
     const instance = instances.get(name) ?? make(name);
@@ -220,6 +220,9 @@ function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string
         get(_, method) {
           if (method === "prepareTask") return (params: Parameters<WcolNode["prepareTask"]>[0]) => prepareTask(name, params);
           const instance = current(name);
+          if (method === "runResidentKMeansRound") {
+            return (params: Parameters<WcolNode["runResidentKMeansRound"]>[0]) => sleep(roundMs).then(() => instance.runResidentKMeansRound(params));
+          }
           const call: unknown = Reflect.get(instance, method);
           return typeof call === "function" ? call.bind(instance) : call;
         },
@@ -240,6 +243,8 @@ export function inProcessCluster(
     replaced?: (name: string) => boolean;
     /** How long each node's `prepareTask` is on its way; edges can overtake it. */
     prepareMs?: number;
+    /** How long each node takes over a K-means round. */
+    roundMs?: number;
   } = {},
 ) {
   // A test deployment: its jobs may ask for a task to fail (`failFirstAttemptTaskId`).
@@ -266,6 +271,7 @@ export function inProcessCluster(
     (name) => new WcolNode(taskState(name, alarms, waitUntil), { ...env, WCOL_COORDINATOR: beatingAs("node") } as never),
     options.replaced ?? (() => false),
     options.prepareMs ?? 0,
+    options.roundMs ?? 0,
   );
   env.WCOL_REDUCER_CONTAINER = namespace(
     (name) => new WcolReducer(taskState(name, alarms, waitUntil, options.containers?.container()), { ...env, WCOL_COORDINATOR: beatingAs("reducer") } as never),

@@ -102,26 +102,30 @@ type SyncFileHandle = FileSystemFileHandle & {
   createSyncAccessHandle(): Promise<Pick<SpillFile, "read" | "write"> & { close(): void }>;
 };
 
-/** Whether the page has private storage: not one served over plain HTTP, nor in some browsers' private windows. */
+/** Whether a spill file opens here: not in a page served over plain HTTP, nor in some browsers'
+ * private windows, a few of which have the storage's directory but open no file in it. */
 export async function hasPrivateStorage(): Promise<boolean> {
-  if (!navigator.storage?.getDirectory) return false;
-  return navigator.storage.getDirectory().then(() => true, () => false);
+  return openSpillFile().then((file) => file.remove()).then(() => true, () => false);
 }
 
 /** The spill file of a page without private storage: why its query cannot go on. */
-export async function noPrivateStorage(): Promise<never> {
-  throw new WcolError("refused", "the query needs more than its memory, and this page has no private storage to spill to: serve it over HTTPS and outside a private window, or raise the memory budget");
+export async function noPrivateStorage(cause?: unknown): Promise<never> {
+  throw new WcolError("refused", "the query needs more than its memory, and this page has no private storage to spill to: serve it over HTTPS and outside a private window, or raise the memory budget", { cause });
 }
 
-/** A new spill file in the browser's private storage. */
+/** A new spill file in the browser's private storage, refused where the page has none. */
 export async function openSpillFile(): Promise<SpillFile> {
-  if (!(await hasPrivateStorage())) return noPrivateStorage();
-  const root = await navigator.storage.getDirectory();
+  if (!navigator.storage?.getDirectory) return noPrivateStorage();
+  const root = await navigator.storage.getDirectory().catch(noPrivateStorage);
   // Under the lock, `deleteLeftSpill` does not see a file that is not open yet.
   return navigator.locks.request(DIRECTORY, async () => {
     const directory = await root.getDirectoryHandle(DIRECTORY, { create: true });
     const name = crypto.randomUUID();
-    const file = await ((await directory.getFileHandle(name, { create: true })) as SyncFileHandle).createSyncAccessHandle();
+    const created = (await directory.getFileHandle(name, { create: true })) as SyncFileHandle;
+    const file = await created.createSyncAccessHandle().catch(async (error: unknown) => {
+      await directory.removeEntry(name);
+      return noPrivateStorage(error);
+    });
     return {
       read: (into, options) => file.read(into, options),
       write: (bytes, options) => file.write(bytes, options),

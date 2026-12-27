@@ -14,7 +14,7 @@ use compact_parquet_thrift::Error as Thrift;
 use compact_parquet_thrift::{Reader, WireType};
 
 use crate::codec::{Codec, Decompressor};
-use crate::encoding::{supported, Encoding, Physical};
+use crate::encoding::{self, supported, Encoding, Physical};
 use crate::Malformed;
 
 pub use data::{dictionary, DataPage, DictEmit, Out};
@@ -156,6 +156,14 @@ fn statistics(header: &[u8]) -> Result<Option<MinMax<'_>>, Thrift> {
     Ok(None)
 }
 
+/// A page in the encoding of `code`, which is not read: one that Parquet has, or a damaged header.
+fn unread(code: i32) -> Malformed {
+    match encoding::name(code) {
+        Some(_) => Malformed::Encoding(code),
+        None => Malformed::Header,
+    }
+}
+
 /// Check a parsed header against its column, so that only pages this module decodes get past
 /// it.
 fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
@@ -167,7 +175,7 @@ fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
         let code = code.ok_or(Malformed::Header)?;
         Encoding::from_code(code)
             .filter(|&e| supported(column.physical, e))
-            .ok_or(Malformed::Encoding(code))
+            .ok_or(unread(code))
     };
     let data = |rows, encoding, levels| {
         Kind::Data(Data {
@@ -185,7 +193,7 @@ fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
             // PLAIN, or PLAIN_DICTIONARY from older writers.
             match h.dictionary_encoding.ok_or(Malformed::Header)? {
                 0 | 2 => {}
-                code => return Err(Malformed::Encoding(code)),
+                code => return Err(unread(code)),
             }
             let entries = count(h.dictionary_num_values)?;
             (Kind::Dictionary { entries }, 0, true)
@@ -195,7 +203,7 @@ fn check(h: PageHeader, column: ColumnType) -> Result<Header, Malformed> {
                 (false, _) => Levels::None,
                 (true, Some(3)) => Levels::V1,
                 // Only RLE levels: BIT_PACKED (4) is deprecated, and refused.
-                (true, code) => return Err(Malformed::Encoding(code.ok_or(Malformed::Header)?)),
+                (true, code) => return Err(unread(code.ok_or(Malformed::Header)?)),
             };
             let rows = count(h.data_v1_num_values)?;
             (data(rows, encoding(h.data_v1_encoding)?, levels), 0, true)

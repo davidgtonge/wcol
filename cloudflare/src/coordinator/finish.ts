@@ -79,6 +79,47 @@ export function resultFields(stored: StoredResult): { result?: unknown; resultKe
   }
 }
 
+/** Complete a JSON job with `text`, its answer, which `sync`'s request gives its client itself. */
+async function finishJson(ctx: GraphJobContext, jobId: string, attempt: number, text: string, sync: boolean): Promise<Committed> {
+  // Named by attempt: it is written before the fenced commit, which a newer attempt may win.
+  const key = `_jobs/${jobId}/a${attempt}/result.json`;
+  const stored = outputBucket(ctx.env).put(key, text);
+  // A request that answers the rows itself does not wait for them to be stored.
+  if (sync) storeInBackground(ctx, key, stored);
+  else await stored;
+  const committed = await updateAttempt(ctx, jobId, attempt, (record) => completedJob(record, { kind: "json", resultKey: key }));
+  if (!committed) return SUPERSEDED;
+  await jobEnded(ctx, jobId, async () => []);
+  return { kind: "json", text };
+}
+
+/** Publish the files `graph` wrote, as an export or an append: whether the attempt completed the job. */
+async function publishObjects(
+  ctx: GraphJobContext,
+  job: GraphJobRecord,
+  prepared: Prepared,
+  { outputs, graph }: Extract<GraphRun, { kind: "objects" }>,
+  attempt: number,
+): Promise<boolean> {
+  if (!(await rememberOutputs(ctx, job.jobId, outputs, attempt))) return false;
+  // From the descriptor, as recovery publishes it.
+  const publication = publicationOf(prepared.descriptor);
+  switch (publication.kind) {
+    case "model":
+      throw new WcolError("bug", "a model job wrote an export's files");
+    case "iceberg":
+      return publishAppend(ctx, job, publication, outputs, attempt);
+    case "parquet": {
+      const layout = graph.output?.layout;
+      const parts =
+        graph.finalizer.kind === "concat_parquet" && layout === "single_file"
+          ? [await runQueryConcatFinalizer(ctx, job.jobId, attempt, outputs, publication, graph.finalizer.partitionOrder)]
+          : outputs;
+      return publishParquet(ctx, job, publication, parts, attempt, layout);
+    }
+  }
+}
+
 export async function finishPrepared(
   ctx: GraphJobContext,
   job: GraphJobRecord,
@@ -89,42 +130,13 @@ export async function finishPrepared(
 ): Promise<Committed> {
   const latest = requireJobRecord(await ctx.store.get(jobKey(job.jobId)));
   if (latest.executionAttempt !== attempt) return SUPERSEDED;
-  // The graph that wrote the outputs: a job of steps writes them from its last.
-  const graph = ran.graph ?? prepared.graph;
-  if (graph && !(await rememberOutputs(ctx, job.jobId, ran.outputs, attempt))) return SUPERSEDED;
-  if (prepared.plan.kind === "json") {
-    const text = ran.jsonText;
-    if (text === undefined) throw new WcolError("bug", "json job execution returned no result");
-    // Named by attempt: it is written before the fenced commit, which a newer attempt may win.
-    const key = `_jobs/${job.jobId}/a${attempt}/result.json`;
-    const stored = outputBucket(ctx.env).put(key, text);
-    // A request that answers the rows itself does not wait for them to be stored.
-    if (sync) storeInBackground(ctx, key, stored);
-    else await stored;
-    const committed = await updateAttempt(ctx, job.jobId, attempt, (record) => completedJob(record, { kind: "json", resultKey: key }));
-    if (!committed) return SUPERSEDED;
-    await jobEnded(ctx, job.jobId, async () => []);
-    return { kind: "json", text };
-  }
-  // From the descriptor, as recovery publishes it.
-  const publication = publicationOf(prepared.descriptor);
-  switch (publication.kind) {
+  switch (ran.kind) {
+    case "json":
+      return finishJson(ctx, job.jobId, attempt, ran.text, sync);
+    case "objects":
+      return (await publishObjects(ctx, job, prepared, ran, attempt)) ? { kind: "published" } : SUPERSEDED;
     case "model": {
-      if (!ran.model) throw new WcolError("bug", "iterative model execution returned no model artifact");
-      const published = await publishModel(ctx, job, attempt, publication, ran.model.artifact, ran.model.summary);
-      return published ? { kind: "published" } : SUPERSEDED;
-    }
-    case "iceberg": {
-      const published = await publishAppend(ctx, job, publication, ran.outputs, attempt);
-      return published ? { kind: "published" } : SUPERSEDED;
-    }
-    case "parquet": {
-      let outputs = ran.outputs;
-      if (graph && graph.finalizer?.kind === "concat_parquet" && graph.output?.layout === "single_file") {
-        const finalPart = await runQueryConcatFinalizer(ctx, job.jobId, attempt, outputs, publication, graph.finalizer.partitionOrder);
-        outputs = [finalPart];
-      }
-      const published = await publishParquet(ctx, job, publication, outputs, attempt, graph?.output?.layout);
+      const published = await publishModel(ctx, job, attempt, { kind: "model", name: ran.name }, ran.artifact, ran.summary);
       return published ? { kind: "published" } : SUPERSEDED;
     }
   }

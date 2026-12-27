@@ -20,9 +20,9 @@ import { createNodeWasm } from "../wasm.ts";
 import { coordinatorHeartbeat } from "./heartbeat.ts";
 import { refuseScanEdge } from "./reducer.ts";
 import { exportReducerOutput } from "./reducer-export.ts";
-import type { PreparedOutput, ReducerPlacementFacts } from "./types.ts";
-import type { AcceptEdgeParams, GraphTaskEnv, HashAttemptParams, HashSessionParams, PrepareTaskHandle, PrepareTaskParams } from "./types.ts";
-import type { AttemptGraph } from "./session.ts";
+import type { PreparedOutput, ReducerNode, ReducerPlacementFacts } from "./types.ts";
+import type { AcceptEdgeParams, CompleteScanParams, GraphTaskEnv, PrepareTaskHandle, PrepareTaskParams } from "./types.ts";
+import type { AttemptGraph, JobAttempt } from "./session.ts";
 import { deferred } from "../../../src/runtime/concurrency.ts";
 
 const REDUCER_PORT = 8080;
@@ -111,7 +111,7 @@ export function reducerOf(reducer: Reducer, step: Step): Running | "wait" | "ove
   }
 }
 
-export class WcolReducer extends DurableObject<GraphTaskEnv> {
+export class WcolReducer extends DurableObject<GraphTaskEnv> implements ReducerNode {
   /** Every change of it goes through `become`. */
   private reducer: Reducer = { kind: "idle" };
   /** Settles when `reducer` next changes: the calls waiting for their graph's reducer look again. */
@@ -221,21 +221,19 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     return { accepted: true };
   }
 
-  async completeScan(params: HashSessionParams): Promise<void> {
-    const { scanIndex } = params;
-    if (scanIndex == null) throw new WcolError("bug", "completeScan needs scanIndex");
+  async completeScan({ step, scanIndex }: CompleteScanParams): Promise<void> {
     // A reducer whose output ended had every input, given or absent: a late mark has nothing to do.
-    await this.withReducer(params.step, (reducer) => (reducer === "over" ? undefined : this.markAbsent(reducer, scanIndex)));
+    await this.withReducer(step, (reducer) => (reducer === "over" ? undefined : this.markAbsent(reducer, scanIndex)));
   }
 
-  async sealInputs(params: HashSessionParams): Promise<void> {
+  async sealInputs(params: AttemptGraph): Promise<void> {
     await this.withReducer(params.step, async (reducer) => {
       if (reducer === "over") return;
       for (let scan = 0; scan < reducer.inputs; scan++) await this.markAbsent(reducer, scan);
     });
   }
 
-  async abortAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined> {
+  async abortAttempt(params: JobAttempt & { error?: string }): Promise<ErrorReceipt | undefined> {
     // Edges waiting for a reducer fail now, not after the look at its status.
     this.end(new WcolError("retryable", `attempt aborted: ${params.error ?? "no reason"}`));
     // A scan the failed reducer cut off can bring the abort before the reducer's output ends.

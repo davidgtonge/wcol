@@ -51,6 +51,14 @@ The file is not uploaded. WCOL reads it from the disk, in background workers, so
 
 WCOL reads only the parts of the file that the query needs. For that, the server has to answer range requests. If it is on another domain than your page, it also has to allow your page to read from it (CORS), and expose the headers `Content-Range`, `Accept-Ranges` and `ETag`.
 
+If the file is replaced while a query reads it, the query fails with an error that says so. Run it again, and it reads the new file. WCOL can only notice this from what your server exposes with each part of the file:
+
+- With an `ETag`, WCOL notices any replacement. It has to be a strong one: an `ETag` that starts with `W/` is not used.
+- With only `Content-Range`, it notices a replacement of another size. One of the same size goes unnoticed, and the answer can then mix rows of the two files.
+- With neither, it notices only when the server says that a part it asks for is past the end of the file, or sends too few bytes.
+
+If several machines serve the file, they have to give it the same `ETag`. If they do not, WCOL cannot tell that from a replaced file, and the query fails.
+
 ## What is different in the browser
 
 - A query whose groups do not fit in memory, or the rows of its join or window function, writes them to the browser's private storage for your site, and deletes them when it ends. Your page must be served over HTTPS (or from `localhost`), and the browser limits how much it may store. If the page has no such storage, or it is full, the query stops with an error.

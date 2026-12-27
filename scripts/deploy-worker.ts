@@ -55,14 +55,14 @@ requireBuildx();
 buildReducer();
 await buildWorkers();
 const wasmBuild = wasmBuildId();
-console.log(`WCOL_NODE_WASM_BUILD=${wasmBuild}`);
 // Both workers name node DOs: the coordinator prepares reducers, scans on the node
 // worker address them. A mismatch sends accepts to the wrong (fresh) object.
 // Nodes from an earlier deploy reset themselves when the coordinator's id differs.
 const deployId = `${Date.now().toString(36)}-${wasmBuild.slice(0, 8)}`;
-deploy("wrangler.node.toml", { WCOL_NODE_WASM_BUILD: wasmBuild, WCOL_DEPLOY_ID: deployId });
+console.log(`WCOL_DEPLOY_ID=${deployId}`);
+deploy("wrangler.node.toml", { WCOL_DEPLOY_ID: deployId });
 // Every other var is in the wrangler tomls; only the deploy's own identity is set here.
-const output = deploy("wrangler.toml", { WCOL_NODE_WASM_BUILD: wasmBuild, WCOL_DEPLOY_ID: deployId });
+const output = deploy("wrangler.toml", { WCOL_DEPLOY_ID: deployId });
 const url = output.match(/https:\/\/[a-z0-9.-]+\.workers\.dev/i);
 console.log(url ? url[0] : "deployed (no workers.dev URL in output)");
 const secrets = spawnSync("npx", ["wrangler", "secret", "list", "--config", "wrangler.toml"], {

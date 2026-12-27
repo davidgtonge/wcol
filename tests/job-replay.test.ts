@@ -4,7 +4,6 @@ import { COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
 import {
   assertNoStreamFanOut,
   isFullyColocated,
-  shouldArmAlarm,
   sinksToReplay,
   type GraphPlan,
 } from "../src/runtime/coordinator/job-replay.ts";
@@ -64,13 +63,4 @@ test("replay keeps verified object sinks and reruns every other sink", () => {
   });
   assert.deepEqual(sinksToReplay(graph, new Set([1])).sort((a, b) => a - b), [2]);
   assert.deepEqual(sinksToReplay(graph, new Set()).sort((a, b) => a - b), [1, 2]);
-});
-
-test("a live lease with a null alarm is not a stranded job", () => {
-  const now = 1_000_000;
-  assert.equal(shouldArmAlarm({ state: "running", leaseUntil: now + 1 }, null, now), false);
-  assert.equal(shouldArmAlarm({ state: "accepted", leaseUntil: now - 1 }, null, now), true);
-  assert.equal(shouldArmAlarm({ state: "running", leaseUntil: now - 1 }, now + 10, now), false);
-  assert.equal(shouldArmAlarm({ state: "completed", leaseUntil: 0 }, null, now), false);
-  assert.equal(shouldArmAlarm({ state: "failed" }, null, now), false);
 });

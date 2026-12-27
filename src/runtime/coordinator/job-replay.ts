@@ -37,18 +37,3 @@ export function sinkTaskIds(plan: GraphPlan): number[] {
 export function sinksToReplay(plan: GraphPlan, durableTaskIds: ReadonlySet<number>): number[] {
   return sinkTaskIds(plan).filter((taskId) => !durableTaskIds.has(taskId));
 }
-
-type LeaseView = {
-  state: string;
-  leaseUntil?: number;
-};
-
-/**
- * `getAlarm()` is null while the handler is already running. A live lease
- * means that is not a stranded job.
- */
-export function shouldArmAlarm(job: LeaseView, alarmAt: number | null, now: number): boolean {
-  if (job.state === "completed" || job.state === "failed") return false;
-  if ((job.leaseUntil ?? 0) > now) return false;
-  return alarmAt == null;
-}

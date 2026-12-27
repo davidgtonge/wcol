@@ -39,7 +39,7 @@ export function untilStall(lastBeat: number, now: number, stallMs: number): numb
 }
 
 /**
- * A watch over one graph run of an attempt: `stalled` resolves when none of its tasks has
+ * A watch over one graph run, or model, of an attempt: `stalled` resolves when none of its tasks has
  * beaten for a stall window. A stall is a bug, never retried: an attempt whose infrastructure
  * failed fails that RPC instead of going quiet. Only a running graph's tasks beat, so the
  * attempt's other work (verifying what survived, planning a late read-back, its commit) is

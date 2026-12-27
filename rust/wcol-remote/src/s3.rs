@@ -72,7 +72,7 @@ pub struct Object {
 pub type S3 = Client<Config>;
 
 impl S3 {
-    /// Asks for at most `at_once` things at a time, and keeps as many connections open.
+    /// Asks each host for at most `at_once` things at a time, and keeps as many connections open.
     pub fn new(config: Config, at_once: usize) -> Self {
         Self::with(config, at_once, Patience::default())
     }

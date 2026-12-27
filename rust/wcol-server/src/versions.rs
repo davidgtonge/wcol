@@ -23,7 +23,7 @@ use crate::remote::Remote;
 use crate::tables::{Table, Version};
 
 /// Tables asked after at once.
-const AT_ONCE: usize = CONNECTIONS;
+pub(crate) const AT_ONCE: usize = CONNECTIONS;
 /// The most tables learned.
 const LEARNED: usize = 1000;
 /// How long a table is asked after that no query names.

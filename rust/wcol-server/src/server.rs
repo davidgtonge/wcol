@@ -44,7 +44,7 @@ use crate::tables::Table;
 use crate::versions::Versions;
 
 /// Each has a thread, and at most one query that runs or waits.
-const CONNECTIONS: Connections = Connections {
+pub(crate) const CONNECTIONS: Connections = Connections {
     most: 256,
     idle: Some(Duration::from_secs(60)),
     request: Some(Duration::from_secs(30)),

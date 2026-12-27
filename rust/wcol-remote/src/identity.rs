@@ -4,15 +4,16 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use url::{Host, Url};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 
+use crate::client::is_passing;
 use crate::s3::encoded;
-use crate::service::Services;
+use crate::service::{Attempts, Services};
 use crate::sign::{seconds_at, Credentials};
 
 /// How long before a role's keys end new ones are asked for. A machine has them this early.
@@ -20,9 +21,12 @@ const EARLY: Duration = Duration::from_secs(5 * 60);
 /// The least between two times that keys are asked for.
 const PAUSE: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(5);
-const ATTEMPTS: u32 = 3;
-/// Before the second attempt, and twice as long before the third.
-const RETRY: Duration = Duration::from_millis(200);
+const ATTEMPTS: Attempts = Attempts {
+    most: 3,
+    pause: Duration::from_millis(200),
+};
+/// Whoever asks for keys, all who use the role wait for the answer, and get it.
+const WANTED: Until = Until::Never;
 /// For how long a token of a machine's metadata service is asked for: it is used at once.
 const TOKEN_SECONDS: &str = "60";
 
@@ -192,16 +196,11 @@ impl State {
 
 impl Role {
     fn ask(&self) -> WcolResult<Keys> {
-        let mut pause = RETRY;
-        for _ in 1..ATTEMPTS {
-            match self.attempt() {
-                Err(why) if why.class() == ErrorClass::Retryable => {}
-                asked => return asked,
-            }
-            thread::sleep(pause);
-            pause *= 2;
-        }
-        self.attempt()
+        let may_pass = |given: &WcolResult<Keys>| {
+            let why = given.as_ref().err();
+            why.is_some_and(|why| why.class() == ErrorClass::Retryable)
+        };
+        ATTEMPTS.of(&WANTED, || self.attempt(), may_pass)
     }
 
     fn attempt(&self) -> WcolResult<Keys> {
@@ -287,7 +286,7 @@ fn said(
     let failed = |class, why: String| WcolError::new(class, format!("the keys of {whose}: {why}"));
     let headers: Vec<_> = header.into_iter().collect();
     // Keys last hours, so no connection is kept for them.
-    let answer = Services::new(TIMEOUT, 0).ask(method, url, &headers, body);
+    let answer = Services::new(TIMEOUT, 0).ask(method, url, &headers, body, &WANTED);
     let (status, text) = answer.map_err(|why| {
         let hint = match url.ends_with("/latest/api/token") {
             true => ". For a container on EC2, the machine's metadata hop limit must be 2",
@@ -298,7 +297,7 @@ fn said(
     if status == 200 {
         return Ok(text);
     }
-    let class = match status >= 500 || status == 429 {
+    let class = match is_passing(status) {
         true => ErrorClass::Retryable,
         false => ErrorClass::Refused,
     };

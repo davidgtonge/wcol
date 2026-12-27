@@ -53,7 +53,7 @@ impl Athena {
     /// Athena's answer to a client's own `request`, and its status, an error's too. It is asked once,
     /// as a client asks again itself.
     pub(crate) fn forward(&self, action: &str, request: &Value) -> (u16, Value) {
-        (self.api.send(action, request)).unwrap_or_else(|why| unheard(&why))
+        (self.api.send(action, request, &Until::Never)).unwrap_or_else(|why| unheard(&why))
     }
 
     /// Run `sql`, for as long as Athena lets it, `until` then, and read at most
@@ -71,7 +71,8 @@ impl Athena {
             "ClientRequestToken": token()?,
             "QueryExecutionContext": { "Database": self.database },
         });
-        let started = self.api.ask("StartQueryExecution", &start, until)?;
+        // Heard to its end: one whose name is not known cannot be stopped, and is paid for.
+        let started = (self.api).ask("StartQueryExecution", &start, &Until::Never)?;
         let id = text(&started, "QueryExecutionId")?;
         let finished = self.finish(id, row_cap, share, until);
         if until.is_over() {

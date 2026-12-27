@@ -52,68 +52,67 @@ struct Span {
     pieces: Range<usize>,
 }
 
-/// `chunks`, the reads of `row_group` of object `source`, cut into pieces.
-fn cut(
-    source: u16,
-    row_group: u32,
-    chunks: &[IngestGroupChunk],
-) -> impl Iterator<Item = Piece> + '_ {
-    chunks.iter().enumerate().flat_map(move |(read, chunk)| {
-        let length = u64::from(chunk.length);
-        let starts = (0..length).step_by(MAX_REQUEST_BYTES as usize);
-        starts.map(move |at| Piece {
-            source,
-            offset: chunk.offset + at,
-            row_group,
-            read,
-            length: (length - at).min(MAX_REQUEST_BYTES),
-        })
-    })
-}
-
-/// `pieces`, sorted, merged into one span while they are of one object, the gap to the next is at
-/// most [`MAX_GAP_BYTES`] and the span stays within [`MAX_REQUEST_BYTES`], or the next overlaps
-/// it.
-fn merge(pieces: &[Piece]) -> Vec<Span> {
-    let mut spans: Vec<Span> = Vec::new();
-    for (at, piece) in pieces.iter().enumerate() {
-        // Within its chunk, whose end `row_group_unit` checked.
-        let end = piece.offset + piece.length;
-        match spans.last_mut() {
-            Some(open)
-                if pieces[open.pieces.start].source == piece.source
-                    && piece.offset.saturating_sub(open.end) <= MAX_GAP_BYTES
-                    && (end.max(open.end) - open.start <= MAX_REQUEST_BYTES
-                        || piece.offset < open.end) =>
-            {
-                open.end = end.max(open.end);
-                open.pieces.end = at + 1;
-            }
-            _ => spans.push(Span {
-                start: piece.offset,
-                end,
-                pieces: at..at + 1,
-            }),
+/// `reads`, each the chunks of a row group of an object, cut into pieces, in order.
+fn cut<'a>(reads: impl Iterator<Item = (u16, u32, &'a [IngestGroupChunk])> + Clone) -> Vec<Piece> {
+    let chunks = reads.clone().flat_map(|(.., chunks)| chunks);
+    let count = chunks.map(|chunk| u64::from(chunk.length).div_ceil(MAX_REQUEST_BYTES) as usize);
+    let mut pieces = Vec::with_capacity(count.sum());
+    for (source, row_group, chunks) in reads {
+        for (read, chunk) in chunks.iter().enumerate() {
+            let length = u64::from(chunk.length);
+            let starts = (0..length).step_by(MAX_REQUEST_BYTES as usize);
+            pieces.extend(starts.map(|at| Piece {
+                source,
+                offset: chunk.offset + at,
+                row_group,
+                read,
+                length: (length - at).min(MAX_REQUEST_BYTES),
+            }));
         }
     }
-    spans
+    pieces.sort_unstable();
+    pieces
+}
+
+/// `pieces`, in order, merged into one span while they are of one object, the gap to the next is
+/// at most [`MAX_GAP_BYTES`] and the span stays within [`MAX_REQUEST_BYTES`], or the next overlaps
+/// it.
+fn merge(pieces: &[Piece]) -> impl Iterator<Item = Span> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let first = pieces.get(at)?;
+        let mut span = Span {
+            start: first.offset,
+            end: first.offset,
+            pieces: at..at,
+        };
+        for piece in &pieces[at..] {
+            // Within its chunk, whose end `row_group_unit` checked.
+            let end = span.end.max(piece.offset + piece.length);
+            let joins = piece.source == first.source
+                && piece.offset.saturating_sub(span.end) <= MAX_GAP_BYTES
+                && (end - span.start <= MAX_REQUEST_BYTES || piece.offset < span.end);
+            if !joins {
+                break;
+            }
+            span.end = end;
+            span.pieces.end += 1;
+        }
+        at = span.pieces.end;
+        Some(span)
+    })
 }
 
 /// The fetches of `units`' reads.
 fn coalesce(units: &[Unit]) -> Result<Vec<Fetch>, PlaceError> {
-    let mut pieces: Vec<Piece> = (units.iter())
-        .flat_map(|unit| cut(unit.source, unit.row_group, &unit.chunks))
-        .collect();
-    pieces.sort_unstable();
-    let fetches = merge(&pieces).into_iter().map(|span| fetch(span, &pieces));
-    fetches.collect()
+    let reads = units.iter();
+    let pieces = cut(reads.map(|unit| (unit.source, unit.row_group, &unit.chunks[..])));
+    merge(&pieces).map(|span| fetch(span, &pieces)).collect()
 }
 
 /// How many fetches one row group's `chunks` take when no other's are beside them.
 pub(super) fn estimated_requests(chunks: &[IngestGroupChunk]) -> u64 {
-    let mut pieces: Vec<Piece> = cut(0, 0, chunks).collect();
-    pieces.sort_unstable();
-    merge(&pieces).len() as u64
+    merge(&cut(std::iter::once((0, 0, chunks)))).count() as u64
 }
 
 /// The fetch of `span`, for the row groups of its pieces. Overlapping chunks can stretch one past

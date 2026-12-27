@@ -68,13 +68,13 @@ pub(crate) fn fold(
     if let Some(w) = table::fold_widen(t, s) {
         return Ok(Some(Short::Wide(w)));
     }
-    let mut grouped = table::group_pairs(t, s, order);
+    let grouped = table::group_pairs(t, s, order);
     if grouped.groups() == 1 {
         return fold_into(s, t, folded, &mut scratch.record).map(|()| None);
     }
-    if table::fold_room(t, s, &mut grouped, &mut scratch.record).is_some() {
+    let Some(grouped) = table::fold_room(t, s, grouped, &mut scratch.record) else {
         return Ok(Some(Short::Of(Part::Sketches)));
-    }
+    };
     let staging = (staged, &mut scratch.ids[..], &mut scratch.sink);
     table::fold_pairs(t, s, grouped, s.output().packing(), staging).map_err(
         |error| match error {

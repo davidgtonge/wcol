@@ -107,18 +107,20 @@ pub(crate) fn fold_widen(t: &GroupTable, s: &Schema) -> Option<Widen> {
     t.states.fold_widen(t.len, distinct)
 }
 
-/// The room in its arena the table needs past what it has to fold its pairs, of `s`, as `grouped`:
-/// the held states their merges may take ([`held_bound`]). `row` holds a row.
-pub(crate) fn fold_room(
+/// `grouped`, if the table's arena has room to fold its pairs so, of `s`: for the held states their
+/// merges may take ([`held_bound`]). If not, they are grouped again once it has. `row` holds a
+/// row.
+pub(crate) fn fold_room<'a>(
     t: &GroupTable,
     s: &Schema,
-    grouped: &mut Grouped,
+    grouped: Grouped<'a>,
     row: &mut [u64],
-) -> Option<usize> {
+) -> Option<Grouped<'a>> {
+    let Grouped { order, groups } = grouped;
     let held = agg::spans(s.aggs()).filter(|(agg, _)| agg.held().is_some());
-    let bound = held.map(|(agg, span)| held_bound(t, (agg, span), grouped, row));
+    let bound = held.map(|(agg, span)| held_bound(t, (agg, span), (&mut *order, groups), row));
     let bound = bound.fold(0, usize::saturating_add);
-    (bound > arena::room(&t.sketches)).then_some(bound)
+    (bound <= arena::room(&t.sketches)).then_some(Grouped { order, groups })
 }
 
 /// The most bytes merging the held states of `agg`, words `span` of a row, of the table's pairs
@@ -130,11 +132,11 @@ pub(crate) fn fold_room(
 fn held_bound(
     t: &GroupTable,
     (agg, span): (Agg, Range<usize>),
-    grouped: &mut Grouped,
+    (order, groups): (&mut [u32], usize),
     row: &mut [u64],
 ) -> usize {
     let (n, empty) = (t.len, [0; 2]);
-    let (pairs, sums) = grouped.order[..n + grouped.groups].split_at_mut(n);
+    let (pairs, sums) = order[..n + groups].split_at_mut(n);
     let (mut copies, sketches, bytes) = (0, agg.held() == Some(Kind::Sketch), t.sketches.bytes());
     sums.fill(0);
     for (id, &pair) in pairs.iter().enumerate() {

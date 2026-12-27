@@ -51,13 +51,15 @@ The file is not uploaded. WCOL reads it from the disk, in background workers, so
 
 WCOL reads only the parts of the file that the query needs. For that, the server has to answer range requests. If it is on another domain than your page, it also has to allow your page to read from it (CORS), and expose the headers `Content-Range`, `Accept-Ranges` and `ETag`.
 
-If the file is replaced while a query reads it, the query fails with an error that says so. Run it again, and it reads the new file. WCOL can only notice this from what your server exposes with each part of the file:
+If the file is replaced while a query reads it, the query fails with an error that says so. Run it again, and it reads the new file. WCOL can only notice this from what your server sends with each part of the file:
 
 - With an `ETag`, WCOL notices any replacement. It has to be a strong one: an `ETag` that starts with `W/` is not used.
-- With only `Content-Range`, it notices a replacement of another size. One of the same size goes unnoticed, and the answer can then mix rows of the two files.
-- With neither, it notices only when the server says that a part it asks for is past the end of the file, or sends too few bytes.
+- Without one, WCOL compares `Last-Modified`, which your page can read without the server exposing it. That says only the second, so a replacement within the same second as the file before it can go unnoticed.
+- With neither, WCOL compares the file's size, if the server exposes `Content-Range`. If it does not, WCOL notices only when the server says that a part it asks for is past the end of the file, or sends too few bytes.
 
-If several machines serve the file, they have to give it the same `ETag`. If they do not, WCOL cannot tell that from a replaced file, and the query fails.
+When a replacement goes unnoticed, the answer can mix rows of the two files.
+
+If several machines serve the file, they have to give it the same `ETag`, or without one the same `Last-Modified`. If they do not, WCOL cannot tell that from a replaced file, and the query fails.
 
 ## What is different in the browser
 

@@ -195,7 +195,6 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
     }
 }
 
-/// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.
 /// The shape of an export of columns 0, a number of type `physical`, and 1, a text of
 /// `text_bytes` in all, sorted by 0: 1,000 rows on two nodes, whose footer bounds neither.
 fn sorted_export(
@@ -254,6 +253,7 @@ fn a_sort_by_a_number_without_bounds_runs_at_one_root() {
     assert!(why.ends_with("sort by another column, or add a LIMIT"));
 }
 
+/// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.
 fn row_number(column: u32, partition: Vec<u32>) -> Window {
     Window {
         column,

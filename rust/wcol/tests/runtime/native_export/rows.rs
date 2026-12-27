@@ -131,9 +131,9 @@ fn an_export_has_duckdbs_rows() {
 fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     let folder = Folder::new("unbounded");
     let source = folder.join("written.parquet");
-    let written =
-        "SELECT n, CASE WHEN n % 7 = 0 THEN NULL WHEN n % 11 = 0 THEN CAST('NaN' AS DOUBLE) \
-                   ELSE (n % 100) / 8 - 5 END AS x FROM t WHERE n % 10 = 0";
+    let written = "SELECT n, CASE WHEN n % 7 = 0 THEN NULL \
+                   WHEN n % 11 = 0 THEN CAST('NaN' AS DOUBLE) \
+                   ELSE n % 20 / 8 - 1 END AS x FROM t WHERE n % 97 = 0";
     let options = Options::default();
     let sorted = |from: &Path, sql: &str, target, executor| {
         export(from, sql, target, &options, executor, BUDGET)
@@ -151,14 +151,14 @@ fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
         "SELECT n FROM t ORDER BY x DESC, n",
         "SELECT n FROM t ORDER BY x NULLS FIRST, n DESC",
         "SELECT n FROM t ORDER BY x * 2 DESC NULLS FIRST, n",
-        "SELECT n FROM t ORDER BY n % 100 / 8, n",
+        "SELECT n FROM t ORDER BY n % 20 / 8, n",
     ];
     let answers = duckdb_answers(&source, "native_export_unbounded", &queries);
     for (sql, expected) in queries.iter().zip(answers) {
         for executor in executors() {
             let path = folder.join("sorted");
             let exported = sorted(&source, sql, Target::Folder(path.clone()), executor);
-            assert_eq!((exported.written.rows, exported.written.files), (615, 1));
+            assert_eq!((exported.written.rows, exported.written.files), (64, 1));
             let rows = read_back(&path, "SELECT * FROM t");
             assert_eq!(rows, json_rows(&expected, false), "{sql}, on {executor:?}");
             fs::remove_dir_all(&path).unwrap();

@@ -94,6 +94,32 @@ pub enum Unsupported {
     NotBuilt(Codec),
 }
 
+/// Why, for whoever has the file.
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let codec = match self {
+            Self::Nested => return f.write_str("it is nested, and WCOL reads flat columns"),
+            Self::Int96 => return f.write_str("it is an INT96, which WCOL does not read"),
+            Self::NotBuilt(codec) => {
+                return write!(
+                    f,
+                    "it is compressed with {codec}, which this build of WCOL does not read"
+                )
+            }
+            Self::Codec(3) => "LZO",
+            Self::Codec(4) => "Brotli",
+            Self::Codec(5 | 7) => "LZ4",
+            Self::Codec(code) => {
+                return write!(
+                    f,
+                    "it is compressed with codec {code}, which WCOL does not know"
+                )
+            }
+        };
+        write!(f, "it is compressed with {codec}, which WCOL does not read")
+    }
+}
+
 /// A leaf column, as the schema declares it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leaf {

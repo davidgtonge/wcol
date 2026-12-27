@@ -14,6 +14,7 @@ use wcol_aggregate::agg::{canonical, KeptRows};
 use wcol_aggregate::pack::{Fixed, Packing};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::Fold;
+use wcol_data::error::WcolError;
 use wcol_data::{utf8_span, Entry, EntryKind, FloatValues, IntValues, WcolColumn};
 
 use super::{words, Columns};
@@ -27,6 +28,19 @@ pub(super) enum Fault {
     Unproven,
     /// Key part `p`'s column holds values of another type than the part.
     Type(usize),
+}
+
+impl From<Fault> for WcolError {
+    fn from(fault: Fault) -> Self {
+        match fault {
+            Fault::Unproven => "a value in a key breaks what the plan proved of its column: it is \
+                                NULL, or wider than any the file says it has"
+                .into(),
+            Fault::Type(p) => {
+                format!("key part {p}'s column holds values of another type than the plan's").into()
+            }
+        }
+    }
 }
 
 /// Mark in `starts` each kept row of `rows` that starts a run of one key: the first, and each

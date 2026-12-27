@@ -1,8 +1,9 @@
 //! `run_native`: every task of an execution graph in one process, through `StreamPoolSession`,
 //! the entry Workers use. One runner with two executors (`docs/native-host.md` decision 2,
 //! section 8): [`run_native`] on one thread, or on a pool of workers ([`Executor`]). Both run
-//! each task with the same loop, over the same run states ([`run`]) and edges ([`edge`]); they
-//! differ only in what synchronises the scheduling state, and in where I/O runs ([`Host`](task::Host)).
+//! each task with the same loop, over the same table of tasks ([`table`], [`run`]) and edges
+//! ([`edge`]); they differ only in what synchronises the scheduling state, and in where I/O
+//! runs ([`Host`](task::Host)).
 //!
 //! - **A task runs until blocked:** it applies its completions, moves its edges' buffers,
 //!   steps, takes any offered read or spill op, and moves buffers again, while any of that made
@@ -44,6 +45,7 @@ mod pick;
 mod run;
 mod single;
 mod spill;
+mod table;
 mod task;
 mod threads;
 mod wiring;
@@ -68,7 +70,7 @@ use measure::{finish_run, Waited};
 pub use measure::{NativeRun, SinkOutput};
 pub use memory::Memory;
 use memory::Pool;
-pub use run::{BadTransition, Run};
+pub use run::{Asked, BadTransition, Life, State};
 pub use single::Order;
 use spill::Spill;
 use task::{Opening, Slot, Unopened};
@@ -204,7 +206,7 @@ pub enum Here {
 /// Reserve the host's structures, `executor`'s I/O submission queue among them, and every task's
 /// floor from `budget` ([`reserve`]), so a graph refused opens nothing, then make each task, its
 /// ports the size of its edges and a sink with its writer, and give each edge's ends to its
-/// tasks. A task opens on the thread that first runs it ([`Slot::take_task`]).
+/// tasks. A task opens on the thread that first runs it ([`task::Unopened::session`]).
 fn prepare<W: Write>(
     exec: &ExecutionPlan,
     sources: &[Source<'_>],

@@ -128,7 +128,10 @@ fn a_parquet_sink_keeps_the_writers_class() {
     };
     assert_eq!(
         (error.class(), error.as_str()),
-        (ErrorClass::Refused, "the writer has no Gzip")
+        (
+            ErrorClass::Refused,
+            "WCOL does not write files compressed with gzip"
+        )
     );
 
     let mut sink = RowSink::open(&send(Codec::Snappy), &[0], &[], 1024).unwrap();

@@ -23,7 +23,7 @@ fn grew(bytes: usize) {
     PEAK.fetch_max(live, Ordering::Relaxed);
 }
 
-#[allow(
+#[expect(
     clippy::undocumented_unsafe_blocks,
     reason = "each call hands the caller's own arguments to `System`, or fails as an allocator may"
 )]

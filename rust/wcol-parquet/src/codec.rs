@@ -30,6 +30,17 @@ pub enum Codec {
     Zstd,
 }
 
+impl std::fmt::Display for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Uncompressed => "no codec",
+            Self::Snappy => "Snappy",
+            Self::Gzip => "gzip",
+            Self::Zstd => "ZSTD",
+        })
+    }
+}
+
 impl Codec {
     /// `None` for a code the scanner decodes in no build: LZO (3), BROTLI (4), LZ4 (5), LZ4_RAW
     /// (7), or none at all.

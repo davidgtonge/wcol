@@ -9,10 +9,10 @@
 //! begins the next row group.
 
 // Only the file loader is used here; the rest serves the oracle tests.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 #[path = "oracle/planned.rs"]
 mod planned;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod support;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -51,7 +51,7 @@ fn counted(layout: Layout) {
     });
 }
 
-#[allow(
+#[expect(
     clippy::undocumented_unsafe_blocks,
     reason = "each call hands the caller's own arguments to `System`; the counters only observe it"
 )]

@@ -15,9 +15,9 @@ unsafe_code = "forbid"
 
 [lints.clippy]
 allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 dbg_macro = "warn"
 todo = "warn"
-unwrap_used = "warn"
 
 [dependencies]
 wcol = { path = "../wcol", default-features = false }

@@ -31,7 +31,7 @@ pub(crate) struct RowHashes {
 impl RowHashes {
     /// The hashes of keys of columns `keys`, typed by `catalog`, grouped as a GROUP BY of them.
     pub(crate) fn new(keys: &[u32], catalog: &[CatalogColumn]) -> WcolResult<Self> {
-        let schema = schema(keys, &[], catalog).map_err(|why| format!("{why:?}"))?;
+        let schema = schema(keys, &[], catalog)?;
         Ok(Self {
             schema,
             inputs: Inputs {
@@ -93,8 +93,7 @@ impl RowHashes {
                 keys: &mut self.keys,
                 hashes: &mut self.hashes,
             },
-        )
-        .map_err(|fault| format!("a row's key of columns {:?}: {fault:?}", self.inputs.keys))?;
+        )?;
         Ok(&self.hashes)
     }
 }

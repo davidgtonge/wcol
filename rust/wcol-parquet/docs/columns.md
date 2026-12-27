@@ -89,9 +89,10 @@ same, row for row.
 Fixed-width columns always reach `rows`. A single value larger than the string buffer is an
 error.
 
-### 6. Errors name the column and row group
+### 6. Errors name the column, row group and page
 
-`ColumnError { column, row_group, kind }`. The kind is one of:
+`ColumnError { column, row_group, page, problem }`, `page` being where the page starts in the file.
+The problem is one of:
 
 - a `Malformed` page;
 - a page larger than the arena;

@@ -4,7 +4,9 @@
 
 use wcol_data::catalog::TimeUnit;
 
-use super::codec::{push_str, push_u32, read_list, read_str, read_u32, read_u8, LogicalWireError};
+use super::codec::{push_str, push_u32};
+use super::cursor::Cursor;
+use super::error::{unknown, Malformed, ProgramKind, WireError};
 
 /// One result column: its name, the row column id that holds it, and how its values print.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,9 +52,10 @@ fn push_print(out: &mut Vec<u8>, print: Print) {
     });
 }
 
-fn read_print(bytes: &mut &[u8]) -> Result<Print, LogicalWireError> {
-    let (tag, value) = (read_u8(bytes)?, read_u8(bytes)?);
-    let unit = || TimeUnit::of_digits(value).ok_or(LogicalWireError::UnknownTag);
+fn read_print(cur: &mut Cursor<'_>) -> Result<Print, Malformed> {
+    let (tag, value) = (cur.u8()?, cur.u8()?);
+    let unit =
+        || TimeUnit::of_digits(value).ok_or(Malformed::Invalid("a time's digits are 3, 6 or 9"));
     Ok(match (tag, value) {
         (0, 0) => Print::Plain,
         (1, scale) => Print::Decimal { scale },
@@ -66,7 +69,7 @@ fn read_print(bytes: &mut &[u8]) -> Result<Print, LogicalWireError> {
             utc: tag == 5,
         },
         (6, 0) => Print::Uuid,
-        _ => return Err(LogicalWireError::UnknownTag),
+        _ => return unknown("way to print a value", tag),
     })
 }
 
@@ -85,22 +88,20 @@ pub(crate) fn push_result_columns(out: &mut Vec<u8>, columns: &[ResultColumn]) {
     }
 }
 
-pub fn decode_result_columns(mut bytes: &[u8]) -> Result<Vec<ResultColumn>, LogicalWireError> {
-    let columns = read_result_columns(&mut bytes)?;
-    if !bytes.is_empty() {
-        return Err(LogicalWireError::UnknownTag);
-    }
+pub fn decode_result_columns(bytes: &[u8]) -> Result<Vec<ResultColumn>, WireError> {
+    let malformed = |why| ProgramKind::ResultColumns.malformed(why);
+    let mut cur = Cursor::new(bytes);
+    let columns = read_result_columns(&mut cur).map_err(malformed)?;
+    cur.end().map_err(malformed)?;
     Ok(columns)
 }
 
-pub(crate) fn read_result_columns(
-    bytes: &mut &[u8],
-) -> Result<Vec<ResultColumn>, LogicalWireError> {
-    read_list(bytes, |bytes| {
+pub(crate) fn read_result_columns(cur: &mut Cursor<'_>) -> Result<Vec<ResultColumn>, Malformed> {
+    cur.list(|cur| {
         Ok(ResultColumn {
-            name: read_str(bytes)?,
-            column: read_u32(bytes)?,
-            print: read_print(bytes)?,
+            name: cur.text()?,
+            column: cur.u32()?,
+            print: read_print(cur)?,
         })
     })
 }
@@ -108,6 +109,7 @@ pub(crate) fn read_result_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::error::tests::assert_refuses_damage;
 
     #[test]
     fn result_columns_round_trip() {
@@ -143,6 +145,9 @@ mod tests {
             .collect();
         let mut wire = encode_result_columns(&columns);
         assert_eq!(decode_result_columns(&wire).unwrap(), columns);
+        assert_refuses_damage("result columns", &wire, |bytes| {
+            Ok(decode_result_columns(bytes)?)
+        });
         // A time's digits of a second are 3, 6 or 9.
         let instant = [6, 0, 0, 0, 5, 6];
         let at = wire.windows(6).position(|w| w == instant).unwrap();

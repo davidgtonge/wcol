@@ -2,6 +2,8 @@
 //! DataFusion's ([`WcolTable`]), and what a DataFusion query gives as a table of WCOL's
 //! ([`arrow_table`]). Batches change hands as Arrow, without a copy.
 
+#![warn(clippy::unwrap_used)]
+
 mod filter;
 mod pushdown;
 

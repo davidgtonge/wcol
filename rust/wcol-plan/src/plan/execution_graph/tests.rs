@@ -508,13 +508,13 @@ fn a_reducer_ranks_only_what_fits() {
 
 #[test]
 fn each_partitions_reducer_spills_to_its_own_session() {
-    use wcol_exec::program::stream_program::PlanCursor;
+    use wcol_exec::program::Cursor;
     let reducer = count_by_a(Some((1 << 20, 0)));
     let program = hash_reducer_program(&reducer, 3).encode();
     assert_eq!(program[..6], [PROGRAM_TAG, 1, 0, 0, 0, OP_HASH_REDUCER]);
-    let decoded = wcol_exec::tasks::reduce::program::decode_hash_reducer_program(
-        &mut PlanCursor::new(&program[6..]),
-    )
+    let decoded = wcol_exec::tasks::reduce::program::decode_hash_reducer_program(&mut Cursor::new(
+        &program[6..],
+    ))
     .unwrap();
     assert_eq!(decoded.spill, Some((SpillTarget::Bytes(1 << 20), 3)));
     assert_eq!(decoded.group_by, reducer.group_by);
@@ -659,7 +659,7 @@ fn ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
 
 #[test]
 fn a_scan_task_is_encoded_as_its_program() {
-    use wcol_exec::program::stream_program::PlanCursor;
+    use wcol_exec::program::Cursor;
     use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
     use wcol_exec::tasks::scan::program::{
         decode_scan_program, Keep, RowGroups, RowSend, Rows, ScanInput, ScanSource,
@@ -693,7 +693,7 @@ fn a_scan_task_is_encoded_as_its_program() {
     };
     let bytes = TaskProgram::Scan(program.clone()).encode();
     assert_eq!(bytes[..6], [PROGRAM_TAG, 1, 0, 0, 0, OP_SCAN]);
-    let decoded = decode_scan_program(&mut PlanCursor::new(&bytes[6..])).unwrap();
+    let decoded = decode_scan_program(&mut Cursor::new(&bytes[6..])).unwrap();
     assert_eq!(decoded, program);
 }
 

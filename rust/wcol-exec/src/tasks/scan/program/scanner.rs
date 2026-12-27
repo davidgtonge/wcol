@@ -9,7 +9,9 @@ use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
 use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Budgets, Config, Error, HEADER_BYTES};
 
-use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
+use crate::program::codec::push_var;
+use crate::program::cursor::Cursor;
+use crate::program::error::Malformed;
 use crate::tasks::scan::program::absent;
 use crate::tasks::scan::program::ingest::IngestGroup;
 use wcol_data::catalog::CatalogColumn;
@@ -44,15 +46,15 @@ pub fn encode_scanner_settings(settings: &ScannerSettings, out: &mut Vec<u8>) {
     push_var(out, u64::from(settings.reads));
 }
 
-pub fn decode_scanner_settings(cur: &mut &[u8]) -> Result<ScannerSettings, LogicalWireError> {
+pub fn decode_scanner_settings(cur: &mut Cursor<'_>) -> Result<ScannerSettings, Malformed> {
     Ok(ScannerSettings {
-        page_bytes: read_var(cur)?,
-        dictionary_bytes: read_var(cur)?,
-        string_bytes: read_var(cur)?,
-        window: read_var_u32(cur)?,
-        read_bytes: read_var(cur)?,
-        gap_bytes: read_var(cur)?,
-        reads: read_var_u32(cur)?,
+        page_bytes: cur.var()?,
+        dictionary_bytes: cur.var()?,
+        string_bytes: cur.var()?,
+        window: cur.var_u32()?,
+        read_bytes: cur.var()?,
+        gap_bytes: cur.var()?,
+        reads: cur.var_u32()?,
     })
 }
 
@@ -125,8 +127,25 @@ pub struct ScanFooter {
     pub row_id: Option<u32>,
 }
 
+impl ScanFooter {
+    /// Its columns' names.
+    pub fn names(&self) -> Vec<String> {
+        let leaves = self.footer.leaves().iter();
+        leaves.map(|leaf| leaf.name.clone()).collect()
+    }
+
+    /// `error`, of a scan of it ([`describe`]).
+    pub fn describe(&self, error: Error) -> WcolError {
+        describe(error, &self.names(), &self.row_groups)
+    }
+
+    fn unscannable(&self, error: Error) -> Unscannable {
+        Unscannable::Scanner(self.describe(error))
+    }
+}
+
 /// Why a scan's row groups cannot be scanned with the scanner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unscannable {
     /// A row group in which the scan does not read a column it reads in another.
     MissingChunk {
@@ -144,7 +163,7 @@ pub enum Unscannable {
     /// What the scanner fails with as it sizes the scan: a column or chunk it cannot scan, such
     /// as an LZ4 chunk, or a gzip or ZSTD chunk in a build without its decoder; or settings it
     /// refuses, which are the task's.
-    Scanner(Error),
+    Scanner(WcolError),
     /// A scan that needs `bytes`, its limit or more, before it has room for any page or
     /// dictionary.
     TooLarge {
@@ -166,7 +185,7 @@ impl fmt::Display for Unscannable {
                 "scanner: column {column} of row group {row_group} ends past 128 TiB of its file"
             ),
             Self::Footer(err) => write!(f, "scanner: the scan's footer: {err}"),
-            Self::Scanner(err) => write!(f, "the scanner cannot scan its row groups: {err:?}"),
+            Self::Scanner(err) => err.fmt(f),
             Self::TooLarge { bytes, limit } => write!(
                 f,
                 "resource limit: the scanner needs {bytes} bytes for the scan before its pages \
@@ -183,7 +202,7 @@ impl std::error::Error for Unscannable {}
 /// error); a column or chunk it does not decode, and one past what the scan's
 /// buffers hold, are WCOL's limits on a valid file; any other column's problem, the file is
 /// invalid; and settings or row groups it refuses are the task's own, a bug.
-pub(crate) fn error_class(error: Error) -> ErrorClass {
+fn error_class(error: Error) -> ErrorClass {
     match error {
         Error::OutOfMemory => ErrorClass::Retryable,
         Error::Unsupported { .. } => ErrorClass::Refused,
@@ -202,13 +221,48 @@ pub(crate) fn error_class(error: Error) -> ErrorClass {
     }
 }
 
+/// The scanner's `error` for whoever has the file: its class ([`error_class`]), and what is wrong
+/// and where, the column by its name in `names` and the row group by its number in the file.
+pub fn describe(error: Error, names: &[String], row_groups: &[RowGroupAt]) -> WcolError {
+    let class = error_class(error);
+    let place = |column: usize, row_group: Option<usize>| {
+        let name = names.get(column).map_or("?", String::as_str);
+        match row_group.and_then(|at| row_groups.get(at)) {
+            Some(RowGroupAt { row_group, .. }) => {
+                format!("column '{name}' in row group {row_group}")
+            }
+            None => format!("column '{name}'"),
+        }
+    };
+    let message = match error {
+        Error::Column(ColumnError {
+            column,
+            row_group,
+            page,
+            problem,
+        }) => {
+            let (_, page) = source_offset(page);
+            let place = place(column, Some(row_group));
+            format!("{place}, page at byte {page} of the file: {problem}")
+        }
+        Error::Unsupported {
+            column,
+            row_group,
+            why,
+        } => format!("{}: {why}", place(column, row_group)),
+        Error::OutOfMemory => "there is not enough memory to read the file".into(),
+        Error::Config(_) | Error::RowGroups => format!("scanner: {error:?}"),
+    };
+    WcolError::new(class, message)
+}
+
 /// What the scanner does not scan of a valid file is refused, and its own errors keep their
 /// class ([`error_class`]); groups that are no footer are their planner's bug, which checked
 /// the file's.
 impl From<Unscannable> for WcolError {
     fn from(err: Unscannable) -> Self {
         let class = match err {
-            Unscannable::Scanner(error) => error_class(error),
+            Unscannable::Scanner(ref error) => error.class(),
             Unscannable::TooLarge { .. } | Unscannable::TooFar { .. } => ErrorClass::Refused,
             Unscannable::MissingChunk { .. }
             | Unscannable::UnknownColumn(_)
@@ -451,7 +505,8 @@ fn wanted(footer: &ScanFooter, bounds: ScannerSettings) -> Result<ScannerSetting
 /// ([`footer_budgets`]), and the reads it needs within those given ([`fit_reads`]).
 fn bounds(footer: &ScanFooter, reads: Reads) -> Result<ScannerSettings, Unscannable> {
     let columns: Vec<usize> = (0..footer.columns.len()).collect();
-    let budgets = footer_budgets(&footer.footer, &columns).map_err(Unscannable::Scanner)?;
+    let budgets =
+        footer_budgets(&footer.footer, &columns).map_err(|error| footer.unscannable(error))?;
     let (window, read_bytes) = fit_reads(
         &footer.footer,
         &columns,
@@ -459,7 +514,7 @@ fn bounds(footer: &ScanFooter, reads: Reads) -> Result<ScannerSettings, Unscanna
         usize::try_from(reads.read_bytes).unwrap_or(usize::MAX),
         reads.gap_bytes,
     )
-    .map_err(Unscannable::Scanner)?;
+    .map_err(|error| footer.unscannable(error))?;
     // The same bytes in more, smaller buffers, where the scan asks for them.
     let buffers = (reads.buffers as usize).max(window);
     let read_bytes = (window * read_bytes / buffers).max(1);
@@ -492,7 +547,7 @@ fn likely(footer: &ScanFooter, bounds: ScannerSettings) -> Result<ScannerSetting
                 dictionaries.saturating_add(column.dictionary_bytes.min(LIKELY_PAGE_BYTES)),
             ))
         })
-        .map_err(Unscannable::Scanner)?;
+        .map_err(|error| footer.unscannable(error))?;
     Ok(ScannerSettings {
         page_bytes: bounds.page_bytes.min(pages as u64),
         dictionary_bytes: bounds.dictionary_bytes.min(dictionaries as u64),
@@ -531,7 +586,7 @@ pub fn scan_bytes(
     dictionaries: Dictionaries,
 ) -> Result<usize, Unscannable> {
     let config = scan_config(scan, footer.columns.len(), batch_rows);
-    let scanner = bytes_for(&footer.footer, &config).map_err(Unscannable::Scanner)?;
+    let scanner = bytes_for(&footer.footer, &config).map_err(|error| footer.unscannable(error))?;
     let dictionaries = dictionaries.copy_bytes(&footer.footer, config.dictionary_bytes);
     let row_ids = match footer.row_id {
         Some(_) => batch_rows.saturating_mul(ROW_ID_BYTES),

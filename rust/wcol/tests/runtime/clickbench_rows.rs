@@ -15,7 +15,7 @@ use jobs::{native, run_finaliser};
 use temp::TempPath;
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
-use wcol_data::{utf8_span, DictEntries, Entry, OwnedWcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictEntries, Entry, OwnedColumn, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
@@ -354,11 +354,12 @@ fn multiset_eq(mut left: Vec<Vec<Cell>>, mut right: Vec<Vec<Cell>>) {
 }
 
 fn sample_two_column_file() -> Vec<u8> {
-    let mut batch = OwnedWcolBatch::empty();
     // a is the output, b is the sort key. Ties on b sit on different row groups.
-    batch.push_i64_column(0, vec![10, 11, 20, 21, 30, 31], vec![1; 6]);
-    batch.push_i64_column(1, vec![1, 1, 2, 2, 3, 3], vec![1; 6]);
-    batch.set_row_count(6).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, vec![10, 11, 20, 21, 30, 31], vec![1; 6]),
+        OwnedColumn::i64(1, vec![1, 1, 2, 2, 3, 3], vec![1; 6]),
+    ])
+    .unwrap();
     let mut enc = ParquetEncode::open_typed(
         vec![
             ParquetSinkColumn {
@@ -393,9 +394,7 @@ fn sample_two_column_file() -> Vec<u8> {
 }
 
 fn dict_stream(text: &[u8]) -> Vec<u8> {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.set_scope(1);
-    batch.push_dict_id_column(
+    let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
         0,
         vec![0],
         vec![1],
@@ -403,8 +402,9 @@ fn dict_stream(text: &[u8]) -> Vec<u8> {
             ends: Arc::from(vec![text.len() as u32]),
             bytes: Arc::from(text.to_vec()),
         },
-    );
-    batch.set_row_count(1).unwrap();
+    )])
+    .unwrap();
+    batch.set_scope(1);
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch.clone()).unwrap();
     egress.push_end().unwrap();

@@ -37,13 +37,24 @@ impl OwnedWcolBatch {
         Self::default()
     }
 
-    /// An empty batch with room for exactly `columns` columns, as a decoder that knows how
-    /// many it reads makes one.
-    pub(crate) fn with_columns(columns: usize) -> Self {
-        Self {
-            columns: Vec::with_capacity(columns),
-            ..Self::default()
+    /// The rows of `columns`: an error unless each has a value and a presence for every one, and
+    /// no more.
+    pub fn of_columns(columns: Vec<OwnedColumn>) -> WcolResult<Self> {
+        let rows = columns.first().map_or(Some(0), OwnedColumn::rows);
+        Self::of_rows(rows.ok_or("misaligned batch columns")?, columns)
+    }
+
+    /// `rows` rows of `columns`, as [`Self::of_columns`] makes them: for a caller that may have
+    /// rows of no column, whose count nothing else would say.
+    pub fn of_rows(rows: usize, columns: Vec<OwnedColumn>) -> WcolResult<Self> {
+        if !columns.iter().all(|column| column.rows() == Some(rows)) {
+            return Err(WcolError::from("misaligned batch columns"));
         }
+        Ok(Self {
+            row_count: rows,
+            columns,
+            ..Self::default()
+        })
     }
 
     /// Its columns, for a reader that takes their vectors. Its selection must keep every row.
@@ -115,50 +126,6 @@ impl OwnedWcolBatch {
         self.dict_scope = scope;
     }
 
-    pub fn push_i64_column(&mut self, column: u32, values: Vec<i64>, nulls: Vec<u8>) {
-        self.columns.push(OwnedColumn {
-            column,
-            nulls,
-            data: OwnedData::I64(IntVec::I64(values)),
-        });
-    }
-
-    pub fn push_f64_column(&mut self, column: u32, values: Vec<f64>, nulls: Vec<u8>) {
-        self.columns.push(OwnedColumn {
-            column,
-            nulls,
-            data: OwnedData::F64(FloatVec::F64(values)),
-        });
-    }
-
-    pub fn push_dict_id_column(
-        &mut self,
-        column: u32,
-        ids: Vec<u32>,
-        nulls: Vec<u8>,
-        dict: DictEntries,
-    ) {
-        self.columns.push(OwnedColumn {
-            column,
-            nulls,
-            data: OwnedData::DictId { ids, dict },
-        });
-    }
-
-    pub fn push_utf8_column(
-        &mut self,
-        column: u32,
-        offsets: Vec<u32>,
-        bytes: Vec<u8>,
-        nulls: Vec<u8>,
-    ) {
-        self.columns.push(OwnedColumn {
-            column,
-            nulls,
-            data: OwnedData::Utf8 { offsets, bytes },
-        });
-    }
-
     /// Replace the dictionary columns `columns` with their plain values.
     pub fn expand_dicts(&mut self, columns: &[u32]) -> WcolResult<()> {
         for col in &mut self.columns {
@@ -215,25 +182,6 @@ impl OwnedWcolBatch {
         self.row_count += 1;
         Ok(())
     }
-
-    /// Say its columns hold `rows` rows: an error unless each has a value and a presence for
-    /// every one, and no more.
-    pub fn set_row_count(&mut self, rows: usize) -> WcolResult<()> {
-        for col in &self.columns {
-            let aligned = match &col.data {
-                OwnedData::I64(values) => values.view().len() == rows,
-                OwnedData::F64(values) => values.view().len() == rows,
-                OwnedData::DictId { ids, .. } => ids.len() == rows,
-                // A leading 0, then each row's end.
-                OwnedData::Utf8 { offsets, .. } => offsets.len().checked_sub(1) == Some(rows),
-            };
-            if !aligned || col.nulls.len() != rows {
-                return Err(WcolError::from("misaligned batch columns"));
-            }
-        }
-        self.row_count = rows;
-        Ok(())
-    }
 }
 
 impl OwnedWcolBatch {
@@ -241,10 +189,8 @@ impl OwnedWcolBatch {
     /// without, copied into a batch with no mask. Shared dictionaries are shared, lent ones
     /// copied.
     pub fn from_view(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<Self> {
-        let mut out = Self::empty();
         let Some(words) = selected else {
-            out.dict_scope = view.dict_scope;
-            out.columns.reserve_exact(view.columns.len());
+            let mut columns = Vec::with_capacity(view.columns.len());
             for col in view.columns {
                 let data = match *col {
                     WcolColumn::I64 { values, .. } => OwnedData::I64(IntVec::copy(values)),
@@ -265,13 +211,14 @@ impl OwnedWcolBatch {
                         OwnedData::Utf8 { offsets, bytes }
                     }
                 };
-                out.columns.push(OwnedColumn {
+                columns.push(OwnedColumn {
                     column: col.column(),
                     nulls: col.nulls().to_vec(),
                     data,
                 });
             }
-            out.set_row_count(view.row_count)?;
+            let mut out = Self::of_rows(view.row_count, columns)?;
+            out.dict_scope = view.dict_scope;
             return Ok(out);
         };
         let mut rows = Vec::with_capacity(crate::mask::count(words) as usize);
@@ -280,6 +227,7 @@ impl OwnedWcolBatch {
                 rows.push(row);
             }
         });
+        let mut out = Self::empty();
         out.refill_from(view, &rows)?;
         Ok(out)
     }
@@ -565,7 +513,7 @@ impl OwnedWcolBatch {
             }
             gather(&mut dest.nulls, col.nulls(), rows);
         }
-        // Not checked again by [`Self::set_row_count`]: every column took a value and a presence
+        // Not checked again, as [`Self::of_rows`] checks: every column took a value and a presence
         // for each of `rows`, and a top-k comes here for each row it keeps, of every column.
         self.row_count += rows.len();
         Ok(())

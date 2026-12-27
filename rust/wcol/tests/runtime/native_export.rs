@@ -834,7 +834,7 @@ fn an_ignored_signal_stops_nothing() {
 /// A Parquet file of four million rows, which take a while to export.
 #[cfg(unix)]
 fn many_rows() -> Vec<u8> {
-    use wcol_data::OwnedWcolBatch;
+    use wcol_data::{OwnedColumn, OwnedWcolBatch};
     use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
     const ROWS: i64 = 1 << 16;
     let column = ParquetSinkColumn {
@@ -853,13 +853,12 @@ fn many_rows() -> Vec<u8> {
     let mut encode = ParquetEncode::open_typed(vec![column], config).unwrap();
     let mut file = Vec::new();
     for at in 0..64 {
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_i64_column(
+        let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(
             0,
             (at * ROWS..(at + 1) * ROWS).collect(),
             vec![1; ROWS as usize],
-        );
-        batch.set_row_count(ROWS as usize).unwrap();
+        )])
+        .unwrap();
         encode.push_rows(&batch).unwrap();
         encode.take_output(&mut file);
     }
@@ -1113,7 +1112,7 @@ fn a_column_a_file_cannot_type_is_refused() {
 /// not a bug of the engine's.
 #[test]
 fn a_date_past_what_a_file_holds_is_refused() {
-    use wcol_data::OwnedWcolBatch;
+    use wcol_data::{OwnedColumn, OwnedWcolBatch};
     use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
     let column = ParquetSinkColumn {
         name: "ts".into(),
@@ -1128,9 +1127,8 @@ fn a_date_past_what_a_file_holds_is_refused() {
     };
     let mut encode =
         ParquetEncode::open_typed(vec![column], ParquetEncodeConfig::default()).unwrap();
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![0, 1 << 60], vec![1, 1]);
-    batch.set_row_count(2).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![0, 1 << 60], vec![1, 1])])
+        .unwrap();
     encode.push_rows(&batch).unwrap();
     encode.finish_file().unwrap();
     let mut file = Vec::new();

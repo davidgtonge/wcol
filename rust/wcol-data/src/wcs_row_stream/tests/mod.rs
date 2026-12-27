@@ -1,5 +1,5 @@
 use super::*;
-use crate::{utf8_span, DictEntries, Entry, WcolColumn};
+use crate::{utf8_span, DictEntries, Entry, OwnedColumn, WcolColumn};
 
 mod codec;
 mod frames;

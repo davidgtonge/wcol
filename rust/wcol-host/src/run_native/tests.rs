@@ -1,6 +1,6 @@
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
-use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
+use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 
 use std::fs::File;
@@ -54,9 +54,8 @@ pub(super) fn row_stream(values: std::ops::Range<i64>) -> Vec<Vec<u8>> {
     let mut egress = RowBatchWcsEgress::with_frame_bytes(SLOT as usize);
     values
         .map(|value| {
-            let mut batch = OwnedWcolBatch::empty();
-            batch.push_i64_column(0, vec![value], vec![1]);
-            batch.set_row_count(1).unwrap();
+            let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![value], vec![1])])
+                .unwrap();
             egress.push_batch(batch).unwrap();
             if value == last {
                 egress.push_end().unwrap();

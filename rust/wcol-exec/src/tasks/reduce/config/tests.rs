@@ -9,7 +9,7 @@ use crate::tasks::output::combine::testing::scan_stream;
 use crate::tasks::reduce::program::SpillTarget;
 use crate::testutil::{groups_of, wcs_frames};
 use wcol_aggregate::stream::FrameKind;
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{OwnedColumn, OwnedWcolBatch};
 
 const URL: u32 = 0;
 const REGION: u32 = 1;
@@ -72,29 +72,30 @@ fn scan_frames(program: &HashReducerProgram) -> Vec<u8> {
         bytes.extend_from_slice(format!("https://example.com/{}", row % 23).as_bytes());
         offsets.push(bytes.len() as u32);
     }
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_utf8_column(
-        URL,
-        offsets,
-        bytes,
-        (0..ROWS).map(|r| present(r, 17)).collect(),
-    );
-    batch.push_i64_column(
-        REGION,
-        (0..ROWS).map(|r| (r % 7) as i64 - 3).collect(),
-        (0..ROWS).map(|r| present(r, 13)).collect(),
-    );
-    batch.push_i64_column(
-        USER,
-        (0..ROWS).map(|r| (r % 5) as i64 * 1_000_000_007).collect(),
-        (0..ROWS).map(|r| present(r, 11)).collect(),
-    );
-    batch.push_f64_column(
-        PRICE,
-        (0..ROWS).map(|r| (r % 9) as f64 / 4.0 - 1.0).collect(),
-        (0..ROWS).map(|r| present(r, 19)).collect(),
-    );
-    batch.set_row_count(ROWS).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::utf8(
+            URL,
+            offsets,
+            bytes,
+            (0..ROWS).map(|r| present(r, 17)).collect(),
+        ),
+        OwnedColumn::i64(
+            REGION,
+            (0..ROWS).map(|r| (r % 7) as i64 - 3).collect(),
+            (0..ROWS).map(|r| present(r, 13)).collect(),
+        ),
+        OwnedColumn::i64(
+            USER,
+            (0..ROWS).map(|r| (r % 5) as i64 * 1_000_000_007).collect(),
+            (0..ROWS).map(|r| present(r, 11)).collect(),
+        ),
+        OwnedColumn::f64(
+            PRICE,
+            (0..ROWS).map(|r| (r % 9) as f64 / 4.0 - 1.0).collect(),
+            (0..ROWS).map(|r| present(r, 19)).collect(),
+        ),
+    ])
+    .unwrap();
     let (group_by, aggregates) = (&program.group_by, &program.aggregates);
     scan_stream(group_by, aggregates, &program.catalog, [batch]).1
 }

@@ -40,7 +40,7 @@ use wcol_aggregate::schema::{read_key, Schema};
 use wcol_aggregate::stream::MAX_PAYLOAD;
 
 use crate::kernels::sort::{
-    cmp_rows, push_decimal_text, push_ordered, ColData, PlainCol, Resolved, RowSortKey,
+    cmp_rows, ordered, ordered_decimals, ColData, PlainCol, Resolved, RowSortKey,
 };
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::error::{WcolError, WcolResult};
@@ -379,20 +379,13 @@ impl FinalValues {
                 column.data = ColData::I64(vec![0; rows]);
             }
         }
-        let mut batch = OwnedWcolBatch::empty();
-        for (column, seen) in columns.iter().zip(&seen) {
-            match &column.data {
-                ColData::Wide(values) if seen.past_i64 => {
-                    push_decimal_text(&mut batch, column, values, order)
-                }
-                _ => push_ordered(&mut batch, column, order),
-            }
-            .map_err(ValuesError::Batch)?;
-        }
-        batch
-            .set_row_count(order.len())
-            .map_err(ValuesError::Batch)?;
-        Ok(batch)
+        let made = (columns.iter().zip(&seen)).map(|(column, seen)| match &column.data {
+            ColData::Wide(values) if seen.past_i64 => ordered_decimals(column, values, order),
+            _ => ordered(column, order),
+        });
+        (made.collect::<Result<_, _>>())
+            .and_then(|made| OwnedWcolBatch::of_rows(order.len(), made))
+            .map_err(ValuesError::Batch)
     }
 
     /// Whether each frame's rows may go on as it lands: an order of groups (a query without

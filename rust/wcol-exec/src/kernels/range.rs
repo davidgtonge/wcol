@@ -201,6 +201,7 @@ mod tests {
     use crate::program::types::{KeyOrder, SortKey, SortTarget};
     use wcol_data::error::ErrorClass;
     use wcol_data::IntValues;
+    use wcol_data::OwnedColumn;
 
     mod sort_order;
 
@@ -215,7 +216,6 @@ mod tests {
     }
 
     fn i64_batch(values: &[Option<i64>]) -> OwnedWcolBatch {
-        let mut batch = OwnedWcolBatch::empty();
         let mut data = Vec::new();
         let mut nulls = Vec::new();
         for value in values {
@@ -230,9 +230,7 @@ mod tests {
                 }
             }
         }
-        batch.push_i64_column(0, data, nulls);
-        batch.set_row_count(values.len()).unwrap();
-        batch
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, data, nulls)]).unwrap()
     }
 
     #[test]
@@ -292,9 +290,8 @@ mod tests {
     /// A split of another type than its key's is the planner's bug: no row has a place by it.
     #[test]
     fn a_split_of_another_type_than_its_key_is_a_bug() {
-        let mut text = OwnedWcolBatch::empty();
-        text.push_utf8_column(0, vec![0, 1], b"a".to_vec(), vec![1]);
-        text.set_row_count(1).unwrap();
+        let text = OwnedColumn::utf8(0, vec![0, 1], b"a".to_vec(), vec![1]);
+        let text = OwnedWcolBatch::of_columns(vec![text]).unwrap();
         let int = i64_batch(&[Some(1)]);
         let float = Literal::float(1.5);
         for (batch, split) in [

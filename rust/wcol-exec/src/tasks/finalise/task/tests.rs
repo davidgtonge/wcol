@@ -35,7 +35,7 @@ use crate::transport::spill::{
     Grant, GrowPlan, HostAnswer, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ,
 };
 use wcol_data::wcs::{encode_frame, FRAME_END};
-use wcol_data::{utf8_span, DictEntries, IntValues, OwnedWcolBatch, WcolColumn};
+use wcol_data::{utf8_span, DictEntries, IntValues, OwnedColumn, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
 use wcol_predicate::CmpOp;
 
@@ -173,8 +173,8 @@ fn approx_distinct_estimates_as_its_golden() {
 fn no_rows_are_one_row_without_group_by_and_none_with_it() {
     let ungrouped = query(&[], crate::testutil::aggregates);
     for (name, q) in [("ungrouped", ungrouped), ("grouped", GROUPS)] {
-        let mut empty = OwnedWcolBatch::empty();
-        empty.set_row_count(0).unwrap();
+        let columns = Vec::new();
+        let empty = OwnedWcolBatch::of_columns(columns).unwrap();
         let passed_none = vec![stream_of(q, std::iter::once(empty)); INPUTS];
         assert_rows(&format!("finalise_no_rows_{name}"), q, &passed_none);
         // A producer that sent no partial at all gives the same rows.
@@ -189,23 +189,27 @@ fn no_rows_are_one_row_without_group_by_and_none_with_it() {
 
 /// A batch of `rows`: REGION 0..3 and USER `users(row)`, the rest NULL.
 fn batch(rows: usize, users: impl Fn(usize) -> Option<i64> + Clone) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
+    let mut columns = Vec::new();
     let nulls = vec![0; rows];
-    batch.push_utf8_column(URL, vec![0; rows + 1], Vec::new(), nulls.clone());
-    batch.push_i64_column(
+    columns.push(OwnedColumn::utf8(
+        URL,
+        vec![0; rows + 1],
+        Vec::new(),
+        nulls.clone(),
+    ));
+    columns.push(OwnedColumn::i64(
         REGION,
         (0..rows).map(|r| (r % 3) as i64).collect(),
         vec![1; rows],
-    );
+    ));
     let user = (0..rows).map(users);
-    batch.push_i64_column(
+    columns.push(OwnedColumn::i64(
         USER,
         user.clone().map(|u| u.unwrap_or(0)).collect(),
         user.map(|u| u8::from(u.is_some())).collect(),
-    );
-    batch.push_f64_column(PRICE, vec![0.0; rows], nulls);
-    batch.set_row_count(rows).unwrap();
-    batch
+    ));
+    columns.push(OwnedColumn::f64(PRICE, vec![0.0; rows], nulls));
+    OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
 /// One batch of 300 rows per input for `q`.
@@ -527,17 +531,21 @@ fn a_dropped_group_still_types_the_columns() {
     // floats, as when every group was kept.
     let q = edge_query(&[REGION]);
     let lopsided = |rows: usize| {
-        let mut batch = OwnedWcolBatch::empty();
+        let mut columns = Vec::new();
         let first = |r: usize| r.is_multiple_of(3);
-        batch.push_utf8_column(URL, vec![0; rows + 1], Vec::new(), vec![0; rows]);
+        columns.push(OwnedColumn::utf8(
+            URL,
+            vec![0; rows + 1],
+            Vec::new(),
+            vec![0; rows],
+        ));
         let regions = (0..rows).map(|r| (r % 3) as i64).collect();
-        batch.push_i64_column(REGION, regions, vec![1; rows]);
+        columns.push(OwnedColumn::i64(REGION, regions, vec![1; rows]));
         let users = (0..rows).map(|r| if first(r) { 1 << 60 } else { r as i64 });
-        batch.push_i64_column(USER, users.collect(), vec![1; rows]);
+        columns.push(OwnedColumn::i64(USER, users.collect(), vec![1; rows]));
         let present = (0..rows).map(|r| u8::from(first(r))).collect();
-        batch.push_f64_column(PRICE, vec![1.5; rows], present);
-        batch.set_row_count(rows).unwrap();
-        batch
+        columns.push(OwnedColumn::f64(PRICE, vec![1.5; rows], present));
+        OwnedWcolBatch::of_columns(columns).unwrap()
     };
     let inputs: Vec<_> = (0..INPUTS)
         .map(|_| stream_of(q, std::iter::once(lopsided(300))))
@@ -569,13 +577,13 @@ fn a_group_dropped_as_it_lands_still_types_the_columns() {
     let q = edge_query(&[REGION]);
     let batch = |regions: Vec<i64>, user: i64, price: u8| {
         let rows = regions.len();
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_utf8_column(URL, vec![0; rows + 1], Vec::new(), vec![0; rows]);
-        batch.push_i64_column(REGION, regions, vec![1; rows]);
-        batch.push_i64_column(USER, vec![user; rows], vec![1; rows]);
-        batch.push_f64_column(PRICE, vec![1.5; rows], vec![price; rows]);
-        batch.set_row_count(rows).unwrap();
-        batch
+        OwnedWcolBatch::of_columns(vec![
+            OwnedColumn::utf8(URL, vec![0; rows + 1], Vec::new(), vec![0; rows]),
+            OwnedColumn::i64(REGION, regions, vec![1; rows]),
+            OwnedColumn::i64(USER, vec![user; rows], vec![1; rows]),
+            OwnedColumn::f64(PRICE, vec![1.5; rows], vec![price; rows]),
+        ])
+        .unwrap()
     };
     let streams = [
         stream_of(q, std::iter::once(batch((1..=600).collect(), 1, 0))),
@@ -781,8 +789,8 @@ fn parquet_bytes_equal_their_goldens_with_rows_and_without() {
     ];
     let bytes = assert_tail("finalise_parquet", q, steps.clone(), &scans(q, 2, 5000));
     assert_eq!(&bytes[..4], b"PAR1");
-    let mut empty = OwnedWcolBatch::empty();
-    empty.set_row_count(0).unwrap();
+    let columns = Vec::new();
+    let empty = OwnedWcolBatch::of_columns(columns).unwrap();
     let passed_none = vec![stream_of(q, std::iter::once(empty)); INPUTS];
     assert_tail("finalise_parquet_no_rows", q, steps, &passed_none);
 }
@@ -1042,8 +1050,8 @@ const STREAM_BATCHES: usize = 400;
 
 #[test]
 fn a_stream_of_no_groups_is_the_end_alone() {
-    let mut empty = OwnedWcolBatch::empty();
-    empty.set_row_count(0).unwrap();
+    let columns = Vec::new();
+    let empty = OwnedWcolBatch::of_columns(columns).unwrap();
     let passed_none = vec![stream_of(GROUPS, std::iter::once(empty))];
     let p = stream_program(GROUPS);
     let rows = v2_rows_of(&p, &passed_none, no_spill).unwrap();
@@ -1175,13 +1183,17 @@ fn a_limit_counts_its_rows_across_batches() {
 
 /// A batch of `rows` whose USER is an integer dictionary column of `entries` in `scope`.
 fn dictionary_batch(scope: u32, rows: usize, entries: Vec<i64>) -> OwnedWcolBatch {
-    let mut batch = OwnedWcolBatch::empty();
     let n = entries.len() as u32;
     let dictionary = DictEntries::int64(&entries);
     let ids = (0..rows as u32).map(|r| r % n).collect();
-    batch.push_dict_id_column(USER, ids, vec![1; rows], dictionary);
+    let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        USER,
+        ids,
+        vec![1; rows],
+        dictionary,
+    )])
+    .unwrap();
     batch.set_scope(scope);
-    batch.set_row_count(rows).unwrap();
     batch
 }
 
@@ -1441,7 +1453,7 @@ fn windowed(
     let stream = |stream: usize| {
         let rows = (stream..rows).step_by(3).collect::<Vec<_>>();
         row_stream(rows.chunks(1000).map(|rows| {
-            let mut batch = OwnedWcolBatch::empty();
+            let mut columns = Vec::new();
             let present = vec![1; rows.len()];
             let user = |row: usize| (row as i64 * 7919) % users;
             let text: Vec<String> = rows
@@ -1453,13 +1465,21 @@ fn windowed(
                 Some(*end)
             });
             let offsets = std::iter::once(0).chain(ends).collect();
-            batch.push_utf8_column(URL, offsets, text.concat().into_bytes(), present.clone());
+            columns.push(OwnedColumn::utf8(
+                URL,
+                offsets,
+                text.concat().into_bytes(),
+                present.clone(),
+            ));
             let some = rows.iter().map(|&row| u8::from(user(row) != 5)).collect();
-            batch.push_i64_column(USER, rows.iter().map(|&row| user(row)).collect(), some);
+            columns.push(OwnedColumn::i64(
+                USER,
+                rows.iter().map(|&row| user(row)).collect(),
+                some,
+            ));
             let price = rows.iter().map(|&row| row as f64 / 8.0).collect();
-            batch.push_f64_column(PRICE, price, present);
-            batch.set_row_count(rows.len()).unwrap();
-            batch
+            columns.push(OwnedColumn::f64(PRICE, price, present));
+            OwnedWcolBatch::of_columns(columns).unwrap()
         }))
     };
     let inputs = [0, 1, 2].map(stream);
@@ -1609,12 +1629,11 @@ const ROW_ID: u32 = 9;
 /// value `value(id)` for each row id of `ids`, and the row ids.
 fn group_batch(column: u32, ids: &[i64], value: fn(i64) -> i64) -> OwnedWcolBatch {
     let rows = ids.len();
-    let mut batch = OwnedWcolBatch::empty();
+    let mut columns = Vec::new();
     let values = ids.iter().map(|&id| value(id)).collect();
-    batch.push_i64_column(column, values, vec![1; rows]);
-    batch.push_i64_column(ROW_ID, ids.to_vec(), vec![1; rows]);
-    batch.set_row_count(rows).unwrap();
-    batch
+    columns.push(OwnedColumn::i64(column, values, vec![1; rows]));
+    columns.push(OwnedColumn::i64(ROW_ID, ids.to_vec(), vec![1; rows]));
+    OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
 #[test]

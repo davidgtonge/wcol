@@ -11,7 +11,7 @@ use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use temp::TempPath;
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{OwnedColumn, OwnedWcolBatch};
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::{plan_query_graph, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan};
 
@@ -27,9 +27,9 @@ fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> WcolRes
 }
 
 fn source_bytes() -> Vec<u8> {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, (0..40).collect(), vec![1; 40]);
-    batch.set_row_count(40).unwrap();
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, (0..40).collect(), vec![1; 40])])
+            .unwrap();
     let mut enc = ParquetEncode::open_typed(
         vec![ParquetSinkColumn {
             name: "a".into(),

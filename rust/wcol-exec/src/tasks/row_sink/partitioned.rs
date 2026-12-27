@@ -353,6 +353,7 @@ fn floats_refused() -> WcolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::OwnedColumn;
 
     #[test]
     fn path_values_are_hive_segments() {
@@ -391,12 +392,13 @@ mod tests {
         ];
         let config = ParquetEncodeConfig::default();
         let sink = PartitionedParquetEncode::open(columns, &[0, 1, 2], &[0, 2], config).unwrap();
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_i64_column(0, vec![1, 0, 1, 1, 9, 0], vec![1, 0, 1, 1, 1, 0]);
-        batch.push_i64_column(1, (0..6).collect(), vec![1; 6]);
+        let mut columns = vec![
+            OwnedColumn::i64(0, vec![1, 0, 1, 1, 9, 0], vec![1, 0, 1, 1, 1, 0]),
+            OwnedColumn::i64(1, (0..6).collect(), vec![1; 6]),
+        ];
         let kinds = b"abbaab".to_vec();
-        batch.push_utf8_column(2, (0..=6).collect(), kinds, vec![1; 6]);
-        batch.set_row_count(6).unwrap();
+        columns.push(OwnedColumn::utf8(2, (0..=6).collect(), kinds, vec![1; 6]));
+        let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();
         let mut selected = SelectionMask::all(6);
         selected.set_selected(4, false);
         batch.set_selection_mask(selected);

@@ -1,4 +1,5 @@
 use super::*;
+use wcol_data::OwnedColumn;
 use wcol_data::RowBatchWcsEgress;
 
 /// Typed values print as DuckDB casts them to text, a decimal as a JSON number while its
@@ -100,11 +101,12 @@ fn frames(batch: &OwnedWcolBatch) -> Vec<u8> {
 
 #[test]
 fn row_frames_print_in_result_column_order() {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![1 << 53, 0], vec![1, 0]);
-    batch.push_utf8_column(1, vec![0, 3, 6], b"a\"bc\nd".to_vec(), vec![1, 1]);
-    batch.push_f64_column(2, vec![f64::NAN, 1.5], vec![1, 1]);
-    batch.set_row_count(2).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, vec![1 << 53, 0], vec![1, 0]),
+        OwnedColumn::utf8(1, vec![0, 3, 6], b"a\"bc\nd".to_vec(), vec![1, 1]),
+        OwnedColumn::f64(2, vec![f64::NAN, 1.5], vec![1, 1]),
+    ])
+    .unwrap();
     let columns = vec![
         ResultColumn {
             name: "f".into(),
@@ -141,9 +143,7 @@ fn row_frames_print_in_result_column_order() {
 
 #[test]
 fn row_frames_cut_short_are_refused() {
-    let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(0, vec![7], vec![1]);
-    batch.set_row_count(1).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![7], vec![1])]).unwrap();
     let columns = [ResultColumn {
         name: "k".into(),
         column: 0,
@@ -166,11 +166,11 @@ fn batches(rows: i64, batch_rows: i64) -> Vec<OwnedWcolBatch> {
                 names.extend_from_slice(format!("name \"{key}\"").as_bytes());
                 offsets.push(names.len() as u32);
             }
-            let mut batch = OwnedWcolBatch::empty();
-            batch.push_i64_column(0, keys.clone(), vec![1; keys.len()]);
-            batch.push_utf8_column(1, offsets, names, vec![1; keys.len()]);
-            batch.set_row_count(keys.len()).unwrap();
-            batch
+            OwnedWcolBatch::of_columns(vec![
+                OwnedColumn::i64(0, keys.clone(), vec![1; keys.len()]),
+                OwnedColumn::utf8(1, offsets, names, vec![1; keys.len()]),
+            ])
+            .unwrap()
         })
         .collect()
 }

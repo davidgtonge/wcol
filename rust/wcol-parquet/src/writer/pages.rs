@@ -48,10 +48,9 @@ pub(super) enum Pages {
 
 impl Pages {
     /// These with `more`, the pages of the chunk's next rows, and `more`'s place in a chunk of
-    /// their own. Only the first may begin with a dictionary's. Rows gathered in a dictionary
-    /// come before `more`, so they are encoded first.
-    pub fn push(&mut self, (more, at): (Vec<u8>, ChunkPlace)) {
-        debug_assert!(!matches!(self, Self::Gathering(_)), "rows not encoded");
+    /// their own. Only the first may begin with a dictionary's. An error over a dictionary that
+    /// gathers: its rows come before `more`, and `more` in its place would lose them.
+    pub fn push(&mut self, (more, at): (Vec<u8>, ChunkPlace)) -> WcolResult<()> {
         match self {
             Self::Encoded { pages, place } => {
                 *place = ChunkPlace {
@@ -62,13 +61,20 @@ impl Pages {
                 };
                 pages.push(more);
             }
-            Self::None | Self::Gathering(_) => {
+            Self::None => {
                 *self = Self::Encoded {
                     pages: vec![more],
                     place: at,
                 }
             }
+            Self::Gathering(_) => {
+                return Err(WcolError::new(
+                    ErrorClass::Bug,
+                    "parquet pages written before the rows its dictionary gathers",
+                ))
+            }
         }
+        Ok(())
     }
 
     /// Take the dictionary that holds the chunk's rows, if one does, leaving no pages.

@@ -337,11 +337,11 @@ impl ParquetEncode {
                             continue;
                         }
                         if let Some(before) = dictionary.into_chunk() {
-                            pages.push(encoder.encode(schema, before)?);
+                            pages.push(encoder.encode(schema, before)?)?;
                         }
                     }
                 }
-                pages.push(encoder.encode(schema, rows)?);
+                pages.push(encoder.encode(schema, rows)?)?;
             }
         }
         Ok(())
@@ -352,7 +352,7 @@ impl ParquetEncode {
         for (schema, pages) in self.schema.iter().zip(&mut self.pages) {
             let dictionary = pages.take_dictionary();
             if let Some(chunk) = dictionary.and_then(Dictionary::into_chunk) {
-                pages.push(encoder.encode(schema, chunk)?);
+                pages.push(encoder.encode(schema, chunk)?)?;
             }
         }
         Ok(())

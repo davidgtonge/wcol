@@ -16,6 +16,16 @@ fn column(name: &str, optional: bool, physical: PhysicalType) -> ParquetSinkColu
     }
 }
 
+/// Pages take no place of a dictionary's whose rows are not yet written: they would be lost.
+#[test]
+fn pages_over_a_gathering_dictionary_are_a_bug() {
+    let dictionary = Dictionary::new(&column("n", false, Int32)).unwrap();
+    let mut pages = Pages::Gathering(dictionary);
+    let error = pages.push((vec![0], Default::default())).unwrap_err();
+    assert_eq!(error.class(), ErrorClass::Bug);
+    assert!(pages.take_dictionary().is_some());
+}
+
 /// One partition's rows use a few entries of their batch's dictionary; writing all of it
 /// made `partitionBy` files five times the size of an unpartitioned export.
 #[test]

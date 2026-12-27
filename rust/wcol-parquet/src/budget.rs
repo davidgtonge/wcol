@@ -151,11 +151,11 @@ pub struct ReadWindow {
     pub read_bytes: usize,
 }
 
-/// The read window a scan of `columns` needs, within `most`. A read never runs past a run of a row group's chunks adjacent in the
-/// file (gaps of at most `gap_bytes`), so no buffer needs more than the longest run, and the
-/// window needs no more buffers than all row groups' runs take reads: reading ahead across row
-/// groups keeps its concurrency, and a scan with little to read does not hold all of `window`.
-/// With nothing to read, one byte of one buffer.
+/// The read window a scan of `columns` needs, within `most`. A read never runs past a run of a
+/// row group's chunks adjacent in the file (gaps of at most `gap_bytes`), so no buffer needs more
+/// than the longest run, and the window needs no more buffers than all row groups' runs take
+/// reads: reading ahead across row groups keeps its concurrency, and a scan with little to read
+/// does not hold all of `window`. With nothing to read, one byte of one buffer.
 pub fn fit_reads(
     footer: &Footer,
     columns: &[usize],

@@ -109,7 +109,7 @@ fn lift_groups<'a>(
         }
         _ => {
             let hidden = |item: &&SelectItem<'_>| item.alias.is_some_and(|a| a.0.starts_with("#g"));
-            let name = names.add(format!("#g{}", inner.iter().filter(hidden).count()));
+            let name = names.made_up(format!("#g{}", inner.iter().filter(hidden).count()));
             *expr = Expr::Ident(column(expr, name, inner)?);
             Some(())
         }

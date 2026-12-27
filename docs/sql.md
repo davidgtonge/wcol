@@ -31,6 +31,7 @@ Refused:
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
 - `t.*` under a name, as `t.* AS x`, in an expression or in an aggregate.
 - `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE` and table functions.
+- A name in quotes such as `"#1"` or `"#k0"`, a `#` with a number or one of a few short words, for a column or anything else: WCOL names its own columns so. Any other name with a `#`, such as `"# of rows"`, is yours to use.
 
 ## Set operations, `WITH` and nested queries
 

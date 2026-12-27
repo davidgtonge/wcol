@@ -47,7 +47,7 @@ pub(super) fn kept_rows<'a>(
         // The reader tells two of one name apart, and its ORDER BY too, which reads an alias first.
         let alike = written.iter().filter(|other| same_name(**other, *name));
         if !star && alike.count() > 1 {
-            item.alias = Some(names.add(format!("#s{at}")));
+            item.alias = Some(names.made_up(format!("#s{at}")));
         } else if item.name().is_none() {
             item.alias = Some(*name);
         }
@@ -159,7 +159,7 @@ impl<'a> Rows<'_, 'a> {
             return name;
         }
         let added = self.select.len() - self.query.select.len();
-        let name = self.names.add(format!("#q{added}"));
+        let name = self.names.made_up(format!("#q{added}"));
         self.select.push(SelectItem {
             expr: expr.clone(),
             alias: Some(name),

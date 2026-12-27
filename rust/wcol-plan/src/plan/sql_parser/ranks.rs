@@ -124,7 +124,7 @@ fn place<'a>(
         })
     };
     let mut by = |upto: usize| {
-        let name = names.add(format!("#r{}", ranked.len()));
+        let name = names.made_up(format!("#r{}", ranked.len()));
         let part = |&(own, desc): &(Ident<'a>, bool)| OrderItem {
             expr: Expr::Ident(own),
             desc,

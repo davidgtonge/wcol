@@ -29,7 +29,7 @@ pub(super) fn one_row<'a>(
         let others = self::columns(&other.source, query, outer);
         let source = match row.source {
             Source::Nested { query: nested, .. } => {
-                let name = names.add(format!("#r{}", query.from.with.len()));
+                let name = names.made_up(format!("#r{}", query.from.with.len()));
                 query.from.with.push(Cte {
                     id: 0,
                     name,

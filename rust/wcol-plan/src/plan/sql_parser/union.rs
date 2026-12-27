@@ -61,7 +61,7 @@ pub(super) fn sides<'a>(
     let columns = column_names(&operands[0].query, ctes, names).ok_or(PlanError::Unsupported(
         "an INTERSECT or EXCEPT whose columns only its table names, or two of one name",
     ))?;
-    let side = names.add("#side".to_string());
+    let side = names.made_up("#side".to_string());
     for (at, operand) in (0i64..).zip(operands) {
         let operand = &mut *operand.query;
         // Fewer rows to write, each of which counts once.

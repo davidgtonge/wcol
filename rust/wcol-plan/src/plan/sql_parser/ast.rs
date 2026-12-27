@@ -272,16 +272,39 @@ impl Names {
         Ident(self.name.get_or_init(|| name.into()))
     }
 
+    /// [`Self::add`] of a `name` the rewrites make up, which a query may not write
+    /// ([`is_made_up`]).
+    pub(super) fn made_up(&self, name: String) -> Ident<'_> {
+        debug_assert!(is_made_up(&name), "{name} is not one of MADE_UP");
+        self.add(name)
+    }
+
     /// A name no other here is: `stem` and how many names there are. No name [`Self::add`]ed is
     /// such a stem and a number, so a table or column named so is told from any other.
     pub(super) fn fresh(&self, stem: &str) -> Ident<'_> {
-        self.add(format!("{stem}{}", self.len()))
+        self.made_up(format!("{stem}{}", self.len()))
     }
 
     fn len(&self) -> usize {
         let rest = self.rest.get().map_or(0, |rest| rest.len());
         usize::from(self.name.get().is_some()) + rest
     }
+}
+
+/// What the names the rewrites make up begin with, past their `#`: most then have a number, or
+/// two with a point between them.
+const MADE_UP: [&str; 18] = [
+    "", "a", "all", "between", "g", "high", "j", "k", "o", "q", "r", "s", "side", "t", "u", "upto",
+    "v", "w",
+];
+
+/// Whether `name`, in either case, is one that the rewrites make up. Any other of `#`, such as
+/// `# of rows`, is a query's to write.
+pub(super) fn is_made_up(name: &str) -> bool {
+    name.strip_prefix('#').is_some_and(|name| {
+        let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        !name.is_empty() && MADE_UP.iter().any(|own| own.eq_ignore_ascii_case(stem))
+    })
 }
 
 /// A number that is no plain integer, and how it is held.

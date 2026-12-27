@@ -182,7 +182,7 @@ impl Table {
             let ids = (0..n).map(|_| rng.below(word_count) as u32).collect();
             let words = words.clone();
             columns.push(OwnedColumn::dict_id(6, ids, all(), words));
-            let mut batch = OwnedWcolBatch::of_columns(columns).map_err(|err| err.to_string())?;
+            let batch = OwnedWcolBatch::of_columns(columns).map_err(|err| err.to_string())?;
             encode.push_rows(&batch).map_err(|err| err.to_string())?;
             encode.take_output(&mut out);
         }

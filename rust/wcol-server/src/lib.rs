@@ -15,6 +15,8 @@
 //!
 //! It can stand in front of Amazon Athena, which then answers what it does not ([`athena`]).
 
+#![warn(clippy::unwrap_used)]
+
 pub mod athena;
 pub mod aws;
 mod background;

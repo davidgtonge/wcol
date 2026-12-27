@@ -9,6 +9,8 @@
 //! chunked, keep-alive, and replies that are text, JSON or a chunked stream, written from the
 //! caller's own buffers.
 
+#![warn(clippy::unwrap_used)]
+
 use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};

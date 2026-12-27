@@ -44,6 +44,8 @@
 //! ([`Config::of_process`]), and requests are not signed without any. With `--athena` the catalog is
 //! AWS Glue, and the machine's own role is used if there are no others ([`Config::of_services`]).
 
+#![warn(clippy::unwrap_used)]
+
 use std::env;
 use std::net::TcpListener;
 use std::process::ExitCode;

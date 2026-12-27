@@ -2,15 +2,14 @@
 
 use super::tables::job_tables;
 use super::{next_graph, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
-use crate::plan::distributed::workers_for_target_file;
 use crate::plan::execution_graph::{
     attach_output_plan, parquet_export_shard_task_ids, ExecutionPlan, RootOutputKind,
 };
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::job::{ExportTo, JobRequest};
 use crate::plan::output_plan::{
-    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, OutputDestination,
-    OutputFinalizer, OutputLayout, OutputPlan,
+    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, workers_for_target_file,
+    OutputDestination, OutputFinalizer, OutputLayout, OutputPlan,
 };
 use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,

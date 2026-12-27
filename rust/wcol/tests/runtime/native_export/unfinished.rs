@@ -89,22 +89,20 @@ fn a_name_taken_meanwhile_is_kept() {
 fn an_export_gets_no_name_once_the_process_is_ending() {
     let ending = WcolError::new(ErrorClass::Retryable, "the process is ending");
     let hidden = |_: &Path, progress: &Progress| {
-        let mut removed = false;
-        assert!(progress.end(|folder| {
-            fs::remove_dir(folder).unwrap();
-            removed = true;
-        }));
-        assert!(removed);
+        let mut there = false;
+        assert!(progress.end(|folder| there = folder.is_dir()));
+        assert!(there);
     };
     let (folder, why) = export_after("ending", hidden);
     assert_eq!(why, ending);
-    assert!(folder.names().is_empty());
+    // What ends the process removes that, and here did not.
+    assert_eq!(folder.names().len(), 1);
 
     let progress = Progress::default();
     assert!(progress.end(|_| panic!("no export has begun")));
     let begun = Unfinished::begin(Target::File(folder.join("out.parquet")), &progress);
     assert_eq!(begun.err(), Some(ending));
-    assert!(folder.names().is_empty());
+    assert_eq!(folder.names().len(), 1);
 }
 
 /// An export that fails as it runs leaves nothing: here, pages of the source are not what they
@@ -156,7 +154,7 @@ fn what_a_killed_export_left_is_kept_and_in_no_ones_way() {
     let begun = Unfinished::begin(target(), &Progress::default()).unwrap();
     assert_eq!(folder.names().len(), 2);
     drop(begun);
-    assert_eq!(folder.names(), [left.clone()]);
+    assert_eq!(folder.names(), std::slice::from_ref(&left));
 
     let (sql, options) = ("SELECT * FROM t", Options::default());
     let source = fixture_path(RANGES);

@@ -273,7 +273,8 @@ impl Target {
     }
 }
 
-/// The manifest an append writes, as the manifest list names it.
+/// The manifest an append writes, as the manifest list names it. Its counts are of files the
+/// commit no longer has: the host keeps them from when the manifest was written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Added {
     pub path: String,

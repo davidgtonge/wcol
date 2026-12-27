@@ -25,7 +25,7 @@
     "test:nodejs": "npm run build:nodejs && node --test 'nodejs/test/*.test.js'",
     "test:python": "npm run build:python && pytest python/tests",
     "test:rust": "cd rust && cargo test --workspace --exclude wcol-python --features wcol/native,wcol/kmeans,wcol/iceberg,wcol-plan/trino && cargo test -p wcol --features native,alloc-track-native,kmeans --test row_memory && cargo test -p wcol-arrow --features alloc-track-native",
-    "test:rust:default": "cd rust && cargo clippy -p wcol-exec -p wcol-plan -p wcol --all-targets -- -D warnings && cargo test -p wcol-plan --lib && cargo test -p wcol --test job_plan refused_without && cargo clippy -p wcol --lib --no-default-features -- -D warnings",
+    "test:rust:default": "cd rust && cargo clippy -p wcol-exec -p wcol-plan -p wcol --all-targets -- -D warnings && cargo clippy -p wcol-plan --features trino -- -D warnings && cargo test -p wcol-plan --lib && cargo test -p wcol --test job_plan refused_without && cargo clippy -p wcol --lib --no-default-features -- -D warnings",
     "typecheck": "tsc -p tsconfig.json && tsc -p src/browser/tsconfig.json && tsc -p nodejs",
     "lint:ts": "oxlint --type-aware src cloudflare/src cloudflare/console tests scripts site nodejs",
     "test:datafusion": "cd rust/wcol-datafusion && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked",

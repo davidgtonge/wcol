@@ -140,7 +140,8 @@ impl Columns<'_, '_> {
         right: &Expr<'_>,
         resolve: impl Fn(&mut Self, &Expr<'_>) -> Result<u32, PlanError>,
     ) -> Result<Scaled<[u32; 2], [Option<u8>; 2]>, PlanError> {
-        let (ids, scales) = self.beside(&[left, right], |cols, _, expr| resolve(cols, expr))?;
+        let (ids, scales) =
+            self.beside(&[left, right], &mut |cols, _, expr| resolve(cols, expr))?;
         let scales = scales.map(|scales| [scales[0], scales[1]]);
         Ok(([ids[0], ids[1]], scales))
     }
@@ -149,7 +150,7 @@ impl Columns<'_, '_> {
     pub(super) fn beside(
         &mut self,
         exprs: &[&Expr<'_>],
-        mut resolve: impl FnMut(&mut Self, usize, &Expr<'_>) -> Result<u32, PlanError>,
+        resolve: &mut dyn FnMut(&mut Self, usize, &Expr<'_>) -> Result<u32, PlanError>,
     ) -> Result<Scaled<Vec<u32>, Vec<Option<u8>>>, PlanError> {
         // A literal is a column of what it is beside, so it is resolved last.
         let mut ids = Vec::with_capacity(exprs.len());
@@ -281,7 +282,7 @@ impl Columns<'_, '_> {
     pub(super) fn alike(
         &mut self,
         exprs: &[&Expr<'_>],
-        resolve: impl FnMut(&mut Self, usize, &Expr<'_>) -> Result<u32, PlanError>,
+        resolve: &mut dyn FnMut(&mut Self, usize, &Expr<'_>) -> Result<u32, PlanError>,
     ) -> Result<(Vec<u32>, Type), PlanError> {
         let (mut ids, scales) = self.beside(exprs, resolve)?;
         let Some(scales) = scales else {

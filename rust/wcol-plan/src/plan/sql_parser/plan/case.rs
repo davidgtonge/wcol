@@ -38,7 +38,7 @@ impl Columns<'_, '_> {
         // out of turn.
         let mut before = 0;
         let (values, of) = self.within(Rows::default(), |cols| {
-            cols.alike(&values, |cols, nth, value| {
+            cols.alike(&values, &mut |cols, nth, value| {
                 for when in whens.iter().take(places[nth]).skip(before) {
                     cols.take(when);
                     before += 1;

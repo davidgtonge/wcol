@@ -353,7 +353,7 @@ impl Columns<'_, '_> {
             .iter()
             .filter(|arg| !matches!(arg, Expr::Null))
             .collect();
-        let (columns, of) = self.alike(&args, |cols, _, arg| cols.resolve(arg))?;
+        let (columns, of) = self.alike(&args, &mut |cols, _, arg| cols.resolve(arg))?;
         let mut values = Vec::with_capacity(columns.len());
         for value in columns {
             if !values.contains(&value) {

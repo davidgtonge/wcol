@@ -101,13 +101,13 @@ fn row_output_bytes(
         RowSend::Hash { keys, .. } => {
             // Keys no exchange hashes are refused as the task opens.
             let hashes = RowHashes::new(keys, catalog).ok();
-            split_bytes(
-                batch_rows,
-                columns,
-                hashes.map_or(Some(0), |h| h.bytes_for(batch_rows))?,
-            )?
+            // Its selected rows, and each part's list of its own.
+            split_bytes(batch_rows, columns, size_of::<u32>() + size_of::<usize>())?
+                .checked_add(hashes.map_or(Some(0), |h| h.bytes_for(batch_rows))?)?
         }
-        RowSend::Coordinator | RowSend::Ranges { .. } => 0,
+        // Each part's list doubles as it fills, so it has room for at most twice its rows.
+        RowSend::Ranges { .. } => split_bytes(batch_rows, columns, 2 * size_of::<usize>())?,
+        RowSend::Coordinator => 0,
         #[cfg(feature = "kmeans")]
         RowSend::Resident(_) => 0,
     };
@@ -116,11 +116,9 @@ fn row_output_bytes(
         .checked_add(views_bytes(columns))
 }
 
-/// What splitting a batch of `batch_rows` rows of `columns` columns by hash holds besides the
-/// batch ([`RowSink::push`](crate::tasks::row_sink::RowSink::push)): its parts, its selected
-/// rows, each part's list of its own, and `hashed` for their keys ([`RowHashes::bytes_for`]).
-fn split_bytes(batch_rows: usize, columns: usize, hashed: usize) -> Option<usize> {
-    rows_bytes(1, batch_rows, columns)?
-        .checked_add(batch_rows.checked_mul(size_of::<u32>() + size_of::<usize>())?)?
-        .checked_add(hashed)
+/// What splitting a batch of `batch_rows` rows of `columns` columns holds besides the batch
+/// ([`RowSink::push`](crate::tasks::row_sink::RowSink::push)): its parts, and the lists of
+/// their rows, `listed` bytes for each row.
+fn split_bytes(batch_rows: usize, columns: usize, listed: usize) -> Option<usize> {
+    rows_bytes(1, batch_rows, columns)?.checked_add(batch_rows.checked_mul(listed)?)
 }

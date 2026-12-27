@@ -46,14 +46,14 @@ pub fn consume_dict(
     present: &mut [u8],
     mask: Mask<'_>,
     mut ids: Option<&mut [u32]>,
-    accept: &[u8],
+    accept: &[bool],
     counters: &mut Counters,
 ) -> Result<usize, Malformed> {
     let (selection, row_base) = (mask.selection, mask.row_base);
     let mut scratch = [0u32; 32];
     page.consume_dict(bytes, present, &mut scratch, |op| match op {
         crate::page::DictEmit::Run { row, id, count } => {
-            let pass = accept.get(id as usize).copied().unwrap_or(0) != 0;
+            let pass = accept.get(id as usize).copied().unwrap_or_default();
             predicate::and_dict_run(selection, row_base + row, count, pass);
             if let Some(out) = ids.as_mut() {
                 out[row..row + count as usize].fill(id);

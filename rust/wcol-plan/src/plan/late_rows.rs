@@ -25,14 +25,14 @@ use crate::plan::query_dispatch::{
     lower_rows, node_programs, root_project, scan_graph, scans_whole, NodeProgram, PlannedQuery,
     Table,
 };
-use crate::plan::result::{i64_column_values, row_file, row_result_columns};
+use crate::plan::result::{i64_column_values, row_result_columns, row_sink};
 use crate::plan::table_files::TableFiles;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_exec::program::NodeId;
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 
@@ -286,7 +286,7 @@ pub fn plan_late_pick(
 /// the `SELECT` list back for the row ids in `picked` (the first graph's row frames), one per
 /// column group and row group holding a picked row, and a root that puts the rows back
 /// together in the pick's order and sends them to `sink`, a file of them as any row root's is
-/// ([`row_file`]). With no rows picked the root runs alone and sends an empty answer. The pick
+/// ([`row_sink`]). With no rows picked the root runs alone and sends an empty answer. The pick
 /// read `objects` as the job's sources from `start` on, which its row ids name.
 pub fn plan_late_read(
     (logical, items): &PlannedQuery,
@@ -302,10 +302,10 @@ pub fn plan_late_read(
     let columns = row_result_columns(items)?;
     let ids = i64_column_values(picked, query.row_id)?;
     let project = root_project(sink, &Some(query.projection.clone()), &columns);
-    let file = row_file(sink, &table.catalog, &[], &columns)?;
-    let then = (project.map(CoordinatorStep::Project).into_iter())
-        .chain(file)
-        .collect();
+    let then = TailProgram {
+        steps: (project.map(CoordinatorStep::Project).into_iter()).collect(),
+        sink: row_sink(sink, &table.catalog, &[], &columns)?,
+    };
     let (sources, beside) = ((objects, start), Vec::new());
     let exec = read_back_graph(&query, sources, ids, beside, then, batch_rows, config)?;
     Ok((exec, columns))
@@ -319,7 +319,7 @@ pub(crate) fn read_back_graph(
     (objects, start): (&[(&str, &Plan)], usize),
     ids: Vec<i64>,
     beside: Vec<u8>,
-    then: Vec<CoordinatorStep>,
+    mut then: TailProgram,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<ExecutionPlan> {
@@ -329,8 +329,8 @@ pub(crate) fn read_back_graph(
         ids,
         beside,
     };
-    let steps = std::iter::once(join).chain(then).collect();
-    let root = row_root_program(nodes.len() as u32, steps);
+    then.steps.insert(0, join);
+    let root = row_root_program(nodes.len() as u32, then);
     build_row_graph(nodes, root, config).map(ExecutionPlan::Graph)
 }
 

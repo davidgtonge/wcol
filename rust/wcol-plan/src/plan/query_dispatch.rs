@@ -20,7 +20,7 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::refusal::UNSUPPORTED;
 use crate::plan::result::{
-    export_steps, finalize_steps, result_columns, row_file, row_frames, row_steps,
+    export_tail, finalize_steps, result_columns, row_frames, row_sink, row_steps,
     window_root_steps, window_task_steps,
 };
 #[cfg(feature = "trino")]
@@ -39,7 +39,7 @@ use wcol_data::{OwnedColumn, OwnedWcolBatch};
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
 use wcol_exec::tasks::reduce::aggregate_error;
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_parquet::footer_plan::Leaf;
@@ -430,9 +430,11 @@ pub(crate) fn shape_graph(
         } => {
             let sink = Sink::Parquet(*format);
             let project = root_project(sink, project, columns);
-            let file = row_file(sink, catalog(&programs), &[], columns)?;
-            let steps = row_steps(&[], sort, None, project.as_deref(), file);
-            build_range_sort_graph(programs, config, steps, splits.len() as u32 + 1)
+            let tail = TailProgram {
+                steps: row_steps(&[], sort, None, project.as_deref()),
+                sink: row_sink(sink, catalog(&programs), &[], columns)?,
+            };
+            build_range_sort_graph(programs, config, tail, splits.len() as u32 + 1)
         }
         Shape::Rows {
             windows,
@@ -445,9 +447,12 @@ pub(crate) fn shape_graph(
             // need no projection, and with no other step their frames pass on whole.
             let project = root_project(*sink, project, columns)
                 .filter(|project| sink.format().is_some() || !send_just(&programs, project));
-            let file = row_file(*sink, catalog(&programs), windows, columns)?;
-            let steps = row_steps(windows, sort, *limit, project.as_deref(), file);
-            let root = row_root_program(programs.len() as u32, fetched(*sink, steps));
+            let steps = row_steps(windows, sort, *limit, project.as_deref());
+            let tail = TailProgram {
+                steps: fetched(*sink, steps),
+                sink: row_sink(*sink, catalog(&programs), windows, columns)?,
+            };
+            let root = row_root_program(programs.len() as u32, tail);
             build_row_graph(programs, root, config)
         }
         // Each window task computes the windows of the partitions it holds, then a root orders,
@@ -463,24 +468,26 @@ pub(crate) fn shape_graph(
         } => {
             let window = window_task_steps(windows, sort, *limit, project.as_deref());
             let project = root_project(*sink, project, columns);
-            let file = row_file(*sink, catalog(&programs), windows, columns)?;
             let project = project.as_deref();
-            let root = window_root_steps(windows, catalog(&programs), sort, *limit, project, file)?;
-            let root = fetched(*sink, root);
+            let steps = window_root_steps(windows, catalog(&programs), sort, *limit, project)?;
+            let root = TailProgram {
+                steps: fetched(*sink, steps),
+                sink: row_sink(*sink, catalog(&programs), windows, columns)?,
+            };
             let tasks = (partitioning.partitions, *writers);
             build_hash_window_graph(programs, config, window, root, tasks)
         }
         Shape::Gather(merge) => {
-            let steps = merge_steps(merge, columns, catalog(&programs))?;
-            build_aggregate_graph(programs, merge, config, steps)
+            let tail = merge_tail(merge, columns, catalog(&programs))?;
+            build_aggregate_graph(programs, merge, config, tail)
         }
         Shape::Hash {
             keys,
             partitions,
             merge,
         } => {
-            let steps = merge_steps(merge, columns, catalog(&programs))?;
-            build_hash_graph(programs, *keys, *partitions, merge, config, steps)
+            let tail = merge_tail(merge, columns, catalog(&programs))?;
+            build_hash_graph(programs, *keys, *partitions, merge, config, tail)
         }
     }
 }
@@ -516,16 +523,19 @@ fn catalog(programs: &[NodeProgram]) -> &[CatalogColumn] {
         .map_or(&[][..], |scan| scan.program.catalog.as_slice())
 }
 
-/// An aggregate finaliser's steps: its order and limit, then any Parquet file of `columns` it
-/// writes.
-fn merge_steps(
+/// An aggregate finaliser's tail: its order and limit, into row frames or a Parquet file of
+/// `columns`.
+fn merge_tail(
     merge: &Merge,
     columns: &[ResultColumn],
     catalog: &[CatalogColumn],
-) -> WcolResult<Vec<CoordinatorStep>> {
+) -> WcolResult<TailProgram> {
     match merge.sink {
-        Sink::Rows { .. } => Ok(fetched(merge.sink, finalize_steps(merge)?)),
-        Sink::Parquet(format) => export_steps(merge, columns, catalog, format),
+        Sink::Rows { .. } => {
+            let steps = fetched(merge.sink, finalize_steps(merge)?);
+            Ok(TailProgram::rows(steps))
+        }
+        Sink::Parquet(format) => export_tail(merge, columns, catalog, format),
     }
 }
 

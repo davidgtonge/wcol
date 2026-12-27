@@ -29,7 +29,7 @@ use crate::program::types::{
     check_values, AddMultiple, AggExpr, Apply, GroupValue, Operand, ValueOp,
 };
 use crate::tasks::reduce::program::{decode_target, encode_target, SpillTarget};
-use coordinator::{decode_coordinator_steps, encode_coordinator_steps, CoordinatorStep};
+use coordinator::{decode_tail, encode_tail, TailProgram};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_predicate::CmpOp;
@@ -40,35 +40,44 @@ pub struct FinaliseProgram {
     /// picked none), whose tail ends as it opens.
     pub producer_count: u32,
     pub input: FinaliseInput,
+    /// Over the rows of the input, or one row per group: keys at columns `0..k`, aggregate
+    /// values at `k + i`, and computed values after them.
+    pub tail: TailProgram,
+}
+
+/// What a finaliser's frames hold, which the planner knows from where they come.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FinaliseInput {
+    /// Partials that may share groups: a gather's scans, or reducers whose COUNT(DISTINCT)s
+    /// were partitioned by (group, value).
+    Merge(MergeInput),
+    /// One reducer's output, every group once and final: each frame's rows go to the tail as
+    /// it lands, with no table. A shard export.
+    Stream(Groups),
+    /// Each producer's row frames, with no groups: a row query's scans, a late read's, or one
+    /// range's of a range sort. Each slot's rows go to the tail as they land.
+    Rows,
+}
+
+/// The partials a table merges, sized to `spill_target` as a reducer's is, spilling to the runs
+/// of `partition`'s session (`reducer_spill_session`) when it fills. Its groups are whole, so it
+/// applies `having` where the reducers before it could not ([`wcol_aggregate::Limit`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeInput {
+    pub groups: Groups,
+    pub spill_target: SpillTarget,
+    pub partition: u32,
+    pub having: Option<CountBound>,
+}
+
+/// The groups that partials hold.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Groups {
     pub catalog: Vec<CatalogColumn>,
     pub group_by: Vec<u32>,
     pub aggregates: Vec<AggExpr>,
     /// Values computed for each group from its final values, numbered after the aggregates.
     pub computed: Vec<GroupValue>,
-    /// The row tail over one row per group, keys at columns `0..k`, aggregate values at
-    /// `k + i`, and computed values after them.
-    pub steps: Vec<CoordinatorStep>,
-}
-
-/// What a finaliser's frames hold, which the planner knows from where they come.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FinaliseInput {
-    /// Partials that may share groups: a gather's scans, or reducers whose COUNT(DISTINCT)s
-    /// were partitioned by (group, value). A table merges them, sized to `spill_target` as a
-    /// reducer's is, spilling to the runs of `partition`'s session (`reducer_spill_session`)
-    /// when it fills. Its groups are whole, so it applies `having` where the reducers before it
-    /// could not ([`wcol_aggregate::Limit`]).
-    Merge {
-        spill_target: SpillTarget,
-        partition: u32,
-        having: Option<CountBound>,
-    },
-    /// One reducer's output, every group once and final: each frame's rows go to the tail as
-    /// it lands, with no table. A shard export.
-    Stream,
-    /// Each producer's row frames, with no groups: a row query's scans, a late read's, or one
-    /// range's of a range sort. Each slot's rows go to the tail as they land.
-    Rows,
 }
 
 const ADD_MULTIPLE: u8 = 0;
@@ -196,20 +205,10 @@ const ROWS: u8 = 2;
 pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
     let mut out = plan_header(OP_FINALISE);
     out.extend_from_slice(&program.producer_count.to_le_bytes());
-    encode_input(&mut out, program.input);
-    encode_schema_inputs(
-        &mut out,
-        &program.catalog,
-        &program.group_by,
-        &program.aggregates,
-    );
-    out.extend_from_slice(&(program.computed.len() as u32).to_le_bytes());
-    for computed in &program.computed {
-        encode_value(*computed, &mut out);
-    }
-    let steps = encode_coordinator_steps(&program.steps);
-    out.extend_from_slice(&(steps.len() as u32).to_le_bytes());
-    out.extend_from_slice(&steps);
+    encode_input(&mut out, &program.input);
+    let tail = encode_tail(&program.tail);
+    out.extend_from_slice(&(tail.len() as u32).to_le_bytes());
+    out.extend_from_slice(&tail);
     out
 }
 
@@ -225,23 +224,62 @@ fn read_program(op: u8, cur: &mut Cursor<'_>) -> Result<FinaliseProgram, Malform
     }
     let producer_count = cur.u32()?;
     let input = match cur.u8()? {
-        MERGE => FinaliseInput::Merge {
+        MERGE if producer_count == 0 => return Err(Malformed::Invalid("no producers")),
+        MERGE => FinaliseInput::Merge(MergeInput {
             spill_target: decode_target(cur)?,
             partition: cur.u32()?,
             having: decode_count_bound(cur)?,
-        },
-        STREAM if producer_count == 1 => FinaliseInput::Stream,
+            groups: decode_groups(cur)?,
+        }),
+        STREAM if producer_count == 1 => FinaliseInput::Stream(decode_groups(cur)?),
         STREAM => {
             return Err(Malformed::Invalid(
                 "a streaming finaliser reads one producer",
             ))
         }
-        ROWS => FinaliseInput::Rows,
+        ROWS if decode_groups(cur)? == Groups::default() => FinaliseInput::Rows,
+        ROWS => return Err(Malformed::Invalid("a row finaliser has no groups")),
         tag => return unknown("finaliser input", tag),
     };
-    if producer_count == 0 && input != FinaliseInput::Rows {
-        return Err(Malformed::Invalid("no producers"));
+    let tail = decode_tail(cur.bytes()?)?;
+    cur.end()?;
+    Ok(FinaliseProgram {
+        producer_count,
+        input,
+        tail,
+    })
+}
+
+/// `input`, then its groups, which rows have none of.
+fn encode_input(out: &mut Vec<u8>, input: &FinaliseInput) {
+    match input {
+        FinaliseInput::Merge(merge) => {
+            out.push(MERGE);
+            encode_target(out, merge.spill_target);
+            out.extend_from_slice(&merge.partition.to_le_bytes());
+            encode_count_bound(out, merge.having);
+            encode_groups(out, &merge.groups);
+        }
+        FinaliseInput::Stream(groups) => {
+            out.push(STREAM);
+            encode_groups(out, groups);
+        }
+        FinaliseInput::Rows => {
+            out.push(ROWS);
+            encode_groups(out, &Groups::default());
+        }
     }
+}
+
+fn encode_groups(out: &mut Vec<u8>, groups: &Groups) {
+    encode_schema_inputs(out, &groups.catalog, &groups.group_by, &groups.aggregates);
+    out.extend_from_slice(&(groups.computed.len() as u32).to_le_bytes());
+    for computed in &groups.computed {
+        encode_value(*computed, out);
+    }
+}
+
+fn decode_groups(cur: &mut Cursor<'_>) -> Result<Groups, Malformed> {
     let (catalog, group_by, aggregates) = decode_schema_inputs(cur)?;
     let computed = (0..cur.u32()?)
         .map(|_| decode_value(cur))
@@ -251,38 +289,12 @@ fn read_program(op: u8, cur: &mut Cursor<'_>) -> Result<FinaliseProgram, Malform
             "a computed value reads no aggregate or key",
         ));
     }
-    let grouped = !(catalog.is_empty() && group_by.is_empty() && aggregates.is_empty());
-    if input == FinaliseInput::Rows && grouped {
-        return Err(Malformed::Invalid("a row finaliser has no groups"));
-    }
-    let steps = decode_coordinator_steps(cur.bytes()?)?;
-    cur.end()?;
-    Ok(FinaliseProgram {
-        producer_count,
-        input,
+    Ok(Groups {
         catalog,
         group_by,
         aggregates,
         computed,
-        steps,
     })
-}
-
-pub(crate) fn encode_input(out: &mut Vec<u8>, input: FinaliseInput) {
-    match input {
-        FinaliseInput::Merge {
-            spill_target,
-            partition,
-            having,
-        } => {
-            out.push(MERGE);
-            encode_target(out, spill_target);
-            out.extend_from_slice(&partition.to_le_bytes());
-            encode_count_bound(out, having);
-        }
-        FinaliseInput::Stream => out.push(STREAM),
-        FinaliseInput::Rows => out.push(ROWS),
-    }
 }
 
 #[cfg(test)]

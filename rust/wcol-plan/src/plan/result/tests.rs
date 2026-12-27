@@ -119,7 +119,7 @@ fn a_window_root_that_sorts_is_told_its_integer_sums() {
         order: KeyOrder::ASCENDING,
     }];
     let root = |windows: &[Window], sort: &[SortKey]| {
-        window_root_steps(windows, &catalog, sort, None, None, None)
+        window_root_steps(windows, &catalog, sort, None, None)
     };
     let steps = root(&windows, &sort).unwrap();
     assert_eq!(

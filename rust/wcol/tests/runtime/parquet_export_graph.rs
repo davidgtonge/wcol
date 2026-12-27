@@ -92,7 +92,7 @@ fn hash_parquet_without_order_by_emits_export_shards() {
         let TaskProgram::Finaliser(finaliser) = &task.program else {
             panic!("task {id} is not a finaliser");
         };
-        finaliser.input
+        &finaliser.input
     };
     let reducers: Vec<u32> = tasks
         .iter()
@@ -107,7 +107,7 @@ fn hash_parquet_without_order_by_emits_export_shards() {
             .map(|edge| edge.to)
             .collect();
         assert_eq!(exports.len(), 1, "reducer {reducer} feeds one shard export");
-        assert_eq!(input(exports[0]), FinaliseInput::Stream);
+        assert!(matches!(input(exports[0]), FinaliseInput::Stream(_)));
     }
 }
 
@@ -144,15 +144,15 @@ fn a_distinct_beside_other_aggregates_exported_as_parquet_is_merged_by_one_final
     let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
         panic!("expected graph");
     };
-    let finalisers: Vec<(FinaliseInput, u32)> = tasks
+    let finalisers: Vec<(&FinaliseInput, u32)> = tasks
         .iter()
         .filter_map(|task| match &task.program {
-            TaskProgram::Finaliser(finaliser) => Some((finaliser.input, finaliser.producer_count)),
+            TaskProgram::Finaliser(finaliser) => Some((&finaliser.input, finaliser.producer_count)),
             _ => None,
         })
         .collect();
     assert_eq!(finalisers.len(), 1, "{finalisers:?}");
-    assert!(matches!(finalisers[0], (FinaliseInput::Merge { .. }, 4)));
+    assert!(matches!(finalisers[0], (FinaliseInput::Merge(_), 4)));
 }
 
 #[test]
@@ -162,13 +162,13 @@ fn an_ungrouped_distinct_exported_as_parquet_is_merged_into_one_count() {
     let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
         panic!("expected graph");
     };
-    let finalisers: Vec<(FinaliseInput, u32)> = tasks
+    let finalisers: Vec<(&FinaliseInput, u32)> = tasks
         .iter()
         .filter_map(|task| match &task.program {
-            TaskProgram::Finaliser(finaliser) => Some((finaliser.input, finaliser.producer_count)),
+            TaskProgram::Finaliser(finaliser) => Some((&finaliser.input, finaliser.producer_count)),
             _ => None,
         })
         .collect();
     assert_eq!(finalisers.len(), 1, "{finalisers:?}");
-    assert!(matches!(finalisers[0], (FinaliseInput::Merge { .. }, 2)));
+    assert!(matches!(finalisers[0], (FinaliseInput::Merge(_), 2)));
 }

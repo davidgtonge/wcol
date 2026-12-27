@@ -2,7 +2,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::types::{Window, WindowFunction};
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 
 use std::fs::File;
@@ -32,11 +32,7 @@ fn rows_session(steps: Vec<CoordinatorStep>, output_ports: u32, slot: usize) -> 
     let program = encode_finalise_program(&FinaliseProgram {
         producer_count: 1,
         input: FinaliseInput::Rows,
-        catalog: Vec::new(),
-        group_by: Vec::new(),
-        aggregates: Vec::new(),
-        computed: Vec::new(),
-        steps,
+        tail: TailProgram::rows(steps),
     });
     StreamPoolSession::open_graph(
         &program,

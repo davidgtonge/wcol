@@ -1,12 +1,14 @@
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
-use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress};
+use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
+use wcol_exec::program::types::{Window, WindowFunction};
+use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 
 use std::fs::File;
 use std::time::Duration;
 
-use wcol_data::error::ErrorClass;
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::stream_pool::{PoolPorts, StreamPoolSession};
 use wcol_exec::transport::port_budget::Slots;
 
@@ -22,6 +24,11 @@ pub(super) const SLOT: u32 = 128;
 /// A session of a small real program, a row finaliser with no steps: the row frames that
 /// arrive on its input port leave on output port 0, then the stream's end.
 pub(super) fn passing_rows(output_ports: u32) -> StreamPoolSession {
+    rows_session(Vec::new(), output_ports, SLOT as usize)
+}
+
+/// A session of a row finaliser of `steps`, its slots of `slot` bytes.
+fn rows_session(steps: Vec<CoordinatorStep>, output_ports: u32, slot: usize) -> StreamPoolSession {
     let program = encode_finalise_program(&FinaliseProgram {
         producer_count: 1,
         input: FinaliseInput::Rows,
@@ -29,7 +36,7 @@ pub(super) fn passing_rows(output_ports: u32) -> StreamPoolSession {
         group_by: Vec::new(),
         aggregates: Vec::new(),
         computed: Vec::new(),
-        steps: Vec::new(),
+        steps,
     });
     StreamPoolSession::open_graph(
         &program,
@@ -37,8 +44,8 @@ pub(super) fn passing_rows(output_ports: u32) -> StreamPoolSession {
             inputs: 1,
             outputs: output_ports,
             slots: Slots {
-                input: SLOT as usize,
-                output: SLOT as usize,
+                input: slot,
+                output: slot,
             },
         },
         1,
@@ -67,8 +74,8 @@ pub(super) fn row_stream(values: std::ops::Range<i64>) -> Vec<Vec<u8>> {
 
 /// Write `bytes` into a session's free input slot and commit them.
 pub(super) fn feed(session: &mut StreamPoolSession, bytes: &[u8]) {
-    assert!(bytes.len() <= SLOT as usize && session.input_free(0) == SLOT);
-    // SAFETY: a free input slot has `SLOT` writable bytes until `input_commit`.
+    assert!(bytes.len() <= session.input_free(0) as usize);
+    // SAFETY: a free input slot has `input_free` writable bytes until `input_commit`.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), session.input_ptr(0), bytes.len()) };
     session.input_commit(0, bytes.len() as u32).unwrap();
 }
@@ -189,6 +196,91 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
             }),
             "{name}"
         );
+    }
+}
+
+/// A task whose session has finished while its stream's end is unsent, or its spill op is out, fails
+/// the run by name: its end would leave its consumer waiting, or free what the op uses.
+#[test]
+fn a_task_that_finishes_before_it_is_done_fails_the_run() {
+    let mut unsent = fed(1, &one_row());
+    // An edge of a port the session does not have, so it never says the port is done.
+    let (out, _into) = edge::edge(0, 1, 1, 0);
+    unsent.outs.push(out);
+    let mut spills = passing(1, true);
+    feed_last(&mut spills.session, &one_row());
+    spills.spill.op = spill::SpillOp::Out;
+    for (task, why) in [
+        (unsent, "finished with output left to send"),
+        (spills, "finished with a spill op out"),
+    ] {
+        let going = AtomicBool::new(false);
+        let ran = single::run(prepared(vec![parked(task)], Order::Tiers), &[], &going);
+        let error = WcolError::new(ErrorClass::Bug, why);
+        assert_eq!(ran.err(), Some(NativeError::Task { task: 1, error }));
+    }
+}
+
+/// Every integer in a stream of rows, in order of size: spilled rows come back in another order.
+fn integers(stream: &[u8]) -> Vec<i64> {
+    let mut ingress = RowBatchWcsIngress::new();
+    ingress.feed(stream).unwrap();
+    ingress.finish_feed().unwrap();
+    let mut integers = Vec::new();
+    for batch in ingress.take_batches() {
+        for column in batch.view_with(&mut Vec::new()).columns {
+            let WcolColumn::I64 { values, .. } = column else {
+                panic!("a column of integers");
+            };
+            integers.extend(values.iter());
+        }
+    }
+    integers.sort_unstable();
+    integers
+}
+
+/// A window's task refused room for its rows spills them, reads them back and answers as it does
+/// with room for all: on one thread, where each op lands as it is submitted, and on several,
+/// where the task goes on while one is out.
+#[test]
+fn a_task_refused_room_spills_and_answers_alike() {
+    const WIDE: usize = 64 << 10;
+    let column = OwnedColumn::i64(0, (0..4000).collect(), vec![1; 4000]);
+    let mut egress = RowBatchWcsEgress::with_frame_bytes(WIDE);
+    let batch = OwnedWcolBatch::of_columns(vec![column]).unwrap();
+    egress.push_batch(batch).unwrap();
+    egress.push_end().unwrap();
+    let rows = egress.drain_to_vec().unwrap();
+    let numbered = || {
+        let window = Window {
+            column: 1,
+            function: WindowFunction::RowNumber,
+            partition: vec![0],
+            order: Vec::new(),
+            at_most: None,
+        };
+        let mut task = passing(1, true);
+        task.session = rows_session(vec![CoordinatorStep::Window(vec![window])], 1, WIDE);
+        feed_last(&mut task.session, &rows);
+        vec![parked(task)]
+    };
+    let pool = |room| Pool::new(room, 0, vec![Floor::default()]).unwrap();
+    let going = AtomicBool::new(false);
+    let on_one = |room| {
+        let mut run = prepared(numbered(), Order::Tiers);
+        run.pool = pool(room);
+        single::run(run, &[], &going).unwrap().0
+    };
+    let on_two = |room| {
+        let mut run = prepared(numbered(), Threads::new(2));
+        run.pool = pool(room);
+        threads::run(run, &[], None, &going).unwrap().0
+    };
+    for [held, spilled] in [[on_one(u64::MAX), on_one(0)], [on_two(u64::MAX), on_two(0)]] {
+        assert!(held[0].spilled_bytes == 0 && spilled[0].spilled_bytes > 0);
+        let [held, spilled] = [&held[0], &spilled[0]].map(|end| end.sink.as_deref().unwrap());
+        assert_eq!(integers(held).len(), 2 * 4000, "each row and its number");
+        assert!(integers(held) == integers(spilled));
     }
 }
 
@@ -325,8 +417,8 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
     };
     assert_eq!(late.len(), 1);
     assert!(is_late(table.landed(0, read(3))), "kept while it ends");
-    let end = task.end().unwrap();
-    assert!(table.ended(0, end).is_ok());
+    let (freed, end) = task.end().unwrap();
+    assert!(table.ended(0, freed, end).is_ok());
     assert!(is_late(table.landed(0, read(4))), "kept once ended");
     assert!(table.completions(0).is_empty());
     table.wake(0);

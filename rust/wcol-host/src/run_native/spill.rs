@@ -95,7 +95,22 @@ impl SpillOp {
     }
 }
 
+/// A task has grown, and holds its growth's temporary bytes no more. Only [`Spill::step`] makes one,
+/// so the pool has them back ([`Pool::grown`](super::memory::Pool::grown)) no sooner.
+pub(super) struct Grown(());
+
 impl Spill {
+    /// Step `session`, the task's, for `work`: its status, and the growth done if one was granted,
+    /// as it is in the step after its answer is applied.
+    pub fn step(&mut self, session: &mut StreamPoolSession, work: u32) -> (u32, Option<Grown>) {
+        let status = session.step(work);
+        if self.op != SpillOp::Granted {
+            return (status, None);
+        }
+        self.op = SpillOp::None;
+        (status, Some(Grown(())))
+    }
+
     /// The I/O of `run`, the op `session` offers, in the task's own block, lent until the op
     /// completes ([`Lent`]): a put writes its part from where it lies there
     /// ([`RUN_PARTS`](super::RUN_PARTS)), and a read lands there.
@@ -251,4 +266,4 @@ impl SpillIo {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

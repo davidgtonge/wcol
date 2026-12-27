@@ -13,6 +13,7 @@ use super::super::claims::Claims;
 use super::super::io::{RangeRead, Read};
 use super::super::memory::{Floor, Pool, ScanFloor, Turns};
 use super::super::run::Life;
+use super::super::spill::tests::grown;
 use super::super::tests::{feed_last, one_row, parked, passing, passing_to, unbounded, unopenable};
 use super::super::Wait;
 use super::*;
@@ -143,8 +144,8 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
             let Ok((Passed::End(task), _)) = passed else {
                 panic!("a finished task is its worker's to end");
             };
-            let end = task.end().unwrap();
-            let ended = shared.change(&mut state, |table| table.ended(0, end));
+            let (freed, end) = task.end().unwrap();
+            let ended = shared.change(&mut state, |table| table.ended(0, freed, end));
             assert_eq!(ended, Ok(()));
             state.free_places -= 1;
             let read = Read {
@@ -197,7 +198,7 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
     type Does = fn(&mut Worker<'_, '_, '_, Vec<u8>>);
     let lets_it_run: [(&str, Does); 3] = [
         ("a wake", |worker| worker.wake(&[1])),
-        ("a growth done", |worker| worker.grown(0).unwrap()),
+        ("a growth done", |worker| worker.grown(0, grown()).unwrap()),
         ("an event from outside", |worker| {
             let (events, from) = channel();
             events.send(Message::Event(Event::Wake(1))).unwrap();
@@ -230,8 +231,8 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
         let taken = std::thread::scope(|scope| {
             let shared = &shared;
             let mut worker = Worker { scope, shared };
-            assert!(worker.grow(0, plan).is_some());
-            assert!(worker.grow(1, plan).is_none(), "it waits");
+            assert!(worker.grow(0, plan).unwrap().is_some());
+            assert!(worker.grow(1, plan).unwrap().is_none(), "it waits");
             scope.spawn(move || work(scope, shared));
             // Long enough that the worker waits by then: sooner, the test sees less.
             std::thread::sleep(Duration::from_millis(50));

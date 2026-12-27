@@ -6,8 +6,8 @@ use wcol_data::IntValues;
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::predicate;
 use wcol_parquet::selection::Selection;
-use wcol_parquet::{ColumnPlan, ColumnPreds, ColumnRole, IntTest, PageKernel};
-use wcol_predicate::integer::IntPred;
+use wcol_parquet::{ColumnPlan, ColumnPreds, ColumnRole, PageKernel};
+use wcol_predicate::integer::{IntList, IntPred};
 use wcol_predicate::{CmpOp, ColumnMeta, CompiledPredicate, Literal, Predicate, TextPred};
 
 /// The plan of a column of `physical` type, kept or not, filtered by `specs`.
@@ -93,21 +93,24 @@ fn every_int_predicate_on_values_read_keeps_the_rows_it_passes() {
         IntPred::NotEq(0),
         IntPred::AnyValid,
         IntPred::Never,
-        IntPred::InSmall(vec![2, 5]),
+        IntPred::In {
+            list: IntList::Small(vec![2, 5]),
+            negated: false,
+        },
+        IntPred::In {
+            list: IntList::Small(vec![2, 5]),
+            negated: true,
+        },
     ];
-    for (pred, negated) in preds.iter().flat_map(|p| [(p, false), (p, true)]) {
+    for pred in preds.map(|pred| [pred]) {
         for start in [0, 5, 32, 45] {
-            let passes = |r: usize| present[r] != 0 && pred.test(wide[r]) != negated;
+            let passes = |r: usize| present[r] != 0 && pred[0].test(wide[r]);
             let rows = (0..wide.len()).filter(|&r| passes(r));
             let expected: Vec<usize> = (0..start).chain(rows.map(|r| start + r)).collect();
             for values in [IntValues::I32(&narrow), IntValues::I64(&wide)] {
                 let mut mask = Selection::all(start + wide.len());
-                let tests = [IntTest {
-                    pred: pred.clone(),
-                    negated,
-                }];
-                predicate::and_int_tests(&mut mask, start, values, &present, &tests);
-                assert_eq!(kept(&mask), expected, "{tests:?} from {start}");
+                predicate::and_int_preds(&mut mask, start, values, &present, &pred);
+                assert_eq!(kept(&mask), expected, "{pred:?} from {start}");
             }
         }
     }
@@ -138,11 +141,8 @@ fn page_local_nulls_fail_the_predicate() {
     let values = [7i64, 7, 8, 7];
     let present = [1u8, 0, 1, 1];
     let mut mask = Selection::all(4);
-    let test = IntTest {
-        pred: IntPred::Range { lo: 7, hi: 7 },
-        negated: false,
-    };
-    predicate::and_int_tests(&mut mask, 0, IntValues::I64(&values), &present, &[test]);
+    let preds = [IntPred::Range { lo: 7, hi: 7 }];
+    predicate::and_int_preds(&mut mask, 0, IntValues::I64(&values), &present, &preds);
     assert_eq!(kept(&mask), vec![0, 3]);
 }
 
@@ -151,31 +151,25 @@ fn two_predicates_on_one_column_both_apply() {
     let values: Vec<i64> = (0..16).collect();
     let present = vec![1u8; 16];
     let mut mask = Selection::all(16);
-    let tests = [IntPred::NotEq(3), IntPred::Range { lo: 2, hi: 10 }].map(|pred| IntTest {
-        pred,
-        negated: false,
-    });
-    predicate::and_int_tests(&mut mask, 0, IntValues::I64(&values), &present, &tests);
+    let preds = [IntPred::NotEq(3), IntPred::Range { lo: 2, hi: 10 }];
+    predicate::and_int_preds(&mut mask, 0, IntValues::I64(&values), &present, &preds);
     assert_eq!(kept(&mask), vec![2, 4, 5, 6, 7, 8, 9, 10]);
 }
 
 /// A column's predicates are of one type, or no plan holds them.
 #[test]
 fn predicates_of_two_types_make_no_plan() {
-    let integer = CompiledPredicate::Int {
-        pred: IntPred::NotEq(3),
-        negated: false,
-    };
+    let integer = CompiledPredicate::Int(IntPred::NotEq(3));
     let text = CompiledPredicate::Text(TextPred::Eq((*b"a").into()));
     let of = |preds: &[&CompiledPredicate]| ColumnPreds::of(preds.iter().copied().cloned());
     assert!(matches!(of(&[]), Some(ColumnPreds::None)));
     assert!(
-        matches!(of(&[&integer, &integer]), Some(ColumnPreds::Ints(tests)) if tests.len() == 2)
+        matches!(of(&[&integer, &integer]), Some(ColumnPreds::Ints(preds)) if preds.len() == 2)
     );
     assert!(matches!(of(&[&text]), Some(ColumnPreds::Texts(preds)) if preds.len() == 1));
     assert!(of(&[&integer, &text]).is_none());
     assert!(of(&[&text, &integer]).is_none());
-    assert!(of(&[&CompiledPredicate::Null { negated: false }]).is_none());
+    assert!(of(&[&CompiledPredicate::Null]).is_none());
 }
 
 #[test]

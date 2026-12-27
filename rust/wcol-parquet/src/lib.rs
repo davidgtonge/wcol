@@ -64,8 +64,7 @@ pub use footer_plan::{
 };
 pub use scanner::Scanner;
 pub use state::{
-    plan_fusion, ColumnPlan, ColumnPreds, ColumnRole, Fusion, FusionPlan, IntTest, Listed,
-    PageKernel,
+    plan_fusion, ColumnPlan, ColumnPreds, ColumnRole, Fusion, FusionPlan, Listed, PageKernel,
 };
 #[cfg(feature = "test-support")]
 pub use test_support::open_plan;

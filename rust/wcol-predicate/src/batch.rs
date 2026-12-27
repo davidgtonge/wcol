@@ -21,28 +21,30 @@ pub struct Filter {
 /// Compiled computation, with no dictionary buffers or other execution state.
 #[derive(Clone, Debug)]
 pub enum CompiledPredicate {
-    Int {
-        pred: IntPred,
-        negated: bool,
-    },
-    Float {
-        pred: FloatPred,
-        negated: bool,
-    },
+    Int(IntPred),
+    Float(FloatPred),
     Text(TextPred),
-    /// Keeps the rows whose value is NULL, or when negated those whose value is not.
-    Null {
-        negated: bool,
-    },
+    /// Keeps the rows whose value is NULL.
+    Null,
+    /// Keeps the rows whose value is not NULL.
+    NotNull,
 }
 
-/// Caller-owned dictionary acceptance: whether each entry of one dictionary passes. Its table
-/// holds a byte for each entry of the largest dictionary it has seen, no more: what a floor
-/// counts for it.
+/// What a test found of each entry of one dictionary, kept while batches have it: whether the
+/// entry passes (`bool`), or, tested as a row first has it, `None` until one does. A byte for
+/// each entry of the largest dictionary it has seen, no more: what a floor counts for it.
+#[derive(Clone, Debug)]
+pub struct Tested<T> {
+    dictionary: Option<DictionaryId>,
+    entries: Vec<T>,
+}
+
+/// Caller-owned dictionary acceptance of one [`Filter`]: a test of numbers takes a dictionary
+/// whole, and a test of texts, which costs more, only the entries that rows have.
 #[derive(Clone, Debug, Default)]
 pub struct DictScratch {
-    dictionary: Option<DictionaryId>,
-    acceptance: Vec<u8>,
+    numbers: Tested<bool>,
+    texts: Tested<Option<bool>>,
 }
 
 impl Filter {
@@ -58,49 +60,50 @@ impl Filter {
         mask: &mut [u32],
     ) -> WcolResult<()> {
         match &self.pred {
-            CompiledPredicate::Int { pred, negated } => {
-                retain_int(pred, *negated, scratch, batch, self.column, mask)
+            CompiledPredicate::Int(pred) => {
+                retain_int(pred, &mut scratch.numbers, batch, self.column, mask)
             }
-            CompiledPredicate::Float { pred, negated } => {
-                retain_float(pred, *negated, scratch, batch, self.column, mask)
+            CompiledPredicate::Float(pred) => {
+                retain_float(pred, &mut scratch.numbers, batch, self.column, mask)
             }
-            CompiledPredicate::Text(pred) => retain_text(pred, scratch, batch, self.column, mask),
-            CompiledPredicate::Null { negated } => {
+            CompiledPredicate::Text(pred) => {
+                retain_text(pred, &mut scratch.texts, batch, self.column, mask)
+            }
+            CompiledPredicate::Null => {
                 let nulls = column_of(batch, self.column)?.nulls();
-                mask::retain(mask, |row| (nulls[row] == 0) != *negated);
+                mask::retain(mask, |row| nulls[row] == 0);
+                Ok(())
+            }
+            CompiledPredicate::NotNull => {
+                let nulls = column_of(batch, self.column)?.nulls();
+                mask::retain(mask, |row| nulls[row] != 0);
                 Ok(())
             }
         }
     }
 }
 
-impl DictScratch {
-    /// Each entry's acceptance, `passes(id)`, computed once for `dictionary`.
-    fn fill(&mut self, dictionary: DictionaryId, passes: impl Fn(usize) -> bool) -> &[u8] {
+impl<T> Default for Tested<T> {
+    fn default() -> Self {
+        Self {
+            dictionary: None,
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> Tested<T> {
+    /// What was found of each entry of `dictionary`: `first`'s, one for each, if the last tested
+    /// was another.
+    fn of(&mut self, dictionary: DictionaryId, first: impl Iterator<Item = T>) -> &mut [T] {
         if self.dictionary != Some(dictionary) {
-            self.empty_for(dictionary.entries);
-            self.acceptance
-                .extend((0..dictionary.entries).map(|id| u8::from(passes(id))));
+            self.entries.clear();
+            // Growing by doubling would hold up to twice the largest dictionary.
+            self.entries.reserve_exact(dictionary.entries);
+            self.entries.extend(first);
             self.dictionary = Some(dictionary);
         }
-        &self.acceptance
-    }
-
-    /// Empty the table, with room for `entries` and no more than it held or they take: growing
-    /// by doubling would hold up to twice the largest dictionary.
-    fn empty_for(&mut self, entries: usize) {
-        self.acceptance.clear();
-        self.acceptance.reserve_exact(entries);
-    }
-
-    /// A table for `dictionary` whose entries are unknown (`0xFF`) until a row tests them.
-    fn lazy(&mut self, dictionary: DictionaryId) -> &mut [u8] {
-        if self.dictionary != Some(dictionary) {
-            self.empty_for(dictionary.entries);
-            self.acceptance.resize(dictionary.entries, 0xFF);
-            self.dictionary = Some(dictionary);
-        }
-        &mut self.acceptance
+        &mut self.entries
     }
 }
 
@@ -140,27 +143,26 @@ fn retain_values<T: Copy + Into<W>, W>(
     mask: &mut [u32],
     values: &[T],
     nulls: &[u8],
-    negated: bool,
     test: impl Fn(W) -> bool,
 ) {
     mask::retain(mask, |row| {
-        let pass = test(values[row].into()) != negated;
+        let pass = test(values[row].into());
         nulls[row] != 0 && pass
     });
 }
 
 /// Clear the rows of `mask` whose dictionary entry `accepted` does not hold, or that `nulls`
 /// says are NULL: a NULL row's id may be any the scanner left.
-fn retain_ids(mask: &mut [u32], ids: &[u32], nulls: &[u8], accepted: &[u8]) {
-    mask::retain(mask, |row| {
-        nulls[row] != 0 && accepted[ids[row] as usize] != 0
-    });
+fn retain_ids(mask: &mut [u32], ids: &[u32], nulls: &[u8], accepted: &[bool]) {
+    mask::retain(mask, |row| nulls[row] != 0 && accepted[ids[row] as usize]);
 }
 
+/// Not inlined, nor is [`retain_float`]: their loops over the rows are to have the registers to
+/// themselves, and not what is left by callers that inline every kernel.
+#[inline(never)]
 fn retain_int(
     pred: &IntPred,
-    negated: bool,
-    scratch: &mut DictScratch,
+    tested: &mut Tested<bool>,
     batch: &WcolBatch<'_>,
     column: u32,
     mask: &mut [u32],
@@ -169,11 +171,11 @@ fn retain_int(
         WcolColumn::I64 { values, nulls, .. } => {
             let test = |v: i64| pred.test(v);
             match values {
-                IntValues::I64(v) => retain_values(mask, v, nulls, negated, test),
-                IntValues::I32(v) => retain_values(mask, v, nulls, negated, test),
+                IntValues::I64(v) => retain_values(mask, v, nulls, test),
+                IntValues::I32(v) => retain_values(mask, v, nulls, test),
                 IntValues::Bools(v) => {
                     let passes = [test(0), test(1)];
-                    retain_values(mask, v, nulls, negated, |b: u8| passes[usize::from(b != 0)])
+                    retain_values(mask, v, nulls, |b: u8| passes[usize::from(b != 0)])
                 }
             }
         }
@@ -187,9 +189,8 @@ fn retain_int(
             if entries.kind() != EntryKind::Int {
                 return Err("integer filter on a non-integer column".into());
             }
-            let accepted = scratch.fill(batch.dictionary_id(column, dictionary), |id| {
-                entries.int(id).is_some_and(|v| pred.test(v) != negated)
-            });
+            let passes = (0..entries.len()).map(|id| entries.int(id).is_some_and(|v| pred.test(v)));
+            let accepted = tested.of(batch.dictionary_id(column, dictionary), passes);
             retain_ids(mask, ids, nulls, accepted);
         }
         WcolColumn::F64 { .. } => return Err("integer filter on float column".into()),
@@ -198,10 +199,10 @@ fn retain_int(
     Ok(())
 }
 
+#[inline(never)]
 fn retain_float(
     pred: &FloatPred,
-    negated: bool,
-    scratch: &mut DictScratch,
+    tested: &mut Tested<bool>,
     batch: &WcolBatch<'_>,
     column: u32,
     mask: &mut [u32],
@@ -210,8 +211,8 @@ fn retain_float(
         WcolColumn::F64 { values, nulls, .. } => {
             let test = |v: f64| pred.test(v);
             match values {
-                FloatValues::F64(v) => retain_values(mask, v, nulls, negated, test),
-                FloatValues::F32(v) => retain_values(mask, v, nulls, negated, test),
+                FloatValues::F64(v) => retain_values(mask, v, nulls, test),
+                FloatValues::F32(v) => retain_values(mask, v, nulls, test),
             }
         }
         WcolColumn::DictId {
@@ -224,9 +225,9 @@ fn retain_float(
             if entries.kind() != EntryKind::Float {
                 return Err("float filter on a non-float column".into());
             }
-            let accepted = scratch.fill(batch.dictionary_id(column, dictionary), |id| {
-                entries.float(id).is_some_and(|v| pred.test(v) != negated)
-            });
+            let passes =
+                (0..entries.len()).map(|id| entries.float(id).is_some_and(|v| pred.test(v)));
+            let accepted = tested.of(batch.dictionary_id(column, dictionary), passes);
             retain_ids(mask, ids, nulls, accepted);
         }
         WcolColumn::I64 { .. } | WcolColumn::Utf8 { .. } => {
@@ -238,7 +239,7 @@ fn retain_float(
 
 fn retain_text(
     pred: &TextPred,
-    scratch: &mut DictScratch,
+    tested: &mut Tested<Option<bool>>,
     batch: &WcolBatch<'_>,
     column: u32,
     mask: &mut [u32],
@@ -256,16 +257,14 @@ fn retain_text(
         });
         return Ok(());
     }
-    retain_text_by(scratch, batch, column, mask, |entry| {
-        test_bytes(pred, entry)
-    })
+    retain_text_by(tested, batch, column, mask, |entry| test_bytes(pred, entry))
 }
 
 /// Clear the rows of `mask` whose text in `batch`'s column `column` fails `test`, or is NULL: a
 /// test no [`TextPred`] is, such as the executor's regular expressions. A dictionary's entries
-/// are each tested once, as a row first has it, and kept in `scratch` while batches have it.
+/// are each tested once, as a row first has it, and kept in `tested` while batches have it.
 pub fn retain_text_by(
-    scratch: &mut DictScratch,
+    tested: &mut Tested<Option<bool>>,
     batch: &WcolBatch<'_>,
     column: u32,
     mask: &mut [u32],
@@ -298,16 +297,14 @@ pub fn retain_text_by(
     if entries.kind() != EntryKind::Bytes {
         return Err("string filter on numeric column".into());
     }
-    let table = scratch.lazy(batch.dictionary_id(column, dictionary));
+    let untested = std::iter::repeat_n(None, entries.len());
+    let tested = tested.of(batch.dictionary_id(column, dictionary), untested);
     mask::retain(mask, |row| {
         if nulls[row] == 0 {
             return false;
         }
         let id = ids[row] as usize;
-        if table[id] == 0xFF {
-            table[id] = first_tested(entries.bytes(id), &mut test);
-        }
-        table[id] != 0
+        *tested[id].get_or_insert_with(|| first_tested(entries.bytes(id), &mut test))
     });
     Ok(())
 }
@@ -316,8 +313,8 @@ pub fn retain_text_by(
 /// inlined, it would have the loop over the rows call its body for each.
 #[cold]
 #[inline(never)]
-fn first_tested(text: Option<&[u8]>, test: &mut impl FnMut(&[u8]) -> bool) -> u8 {
-    u8::from(test(text.unwrap_or_default()))
+fn first_tested(text: Option<&[u8]>, test: &mut impl FnMut(&[u8]) -> bool) -> bool {
+    test(text.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -328,21 +325,20 @@ mod tests {
     /// last's: a floor counts a byte for each entry of the largest dictionary.
     #[test]
     fn a_table_holds_a_byte_for_each_entry_of_the_largest_dictionary() {
-        for lazy in [false, true] {
-            let mut scratch = DictScratch::default();
-            for (scope, entries) in [(0, 1000), (1, 1500), (2, 600), (3, 1999)] {
-                let dictionary = DictionaryId {
-                    scope,
-                    column: 0,
-                    entries,
-                };
-                let len = match lazy {
-                    false => scratch.fill(dictionary, |id| id % 2 == 0).len(),
-                    true => scratch.lazy(dictionary).len(),
-                };
-                assert_eq!(len, entries);
-            }
-            assert_eq!(scratch.acceptance.capacity(), 1999, "lazy: {lazy}");
+        let mut tested = Tested::default();
+        for (scope, entries) in [(0, 1000), (1, 1500), (2, 600), (3, 1999)] {
+            let dictionary = DictionaryId {
+                scope,
+                column: 0,
+                entries,
+            };
+            let first = std::iter::repeat_n(None::<bool>, entries);
+            assert_eq!(tested.of(dictionary, first).len(), entries);
+            tested.entries[0] = Some(true);
+            // Kept while batches have the dictionary.
+            assert_eq!(tested.of(dictionary, std::iter::empty())[0], Some(true));
         }
+        assert_eq!(tested.entries.capacity(), 1999);
+        assert_eq!(size_of::<Option<bool>>(), 1);
     }
 }

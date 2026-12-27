@@ -246,16 +246,13 @@ impl Decimal<'_> {
     /// the power of ten are doubles themselves, so it is rounded once.
     #[inline]
     fn short(&self) -> Option<f64> {
-        const POWERS: [f64; 23] = [
-            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-            1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-        ];
-        if self.significant > 15 {
+        let scale = self.scale();
+        if self.significant > 15 || !(-22..=22).contains(&scale) {
             return None;
         }
         let digits = self.head as f64;
-        let scale = self.scale();
-        let power = *POWERS.get(usize::try_from(scale.unsigned_abs()).ok()?)?;
+        // Each product on the way is a double itself, so this is exact.
+        let power = (0..scale.abs()).fold(1.0, |power, _| power * 10.0);
         Some(if scale < 0 {
             digits / power
         } else {
@@ -294,10 +291,13 @@ impl Decimal<'_> {
             number.times_plus(10u32.pow(by as u32), 0);
             scale -= by;
         }
-        // Enough bits under the point for the division, a digit taking under 4, and a double's.
+        // At least 64 bits under the point more than the division takes, a digit under 4 of
+        // them: a double's 53, and the one that rounds it.
         let mut under = 0;
         if scale < 0 {
-            let words = (((-scale * 4 + 64) / 32) as usize).min(WORDS - number.held);
+            let words = ((-scale * 4 + 64) as usize)
+                .div_ceil(32)
+                .min(WORDS - number.held);
             number.words.copy_within(..number.held, words);
             number.words[..words].fill(0);
             number.held += words;

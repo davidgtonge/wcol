@@ -314,10 +314,20 @@ fn long_division_rounds_as_rusts_parser_does() {
     ] {
         check(text);
     }
+    for exponent in -345..=310 {
+        for digits in ["1", "7", "9", "999999999999999", "1000000000000001"] {
+            check(&format!("{digits}e{exponent}"));
+        }
+    }
     let tie = format!("9007199254740993.{}", "0".repeat(900));
     check(&tie);
     check(&format!("{tie}1"));
     for _ in 0..20_000 {
+        check(&format!(
+            "{}e{}",
+            next() % 1_000_000,
+            (next() % 640) as i64 - 330
+        ));
         let value = f64::from_bits(next());
         if value.is_finite() {
             check(&format!("{value}"));

@@ -3,7 +3,7 @@
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 use wcol_data::number::{double, integer, trimmed};
-use wcol_data::{DictionaryId, FloatValues, IntValues, WcolColumn};
+use wcol_data::{DictRef, DictionaryId, FloatValues, IntValues, WcolColumn};
 
 use super::row_text;
 use crate::program::compute::CastTo;
@@ -16,40 +16,44 @@ pub(super) struct ReadNumber {
     fails_as: Option<&'static str>,
     /// The column the texts are from, if the scan reads it.
     named: Option<String>,
+    /// The number a text is, a double's bits: one loop is compiled for both types.
+    read: ReadText,
+    /// The last batch's.
     rows: Rows,
+    /// What each entry of the last dictionary, `from`, is: an entry is read once.
+    entries: Vec<Option<i64>>,
+    from: Option<DictionaryId>,
 }
+
+type ReadText = fn(&[u8]) -> Option<i64>;
 
 enum Rows {
-    Ints(Read<i64>),
-    Floats(Read<f64>),
-}
-
-/// The last batch's rows, and what each entry of the last dictionary, `from`, is: an entry is
-/// read once.
-struct Read<T> {
-    read: fn(&[u8]) -> Option<T>,
-    rows: Vec<T>,
-    entries: Vec<Option<T>>,
-    from: Option<DictionaryId>,
+    Ints(Vec<i64>),
+    Floats(Vec<f64>),
 }
 
 impl ReadNumber {
     /// Over batches of up to `batch_rows` rows of the column `named`.
     pub(super) fn new(to: CastTo, named: Option<String>, batch_rows: usize) -> WcolResult<Self> {
         let int32 = |text: &[u8]| integer(text).filter(|&value| i32::try_from(value).is_ok());
-        let (fails_as, rows) = match to {
-            CastTo::Int32 => (Some("INTEGER"), Rows::Ints(Read::new(int32, batch_rows))),
-            CastTo::TryInt32 => (None, Rows::Ints(Read::new(int32, batch_rows))),
-            CastTo::Int64 => (Some("BIGINT"), Rows::Ints(Read::new(integer, batch_rows))),
-            CastTo::TryInt64 => (None, Rows::Ints(Read::new(integer, batch_rows))),
-            CastTo::Float => (Some("DOUBLE"), Rows::Floats(Read::new(double, batch_rows))),
-            CastTo::TryFloat => (None, Rows::Floats(Read::new(double, batch_rows))),
+        let bits = |text: &[u8]| double(text).map(|value| value.to_bits() as i64);
+        let (name, read): (_, ReadText) = match to {
+            CastTo::Int32 | CastTo::TryInt32 => ("INTEGER", int32),
+            CastTo::Int64 | CastTo::TryInt64 => ("BIGINT", integer),
+            CastTo::Float | CastTo::TryFloat => ("DOUBLE", bits),
             CastTo::Date(_) => return Err("not a cast of text to a number".into()),
         };
+        let rows = match to {
+            CastTo::Float | CastTo::TryFloat => Rows::Floats(vec![0.0; batch_rows]),
+            _ => Rows::Ints(vec![0; batch_rows]),
+        };
         Ok(Self {
-            fails_as,
+            fails_as: (to != to.or_null()).then_some(name),
             named,
+            read,
             rows,
+            entries: Vec::new(),
+            from: None,
         })
     }
 
@@ -63,16 +67,53 @@ impl ReadNumber {
         selected: Option<&[u32]>,
         nulls: &mut [u8],
     ) -> WcolResult<()> {
-        let nulls = &mut nulls[..rows];
-        let none = match &mut self.rows {
-            Rows::Ints(read) => read.compute(input, selected, nulls),
-            Rows::Floats(read) => read.compute(input, selected, nulls),
+        let (ids, present) = match input {
+            WcolColumn::Utf8 { nulls, .. } => (None, nulls),
+            WcolColumn::DictId {
+                ids,
+                nulls,
+                dictionary,
+                ..
+            } => {
+                self.read_entries(dictionary);
+                (Some(ids), nulls)
+            }
+            _ => return Err(format!("computed column {id} needs text").into()),
+        };
+        for (row, (null, &present)) in nulls[..rows].iter_mut().zip(present).enumerate() {
+            *null = 0;
+            if present == 0 || !selected.is_none_or(|words| is_set(words, row)) {
+                continue;
+            }
+            let value = match ids {
+                Some(ids) => self.entries.get(ids[row] as usize).copied().flatten(),
+                None => text_of(input, row).and_then(|text| (self.read)(trimmed(text))),
+            };
+            match (value, &mut self.rows, self.fails_as) {
+                (Some(value), Rows::Ints(rows), _) => rows[row] = value,
+                (Some(bits), Rows::Floats(rows), _) => rows[row] = f64::from_bits(bits as u64),
+                (None, _, None) => continue,
+                (None, _, Some(ty)) => {
+                    return Err(self.failure(ty, text_of(input, row).unwrap_or(&[])))
+                }
+            }
+            *null = 1;
         }
-        .ok_or_else(|| WcolError::from(format!("computed column {id} needs text")))?;
-        match (self.fails_as, none) {
-            (Some(ty), Some(row)) => Err(self.failure(ty, text_of(input, row).unwrap_or(&[]))),
-            _ => Ok(()),
+        Ok(())
+    }
+
+    fn read_entries(&mut self, dictionary: DictRef<'_>) {
+        if self.from == Some(dictionary.id()) {
+            return;
         }
+        let entries = dictionary.as_entries();
+        self.entries.clear();
+        for at in 0..entries.len() {
+            let text = entries.bytes(at);
+            self.entries
+                .push(text.and_then(|text| (self.read)(trimmed(text))));
+        }
+        self.from = Some(dictionary.id());
     }
 
     fn failure(&self, ty: &str, text: &[u8]) -> WcolError {
@@ -90,88 +131,18 @@ impl ReadNumber {
     /// The last batch's `rows` rows, as column `id` whose presence is `nulls`.
     pub(super) fn view<'a>(&'a self, id: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
         match &self.rows {
-            Rows::Ints(read) => WcolColumn::I64 {
+            Rows::Ints(values) => WcolColumn::I64 {
                 column: id,
-                values: IntValues::I64(&read.rows[..rows]),
+                values: IntValues::I64(&values[..rows]),
                 nulls,
             },
-            Rows::Floats(read) => WcolColumn::F64 {
+            Rows::Floats(values) => WcolColumn::F64 {
                 column: id,
-                values: FloatValues::F64(&read.rows[..rows]),
+                values: FloatValues::F64(&values[..rows]),
                 nulls,
             },
         }
     }
-}
-
-impl<T: Copy + Default> Read<T> {
-    fn new(read: fn(&[u8]) -> Option<T>, batch_rows: usize) -> Self {
-        Self {
-            read,
-            rows: vec![T::default(); batch_rows],
-            entries: Vec::new(),
-            from: None,
-        }
-    }
-
-    /// Read each kept row that is not NULL, and give the first whose text is no number; `None`
-    /// where the column is not of text.
-    fn compute(
-        &mut self,
-        input: WcolColumn<'_>,
-        selected: Option<&[u32]>,
-        nulls: &mut [u8],
-    ) -> Option<Option<usize>> {
-        let read = self.read;
-        Some(match input {
-            WcolColumn::Utf8 { nulls: present, .. } => {
-                let value = |row| read(trimmed(text_of(input, row)?));
-                rows_of(&mut self.rows, present, selected, nulls, value)
-            }
-            WcolColumn::DictId {
-                ids,
-                nulls: present,
-                dictionary,
-                ..
-            } => {
-                if self.from != Some(dictionary.id()) {
-                    self.from = None;
-                    self.entries.clear();
-                    let entries = dictionary.as_entries();
-                    for at in 0..entries.len() {
-                        self.entries.push(read(trimmed(entries.bytes(at)?)));
-                    }
-                    self.from = Some(dictionary.id());
-                }
-                let entries = &self.entries;
-                let value = |row: usize| *entries.get(*ids.get(row)? as usize)?;
-                rows_of(&mut self.rows, present, selected, nulls, value)
-            }
-            WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => return None,
-        })
-    }
-}
-
-/// `value` of each kept row that is `present`, and the first that has none.
-fn rows_of<T>(
-    out: &mut [T],
-    present: &[u8],
-    selected: Option<&[u32]>,
-    nulls: &mut [u8],
-    value: impl Fn(usize) -> Option<T>,
-) -> Option<usize> {
-    let mut none = None;
-    for (row, ((out, null), &present)) in out.iter_mut().zip(nulls).zip(present).enumerate() {
-        *null = 0;
-        if present == 0 || !selected.is_none_or(|words| is_set(words, row)) {
-            continue;
-        }
-        match value(row) {
-            Some(value) => (*out, *null) = (value, 1),
-            None => none = none.or(Some(row)),
-        }
-    }
-    none
 }
 
 fn text_of(input: WcolColumn<'_>, row: usize) -> Option<&[u8]> {

@@ -13,6 +13,11 @@ pub fn sort_partitions(estimated_bytes: u64, most: u32) -> Option<u32> {
     u32::try_from(needed).ok().filter(|&needed| needed <= most)
 }
 
+/// Whether `estimated_bytes` of rows to sort are no more than one partition's.
+pub fn fits_one(estimated_bytes: u64) -> bool {
+    estimated_bytes <= PARTITION_BYTES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

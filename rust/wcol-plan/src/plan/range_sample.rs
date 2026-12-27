@@ -19,22 +19,17 @@ fn broken(why: &'static str) -> PlaceError {
     PlaceError::RangeSortInvariant(why)
 }
 
-/// Range split points from footer min/max samples: `partitions - 1` interior keys in sort
-/// order (see [`boundaries_from_samples`]).
-pub fn boundaries_from_catalog(
+/// Rows of `keys` spread evenly between their footer bounds. `None` where a number has none:
+/// a DOUBLE of a file WCOL wrote, or most computed ones.
+pub fn samples_from_catalog(
     keys: &[SortKey],
-    partitions: u32,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Vec<Vec<Literal>>, PlaceError> {
-    boundaries_from_samples(
-        keys,
-        partitions,
-        footer_composite_samples(keys, metadata, SAMPLE_SIZE)?,
-    )
+) -> Result<Option<Vec<Vec<Literal>>>, PlaceError> {
+    footer_composite_samples(keys, metadata, SAMPLE_SIZE)
 }
 
 /// Sort sampled key rows and pick `partitions - 1` interior split keys from them.
-fn boundaries_from_samples(
+pub fn boundaries_from_samples(
     keys: &[SortKey],
     partitions: u32,
     mut samples: Vec<Vec<Literal>>,
@@ -61,24 +56,27 @@ fn footer_composite_samples(
     keys: &[SortKey],
     metadata: &ParquetMetadataCatalog,
     sample_size: usize,
-) -> Result<Vec<Vec<Literal>>, PlaceError> {
+) -> Result<Option<Vec<Vec<Literal>>>, PlaceError> {
     let mut rows = Vec::with_capacity(sample_size);
     for rank in 0..sample_size {
         let t = (rank + 1) as f64 / (sample_size as f64 + 1.0);
         let mut composite = Vec::with_capacity(keys.len());
         for key in keys {
-            composite.push(scalar_at_quantile(key, t, metadata)?);
+            let Some(value) = scalar_at_quantile(key, t, metadata)? else {
+                return Ok(None);
+            };
+            composite.push(value);
         }
         rows.push(composite);
     }
-    Ok(rows)
+    Ok(Some(rows))
 }
 
 fn scalar_at_quantile(
     key: &SortKey,
     t: f64,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Literal, PlaceError> {
+) -> Result<Option<Literal>, PlaceError> {
     let SortTarget::Column(column) = key.target else {
         return Err(broken("range sort keys must be scan columns"));
     };
@@ -92,7 +90,7 @@ fn scalar_at_quantile(
             // within it, so the sample lands in min..=max.
             let span = max.abs_diff(min);
             let offset = ((span as f64 * t) as u64).min(span);
-            return Ok(Literal::Int(min.saturating_add_unsigned(offset)));
+            return Ok(Some(Literal::Int(min.saturating_add_unsigned(offset))));
         }
     }
 
@@ -101,22 +99,19 @@ fn scalar_at_quantile(
             let min_f = decode_float(float, min_b)?;
             let max_f = decode_float(float, max_b)?;
             if max_f >= min_f {
-                return Ok(Literal::float(min_f + (max_f - min_f) * t));
+                return Ok(Some(Literal::float(min_f + (max_f - min_f) * t)));
             }
         }
     }
 
     if physical.is_some_and(PhysicalType::is_bytes) {
         if let (Some(min_b), Some(max_b)) = (&leaf.min_bytes, &leaf.max_bytes) {
-            return Ok(Literal::Text(interpolate_bytes(min_b, max_b, t)));
+            return Ok(Some(Literal::Text(interpolate_bytes(min_b, max_b, t))));
         }
-        return Ok(Literal::Text(text_quantile_from_ndv(leaf, t)));
+        return Ok(Some(Literal::Text(text_quantile_from_ndv(leaf, t))));
     }
 
-    Err(failed(format!(
-        "footer has no usable statistics for sort column {column} (physical={})",
-        physical.map_or("unknown", PhysicalType::name)
-    )))
+    Ok(None)
 }
 
 fn decode_float(physical: PhysicalType, bytes: &[u8]) -> Result<f64, PlaceError> {
@@ -169,6 +164,15 @@ mod tests {
         }
     }
 
+    fn boundaries(
+        keys: &[SortKey],
+        partitions: u32,
+        metadata: &ParquetMetadataCatalog,
+    ) -> Vec<Vec<Literal>> {
+        let samples = samples_from_catalog(keys, metadata).unwrap().unwrap();
+        boundaries_from_samples(keys, partitions, samples).unwrap()
+    }
+
     /// One partition is no range sort: the planner asked for what it should not have, and no
     /// request is to blame.
     #[test]
@@ -204,7 +208,7 @@ mod tests {
             target: SortTarget::Column(0),
             order: KeyOrder::ASCENDING,
         }];
-        let splits = boundaries_from_catalog(&keys, 3, &catalog_int(0, 100)).unwrap();
+        let splits = boundaries(&keys, 3, &catalog_int(0, 100));
         assert_eq!(splits.len(), 2);
         assert_eq!(splits[0][0], Literal::Int(33));
         assert_eq!(splits[1][0], Literal::Int(66));
@@ -216,7 +220,7 @@ mod tests {
             target: SortTarget::Column(0),
             order: KeyOrder::ASCENDING,
         }];
-        let splits = boundaries_from_catalog(&keys, 4, &catalog_int(i64::MIN, i64::MAX)).unwrap();
+        let splits = boundaries(&keys, 4, &catalog_int(i64::MIN, i64::MAX));
         assert_eq!(splits.len(), 3);
         for (quarter, split) in (1..).zip(&splits) {
             let expected = i64::MIN as i128 + quarter * (1 << 62);
@@ -246,7 +250,9 @@ mod tests {
                 ..LeafStats::of(PhysicalType::ByteArray)
             }],
         };
-        let samples = footer_composite_samples(&keys, &metadata, 3).unwrap();
+        let samples = footer_composite_samples(&keys, &metadata, 3)
+            .unwrap()
+            .unwrap();
         assert_eq!(samples.len(), 3);
         assert!(match (&samples[0][0], &samples[2][0]) {
             (Literal::Text(a), Literal::Text(b)) => a.as_bytes() < b.as_bytes(),

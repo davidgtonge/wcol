@@ -196,6 +196,64 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
 }
 
 /// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.
+/// The shape of an export of columns 0, a number of type `physical`, and 1, a text of
+/// `text_bytes` in all, sorted by 0: 1,000 rows on two nodes, whose footer bounds neither.
+fn sorted_export(
+    physical: PhysicalType,
+    text_bytes: u64,
+    cross_slot: CrossSlot,
+) -> Result<Shape, PlaceError> {
+    let logical = WcolLogicalPlan {
+        sort: vec![SortKey {
+            target: SortTarget::Column(0),
+            order: KeyOrder::ASCENDING,
+        }],
+        ..scan(vec![0, 1])
+    };
+    let chunks = (0..2).flat_map(|row_group| {
+        [0, 1].map(|column| ChunkMeta {
+            rows: 500,
+            uncompressed: if column == 1 { text_bytes / 2 } else { 4_000 },
+            ..chunk(
+                column,
+                row_group,
+                u64::from(row_group * 2 + column) * 8_000,
+                100,
+            )
+        })
+    });
+    let meta = ParquetMetadataCatalog {
+        leaves: vec![
+            LeafStats::of(physical),
+            LeafStats::of(PhysicalType::ByteArray),
+        ],
+        ..catalog(chunks.collect())
+    };
+    let config = PhysicalPlannerConfig {
+        cross_slot,
+        ..export_config(false)
+    };
+    lower_to_physical(&logical, &meta, 2, &config).map(|plan| placed(plan).shape)
+}
+
+/// A number without footer bounds has no split points, so one root sorts by it, but not on
+/// Workers where the rows are more than it holds.
+#[test]
+fn a_sort_by_a_number_without_bounds_runs_at_one_root() {
+    let one_root = |bytes, cross_slot| {
+        let shape = sorted_export(PhysicalType::Double, bytes, cross_slot);
+        matches!(shape, Ok(Shape::Rows { .. }))
+    };
+    assert!(one_root(1 << 20, CrossSlot::DoRpcWcs));
+    assert!(one_root(1 << 20, CrossSlot::Thread));
+    assert!(one_root(1 << 30, CrossSlot::Thread));
+    let refused = sorted_export(PhysicalType::Double, 1 << 30, CrossSlot::DoRpcWcs);
+    let Err(PlaceError::Unsupported(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(why.ends_with("sort by another column, or add a LIMIT"));
+}
+
 fn row_number(column: u32, partition: Vec<u32>) -> Window {
     Window {
         column,

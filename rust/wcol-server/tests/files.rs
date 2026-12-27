@@ -1,5 +1,6 @@
 //! Queries over files on this machine: alone, with no catalog or store, and beside Iceberg tables.
 
+#[expect(dead_code, reason = "only a part of it is used here")]
 #[path = "../../wcol-remote/tests/server/mod.rs"]
 mod server;
 mod warehouse;

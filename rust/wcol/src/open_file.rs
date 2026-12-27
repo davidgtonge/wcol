@@ -177,7 +177,8 @@ pub fn is_elsewhere(path: &Path) -> bool {
 /// Refuse `path`, which an answer is to be written to, if it names a file in S3 or at a URL.
 pub fn check_written_here(path: &Path) -> WcolResult<()> {
     if is_elsewhere(path) {
-        let why = "answers are written to this machine only, not to S3 or a URL";
+        let why = "answers are written to this machine only, not to S3 or a URL: write it here, \
+                   then copy it";
         return Err(WcolError::new(ErrorClass::Refused, why));
     }
     Ok(())

@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::available_parallelism;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
-use crate::native_job::default_scans;
 use crate::query::{Limits, Query, Table, Tables};
 use wcol_host::run_native::Threads;
 use wcol_host::usable_memory::usable_memory;
@@ -31,12 +31,6 @@ pub const CLOSED: &str = "WCOL_CLOSED";
 
 pub use crate::answer::PANICKED;
 
-/// A query's threads: `asked` of them, or one for each core.
-pub fn threads(asked: Option<usize>) -> Threads {
-    let cores = || available_parallelism().map_or(1, usize::from);
-    Threads::new(asked.unwrap_or_else(cores))
-}
-
 /// One of `parts` parts of the memory that the process may use: a query's, if it is not told, as
 /// it shares that with a program and with other queries. No parts is the caller's mistake, said
 /// before the machine is asked anything.
@@ -55,51 +49,88 @@ pub fn part_of_memory(parts: u64) -> WcolResult<u64> {
 /// ([`source_type`]).
 pub type Named = (String, Vec<PathBuf>, BTreeMap<String, String>);
 
+/// Where the files of a program's tables may be.
+pub enum Files {
+    /// On this machine.
+    Here,
+    /// Here, or in S3 too: for a program that says so, as whoever names its files then reads with
+    /// its credentials.
+    #[cfg(feature = "remote")]
+    HereOrS3(crate::remote::Stores),
+}
+
+impl Files {
+    #[cfg_attr(
+        not(feature = "remote"),
+        expect(unused_variables, reason = "nothing waits for a file here")
+    )]
+    fn open(&self, tables: Vec<Table>, until: &Until) -> WcolResult<Tables> {
+        match self {
+            Self::Here => Tables::open(tables),
+            #[cfg(feature = "remote")]
+            Self::HereOrS3(stores) => stores.open(tables, until),
+        }
+    }
+}
+
 /// Tables that queries read one after the other, their files open in between. A query opens them
-/// on its own thread, unless one before it did and their files are still the same.
+/// on its own thread, unless one before it did and their files are still the same. Those in S3 are
+/// opened for each query: to ask whether they are the same would be as many requests.
 pub struct Connection {
     named: Vec<Named>,
+    files: Files,
     open: Mutex<Option<Arc<Tables>>>,
 }
 
 impl Connection {
-    pub fn new(named: Vec<Named>) -> Self {
+    pub fn new(named: Vec<Named>, files: Files) -> Self {
         Self {
             named,
+            files,
             open: Mutex::new(None),
         }
     }
 
-    /// Its tables as they are now.
-    pub fn tables(&self) -> WcolResult<Arc<Tables>> {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(tables) = open.as_ref().filter(|tables| tables.current()) {
-            return Ok(Arc::clone(tables));
-        }
+    /// Its tables as they are now, a file in S3 waited for `until` then.
+    fn tables(&self, until: &Until) -> WcolResult<Arc<Tables>> {
+        // Not held as files are opened: S3 may take long to answer, and `close` waits for no one.
+        let open = || self.open.lock().unwrap_or_else(PoisonError::into_inner);
         // Let go first, so that a failure leaves nothing of the old files.
-        *open = None;
-        let tables = self.named.iter().map(table);
-        let tables = Tables::open(tables.collect::<WcolResult<_>>()?)?;
-        Ok(Arc::clone(open.insert(Arc::new(tables))))
+        let kept = open().take().filter(|tables| tables.current());
+        let tables = match kept {
+            Some(tables) => tables,
+            None => {
+                let tables = self.named.iter().map(table);
+                Arc::new((self.files).open(tables.collect::<WcolResult<_>>()?, until)?)
+            }
+        };
+        *open() = Some(Arc::clone(&tables));
+        Ok(tables)
     }
 
     /// `sql` as a query of its tables as they are now, and the threads it runs on: `asked` of
     /// them, or one for each core. `memory` is what the package found for it, which is looked at
-    /// once the tables are open, so that a table that cannot be read is said first.
+    /// once the tables are open, so that a table that cannot be read is said first. What the query
+    /// reads of a file in S3 is waited for `until` then.
     pub fn query(
         &self,
         sql: String,
         asked: Option<usize>,
         memory: WcolResult<u64>,
+        until: &Until,
     ) -> WcolResult<(Query, Threads)> {
-        let threads = threads(asked);
+        let tables = self.tables(until)?;
+        let cores = || available_parallelism().map_or(1, usize::from);
+        let threads = tables.threads(asked.unwrap_or_else(cores));
+        let memory = memory?;
+        let limits = Limits {
+            scans: tables.scans(threads.workers, memory),
+            memory,
+        };
         let query = Query {
-            tables: self.tables()?,
+            tables,
             sql,
-            limits: Limits {
-                scans: default_scans(threads.workers),
-                memory: memory?,
-            },
+            limits,
         };
         Ok((query, threads))
     }

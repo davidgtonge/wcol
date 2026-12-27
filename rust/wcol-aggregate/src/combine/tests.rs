@@ -1396,9 +1396,15 @@ fn counted(parts: usize, strings: u32) -> Schema {
     .unwrap()
 }
 
-/// Adaptive over a row of each of `keys`, 50 a batch and a table of 64 groups, until it
-/// switches: whether it did, the groups it sent, and the rows that went into them.
+/// [`adapt_nulls`] of values none of which is NULL.
 fn adapt(s: &Schema, keys: &[Vec<Part>]) -> (bool, u64, u64) {
+    adapt_nulls(s, keys, |_| false)
+}
+
+/// Adaptive over a row of each of `keys`, its value NULL where `null(row)`, 50 a batch and a
+/// table of 64 groups, until it switches: whether it did, the groups it sent, and the rows that
+/// went into them.
+fn adapt_nulls(s: &Schema, keys: &[Vec<Part>], null: impl Fn(usize) -> bool) -> (bool, u64, u64) {
     let mut input = Groups::of(s);
     let mut key = vec![0; s.max_key_bytes()];
     for parts in keys {
@@ -1417,7 +1423,8 @@ fn adapt(s: &Schema, keys: &[Vec<Part>]) -> (bool, u64, u64) {
         mode: CombineMode::Adaptive,
     })
     .unwrap();
-    let (ones, present, mut ids) = (vec![1i32; 50], vec![1u8; 50], vec![0; 50]);
+    let (ones, mut ids) = (vec![1i32; 50], vec![0; 50]);
+    let present: Vec<u8> = (0..keys.len()).map(|row| u8::from(!null(row))).collect();
     let (mut sent, mut at) = (Sent::default(), 0);
     while at < keys.len() && !c.forwarding() {
         let end = (at + 50).min(keys.len());
@@ -1427,7 +1434,7 @@ fn adapt(s: &Schema, keys: &[Vec<Part>]) -> (bool, u64, u64) {
             .unwrap();
         let sum = Input::Int {
             values: IntRows::I32(&ones[..n]),
-            present: &present[..n],
+            present: &present[at..at + n],
         };
         c.update(runs_of(&ids[..n]).runs(), &[(Input::Rows, 0), (sum, 0)])
             .unwrap();
@@ -1474,6 +1481,42 @@ fn mixed_number_keys_forward_once_states_outweigh_rows() {
         assert!(forwarding, "{groups} groups of {rows} rows");
         assert!(5 * groups < 4 * rows, "{groups} groups of {rows} rows");
     }
+}
+
+/// The row each input switches after, as the first version of the rule gave them: a change of how
+/// the rule counts must not move one. `None` stays local to its end.
+#[test]
+fn adaptive_switches_after_the_same_row_as_ever() {
+    let int = |k: i64| vec![Part::Int(k)];
+    // Rows that fold four to a group, then none that do.
+    let folding = |rows: i64| -> Vec<Vec<Part>> {
+        let key = |i| if i < rows { i / 4 } else { i };
+        (0..20_000).map(|i| int(key(i))).collect()
+    };
+    let never = |_| false;
+    let switched = |keys: &[Vec<Part>], null: fn(usize) -> bool| {
+        let (forwarding, _, rows) = adapt_nulls(&counted(1, 0), keys, null);
+        forwarding.then_some(rows)
+    };
+    let rows = [
+        // Early: the first flush past the window.
+        switched(&folding(0), never),
+        switched(&mixed(20_000, 2, int), never),
+        // Late: what the rows that fold saved is spent first.
+        switched(&folding(200), never),
+        switched(&folding(460), never),
+        switched(&folding(5_000), never),
+        // A NULL in a filling's first update adds a byte to each of its rows, one after none.
+        switched(&folding(600), |row| row % 100 < 50),
+        switched(&folding(600), |row| row % 100 >= 50),
+        // Never.
+        switched(&folding(20_000), never),
+        switched(&mixed(20_000, 1, int), never),
+    ];
+    assert_eq!(rows[..2], [64, 113].map(Some), "early");
+    let late = [342, 729, 7_270, 962, 898].map(Some);
+    assert_eq!(rows[2..7], late, "late");
+    assert_eq!(rows[7..], [None, None], "never");
 }
 
 /// Keys in runs fold to few groups, and a long text key costs a Raw row as much as a group:

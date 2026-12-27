@@ -26,6 +26,12 @@ pub mod query;
 mod remote;
 
 // Other crates' types that this crate's own functions take and give, so that their caller can name
-// them. Everything else of the host's is `wcol_host`'s to name.
+// them, and make or read their values. Everything else is for its own crate to name.
+pub use wcol_data::catalog::{Logical, TimeUnit};
 pub use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-pub use wcol_host::run_native::{Executor, NativeRun, Order, Source, Threads};
+pub use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData};
+pub use wcol_host::run_native::{Executor, NativeRun, Order, SinkOutput, Source, Threads};
+pub use wcol_parquet::Plan as ParquetPlan;
+pub use wcol_plan::plan::job::{Job, PlannerHints};
+pub use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
+pub use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile, TaskProgram};

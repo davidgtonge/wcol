@@ -38,7 +38,7 @@ The first query to need a part of a file fetches it, and the server keeps it in 
 
 ## The cache
 
-Blocks of files in S3 and at URLs, those of Iceberg tables included, are kept on local disk. `--cache` says how much of it, and `--cache-dir` where. The folder must exist, as making it would hide that a disk is not mounted. A fast disk is best, and not one held in memory, such as `/tmp` on some Linux systems. When it is full, blocks that several queries read stay longest (S3-FIFO). If the disk fails to take a block, queries go on without it, and `/status` counts it under `unwritten`.
+Blocks of files in S3 and at URLs, those of Iceberg tables included, are kept on local disk. `--cache` says how much of it, and `--cache-dir` where. The folder must exist, as making it would hide that a disk is not mounted. A fast disk is best, and not one held in memory, such as `/tmp` on some Linux systems. When it is full, blocks that several queries read stay longest (S3-FIFO). If the disk fails to take a block, queries go on without it, and `/status` counts it under `unwritten`. A block that the disk takes and does not give back is fetched again, counted under `unread`, and its place on the disk is not used again until the server restarts.
 
 The cache is empty after a restart, and its file goes with the process. Files on the server's own machine are read where they are. It keeps blocks of files, and no answers.
 

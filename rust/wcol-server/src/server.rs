@@ -370,7 +370,9 @@ impl Server {
         });
         if let Some(remote) = &self.engine.remote {
             let (blocks, asked) = (remote.blocks.usage(), remote.usage());
-            status["cache"] = json!({ "hits": blocks.hits, "unwritten": blocks.unwritten });
+            status["cache"] = json!({
+                "hits": blocks.hits, "unwritten": blocks.unwritten, "unread": blocks.unread,
+            });
             status["fetched"] = json!({
                 "requests": asked.requests, "bytes": asked.bytes, "repeats": asked.repeats,
             });

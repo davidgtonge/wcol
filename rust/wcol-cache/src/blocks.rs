@@ -5,6 +5,7 @@
 //!   query stops waits no longer.
 //! - **No lock is held while bytes move.** A reader notes its block's slot and that slot's version,
 //!   reads, and then checks the version, which a slot changes before it is written again.
+//! - **A failing disk fails no read.** A block that it does not take, or not give back, is fetched.
 //! - **It starts empty:** what the disk holds is known only to the process that wrote it.
 
 use std::collections::HashSet;
@@ -72,6 +73,8 @@ pub struct Usage {
     pub hits: u64,
     /// Blocks that were fetched and could not be written: a full or failing disk.
     pub unwritten: u64,
+    /// Blocks that were kept and could not be read: a failing disk.
+    pub unread: u64,
 }
 
 pub struct Blocks {
@@ -81,6 +84,7 @@ pub struct Blocks {
     settled: Condvar,
     hits: AtomicU64,
     unwritten: AtomicU64,
+    unread: AtomicU64,
 }
 
 struct State {
@@ -91,6 +95,14 @@ struct State {
     free: Vec<u32>,
     /// Of each slot, how many times it was given away.
     versions: Vec<u32>,
+}
+
+/// A block that was kept when a reader looked.
+struct Held {
+    block: u64,
+    slot: u32,
+    /// The slot's, of when it held the block.
+    version: u32,
 }
 
 /// Blocks a reader is to fetch. However it ends, others then stop waiting for them.
@@ -126,6 +138,7 @@ impl Blocks {
             settled: Condvar::new(),
             hits: AtomicU64::new(0),
             unwritten: AtomicU64::new(0),
+            unread: AtomicU64::new(0),
         })
     }
 
@@ -133,6 +146,7 @@ impl Blocks {
         Usage {
             hits: self.hits.load(Ordering::Relaxed),
             unwritten: self.unwritten.load(Ordering::Relaxed),
+            unread: self.unread.load(Ordering::Relaxed),
         }
     }
 
@@ -179,7 +193,12 @@ impl Blocks {
             for block in left.drain(..) {
                 let key = file.key(block);
                 if let Some(slot) = state.policy.get(&key, query) {
-                    held.push((block, slot, state.versions[slot as usize]));
+                    let version = state.versions[slot as usize];
+                    held.push(Held {
+                        block,
+                        slot,
+                        version,
+                    });
                 } else if state.claimed.insert(key) {
                     mine.push(block);
                 } else {
@@ -189,23 +208,11 @@ impl Blocks {
             drop(state);
             let claimed = self.claimed(file, &mine);
 
-            for &(block, slot, _) in &held {
-                let (in_buf, in_block) = places(&file.bytes(&(block..block + 1)));
-                let at = u64::from(slot) * BLOCK_BYTES + in_block.start as u64;
-                self.disk
-                    .read_exact_at(&mut buf[in_buf], at)
-                    .map_err(|err| {
-                        let why = format!("the block cache: {err}");
-                        WcolError::new(ErrorClass::Retryable, why)
-                    })?;
-            }
-            let state = self.lock();
-            let written_since =
-                |&(_, slot, version): &(u64, u32, u32)| state.versions[slot as usize] != version;
-            left.extend(held.iter().filter(|at| written_since(at)).map(|at| at.0));
-            drop(state);
-            self.hits
-                .fetch_add((held.len() - left.len()) as u64, Ordering::Relaxed);
+            left.extend(self.read_held(file, &held, |held| {
+                let (in_buf, in_block) = places(&file.bytes(&(held.block..held.block + 1)));
+                let at = u64::from(held.slot) * BLOCK_BYTES + in_block.start as u64;
+                self.disk.read_exact_at(&mut buf[in_buf], at)
+            }));
 
             for run in runs(&mine, u64::MAX) {
                 let bytes = file.bytes(&run);
@@ -220,6 +227,41 @@ impl Blocks {
             left.extend(others);
         }
         Ok(())
+    }
+
+    /// Have `read` read each of `held` from the disk, and return the blocks that it did not get:
+    /// those whose slot was written again meanwhile, and those that the disk does not give.
+    fn read_held(
+        &self,
+        file: &File,
+        held: &[Held],
+        mut read: impl FnMut(&Held) -> io::Result<()>,
+    ) -> Vec<u64> {
+        let unread: Vec<u64> = (held.iter())
+            .filter(|held| read(held).is_err())
+            .map(|held| held.block)
+            .collect();
+        let mut state = self.lock();
+        let mut left = Vec::new();
+        for &Held {
+            block,
+            slot,
+            version,
+        } in held
+        {
+            if state.versions[slot as usize] == version {
+                if !unread.contains(&block) {
+                    continue;
+                }
+                state.forget(&file.key(block), slot);
+                self.unread.fetch_add(1, Ordering::Relaxed);
+            }
+            left.push(block);
+        }
+        drop(state);
+        self.hits
+            .fetch_add((held.len() - left.len()) as u64, Ordering::Relaxed);
+        left
     }
 
     /// Fetch those of `blocks` that are neither kept nor being fetched, for `query`.
@@ -293,6 +335,15 @@ impl Blocks {
     /// The state, which every holder leaves whole.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    /// Forget block `key`, which `slot` does not give back. The slot is not used again: it would
+    /// be the next to be written, and fail as this block did.
+    fn forget(&mut self, key: &Key, slot: u32) {
+        self.policy.remove(key);
+        self.versions[slot as usize] = self.versions[slot as usize].wrapping_add(1);
     }
 }
 
@@ -510,6 +561,44 @@ mod tests {
         let usage = cache.usage();
         assert_eq!(usage.hits, 1, "the block there was room for");
         assert_eq!(usage.unwritten, 4);
+    }
+
+    /// A disk whose first slot cannot be read.
+    struct Worn(Memory);
+
+    impl Disk for Worn {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+            match offset < BLOCK_BYTES {
+                true => Err(io::Error::other("worn out")),
+                false => self.0.read_exact_at(buf, offset),
+            }
+        }
+
+        fn write_all_at(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
+            self.0.write_all_at(bytes, offset)
+        }
+    }
+
+    /// Every reader has its bytes, whether or not the disk still has them.
+    #[test]
+    fn a_disk_that_cannot_be_read_fails_no_read() {
+        let bytes_kept = 4 * BLOCK_BYTES;
+        let cache = Blocks::new(Worn(memory(bytes_kept)), bytes_kept).unwrap();
+        let object = File::new("a", 3 * BLOCK_BYTES);
+        for _ in 0..3 {
+            let mut buf = vec![0; object.size as usize];
+            let fetch = |range| Ok(bytes(0, range));
+            cache
+                .read(&object, 0, &mut buf, 1, &Until::Never, fetch)
+                .unwrap();
+            assert_eq!(buf, bytes(0, 0..object.size));
+        }
+        let usage = cache.usage();
+        assert_eq!(
+            usage.unread, 1,
+            "it goes to another slot, and is read there"
+        );
+        assert_eq!(usage.hits, 5);
     }
 
     #[test]

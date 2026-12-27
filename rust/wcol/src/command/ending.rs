@@ -8,12 +8,13 @@ use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::thread;
 use std::time::Duration;
 
 use wcol_data::error::{ErrorClass, WcolResult};
 
-use super::exit_code;
+use super::{exit_code, report};
 use crate::export::{Progress, Target, Unfinished};
 use wcol_host::file_at::storage_failed;
 
@@ -48,7 +49,10 @@ pub(super) fn end_after(limit: Duration, export: Progress) -> WcolResult<()> {
     let end = move || {
         thread::sleep(limit);
         remove_unfinished(&export);
-        eprintln!("the query took longer than --timeout {}", limit.as_secs());
+        report_soon(format!(
+            "the query took longer than --timeout {}",
+            limit.as_secs()
+        ));
         // The limit is one that a query within it would not meet: refused, as one over its
         // memory is.
         let code = exit_code(ErrorClass::Refused).into();
@@ -62,6 +66,20 @@ pub(super) fn end_after(limit: Duration, export: Progress) -> WcolResult<()> {
         std::process::exit(code);
     };
     start("keeps --timeout", end)
+}
+
+/// [`report`] `what`, for a process that is ending: it waits a second at most for it to be taken,
+/// as a full pipe that nobody reads would hold it for ever.
+fn report_soon(what: String) {
+    let (told, taken) = sync_channel(1);
+    let tell = move || {
+        report(what);
+        let _ = told.send(());
+    };
+    // Without a thread to spare it ends saying nothing.
+    if thread::Builder::new().spawn(tell).is_ok() {
+        let _ = taken.recv_timeout(Duration::from_secs(1));
+    }
 }
 
 /// Start a thread, which `does` what its failure to start says, and which nothing waits for.

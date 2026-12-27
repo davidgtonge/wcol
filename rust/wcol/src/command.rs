@@ -1,55 +1,17 @@
-//! The `wcol` command (`docs/command.md`): run one SQL query over Parquet or CSV files on the
-//! native host. A file whose name ends in `.csv` or `.tsv` is read as CSV (`docs/csv.md`). The
-//! binary and the npm package's `wcol` both call [`run`].
+//! The `wcol` command: one SQL query over Parquet or CSV files on the native host. What it takes,
+//! what it prints and how it exits are in `docs/command.md`. The binary and the npm package's
+//! `wcol` both call [`run`].
 //!
-//! ```text
-//! cargo run --release -p wcol -- \
-//!     data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits' [--threads N] [--nodes N] \
-//!     [--table hits] [--memory BYTES] [--share N] [--row-cap N] \
-//!     [--timeout SECONDS] [--types COLUMN=TYPE,...] \
-//!     [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] [--target-file-bytes N]] \
-//!     [--target-row-group-rows N]
-//! cargo run --release -p wcol -- \
-//!     --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
-//!     'SELECT COUNT(*) FROM orders o JOIN customer c ON o.custkey = c.custkey' [...]
-//! ```
-//! `--source NAME=FILE,...` names a table and its files, of one schema, and may be given for
-//! several tables; `<file.parquet>` is the one file of the table `--table` names, whose columns
-//! `--types` types. A query reads either. A table of CSV has one file. A Parquet file may be in S3
-//! (`s3://bucket/key`) or at a URL (`remote`).
-//!
-//! The query is planned for the native host on at most `--nodes` scans (default:
-//! [`Tables::scans`], one a worker up to the host's 128 input streams, and more of files that are
-//! elsewhere) and run on `--threads` workers (default: one a core); `--threads 0` runs the
-//! single-thread executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the memory it may
-//! use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens if its tasks'
-//! floors exceed it, and its reducers grow from the rest or spill. `--share N` says that N such
-//! processes run at once: the default workers and budget are then one's share.
-//!
-//! `--types` reads integer columns as `DATE` (days) or `TIMESTAMP_S` (seconds), as a job's
-//! source `types` do: a file such as ClickBench's stores them without a logical type. It reads a
-//! column of a CSV file as `VARCHAR`, where the rows sampled make it another type. An answer of
-//! more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
-//!
-//! `--timeout` ends the process, with an error, once it has run that many seconds (default: no
-//! limit): a small file can claim billions of rows.
-//!
-//! `--output` writes the answer as Parquet instead of printing it (`wcol::export`): to one file,
-//! or to a folder of files, a name that ends in `/`. Nothing may have the name yet, and nothing
-//! has it until the export is whole. `--row-cap` does not cut it. The options after it are those
-//! of a job's `parquet` output (`docs/transform.md`).
-//!
-//! The answer prints as the JSON a caller gets, and then the time goes to stderr: from opening
-//! the file to the answer written, so it counts reading and parsing the footer, as a process
-//! that starts with nothing cached must. ClickBench's entry (`clickbench/wcol`) runs one
-//! process a try and reports this time. An export's rows, bytes and files follow it, and then the
-//! requests and bytes that files elsewhere took.
+//! The time it tells is from opening the files to the answer written, so it counts reading and
+//! parsing the footer, as a process that starts with nothing cached must. ClickBench's entry
+//! (`clickbench/wcol`) runs one process a try and reports this time.
 
 mod args;
 mod ending;
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::fmt::Display;
+use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -67,7 +29,12 @@ use wcol_host::run_native::{Executor, Order};
 /// Run the query and write its answer to `out`, or as Parquet where `--output` says, then its
 /// time to stderr, on what it `takes` of the machine. `export` is told of an export's folder once
 /// it is there.
-fn answer(args: &Args, takes: &Takes, out: &mut impl Write, export: &Progress) -> WcolResult<()> {
+fn answer(
+    args: &Args,
+    takes: &Takes,
+    out: &mut impl Write,
+    export: &Progress,
+) -> Result<(), Failed> {
     let started = Instant::now();
     let table = |(name, files): (&String, &Vec<PathBuf>)| Table {
         name: name.clone(),
@@ -98,7 +65,7 @@ fn answer(args: &Args, takes: &Takes, out: &mut impl Write, export: &Progress) -
             let ran = query.json(args.row_cap, executor)?;
             writeln!(out, "{}", ran.json)
                 .and_then(|()| out.flush())
-                .map_err(|err| storage_failed("writing the answer", err))?;
+                .map_err(|err| unprinted("writing the answer", err))?;
             let tasks = ran.graphs.iter().map(|graph| graph.kinds.len()).sum();
             (tasks, String::new())
         }
@@ -118,7 +85,10 @@ fn answer(args: &Args, takes: &Takes, out: &mut impl Write, export: &Progress) -
         0 => "one thread".to_string(),
         workers => format!("{workers} workers"),
     };
-    eprintln!("{ms:.1} ms, {tasks} tasks on {on}{wrote}{}", asked());
+    report(format_args!(
+        "{ms:.1} ms, {tasks} tasks on {on}{wrote}{}",
+        asked()
+    ));
     Ok(())
 }
 
@@ -172,24 +142,55 @@ pub fn run(args: impl Iterator<Item = impl Into<OsString>>) -> u8 {
         Some(told) => say(&mut std::io::stdout().lock(), &told),
         None => query(args, &export),
     };
-    match ran {
-        Ok(()) => 0,
-        Err(why) => {
-            unless_ending(&export);
-            eprintln!("{why}");
+    let Err(failed) = ran else {
+        return 0;
+    };
+    unless_ending(&export);
+    match failed {
+        Failed::Why(why) => {
+            report(&why);
             exit_code(why.class())
         }
+        Failed::Unread => exit_code(ErrorClass::Retryable),
     }
 }
 
-/// Print what the command says of itself. A pipe that is closed fails it as it fails an answer,
-/// where `println!` would panic.
-fn say(out: &mut impl Write, told: &str) -> WcolResult<()> {
-    writeln!(out, "{told}").map_err(|err| storage_failed("writing to standard output", err))
+/// Why there is no answer.
+#[derive(Debug, PartialEq, Eq)]
+enum Failed {
+    Why(WcolError),
+    /// Nobody reads standard output any more, as `head` does not past its last line: there is no
+    /// one to say it to.
+    Unread,
+}
+
+impl From<WcolError> for Failed {
+    fn from(why: WcolError) -> Self {
+        Self::Why(why)
+    }
+}
+
+/// Why `what`, which prints, failed.
+fn unprinted(what: &str, err: io::Error) -> Failed {
+    match err.kind() {
+        ErrorKind::BrokenPipe => Failed::Unread,
+        _ => storage_failed(what, err).into(),
+    }
+}
+
+/// Print what the command says of itself.
+fn say(out: &mut impl Write, told: &str) -> Result<(), Failed> {
+    writeln!(out, "{told}").map_err(|err| unprinted("writing to standard output", err))
+}
+
+/// Say `what` on standard error, as everything there is said: where nobody reads that, it is lost,
+/// and `eprintln!` would panic.
+fn report(what: impl Display) {
+    let _ = writeln!(io::stderr(), "{what}");
 }
 
 /// Parse `args` and print the query's answer, or write its export, whose progress is `export`'s.
-fn query(args: Vec<OsString>, export: &Progress) -> WcolResult<()> {
+fn query(args: Vec<OsString>, export: &Progress) -> Result<(), Failed> {
     // Arguments that do not parse are the user's to put right.
     let parsed = parse_args(args.into_iter());
     let args = parsed.map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
@@ -206,17 +207,16 @@ fn query(args: Vec<OsString>, export: &Progress) -> WcolResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-
     use super::args::USAGE;
     use super::*;
 
-    /// A place to print that takes nothing, as a pipe whose reader has gone.
-    struct Closed;
+    /// A place to print that takes nothing, for this reason: a pipe whose reader has gone, or a
+    /// full disk.
+    struct Shut(ErrorKind);
 
-    impl Write for Closed {
+    impl Write for Shut {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+            Err(io::Error::new(self.0, "shut"))
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -237,13 +237,17 @@ mod tests {
         }
     }
 
-    /// `wcol --help | head -0`, which panicked and so exited with 101.
+    fn retryable(why: &'static str) -> Result<(), Failed> {
+        Err(WcolError::new(ErrorClass::Retryable, why).into())
+    }
+
+    /// What failed is said, unless nobody reads: `wcol --help | head -0`.
     #[test]
-    fn help_into_a_closed_pipe_fails_as_an_answer_does() {
-        let why = say(&mut Closed, USAGE).unwrap_err();
-        assert_eq!(why.class(), ErrorClass::Retryable);
-        assert_eq!(exit_code(why.class()), 3);
-        assert_eq!(why.as_str(), "writing to standard output: closed");
+    fn help_that_cannot_be_printed_fails_as_an_answer_does() {
+        let into = |kind| say(&mut Shut(kind), USAGE);
+        assert_eq!(into(ErrorKind::BrokenPipe), Err(Failed::Unread));
+        let why = retryable("writing to standard output: shut");
+        assert_eq!(into(ErrorKind::StorageFull), why);
         let mut printed = Vec::new();
         say(&mut printed, "wcol 1").unwrap();
         assert_eq!(printed, b"wcol 1\n");
@@ -258,8 +262,9 @@ mod tests {
         let args = [rows, "SELECT COUNT(*) FROM hits", "--memory", "268435456"];
         let args = parse_args(args.map(OsString::from).into_iter()).unwrap();
         let takes = takes(&args).unwrap();
-        let why = answer(&args, &takes, &mut Closed, &Progress::default()).unwrap_err();
-        assert_eq!(why.class(), ErrorClass::Retryable);
-        assert_eq!(why.as_str(), "writing the answer: closed");
+        let into = |kind| answer(&args, &takes, &mut Shut(kind), &Progress::default());
+        assert_eq!(into(ErrorKind::BrokenPipe), Err(Failed::Unread));
+        let why = retryable("writing the answer: shut");
+        assert_eq!(into(ErrorKind::StorageFull), why);
     }
 }

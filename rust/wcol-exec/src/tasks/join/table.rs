@@ -265,7 +265,10 @@ impl Keys {
         };
         for row in 0..n {
             for &(column, null_safe) in &columns {
-                let null = column.nulls().get(row).is_some_and(|&present| present == 0);
+                let null = column
+                    .present()
+                    .get(row)
+                    .is_some_and(|&present| present == 0);
                 keys.bytes.push(u8::from(null));
                 keys.present[row] &= null_safe || !null;
                 match column {

@@ -30,7 +30,7 @@ pub(super) fn push_computed(
         return Err(ValuesError::Batch("a computed value's types".into()));
     };
     let (Some(&sum), Some(&count), Some(&present)) =
-        (sums.last(), counts.last(), base.nulls.last())
+        (sums.last(), counts.last(), base.present.last())
     else {
         return Err(ValuesError::Batch("a computed value of no row".into()));
     };
@@ -42,7 +42,7 @@ pub(super) fn push_computed(
             .ok_or(ValuesError::Aggregate(AggError::Overflow))?,
     };
     values.push(value);
-    column.nulls.push(present);
+    column.present.push(present);
     Ok(())
 }
 
@@ -56,7 +56,7 @@ pub(super) fn push_key_plus(
     let (ColData::I64(values), ColData::I64(keys)) = (&mut column.data, &key.data) else {
         return Err(ValuesError::Batch("a computed key's types".into()));
     };
-    let (Some(&value), Some(&present)) = (keys.last(), key.nulls.last()) else {
+    let (Some(&value), Some(&present)) = (keys.last(), key.present.last()) else {
         return Err(ValuesError::Batch("a computed key of no row".into()));
     };
     let sum = match present {
@@ -66,7 +66,7 @@ pub(super) fn push_key_plus(
         ))?,
     };
     values.push(sum);
-    column.nulls.push(present);
+    column.present.push(present);
     Ok(())
 }
 
@@ -120,7 +120,7 @@ pub(super) fn value_kind(
 
 /// The value of the row just pushed onto `column`, `None` where it is NULL or text.
 pub(super) fn last_number(column: &PlainCol) -> Option<Num> {
-    if *column.nulls.last()? == 0 {
+    if *column.present.last()? == 0 {
         return None;
     }
     match &column.data {
@@ -145,7 +145,7 @@ pub(super) fn push_number(column: &mut PlainCol, value: Option<Num>) -> Result<(
         (ColData::F64(values), Num::Int(value)) => values.push(value as f64),
         _ => return Err(ValuesError::Batch("a computed value's types".into())),
     }
-    column.nulls.push(1);
+    column.present.push(1);
     Ok(())
 }
 
@@ -154,7 +154,7 @@ pub(super) fn push_constant(column: &mut PlainCol, value: i64) -> Result<(), Val
         return Err(ValuesError::Batch("a constant key's type".into()));
     };
     values.push(value);
-    column.nulls.push(1);
+    column.present.push(1);
     Ok(())
 }
 
@@ -175,11 +175,11 @@ pub(super) fn push_part(column: &mut PlainCol, part: Part<'_>) -> Result<(), Val
         }
         (Part::Int(value), ColData::I64(values)) => {
             values.push(value);
-            column.nulls.push(1);
+            column.present.push(1);
         }
         (Part::Float(value), ColData::F64(values)) => {
             values.push(value);
-            column.nulls.push(1);
+            column.present.push(1);
         }
         _ => {
             return Err(ValuesError::Batch(
@@ -214,14 +214,14 @@ pub(super) fn push_state(
                 .round() as i64,
                 (_, count) => count as i64,
             });
-            column.nulls.push(1);
+            column.present.push(1);
         }
         ColData::Wide(values) => {
             values.push(match state {
                 State::Int { count: 1.., value } => value,
                 _ => 0,
             });
-            column.nulls.push(present);
+            column.present.push(present);
         }
         ColData::F64(values) => {
             values.push(match (state, kind) {
@@ -233,7 +233,7 @@ pub(super) fn push_state(
                 (State::Int { value, .. }, _) => value as f64,
                 (State::Count(_), _) => 0.0,
             });
-            column.nulls.push(present);
+            column.present.push(present);
         }
         ColData::Bytes { .. } => {
             let value = match g {

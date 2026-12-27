@@ -13,10 +13,10 @@ fn batch(ids: &[i64], first: &[Option<i64>], second: &[Option<i64>]) -> OwnedWco
             .unzip()
     };
     let mut columns = vec![OwnedColumn::i64(0, ids.to_vec(), vec![1; ids.len()])];
-    let (values, nulls) = split(first);
-    columns.push(OwnedColumn::i64(1, values, nulls));
-    let (values, nulls) = split(second);
-    columns.push(OwnedColumn::i64(2, values, nulls));
+    let (values, present) = split(first);
+    columns.push(OwnedColumn::i64(1, values, present));
+    let (values, present) = split(second);
+    columns.push(OwnedColumn::i64(2, values, present));
     OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
@@ -236,10 +236,10 @@ fn a_top_k_orders_strings_as_the_sort_does_across_batches() {
             bytes.extend_from_slice(key.unwrap_or("").as_bytes());
             offsets.push(bytes.len() as u32);
         }
-        let nulls = keys.iter().map(|key| u8::from(key.is_some())).collect();
+        let present = keys.iter().map(|key| u8::from(key.is_some())).collect();
         OwnedWcolBatch::of_columns(vec![
             OwnedColumn::i64(0, ids.to_vec(), vec![1; ids.len()]),
-            OwnedColumn::utf8(1, offsets, bytes, nulls),
+            OwnedColumn::utf8(1, offsets, bytes, present),
         ])
         .unwrap()
     };

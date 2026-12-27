@@ -200,24 +200,24 @@ impl CsvScan {
         let buffer = &window.landed()?.buf;
         views.reserve_exact(self.columns.len());
         for (k, column) in self.columns.iter().enumerate() {
-            let (column, nulls) = (column.id, &batch.present[k][..rows]);
+            let (column, present) = (column.id, &batch.present[k][..rows]);
             views.push(match &batch.values[k] {
                 Values::Ints(ints) => WcolColumn::I64 {
                     column,
                     values: ints.view().slice(0..rows),
-                    nulls,
+                    present,
                 },
                 Values::Floats(floats) => WcolColumn::F64 {
                     column,
                     values: floats.view().slice(0..rows),
-                    nulls,
+                    present,
                 },
                 Values::Text => WcolColumn::Utf8 {
                     column,
                     offsets: &batch.spans.starts[k][..rows],
                     lengths: Some(&batch.spans.lengths[k][..rows]),
                     bytes: &buffer[batch.base..],
-                    nulls,
+                    present,
                 },
             });
         }

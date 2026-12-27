@@ -205,12 +205,12 @@ fn no_rows_are_one_row_without_group_by_and_none_with_it() {
 /// A batch of `rows`: REGION 0..3 and USER `users(row)`, the rest NULL.
 fn batch(rows: usize, users: impl Fn(usize) -> Option<i64> + Clone) -> OwnedWcolBatch {
     let mut columns = Vec::new();
-    let nulls = vec![0; rows];
+    let present = vec![0; rows];
     columns.push(OwnedColumn::utf8(
         URL,
         vec![0; rows + 1],
         Vec::new(),
-        nulls.clone(),
+        present.clone(),
     ));
     columns.push(OwnedColumn::i64(
         REGION,
@@ -223,7 +223,7 @@ fn batch(rows: usize, users: impl Fn(usize) -> Option<i64> + Clone) -> OwnedWcol
         user.clone().map(|u| u.unwrap_or(0)).collect(),
         user.map(|u| u8::from(u.is_some())).collect(),
     ));
-    columns.push(OwnedColumn::f64(PRICE, vec![0.0; rows], nulls));
+    columns.push(OwnedColumn::f64(PRICE, vec![0.0; rows], present));
     OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
@@ -385,30 +385,30 @@ fn cell(column: &WcolColumn<'_>, r: usize) -> String {
         WcolColumn::I64 {
             column,
             values,
-            nulls,
+            present,
         } => (
             column,
             "i64",
-            (nulls[r] != 0).then(|| values.get(r).to_string()),
+            (present[r] != 0).then(|| values.get(r).to_string()),
         ),
         WcolColumn::F64 {
             column,
             values,
-            nulls,
+            present,
         } => (
             column,
             "f64",
-            (nulls[r] != 0).then(|| values.get(r).to_string()),
+            (present[r] != 0).then(|| values.get(r).to_string()),
         ),
         WcolColumn::Utf8 {
             column,
             offsets,
             lengths,
             bytes,
-            nulls,
+            present,
         } => {
             let text = utf8_span(offsets, lengths, bytes, r);
-            let value = (nulls[r] != 0).then(|| String::from_utf8_lossy(text).into_owned());
+            let value = (present[r] != 0).then(|| String::from_utf8_lossy(text).into_owned());
             (column, "text", value)
         }
         WcolColumn::DictId { .. } => panic!("final values have no dictionaries"),
@@ -973,15 +973,15 @@ fn rows_in_order(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
                 WcolColumn::I64 {
                     column,
                     values,
-                    nulls,
-                } => (column, values, nulls),
+                    present,
+                } => (column, values, present),
                 _ => panic!("an integer column"),
             })
             .collect();
         columns.sort_by_key(|&(id, _, _)| id);
         for r in 0..batch.row_count() {
-            let cell = |&(_, values, nulls): &(u32, IntValues, &[u8])| {
-                (nulls.get(r) != Some(&0)).then(|| values.get(r))
+            let cell = |&(_, values, present): &(u32, IntValues, &[u8])| {
+                (present.get(r) != Some(&0)).then(|| values.get(r))
             };
             rows.push(columns.iter().map(cell).collect());
         }

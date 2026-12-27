@@ -137,7 +137,7 @@ fn add_rows(
     // Rows are sorted by path, so most are of the file before's.
     let mut last: (&[u8], &[(&[u8], usize)]) = (&[], &[]);
     for row in 0..batch.rows {
-        if positions.nulls()[row] == 0 || files.nulls()[row] == 0 {
+        if positions.present()[row] == 0 || files.present()[row] == 0 {
             return Err(malformed("has a row without its path or position"));
         }
         let position = match positions {

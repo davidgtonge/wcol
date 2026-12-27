@@ -32,13 +32,13 @@ impl TextCompare {
     }
 
     /// Compute column `id` for `batch`'s rows that `selected` keeps (all without), and their
-    /// presence into `nulls`: NULL where either text is, or the row is not selected.
+    /// presence into `present`: NULL where either text is, or the row is not selected.
     pub(crate) fn compute(
         &mut self,
         id: u32,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
-        nulls: &mut [u8],
+        present: &mut [u8],
     ) -> WcolResult<()> {
         let rows = batch.row_count;
         let left = read_column(batch, self.left)?;
@@ -47,42 +47,42 @@ impl TextCompare {
             return Err(format!("computed column {id} needs two texts").into());
         }
         mark_selected(&mut self.kept, selected, rows);
-        let (kept, out, nulls) = (&self.kept, &mut self.values[..rows], &mut nulls[..rows]);
-        nulls.fill(0);
+        let (kept, out, present) = (&self.kept, &mut self.values[..rows], &mut present[..rows]);
+        present.fill(0);
         // Equality alone reads no text of another length.
         match self.op {
-            CmpOp::Eq => each_pair(left, right, kept, out, nulls, |a, b| a == b),
-            CmpOp::NotEq => each_pair(left, right, kept, out, nulls, |a, b| a != b),
-            op => each_pair(left, right, kept, out, nulls, |a, b| op.holds(a.cmp(b))),
+            CmpOp::Eq => each_pair(left, right, kept, out, present, |a, b| a == b),
+            CmpOp::NotEq => each_pair(left, right, kept, out, present, |a, b| a != b),
+            op => each_pair(left, right, kept, out, present, |a, b| op.holds(a.cmp(b))),
         }
         Ok(())
     }
 
-    /// The last batch's `rows` rows, as column `id` whose presence is `nulls`.
-    pub(crate) fn view<'a>(&'a self, id: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
+    /// The last batch's `rows` rows, as column `id` whose presence is `present`.
+    pub(crate) fn view<'a>(&'a self, id: u32, rows: usize, present: &'a [u8]) -> WcolColumn<'a> {
         WcolColumn::I64 {
             column: id,
             values: IntValues::I64(&self.values[..rows]),
-            nulls,
+            present,
         }
     }
 }
 
 /// Whether `f` holds of `left`'s and `right`'s texts on each row `mask` marks where neither is
-/// NULL, into `out`, and that it is present into `nulls`.
+/// NULL, into `out`, and that it is present into `present`.
 fn each_pair(
     left: WcolColumn<'_>,
     right: WcolColumn<'_>,
     mask: &[u32],
     out: &mut [i64],
-    nulls: &mut [u8],
+    present: &mut [u8],
     f: impl Fn(&[u8], &[u8]) -> bool,
 ) {
-    let (left_present, right_present) = (left.nulls(), right.nulls());
+    let (left_present, right_present) = (left.present(), right.present());
     for_each_set(mask, |row| {
         if left_present[row] & right_present[row] != 0 {
             out[row] = i64::from(f(left.text(row), right.text(row)));
-            nulls[row] = 1;
+            present[row] = 1;
         }
     });
 }

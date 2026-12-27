@@ -56,14 +56,14 @@ fn rows_are_in_key_order_however_the_groups_were_split_across_frames() {
         offsets,
         lengths,
         bytes,
-        nulls,
+        present,
         ..
     } = &view.columns[0]
     else {
         panic!("URL is text");
     };
     let urls: Vec<Option<&[u8]>> = (0..view.row_count)
-        .map(|row| (nulls[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row)))
+        .map(|row| (present[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row)))
         .collect();
     assert!(urls[0].is_none());
     assert!(urls.windows(2).all(|pair| pair[0] <= pair[1]));
@@ -242,7 +242,7 @@ fn groups(schema: &Schema, rows: usize, text: usize) -> (Vec<u32>, Vec<u8>, Vec<
 
 /// What a column of final values holds: its vectors' capacities.
 fn capacity_bytes(column: &PlainCol) -> usize {
-    column.nulls.capacity()
+    column.present.capacity()
         + match &column.data {
             ColData::I64(values) => values.capacity() * size_of::<i64>(),
             ColData::F64(values) => values.capacity() * size_of::<f64>(),
@@ -258,14 +258,18 @@ fn batch_bytes(batch: &OwnedWcolBatch) -> usize {
     let mut storage = Vec::new();
     let view = batch.view_with(&mut storage);
     let bytes = |column: &WcolColumn| match column {
-        WcolColumn::I64 { values, nulls, .. } => values.len() * size_of::<i64>() + nulls.len(),
-        WcolColumn::F64 { values, nulls, .. } => values.len() * size_of::<f64>() + nulls.len(),
+        WcolColumn::I64 {
+            values, present, ..
+        } => values.len() * size_of::<i64>() + present.len(),
+        WcolColumn::F64 {
+            values, present, ..
+        } => values.len() * size_of::<f64>() + present.len(),
         WcolColumn::Utf8 {
             offsets,
             bytes,
-            nulls,
+            present,
             ..
-        } => size_of_val(*offsets) + bytes.len() + nulls.len(),
+        } => size_of_val(*offsets) + bytes.len() + present.len(),
         _ => panic!("final values write no dictionaries"),
     };
     view.columns.iter().map(bytes).sum()
@@ -310,7 +314,7 @@ fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
     let mut storage = Vec::new();
     let view = batch.view_with(&mut storage);
     let cell = |column: &WcolColumn, row: usize| match column {
-        WcolColumn::I64 { nulls, .. } | WcolColumn::Utf8 { nulls, .. } if nulls[row] == 0 => {
+        WcolColumn::I64 { present, .. } | WcolColumn::Utf8 { present, .. } if present[row] == 0 => {
             "NULL".to_string()
         }
         WcolColumn::I64 { values, .. } => values.get(row).to_string(),
@@ -365,12 +369,15 @@ fn a_computed_key_adds_an_integer_to_its_key() {
         let batch = values.take()?;
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
-        let WcolColumn::I64 { values, nulls, .. } = view.columns[2] else {
+        let WcolColumn::I64 {
+            values, present, ..
+        } = view.columns[2]
+        else {
             panic!("a computed key is an integer");
         };
         Ok::<_, ValuesError>(
             (0..view.row_count)
-                .map(|row| (nulls[row] != 0).then(|| values.get(row)))
+                .map(|row| (present[row] != 0).then(|| values.get(row)))
                 .collect::<Vec<_>>(),
         )
     };
@@ -391,7 +398,7 @@ fn a_computed_value_past_i128_overflows() {
     let column = |data| PlainCol {
         id: 0,
         data,
-        nulls: vec![1],
+        present: vec![1],
     };
     let states = [
         column(ColData::Wide(vec![i128::MAX - 1])),
@@ -404,7 +411,7 @@ fn a_computed_value_past_i128_overflows() {
             factor,
         };
         let mut out = PlainCol {
-            nulls: Vec::new(),
+            present: Vec::new(),
             ..column(ColData::Wide(Vec::new()))
         };
         push_computed(&mut out, computed, &states).map(|()| out.data)
@@ -470,10 +477,10 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
         let mut storage = Vec::new();
         let view = batch.view_with(&mut storage);
         let cell = |column: &WcolColumn, row: usize| match column {
-            WcolColumn::I64 { nulls, .. }
-            | WcolColumn::F64 { nulls, .. }
-            | WcolColumn::Utf8 { nulls, .. }
-                if nulls[row] == 0 =>
+            WcolColumn::I64 { present, .. }
+            | WcolColumn::F64 { present, .. }
+            | WcolColumn::Utf8 { present, .. }
+                if present[row] == 0 =>
             {
                 "NULL".to_string()
             }

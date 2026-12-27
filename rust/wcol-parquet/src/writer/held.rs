@@ -70,16 +70,16 @@ impl Held {
     ) -> WcolResult<()> {
         let at = self.rows;
         self.rows += rows.len();
-        let nulls = column.nulls();
+        let present = column.present();
         if schema.optional {
             self.present.resize(self.rows.div_ceil(8), 0);
             for (at, row) in (at..).zip(rows) {
-                self.present[at / 8] |= u8::from(has_value(nulls, row)) << (at % 8);
+                self.present[at / 8] |= u8::from(has_value(present, row)) << (at % 8);
             }
-        } else if rows.into_iter().any(|row| !has_value(nulls, row)) {
+        } else if rows.into_iter().any(|row| !has_value(present, row)) {
             return Err(schema.null_in_required());
         }
-        let rows = rows.filter(|&row| has_value(nulls, row));
+        let rows = rows.filter(|&row| has_value(present, row));
         match (&mut self.values, column) {
             (HeldValues::Plain(values), WcolColumn::I64 { values: from, .. }) => {
                 values.extend(schema, rows.map(|row| Entry::Int(from.get(row))))

@@ -448,7 +448,7 @@ impl FinalValues {
         let columns = self.columns.iter().zip(&self.kinds);
         for ((column, &(_, null_integer)), seen) in columns.zip(&mut self.seen) {
             if null_integer && !seen.present {
-                seen.present = column.nulls[rows.clone()].iter().any(|&v| v != 0);
+                seen.present = column.present[rows.clone()].iter().any(|&v| v != 0);
             }
             if let ColData::Wide(values) = &column.data {
                 let past = values[rows.clone()]
@@ -471,7 +471,7 @@ fn by<'a>(
 
 /// Drop the rows of `column` past its first `rows`.
 fn truncate(column: &mut PlainCol, rows: usize) {
-    column.nulls.truncate(rows);
+    column.present.truncate(rows);
     match &mut column.data {
         ColData::I64(values) => values.truncate(rows),
         ColData::F64(values) => values.truncate(rows),
@@ -491,7 +491,7 @@ fn retain(column: &mut PlainCol, kept: &[usize]) {
         }
         values.truncate(kept.len());
     }
-    retain_values(&mut column.nulls, kept);
+    retain_values(&mut column.present, kept);
     match &mut column.data {
         ColData::I64(values) => retain_values(values, kept),
         ColData::F64(values) => retain_values(values, kept),
@@ -623,7 +623,7 @@ fn vector_bytes(column: &PlainCol) -> usize {
     fn most<T>(values: &Vec<T>) -> usize {
         values.capacity().max(2 * values.len()) * size_of::<T>()
     }
-    most(&column.nulls)
+    most(&column.present)
         + match &column.data {
             ColData::I64(values) => most(values),
             ColData::F64(values) => most(values),

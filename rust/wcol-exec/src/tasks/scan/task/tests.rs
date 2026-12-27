@@ -497,7 +497,7 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
     let columns = [0, 1, 2].map(|column| WcolColumn::I64 {
         column,
         values: IntValues::I64(&values),
-        nulls: &present,
+        present: &present,
     });
     let batch = WcolBatch {
         row_count: values.len(),
@@ -527,7 +527,7 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
     let columns = [0, 1, 2].map(|column| WcolColumn::I64 {
         column,
         values: IntValues::I64(&values),
-        nulls: &present,
+        present: &present,
     });
     let batch = WcolBatch {
         row_count: values.len(),
@@ -590,12 +590,12 @@ fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
             offsets: &starts,
             lengths: Some(&lengths),
             bytes: page,
-            nulls: &present,
+            present: &present,
         },
         WcolColumn::I64 {
             column: 2,
             values: IntValues::I64(&numbers),
-            nulls: &present,
+            present: &present,
         },
     ];
     let batch = WcolBatch {
@@ -743,12 +743,12 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(&g),
-            nulls: &present,
+            present: &present,
         },
         WcolColumn::I64 {
             column: 1,
             values: IntValues::I64(&v),
-            nulls: &present,
+            present: &present,
         },
     ];
     let batch = WcolBatch {
@@ -861,14 +861,14 @@ fn a_text_min_too_long_to_hold_is_refused() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(&g),
-            nulls: &present,
+            present: &present,
         },
         WcolColumn::Utf8 {
             column: 1,
             offsets: &offsets,
             lengths: None,
             bytes: &long,
-            nulls: &present,
+            present: &present,
         },
     ];
     let batch = WcolBatch {

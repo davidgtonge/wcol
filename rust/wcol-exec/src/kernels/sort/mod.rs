@@ -355,51 +355,66 @@ fn push_rows(
 ) -> WcolResult<()> {
     const CHANGED: &str = "sort column changed type";
     match (&mut col.data, src) {
-        (ColData::I64(to), WcolColumn::I64 { values, nulls, .. }) => {
+        (
+            ColData::I64(to),
+            WcolColumn::I64 {
+                values, present, ..
+            },
+        ) => {
             for row in rows {
                 to.push(values.get(row));
-                col.nulls.push(nulls[row]);
+                col.present.push(present[row]);
             }
         }
-        (ColData::F64(to), WcolColumn::F64 { values, nulls, .. }) => {
+        (
+            ColData::F64(to),
+            WcolColumn::F64 {
+                values, present, ..
+            },
+        ) => {
             for row in rows {
                 to.push(values.get(row));
-                col.nulls.push(nulls[row]);
+                col.present.push(present[row]);
             }
         }
-        (ColData::Wide(to), WcolColumn::I64 { values, nulls, .. }) => {
+        (
+            ColData::Wide(to),
+            WcolColumn::I64 {
+                values, present, ..
+            },
+        ) => {
             for row in rows {
                 to.push(i128::from(values.get(row)));
-                col.nulls.push(nulls[row]);
+                col.present.push(present[row]);
             }
         }
-        (ColData::Wide(to), WcolColumn::Utf8 { nulls, .. }) => {
+        (ColData::Wide(to), WcolColumn::Utf8 { present, .. }) => {
             for row in rows {
-                let value = match nulls[row] {
+                let value = match present[row] {
                     0 => 0,
                     _ => canonical_integer(src.text(row)).ok_or(CHANGED)?,
                 };
                 to.push(value);
-                col.nulls.push(nulls[row]);
+                col.present.push(present[row]);
             }
         }
-        (ColData::Bytes { .. }, WcolColumn::Utf8 { nulls, .. }) => {
+        (ColData::Bytes { .. }, WcolColumn::Utf8 { present, .. }) => {
             for row in rows {
-                push_bytes(col, src.text(row), nulls[row])?;
+                push_bytes(col, src.text(row), present[row])?;
             }
         }
         (
             _,
             WcolColumn::DictId {
                 ids,
-                nulls,
+                present,
                 dictionary,
                 ..
             },
         ) => {
             let entries = dictionary.as_entries();
             for row in rows {
-                if nulls[row] == 0 {
+                if present[row] == 0 {
                     push_resolved_null(col);
                     continue;
                 }
@@ -407,11 +422,11 @@ fn push_rows(
                 match (&mut col.data, entry.ok_or("dictionary index out of range")?) {
                     (ColData::I64(to), Entry::Int(value)) => {
                         to.push(value);
-                        col.nulls.push(1);
+                        col.present.push(1);
                     }
                     (ColData::F64(to), Entry::Float(value)) => {
                         to.push(value);
-                        col.nulls.push(1);
+                        col.present.push(1);
                     }
                     (_, Entry::Bytes(bytes)) => push_bytes(col, bytes, 1)?,
                     _ => return Err(CHANGED.into()),

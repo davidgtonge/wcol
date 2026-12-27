@@ -100,13 +100,13 @@ impl Test {
             Kernel::Float(pred, tested) => retain_float(pred, tested, batch, column, mask),
             Kernel::Text(pred, tested) => retain_text(pred, tested, batch, column, mask),
             Kernel::Null => {
-                let nulls = column_of(batch, column)?.nulls();
-                mask::retain(mask, |row| nulls[row] == 0);
+                let present = column_of(batch, column)?.present();
+                mask::retain(mask, |row| present[row] == 0);
                 Ok(())
             }
             Kernel::NotNull => {
-                let nulls = column_of(batch, column)?.nulls();
-                mask::retain(mask, |row| nulls[row] != 0);
+                let present = column_of(batch, column)?.present();
+                mask::retain(mask, |row| present[row] != 0);
                 Ok(())
             }
         }
@@ -147,13 +147,13 @@ fn column_of<'a>(batch: &WcolBatch<'a>, column: u32) -> Result<WcolColumn<'a>, &
 /// that has not is a broken invariant, as a bare message is classed.
 const OTHER_TYPE: &str = "a filter's column is not of the type the catalog gives it";
 
-/// Clear the rows of `mask` whose value of `values` fails `pred`, or that `nulls` says are NULL.
+/// Clear the rows of `mask` whose value of `values` fails `pred`, or that `present` says are NULL.
 /// Generic over the width, so each width's loop is its own. A range or a `<>` is tested 32 rows
 /// at a time unless few are left, as an integer's is.
 fn retain_floats<T: Copy + Into<f64>>(
     mask: &mut [u32],
     values: &[T],
-    nulls: &[u8],
+    present: &[u8],
     pred: &FloatPred,
 ) {
     let range = match *pred {
@@ -164,9 +164,11 @@ fn retain_floats<T: Copy + Into<f64>>(
     match range {
         Some((lo, hi, nan, within)) if !few_left(mask, values.len()) => {
             let test = |v: T| in_span(lo, hi, nan, v.into());
-            mask::retain_each(mask, 0, values, nulls, within, test);
+            mask::retain_each(mask, 0, values, present, within, test);
         }
-        _ => mask::retain(mask, |row| nulls[row] != 0 && pred.test(values[row].into())),
+        _ => mask::retain(mask, |row| {
+            present[row] != 0 && pred.test(values[row].into())
+        }),
     }
 }
 
@@ -179,18 +181,20 @@ fn few_left(mask: &[u32], rows: usize) -> bool {
     count(mask) < rows as u64 / 4
 }
 
-/// Clear the rows of `mask` whose dictionary entry `accepted` does not hold, or that `nulls`
+/// Clear the rows of `mask` whose dictionary entry `accepted` does not hold, or that `present`
 /// says are NULL: a NULL row's id may be any the scanner left.
-fn retain_ids(mask: &mut [u32], ids: &[u32], nulls: &[u8], accepted: &[bool]) {
+fn retain_ids(mask: &mut [u32], ids: &[u32], present: &[u8], accepted: &[bool]) {
     if few_left(mask, ids.len()) {
-        return mask::retain(mask, |row| nulls[row] != 0 && accepted[ids[row] as usize]);
+        return mask::retain(mask, |row| present[row] != 0 && accepted[ids[row] as usize]);
     }
     // `accepts` drops a row whose id is past the entries, and only a NULL's may be.
     debug_assert!(
-        (ids.iter().zip(nulls)).all(|(&id, &n)| n == 0 || (id as usize) < accepted.len()),
+        (ids.iter().zip(present)).all(|(&id, &n)| n == 0 || (id as usize) < accepted.len()),
         "a row that is not NULL has an id past its dictionary's entries"
     );
-    mask::retain_each(mask, 0, ids, nulls, true, |id| mask::accepts(accepted, id));
+    mask::retain_each(mask, 0, ids, present, true, |id| {
+        mask::accepts(accepted, id)
+    });
 }
 
 /// Not inlined, nor is [`retain_float`]: their loops over the rows are to have the registers to
@@ -204,13 +208,15 @@ fn retain_int(
     mask: &mut [u32],
 ) -> WcolResult<()> {
     match column_of(batch, column)? {
-        WcolColumn::I64 { values, nulls, .. } => match few_left(mask, values.len()) {
-            true => retain_few_ints(mask, values, nulls, pred),
-            false => retain_ints(mask, 0, values, nulls, pred),
+        WcolColumn::I64 {
+            values, present, ..
+        } => match few_left(mask, values.len()) {
+            true => retain_few_ints(mask, values, present, pred),
+            false => retain_ints(mask, 0, values, present, pred),
         },
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } => {
@@ -220,7 +226,7 @@ fn retain_int(
             }
             let passes = (0..entries.len()).map(|id| entries.int(id).is_some_and(|v| pred.test(v)));
             let accepted = tested.of(batch.dictionary_id(column, dictionary), passes);
-            retain_ids(mask, ids, nulls, accepted);
+            retain_ids(mask, ids, present, accepted);
         }
         WcolColumn::F64 { .. } | WcolColumn::Utf8 { .. } => return Err(OTHER_TYPE.into()),
     }
@@ -236,13 +242,15 @@ fn retain_float(
     mask: &mut [u32],
 ) -> WcolResult<()> {
     match column_of(batch, column)? {
-        WcolColumn::F64 { values, nulls, .. } => match values {
-            FloatValues::F64(v) => retain_floats(mask, v, nulls, pred),
-            FloatValues::F32(v) => retain_floats(mask, v, nulls, pred),
+        WcolColumn::F64 {
+            values, present, ..
+        } => match values {
+            FloatValues::F64(v) => retain_floats(mask, v, present, pred),
+            FloatValues::F32(v) => retain_floats(mask, v, present, pred),
         },
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } => {
@@ -253,7 +261,7 @@ fn retain_float(
             let passes =
                 (0..entries.len()).map(|id| entries.float(id).is_some_and(|v| pred.test(v)));
             let accepted = tested.of(batch.dictionary_id(column, dictionary), passes);
-            retain_ids(mask, ids, nulls, accepted);
+            retain_ids(mask, ids, present, accepted);
         }
         WcolColumn::I64 { .. } | WcolColumn::Utf8 { .. } => return Err(OTHER_TYPE.into()),
     }
@@ -271,12 +279,12 @@ fn retain_text(
         offsets,
         lengths,
         bytes,
-        nulls,
+        present,
         ..
     } = column_of(batch, column)?
     {
         retain_slices(pred, mask, |row| {
-            (nulls[row] != 0).then(|| utf8_span(offsets, lengths, bytes, row))
+            (present[row] != 0).then(|| utf8_span(offsets, lengths, bytes, row))
         });
         return Ok(());
     }
@@ -298,18 +306,18 @@ pub fn retain_text_by(
         offsets,
         lengths,
         bytes,
-        nulls,
+        present,
         ..
     } = col
     {
         mask::retain(mask, |row| {
-            nulls[row] != 0 && test(utf8_span(offsets, lengths, bytes, row))
+            present[row] != 0 && test(utf8_span(offsets, lengths, bytes, row))
         });
         return Ok(());
     }
     let WcolColumn::DictId {
         ids,
-        nulls,
+        present,
         dictionary,
         ..
     } = col
@@ -323,7 +331,7 @@ pub fn retain_text_by(
     let untested = std::iter::repeat_n(None, entries.len());
     let tested = tested.of(batch.dictionary_id(column, dictionary), untested);
     mask::retain(mask, |row| {
-        if nulls[row] == 0 {
+        if present[row] == 0 {
             return false;
         }
         let id = ids[row] as usize;

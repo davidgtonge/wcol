@@ -124,14 +124,14 @@ impl Case {
     }
 
     /// Compute column `column` for `batch`'s rows that `selected` keeps (all without), and
-    /// their presence into `nulls`: a row no branch takes and no `ELSE` gives is NULL, and so
+    /// their presence into `present`: a row no branch takes and no `ELSE` gives is NULL, and so
     /// is one not selected. `batch` lends the columns before it.
     pub fn compute(
         &mut self,
         column: u32,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
-        nulls: &mut [u8],
+        present: &mut [u8],
     ) -> WcolResult<()> {
         let rows = batch.row_count;
         let Self {
@@ -144,17 +144,17 @@ impl Case {
         for When { filter, took } in whens.iter_mut() {
             filter.take(batch, rest, took)?;
         }
-        let nulls = &mut nulls[..rows];
-        nulls.fill(0);
+        let present = &mut present[..rows];
+        present.fill(0);
         let taken = |at: usize| whens.get(at).map_or(&rest[..], |when| &when.took);
         let value = |at: usize| read_column(batch, values[at]);
         let needs = |what: &str| format!("CASE column {column} needs {what}");
         match out {
             Rows::Int(out) => {
                 for at in 0..values.len() {
-                    each_int(value(at)?, taken(at), |row, int, present| {
+                    each_int(value(at)?, taken(at), |row, int, valued| {
                         out[row] = int;
-                        nulls[row] = present;
+                        present[row] = valued;
                     })
                     .map_err(needs)?;
                 }
@@ -162,30 +162,30 @@ impl Case {
             }
             Rows::Float(out) => {
                 for at in 0..values.len() {
-                    each_float(value(at)?, taken(at), |row, float, present| {
+                    each_float(value(at)?, taken(at), |row, float, valued| {
                         out[row] = float;
-                        nulls[row] = present;
+                        present[row] = valued;
                     })
                     .map_err(needs)?;
                 }
                 Ok(())
             }
-            Rows::Text(text) => text.compute(column, batch, values.len(), value, taken, nulls),
+            Rows::Text(text) => text.compute(column, batch, values.len(), value, taken, present),
         }
     }
 
-    /// Column `column`'s last batch of `rows` rows, whose presence is `nulls`.
-    pub fn view<'a>(&'a self, column: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
+    /// Column `column`'s last batch of `rows` rows, whose presence is `present`.
+    pub fn view<'a>(&'a self, column: u32, rows: usize, present: &'a [u8]) -> WcolColumn<'a> {
         match &self.rows {
             Rows::Int(values) => WcolColumn::I64 {
                 column,
                 values: IntValues::I64(&values[..rows]),
-                nulls,
+                present,
             },
             Rows::Float(values) => WcolColumn::F64 {
                 column,
                 values: FloatValues::F64(&values[..rows]),
-                nulls,
+                present,
             },
             Rows::Text(text) => match &text.held {
                 Held::Plain => WcolColumn::Utf8 {
@@ -193,12 +193,12 @@ impl Case {
                     offsets: &text.offsets[..rows + 1],
                     lengths: None,
                     bytes: &text.bytes,
-                    nulls,
+                    present,
                 },
                 Held::Joined(dictionary) => WcolColumn::DictId {
                     column,
                     ids: &text.ids[..rows],
-                    nulls,
+                    present,
                     dictionary: DictRef::Shared(dictionary),
                 },
             },
@@ -216,7 +216,7 @@ impl Text {
         count: usize,
         value: impl Fn(usize) -> WcolResult<WcolColumn<'a>>,
         taken: impl Fn(usize) -> &'a [u32],
-        nulls: &mut [u8],
+        present: &mut [u8],
     ) -> WcolResult<()> {
         let needs = |what: &str| format!("CASE column {column} needs {what}");
         let dictionary = |at: usize| match value(at) {
@@ -230,13 +230,13 @@ impl Text {
         };
         if (0..count).all(|at| dictionary(at).is_some()) {
             self.join(count, dictionary)?;
-            let rows = nulls.len();
+            let rows = present.len();
             let ids = &mut self.ids[..rows];
             ids.fill(0);
             for at in 0..count {
                 let WcolColumn::DictId {
                     ids: from,
-                    nulls: present,
+                    present: valued,
                     ..
                 } = value(at)?
                 else {
@@ -246,20 +246,20 @@ impl Text {
                 for_each_set(taken(at), |row| {
                     // A NULL row's id may be any the scanner left.
                     ids[row] = base.wrapping_add(from[row]);
-                    nulls[row] = present[row];
+                    present[row] = valued[row];
                 });
             }
             return Ok(());
         }
         self.held = Held::Plain;
-        let rows = nulls.len();
+        let rows = present.len();
         let offsets = &mut self.offsets[..rows + 1];
         offsets.fill(0);
         for at in 0..count {
             // A row's length, its end once summed, fits the u32 of a batch's offsets.
-            each_text(value(at)?, taken(at), |row, text, present| {
+            each_text(value(at)?, taken(at), |row, text, valued| {
                 offsets[row + 1] = text.len() as u32;
-                nulls[row] = present;
+                present[row] = valued;
             })
             .map_err(needs)?;
         }
@@ -358,17 +358,17 @@ pub(super) fn each_int(
     match column {
         WcolColumn::I64 {
             values: IntValues::I64(values),
-            nulls,
+            present,
             ..
-        } => for_each_set(mask, |row| put(row, values[row], nulls[row])),
+        } => for_each_set(mask, |row| put(row, values[row], present[row])),
         WcolColumn::I64 {
             values: IntValues::I32(values),
-            nulls,
+            present,
             ..
-        } => for_each_set(mask, |row| put(row, i64::from(values[row]), nulls[row])),
+        } => for_each_set(mask, |row| put(row, i64::from(values[row]), present[row])),
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } => {
@@ -379,8 +379,8 @@ pub(super) fn each_int(
             let mut missing = false;
             for_each_set(mask, |row| {
                 let int = entries.int(ids[row] as usize);
-                missing |= int.is_none() && nulls[row] != 0;
-                put(row, int.unwrap_or(0), nulls[row]);
+                missing |= int.is_none() && present[row] != 0;
+                put(row, int.unwrap_or(0), present[row]);
             });
             if missing {
                 return Err("its dictionary's entries");
@@ -406,17 +406,17 @@ pub(super) fn each_float(
     match column {
         WcolColumn::F64 {
             values: FloatValues::F64(values),
-            nulls,
+            present,
             ..
-        } => for_each_set(mask, |row| put(row, values[row], nulls[row])),
+        } => for_each_set(mask, |row| put(row, values[row], present[row])),
         WcolColumn::F64 {
             values: FloatValues::F32(values),
-            nulls,
+            present,
             ..
-        } => for_each_set(mask, |row| put(row, f64::from(values[row]), nulls[row])),
+        } => for_each_set(mask, |row| put(row, f64::from(values[row]), present[row])),
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } => {
@@ -427,8 +427,8 @@ pub(super) fn each_float(
             let mut missing = false;
             for_each_set(mask, |row| {
                 let float = entries.float(ids[row] as usize);
-                missing |= float.is_none() && nulls[row] != 0;
-                put(row, float.unwrap_or(0.0), nulls[row]);
+                missing |= float.is_none() && present[row] != 0;
+                put(row, float.unwrap_or(0.0), present[row]);
             });
             if missing {
                 return Err("its dictionary's entries");
@@ -451,15 +451,15 @@ pub(super) fn each_text(
             offsets,
             lengths,
             bytes,
-            nulls,
+            present,
             ..
-        } => for_each_set(mask, |row| match nulls[row] {
+        } => for_each_set(mask, |row| match present[row] {
             0 => put(row, &[], 0),
             present => put(row, utf8_span(offsets, lengths, bytes, row), present),
         }),
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } => {
@@ -468,7 +468,7 @@ pub(super) fn each_text(
                 return Err("text");
             }
             let mut missing = false;
-            for_each_set(mask, |row| match nulls[row] {
+            for_each_set(mask, |row| match present[row] {
                 0 => put(row, &[], 0),
                 present => {
                     let text = entries.bytes(ids[row] as usize);

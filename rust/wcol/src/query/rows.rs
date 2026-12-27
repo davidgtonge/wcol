@@ -242,10 +242,10 @@ fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedC
                 0 => Ok(0),
                 _ => value.checked_mul(units).ok_or_else(past),
             };
-            let values = values.view().iter().zip(&column.nulls).map(scaled);
+            let values = values.view().iter().zip(&column.present).map(scaled);
             OwnedData::I64(IntVec::I64(values.collect::<WcolResult<_>>()?))
         }
-        (OwnedData::F64(_), ResultType::Decimal { .. }) if has_value(&column.nulls) => {
+        (OwnedData::F64(_), ResultType::Decimal { .. }) if has_value(&column.present) => {
             return Err(past())
         }
         _ => {
@@ -260,21 +260,21 @@ fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedC
 const PAST: &str = "a DECIMAL past 64 bits as a typed value: write CAST(x AS DOUBLE)";
 
 /// Whether a presence vector marks a row that is not NULL.
-fn has_value(nulls: &[u8]) -> bool {
-    nulls.iter().any(|valid| *valid != 0)
+fn has_value(present: &[u8]) -> bool {
+    present.iter().any(|valid| *valid != 0)
 }
 
 /// Refuse the values of a column of `ty`, printed as `print`, that no reader should have to: a
 /// time outside the day, as the JSON does, and, of a type that is not what the plan prints, any
 /// but NULL.
 fn check(column: &OwnedColumn, ty: ResultType, print: Print) -> WcolResult<()> {
-    if ty.print() != print && has_value(&column.nulls) {
+    if ty.print() != print && has_value(&column.present) {
         return Err(format!("a column of {ty:?} has values that print as {print:?}").into());
     }
     let (ResultType::Time { unit, .. }, OwnedData::I64(values)) = (ty, &column.data) else {
         return Ok(());
     };
-    (values.view().iter().zip(&column.nulls))
+    (values.view().iter().zip(&column.present))
         .filter(|(_, valid)| **valid != 0)
         .try_for_each(|(value, _)| check_time_of_day(value, unit))
 }

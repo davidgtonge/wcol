@@ -366,15 +366,15 @@ impl Text {
     }
 
     /// Compute `batch`'s rows that `selected` keeps (all without) from `input`, column
-    /// `column`'s input, their nulls into `nulls`; a mapped dictionary's rows are its input's
-    /// ids and nulls, so it writes neither.
+    /// `column`'s input, their presence into `present`; a mapped dictionary's rows are its input's
+    /// ids and presence, so it writes neither.
     pub fn compute(
         &mut self,
         column: u32,
         input: WcolColumn<'_>,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
-        nulls: &mut [u8],
+        present: &mut [u8],
     ) -> WcolResult<()> {
         let rows = batch.row_count;
         match input {
@@ -393,14 +393,14 @@ impl Text {
                 offsets,
                 lengths,
                 bytes,
-                nulls: present,
+                present: valued,
                 ..
             } => {
                 self.held = Held::Plain;
                 let span = |row: usize| utf8_span(offsets, lengths, bytes, row);
                 let (map, growth) = (&mut self.map, self.growth);
                 let keep = |row: usize| {
-                    present[row] != 0 && selected.is_none_or(|words| is_set(words, row))
+                    valued[row] != 0 && selected.is_none_or(|words| is_set(words, row))
                 };
                 let len = sum((0..rows)
                     .filter(|&row| keep(row))
@@ -433,7 +433,7 @@ impl Text {
                         Ok(())
                     },
                 )?;
-                nulls[..rows].copy_from_slice(&present[..rows]);
+                present[..rows].copy_from_slice(&valued[..rows]);
                 Ok(())
             }
             WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {

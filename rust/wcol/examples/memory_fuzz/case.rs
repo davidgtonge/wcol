@@ -149,8 +149,8 @@ impl Table {
                 let null = |rng: &mut Rng| self.null_every > 0 && rng.one_in(self.null_every);
                 (0..n).map(|_| u8::from(!null(rng))).collect()
             };
-            let nulls = [present(), present(), present()];
-            let [k_nulls, j_nulls, s_nulls] = nulls;
+            let present = [present(), present(), present()];
+            let [k_present, j_present, s_present] = present;
             let mut keys = |keys: Keys| -> Vec<i64> {
                 rows.clone().map(|row| keys.at(rng, row) as i64).collect()
             };
@@ -160,7 +160,7 @@ impl Table {
             let j = keys(self.j);
             let s_keys = keys(self.s);
             let (mut offsets, mut text) = (vec![0], Vec::new());
-            for (&key, &present) in s_keys.iter().zip(&s_nulls) {
+            for (&key, &present) in s_keys.iter().zip(&s_present) {
                 if present != 0 && text_bytes + text.len() < TEXT_BYTES {
                     self.text.push(key as usize, &mut text);
                 }
@@ -171,14 +171,14 @@ impl Table {
             let all = || vec![1; n];
             let mut columns = vec![
                 OwnedColumn::i64(0, rows.clone().map(|row| row as i64).collect(), all()),
-                OwnedColumn::i64(1, k, k_nulls),
-                OwnedColumn::i64(2, j, j_nulls),
+                OwnedColumn::i64(1, k, k_present),
+                OwnedColumn::i64(2, j, j_present),
             ];
             let v = (0..n).map(|_| rng.below(2001) as i64 - 1000).collect();
             columns.push(OwnedColumn::i64(3, v, all()));
             let f = (0..n).map(|_| rng.below(2001) as f64 - 1000.0).collect();
             columns.push(OwnedColumn::f64(4, f, all()));
-            columns.push(OwnedColumn::utf8(5, offsets, text, s_nulls));
+            columns.push(OwnedColumn::utf8(5, offsets, text, s_present));
             let ids = (0..n).map(|_| rng.below(word_count) as u32).collect();
             let words = words.clone();
             columns.push(OwnedColumn::dict_id(6, ids, all(), words));

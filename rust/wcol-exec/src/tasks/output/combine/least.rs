@@ -95,13 +95,15 @@ fn kept_rows(kept: &[u32], rows: usize) -> impl Iterator<Item = usize> + '_ {
 /// Row `row`'s integer, `None` when it is NULL or the column holds no integers.
 fn int_at(column: &WcolColumn<'_>, row: usize) -> Option<i64> {
     match column {
-        WcolColumn::I64 { values, nulls, .. } => (nulls[row] != 0).then(|| values.get(row)),
+        WcolColumn::I64 {
+            values, present, ..
+        } => (present[row] != 0).then(|| values.get(row)),
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
-        } => (nulls[row] != 0)
+        } => (present[row] != 0)
             .then(|| dictionary.as_entries().int(ids[row] as usize))
             .flatten(),
         _ => None,

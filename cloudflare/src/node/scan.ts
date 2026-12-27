@@ -186,13 +186,11 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
   const body = streamed(
     {
       env,
-      wasm: options.wasm,
       jobId: params.jobId,
       attempt: params.executionAttempt,
       taskId: params.taskId,
       slot: params.slot,
       waitUntil,
-      ownsSession: hooks?.ownsSession ?? (() => true),
       // The coordinator waits on a scan's receipt, so its failure is one too.
       onFailure: "receipt",
     },

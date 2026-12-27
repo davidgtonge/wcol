@@ -1,4 +1,5 @@
 use super::*;
+use crate::plan::output_plan::{OutputDestination, OutputLayout};
 use crate::plan::refusal::Refusal;
 use crate::plan::table_files::TableFiles;
 use crate::plan::{
@@ -1334,10 +1335,10 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
     let on_node = build_aggregate_graph(programs, merge(&plan), &config, steps).unwrap();
     let mut on_node = ExecutionPlan::Graph(on_node);
-    let node_wire = encode_execution_plan_wire(&on_node);
+    let node_wire = encode_execution_plan_wire(&on_node).unwrap();
     write_json_at_root(&mut on_node, &columns, 5).unwrap();
     assert_eq!(
-        encode_execution_plan_wire(&on_node),
+        encode_execution_plan_wire(&on_node).unwrap(),
         node_wire,
         "a root on a node keeps sending row frames"
     );
@@ -1396,16 +1397,39 @@ fn every_clickbench_task_program_decodes_to_itself() {
     }
 }
 
+fn one_file(destination: OutputDestination) -> OutputPlan {
+    OutputPlan {
+        destination,
+        layout: OutputLayout::SingleFile,
+    }
+}
+
+fn under_a_prefix() -> OutputDestination {
+    OutputDestination::Prefix {
+        bucket: "bucket".into(),
+        prefix: "jobs/1/".into(),
+    }
+}
+
+/// A plan for where its own host puts files goes over no wire.
+#[test]
+fn an_export_to_its_hosts_own_place_does_not_encode() {
+    let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
+    let output = one_file(OutputDestination::Host);
+    let export = attach_output_plan(exec, output, OutputFinalizer::None).unwrap();
+    let error = encode_execution_plan_wire(&export).unwrap_err();
+    assert_eq!(error.class(), wcol_data::error::ErrorClass::Bug);
+}
+
 #[test]
 fn an_export_encodes_with_its_output_trailer() {
-    use crate::plan::output_plan::OutputLayout;
     let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
-    let output = OutputPlan::parquet("bucket".into(), "jobs/1/".into(), OutputLayout::SingleFile);
+    let output = one_file(under_a_prefix());
     let finalizer = OutputFinalizer::ConcatParquet {
         partition_order: vec![3, 1, 2],
     };
     let mut trailer = Vec::new();
-    encode_output_trailer(&mut trailer, Some(&output), &finalizer);
+    encode_output_trailer(&mut trailer, Some(&output), &finalizer).unwrap();
     // An output, single file, its bucket and prefix, then concat and its order.
     let written = [
         &[1, 0][..],
@@ -1416,16 +1440,15 @@ fn an_export_encodes_with_its_output_trailer() {
     ];
     assert_eq!(trailer, written.concat());
     let export = attach_output_plan(exec, output, finalizer).unwrap();
-    let wire = encode_execution_plan_wire(&export);
+    let wire = encode_execution_plan_wire(&export).unwrap();
     assert!(wire.ends_with(&trailer));
 }
 
 /// An export is planned as scans; a footer's answer reaching its output plan is a bug.
 #[test]
 fn a_footer_answer_given_an_output_plan_is_the_planners_bug() {
-    use crate::plan::output_plan::OutputLayout;
     use wcol_data::error::ErrorClass;
-    let output = OutputPlan::parquet("bucket".into(), "jobs/1/".into(), OutputLayout::SingleFile);
+    let output = one_file(under_a_prefix());
     let footer = ExecutionPlan::Footer(Vec::new());
     let error = attach_output_plan(footer, output, OutputFinalizer::None).unwrap_err();
     assert_eq!(
@@ -1436,7 +1459,7 @@ fn a_footer_answer_given_an_output_plan_is_the_planners_bug() {
 
 /// The kind byte of each task on `exec`'s wire, in the tasks' order.
 fn wire_kinds(exec: &ExecutionPlan) -> Vec<u8> {
-    let wire = encode_execution_plan_wire(exec);
+    let wire = encode_execution_plan_wire(exec).unwrap();
     let u32_at = |at: usize| u32::from_le_bytes(wire[at..at + 4].try_into().unwrap()) as usize;
     assert_eq!(wire[0], WIRE_TAG_EXECUTION_GRAPH);
     let mut at = 5;

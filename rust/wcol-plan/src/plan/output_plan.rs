@@ -1,5 +1,7 @@
 //! Query output layout and post-graph finalisation (concat, manifest).
 
+use wcol_data::error::WcolResult;
+
 use crate::plan::physical_plan::Shape;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,11 +14,23 @@ pub enum OutputLayout {
     Hive,
 }
 
+/// Where a Parquet job's files go.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OutputDestination {
-    pub bucket: String,
-    /// Public prefix for parquet jobs (`{prefix}_manifest.json` pointer).
-    pub prefix: String,
+pub enum OutputDestination {
+    /// Under `prefix` of `bucket`, where `{prefix}_manifest.json` names them.
+    Prefix { bucket: String, prefix: String },
+    /// Where the host that runs the plan puts them.
+    Host,
+}
+
+impl OutputDestination {
+    /// Its bucket and prefix, for the wire to a host that is told them.
+    pub(crate) fn prefix(&self) -> WcolResult<(&str, &str)> {
+        match self {
+            Self::Prefix { bucket, prefix } => Ok((bucket, prefix)),
+            Self::Host => Err("an export to where its host puts it has no bucket".into()),
+        }
+    }
 }
 
 /// Where and how a Parquet job writes its files.
@@ -33,15 +47,6 @@ pub enum OutputFinalizer {
     ConcatParquet {
         partition_order: Vec<u32>,
     },
-}
-
-impl OutputPlan {
-    pub fn parquet(bucket: String, prefix: String, layout: OutputLayout) -> Self {
-        Self {
-            destination: OutputDestination { bucket, prefix },
-            layout,
-        }
-    }
 }
 
 /// Pick layout when the job body did not specify one.

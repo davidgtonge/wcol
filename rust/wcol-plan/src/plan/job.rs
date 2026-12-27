@@ -54,6 +54,9 @@ pub enum ExportTo {
     Prefix { bucket: String, prefix: String },
     /// Into an Iceberg table's own location, appended to it by a commit to its catalog.
     Append(IcebergName),
+    /// Where the host that runs the job puts them. No request can ask for it: [`parse_job`]
+    /// never makes one.
+    Host,
 }
 
 /// A table a job reads. A job's objects are its tables' in the tables' order, each one's in the

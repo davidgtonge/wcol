@@ -299,6 +299,7 @@ impl HashGraph<'_> {
             group_by: aggregate.group_by.clone(),
             aggregates: self.folded.aggregate.aggregates.clone(),
             computed: aggregate.computed.clone(),
+            keep: aggregate.having.truth(),
         })
     }
 

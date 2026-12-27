@@ -161,7 +161,7 @@ fn only_rows(program: &TaskProgram) -> bool {
     match program {
         TaskProgram::Scan(_) => true,
         TaskProgram::Finaliser(finaliser) => {
-            matches!(finaliser.input, finalise::FinaliseInput::Rows)
+            matches!(finaliser.input, finalise::FinaliseInput::Rows(_))
         }
         TaskProgram::Reducer(_) | TaskProgram::Join(_) => false,
     }
@@ -193,7 +193,7 @@ fn table_config(program: &TaskProgram, sizes: Sizes) -> Result<Option<reduce::Co
                     .map(Some)
                     .map_err(WcolError::from)
             }
-            finalise::FinaliseInput::Stream(_) | finalise::FinaliseInput::Rows => Ok(None),
+            finalise::FinaliseInput::Stream(_) | finalise::FinaliseInput::Rows(_) => Ok(None),
         },
         TaskProgram::Scan(_) | TaskProgram::Join(_) => Ok(None),
     }
@@ -343,7 +343,7 @@ mod tests {
     /// none does.
     #[test]
     fn scans_take_turns_only_in_a_graph_of_rows_alone() {
-        let rows = finaliser(finalise::FinaliseInput::Rows);
+        let rows = finaliser(finalise::FinaliseInput::Rows(finalise::RowsInput::PLAIN));
         let groups = finaliser(finalise::FinaliseInput::Stream(Default::default()));
         assert_eq!(turns([&rows, &rows].into_iter()), Turns::Allowed);
         assert_eq!(turns([&rows, &groups].into_iter()), Turns::Never);

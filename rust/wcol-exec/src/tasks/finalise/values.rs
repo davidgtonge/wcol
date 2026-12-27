@@ -66,7 +66,7 @@ pub enum ValuesError {
     Aggregate(wcol_aggregate::agg::AggError),
 }
 
-/// The rows a merge's groups become: those whose truth in column `keep` is true, as HAVING
+/// The rows a merge's groups become: those whose computed value `keep` is true, as HAVING
 /// keeps them; in the plan's sort, its ties in group-key order, as the stable sort over rows in
 /// that order broke them; then those past `skip`, at most `fetch`.
 pub(crate) struct GroupOrder {
@@ -86,16 +86,15 @@ impl GroupOrder {
     };
 
     /// The order a merge's final values take from `steps`, and the steps left to its tail: the
-    /// first keep, the first sort and the first limit, with only projections before them. A
-    /// projection keeps its columns' ids and the rows' order, so it may run after them.
-    /// No sort is left to the tail: a second, or one after the limit, is the planner's bug.
+    /// first sort and the first limit, with only projections before them. A
+    /// projection keeps its columns' ids and the rows' order, so it may run after them. No sort
+    /// is left to the tail: a second, or one after the limit, is the planner's bug.
     pub(crate) fn split(steps: &[CoordinatorStep]) -> WcolResult<(Self, Vec<&CoordinatorStep>)> {
         let mut order = Self::KEYS;
         let mut rest = Vec::with_capacity(steps.len());
         for (at, step) in steps.iter().enumerate() {
             match step {
                 CoordinatorStep::Project(_) => rest.push(step),
-                CoordinatorStep::Keep(column) if order.keep.is_none() => order.keep = Some(*column),
                 CoordinatorStep::Sort(keys) if order.sort.is_empty() => {
                     if keys.is_empty() {
                         return Err("sort needs a key".into());
@@ -124,16 +123,11 @@ impl GroupOrder {
         Ok((order, rest))
     }
 
-    /// The order a stream's final values take from `steps`, their leading keep, and the steps
-    /// left to its tail. A sort or limit stays with the tail, which refuses it: one stream is a
-    /// partition of the groups.
-    pub(crate) fn of_stream(steps: &[CoordinatorStep]) -> (Self, Vec<&CoordinatorStep>) {
-        let (keep, rest) = match steps {
-            [CoordinatorStep::Keep(column), rest @ ..] => (Some(*column), rest),
-            _ => (None, steps),
-        };
-        let order = Self { keep, ..Self::KEYS };
-        (order, rest.iter().collect())
+    /// This order, of the groups that computed value `keep` is true of ([`Groups::keep`]).
+    ///
+    /// [`Groups::keep`]: crate::tasks::finalise::Groups::keep
+    pub(crate) fn keeping(self, keep: Option<u32>) -> Self {
+        Self { keep, ..self }
     }
 }
 
@@ -183,8 +177,8 @@ enum Taking {
 
 impl FinalValues {
     /// No groups yet, of frames of `schema`, the reducer's output schema, with the values
-    /// `computed` for each group, to become rows in `order`, whose keep and sort must be on its
-    /// columns, its keep a truth's.
+    /// `computed` for each group, to become rows in `order`, whose sort must be on its columns
+    /// and its keep on a truth of `computed`.
     pub(crate) fn new(
         schema: Schema,
         computed: Vec<GroupValue>,
@@ -197,7 +191,7 @@ impl FinalValues {
                 .ok_or_else(|| format!("{value:?} reads no number of its group"))?;
             kinds.push(kind);
         }
-        let keep = order.keep.map(|column| column as usize);
+        let keep = order.keep.map(|at| parts + aggregates + at as usize);
         if keep.is_some_and(|column| kinds.get(column).map(|kind| kind.0) != Some(Resolved::I64)) {
             return Err(format!("keep column {keep:?} is not a truth").into());
         }

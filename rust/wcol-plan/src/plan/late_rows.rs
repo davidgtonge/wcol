@@ -10,7 +10,7 @@
 //!    columns sized to fit a node, over the row groups that hold winners.
 //!
 //! The second graph's root puts the column groups' rows back together in the first graph's
-//! order (`CoordinatorStep::RowsById`), then prints them or writes them as one Parquet file.
+//! order (`RowsInput::ReadBack`), then prints them or writes them as one Parquet file.
 
 use crate::plan::refusal::refused;
 use std::collections::BTreeSet;
@@ -33,6 +33,7 @@ use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_exec::program::NodeId;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
+use wcol_exec::tasks::finalise::RowsInput;
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 
@@ -319,18 +320,17 @@ pub(crate) fn read_back_graph(
     (objects, start): (&[(&str, &Plan)], usize),
     ids: Vec<i64>,
     beside: Vec<u8>,
-    mut then: TailProgram,
+    then: TailProgram,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<ExecutionPlan> {
     let nodes = read_back_scans(query, objects, start, &ids, batch_rows, config)?;
-    let join = CoordinatorStep::RowsById {
+    let rows = RowsInput::ReadBack {
         row_id: query.row_id,
         ids,
         beside,
     };
-    then.steps.insert(0, join);
-    let root = row_root_program(nodes.len() as u32, then);
+    let root = row_root_program(nodes.len() as u32, rows, then);
     build_row_graph(nodes, root, config).map(ExecutionPlan::Graph)
 }
 

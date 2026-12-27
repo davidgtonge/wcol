@@ -3,7 +3,9 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::types::{Window, WindowFunction};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
-use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+use wcol_exec::tasks::finalise::{
+    encode_finalise_program, FinaliseInput, FinaliseProgram, RowsInput,
+};
 
 use std::fs::File;
 use std::time::Duration;
@@ -38,7 +40,7 @@ pub(super) fn passing_rows(output_ports: u32) -> StreamPoolSession {
 fn rows_program(steps: Vec<CoordinatorStep>) -> Vec<u8> {
     encode_finalise_program(&FinaliseProgram {
         producer_count: 1,
-        input: FinaliseInput::Rows,
+        input: FinaliseInput::Rows(RowsInput::PLAIN),
         tail: TailProgram::rows(steps),
     })
 }

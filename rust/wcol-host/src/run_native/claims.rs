@@ -56,13 +56,18 @@ impl Claims {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_exec::tasks::finalise::RowsInput;
     use wcol_plan::plan::execution_graph::{row_root_program, SlotId, TaskProgram, TaskWork};
 
     fn scan(id: u32, source: u16, own_units: &[u32]) -> ExecutionTask {
         ExecutionTask {
             id,
             slot: SlotId::Node(id),
-            program: TaskProgram::Finaliser(row_root_program(0, Default::default())),
+            program: TaskProgram::Finaliser(row_root_program(
+                0,
+                RowsInput::PLAIN,
+                Default::default(),
+            )),
             request_count: 0,
             fetched_bytes: 0,
             work: Some(TaskWork {

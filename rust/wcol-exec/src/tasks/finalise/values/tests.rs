@@ -455,10 +455,10 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
         apply(ValueOp::Div, count, Operand::Int(0)),
         apply(ValueOp::Compare(CmpOp::Gt), count, Operand::Int(0)),
     ];
-    let rows = |steps: &[CoordinatorStep]| {
+    let rows = |keep: Option<u32>, steps: &[CoordinatorStep]| {
         let schema = schema(query.group_by, &(query.aggregates)(), &catalog()).unwrap();
         let (order, _) = GroupOrder::split(steps).unwrap();
-        let mut values = FinalValues::new(schema, computed.clone(), order).unwrap();
+        let mut values = FinalValues::new(schema, computed.clone(), order.keeping(keep)).unwrap();
         for stream in &streams {
             for (kind, payload) in wcs_frames(stream) {
                 if kind == FrameKind::Partial {
@@ -503,15 +503,16 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
         "1",
     ];
     let nan = ["1", "NULL", "0", "NULL", "NULL", "NaN", "0"];
-    assert_eq!(rows(&[]), [first, nan, last]);
-    let keep = CoordinatorStep::Keep(6);
-    assert_eq!(rows(std::slice::from_ref(&keep)), [first, last]);
+    assert_eq!(rows(None, &[]), [first, nan, last]);
+    // The last computed is the truth.
+    let keep = Some(3);
+    assert_eq!(rows(keep, &[]), [first, last]);
     // The second group kept, though the first that landed is dropped.
     let limit = CoordinatorStep::Limit {
         skip: 1,
         fetch: Some(1),
     };
-    assert_eq!(rows(&[keep.clone(), limit]), [last]);
+    assert_eq!(rows(keep, &[limit]), [last]);
     let first_mean = CoordinatorStep::Sort(vec![SortKey {
         target: SortTarget::Column(3),
         order: KeyOrder {
@@ -523,8 +524,8 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
         skip: 0,
         fetch: Some(1),
     };
-    assert_eq!(rows(&[first_mean.clone(), one.clone()]), [nan]);
-    assert_eq!(rows(&[keep, first_mean, one]), [first]);
+    assert_eq!(rows(None, &[first_mean.clone(), one.clone()]), [nan]);
+    assert_eq!(rows(keep, &[first_mean, one]), [first]);
 }
 
 /// A float rounds to places before its point. An integer does not: ROUND of one is itself.

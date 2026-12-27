@@ -12,16 +12,8 @@ pub enum TextPred {
     Never,
     Eq(Arc<[u8]>),
     Ne(Arc<[u8]>),
-    /// `true`: length 0; `false`: length > 0.
-    Empty(bool),
-    In {
-        list: TextList,
-        negated: bool,
-    },
-    Like {
-        matcher: LikeMatcher,
-        negated: bool,
-    },
+    In { list: TextList, negated: bool },
+    Like { matcher: LikeMatcher, negated: bool },
 }
 
 /// An `IN`'s texts, each once: few enough to compare with each in turn, or hashed.
@@ -41,13 +33,9 @@ pub enum LikeMatcher {
     /// A substring search built once, when the pattern is compiled. Boxed: on x86-64 a
     /// `Finder` holds its vector searchers, many times the size of the other variants.
     Contains(Box<Finder<'static>>),
-    /// General pattern: the parts between `%`s, with the first / last anchored when the
-    /// pattern does not start / end with `%`.
-    Segments {
-        segments: Vec<Segment>,
-        anchored_start: bool,
-        anchored_end: bool,
-    },
+    /// General pattern: the parts between `%`s. The first starts the text and the last ends
+    /// it, unless empty: then the pattern starts or ends with `%`.
+    Segments(Vec<Segment>),
 }
 
 /// Literal bytes and `_` (one UTF-8 character) between two `%`s.
@@ -67,19 +55,12 @@ enum Token {
 }
 
 pub fn compile_text_compare(op: CmpOp, text: &str) -> Option<TextPred> {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() {
-        return Some(match op {
-            CmpOp::Eq => TextPred::Empty(true),
-            CmpOp::NotEq => TextPred::Empty(false),
-            _ => return None,
-        });
+    let bytes = Arc::from(text.as_bytes());
+    match op {
+        CmpOp::Eq => Some(TextPred::Eq(bytes)),
+        CmpOp::NotEq => Some(TextPred::Ne(bytes)),
+        _ => None,
     }
-    Some(match op {
-        CmpOp::Eq => TextPred::Eq(Arc::from(bytes)),
-        CmpOp::NotEq => TextPred::Ne(Arc::from(bytes)),
-        _ => return None,
-    })
 }
 
 pub fn compile_text_in(values: &[&str], negated: bool) -> TextPred {
@@ -97,8 +78,6 @@ pub fn compile_text_in(values: &[&str], negated: bool) -> TextPred {
 /// Compile a `LIKE` pattern. As in DuckDB: case-sensitive, no escape character, `%` is any
 /// run of characters and `_` exactly one UTF-8 character.
 pub fn compile_like(pattern: &str, negated: bool) -> TextPred {
-    let anchored_start = !pattern.starts_with('%');
-    let anchored_end = !pattern.ends_with('%');
     let segments: Vec<Segment> = pattern.split('%').map(segment_of).collect();
     let has_any_char = pattern.contains('_');
     let literal = |seg: &Segment| -> Arc<[u8]> {
@@ -118,18 +97,14 @@ pub fn compile_like(pattern: &str, negated: bool) -> TextPred {
             LikeMatcher::Any
         }
     } else if has_any_char || non_empty.len() > 1 {
-        LikeMatcher::Segments {
-            segments,
-            anchored_start,
-            anchored_end,
-        }
+        LikeMatcher::Segments(segments)
     } else {
         let only = literal(non_empty[0]);
-        match (anchored_start, anchored_end) {
-            (true, true) => LikeMatcher::Exact(only),
-            (true, false) => LikeMatcher::Prefix(only),
-            (false, true) => LikeMatcher::Suffix(only),
-            (false, false) => LikeMatcher::Contains(Box::new(Finder::new(&only[..]).into_owned())),
+        match (pattern.starts_with('%'), pattern.ends_with('%')) {
+            (false, false) => LikeMatcher::Exact(only),
+            (false, true) => LikeMatcher::Prefix(only),
+            (true, false) => LikeMatcher::Suffix(only),
+            (true, true) => LikeMatcher::Contains(Box::new(Finder::new(&only[..]).into_owned())),
         }
     };
     TextPred::Like { matcher, negated }
@@ -171,7 +146,6 @@ pub fn test_bytes(pred: &TextPred, slice: &[u8]) -> bool {
         TextPred::Never => false,
         TextPred::Eq(want) => slice == want.as_ref(),
         TextPred::Ne(want) => slice != want.as_ref(),
-        TextPred::Empty(is_empty) => slice.is_empty() == *is_empty,
         TextPred::In { list, negated } => {
             let listed = match list {
                 TextList::Small(values) => values.iter().any(|v| v.as_ref() == slice),
@@ -209,12 +183,6 @@ pub fn retain_slices<'a>(
         TextPred::Ne(want) => {
             let want = want.as_ref();
             crate::mask::retain(mask, |row| slice_of(row).is_some_and(|s| s != want));
-        }
-        TextPred::Empty(is_empty) => {
-            let is_empty = *is_empty;
-            crate::mask::retain(mask, |row| {
-                slice_of(row).is_some_and(|s| s.is_empty() == is_empty)
-            });
         }
         TextPred::In {
             list: TextList::Small(values),
@@ -277,15 +245,9 @@ fn retain_like<'a>(
                 slice_of(row).is_some_and(|s| finder.find(s).is_some() != negated)
             });
         }
-        LikeMatcher::Segments {
-            segments,
-            anchored_start,
-            anchored_end,
-        } => {
+        LikeMatcher::Segments(segments) => {
             crate::mask::retain(mask, |row| {
-                slice_of(row).is_some_and(|s| {
-                    match_segments(segments, *anchored_start, *anchored_end, s) != negated
-                })
+                slice_of(row).is_some_and(|s| match_segments(segments, s) != negated)
             });
         }
     }
@@ -298,23 +260,14 @@ fn like_match(matcher: &LikeMatcher, haystack: &[u8]) -> bool {
         LikeMatcher::Prefix(needle) => haystack.starts_with(needle.as_ref()),
         LikeMatcher::Suffix(needle) => haystack.ends_with(needle.as_ref()),
         LikeMatcher::Contains(finder) => finder.find(haystack).is_some(),
-        LikeMatcher::Segments {
-            segments,
-            anchored_start,
-            anchored_end,
-        } => match_segments(segments, *anchored_start, *anchored_end, haystack),
+        LikeMatcher::Segments(segments) => match_segments(segments, haystack),
     }
 }
 
-/// Segments in order: the first at 0 when anchored, each middle one at its leftmost match,
-/// the last ending at the end when anchored. A segment spans a fixed number of characters, so
-/// the leftmost match also ends earliest and no backtracking is needed: O(len * pattern).
-fn match_segments(
-    segments: &[Segment],
-    anchored_start: bool,
-    anchored_end: bool,
-    text: &[u8],
-) -> bool {
+/// Segments in order: the first at 0, each middle one at its leftmost match, the last ending
+/// at the end; an empty one anywhere. A segment spans a fixed number of characters, so the
+/// leftmost match also ends earliest and no backtracking is needed: O(len * pattern).
+fn match_segments(segments: &[Segment], text: &[u8]) -> bool {
     let last = segments.len() - 1;
     if last == 0 {
         // No `%`: the whole value must match the one segment.
@@ -325,12 +278,12 @@ fn match_segments(
         if segment.tokens.is_empty() {
             continue;
         }
-        if index == 0 && anchored_start {
+        if index == 0 {
             match segment_at(segment, text, 0) {
                 Some(end) => pos = end,
                 None => return false,
             }
-        } else if index == last && anchored_end {
+        } else if index == last {
             let Some(start) = back_chars(text, segment.chars) else {
                 return false;
             };
@@ -434,9 +387,11 @@ mod tests {
 
     #[test]
     fn empty_string_predicates() {
-        assert!(test_bytes(&TextPred::Empty(true), b""));
-        assert!(!test_bytes(&TextPred::Empty(true), b"x"));
-        assert!(test_bytes(&TextPred::Empty(false), b"x"));
+        for (op, empty, other) in [(CmpOp::Eq, true, false), (CmpOp::NotEq, false, true)] {
+            let pred = compile_text_compare(op, "").unwrap();
+            assert_eq!(test_bytes(&pred, b""), empty);
+            assert_eq!(test_bytes(&pred, b"x"), other);
+        }
     }
 
     #[test]
@@ -552,24 +507,23 @@ mod tests {
             TextPred::Never => 0,
             TextPred::Eq(_) => 1,
             TextPred::Ne(_) => 2,
-            TextPred::Empty(_) => 3,
             TextPred::In { list, .. } => match list {
-                TextList::Small(_) => 4,
-                TextList::Set(_) => 5,
+                TextList::Small(_) => 3,
+                TextList::Set(_) => 4,
             },
             TextPred::Like { matcher, .. } => match matcher {
-                LikeMatcher::Any => 6,
-                LikeMatcher::Exact(_) => 7,
-                LikeMatcher::Prefix(_) => 8,
-                LikeMatcher::Suffix(_) => 9,
-                LikeMatcher::Contains(_) => 10,
-                LikeMatcher::Segments { .. } => 11,
+                LikeMatcher::Any => 5,
+                LikeMatcher::Exact(_) => 6,
+                LikeMatcher::Prefix(_) => 7,
+                LikeMatcher::Suffix(_) => 8,
+                LikeMatcher::Contains(_) => 9,
+                LikeMatcher::Segments(_) => 10,
             },
         };
         let mut cases: Vec<usize> = preds.iter().map(case).collect();
         cases.sort_unstable();
         cases.dedup();
-        assert_eq!(cases, (0..12).collect::<Vec<_>>());
+        assert_eq!(cases, (0..11).collect::<Vec<_>>());
     }
 
     #[test]

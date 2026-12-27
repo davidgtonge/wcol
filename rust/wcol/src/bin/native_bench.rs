@@ -261,6 +261,7 @@ fn request(job: Job, footer: Arc<Plan>, args: &Args) -> PlanRequest {
         files: vec![TableFile::Parquet(footer)],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     }

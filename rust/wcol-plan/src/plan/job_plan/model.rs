@@ -20,7 +20,7 @@ pub(super) fn plan_model(
     options: &KMeansOptions,
 ) -> WcolResult<JobPlan> {
     use crate::plan::physical_plan::Shape;
-    let sources = job_tables(&host.job.request, &host.files, &host.iceberg)?;
+    let sources = job_tables(host)?;
     let names = Names::default();
     let written = parse_sql(host.job.written(query_sql), &sources.shapes(), &names)?;
     let (query, items) = inline(&written, &[]).map_err(sql_error)?;

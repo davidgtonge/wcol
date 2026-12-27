@@ -34,7 +34,7 @@ unchanged.
 | 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes a `Task` out of its slot in the table (`table.rs`, `Table::start`); the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
-| 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_run_fails_with_reads_in_flight` |
+| 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_run_fails_with_reads_in_flight` |
 | 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
 | 8. Placement | Implemented | `wcol-host/src/run_native/`, a crate of its own since 2026-12-26; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/command.rs`) |
 | 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
@@ -435,7 +435,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 
 - **Status:** built and tested, in `threads.rs` (`io`, the submission queue in
   `State::submitted`, `Threads::io` and `Threads::io_places`) and `Task::run_until_blocked`
-  (`Host::reserve`, then the read or spill op taken, then `Host::submit`). Spill puts and reads
+  (`Host::submit`, which takes the read or spill op once it has a place). Spill puts and reads
   moved to the I/O threads on 2026-12-12 (workstream E, part one).
 - **Workers never block on reads or spill.** Reads and spill puts and reads go to one small
   pool of I/O threads (`Threads::io`, at most sixteen by default since 2026-12-14, four before,
@@ -445,7 +445,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   on it, and the worker runs another ready task; the completion queues the task again.
 - **A place in the queue is reserved before the request is taken.** Under the scheduler's
   lock, the worker reserves a place, then calls `take_read_at` (or takes the spill op), then
-  fills the place. No other worker can take the place in between.
+  fills the place. No other worker can take the place in between. All three are one call,
+  `Host::submit`, given the taking as a closure, so no place is reserved and left unfilled.
 - **A full submission queue does not block the worker.** If no place is free:
   - the worker does not take the request, so the session keeps offering it;
   - under the same lock, it records the task as waiting for room;
@@ -510,6 +511,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - Each published output buffer is written and released at once, so no sink grows a buffer of
     its own. The writer moves with its task, is flushed when the task ends, and comes back in
     `SinkOutput { task, out }`.
+  - A writer that fails with a `WcolError` in its `io::Error` ends the run with that, whole
+    (`NativeError::Sink`). Any other `io::Error` is storage that failed, which may be tried again.
   - It writes on the worker. `native_job` gives a `Vec`, since a JSON root is decoded whole.
 - **Parquet files** (`wcol::export`, `wcol --output`): the last graph of a job whose output is
   `parquet`, planned as Workers plan it, each of its sinks writing to a file.

@@ -50,11 +50,7 @@ pub(super) fn chunk(column: u32, row_group: u32, offset: u64, length: u64) -> Ch
 pub(super) fn catalog(chunks: Vec<ChunkMeta>) -> ParquetMetadataCatalog {
     ParquetMetadataCatalog {
         row_id: None,
-        objects: vec![ParquetObject {
-            object_id: "respondents.parquet".into(),
-            chunks,
-            deleted: Vec::new(),
-        }],
+        objects: vec![ParquetObject::of_chunks("respondents.parquet", chunks)],
         leaves: Vec::new(),
     }
 }
@@ -160,12 +156,9 @@ pub(super) fn nearby_groups() -> Vec<ChunkMeta> {
 pub(super) fn split_catalog(parts: u32, groups: u32) -> ParquetMetadataCatalog {
     let mut meta = catalog(Vec::new());
     meta.objects = (0..parts)
-        .map(|part| ParquetObject {
-            object_id: format!("respondents#{part}"),
-            chunks: (0..groups)
-                .map(|group| chunk(0, group, 4 + u64::from(group) * 1000, 900))
-                .collect(),
-            deleted: Vec::new(),
+        .map(|part| {
+            let chunks = (0..groups).map(|group| chunk(0, group, 4 + u64::from(group) * 1000, 900));
+            ParquetObject::of_chunks(format!("respondents#{part}"), chunks.collect())
         })
         .collect();
     meta

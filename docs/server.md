@@ -98,6 +98,8 @@ Each can be a flag, or be set in the environment. A flag goes first.
 
 Heavy queries run in the background on half the cores, half as many at once, so that short ones stay fast beside them. If one person asks one query at a time, set `--at-once 1` and a large `--heavy`: each then has all the memory and cores.
 
+A second or two after the last heavy query, the server gives the memory that queries freed back to the system. Until then it is kept for the next one.
+
 ## In a container
 
 Build the image from the root of the repository. It is not published anywhere yet:

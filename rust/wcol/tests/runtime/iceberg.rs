@@ -61,6 +61,7 @@ fn answer(tables: &[(&str, &JobTable)], sql: &str, nodes: u32) -> Value {
             .collect(),
         iceberg: (files.len()..tables.len()).map(|_| no_files()).collect(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

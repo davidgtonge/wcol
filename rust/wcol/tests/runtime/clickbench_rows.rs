@@ -416,11 +416,7 @@ fn conflicting_dictionary_scopes_stay_with_their_producer() {
     let program = encode_finalise_program(&FinaliseProgram {
         producer_count: 2,
         input: FinaliseInput::Rows,
-        catalog: Vec::new(),
-        group_by: Vec::new(),
-        aggregates: Vec::new(),
-        computed: Vec::new(),
-        steps: Vec::new(),
+        tail: Default::default(),
     });
     let left = dict_stream(b"left");
     let right = dict_stream(b"right");

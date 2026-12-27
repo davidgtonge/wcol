@@ -277,19 +277,18 @@ impl PhysicalPlannerConfig {
 /// worker its rows, as a Parquet shard ([`wcol_exec::tasks::finalise::task_bytes`]): its sink
 /// holds up to a row group's worth of rows, however many come.
 pub(super) fn shard_bytes() -> u64 {
-    use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-    use wcol_exec::tasks::finalise::{task_bytes, FinaliseInput, FinaliseProgram};
+    use wcol_exec::tasks::finalise::coordinator::{FinaliseSink, TailProgram};
+    use wcol_exec::tasks::finalise::{task_bytes, FinaliseInput, FinaliseProgram, Groups};
     let shard = FinaliseProgram {
         producer_count: 1,
-        input: FinaliseInput::Stream,
-        catalog: Vec::new(),
-        group_by: Vec::new(),
-        aggregates: Vec::new(),
-        computed: Vec::new(),
-        steps: vec![CoordinatorStep::Parquet {
-            format: ExportFormat::plain(1),
-            columns: Vec::new(),
-        }],
+        input: FinaliseInput::Stream(Groups::default()),
+        tail: TailProgram {
+            steps: Vec::new(),
+            sink: FinaliseSink::Parquet {
+                format: ExportFormat::plain(1),
+                columns: Vec::new(),
+            },
+        },
     };
     let slots = wcol_exec::transport::port_budget::Slots::for_ports(1, 1);
     let parts = wcol_exec::transport::spill::RunParts::Any;

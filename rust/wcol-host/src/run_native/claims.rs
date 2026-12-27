@@ -62,7 +62,7 @@ mod tests {
         ExecutionTask {
             id,
             slot: SlotId::Node(id),
-            program: TaskProgram::Finaliser(row_root_program(0, Vec::new())),
+            program: TaskProgram::Finaliser(row_root_program(0, Default::default())),
             request_count: 0,
             fetched_bytes: 0,
             work: Some(TaskWork {

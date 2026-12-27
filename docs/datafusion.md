@@ -1,9 +1,10 @@
 # WCOL beside DataFusion
 
 The crate `wcol-datafusion` lets a program that uses
-[DataFusion](https://datafusion.apache.org) ask WCOL for the parts it wants WCOL to do. A WCOL query
-is a table there, and what DataFusion gives can be a table of WCOL's. Batches go between them as
-Arrow, without a copy.
+[DataFusion](https://datafusion.apache.org) have WCOL do parts of its queries. DataFusion's own
+tables of Parquet files can be [made faster](#datafusions-own-tables-made-faster), a WCOL query can be
+a table there, and what DataFusion gives can be a table of WCOL's. Batches go between them as Arrow,
+without a copy.
 
 It is for DataFusion 56, which needs Rust 1.95. Like `wcol`, it is not on crates.io, and is new: its
 names may still change.
@@ -15,6 +16,74 @@ wcol-datafusion = { git = "https://github.com/davidgtonge/wcol", rev = "..." }
 ```
 
 To a program that has DataFusion already it adds WCOL's own crates and three small ones.
+
+## DataFusion's own tables, made faster
+
+`accelerated` gives a session whose queries over Parquet files are DataFusion's as before, but for
+the parts that WCOL is faster at, which WCOL does. The tables are DataFusion's, and so are the types,
+names and values of an answer:
+
+```rust,no_run
+use datafusion::error::Result;
+use datafusion::prelude::{DataFrame, ParquetReadOptions, SessionContext};
+use wcol_datafusion::accelerated;
+
+async fn most_seen() -> Result<DataFrame> {
+    let context = accelerated(SessionContext::new());
+    let options = ParquetReadOptions::default();
+    context.register_parquet("hits", "hits.parquet", options).await?;
+    let sql = r#"SELECT "URL", COUNT(*) AS c FROM hits GROUP BY "URL" ORDER BY c DESC LIMIT 10"#;
+    context.sql(sql).await
+}
+```
+
+A program with a query planner of its own puts `Accelerator::around` it.
+
+At most one part of a query is WCOL's: the first from the top that is of a kind it is faster at.
+ClickBench has these, over 10 million rows, with 4 threads on an AMD Ryzen 5 3600, and "times
+faster" is against the better of DataFusion with its filters pushed down and without:
+
+| Kind | WCOL does it | ClickBench's | Times faster |
+| --- | --- | --- | --- |
+| The first groups, with `COUNT`, `MIN`, `MAX` or no aggregate | yes | 16 queries | 0.9 to 8.8 |
+| The first rows by an order, with a filter | yes | Q23 to Q26 | 1.3 to 2.4 |
+| The first rows by an order of a whole table | no | none | not measured |
+| The first groups with `SUM`, `AVG`, `COUNT(DISTINCT)`, or `MIN` or `MAX` of text | no | Q9, Q21, Q22, Q27, Q28, Q30 to Q32 | |
+| `COUNT(DISTINCT)` alone | no | Q4, Q5, Q8, Q10, Q11, Q13 | |
+| Groups by one key of 16 bits or fewer | no | Q7 | |
+| Groups without a `LIMIT` | no | none | not measured |
+| One group of all rows | no | Q0 to Q3, Q6, Q20, Q29 | |
+
+- **The one slower is Q41,** by a tenth: 24 ms for 22. It and the other short queries, Q36 to Q42,
+  take up to twice the CPU time of DataFusion, which reads their few row groups on fewer threads.
+- **What WCOL may answer otherwise stays with DataFusion,** as [below](#ordinary-sql-over-a-wcol-table),
+  and so does a table with partition columns, encrypted files, files not on this machine's disk, or
+  files whose columns differ from each other's. So does a column whose name has capitals where the
+  file's does not, or the other way round. So do columns of unsigned integers, decimals, lists, bytes, and
+  timestamps but those of microseconds without a time zone.
+- **Files compressed as WCOL was not built to read stay too.** It reads Snappy always, ZSTD with
+  `wcol`'s feature `zstd`, and gzip with `gzip`. DataFusion reads both, so without the features these
+  files are just no faster.
+- **It is decided as a query is planned.** `EXPLAIN` shows WCOL's part as `WcolExec`, with its SQL,
+  and `EXPLAIN VERBOSE` says why there is none. Once WCOL runs a query, an error of its is the
+  query's.
+- **A table of more than 100 files stays too.** WCOL has each file open for as long as it reads the
+  table, and up to 100 between queries, out of those that your program may have open. macOS lets a
+  program have 256 unless told otherwise.
+- **Which rows are given may differ** from DataFusion's among those that tie at a `LIMIT`.
+- **Long text may fail,** where DataFusion answers. It is an error if the keys of a group are together
+  longer than 64 KiB, or if a row of the first rows by an order is, with what it is ordered by. No
+  plan can tell: leave such queries, as a `GROUP BY` of whole documents, to a session without WCOL.
+- **Memory is the session's pool's:** half of it at most, taken when the query starts. If the pool has
+  less left, WCOL asks for half as much until it is given it, and plans the query again for that. It
+  fails if there is not 64 MiB, and a pool under 128 MiB is DataFusion's alone. Without a limit on the
+  pool, it is up to half of the machine's.
+- **It writes to temporary files** past that, in the system's folder for them (`TMPDIR`). The folders
+  and the limit of the session's disk manager are not WCOL's, so set `TMPDIR` too if you chose a
+  larger disk. In a session that allows no temporary files, WCOL does nothing.
+- **Its threads are its own,** as many as `target_partitions`, beside DataFusion's.
+- **A file may be replaced between queries.** WCOL keeps the metadata of files it has read, up to
+  50 MiB, and reads it again once a file is another.
 
 ## A WCOL query as a table
 
@@ -91,12 +160,13 @@ WCOL is asked only where its answer is DataFusion's:
   `COUNT(DISTINCT)`, `MIN`, `MAX`, and `SUM` and `AVG` of `INTEGER` and `BIGINT`. Keys and arguments
   may be columns, constants, `length`, `date_trunc` and `extract` from a year to a minute, `CASE`, small
   integers added or taken away, and `regexp_replace` with a constant pattern and no flags.
-- **What stays with DataFusion:** joins, windows, `ROLLUP`, other functions, and keys, `MIN`, `MAX`
+- **What stays with DataFusion:** joins, windows, `ROLLUP`, other functions, `MIN` and `MAX` of text, and keys, `MIN`, `MAX`
   and orders of floats. So does a grouping whose filter is one that a scan does not take. Patterns
   with `\w`, `\d`, `\s` or `\b` stay too: they match all of Unicode there, and ASCII in WCOL.
 - **A table of SQL that is itself grouped, or has a subquery,** is as without the rule. WCOL would
   have to run it to plan a query over it.
-- **Text past 16 KiB:** `MIN` and `MAX` of it are an error, where DataFusion answers.
+- **Text past 64 KiB** may be an error, as a group's key or in the first rows by an order, where
+  DataFusion answers.
 - **An `AVG` of large `BIGINT`s may differ in its last digits.** WCOL adds them up exactly, and
   DataFusion as doubles.
 - **Between rows that tie at a `LIMIT`,** either may be given, as with DataFusion alone.

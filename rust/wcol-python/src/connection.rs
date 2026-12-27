@@ -11,7 +11,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use wcol::export::{Options, Progress, Target, Unfinished, Written};
 use wcol::package::{self, part_of_memory, Named, CLOSED, PANICKED};
-use wcol::query::Query;
+use wcol::query::{check_written_here, Query};
 use wcol::{Executor, Threads};
 
 use crate::answer::{Answer, Reading};
@@ -62,13 +62,13 @@ impl Connection {
     /// Run `sql` once it is its turn, and write its answer as Parquet to `to`, a file, or a folder
     /// if it ends in a separator: the rows, bytes and files written.
     fn export(&self, py: Python<'_>, sql: String, to: PathBuf) -> PyResult<(u64, u64, usize)> {
+        check_written_here(&to).map_err(Failure::from)?;
         let _turn = self.turn(py)?;
         let stop = AtomicBool::new(false);
-        let target = Target::named(to);
         let exported = self.run(py, sql, &stop, |query, threads| {
-            let begin = || Unfinished::begin(target.clone(), &Progress::default());
+            let begin = |target| Unfinished::begin(target, &Progress::default());
             let on = Executor::Threads(threads);
-            Ok(query.export(&target, &Options::default(), on, &stop, begin)?)
+            Ok(query.export(Target::named(to), &Options::default(), on, &stop, begin)?)
         })?;
         let Written { rows, bytes, files } = exported.written;
         Ok((rows, bytes, files))

@@ -191,6 +191,51 @@ fn a_sink_on_a_full_disk_fails_a_run_that_may_be_retried() {
     }
 }
 
+/// A sink that fails for a reason of its caller's, as a reader in another language may: at its
+/// first write, or, `buffered`, only the flush.
+#[derive(Clone)]
+struct FailsWith {
+    buffered: bool,
+    why: WcolError,
+}
+
+impl std::io::Write for FailsWith {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self.buffered {
+            true => Ok(bytes.len()),
+            false => Err(std::io::Error::other(self.why.clone())),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other(self.why.clone()))
+    }
+}
+
+/// What a sink says of its own failure leaves the run as it went in: its class, by which a program
+/// decides whether to try again, its source and its words.
+#[test]
+fn a_sinks_own_error_leaves_the_run_whole() {
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = json_job(&file, sql, 3, "") else {
+        panic!("expected json");
+    };
+    let classes = [ErrorClass::Refused, ErrorClass::BadInput, ErrorClass::Bug];
+    for executor in executors() {
+        for (buffered, class) in [false, true]
+            .into_iter()
+            .flat_map(|b| classes.map(|c| (b, c)))
+        {
+            let why = WcolError::new(class, "no more of these").of_source(2);
+            let failing = FailsWith { buffered, why };
+            let sink = |_| failing.clone();
+            let ran = run_native(&exec, &[Source::Memory(&file)], executor, u64::MAX, sink);
+            let failed = ran.map(drop).expect_err("a sink that fails");
+            assert_eq!(WcolError::from(failed), failing.why, "{executor:?}");
+        }
+    }
+}
+
 /// A sink that panics as a step writes to it, or as its task ends and flushes it.
 #[derive(Clone, Copy, Debug)]
 enum PanicsAt {

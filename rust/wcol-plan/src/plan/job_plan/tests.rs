@@ -26,6 +26,7 @@ fn request(job: Job, footers: Vec<Arc<Plan>>, max_nodes: u32) -> PlanRequest {
         files: footers.into_iter().map(TableFile::Parquet).collect(),
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     }
@@ -263,7 +264,7 @@ fn root_fetches(plan: &JobPlan) -> Vec<Option<u64>> {
         CoordinatorStep::Limit { fetch, .. } => Some(*fetch),
         _ => None,
     };
-    root.steps.iter().filter_map(fetch).collect()
+    root.tail.steps.iter().filter_map(fetch).collect()
 }
 
 /// A capped answer's root fetches one row past the cap; a subquery's step, whose rows are not
@@ -364,5 +365,57 @@ fn a_damaged_footer_is_named_once() {
         let why = why.to_string();
         assert!(why.starts_with("Parquet footer: its Thrift"), "{why}");
         assert_eq!(why.matches("ooter: ").count(), 1, "{why}");
+    }
+}
+
+/// A host that keeps a table's statistics gets the plan of one that does not, whatever types the
+/// job gives its columns, and is refused where they are of other files than the job's.
+#[test]
+fn kept_statistics_plan_as_derived_ones_do() {
+    let fixture = |name: &str| {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/features");
+        let path = std::path::Path::new(folder).join(name);
+        Arc::new(wcol_parquet::open_plan(&path).unwrap().1)
+    };
+    let footer = fixture("tiny.parquet");
+    let file = |footer: &Arc<Plan>| TableFile::Parquet(footer.clone());
+    let files = [file(&footer), file(&footer)];
+    // As many, the second not the job's.
+    let others = [file(&footer), file(&fixture("people.parquet"))];
+    assert_ne!(others[0].rows(), others[1].rows());
+    for types in ["{}", r#"{"id":"DATE"}"#] {
+        for sql in [
+            "SELECT COUNT(*), MIN(n), MAX(n) FROM t",
+            "SELECT g, COUNT(*) AS c, SUM(n + 1) FROM t GROUP BY g ORDER BY c DESC LIMIT 2",
+            "SELECT * FROM t WHERE n > 1 ORDER BY n LIMIT 2",
+        ] {
+            let body = format!(
+                r#"{{"sources":{{"t":{{"keys":["http://x/1.parquet","http://x/2.parquet"],"types":{types}}}}},"sql":{sql:?},"output":{{"format":"json"}}}}"#
+            );
+            let plan = |statistics| {
+                let job = job_sources(&body).unwrap().0;
+                let request = request(job, vec![footer.clone(); 2], 2);
+                plan_next(
+                    &PlanRequest {
+                        statistics,
+                        ..request
+                    },
+                    &[],
+                )
+            };
+            let derived = plan(Vec::new()).unwrap();
+            let kept = plan(vec![table_statistics("t", &files)]).unwrap();
+            assert!(
+                encode_job_plan(&kept).unwrap() == encode_job_plan(&derived).unwrap(),
+                "{sql}"
+            );
+            for other in [&files[..1], &others] {
+                let refused = plan(vec![table_statistics("t", other)]);
+                assert_eq!(
+                    refused.map(drop).unwrap_err().as_str(),
+                    "statistics of other files than table t has"
+                );
+            }
+        }
     }
 }

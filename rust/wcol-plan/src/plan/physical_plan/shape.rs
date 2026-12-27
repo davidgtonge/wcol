@@ -234,11 +234,9 @@ pub(super) fn metadata_answer(
     }
     let mut rows = 0u64;
     for object in &metadata.objects {
-        // A footer's chunks are in row group order.
-        for group in object.chunks.chunk_by(|a, b| a.row_group == b.row_group) {
-            let live = group[0].rows - object.deleted(group[0].row_group).len() as u64;
-            rows = rows.checked_add(live).ok_or(PlaceError::Overflow)?;
-        }
+        let deleted: usize = object.deleted.iter().map(|rows| rows.len()).sum();
+        let live = object.rows - deleted as u64;
+        rows = rows.checked_add(live).ok_or(PlaceError::Overflow)?;
     }
     // A footer's bounds may be a deleted row's.
     let deletes = (metadata.objects.iter()).any(|object| !object.deleted.is_empty());

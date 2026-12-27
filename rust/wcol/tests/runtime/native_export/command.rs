@@ -11,10 +11,12 @@ fn a_command_that_is_done_is_not_out_of_time() {
     let source = fixture_path(RANGES);
     let query = [source.to_str().unwrap(), "SELECT COUNT(*) AS n FROM hits"];
     for output in [&[][..], &["--output", "out.parquet"]] {
-        let (read, full) = std::io::pipe().unwrap();
+        let (mut read, full) = std::io::pipe().unwrap();
         let mut fill = full.try_clone().unwrap();
-        // It waits, once the pipe is full, for the reader to go.
-        let filling = std::thread::spawn(move || while fill.write_all(&[0; 4096]).is_ok() {});
+        // One write of more than a pipe holds, which waits for the reader to go.
+        let filling = std::thread::spawn(move || fill.write_all(&[0; 1 << 20]));
+        // That it has begun: no other write then finds room before it ends.
+        read.read_exact(&mut [0]).unwrap();
         let args = [&query[..], &["--timeout", "1"], output].concat();
         let mut command = wcol(&args);
         let command = command.current_dir(&folder.0).stderr(full);
@@ -22,7 +24,7 @@ fn a_command_that_is_done_is_not_out_of_time() {
         std::thread::sleep(Duration::from_secs(3));
         assert_eq!(child.try_wait().unwrap(), None, "{output:?}: it waits");
         drop(read);
-        filling.join().unwrap();
+        assert!(filling.join().unwrap().is_err());
         assert_eq!(child.wait().unwrap().code(), Some(0), "{output:?}");
     }
     assert_eq!(folder.names(), ["out.parquet"]);

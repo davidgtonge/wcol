@@ -19,7 +19,9 @@ use wcol_exec::program::types::{
     AggKind, AggValue, Apply, GroupValue, Operand, Window, WindowFunction,
 };
 use wcol_exec::program::types::{SortKey, SortTarget};
-use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
+use wcol_exec::tasks::finalise::coordinator::{
+    CoordinatorStep, ExportColumn, ExportFormat, FinaliseSink, TailProgram,
+};
 
 /// Result columns for `plan` under the frontend's `SELECT` list `output`. An aggregate's row
 /// holds its keys, then its aggregates; a footer answer's, its aggregates.
@@ -84,19 +86,17 @@ fn order_steps(sort: Vec<SortKey>, limit: Option<Limit>) -> Vec<CoordinatorStep>
 }
 
 /// A row root's steps: its `windows`, then `sort`, `limit` and `project` over the rows it
-/// gathers, then its Parquet file, if it writes one ([`row_file`]).
+/// gathers.
 pub fn row_steps(
     windows: &[Window],
     sort: &[SortKey],
     limit: Option<Limit>,
     project: Option<&[u32]>,
-    file: Option<CoordinatorStep>,
 ) -> Vec<CoordinatorStep> {
     let windows = (!windows.is_empty()).then(|| CoordinatorStep::Window(windows.to_vec()));
     let mut steps: Vec<_> = windows.into_iter().collect();
     steps.extend(order_steps(sort.to_vec(), limit));
     steps.extend(project.map(|project| CoordinatorStep::Project(project.to_vec())));
-    steps.extend(file);
     steps
 }
 
@@ -110,7 +110,6 @@ pub fn window_root_steps(
     sort: &[SortKey],
     limit: Option<Limit>,
     project: Option<&[u32]>,
-    file: Option<CoordinatorStep>,
 ) -> WcolResult<Vec<CoordinatorStep>> {
     let mut sums = Vec::new();
     for window in windows {
@@ -120,7 +119,7 @@ pub fn window_root_steps(
     }
     let told = (!sort.is_empty() && !sums.is_empty()).then_some(CoordinatorStep::IntegerSums(sums));
     let mut steps: Vec<_> = told.into_iter().collect();
-    steps.extend(row_steps(&[], sort, limit, project, file));
+    steps.extend(row_steps(&[], sort, limit, project));
     Ok(steps)
 }
 
@@ -157,21 +156,21 @@ pub fn window_task_steps(
     steps
 }
 
-/// A row root's Parquet file for a Parquet `sink`, of the result columns `results`
-/// ([`row_export`]).
-pub fn row_file(
+/// Where a row root's rows go for `sink`: row frames, or a Parquet file of the result columns
+/// `results` ([`row_export`]).
+pub fn row_sink(
     sink: Sink,
     catalog: &[CatalogColumn],
     windows: &[Window],
     results: &[ResultColumn],
-) -> WcolResult<Option<CoordinatorStep>> {
+) -> WcolResult<FinaliseSink> {
     let Sink::Parquet(format) = sink else {
-        return Ok(None);
+        return Ok(FinaliseSink::Rows);
     };
-    Ok(Some(CoordinatorStep::Parquet {
+    Ok(FinaliseSink::Parquet {
         format,
         columns: row_export(catalog, windows, results)?,
-    }))
+    })
 }
 
 /// The Parquet column of each of a row query's result columns `results`, in order: a scanned or
@@ -322,14 +321,14 @@ pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
         .collect())
 }
 
-/// An aggregate export's finalizer steps: [`finalize_steps`], then the result columns in
+/// An aggregate export's finalizer tail: [`finalize_steps`], then the result columns in
 /// `SELECT` order, then one Parquet file of them, each held as [`group_held`] says.
-pub fn export_steps(
+pub fn export_tail(
     merge: &Merge,
     columns: &[ResultColumn],
     catalog: &[CatalogColumn],
     format: ExportFormat,
-) -> WcolResult<Vec<CoordinatorStep>> {
+) -> WcolResult<TailProgram> {
     let mut steps = finalize_steps(merge)?;
     let export = columns.iter().map(|result| {
         let held = group_held(row_operand(merge, result.column), merge, catalog)?;
@@ -339,11 +338,13 @@ pub fn export_steps(
     steps.push(CoordinatorStep::Project(
         columns.iter().map(|c| c.column).collect(),
     ));
-    steps.push(CoordinatorStep::Parquet {
-        format,
-        columns: export,
-    });
-    Ok(steps)
+    Ok(TailProgram {
+        steps,
+        sink: FinaliseSink::Parquet {
+            format,
+            columns: export,
+        },
+    })
 }
 
 /// What column `column` of a finalized group's row holds: its keys, then its aggregates, then the

@@ -27,11 +27,7 @@ fn passing_rows(input_ports: u32, output_ports: u32) -> WcolResult<StreamPoolSes
     let program = FinaliseProgram {
         producer_count: input_ports,
         input: FinaliseInput::Rows,
-        catalog: Vec::new(),
-        group_by: Vec::new(),
-        aggregates: Vec::new(),
-        computed: Vec::new(),
-        steps: Vec::new(),
+        tail: Default::default(),
     };
     let task = FinaliseTask::open(&program, input_ports, 1, SLOT as usize, RunParts::Any)?;
     let driver = Driver::Finalise(Box::new(task));

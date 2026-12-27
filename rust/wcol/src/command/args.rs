@@ -14,7 +14,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::export::{Options, Target};
-use crate::open_file::is_elsewhere;
+use crate::open_file::{check_written_here, is_elsewhere};
 use wcol_host::usable_memory::{budget_of, usable_memory};
 
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
@@ -313,9 +313,7 @@ fn parse_output(
             _ => Err("--partition-by and the --target options are --output's".into()),
         };
     };
-    if is_elsewhere(Path::new(&name)) {
-        return Err("--output writes to this machine only, not to S3 or a URL".into());
-    }
+    check_written_here(Path::new(&name)).map_err(|why| format!("--output: {why}"))?;
     let target = match Target::named(name.into()) {
         Target::File(name) if !options.partition_by.is_empty() => Target::Folder(name),
         Target::File(_) if options.target_file_bytes.is_some() => {
@@ -381,6 +379,16 @@ mod tests {
         ];
         for files in whole {
             assert!(source(files).is_ok(), "{files}");
+        }
+    }
+
+    #[test]
+    fn an_answer_is_written_only_to_this_machine() {
+        for name in ["s3://b/k.parquet", "https://a.b/c/?signature=d"] {
+            let args = ["a.parquet", "SELECT 1", "--output", name].map(OsString::from);
+            let why = parse_args(args.into_iter()).err().unwrap();
+            let expected = "--output: answers are written to this machine only, not to S3 or a URL";
+            assert_eq!(why, expected);
         }
     }
 

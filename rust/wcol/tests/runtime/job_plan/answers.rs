@@ -14,6 +14,7 @@ fn rows_graph(sql: &str) -> ExecutionPlan {
         files: vec![TableFile::Parquet(footer(&hits_subset()))],
         iceberg: Vec::new(),
         append: None,
+        statistics: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -61,7 +62,7 @@ fn root_steps(exec: &ExecutionPlan) -> Vec<CoordinatorStep> {
     let TaskProgram::Finaliser(finaliser) = root.program.clone() else {
         panic!("the root is a finaliser");
     };
-    finaliser.steps
+    finaliser.tail.steps
 }
 
 fn root_limit_fetch(exec: &ExecutionPlan) -> u64 {

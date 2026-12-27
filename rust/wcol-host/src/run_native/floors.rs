@@ -178,10 +178,10 @@ fn scan_floor(bytes: u64, turns: Turns) -> ScanFloor {
 }
 
 /// The config of the table `program`'s task holds, which the host sizes to a share: a
-/// reducer's that spills, or a merging finaliser's; `None` for any other task.
+/// reducer's, or a merging finaliser's; `None` for any other task.
 fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Config>, WcolError> {
     match program {
-        TaskProgram::Reducer(reducer) if reducer.spill.is_some() => {
+        TaskProgram::Reducer(reducer) => {
             reduce::config(reducer, BUDGET_SHARE, frame_bytes(slots.output))
                 .map(Some)
                 .map_err(WcolError::from)
@@ -194,7 +194,7 @@ fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Co
             }
             finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => Ok(None),
         },
-        TaskProgram::Reducer(_) | TaskProgram::Scan(_) | TaskProgram::Join(_) => Ok(None),
+        TaskProgram::Scan(_) | TaskProgram::Join(_) => Ok(None),
     }
 }
 
@@ -203,9 +203,7 @@ fn with_target(program: &TaskProgram, target: u64) -> TaskProgram {
     match program {
         TaskProgram::Reducer(reducer) => {
             TaskProgram::Reducer(reduce::program::HashReducerProgram {
-                spill: reducer
-                    .spill
-                    .map(|(_, partition)| (SpillTarget::Bytes(target), partition)),
+                spill: (SpillTarget::Bytes(target), reducer.spill.1),
                 ..reducer.clone()
             })
         }

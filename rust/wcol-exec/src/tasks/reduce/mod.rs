@@ -141,7 +141,7 @@ impl ReduceTask {
         }
         let unsupported =
             |e: Unsupported| WcolError::from(e).context("the reducer cannot run this program");
-        let (target, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
+        let (target, partition) = program.spill;
         if target == SpillTarget::HostShare {
             return Err(unsupported(Unsupported::Unsized));
         }
@@ -266,7 +266,6 @@ impl Unsupported {
             Self::Config(ConfigError::Invalid(_))
             | Self::NoSuchColumn(_)
             | Self::NotANumber(_)
-            | Self::SpillOff
             | Self::Unsized
             | Self::Invalid(_)
             | Self::Budget(_) => ErrorClass::Bug,
@@ -298,7 +297,6 @@ impl fmt::Display for Unsupported {
             Self::Config(ConfigError::Invalid(_))
             | Self::NoSuchColumn(_)
             | Self::NotANumber(_)
-            | Self::SpillOff
             | Self::Unsized => write!(f, "{self:?}"),
         }
     }

@@ -1,4 +1,4 @@
-//! Requests that end once whoever wanted them no longer does.
+//! Work that ends once whoever wanted it no longer does.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

@@ -1,35 +1,26 @@
 //! A query server: SQL over HTTP, answered on the native host. A table is of Parquet or CSV files on
-//! this machine, or an Iceberg one of a catalog's, whose files are in S3 or storage that speaks its
-//! protocol ([`tables`]).
+//! this machine, of Parquet files in S3 or at URLs, or an Iceberg one of a catalog's ([`tables`]).
 //!
 //! A [`Server`](server::Server) answers a bounded number of queries at once
 //! ([`Turns`](wcol_remote::turns::Turns)), each over its tables as they were last looked at
 //! ([`versions`]), the heavy ones in the background ([`background`]). An [`Engine`](engine::Engine)
-//! plans and runs each, until it is to [`stop`].
+//! plans and runs each, until it is to stop. What bounds a request is `wcol-request`'s.
 //!
-//! A [`Lake`](lake::Lake), where there is one, reads the Iceberg tables: a REST catalog, or AWS
-//! Glue, says where a table's metadata is ([`catalog`]); the planner reads the metadata and names
-//! the data files, whose byte ranges are fetched for it (`wcol-remote`). Between queries it keeps
-//! metadata and footers in memory ([`kept`]) and blocks of data files on local disk ([`blocks`],
-//! [`s3fifo`]).
+//! Of a catalog's Iceberg tables, a [`Lake`](wcol_lake::Lake) says which files they are of. Their
+//! footers are kept in memory between queries ([`footers`]). All files elsewhere are
+//! read by byte ranges (`wcol-remote`) through one cache of blocks on local disk (`wcol-cache`,
+//! [`remote`]).
 //!
-//! It can stand in front of Amazon Athena, which then answers what it does not ([`athena`]).
+//! It can stand in front of Amazon Athena, which then answers what it does not (`wcol-athena`).
 
 #![warn(clippy::unwrap_used)]
 
-pub mod athena;
-pub mod aws;
 mod background;
-pub mod blocks;
 pub mod callers;
-pub mod catalog;
 pub mod engine;
-mod kept;
-pub mod lake;
+pub mod footers;
 mod prefetch;
-pub mod room;
-mod s3fifo;
+pub mod remote;
 pub mod server;
-pub mod stop;
 pub mod tables;
 mod versions;

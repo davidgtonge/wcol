@@ -1,0 +1,22 @@
+[package]
+name = "wcol-datafusion-bench"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "ClickBench in DataFusion alone, and over a table of WCOL's"
+license = "MIT"
+publish = false
+
+# Its own workspace, so that the tests of `wcol-datafusion` do not wait for DataFusion's Parquet reader.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+wcol = { path = "../../wcol", default-features = false, features = ["native"] }
+wcol-datafusion = { path = ".." }
+cpu-time = "1"
+datafusion = { version = "56", default-features = false, features = ["sql", "parquet", "compression", "datetime_expressions", "regex_expressions", "string_expressions", "unicode_expressions"] }
+mimalloc = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

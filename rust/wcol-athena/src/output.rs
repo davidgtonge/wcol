@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
 use wcol_remote::s3::{Headers, Object};
-use wcol_remote::stop::Until;
 
-use super::request::{ResultConfiguration, Start};
-use super::Athena;
+use crate::client::Athena;
+use crate::request::{ResultConfiguration, Start};
 
 /// How long a workgroup's settings are used before they are asked for again.
 const FRESH: Duration = Duration::from_secs(60);

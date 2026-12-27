@@ -27,10 +27,10 @@ fn main() {
             let asked = Instant::now();
             let answer = agent
                 .post(url)
-                .send_string(sql)
-                .map(ureq::Response::into_string);
+                .send(sql)
+                .and_then(|mut answer| answer.body_mut().read_to_string());
             match answer {
-                Ok(Ok(_)) => times.push(asked.elapsed().as_secs_f64() * 1000.0),
+                Ok(_) => times.push(asked.elapsed().as_secs_f64() * 1000.0),
                 _ => failed += 1,
             }
         }

@@ -1,8 +1,4 @@
-//! A server in front of Amazon Athena, which is optional: Athena answers the queries that the server
-//! does not ([`beside`]), and the server Athena's own API ([`api`]). Nothing else here knows of it but
-//! [`server`](crate::server), which hands it both.
-//!
-//! This is Athena's client: a query is started, asked after until it ends, and its rows read a page
+//! Athena's client: a query is started, asked after until it ends, and its rows read a page
 //! at a time, into the JSON WCOL answers with.
 
 use std::thread;
@@ -11,18 +7,12 @@ use std::time::Duration;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Number, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::stop::Until;
+use wcol_remote::aws::Api;
+use wcol_remote::s3::Config;
 use wcol_remote::sign::hex;
-use wcol_remote::stop::Until;
 
-use crate::aws::Api;
-use crate::room::Share;
-
-mod api;
-pub(crate) mod beside;
-mod executions;
-mod output;
-mod request;
-mod result_set;
+use wcol_request::room::Share;
 
 /// Between asking whether a query has ended: longer each time, as a long one's end is no nearer.
 const FIRST_POLL: Duration = Duration::from_millis(100);
@@ -38,7 +28,7 @@ const SAFE_INTEGER: u64 = (1 << 53) - 1;
 pub const CATALOG: &str = "AwsDataCatalog";
 
 pub struct Athena {
-    pub api: Api,
+    pub(crate) api: Api,
     /// What a query's table names are in.
     pub database: String,
 }
@@ -54,6 +44,18 @@ pub struct Delegated {
 }
 
 impl Athena {
+    /// The Athena of `config`, asked of `database`.
+    pub fn new(config: Config, database: String) -> WcolResult<Self> {
+        let api = Api::new(config, "AmazonAthena")?;
+        Ok(Self { api, database })
+    }
+
+    /// Athena's answer to a client's own `request`, and its status, an error's too. It is asked once,
+    /// as a client asks again itself.
+    pub(crate) fn forward(&self, action: &str, request: &Value) -> (u16, Value) {
+        (self.api.send(action, request)).unwrap_or_else(|why| unheard(&why))
+    }
+
     /// Run `sql`, for as long as Athena lets it, `until` then, and read at most
     /// `row_cap` rows (0: all), as many as `share` finds room for.
     pub fn run(
@@ -75,7 +77,7 @@ impl Athena {
         if until.is_over() {
             // Else it is paid for to its end.
             let theirs = json!({ "QueryExecutionId": id });
-            let _ = self.api.forward("StopQueryExecution", &theirs);
+            let _ = self.forward("StopQueryExecution", &theirs);
         }
         finished.map_err(|why| why.context(format!("Athena's query {id}")))
     }
@@ -157,6 +159,12 @@ impl Athena {
             }
         }
     }
+}
+
+/// What a client is told of an answer of Athena's that did not come, for `why`.
+pub(crate) fn unheard(why: &WcolError) -> (u16, Value) {
+    let why = json!({ "__type": "InternalServerException", "Message": why.as_str() });
+    (500, why)
 }
 
 /// Whether a query of `status` has its rows; an error if it never will.

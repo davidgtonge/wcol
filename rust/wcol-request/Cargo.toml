@@ -1,0 +1,14 @@
+[package]
+name = "wcol-request"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "What bounds a server's request: how long it is wanted, and the memory its answer holds until it is sent"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+wcol-data = { path = "../wcol-data" }
+wcol-http = { path = "../wcol-http" }

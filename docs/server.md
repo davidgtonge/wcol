@@ -1,6 +1,6 @@
 # The query server
 
-`wcol-server` answers SQL over HTTP. It reads Parquet and CSV files on its own machine, and Iceberg tables in S3 or storage that speaks its protocol. A query may join both.
+`wcol-server` answers SQL over HTTP. It reads Parquet and CSV files on its own machine, Parquet files in S3 and at URLs, and Iceberg tables in S3 or storage that speaks its protocol. A query may join any of them.
 
 The [`wcol` command](command.md) opens its files anew for each query. The server keeps them open, with what it has read of their footers. On ClickBench's 100M rows on a laptop, five short queries took 8 to 15 ms less each than the command took.
 
@@ -17,9 +17,29 @@ wcol-server --source hits=hits.parquet --source names=names.csv
 curl localhost:8080/query -d 'SELECT COUNT(*) FROM hits'
 ```
 
-`--source NAME=FILE,...` names a table and its files, as the command's does: Parquet files of one schema, or one CSV file. `--types COLUMN=TYPE,...` after it types that table's columns. Files at a URL or in S3 are refused here for now: the command reads those.
+`--source NAME=FILE,...` names a table and its files, as the command's does: Parquet files of one schema, or one CSV file. `--types COLUMN=TYPE,...` after it types that table's columns.
 
 The server looks at each file every 5 s. One that was replaced is opened anew, and queries that are running finish on the old one. Replace a file by a rename. If it is written over in place, queries of it fail with status 503 until the server has looked again.
+
+## Files in S3 and at URLs
+
+```sh
+wcol-server --source hits=https://example.com/hits.parquet --cache 20000000000 --cache-dir /mnt/ssd
+```
+
+`--source` also takes Parquet files in S3 and at URLs, named [as for the command](command.md#files-in-s3-and-at-urls), with the same settings for S3 and the same limits. Only who starts the server names files: a query reads the tables it is given, and no other address.
+
+The first query to need a part of a file fetches it, and the server keeps it in [the cache](#the-cache). The server asks every 5 s whether each file changed, which is one small request a file. One that did is opened anew, and nothing kept of the old one is used for it. Until then, a query that needs a part of the old one that was not kept fails with status 503.
+
+- **What tells that a file changed** is its size, its `ETag` and its `Last-Modified` time: it is another file if any of them differs. A file replaced by another of the same size, with its time kept or within the same second, is not seen as new where the server's `ETag` goes by size and time too, as nginx's does. Answers may then mix the old file with the new one until the server is restarted. Give a new file a new name where that may happen.
+- **These requests go on when nobody asks anything**, about 520,000 a month for each file, and S3 bills them.
+- **A site that cannot be reached for over 60 s** makes its tables fail with status 503, even where all that a query needs is in the cache, as they may have changed.
+
+## The cache
+
+Blocks of files in S3 and at URLs, those of Iceberg tables included, are kept on local disk. `--cache` says how much of it, and `--cache-dir` where. The folder must exist, as making it would hide that a disk is not mounted. A fast disk is best, and not one held in memory, such as `/tmp` on some Linux systems. When it is full, blocks that several queries read stay longest (S3-FIFO). If the disk fails to take a block, queries go on without it, and `/status` counts it under `unwritten`.
+
+The cache is empty after a restart, and its file goes with the process. Files on the server's own machine are read where they are. It keeps blocks of files, and no answers.
 
 ## Iceberg tables
 
@@ -29,7 +49,7 @@ WCOL_CATALOG_URI=https://catalog.example WCOL_CATALOG_TOKEN=... wcol-server --ta
 
 `--table NAME=NAMESPACE.TABLE` names a table of an Iceberg REST catalog. `WCOL_CATALOG_WAREHOUSE` gives its warehouse, if it needs one. S3 and its credentials are found as the AWS tools find them: `AWS_ACCESS_KEY_ID` and the variables beside it, a web identity, a container's role, or a profile of the shared files. The role of an EC2 machine is not used here. Without any, requests are not signed, which a public bucket allows.
 
-The catalog is asked every 5 s for each table's current version, each table by itself, so one that is slow or cannot be reached holds up no other. The server keeps the tables' metadata and footers in memory, and blocks of their files on local disk. It keeps no answers.
+The catalog is asked every 5 s for each table's current version, each table by itself, so one that is slow or cannot be reached holds up no other. An answer of the catalog's may take 15 s, and the first question to it is two. One of over 64 MiB is refused. The server keeps the tables' metadata and footers in memory, and blocks of their files in [the cache](#the-cache).
 
 ## Asking
 
@@ -72,7 +92,8 @@ Each can be a flag, or be set in the environment. A flag goes first.
 | `--heavy` | `WCOL_HEAVY` | 128 MiB | Bytes a query scans to be a heavy one |
 | `--time-limit` | `WCOL_TIME_LIMIT` | 30 | Seconds a query may work, without the wait for its turn |
 | `--row-cap` | `WCOL_ROW_CAP` | 100,000 | The most rows of an answer |
-| `--cache` | `WCOL_CACHE` | 1 GiB | Bytes of disk for blocks of Iceberg tables' files. More saves reads from S3 |
+| `--cache` | `WCOL_CACHE` | 1 GiB | Bytes of disk for [the cache](#the-cache) |
+| `--cache-dir` | `WCOL_CACHE_DIR` | `TMPDIR`, or `/tmp` | The folder on disk for the cache |
 
 Heavy queries run in the background on half the cores, half as many at once, so that short ones stay fast beside them. If one person asks one query at a time, set `--at-once 1` and a large `--heavy`: each then has all the memory and cores.
 
@@ -92,7 +113,7 @@ An image built on an ARM machine runs on ARM only (Graviton), and one built on x
 
 - **Who can reach it**: in the image, `WCOL_LISTEN` is `0.0.0.0:8080`, every address of the container, and there is no authentication. `-p 127.0.0.1:8080:8080` lets only the host's own programs in, where `-p 8080:8080` lets in the host's whole network. Elsewhere, let only its clients reach the port, by a security group or a network policy, or put a proxy that authenticates before it.
 - **Its name**: containers that ask it by a service's name, such as `http://wcol:8080`, need `-e WCOL_HOST=wcol`.
-- **Disk**: the cache and what queries spill are under `/tmp`. If the container's own disk is read-only, mount a volume there. Do not mount memory, as it would count towards the limit. The cache is empty after a restart.
+- **Disk**: the cache and what queries spill are under `/tmp`, unless `--cache-dir` puts the cache elsewhere. If the container's own disk is read-only, mount a volume there. Do not mount memory, as it would count towards the limit.
 - **Health**: ECS and Kubernetes ignore the image's own health check, so give `GET /health` on port 8080 to the load balancer or the pod's probes. For a check that is a command, there is `/usr/local/bin/wcol-server --health`.
 - **No shell**: the image has none, nor a package manager. `kubectl debug` can bring one beside it.
 - **User**: it runs as user 10001, needs no privileges, and takes a read-only disk. Files it reads must be readable by that user.

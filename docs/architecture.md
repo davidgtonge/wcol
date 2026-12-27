@@ -63,10 +63,14 @@ rust/
   wcol-plan/       plan/sql_parser, plan/logical, plan/physical_plan, plan/job_plan
   wcol-host/       run_native: the native host, which runs a planned graph in one process
   wcol/            the bench and CLI binaries, queries over files, the end-to-end tests
-  wcol-remote/     files in S3 and at URLs, read by ranges, for the wcol command
+  wcol-remote/     files in S3 and at URLs, read by ranges, for the wcol command and server
+  wcol-athena/     Athena beside wcol-server: its client, and its API for its own clients
+  wcol-request/    how long a server's request is wanted, and the memory its answer holds
+  wcol-lake/       which files an Iceberg table of a catalog is of, for wcol-server
+  wcol-cache/      blocks of files elsewhere kept on local disk, under S3-FIFO, for wcol-server
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
-  wcol-server/     SQL over files and Iceberg tables in S3, answered over HTTP on the native host
+  wcol-server/     SQL over files, here and elsewhere, and Iceberg tables, answered over HTTP on the native host
   wcol-http/       the HTTP/1.1 server of those two
   wcol-arrow/      wcol's answers as the arrow crates' record batches
   wcol-datafusion/ a WCOL query as a table of DataFusion's: a workspace of its own

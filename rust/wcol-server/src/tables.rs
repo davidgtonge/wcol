@@ -4,12 +4,14 @@
 use std::sync::Arc;
 
 use wcol::query;
+use wcol_lake::Snapshot;
 use wcol_plan::plan::job::IcebergName;
 
 /// A table under its name in the SQL.
 #[derive(Clone, Debug)]
 pub enum Table {
-    /// Of Parquet files of one schema, or a CSV file, on this machine.
+    /// Of Parquet files of one schema, on this machine, in S3 or at URLs; or of a CSV file, on this
+    /// machine.
     Files(query::Table),
     /// Of the catalog's.
     Iceberg { name: String, of: IcebergName },
@@ -30,13 +32,4 @@ pub enum Version {
     /// Its files, open, and what planning needs of them.
     Files(Arc<query::Tables>),
     Snapshot(Snapshot),
-}
-
-/// An Iceberg table as of one of its snapshots.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Snapshot {
-    pub name: String,
-    pub of: IcebergName,
-    /// Its metadata file.
-    pub location: String,
 }

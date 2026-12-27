@@ -54,17 +54,24 @@ const MATH_FNS: [MathFn; 5] = [
     MathFn::Log10,
     MathFn::Exp,
 ];
-const CASTS: [CastTo; 10] = [
-    CastTo::Int32,
-    CastTo::Int64,
-    CastTo::Float,
-    CastTo::Date(TimeUnit::Seconds),
-    CastTo::Date(TimeUnit::Millis),
-    CastTo::Date(TimeUnit::Micros),
-    CastTo::Date(TimeUnit::Nanos),
-    CastTo::TryInt32,
-    CastTo::TryInt64,
-    CastTo::TryFloat,
+/// What a [`CAST`] writes: a number's type, or the day of a TIMESTAMP.
+#[derive(Clone, Copy, PartialEq)]
+enum Cast {
+    To(CastTo),
+    Day(TimeUnit),
+}
+
+const CASTS: [Cast; 10] = [
+    Cast::To(CastTo::Int32),
+    Cast::To(CastTo::Int64),
+    Cast::To(CastTo::Float),
+    Cast::Day(TimeUnit::Seconds),
+    Cast::Day(TimeUnit::Millis),
+    Cast::Day(TimeUnit::Micros),
+    Cast::Day(TimeUnit::Nanos),
+    Cast::To(CastTo::TryInt32),
+    Cast::To(CastTo::TryInt64),
+    Cast::To(CastTo::TryFloat),
 ];
 const FIELDS: [DateField; 12] = [
     DateField::Year,
@@ -173,7 +180,12 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::Cast { column, to } => {
             out.push(CAST);
             push_var(out, u64::from(column));
-            push_tag(out, &CASTS, to);
+            push_tag(out, &CASTS, Cast::To(to));
+        }
+        &ColumnExpr::Day { column, unit } => {
+            out.push(CAST);
+            push_var(out, u64::from(column));
+            push_tag(out, &CASTS, Cast::Day(unit));
         }
         &ColumnExpr::Math { column, f } => {
             out.push(MATH);
@@ -350,10 +362,13 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
             right: cur.var_u32()?,
             of: read_type(cur)?,
         },
-        CAST => ColumnExpr::Cast {
-            column: cur.var_u32()?,
-            to: cur.tag(&CASTS, "cast")?,
-        },
+        CAST => {
+            let column = cur.var_u32()?;
+            match cur.tag(&CASTS, "cast")? {
+                Cast::To(to) => ColumnExpr::Cast { column, to },
+                Cast::Day(unit) => ColumnExpr::Day { column, unit },
+            }
+        }
         MATH => ColumnExpr::Math {
             column: cur.var_u32()?,
             f: cur.tag(&MATH_FNS, "math function")?,

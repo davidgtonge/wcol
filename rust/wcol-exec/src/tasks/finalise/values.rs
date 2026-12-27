@@ -86,9 +86,9 @@ impl GroupOrder {
     };
 
     /// The order a merge's final values take from `steps`, and the steps left to its tail: the
-    /// first sort and the first limit, with only projections before them. A
-    /// projection keeps its columns' ids and the rows' order, so it may run after them. No sort
-    /// is left to the tail: a second, or one after the limit, is the planner's bug.
+    /// first sort and the first limit, with only projections before them. A projection keeps its
+    /// columns' ids and the rows' order, so it may run after them. No sort is left to the tail:
+    /// a second, or one after the limit, is the planner's bug.
     pub(crate) fn split(steps: &[CoordinatorStep]) -> WcolResult<(Self, Vec<&CoordinatorStep>)> {
         let mut order = Self::KEYS;
         let mut rest = Vec::with_capacity(steps.len());

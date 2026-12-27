@@ -79,8 +79,8 @@ pub(crate) use resize::{
 
 pub(crate) struct GroupTable {
     len: usize,
-    /// How [`group`] gives a key its group: set only while the table is empty, so its groups
-    /// are all found one way.
+    /// How [`group`] gives a key its group: only [`clear`] changes it, so a table's groups are
+    /// all found one way.
     find: Find,
     /// Groups the table has room for: its keys', rows' and hashes' capacity.
     groups: usize,
@@ -223,13 +223,8 @@ impl GroupTable {
         self.sketches.bytes()
     }
 
-    /// Have the empty table find its groups as `find` says.
-    pub(crate) fn set_find(&mut self, find: Find) {
-        assert!(
-            self.is_empty(),
-            "a table holding groups changed how it finds them"
-        );
-        self.find = find;
+    pub(crate) fn find(&self) -> Find {
+        self.find
     }
 }
 

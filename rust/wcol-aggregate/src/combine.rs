@@ -637,9 +637,8 @@ impl Local {
     /// Empty the table, whose `groups` a flush sent, for the next filling. Returns what forwards
     /// in its place from here on, if Adaptive finds that combining no longer pays.
     fn refill(&mut self, c: &mut Common, groups: usize) -> Option<Forward> {
-        clear(&mut self.table);
         self.intake = bypass::next(self.intake, COMBINING);
-        self.table.set_find(self.intake.find());
+        clear(&mut self.table, self.intake.find());
         let states = 8 * c.config.schema.row_words();
         let adapt = self.adapt.as_mut()?;
         if !adapt.weigh(groups, states, c.shape.row_bytes()) {

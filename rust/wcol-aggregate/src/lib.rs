@@ -107,7 +107,7 @@ pub use schema::{canonical_key_hash, key_hash};
 pub use spill::{SpillStats, Volume};
 pub use stats::ReduceStats;
 use stream::{Frame, FrameKind, StreamError, StreamState};
-use table::{GroupTable, Part, TableRows};
+use table::{Find, GroupTable, Part, TableRows};
 
 /// An operation's identity. 64 bits, so ids never repeat within a job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -516,7 +516,8 @@ struct Run {
 /// What a reducer does once a spill is done. `widen` is the column the spill was for, if any,
 /// which the emptied table widens first.
 enum Then {
-    /// Apply the rest of the pending frame, whose next row found no room.
+    /// Apply the rest of the pending frame, whose next row found no room, to a filling that takes
+    /// rows as `intake` says.
     Receive {
         frame: PendingFrame,
         intake: bypass::Intake,
@@ -535,6 +536,14 @@ enum Then {
 }
 
 impl Then {
+    /// How the emptied table finds the groups it takes next.
+    fn find(&self) -> Find {
+        match self {
+            Then::Receive { intake, .. } => intake.find(),
+            Then::Rebuild { .. } | Then::Refold { .. } | Then::Finish => Find::ByKey,
+        }
+    }
+
     fn widen(&self) -> Option<Widen> {
         match *self {
             Then::Receive { widen, .. } | Then::Rebuild { widen, .. } | Then::Refold { widen } => {

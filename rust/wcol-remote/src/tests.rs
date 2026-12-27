@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError};
 
+use crate::aws::Api;
 use crate::client::{Patience, Usage};
 use crate::identity::{Identity, Role, Token};
 use crate::s3::{Config, Object, S3};
@@ -884,6 +885,60 @@ fn a_roles_keys_come_from_where_it_is() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
+/// How long `ask` takes, which is no longer wanted soon after it began.
+fn left(ask: impl FnOnce(&Until) -> WcolError) -> Duration {
+    let switch = Switch::default();
+    let until = switch.until();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            switch.set();
+        });
+        let began = Instant::now();
+        let why = ask(&until);
+        assert_eq!(why.class(), ErrorClass::Retryable, "{why}");
+        began.elapsed()
+    })
+}
+
+/// Whether its service says nothing, or that it is busy, a question that is no longer wanted ends
+/// and is not sent again.
+#[test]
+fn a_question_that_is_no_longer_wanted_ends() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let api = |reply: fn() -> Reply| {
+        let asked = Arc::clone(&asked);
+        asked.store(0, Ordering::SeqCst);
+        let address = serve("127.0.0.1:0", move |_| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            reply()
+        });
+        let config = Config {
+            endpoint: format!("http://{}", address.unwrap()),
+            service: "glue",
+            region: "eu-west-1".into(),
+            identity: None,
+        };
+        Api::new(config, "AWSGlue").unwrap()
+    };
+    let ask = |api: Api| {
+        left(|until| {
+            let answer = api.ask("GetTable", &serde_json::json!({}), until);
+            answer.unwrap_err()
+        })
+    };
+    let took = ask(api(|| {
+        thread::sleep(Duration::from_secs(4));
+        Reply::status(200)
+    }));
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+    // It ends in the pause after the first or the second answer.
+    ask(api(|| Reply::status(503)));
+    assert!(asked.load(Ordering::SeqCst) <= 2);
+}
+
 /// It would be as large the next time.
 #[test]
 fn a_services_answer_over_the_limit_is_refused() {
@@ -892,7 +947,7 @@ fn a_services_answer_over_the_limit_is_refused() {
         ..Reply::status(200)
     });
     let url = format!("http://{}/", address.unwrap());
-    let asked = Services::new(Duration::from_secs(30), 0).ask("GET", &url, &[], "");
+    let asked = Services::new(Duration::from_secs(30), 0).ask("GET", &url, &[], "", &Until::Never);
     let (class, why) = failure(asked);
     assert_eq!(class, ErrorClass::Refused);
     assert!(why.contains("over the limit of 64 MiB"), "{why}");

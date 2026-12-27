@@ -180,7 +180,8 @@ fn a_groups_decimals_are_computed_by_their_digits() {
         ]
     );
     let agg = planned.aggregate().unwrap();
-    let Some(GroupValue::Apply(kept)) = agg.keep.map(|at| agg.computed[at as usize]) else {
+    let Some(GroupValue::Apply(kept)) = agg.having.truth().map(|at| agg.computed[at as usize])
+    else {
         panic!("{agg:?}");
     };
     assert_eq!(kept.right, Operand::Int(30_000));

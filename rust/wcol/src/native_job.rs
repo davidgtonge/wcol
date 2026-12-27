@@ -14,7 +14,6 @@ use std::sync::Arc;
 use compact_parquet_thrift::parquet::scan_footer;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::footer::metadata_range;
@@ -26,7 +25,7 @@ use wcol_plan::plan::execution_graph::{ExecutionEdge, RootOutputKind};
 use wcol_plan::plan::job::{
     Dialect, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
-use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
 use wcol_host::file_at::{read_exact_at, storage_failed, temp_file, write_next};
@@ -341,16 +340,17 @@ pub fn run_job_on(
         mut graphs,
         last,
     } = run_steps(job, |steps| plan_next(request, steps), &mut run_graph)?;
-    let LastGraph {
+    let JsonGraph {
         exec,
         columns,
         row_cap,
+        ..
     } = last_graph(last.as_ref().unwrap_or(job))?;
     let json = match exec {
-        ExecutionPlan::Footer(rows) => rows_json(columns, rows, row_cap)?,
+        ExecutionPlan::Footer(rows) => rows_json(columns, rows, *row_cap)?,
         ExecutionPlan::Graph { .. } => {
             let graph = run_graph(exec, &mut tables)?;
-            let json = result_json(exec, columns, graph.root()?, row_cap)?;
+            let json = result_json(exec, columns, graph.root()?, *row_cap)?;
             graphs.push(graph);
             json
         }
@@ -358,26 +358,10 @@ pub fn run_job_on(
     Ok(JobRun { json, graphs })
 }
 
-/// A JSON job's last graph, whose root gives the answer.
-pub(crate) struct LastGraph<'a> {
-    pub exec: &'a ExecutionPlan,
-    pub columns: &'a [ResultColumn],
-    pub row_cap: u32,
-}
-
-/// `job` as the last graph of a JSON job.
-pub(crate) fn last_graph(job: &JobPlan) -> WcolResult<LastGraph<'_>> {
+/// `job` as the last graph of a JSON job, whose root gives the answer.
+pub(crate) fn last_graph(job: &JobPlan) -> WcolResult<&JsonGraph> {
     match job {
-        JobPlan::Json {
-            exec,
-            columns,
-            row_cap,
-            ..
-        } => Ok(LastGraph {
-            exec,
-            columns,
-            row_cap: *row_cap,
-        }),
+        JobPlan::Json(Stage::Last, graph) => Ok(graph),
         _ => Err("not a JSON job".into()),
     }
 }
@@ -401,8 +385,8 @@ pub(crate) fn run_steps(
     let mut graphs = Vec::new();
     let mut steps: Vec<Vec<u8>> = Vec::new();
     let mut last = None;
-    while let JobPlan::StepJson { exec, .. } | JobPlan::StepParquet { exec, .. } =
-        last.as_ref().unwrap_or(job)
+    while let JobPlan::Json(Stage::Step, JsonGraph { exec, .. })
+    | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. }) = last.as_ref().unwrap_or(job)
     {
         let kept = tables.files.len();
         let graph = run_graph(exec, &mut tables)?;

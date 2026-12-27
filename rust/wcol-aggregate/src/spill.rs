@@ -105,8 +105,8 @@ const MAX_LEVEL: u8 = 2 * HALF;
 pub(crate) enum Split {
     /// Pairs, by the hash of their group part.
     Groups { level: u8 },
-    /// By the hash each key carries: groups, or the pairs of one group, which fold so.
-    Keys { level: u8, folds: Folds },
+    /// By the hash each key carries: groups, or pairs of one group, whose fold ends so.
+    Keys { level: u8, fold: Fold },
 }
 
 impl Split {
@@ -123,22 +123,6 @@ impl Split {
 pub(crate) enum Fold {
     Ends,
     Continues,
-}
-
-/// How a source's pairs fold: into the group a partition before left in [`Common::folded`], its
-/// key `carried` bytes, or none; and how their last group `ends`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Folds {
-    pub ends: Fold,
-    pub carried: Option<usize>,
-}
-
-impl Folds {
-    /// A source that holds every pair of its groups, as the streams do.
-    pub(crate) const WHOLE: Folds = Folds {
-        ends: Fold::Ends,
-        carried: None,
-    };
 }
 
 /// The table has no room in `part`, and gets none: whether it made some without a spill. One
@@ -266,11 +250,7 @@ pub(crate) enum Target {
         heavy: Option<u64>,
     },
     /// As [`Split::Keys`] says.
-    Keys {
-        first: usize,
-        level: u8,
-        folds: Folds,
-    },
+    Keys { first: usize, level: u8, fold: Fold },
 }
 
 impl Target {
@@ -282,11 +262,7 @@ impl Target {
                 level,
                 heavy: heavy(level),
             },
-            Split::Keys { level, folds } => Target::Keys {
-                first,
-                level,
-                folds,
-            },
+            Split::Keys { level, fold } => Target::Keys { first, level, fold },
         }
     }
 
@@ -303,10 +279,11 @@ impl Target {
         }
     }
 
-    pub(crate) fn folds(self) -> Folds {
+    /// How the source's own pairs fold: one of whole groups ends each.
+    fn fold(self) -> Fold {
         match self {
-            Target::Groups { .. } => Folds::WHOLE,
-            Target::Keys { folds, .. } => folds,
+            Target::Groups { .. } => Fold::Ends,
+            Target::Keys { fold, .. } => fold,
         }
     }
 
@@ -349,7 +326,7 @@ fn receiving(s: &Schema) -> Split {
         Keys::Pairs { .. } if s.group_layout().fixed() > 0 => Split::Groups { level: 1 },
         _ => Split::Keys {
             level: 1,
-            folds: Folds::WHOLE,
+            fold: Fold::Ends,
         },
     }
 }
@@ -501,8 +478,8 @@ fn order_by_partition(resident: &mut Resident, s: &Schema, target: Target) -> Se
 #[inline]
 fn partition_of(t: &GroupTable, s: &Schema, id: usize, target: Target) -> usize {
     match target {
-        Target::Keys { level, folds, .. } => {
-            let hash = level_hash(t, s, id, Split::Keys { level, folds }, t.hash(id));
+        Target::Keys { level, fold, .. } => {
+            let hash = level_hash(t, s, id, Split::Keys { level, fold }, t.hash(id));
             digit(hash, level)
         }
         Target::Groups { level, heavy, .. } => {
@@ -653,32 +630,27 @@ pub(crate) fn settle_folds(spills: &mut Spills, target: Target) {
     let last = parts.iter_mut().find(|p| p.newest.is_some());
     if let Some(Holds::Keys { fold, .. }) = last.map(|p| &mut p.holds) {
         if *fold == Fold::Continues {
-            *fold = target.folds().ends;
+            *fold = target.fold();
         }
     }
 }
 
-/// The next partition to rebuild that holds segments, from its newest, folding into the group
-/// `carried` when one is, and where its own spills go. The last created comes first, so that a
-/// split partition's children come before the partitions after it.
-pub(crate) fn next_partition(
-    r: &mut Common,
-    carried: Option<usize>,
-) -> Result<Option<(Rebuild, Parts)>, Error> {
+/// The next partition to rebuild that holds segments, from its newest, and where its own spills
+/// go. The last created comes first, so that a split partition's children come before the
+/// partitions after it. A group [`Common::folded`] still holds goes on in the partitions of its
+/// own pairs alone.
+pub(crate) fn next_partition(r: &mut Common) -> Result<Option<(Rebuild, Parts)>, Error> {
     while let Some(p) = r.spills.partitions.pop() {
         let Some(segment) = p.newest else {
             continue;
         };
         r.meter.stats.spill.rebuilt += 1;
-        let split = match (p.holds, carried) {
-            (Holds::Groups { level }, None) => Split::Groups { level },
-            (Holds::Groups { .. }, Some(_)) => {
+        let split = match p.holds {
+            Holds::Groups { .. } if r.folded.key_len.is_some() => {
                 return Err(Error::Internal("a group folds on into whole ones"))
             }
-            (Holds::Keys { level, fold: ends }, carried) => Split::Keys {
-                level,
-                folds: Folds { ends, carried },
-            },
+            Holds::Groups { level } => Split::Groups { level },
+            Holds::Keys { level, fold } => Split::Keys { level, fold },
         };
         let rebuild = Rebuild {
             bytes: p.bytes,

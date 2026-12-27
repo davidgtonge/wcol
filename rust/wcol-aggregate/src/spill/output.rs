@@ -1,7 +1,7 @@
 //! Output of the table's groups, which are whole: pairs folded into their groups, the groups
 //! cut and sent a frame at a time.
 
-use super::{Fold, Folds};
+use super::Fold;
 use crate::agg::{self, merge_row, Agg, AggError};
 use crate::fold;
 use crate::frame;
@@ -15,7 +15,7 @@ use crate::table::{
     self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, FoldError, GroupTable, Part,
     Short,
 };
-use crate::{Charge, Common, Error, Group, Resident, Sent};
+use crate::{Charge, Common, Error, Folded, Group, Resident, Sent};
 
 /// Cut the table's groups, which are whole, to those the output keeps: those a HAVING drops gone,
 /// then a cut to any's first still owed, or a rank's, which sorts no more than it must. They go
@@ -61,7 +61,7 @@ pub(crate) fn fold(r: &mut Common) -> Result<Option<Short>, Error> {
     let (s, ws) = (&r.setup.config.schema, &mut r.ws);
     let groups = table::group_pairs(t, s, order);
     if groups == 1 {
-        return fold_alone(r, Folds::WHOLE).map(|_| None);
+        return fold_alone(r, Fold::Ends).map(|()| None);
     }
     if table::fold_room(t, s, order, groups, &mut ws.record).is_some() {
         table::reindex(t);
@@ -77,37 +77,40 @@ pub(crate) fn fold(r: &mut Common) -> Result<Option<Short>, Error> {
 }
 
 /// Fold the table's pairs, every one of one group, into [`Common::folded`], which holds any
-/// count or sum at its widest, so they never want for room: the key's length of a group that
-/// goes on in the next partition's pairs ([`Fold`]), or none once the emptied table holds it.
-pub(crate) fn fold_one(r: &mut Common, folds: Folds) -> Result<Option<usize>, Error> {
+/// count or sum at its widest, so they never want for room. There the group goes on in the next
+/// partition's pairs; or, where its fold `ends`, the emptied table holds it.
+pub(crate) fn fold_one(r: &mut Common, ends: Fold) -> Result<(), Error> {
     r.meter.charge(Charge::Finalize);
     let (t, order) = (&mut r.resident.table, &mut r.resident.order);
     if table::group_pairs(t, &r.setup.config.schema, order) != 1 {
         return Err(Error::Internal("pairs split by their hash hold two groups"));
     }
-    fold_alone(r, folds)
+    fold_alone(r, ends)
 }
 
 /// [`fold_one`], the pairs known to be of one group.
-fn fold_alone(r: &mut Common, folds: Folds) -> Result<Option<usize>, Error> {
+fn fold_alone(r: &mut Common, ends: Fold) -> Result<(), Error> {
     let (t, s) = (&r.resident.table, &r.setup.config.schema);
-    let len = fold_into(s, t, folds.carried, &mut r.folded, &mut r.ws.record)?;
-    match folds.ends {
-        Fold::Continues => Ok(Some(len)),
-        Fold::Ends => unfold(r, len).map(|()| None),
-    }
+    let len = fold_into(s, t, &mut r.folded, &mut r.ws.record)?;
+    r.folded.key_len = match ends {
+        Fold::Continues => Some(len),
+        Fold::Ends => {
+            unfold(r, len)?;
+            None
+        }
+    };
+    Ok(())
 }
 
-/// Fold the table's pairs, every one of one group, into `g`, which holds the group a partition
-/// before left, its key `carried` bytes, or starts it, keyed as
-/// [`crate::schema::Schema::output`] stores it ([`crate::schema::Schema::pair_group`]): its
-/// key's length. A pair's contribution merges into it ([`fold::contribute`]); when every
-/// aggregate is a COUNT(DISTINCT), that is counting the present values, reading no state.
+/// Fold the table's pairs, every one of one group, into the group `folded` holds, as a partition
+/// before left it, or start it, keyed as [`crate::schema::Schema::output`] stores it
+/// ([`crate::schema::Schema::pair_group`]): its key's length. A pair's contribution merges into
+/// it ([`fold::contribute`]); when every aggregate is a COUNT(DISTINCT), that is counting the
+/// present values, reading no state.
 fn fold_into(
     s: &Schema,
     t: &GroupTable,
-    carried: Option<usize>,
-    g: &mut Group,
+    folded: &mut Folded,
     record: &mut [u64],
 ) -> Result<usize, Error> {
     let pair = t.key(0);
@@ -123,7 +126,8 @@ fn fold_into(
         }
         _ => &pair[..at],
     };
-    match carried {
+    let g = &mut folded.group;
+    match folded.key_len {
         Some(len) if g.key[..len] != *group => {
             return Err(Error::Internal("pairs split by their hash hold two groups"))
         }
@@ -150,13 +154,13 @@ fn fold_into(
     Ok(group.len())
 }
 
-/// [`Common::folded`], which every pair of its group folded into, its key `len` bytes, as the
-/// emptied table's one group, its columns widened to hold it: an empty table widens in place,
-/// storing its pairs ([`refit`]).
+/// The group of [`Common::folded`], which every pair of it folded into, its key `len` bytes, as
+/// the emptied table's one group, its columns widened to hold it: an empty table widens in
+/// place, storing its pairs ([`refit`]).
 fn unfold(r: &mut Common, len: usize) -> Result<(), Error> {
     clear(&mut r.resident.table);
     loop {
-        let g = &r.folded;
+        let g = &r.folded.group;
         let batch = Batch {
             key_offsets: &[0, len as u32],
             keys: &g.key[..len],

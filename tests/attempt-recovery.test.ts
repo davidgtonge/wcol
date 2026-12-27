@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import fs from "node:fs";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { recordFailure } from "../cloudflare/src/coordinator/ledger.ts";
 import { finishPublication, publishModel, publishParquet } from "../cloudflare/src/coordinator/publish.ts";
 import type { GraphJobContext } from "../cloudflare/src/coordinator/context.ts";
@@ -15,15 +15,18 @@ import {
   outputsKey,
   RENEW_MS,
 } from "../cloudflare/src/coordinator/record.ts";
-import { noteBeat, startRenewal, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
+import { noteBeat, startRenewal, type StallWatch, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
 import { attemptKey } from "../src/runtime/coordinator/unit-claims.ts";
+import { writeAttemptTiming } from "../cloudflare/src/coordinator/attempt-timing.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
 import { graphOf, loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
-import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
+import { nodesReached, rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
 import { graphJobStatus, inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
 import { timedRecord } from "../scripts/harness.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
+import { createStageTimeline } from "../src/runtime/coordinator/stage-timeline.ts";
 import { sinkTaskIds } from "../src/runtime/coordinator/job-replay.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
@@ -162,10 +165,18 @@ function coordinator(initial: OpenJob) {
 const part = { objectKey: "out/part.parquet", bytes: 3, taskId: 1, parts: 1, partitionValues: [] as [] };
 const output = { kind: "parquet", bucket: "output", prefix: "out/" } as const;
 
+describe("the nodes an attempt uses", () => {
+  it("are counted through the highest, so that none is left out, and never the coordinator", () => {
+    assert.equal(nodesReached([]), 0);
+    assert.equal(nodesReached([COORDINATOR_SLOT]), 0);
+    assert.equal(nodesReached([COORDINATOR_SLOT, 0, 3, 3, 1]), 4);
+  });
+});
+
 describe("an attempt's writes to its job", () => {
   it("change nothing once a later attempt holds the job", async () => {
     const { ctx, job } = coordinator(record({ executionAttempt: 2, nodeCount: 4 }));
-    await rememberSlots(ctx, "job", 1, [0, 1]);
+    assert.equal(await rememberSlots(ctx, "job", 1, [0, 1]), false);
     assert.equal(job().nodeCount, 4);
     assert.deepEqual(await recordFailure(ctx, "job", 1, new Error("late")), { kind: "superseded" });
     assert.equal(job().failedAttempts, 0);
@@ -438,21 +449,36 @@ describe("a stall", () => {
 
 describe("a stall watch", () => {
   const ctx = { settings: { stallMs: 30 }, liveness: new Map() } as unknown as GraphJobContext;
-  const sleep = (ms: number) => new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), ms));
+  const STALLED = "stalled: no task progress for 30ms";
 
-  it("watches one graph run from its start, so the attempt's work before or between runs is no stall", async () => {
-    // Before the run: what survived is verified, or a late read-back is planned.
-    await sleep(60);
-    const watch = watchStall(ctx, "job", 1);
-    try {
-      assert.equal(await Promise.race([watch.stalled, sleep(10)]), "waiting");
-      noteBeat(ctx.liveness, attemptKey("job", 1));
-      assert.equal(await Promise.race([watch.stalled, sleep(25)]), "waiting");
-      assert.match((await watch.stalled).message, /^stalled: no task progress for 30ms/);
-    } finally {
+  /** What `watch` says once `ms` more of the test's own time have passed. */
+  async function after(t: TestContext, watch: StallWatch, ms: number): Promise<string> {
+    t.mock.timers.tick(ms);
+    const stall = await Promise.race([watch.stalled, Promise.resolve(undefined)]);
+    return stall?.message ?? "waiting";
+  }
+
+  it("watches one graph run from its start, so the attempt's work before or between runs is no stall", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    for (const run of ["first", "second"]) {
+      // Before each run: what survived is verified, or a late read-back is planned.
+      t.mock.timers.tick(60);
+      const watch = watchStall(ctx, "job", 1);
+      assert.equal(await after(t, watch, 29), "waiting", run);
+      assert.equal(await after(t, watch, 1), STALLED, run);
       watch.stop();
+      assert.equal(ctx.liveness.size, 0);
     }
-    assert.equal(ctx.liveness.size, 0);
+  });
+
+  it("gives a run a whole window from its last beat, and no more", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+    const watch = watchStall(ctx, "job", 1);
+    assert.equal(await after(t, watch, 10), "waiting");
+    noteBeat(ctx.liveness, attemptKey("job", 1));
+    assert.equal(await after(t, watch, 29), "waiting");
+    assert.equal(await after(t, watch, 1), STALLED);
+    watch.stop();
   });
 });
 
@@ -464,6 +490,15 @@ describe("a job's status", () => {
     objects.set("_jobs/job/timing.json", JSON.stringify({ attempt: 1, outcome: "failed", stages }));
     const status = await graphJobStatus(ctx, "job");
     assert.deepEqual([status.executionAttempt, status.timingAttempt, status.stages], [2, 1, stages]);
+  });
+
+  it("keeps the later attempt's timing when an earlier one ends after it", async () => {
+    const { ctx, job } = coordinator(record({ executionAttempt: 2 }));
+    const timingAfter = async (attempt: number) => {
+      await writeAttemptTiming(ctx, job(), attempt, null, { timeline: createStageTimeline(), facts: new Map() }, undefined);
+      return (await graphJobStatus(ctx, "job")).timingAttempt;
+    };
+    assert.deepEqual([await timingAfter(1), await timingAfter(2), await timingAfter(1)], [1, 2, 2]);
   });
 
   it("leaves out what only recovery reads: a publication's tries, and which attempt's outputs are written", async () => {

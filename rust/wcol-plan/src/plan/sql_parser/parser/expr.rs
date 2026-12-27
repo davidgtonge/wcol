@@ -38,11 +38,7 @@ impl<'a> Parser<'a> {
             self.bump()?;
             self.grow()?;
             let rhs = self.parse_expr_bp(r_bp)?;
-            lhs = Expr::Binary {
-                op,
-                left: Box::new(lhs),
-                right: Box::new(rhs),
-            };
+            lhs = Expr::binary(op, lhs, rhs);
         }
 
         Ok(lhs)
@@ -67,32 +63,29 @@ impl<'a> Parser<'a> {
                     return Ok(Expr::Int(i64::MIN));
                 }
                 let e = self.parse_expr_bp(2)?; // binding power so -1+2 is (-1)+2
-                Ok(Expr::Binary {
-                    op: BinOp::Sub,
-                    left: Box::new(Expr::Int(0)),
-                    right: Box::new(e),
-                })
+                Ok(Expr::binary(BinOp::Sub, Expr::Int(0), e))
             }
             TokKind::Star => {
                 self.bump()?;
                 Ok(Expr::Star)
             }
-            TokKind::Ident if self.is_keyword("all") && self.calls() => Err(
-                ParseError::unsupported("a comparison with ALL (...)", self.cur.start),
-            ),
-            TokKind::Ident if self.is_keyword("all") => Err(ParseError::unsupported(
+            TokKind::Ident if self.cur_is("all") && self.calls() => Err(ParseError::unsupported(
+                "a comparison with ALL (...)",
+                self.cur.start,
+            )),
+            TokKind::Ident if self.cur_is("all") => Err(ParseError::unsupported(
                 "ALL is a keyword here: a column of that name is written \"all\"",
                 self.cur.start,
             )),
-            TokKind::Ident
+            TokKind::Ident | TokKind::Quoted
                 if (quantile_named(self.cur.lex).is_some()
-                    || Spread::named(self.cur.lex).is_some())
+                    || AggFn::named(self.cur.lex).is_some())
                     && self.calls() =>
             {
                 let aggregate = self.parse_aggregate()?;
                 self.parse_over(aggregate)
             }
-            TokKind::Ident => {
+            TokKind::Ident | TokKind::Quoted => {
                 let id = self.parse_ident()?;
                 if id.0.eq_ignore_ascii_case("interval")
                     && matches!(self.cur.kind, TokKind::Str | TokKind::Int)
@@ -167,26 +160,7 @@ impl<'a> Parser<'a> {
             TokKind::KwTrue | TokKind::KwFalse => {
                 let value = Expr::Int(i64::from(self.cur.kind == TokKind::KwTrue));
                 self.bump()?;
-                Ok(Expr::Cast {
-                    expr: Box::new(value),
-                    to: Ident("BOOLEAN"),
-                })
-            }
-
-            // Aggregates as keywords
-            TokKind::KwCount
-            | TokKind::KwSum
-            | TokKind::KwAvg
-            | TokKind::KwMin
-            | TokKind::KwMax
-            | TokKind::KwApproxCountDistinct => {
-                let name = self.cur.lex;
-                if !self.calls() {
-                    self.bump()?;
-                    return Ok(Expr::Ident(Ident(name)));
-                }
-                let aggregate = self.parse_aggregate()?;
-                self.parse_over(aggregate)
+                Ok(Expr::cast(value, "BOOLEAN"))
             }
 
             TokKind::LParen => {
@@ -218,10 +192,7 @@ impl<'a> Parser<'a> {
             _ => count.lex.into(),
         };
         // `INTERVAL '1' "day"` is of no unit, and named day.
-        if self.cur.kind == TokKind::Ident
-            && !self.is_quoted()
-            && interval_unit(self.cur.lex).is_some()
-        {
+        if self.cur.kind == TokKind::Ident && interval_unit(self.cur.lex).is_some() {
             // Before a unit, one number alone: `'1 year 2' MONTH` is no interval of DuckDB's.
             if text.trim().parse::<i64>().is_err() {
                 return Err(ParseError::unsupported(
@@ -232,28 +203,17 @@ impl<'a> Parser<'a> {
             text = format!("{text} {}", self.cur.lex).into();
             self.bump()?;
         }
-        Ok(Expr::Cast {
-            expr: Box::new(Expr::Str(text)),
-            to: Ident("INTERVAL"),
-        })
+        Ok(Expr::cast(Expr::Str(text), "INTERVAL"))
     }
 
     pub(super) fn parse_aggregate(&mut self) -> PResult<Expr<'a>> {
         if let Some((of, written)) = quantile_named(self.cur.lex) {
             return self.parse_quantile(of, written);
         }
-        let func = match self.cur.kind {
-            TokKind::KwCount => AggFn::Count,
-            TokKind::KwSum => AggFn::Sum,
-            TokKind::KwAvg => AggFn::Avg,
-            TokKind::KwMin => AggFn::Min,
-            TokKind::KwMax => AggFn::Max,
-            TokKind::KwApproxCountDistinct => AggFn::ApproxDistinct,
-            _ => AggFn::Spread(Spread::named(self.cur.lex).ok_or(ParseError::unsupported(
-                "expected aggregate",
-                self.cur.start,
-            ))?),
-        };
+        let func = AggFn::named(self.cur.lex).ok_or(ParseError::unsupported(
+            "expected aggregate",
+            self.cur.start,
+        ))?;
         self.bump()?;
         self.expect(TokKind::LParen)?;
 
@@ -268,11 +228,7 @@ impl<'a> Parser<'a> {
         let arg = match func {
             AggFn::Spread(spread) if spread.of_pairs() => {
                 self.expect(TokKind::Comma)?;
-                Expr::Binary {
-                    op: BinOp::Pair,
-                    left: Box::new(arg),
-                    right: Box::new(self.parse_expr_bp(0)?),
-                }
+                Expr::binary(BinOp::Pair, arg, self.parse_expr_bp(0)?)
             }
             _ => arg,
         };
@@ -421,8 +377,14 @@ impl<'a> Parser<'a> {
             }
             false => Vec::new(),
         };
-        let rows = self.eat_ident_word("ROWS")?;
-        let frame = if rows || self.eat_ident_word("RANGE")? {
+        let unit = if self.eat_ident_word("ROWS")? {
+            Some(FrameUnit::Rows)
+        } else if self.eat_ident_word("RANGE")? {
+            Some(FrameUnit::Range)
+        } else {
+            None
+        };
+        let frame = if let Some(unit) = unit {
             let (start, end) = match self.eat(TokKind::KwBetween)? {
                 true => {
                     let start = self.parse_frame_bound()?;
@@ -431,18 +393,14 @@ impl<'a> Parser<'a> {
                 }
                 false => (self.parse_frame_bound()?, FrameBound::CurrentRow),
             };
-            Some(WindowFrame { rows, start, end })
+            Some(WindowFrame { unit, start, end })
         } else {
             None
         };
         self.expect(TokKind::RParen)?;
         Ok(Expr::Window(Box::new(Window {
-            function,
-            partition,
-            order,
             frame,
-            at_most: None,
-            alias: None,
+            ..Window::new(function, partition, order)
         })))
     }
 
@@ -500,11 +458,7 @@ impl<'a> Parser<'a> {
                     for _ in 1..*size {
                         self.grow()?;
                     }
-                    Expr::Compare {
-                        op: CmpOp::Eq,
-                        left: Box::new(value.clone()),
-                        right: Box::new(self.parse_expr_bp(0)?),
-                    }
+                    Expr::compare(CmpOp::Eq, value.clone(), self.parse_expr_bp(0)?)
                 }
             };
             self.expect(TokKind::KwThen)?;
@@ -567,7 +521,7 @@ impl<'a> Parser<'a> {
                 otherwise: Some(Box::new(self.parse_expr_bp(0)?)),
             });
         }
-        if is("extract") && self.cur.kind == TokKind::Ident {
+        if is("extract") && matches!(self.cur.kind, TokKind::Ident | TokKind::Quoted) {
             let unit = Expr::Str(self.parse_ident()?.0.into());
             self.expect(TokKind::KwFrom)?;
             let args = vec![unit, self.parse_expr_bp(0)?];

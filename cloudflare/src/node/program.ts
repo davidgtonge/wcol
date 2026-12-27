@@ -31,15 +31,13 @@ export function eventLoopYield(): Promise<void> {
 }
 
 export function r2Bucket(env: R2Env, name: string) {
-  const binding = parseR2BindingName(name);
-  if (!binding) throw new WcolError("bad_input", `unknown bucket ${name}`);
-  if (!env.OUTPUT) throw new WcolError("bug", `R2 binding ${binding} is missing`);
+  if (!parseR2BindingName(name)) throw new WcolError("bad_input", `unknown bucket ${name}`);
   return env.OUTPUT;
 }
 
 /**
- * The R2 binding a source names as `bucket`: `output`, or a bucket jobs only read, `lake` being
- * the binding `R2_LAKE`. The prefix keeps a job from naming any other binding.
+ * The R2 binding named `name`: `output`, or a bucket of sources and of tables appended to, `lake`
+ * being the binding `R2_LAKE`. The prefix keeps a job from naming any other binding.
  */
 export function sourceBucket(env: R2Env, name: string): R2OutputBucket {
   if (parseR2BindingName(name)) return r2Bucket(env, name);
@@ -52,7 +50,6 @@ export function sourceBucket(env: R2Env, name: string): R2OutputBucket {
 /** Ask the job's coordinator for a scan's next unit of work. */
 export function nextUnitFromCoordinator(env: GraphTaskEnv, jobId: string, attempt: number, taskId: number): Promise<number | null> {
   const coordinators = env.WCOL_COORDINATOR;
-  if (!coordinators) throw new WcolError("bug", "scan work queues need the WCOL_COORDINATOR binding");
   const coordinator = coordinators.get(coordinators.idFromName(jobId)) as unknown as {
     nextUnit(params: { jobId: string; attempt: number; taskId: number }): Promise<number | null>;
   };
@@ -342,10 +339,4 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
       isolatePeak: isolatePeak.peak(),
     });
   }
-}
-
-export function outputBucketFor(env: GraphTaskEnv, bindingName: string): R2OutputBucket {
-  // The coordinator names it (`sinkTarget`): `output`, or the bucket of a table appended to.
-  if (bindingName) return sourceBucket(env, bindingName);
-  return r2Bucket(env, "output");
 }

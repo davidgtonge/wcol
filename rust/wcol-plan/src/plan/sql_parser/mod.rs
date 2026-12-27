@@ -116,7 +116,7 @@ pub fn parse_query(input: &str) -> PResult<Written<'_>> {
 
 pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {
     let mut parser = Parser::new(input)?;
-    if parser.cur.kind == TokKind::Ident && parser.cur.lex.eq_ignore_ascii_case("CREATE") {
+    if parser.cur.is("CREATE") {
         parser.parse_create_model()
     } else {
         parser

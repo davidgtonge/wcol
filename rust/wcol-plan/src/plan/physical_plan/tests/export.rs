@@ -7,7 +7,7 @@ fn aggregate_parquet_sink_follows_final_reduction() {
         lower_to_physical(
             &example(),
             &catalog(nearby_groups()),
-            &nodes(2),
+            2,
             &export_config(false),
         )
         .unwrap(),
@@ -23,7 +23,7 @@ fn partition_by_rejects_a_grouped_export() {
     let err = lower_to_physical(
         &example(),
         &catalog(nearby_groups()),
-        &nodes(2),
+        2,
         &export_config(true),
     );
     assert!(matches!(err, Err(PlaceError::Unsupported(_))));
@@ -39,7 +39,7 @@ fn partition_by_sinks_on_each_scan_node() {
         lower_to_physical(
             &logical,
             &catalog(vec![chunk(0, 0, 0, 64), chunk(0, 1, 10_000, 64)]),
-            &nodes(2),
+            2,
             &export_config(true),
         )
         .unwrap(),

@@ -1,9 +1,9 @@
 //! Plan a `POST /jobs` request (see `docs/job-api.md`) on the coordinator.
 //!
 //! The host asks [`job_sources`] which objects to read footers from, fetches them, and calls
-//! [`plan_job`]. A `json` or `parquet` job becomes one execution graph: its root prints rows,
+//! [`plan_next`]. A `json` or `parquet` job becomes one execution graph: its root prints rows,
 //! or every task (or the root) writes a Parquet object. No SQL reaches a node. Some jobs run
-//! steps first, graphs whose root rows the host hands back to [`plan_next`] for the next.
+//! steps first, graphs whose root rows the host hands back to it for the next.
 
 mod export;
 #[cfg(feature = "kmeans")]
@@ -21,7 +21,6 @@ use core::num::NonZeroU32;
 use export::plan_export;
 #[cfg(feature = "kmeans")]
 use model::plan_model;
-use std::sync::Arc;
 use tables::job_tables;
 
 #[cfg(feature = "native")]
@@ -55,58 +54,58 @@ use crate::plan::table_files::TableFile;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::MAX_SOURCES;
-use wcol_parquet::Plan;
 
 pub enum JobPlan {
     /// Iterative training over a row-producing query graph. The host retains each worker's
     /// partition while the coordinator runs versioned kernel rounds. Only a build with the
-    /// `kmeans` feature plans one; without it [`plan_job`] refuses `CREATE MODEL`.
+    /// `kmeans` feature plans one; without it [`plan_next`] refuses `CREATE MODEL`.
     CreateModel {
         exec: ExecutionPlan,
         columns: Vec<ResultColumn>,
         name: String,
         options: KMeansOptions,
     },
-    /// Rows back to the caller. `row_cap` bounds the response.
-    Json {
-        exec: ExecutionPlan,
-        columns: Vec<ResultColumn>,
-        row_cap: u32,
-        /// What the aggregate's groups take ([`WcolPhysicalPlan::estimated_group_bytes`]).
-        group_bytes: GroupBytes,
-    },
-    /// A step of a JSON job, from which [`plan_next`] plans the job's next graph: a graph whose
-    /// root prints rows, under `columns`, a subquery's values ([`crate::plan::subquery`]) or the
-    /// ids of the rows a late read picks ([`crate::plan::late_rows`]); or one that writes
-    /// Parquet (`RootOutputKind::Parquet`), a CTE's or derived table's rows, which the host keeps
-    /// as sources after the job's and hands back as their footers. `row_cap` is the job's.
-    StepJson {
-        exec: ExecutionPlan,
-        columns: Vec<ResultColumn>,
-        row_cap: u32,
-        group_bytes: GroupBytes,
-    },
-    /// Parquet objects under `prefix`. With no edges every task writes one object; otherwise
-    /// the root writes the only object.
-    Parquet {
-        exec: ExecutionPlan,
-        columns: Vec<ResultColumn>,
-        bucket: String,
-        prefix: String,
-        group_bytes: GroupBytes,
-    },
-    /// A step of a Parquet export to `prefix`, as [`JobPlan::StepJson`] is of a JSON job. A
-    /// late read's pick carries the export's output plan.
-    StepParquet {
-        exec: ExecutionPlan,
-        columns: Vec<ResultColumn>,
-        bucket: String,
-        prefix: String,
-        group_bytes: GroupBytes,
-    },
+    /// A graph of a JSON job.
+    Json(Stage, JsonGraph),
+    /// A graph of a Parquet export.
+    Parquet(Stage, ParquetGraph),
 }
 
-/// The parsed job and the objects whose footers [`plan_job`] needs, in order. An Iceberg table's
+/// Where a graph comes among its job's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Before the last: from what it gives, [`plan_next`] plans the job's next graph. Its root
+    /// prints rows, under its columns, a subquery's values ([`crate::plan::subquery`]) or the
+    /// ids of the rows a late read picks ([`crate::plan::late_rows`]); or it writes Parquet
+    /// (`RootOutputKind::Parquet`), a CTE's or derived table's rows, which the host keeps as
+    /// sources after the job's and hands back as their footers.
+    Step,
+    /// The one that gives the job's result.
+    Last,
+}
+
+/// Rows back to the caller, from the job's last graph.
+pub struct JsonGraph {
+    pub exec: ExecutionPlan,
+    pub columns: Vec<ResultColumn>,
+    /// The job's bound on the response.
+    pub row_cap: u32,
+    /// What the aggregate's groups take ([`WcolPhysicalPlan::estimated_group_bytes`]).
+    pub group_bytes: GroupBytes,
+}
+
+/// Parquet objects under `prefix`, from the job's last graph: with no edges every task writes
+/// one object, otherwise the root writes the only one. A late read's pick, a step, carries the
+/// export's output plan.
+pub struct ParquetGraph {
+    pub exec: ExecutionPlan,
+    pub columns: Vec<ResultColumn>,
+    pub bucket: String,
+    pub prefix: String,
+    pub group_bytes: GroupBytes,
+}
+
+/// The parsed job and the objects whose footers [`plan_next`] needs, in order. An Iceberg table's
 /// are its data files, which its metadata names (`iceberg_table`): none here.
 pub fn job_sources(body: &str) -> WcolResult<(Job, Vec<ObjectLocation>)> {
     let job = parse_job(body)?;
@@ -136,46 +135,17 @@ fn needs_iceberg(request: &JobRequest) -> bool {
     appends || request.sources().iter().any(reads)
 }
 
-/// The first graph of `job`, over `footers`, one per [`job_sources`] entry.
-pub fn plan_job(
-    job: &Job,
-    footers: &[Arc<Plan>],
-    max_nodes: u32,
-    batch_rows: u32,
-    min_bytes_per_node: Option<u64>,
-    hash_reducers: Option<u32>,
-) -> WcolResult<JobPlan> {
-    let host = PlanRequest {
-        max_nodes,
-        batch_rows,
-        job: job.clone(),
-        files: footers.iter().cloned().map(TableFile::Parquet).collect(),
-        iceberg: Vec::new(),
-        append: None,
-        min_bytes_per_node,
-        hash_reducers,
-    };
-    plan_next(&host, &[])
-}
-
 /// The graph of the job `host` asks for that runs after `steps`, what its step graphs
-/// ([`JobPlan::StepJson`], [`JobPlan::StepParquet`]) gave in the order they ran: root rows, or
-/// a table's footers. Planned again from the job alone, as each was: a new attempt runs every
-/// step again.
+/// ([`Stage::Step`]) gave in the order they ran: root rows, or a table's footers. Planned again
+/// from the job alone, as each was: a new attempt runs every step again.
 pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     json_at_root(plan_graph(host, steps)?)
 }
 
 /// `plan`, a JSON job's last graph made to write the client JSON where its root can.
 fn json_at_root(mut plan: JobPlan) -> WcolResult<JobPlan> {
-    if let JobPlan::Json {
-        exec,
-        columns,
-        row_cap,
-        ..
-    } = &mut plan
-    {
-        write_json_at_root(exec, columns, *row_cap)?;
+    if let JobPlan::Json(Stage::Last, graph) = &mut plan {
+        write_json_at_root(&mut graph.exec, &graph.columns, graph.row_cap)?;
     }
     Ok(plan)
 }
@@ -213,8 +183,8 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
 #[cfg(feature = "native")]
 pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     let mut plan = plan_graph(host, steps)?;
-    if let JobPlan::Json { exec, .. } = &mut plan {
-        crate::plan::execution_graph::write_rows_at_producers(exec);
+    if let JobPlan::Json(Stage::Last, graph) = &mut plan {
+        crate::plan::execution_graph::write_rows_at_producers(&mut graph.exec);
     }
     Ok(plan)
 }
@@ -222,11 +192,7 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
 /// The next graph of [`plan_next`], a JSON job's last with a root that sends row frames.
 fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     let &PlanRequest {
-        max_nodes,
-        ref job,
-        min_bytes_per_node,
-        hash_reducers,
-        ..
+        max_nodes, ref job, ..
     } = host;
     let host_stream_cap = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
     if max_nodes > host_stream_cap {
@@ -234,7 +200,7 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
             "max_nodes {max_nodes} exceeds host limit of {host_stream_cap} input streams per node"
         )));
     }
-    let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, &job.hints)?;
+    let config = job_config(host)?;
     match &job.request {
         #[cfg(not(feature = "kmeans"))]
         JobRequest::CreateModel { .. } => Err(refused(
@@ -269,13 +235,7 @@ fn plan_json(
         ..config
     };
     let late = Some(config.sink);
-    let step = |exec, columns, group_bytes| JobPlan::StepJson {
-        exec,
-        columns,
-        row_cap,
-        group_bytes,
-    };
-    let answer = |exec, columns, group_bytes| JobPlan::Json {
+    let graph = |exec, columns, group_bytes| JsonGraph {
         exec,
         columns,
         row_cap,
@@ -291,13 +251,18 @@ fn plan_json(
     )? {
         Next::Subquery(exec, columns, group_bytes)
         | Next::Groups(exec, columns, group_bytes)
-        | Next::Pick(exec, columns, group_bytes) => Ok(step(exec, columns, group_bytes)),
+        | Next::Pick(exec, columns, group_bytes) => Ok(JobPlan::Json(
+            Stage::Step,
+            graph(exec, columns, group_bytes),
+        )),
         Next::ReadBack(exec, columns) | Next::OneRow(exec, columns) => {
-            Ok(answer(exec, columns, GroupBytes::NONE))
+            let last = graph(exec, columns, GroupBytes::NONE);
+            Ok(JobPlan::Json(Stage::Last, last))
         }
         Next::Query(planned) => {
             let (exec, plan, columns) = planned.place(batch_rows, &config)?;
-            Ok(answer(exec, columns, plan.estimated_group_bytes()))
+            let last = graph(exec, columns, plan.estimated_group_bytes());
+            Ok(JobPlan::Json(Stage::Last, last))
         }
     }
 }
@@ -418,7 +383,7 @@ fn next_graph<'s>(
     }
     let start = table.places().start;
     // What planning reads of the table's files, and the query's one graph over that.
-    let derive = || table.planned(&planned.0.table);
+    let derive = || table.planned();
     let whole =
         |read, planned| Next::Query(Planned::Table(Box::new(planned), Box::new(read), table));
     // A few of a column's most counted groups, as far as the query says, are an aggregate's, so
@@ -469,22 +434,17 @@ fn next_graph<'s>(
     }
 }
 
-/// The planner config of a job on at most `max_nodes` scans.
-fn job_config(
-    max_nodes: u32,
-    min_bytes_per_node: Option<u64>,
-    hash_reducers: Option<u32>,
-    hints: &PlannerHints,
-) -> WcolResult<PhysicalPlannerConfig> {
-    let mut config = PhysicalPlannerConfig::for_coordinator(max_nodes);
-    apply_planner_hints(&mut config, hints)?;
-    if let Some(bytes) = min_bytes_per_node {
+/// The planner config of the job `host` asks for: its hints, then what the host overrides.
+fn job_config(host: &PlanRequest) -> WcolResult<PhysicalPlannerConfig> {
+    let mut config = PhysicalPlannerConfig::for_coordinator(host.max_nodes);
+    apply_planner_hints(&mut config, &host.job.hints)?;
+    if let Some(bytes) = host.min_bytes_per_node {
         if bytes == 0 {
             return Err(bad_input("min_bytes_per_node must be at least 1"));
         }
         config.min_bytes_per_node = bytes;
     }
-    if let Some(reducers) = hash_reducers {
+    if let Some(reducers) = host.hash_reducers {
         config.hash_aggregate.reducers = Some(FixedReducers::new(reducers)?);
     }
     Ok(config)
@@ -551,6 +511,7 @@ pub fn job_sources_json(request: &JobRequest) -> String {
 
 /// A host planning request: the job, its files, and the host's planner overrides.
 pub struct PlanRequest {
+    /// The most scans a graph runs at once.
     pub max_nodes: u32,
     pub batch_rows: u32,
     pub job: Job,
@@ -561,7 +522,10 @@ pub struct PlanRequest {
     pub iceberg: Vec<IcebergTable>,
     /// The Iceberg table the job appends to, if it does.
     pub append: Option<AppendTarget>,
+    /// The planned bytes a scan is worth, in place of the planner's own.
     pub min_bytes_per_node: Option<u64>,
+    /// The reducers of a hash exchange: the host knows what it runs them on, so its count wins
+    /// over the job's own hint ([`PlannerHints::hash_reducers`]).
     pub hash_reducers: Option<u32>,
 }
 

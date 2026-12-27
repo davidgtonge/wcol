@@ -20,6 +20,7 @@ type JobFacts = ReducerPlacement & {
   jobId: string;
   executionAttempt: number;
   failedAttempts: number;
+  /** The nodes an attempt used, numbered from 0: told as it ends, and before a later graph opens more than its first. */
   nodeCount: number;
   createdAt: number;
   updatedAt: number;

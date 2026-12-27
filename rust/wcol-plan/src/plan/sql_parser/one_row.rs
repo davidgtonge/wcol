@@ -55,10 +55,7 @@ pub(super) fn one_row<'a>(
                 _ => return true,
             };
             let query = Written::plain(vec![Expr::Ident(column)], source.clone());
-            *expr = Expr::Subquery(Subquery {
-                id: 0,
-                query: Box::new(query),
-            });
+            *expr = Expr::Subquery(Subquery::made(query));
             false
         };
         // An ORDER BY key that names a SELECT item is that item, whatever else has its name.

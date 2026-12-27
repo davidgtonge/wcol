@@ -110,7 +110,7 @@ export async function runResidentRound(session: ResidentKMeansSession, params: R
 export async function endResidentSession(session: ResidentKMeansSession, output: GraphTaskEnv["OUTPUT"]): Promise<void> {
   await session.graph.release();
   await output
-    ?.put(`_jobs/${session.jobId}/a${session.attempt}/t${session.taskId}-resident-memory.json`, JSON.stringify(session.memory))
+    .put(`_jobs/${session.jobId}/a${session.attempt}/t${session.taskId}-resident-memory.json`, JSON.stringify(session.memory))
     .catch((error: unknown) => {
       console.warn(JSON.stringify({ event: "resident_memory_report_failed", error: String(error) }));
     });

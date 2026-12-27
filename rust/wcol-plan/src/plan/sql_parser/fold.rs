@@ -113,11 +113,7 @@ pub(super) fn is_number(expr: &Expr<'_>) -> bool {
 /// `expr` as a condition: DuckDB casts a number to a BOOLEAN, true where it is not 0.
 pub(super) fn condition(expr: Expr<'_>) -> Expr<'_> {
     match is_number(&expr) {
-        true => Expr::Compare {
-            op: CmpOp::NotEq,
-            left: Box::new(operand(expr)),
-            right: Box::new(Expr::Int(0)),
-        },
+        true => Expr::compare(CmpOp::NotEq, operand(expr), Expr::Int(0)),
         false => expr,
     }
 }

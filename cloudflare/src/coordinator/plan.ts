@@ -7,7 +7,7 @@ import {
   planJob,
   readParquetFooter,
 } from "../../../src/runtime/coordinator/plan-dispatch.ts";
-import { decodeExecutionPlanWire, type ExecutionPlan } from "../../../src/runtime/execution-graph.ts";
+import { COORDINATOR_SLOT, decodeExecutionPlanWire, type ExecutionPlan, type ExecutionTask } from "../../../src/runtime/execution-graph.ts";
 import type { QueryPlan } from "../../../src/runtime/coordinator/job-flow.ts";
 import { assertNoStreamFanOut, isFullyColocated, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { present, WcolError } from "../../../src/runtime/error-class.ts";
@@ -35,6 +35,16 @@ export type Prepared = { plan: JobPlan; descriptor: JobDescriptor };
 /** The graph `plan` runs, a job of steps' first; null where the footers alone answer it. */
 export function graphOf({ graph }: JobPlan): GraphPlan | null {
   return graph.kind === "graph" ? graph : null;
+}
+
+/**
+ * The tasks of `plan`'s graph that run on nodes, each with its node's slot. A model's all do,
+ * also one planned for the coordinator, which has no scan's Wasm: node 0 keeps its rows. Pure.
+ */
+export function nodeTasks(plan: JobPlan): readonly ExecutionTask[] {
+  const tasks = graphOf(plan)?.tasks ?? [];
+  if (plan.kind !== "model") return tasks.filter((task) => task.slot !== COORDINATOR_SLOT);
+  return tasks.map((task) => (task.slot === COORDINATOR_SLOT ? { ...task, slot: 0 } : task));
 }
 
 /** An R2 object's size and etag, or null when it does not exist. */

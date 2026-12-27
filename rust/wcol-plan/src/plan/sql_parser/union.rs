@@ -71,14 +71,12 @@ pub(super) fn sides<'a>(
             alias: Some(side),
         });
     }
-    let is = |func, at| Expr::Compare {
-        op: CmpOp::Eq,
-        left: Box::new(Expr::Agg {
-            func,
-            distinct: false,
-            arg: Box::new(Expr::Ident(side)),
-        }),
-        right: Box::new(Expr::Int(at)),
+    let is = |func, at| {
+        Expr::compare(
+            CmpOp::Eq,
+            Expr::aggregate(func, Expr::Ident(side)),
+            Expr::Int(at),
+        )
     };
     query.having = Some(match op {
         SetOpKind::Intersect => Expr::And(Box::new(is(AggFn::Min, 0)), Box::new(is(AggFn::Max, 1))),

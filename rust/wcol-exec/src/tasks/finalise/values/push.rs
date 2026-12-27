@@ -3,10 +3,10 @@
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::arena::Kind;
-use wcol_aggregate::schema::{Part, VAR_POP, VAR_SAMP};
+use wcol_aggregate::schema::{Part, AVG, VAR_POP, VAR_SAMP};
 use wcol_aggregate::{sketch, text};
 
-use super::{ValuesError, AVG};
+use super::ValuesError;
 use crate::kernels::sort::{
     plain_col, push_bytes, push_resolved_null, ColData, PlainCol, Resolved,
 };

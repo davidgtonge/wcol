@@ -432,7 +432,8 @@ Tests:
 As of 2026-12-08 a scan gives the combiner keys and raw values (`group_ids` and `update`;
 since 2026-12-09 a keyless integer aggregate too, with no fold of its own) and takes each frame into the host's slot with `next_frame_into`.
 `add`, `next_frame` and the combiner's own frame buffer are gone. The combiner tests' `add`
-helper goes through `group_ids` and `update` too (2a09890). Apart from the first item, the notes
+helper goes through `group_ids` and `update` too (2a09890). Since 2026-12-27 `group_ids` gives a
+`KeyGroups`, which holds the combiner and which `update` takes. Apart from the first item, the notes
 below are the stage as first built.
 
 - **`combine.rs`** (new, v2 crate): `Combiner::new(CombinerConfig)` allocates everything;

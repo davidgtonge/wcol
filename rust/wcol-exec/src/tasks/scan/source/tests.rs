@@ -53,8 +53,8 @@ fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {
 
 #[test]
 fn units_are_of_one_object() {
-    assert_eq!(of_one_object(&[at(1, 3), at(1, 7)]), Ok(vec![3, 7]));
-    assert!(of_one_object(&[at(0, 3), at(0, 7), at(1, 9)]).is_err());
+    assert!(of_one_object(&[at(1, 3), at(1, 7)]));
+    assert!(!of_one_object(&[at(0, 3), at(0, 7), at(1, 9)]));
 }
 
 #[test]
@@ -203,19 +203,18 @@ fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
         (1, 0),
         "one row group queued until the first bound"
     );
-    skipping.bound = Some(at_most(35));
-    skipping.awaiting = false;
+    skipping.give(at_most(35));
     assert_eq!(skipping.room(7), 7);
     assert_eq!(excluded(&skipping), none);
-    skipping.bound = Some(at_most(25));
+    skipping.give(at_most(25));
     assert_eq!(excluded(&skipping), vec![2]);
-    skipping.bound = Some(at_most(9));
+    skipping.give(at_most(9));
     assert_eq!(
         excluded(&skipping),
         vec![0, 2],
         "a row group without bounds is read"
     );
-    skipping.bound = Some(Predicate::Compare {
+    skipping.give(Predicate::Compare {
         column: 0,
         op: wcol_predicate::CmpOp::LtEq,
         value: wcol_predicate::Literal::Int(0),

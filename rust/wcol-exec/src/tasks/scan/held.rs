@@ -4,7 +4,6 @@
 //! a byte a row for NULLs and booleans, integers of other widths, where each text of a dictionary
 //! is, and the text of views, which lies in as many places as its maker liked.
 
-use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -236,9 +235,8 @@ pub struct HeldScan {
     input: HeldInput,
     /// The columns' names, for what an error says.
     names: Vec<String>,
-    claims: Option<Claims>,
-    /// Parts at hand and not yet lent: all, or those of units claimed.
-    ready: VecDeque<usize>,
+    /// The parts it lends.
+    claims: Claims,
     batch_rows: usize,
     /// The part being lent, and its rows lent last.
     lent: Option<(usize, Range<usize>)>,
@@ -279,17 +277,11 @@ impl HeldScan {
                 .name
                 .clone())
         };
-        let all: Vec<u32> = (0..input.parts.len() as u32).collect();
-        let (ready, claims) = match program.source.claim_units.as_slice() {
-            [] => ((0..all.len()).collect(), None),
-            units => (VecDeque::new(), Some(Claims::new(units, &all)?)),
-        };
         let batch_rows = program.batch_rows as usize;
         Ok(Self {
             table,
             names: input.columns.iter().map(name).collect::<WcolResult<_>>()?,
-            claims,
-            ready,
+            claims: Claims::open(&program.source.claim_units, 0..input.parts.len() as u32)?,
             batch_rows,
             lent: None,
             room: input.columns.iter().map(|_| Room::default()).collect(),
@@ -316,12 +308,9 @@ impl HeldScan {
             let end = self.input.parts[at].rows as usize;
             (rows.end < end).then_some((at, rows.end))
         });
-        let Some((at, start)) = left.or_else(|| Some((self.ready.pop_front()?, 0))) else {
-            let Some(claims) = &mut self.claims else {
-                return Ok(Next::Done);
-            };
-            return Ok(match claims.more {
-                More::Claimable => claims.ask(),
+        let Some((at, start)) = left.or_else(|| Some((self.claims.ready.pop_front()?, 0))) else {
+            return Ok(match self.claims.more {
+                More::Claimable => self.claims.ask(),
                 More::Claiming(_) => Next::Claiming,
                 More::Nothing => Next::Done,
             });
@@ -375,9 +364,7 @@ impl HeldScan {
     }
 
     pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<()> {
-        let claims = (self.claims.as_mut()).ok_or("a claim answer without claims")?;
-        self.ready.extend(claims.answer(ticket, bytes)?);
-        Ok(())
+        self.claims.answer(ticket, bytes)
     }
 
     pub fn room(&mut self, ticket: u32) -> WcolResult<&mut [u8]> {

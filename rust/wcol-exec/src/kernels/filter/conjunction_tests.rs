@@ -61,7 +61,7 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
     assert!(matches!(
         filter.filters[0],
         Filter {
-            pred: wcol_predicate::CompiledPredicate::Text(wcol_predicate::TextPred::Empty(false)),
+            pred: wcol_predicate::CompiledPredicate::Text(wcol_predicate::TextPred::Ne(_)),
             ..
         }
     ));

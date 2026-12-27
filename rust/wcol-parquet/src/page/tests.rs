@@ -637,3 +637,40 @@ fn a_v2_pages_levels_are_stored_uncompressed() {
     let short = header.decompress(&levels[..2], &mut page, &mut decompressor);
     assert_eq!(short, Err(Malformed::Truncated));
 }
+
+/// A page's part of no bytes, which the page says holds none, is of no codec, though none of
+/// them compresses nothing to nothing: a V2 page of NULLs alone, whose values it is, or a
+/// dictionary of no entries. One that says it holds bytes, or stores fewer than it says, is cut
+/// short, and one that stores its codec's empty stream reads as it did.
+#[test]
+fn a_page_that_stores_no_values_has_nothing_to_decompress() {
+    let levels = [9, 8, 7];
+    for codec in [Codec::Snappy, Codec::Gzip, Codec::Zstd] {
+        let column = ColumnType {
+            codec,
+            ..OPTIONAL_INT32
+        };
+        let mut decompressor = Decompressor::new([codec]).unwrap();
+        let mut read = |mut h: PageHeader, stored: i32, size: i32, body: &[u8]| {
+            (h.compressed_size, h.uncompressed_size) = (Some(stored), Some(size));
+            let header = check(h, column).unwrap();
+            let mut page = vec![0; header.size];
+            let read = header.decompress(body, &mut page, &mut decompressor);
+            read.map(|()| page)
+        };
+        let nulls = || v2(3, 3, 3);
+        assert_eq!(read(nulls(), 3, 3, &levels), Ok(levels.to_vec()));
+        assert_eq!(read(nulls(), 3, 3, &levels[..2]), Err(Malformed::Truncated));
+        assert_eq!(read(nulls(), 3, 7, &levels), Err(Malformed::Truncated));
+        let dictionary = PageHeader {
+            page_type: Some(2),
+            dictionary_encoding: Some(0),
+            dictionary_num_values: Some(0),
+            ..PageHeader::default()
+        };
+        assert_eq!(read(dictionary, 0, 0, &[]), Ok(Vec::new()));
+        if codec == Codec::Snappy {
+            assert_eq!(read(nulls(), 4, 3, &[9, 8, 7, 0]), Ok(levels.to_vec()));
+        }
+    }
+}

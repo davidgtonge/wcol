@@ -223,18 +223,7 @@ impl Apply {
             (ValueOp::AddWhole, a, b) => Int((a.float() + b.float()) as i128),
             (ValueOp::Round, Int(a), _) => Int(a),
             (ValueOp::Round, Float(x), places) => Float(round(x, places.float())),
-            (ValueOp::Compare(op), a, b) => {
-                use wcol_predicate::CmpOp;
-                let order = order(a, b);
-                Int(i128::from(match op {
-                    CmpOp::Eq => order.is_eq(),
-                    CmpOp::NotEq => order.is_ne(),
-                    CmpOp::Lt => order.is_lt(),
-                    CmpOp::LtEq => order.is_le(),
-                    CmpOp::Gt => order.is_gt(),
-                    CmpOp::GtEq => order.is_ge(),
-                }))
-            }
+            (ValueOp::Compare(op), a, b) => Int(i128::from(op.holds(order(a, b)))),
             (ValueOp::And, a, b) => Int(i128::from(a != Int(0) && b != Int(0))),
             (ValueOp::Or, a, b) => Int(i128::from(a != Int(0) || b != Int(0))),
             (ValueOp::Coalesce | ValueOp::NullIf, a, _) => a,
@@ -272,13 +261,19 @@ pub fn round(x: f64, places: f64) -> f64 {
     }
 }
 
-/// How two numbers order: NaN above every number and equal to itself, as DuckDB orders floats.
+/// How two numbers order: floats, or an integer and one, by [`float_order`].
 fn order(a: Num, b: Num) -> std::cmp::Ordering {
     match (a, b) {
         (Num::Int(a), Num::Int(b)) => a.cmp(&b),
-        (a, b) => (a.float().partial_cmp(&b.float()))
-            .unwrap_or_else(|| a.float().is_nan().cmp(&b.float().is_nan())),
+        (a, b) => float_order(a.float(), b.float()),
     }
+}
+
+/// Floats in DuckDB's order: NaN equal to NaN and above every other number, -0 equal to 0.
+#[inline]
+pub(crate) fn float_order(x: f64, y: f64) -> std::cmp::Ordering {
+    x.partial_cmp(&y)
+        .unwrap_or_else(|| x.is_nan().cmp(&y.is_nan()))
 }
 
 /// Whether each of `computed` reads only keys below `keys`, aggregates below `aggregates`, and

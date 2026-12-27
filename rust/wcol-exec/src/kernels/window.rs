@@ -16,7 +16,7 @@ use crate::program::types::{AggKind, Frame, KeyOrder, Pick, Window, WindowFuncti
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::ops::Range;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
 
 /// The most `window`'s values take for each row, each with whether it has one: a sum's, whatever
@@ -217,18 +217,18 @@ impl<'a> Reads<'a> {
             }
             let at = sorted[k];
             match function {
-                WindowFunction::RowNumber => values.set_int(at, k - start + 1),
-                WindowFunction::Rank => values.set_int(at, peer_start - start + 1),
-                WindowFunction::DenseRank => values.set_int(at, peers),
+                WindowFunction::RowNumber => values.set_int(at, k - start + 1)?,
+                WindowFunction::Rank => values.set_int(at, peer_start - start + 1)?,
+                WindowFunction::DenseRank => values.set_int(at, peers)?,
                 WindowFunction::Ntile { buckets } => {
-                    values.set_int(at, bucket(k - start, end - start, buckets))
+                    values.set_int(at, bucket(k - start, end - start, buckets))?
                 }
                 WindowFunction::PercentRank => {
                     let others = (end - start - 1).max(1);
-                    values.set_float(at, (peer_start - start) as f64 / others as f64);
+                    values.set_float(at, (peer_start - start) as f64 / others as f64)?;
                 }
                 WindowFunction::CumeDist => {
-                    values.set_float(at, (peer_end - start) as f64 / (end - start) as f64)
+                    values.set_float(at, (peer_end - start) as f64 / (end - start) as f64)?
                 }
                 WindowFunction::Aggregate {
                     kind,
@@ -439,6 +439,18 @@ enum Values {
     Float(Vec<f64>, Vec<u8>),
 }
 
+/// A rank written to a column of another type. It has no size, so that a check of each row costs
+/// it nothing.
+struct Mistyped;
+
+impl From<Mistyped> for WcolError {
+    #[cold]
+    #[inline(never)]
+    fn from(_: Mistyped) -> Self {
+        "a window's rank in a column of another type".into()
+    }
+}
+
 impl Values {
     /// Room for `function`'s value at `rows` rows, `arg` the column it aggregates.
     fn of(function: WindowFunction, arg: Option<&PlainCol>, rows: usize) -> WcolResult<Self> {
@@ -483,24 +495,35 @@ impl Values {
         })
     }
 
-    fn set_int(&mut self, at: usize, value: usize) {
-        if let Self::Int(values) = self {
-            values[at] = value as i64;
-        }
+    /// A rank at `at`, for which [`Self::of`] made room.
+    fn set_int(&mut self, at: usize, value: usize) -> Result<(), Mistyped> {
+        let Self::Int(values) = self else {
+            return Err(Mistyped);
+        };
+        values[at] = value as i64;
+        Ok(())
     }
 
-    fn set_float(&mut self, at: usize, value: f64) {
-        if let Self::Float(values, present) = self {
-            (values[at], present[at]) = (value, 1);
-        }
+    /// A rank that is a fraction at `at`, for which [`Self::of`] made room.
+    fn set_float(&mut self, at: usize, value: f64) -> Result<(), Mistyped> {
+        let Self::Float(values, present) = self else {
+            return Err(Mistyped);
+        };
+        (values[at], present[at]) = (value, 1);
+        Ok(())
     }
 
     /// `kind` of `frame`'s rows at `at`, as [`Self::of`] made room for it.
     fn set_aggregate(&mut self, at: usize, kind: AggKind, frame: &Sum) {
         let present = u8::from(frame.count > 0);
         match self {
-            Self::Int(_) if kind == AggKind::CountStar => self.set_int(at, frame.rows),
-            Self::Int(_) => self.set_int(at, frame.count),
+            Self::Int(values) => {
+                let count = match kind {
+                    AggKind::CountStar => frame.rows,
+                    _ => frame.count,
+                };
+                values[at] = count as i64;
+            }
             Self::Wide(values, presence) => (values[at], presence[at]) = (frame.int, present),
             Self::Float(values, presence) => {
                 let sum = frame.float();

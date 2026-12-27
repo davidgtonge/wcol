@@ -31,7 +31,7 @@ use case::Case;
 use compare::TextCompare;
 use concat::{Concat, DIGITS};
 use fingerprint::Fingerprints;
-use ints::{Held, Ints};
+use ints::{Held, IntOf, Ints};
 use number::Number;
 use read_number::ReadNumber;
 pub use strftime::Format;
@@ -207,9 +207,6 @@ fn input_of(
     before: &dyn Fn(u32) -> Option<usize>,
 ) -> WcolResult<Input> {
     let Computed { id, expr } = column;
-    if *expr == ColumnExpr::RowId {
-        return Err(format!("row id {id} is the source's to fill").into());
-    }
     if read(*id) || before(*id).is_some() {
         return Err(format!("computed column {id} is already a column").into());
     }
@@ -318,7 +315,7 @@ impl Kind {
             }
             // A constant's rows are written once, here.
             ColumnExpr::Constant(Value::Int(value)) => {
-                Self::Int(Ints::new(expr, *value, batch_rows))
+                Self::Int(Ints::new(IntOf::Nothing, *value, batch_rows))
             }
             ColumnExpr::Constant(Value::Float(bits)) => {
                 Self::Float(vec![f64::from_bits(*bits); batch_rows])
@@ -327,7 +324,12 @@ impl Kind {
                 ids: vec![0; batch_rows],
                 dictionary: DictEntries::byte_arrays(&[text.as_bytes()]),
             },
-            _ => Self::Int(Ints::new(expr, 0, batch_rows)),
+            ColumnExpr::MinuteOfHour { .. } => {
+                Self::Int(Ints::new(IntOf::MinuteOfHour, 0, batch_rows))
+            }
+            ColumnExpr::ByteLength { .. } => Self::Int(Ints::new(IntOf::ByteLength, 0, batch_rows)),
+            ColumnExpr::CharLength { .. } => Self::Int(Ints::new(IntOf::CharLength, 0, batch_rows)),
+            ColumnExpr::RowId => return Err(format!("row id {id} is the source's to fill").into()),
         })
     }
 }

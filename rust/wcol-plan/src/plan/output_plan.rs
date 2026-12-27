@@ -4,6 +4,12 @@ use wcol_data::error::WcolResult;
 
 use crate::plan::physical_plan::Shape;
 
+/// The bytes a file of an export aims at where the job says none.
+pub const TARGET_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The rows of a file's row group where the job says none.
+pub const TARGET_ROW_GROUP_ROWS: u32 = 65_536;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputLayout {
     SingleFile,
@@ -74,6 +80,17 @@ pub fn default_layout_for_parquet_job(
     }
 }
 
+/// The scans, each writing a file, that write `estimated_bytes` in files of `target_file_bytes`,
+/// no more than `max_workers`. A file is larger where one scan has most of the rows.
+pub fn workers_for_target_file(
+    estimated_bytes: u64,
+    target_file_bytes: u64,
+    max_workers: usize,
+) -> usize {
+    let needed = estimated_bytes.max(1).div_ceil(target_file_bytes.max(1)) as usize;
+    needed.clamp(1, max_workers.max(1))
+}
+
 /// Build finaliser for single-file parquet: concat shard tasks in stable task-id order.
 pub fn concat_finalizer_for_graph_tasks(task_ids: &[u32]) -> OutputFinalizer {
     if task_ids.is_empty() {
@@ -99,5 +116,17 @@ mod tests {
             default_layout_for_parquet_job(&shape, 1, 1),
             OutputLayout::Partitioned
         ));
+    }
+
+    #[test]
+    fn an_estimate_takes_a_worker_a_target_file_up_to_the_most() {
+        assert_eq!(
+            workers_for_target_file(2_375_940_528, TARGET_FILE_BYTES, 16),
+            5
+        );
+        assert_eq!(
+            workers_for_target_file(2_375_940_528, TARGET_FILE_BYTES, 4),
+            4
+        );
     }
 }

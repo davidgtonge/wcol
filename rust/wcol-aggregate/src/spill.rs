@@ -413,8 +413,9 @@ pub(crate) fn start(
         }
     };
     let writing = &mut spills.writing;
-    writing.order = take(&mut resident.order);
-    writing.segments = order_by_partition(&resident.table, &mut writing.order, s, target);
+    let mut order = take(&mut resident.order);
+    writing.segments = order_by_partition(&resident.table, &mut order, s, target);
+    writing.order = order;
     resident.table.states().widths(&mut writing.widths);
     Ok(Spill {
         run: new_run(spills),

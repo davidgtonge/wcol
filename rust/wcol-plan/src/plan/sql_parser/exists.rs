@@ -361,10 +361,7 @@ pub(super) fn exists_to_in<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Resu
         });
         let filter = Expr::InQuery {
             left: Box::new(left.clone()),
-            query: Subquery {
-                id: 0,
-                query: Box::new(keys),
-            },
+            query: Subquery::made(keys),
             negated,
         };
         let null = Expr::is_null(left);

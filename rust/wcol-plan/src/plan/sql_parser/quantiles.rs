@@ -314,14 +314,11 @@ impl<'a> Value<'a> {
             nulls_first: false,
         };
         [(vec![by_value], self.upto), (Vec::new(), self.all)].map(|(order, name)| SelectItem {
-            expr: Expr::Window(Box::new(Window {
-                function: Expr::aggregate(AggFn::Sum, Expr::Ident(self.count)),
-                partition: keys.to_vec(),
+            expr: Expr::Window(Box::new(Window::new(
+                Expr::aggregate(AggFn::Sum, Expr::Ident(self.count)),
+                keys.to_vec(),
                 order,
-                frame: None,
-                at_most: None,
-                alias: None,
-            })),
+            ))),
             alias: Some(name),
         })
     }

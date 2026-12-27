@@ -47,10 +47,7 @@ pub(super) fn beside<'a>(
             read.alias = Some(outer);
             let listed = Expr::InQuery {
                 left: Box::new(groups.group_by[0].clone()),
-                query: Subquery {
-                    id: 0,
-                    query: Box::new(read),
-                },
+                query: Subquery::made(read),
                 negated: false,
             };
             groups.where_ = conjunction([listed].into_iter().chain(groups.where_).collect());

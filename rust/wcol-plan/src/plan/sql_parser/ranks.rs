@@ -130,17 +130,11 @@ fn place<'a>(
             desc,
             nulls_first: false,
         };
-        let window = Window {
-            function: Expr::Call {
-                name: Ident(function),
-                args: Vec::new(),
-            },
-            partition: partition.iter().copied().map(Expr::Ident).collect(),
-            order: order[..upto].iter().map(part).collect(),
-            frame: None,
-            at_most: None,
-            alias: None,
-        };
+        let window = Window::new(
+            Expr::call(function, []),
+            partition.iter().copied().map(Expr::Ident).collect(),
+            order[..upto].iter().map(part).collect(),
+        );
         ranked.push(SelectItem {
             expr: Expr::Window(Box::new(window)),
             alias: Some(name),

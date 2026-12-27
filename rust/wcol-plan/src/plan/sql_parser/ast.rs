@@ -520,6 +520,24 @@ pub struct Window<'a> {
     pub alias: Option<Expr<'a>>,
 }
 
+impl<'a> Window<'a> {
+    /// `function OVER (PARTITION BY partition ORDER BY order)`.
+    pub(super) fn new(
+        function: Expr<'a>,
+        partition: Vec<Expr<'a>>,
+        order: Vec<OrderItem<'a>>,
+    ) -> Self {
+        Self {
+            function,
+            partition,
+            order,
+            frame: None,
+            at_most: None,
+            alias: None,
+        }
+    }
+}
+
 /// `ROWS` or `RANGE` `BETWEEN start AND end`; `start` alone ends at the current row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowFrame {
@@ -551,6 +569,16 @@ pub enum FrameBound {
 pub struct Subquery<'a> {
     pub id: usize,
     pub query: Box<Written<'a>>,
+}
+
+impl<'a> Subquery<'a> {
+    /// One a rewrite makes, without a number until [`super::unnest()`] gives every query one.
+    pub(super) fn made(query: Written<'a>) -> Self {
+        Self {
+            id: 0,
+            query: Box::new(query),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

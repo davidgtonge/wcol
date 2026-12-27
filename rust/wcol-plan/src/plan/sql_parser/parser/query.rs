@@ -569,10 +569,7 @@ fn operands<'a>(op: SetOpKind, query: Written<'a>) -> Vec<Subquery<'a>> {
                 source,
                 ..query.from
             };
-            vec![Subquery {
-                id: 0,
-                query: Box::new(Query { from, ..query }),
-            }]
+            vec![Subquery::made(Query { from, ..query })]
         }
     }
 }

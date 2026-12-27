@@ -399,12 +399,8 @@ impl<'a> Parser<'a> {
         };
         self.expect(TokKind::RParen)?;
         Ok(Expr::Window(Box::new(Window {
-            function,
-            partition,
-            order,
             frame,
-            at_most: None,
-            alias: None,
+            ..Window::new(function, partition, order)
         })))
     }
 

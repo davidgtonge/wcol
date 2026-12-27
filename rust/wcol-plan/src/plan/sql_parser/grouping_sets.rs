@@ -75,10 +75,7 @@ pub(super) fn grouping_sets<'a>(
     query.from.source = match <[Written<'a>; 1]>::try_from(operands) {
         Ok([only]) => derived(only),
         Err(operands) => {
-            let operands = operands.into_iter().map(|query| Subquery {
-                id: 0,
-                query: Box::new(query),
-            });
+            let operands = operands.into_iter().map(Subquery::made);
             let rows = Source::SetOp(SetOp {
                 op: SetOpKind::UnionAll,
                 operands: operands.collect(),

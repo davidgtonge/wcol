@@ -356,10 +356,7 @@ fn first_groups<'a>(groups: &Branch<'a>, order: Vec<OrderItem<'a>>, rows: u64) -
     };
     let listed = Expr::InQuery {
         left: Box::new(key.clone()),
-        query: Subquery {
-            id: 0,
-            query: Box::new(keys),
-        },
+        query: Subquery::made(keys),
         negated: false,
     };
     Some(Expr::Or(
@@ -459,10 +456,7 @@ fn set_as_exists<'a>(
     (rows.distinct, rows.order_by) = (false, Vec::new());
     rows.where_ = conjunction(rows.where_.into_iter().chain([found]).collect());
     Some(Expr::Exists {
-        query: Subquery {
-            id: 0,
-            query: Box::new(rows),
-        },
+        query: Subquery::made(rows),
         negated,
     })
 }
@@ -517,10 +511,7 @@ fn extreme<'a>(inner: &Written<'a>, outer: Ident<'a>, negated: bool) -> Option<E
         alias: None,
     }];
     (rows.order_by, rows.limit) = (Vec::new(), None);
-    let most = Expr::Subquery(Subquery {
-        id: 0,
-        query: Box::new(rows),
-    });
+    let most = Expr::Subquery(Subquery::made(rows));
     let compare = |op| Expr::compare(op, most.clone(), other.clone());
     Some(match negated {
         false => compare(op),

@@ -4,16 +4,16 @@
 //! rest, is [`memory`].
 
 use wcol_data::error::{ErrorClass, WcolError};
+use wcol_exec::stream_pool::PoolPorts;
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
 use wcol_exec::tasks::{finalise, join, reduce, scan};
-use wcol_exec::transport::port_budget::Slots;
 use wcol_plan::plan::execution_graph::{ExecutionTask, TaskProgram};
 
 use super::io::Io;
 use super::memory::{self, Floor, Pool, ScanFloor, Turns, Unsizable};
-use super::wiring::{TaskPorts, Wiring};
-use super::{Executor, NativeError, BUDGET_SHARE, RUN_PARTS};
+use super::wiring::{Sizes, TaskPorts};
+use super::{Executor, NativeError};
 
 /// What the host holds for a task besides its program, at most: its slot, run state,
 /// completion and claim queues, spill file and share of the I/O submission queue. About
@@ -57,15 +57,14 @@ fn movers(executor: Executor) -> u64 {
 /// every table grown to its share at once, with one move a worker beside them.
 pub(super) fn reserve(
     tasks: &[ExecutionTask],
-    wiring: &Wiring,
+    ports: &[TaskPorts],
     edges: usize,
     executor: Executor,
     budget: u64,
 ) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
     let turns = turns(tasks.iter().map(|task| &task.program));
     let floor_of = |at: usize, program: &TaskProgram| {
-        task_floor(program, &wiring.tasks[at], wiring.slots[at], turns)
-            .map_err(|error| opened(tasks, at, error))
+        task_floor(program, ports[at].sizes, turns).map_err(|error| opened(tasks, at, error))
     };
     let mut floors = tasks
         .iter()
@@ -84,7 +83,7 @@ pub(super) fn reserve(
         floors: planned(&floors),
         host,
     };
-    let sized = sized_tables(tasks, wiring, reserved, movers(executor))?;
+    let sized = sized_tables(tasks, ports, reserved, movers(executor))?;
     // Only a sized table's program changes: its floor is counted, and it is encoded, again.
     for (at, table) in sized.iter().enumerate() {
         let Some(table) = table else {
@@ -123,7 +122,7 @@ fn planned(floors: &[Floor]) -> u64 {
 /// the budget leaves past what is `reserved` ([`memory::size_tables`]).
 fn sized_tables(
     tasks: &[ExecutionTask],
-    wiring: &Wiring,
+    ports: &[TaskPorts],
     reserved: memory::Reserved,
     movers: u64,
 ) -> Result<Vec<Option<reduce::SharedTable>>, NativeError> {
@@ -131,7 +130,7 @@ fn sized_tables(
         .iter()
         .enumerate()
         .map(|(at, task)| {
-            table_config(&task.program, wiring.slots[at]).map_err(|error| opened(tasks, at, error))
+            table_config(&task.program, ports[at].sizes).map_err(|error| opened(tasks, at, error))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let memory::Reserved {
@@ -179,16 +178,18 @@ fn scan_floor(bytes: u64, turns: Turns) -> ScanFloor {
 
 /// The config of the table `program`'s task holds, which the host sizes to a share: a
 /// reducer's, or a merging finaliser's; `None` for any other task.
-fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Config>, WcolError> {
+fn table_config(program: &TaskProgram, sizes: Sizes) -> Result<Option<reduce::Config>, WcolError> {
     match program {
-        TaskProgram::Reducer(reducer) => {
-            reduce::config(reducer, BUDGET_SHARE, frame_bytes(slots.output))
-                .map(Some)
-                .map_err(WcolError::from)
-        }
+        TaskProgram::Reducer(reducer) => reduce::config(
+            reducer,
+            sizes.budget_share,
+            frame_bytes(sizes.ports.slots.output),
+        )
+        .map(Some)
+        .map_err(WcolError::from),
         TaskProgram::Finaliser(finaliser) => match &finaliser.input {
             finalise::FinaliseInput::Merge(merge) => {
-                finalise::config(finaliser.producer_count, merge, BUDGET_SHARE)
+                finalise::config(finaliser.producer_count, merge, sizes.budget_share)
                     .map(Some)
                     .map_err(WcolError::from)
             }
@@ -232,16 +233,12 @@ fn host_bytes(programs: impl Iterator<Item = usize>, edges: usize, places: usize
 
 /// A task's floor, the part of it in its output slots, and a scan's own part, its graph's
 /// scans taking `turns` or not.
-fn task_floor(
-    program: &TaskProgram,
-    ports: &TaskPorts,
-    slots: Slots,
-    turns: Turns,
-) -> Result<Floor, WcolError> {
-    let bytes = floor(program, ports, slots)? as u64;
+fn task_floor(program: &TaskProgram, sizes: Sizes, turns: Turns) -> Result<Floor, WcolError> {
+    let bytes = floor(program, sizes)? as u64;
+    let PoolPorts { outputs, slots, .. } = sizes.ports;
     Ok(Floor {
         bytes,
-        outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
+        outputs: u64::from(outputs).saturating_mul(slots.output as u64),
         run: match program {
             TaskProgram::Finaliser(program) => finalise::run_bytes(program) as u64,
             TaskProgram::Join(_) => join::RUN_BYTES as u64,
@@ -257,24 +254,34 @@ fn task_floor(
 /// A task's floor, its slots included, as its kind sums it: a reducer's opens its table small
 /// and asks for each growth (section 6). Each also holds its session's own structures. A task
 /// that cannot be sized fails with its kind's message and class, as it would opening.
-fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize, WcolError> {
-    let session = (ports.inputs as usize + ports.outputs as usize) * PORT_BYTES + SESSION_BYTES;
+fn floor(program: &TaskProgram, sizes: Sizes) -> Result<usize, WcolError> {
+    let Sizes {
+        ports: PoolPorts {
+            inputs,
+            outputs,
+            slots,
+        },
+        budget_share,
+        run_parts,
+    } = sizes;
+    let (inputs, outputs) = (inputs as usize, outputs as usize);
+    let session = (inputs + outputs) * PORT_BYTES + SESSION_BYTES;
     let kind = match program {
         TaskProgram::Scan(program) => {
-            scan::task::task_bytes(program, slots, ports.outputs as usize).map_err(WcolError::from)
+            scan::task::task_bytes(program, slots, outputs).map_err(WcolError::from)
         }
         TaskProgram::Reducer(program) => {
-            reduce::config(program, BUDGET_SHARE, frame_bytes(slots.output))
+            reduce::config(program, budget_share, frame_bytes(slots.output))
                 .map_err(WcolError::from)
                 .and_then(|config| {
-                    reduce::task_bytes(&config, slots, RUN_PARTS).map_err(config_error)
+                    reduce::task_bytes(&config, slots, run_parts).map_err(config_error)
                 })
         }
         TaskProgram::Finaliser(program) => {
-            finalise::task_bytes(program, BUDGET_SHARE, slots, RUN_PARTS).map_err(WcolError::from)
+            finalise::task_bytes(program, budget_share, slots, run_parts).map_err(WcolError::from)
         }
         TaskProgram::Join(program) => {
-            join::task_bytes(program, slots, ports.outputs as usize).map_err(WcolError::from)
+            join::task_bytes(program, slots, outputs).map_err(WcolError::from)
         }
     }?;
     kind.checked_add(session).ok_or(WcolError::new(
@@ -285,6 +292,9 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
 
 #[cfg(test)]
 mod tests {
+    use wcol_exec::transport::port_budget::Slots;
+
+    use super::super::tests::scan_of_a_chunk;
     use super::*;
 
     fn finaliser(input: finalise::FinaliseInput) -> TaskProgram {
@@ -295,68 +305,19 @@ mod tests {
         })
     }
 
-    /// A scan with one chunk, which ends past the 128 TiB of a file the scanner reads.
-    fn scan_past_the_scanner() -> TaskProgram {
-        let id = wcol_data::catalog::CatalogColumn {
-            name: "id".into(),
-            kind: wcol_data::catalog::ColumnKind::Number,
-            physical: wcol_data::catalog::PhysicalType::Int64,
-            type_length: 0,
-            logical: wcol_data::catalog::Logical::None,
-            max_def: 0,
-            max_rep: 0,
-            null_free: false,
-        };
-        let chunk = scan::program::ingest::IngestGroupChunk {
-            offset: 1 << 47,
-            codec: 1,
-            length: 100,
-            uncompressed: std::num::NonZeroU64::new(100),
-            encodings: Some(1),
-            ..scan::program::ingest::IngestGroupChunk::absent(0)
-        };
-        let group = scan::program::ingest::IngestGroup {
-            source: 0,
-            row_group: 0,
-            rows: 10,
-            chunks: vec![chunk],
-            deleted: Default::default(),
-        };
-        TaskProgram::Scan(scan::program::ScanProgram {
-            batch_rows: 512,
-            catalog: vec![id],
-            source: scan::program::ScanSource {
-                input: scan::program::ScanInput::Parquet(scan::program::RowGroups {
-                    groups: vec![group],
-                    scan: Default::default(),
-                }),
-                claim_units: Vec::new(),
-            },
-            computed: Vec::new(),
-            filter: Vec::new(),
-            output: scan::program::ScanOutput::Rows(scan::program::Rows {
-                columns: vec![0],
-                keep: scan::program::Keep::All,
-                send: scan::program::RowSend::Coordinator,
-            }),
-        })
-    }
-
     /// A task whose floor cannot be summed fails the run with the class its kind gives the
     /// failure, not a bug's: a scan the scanner refuses is refused, and a host is told so.
     #[test]
     fn a_floor_that_cannot_be_summed_keeps_its_class() {
-        let ports = TaskPorts {
-            inputs: 0,
-            outputs: 1,
-            sink: false,
-            tier: 0,
+        let sizes = |output| {
+            Sizes::new(PoolPorts {
+                inputs: 0,
+                outputs: 1,
+                slots: Slots { input: 0, output },
+            })
         };
-        let slots = Slots {
-            input: 0,
-            output: 32 << 10,
-        };
-        let refused = floor(&scan_past_the_scanner(), &ports, slots).unwrap_err();
+        // One chunk that ends past the 128 TiB of a file the scanner reads.
+        let refused = floor(&scan_of_a_chunk(1 << 47), sizes(32 << 10)).unwrap_err();
         let error = NativeError::Open {
             task: 4,
             error: refused,
@@ -372,12 +333,8 @@ mod tests {
         let past_memory = config_error(reduce::ConfigError::TooLarge);
         assert_eq!(past_memory, config.into());
         assert_eq!(past_memory.class(), ErrorClass::Refused);
-        let most = Slots {
-            input: 0,
-            output: usize::MAX - SESSION_BYTES,
-        };
         let stream = finaliser(finalise::FinaliseInput::Stream(Default::default()));
-        let summed = floor(&stream, &ports, most).unwrap_err();
+        let summed = floor(&stream, sizes(usize::MAX - SESSION_BYTES)).unwrap_err();
         assert_eq!(summed.class(), ErrorClass::Refused);
         assert_eq!(summed.as_str(), "the task's floor is larger than memory");
     }

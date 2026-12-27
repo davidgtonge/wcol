@@ -8,13 +8,20 @@ use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, Finalis
 use std::fs::File;
 use std::time::Duration;
 
+use wcol_data::catalog;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::stream_pool::{PoolPorts, StreamPoolSession};
+use wcol_exec::tasks::scan;
+use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
 use wcol_exec::transport::port_budget::Slots;
+use wcol_exec::transport::spill::RunParts;
+use wcol_plan::plan::execution_graph::TaskProgram;
 
+use super::edge::Stream;
 use super::measure::Measured;
 use super::memory::Floor;
 use super::task::Task;
+use super::wiring::Sizes;
 use super::*;
 
 /// Every slot in these tests, an edge's two buffers among them: a row frame of one value and
@@ -27,15 +34,19 @@ pub(super) fn passing_rows(output_ports: u32) -> StreamPoolSession {
     rows_session(Vec::new(), output_ports, SLOT as usize)
 }
 
-/// A session of a row finaliser of `steps`, its slots of `slot` bytes.
-fn rows_session(steps: Vec<CoordinatorStep>, output_ports: u32, slot: usize) -> StreamPoolSession {
-    let program = encode_finalise_program(&FinaliseProgram {
+/// A row finaliser of `steps`.
+fn rows_program(steps: Vec<CoordinatorStep>) -> Vec<u8> {
+    encode_finalise_program(&FinaliseProgram {
         producer_count: 1,
         input: FinaliseInput::Rows,
         tail: TailProgram::rows(steps),
-    });
+    })
+}
+
+/// A session of a row finaliser of `steps`, its slots of `slot` bytes.
+fn rows_session(steps: Vec<CoordinatorStep>, output_ports: u32, slot: usize) -> StreamPoolSession {
     StreamPoolSession::open_graph(
-        &program,
+        &rows_program(steps),
         PoolPorts {
             inputs: 1,
             outputs: output_ports,
@@ -85,27 +96,33 @@ pub(super) fn feed_last(session: &mut StreamPoolSession, bytes: &[u8]) {
     session.input_end(0).unwrap();
 }
 
-/// A task that passes its rows on.
-pub(super) fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
-    passing_to(id, sink.then(Vec::new))
+/// The ports of a task of tier 0 with `inputs` inputs and one output, a `sink`'s or an edge's,
+/// each of one [`SLOT`].
+fn small(inputs: u32, sink: bool) -> TaskPorts {
+    TaskPorts {
+        sizes: Sizes::new(PoolPorts {
+            inputs,
+            outputs: 1,
+            slots: Slots {
+                input: SLOT as usize,
+                output: SLOT as usize,
+            },
+        }),
+        sink,
+        tier: 0,
+    }
 }
 
-/// A task that passes its rows on, to `sink` if it has one.
-pub(super) fn passing_to<W>(id: u32, sink: Option<W>) -> Task<W> {
-    let ports = TaskPorts {
-        inputs: 1,
-        outputs: 1,
-        sink: sink.is_some(),
-        tier: 0,
-    };
+/// A task that passes its rows on, a `sink` to its writer.
+pub(super) fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
     Task {
         id,
         session: passing_rows(1),
-        ports,
-        outs: Vec::new(),
+        ports: small(1, sink),
+        outs: Outs::default(),
         ins: Vec::new(),
         spill: Spill::default(),
-        sink,
+        sink: sink.then(Vec::new),
         measured: Measured::default(),
     }
 }
@@ -126,7 +143,7 @@ pub(super) fn one_row() -> Vec<u8> {
 /// Task 0 feeding task 1 on one edge, both open already.
 fn chain(mut producer: Task<Vec<u8>>, mut consumer: Task<Vec<u8>>) -> Vec<Slot<Vec<u8>>> {
     let (out, into) = edge::edge(0, 0, 1, 0);
-    producer.outs.push(out);
+    producer.outs = Outs::new(vec![out]);
     consumer.ins.push(into);
     vec![parked(producer), parked(consumer)]
 }
@@ -202,7 +219,7 @@ fn a_task_that_finishes_before_it_is_done_fails_the_run() {
     let mut unsent = fed(1, &one_row());
     // An edge of a port the session does not have, so it never says the port is done.
     let (out, _into) = edge::edge(0, 1, 1, 0);
-    unsent.outs.push(out);
+    unsent.outs = Outs::new(vec![out]);
     let mut spills = passing(1, true);
     feed_last(&mut spills.session, &one_row());
     spills.spill.op = spill::SpillOp::Out;
@@ -306,23 +323,109 @@ pub(super) fn unopenable() -> Vec<Slot<Vec<u8>>> {
     let producer = Unopened {
         id: 0,
         program: Vec::new(),
-        ports: TaskPorts {
-            inputs: 0,
-            outputs: 1,
-            sink: false,
-            tier: 0,
-        },
-        slots: Slots {
-            input: SLOT as usize,
-            output: SLOT as usize,
-        },
-        outs: vec![out],
+        ports: small(0, false),
+        outs: Outs::new(vec![out]),
         ins: Vec::new(),
         spill: Spill::default(),
         sink: None,
         opening: Opening::Program,
     };
-    vec![Slot::Unopened(producer), parked(consumer)]
+    let unopened = Slot::Unopened {
+        task: producer,
+        queued: true,
+    };
+    vec![unopened, parked(consumer)]
+}
+
+/// Task `at` of a graph, not open yet, that writes one row to `sink`: its input's edge holds the
+/// row already, from a producer that has ended.
+pub(super) fn unopened<W>(id: u32, at: usize, sink: W) -> Slot<W> {
+    let (mut out, into) = edge::edge(at, 0, at, 0);
+    let mut producer = fed(0, &one_row()).session;
+    producer.step(100);
+    out.moves(&mut producer).unwrap();
+    assert_eq!(out.stream, Stream::Ended);
+    let task = Unopened {
+        id,
+        program: rows_program(Vec::new()),
+        ports: small(1, true),
+        outs: Outs::default(),
+        ins: vec![into],
+        spill: Spill::default(),
+        sink: Some(sink),
+        opening: Opening::Program,
+    };
+    Slot::Unopened { task, queued: true }
+}
+
+/// A sink that scans one chunk of source 0, not open yet.
+pub(super) fn scanning(id: u32) -> Slot<Vec<u8>> {
+    let task = Unopened {
+        id,
+        program: scan_of_a_chunk(4).encode(),
+        ports: TaskPorts::new(0, 0, 0),
+        outs: Outs::default(),
+        ins: Vec::new(),
+        spill: Spill::default(),
+        sink: Some(Vec::new()),
+        opening: Opening::Program,
+    };
+    Slot::Unopened { task, queued: true }
+}
+
+/// A scan of one integer column's one chunk, at `offset` of its file.
+pub(super) fn scan_of_a_chunk(offset: u64) -> TaskProgram {
+    let id = catalog::CatalogColumn {
+        name: "id".into(),
+        kind: catalog::ColumnKind::Number,
+        physical: catalog::PhysicalType::Int64,
+        type_length: 0,
+        logical: catalog::Logical::None,
+        max_def: 0,
+        max_rep: 0,
+        null_free: false,
+    };
+    let chunk = scan::program::ingest::IngestGroupChunk {
+        offset,
+        codec: 1,
+        length: 100,
+        uncompressed: std::num::NonZeroU64::new(100),
+        encodings: Some(1),
+        ..scan::program::ingest::IngestGroupChunk::absent(0)
+    };
+    let group = scan::program::ingest::IngestGroup {
+        source: 0,
+        row_group: 0,
+        rows: 10,
+        chunks: vec![chunk],
+        deleted: Default::default(),
+    };
+    TaskProgram::Scan(scan::program::ScanProgram {
+        batch_rows: 512,
+        catalog: vec![id],
+        source: scan::program::ScanSource {
+            input: scan::program::ScanInput::Parquet(scan::program::RowGroups {
+                groups: vec![group],
+                scan: ScannerSettings {
+                    page_bytes: 1 << 10,
+                    dictionary_bytes: 1 << 10,
+                    string_bytes: 1 << 10,
+                    window: 1,
+                    reads: 1,
+                    read_bytes: 1 << 10,
+                    gap_bytes: 0,
+                },
+            }),
+            claim_units: Vec::new(),
+        },
+        computed: Vec::new(),
+        filter: Vec::new(),
+        output: scan::program::ScanOutput::Rows(scan::program::Rows {
+            columns: vec![0],
+            keep: scan::program::Keep::All,
+            send: scan::program::RowSend::Coordinator,
+        }),
+    })
 }
 
 /// A task that opens in room that others freed has the allocator give the OS back what it keeps
@@ -346,7 +449,7 @@ fn a_task_that_opens_in_freed_room_gives_back_what_was_freed() {
         libmimalloc_sys::mi_thread_init();
         mi_register_deferred_free(Some(collects), std::ptr::null_mut());
     };
-    let Some(Slot::Unopened(task)) = unopenable().into_iter().next() else {
+    let Some(Slot::Unopened { task, .. }) = unopenable().into_iter().next() else {
         panic!("the producer is not open yet");
     };
     for (room, forced) in [(memory::Room::Reserved, 0), (memory::Room::Freed, 1)] {
@@ -359,7 +462,7 @@ fn a_task_that_opens_in_freed_room_gives_back_what_was_freed() {
 /// so the run fails with its open, never with its consumer finding the end gone first.
 #[test]
 fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
-    let Some(Slot::Unopened(producer)) = unopenable().into_iter().next() else {
+    let Some(Slot::Unopened { task: producer, .. }) = unopenable().into_iter().next() else {
         panic!("the producer is not open yet");
     };
     // Its open fails and takes nothing of it: an executor puts it back.
@@ -376,11 +479,14 @@ fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
     }
 }
 
-/// A stall names the parked tasks alone, in plan order, each with what it waits on: a task
-/// that never ran is queued, and one running or ended waits on nothing.
+/// A stall names the tasks that are parked, or wait their turn to open, in plan order, each with
+/// what it waits on: one still queued to open, running or ended waits on nothing.
 #[test]
-fn only_parked_tasks_are_what_a_stall_waits_on() {
-    assert_eq!(task::waiting(&unopenable()), [(1, Wait::Input)]);
+fn a_stall_names_the_tasks_that_wait_and_no_other() {
+    let mut slots = unopenable();
+    assert_eq!(task::waiting(&slots), [(1, Wait::Input)]);
+    slots[0].turned_away().unwrap();
+    assert_eq!(task::waiting(&slots), [(0, Wait::Room), (1, Wait::Input)]);
     let mut slots = chain(passing(1, false), passing(2, true));
     assert_eq!(
         task::waiting(&slots),
@@ -470,7 +576,7 @@ fn crossing(
     };
     let (out, sending) = edge::sending(0, ring(bell.clone()));
     let (receiving, into) = edge::receiving(0, ring(bell.clone()));
-    producer.outs.push(out);
+    producer.outs = Outs::new(vec![out]);
     consumer.ins.push(into);
     let tasks = vec![parked(producer), parked(consumer)];
     (tasks, sending, receiving)

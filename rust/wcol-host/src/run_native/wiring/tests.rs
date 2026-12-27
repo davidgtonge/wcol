@@ -22,15 +22,6 @@ fn edge(from: u32, to: u32, stream: EdgeStream) -> ExecutionEdge {
     }
 }
 
-fn ports(inputs: u32, outputs: u32, sink: bool, tier: u32) -> TaskPorts {
-    TaskPorts {
-        inputs,
-        outputs,
-        sink,
-        tier,
-    }
-}
-
 #[test]
 fn a_hash_graph_leaves_scans_by_partition_and_enters_in_edge_order() {
     // Scans 1 and 2, reducers 3 and 4, root 5; the plan lists the root first.
@@ -47,11 +38,11 @@ fn a_hash_graph_leaves_scans_by_partition_and_enters_in_edge_order() {
     assert_eq!(
         wiring.tasks,
         [
-            ports(2, 1, true, 2),
-            ports(0, 2, false, 0),
-            ports(0, 2, false, 0),
-            ports(2, 1, false, 1),
-            ports(2, 1, false, 1),
+            TaskPorts::new(2, 0, 2),
+            TaskPorts::new(0, 2, 0),
+            TaskPorts::new(0, 2, 0),
+            TaskPorts::new(2, 1, 1),
+            TaskPorts::new(2, 1, 1),
         ]
     );
     let w = |from, output, to, input| Wire {
@@ -76,7 +67,12 @@ fn a_hash_graph_leaves_scans_by_partition_and_enters_in_edge_order() {
 #[test]
 fn a_task_with_no_edges_is_a_sink_on_one_port() {
     let wiring = wire(&[task(1), task(2)], &[]).unwrap();
-    assert_eq!(wiring.tasks, [ports(0, 1, true, 0), ports(0, 1, true, 0)]);
+    for task in wiring.tasks {
+        let PoolPorts {
+            inputs, outputs, ..
+        } = task.sizes.ports;
+        assert_eq!((inputs, outputs, task.sink, task.tier), (0, 1, true, 0));
+    }
     assert!(wiring.wires.is_empty());
 }
 
@@ -138,7 +134,8 @@ fn each_edges_two_ends_are_one_size() {
     edges.push(moving(EdgeTransport::Colocated, edge(5, 6, Whole)));
     let wiring = wire(&tasks, &edges).unwrap();
     for wire in &wiring.wires {
-        let (output, input) = (wiring.slots[wire.from].output, wiring.slots[wire.to].input);
+        let slots = |at: usize| wiring.tasks[at].sizes.ports.slots;
+        let (output, input) = (slots(wire.from).output, slots(wire.to).input);
         assert_eq!((output, input), (EDGE_BYTES, EDGE_BYTES), "{wire:?}");
     }
 }
@@ -157,7 +154,7 @@ fn a_task_feeds_consumers_of_64_and_of_65_inputs() {
         ]);
     }
     let wiring = wire(&tasks, &edges).unwrap();
-    let inputs = |id: u32| wiring.tasks[id as usize - 1].inputs;
+    let inputs = |id: u32| wiring.tasks[id as usize - 1].sizes.ports.inputs;
     assert_eq!([inputs(distinct), inputs(joining)], [64, 65]);
 }
 

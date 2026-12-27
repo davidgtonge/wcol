@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use wcol_data::catalog::{ColumnKind, PhysicalType};
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::ErrorClass;
 use wcol_data::mask::{count, for_each_set, full_mask, is_set};
 use wcol_data::{
@@ -16,14 +16,7 @@ use wcol_predicate::integer::{retain_ints, IntPred};
 use wcol_predicate::mask::{retain, retain_range};
 use wcol_predicate::text::TextPred;
 use wcol_predicate::{compile, CompiledPredicate, Conjunction, Filter, List};
-use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
-
-fn int_meta() -> ColumnMeta {
-    ColumnMeta {
-        kind: ColumnKind::Number,
-        physical: PhysicalType::Int64,
-    }
-}
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// AND `filters` onto `mask` over `column`, catalog column 0.
 fn apply(filters: &[wcol_predicate::Filter], column: WcolColumn<'_>, mask: &mut [u32]) {
@@ -40,20 +33,6 @@ fn apply(filters: &[wcol_predicate::Filter], column: WcolColumn<'_>, mask: &mut 
     };
     let mut filters = Conjunction::new(filters.to_vec());
     filters.retain(&batch, mask).unwrap();
-}
-
-fn float_meta() -> ColumnMeta {
-    ColumnMeta {
-        kind: ColumnKind::Number,
-        physical: PhysicalType::Double,
-    }
-}
-
-fn text_meta() -> ColumnMeta {
-    ColumnMeta {
-        kind: ColumnKind::Text,
-        physical: PhysicalType::ByteArray,
-    }
 }
 
 fn selected(mask: &[u32]) -> Vec<usize> {
@@ -79,7 +58,7 @@ fn eval_int(spec: Predicate, values: &[i64]) -> Vec<usize> {
 
 fn eval_int_at(spec: Predicate, values: IntValues<'_>) -> Vec<usize> {
     let present = vec![1u8; values.len()];
-    let filters = compile(&[spec], &[int_meta()]).expect("compiles");
+    let filters = compile(&[spec], &[PhysicalType::Int64]).expect("compiles");
     let view = WcolColumn::I64 {
         column: 0,
         values,
@@ -106,7 +85,7 @@ fn eval_float(spec: Predicate, values: &[f64]) -> Vec<usize> {
 
 fn eval_float_at(spec: Predicate, values: FloatValues<'_>) -> Vec<usize> {
     let present = vec![1u8; values.len()];
-    let filters = compile(&[spec], &[float_meta()]).expect("compiles");
+    let filters = compile(&[spec], &[PhysicalType::Double]).expect("compiles");
     let view = WcolColumn::F64 {
         column: 0,
         values,
@@ -125,7 +104,7 @@ fn eval_text(spec: Predicate, values: &[&str]) -> Vec<usize> {
         bytes.extend_from_slice(v.as_bytes());
         offsets.push(bytes.len() as u32);
     }
-    let filters = compile(&[spec], &[text_meta()]).expect("compiles");
+    let filters = compile(&[spec], &[PhysicalType::ByteArray]).expect("compiles");
     let view = WcolColumn::Utf8 {
         column: 0,
         lengths: None,
@@ -188,7 +167,7 @@ fn int_nulls_are_dropped() {
         op: CmpOp::Gt,
         value: Literal::Int(0),
     };
-    let filters = compile(&[spec], &[int_meta()]).unwrap();
+    let filters = compile(&[spec], &[PhysicalType::Int64]).unwrap();
     let view = WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&values),
@@ -284,7 +263,7 @@ fn a_number_against_a_text_column_does_not_compile() {
         for value in [Literal::Int(5), Literal::float(5.5)] {
             let spec = compare(op, value);
             assert!(
-                compile(std::slice::from_ref(&spec), &[text_meta()]).is_none(),
+                compile(std::slice::from_ref(&spec), &[PhysicalType::ByteArray]).is_none(),
                 "{spec:?}"
             );
         }
@@ -300,7 +279,7 @@ fn a_number_against_a_text_column_does_not_compile() {
                 negated,
             };
             assert!(
-                compile(std::slice::from_ref(&spec), &[text_meta()]).is_none(),
+                compile(std::slice::from_ref(&spec), &[PhysicalType::ByteArray]).is_none(),
                 "{spec:?}"
             );
         }
@@ -410,7 +389,7 @@ fn float_comparisons_keep_the_order_of_their_keys() {
                 op,
                 value: Literal::float(literal),
             };
-            let filters = compile(&[spec], &[float_meta()]).unwrap();
+            let filters = compile(&[spec], &[PhysicalType::Double]).unwrap();
             for mask in [&every, &few] {
                 let column = WcolColumn::F64 {
                     column: 0,
@@ -483,7 +462,7 @@ fn conjunction_uses_keep_row_null_semantics() {
             value: Literal::Int(25),
         },
     ];
-    let filters = compile(&specs, &[int_meta()]).unwrap();
+    let filters = compile(&specs, &[PhysicalType::Int64]).unwrap();
     let view = WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&values),
@@ -509,7 +488,7 @@ fn same_column_integer_ranges_merge() {
             value: Literal::Int(60),
         },
     ];
-    let filters = compile(&specs, &[int_meta()]).unwrap();
+    let filters = compile(&specs, &[PhysicalType::Int64]).unwrap();
     assert_eq!(filters.len(), 1);
     match &filters[0].pred {
         wcol_predicate::CompiledPredicate::Int(IntPred::Range { lo: 21, hi: 59 }) => {}
@@ -536,7 +515,7 @@ fn numeric_dictionary_skips_null_ids() {
         op: CmpOp::Eq,
         value: Literal::Int(7),
     };
-    let filters = compile(&[spec], &[int_meta()]).unwrap();
+    let filters = compile(&[spec], &[PhysicalType::Int64]).unwrap();
     let dictionary = DictEntries::int64(&[7, 8]);
     let ids = [0u32, 99, 1];
     let nulls = [1u8, 0, 1];
@@ -565,7 +544,7 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
     let dictionary = DictEntries::int64(&[7, 8]);
     let columns = [
         (
-            int_meta(),
+            PhysicalType::Int64,
             WcolColumn::I64 {
                 column: 0,
                 values: IntValues::I64(&ints),
@@ -573,7 +552,7 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
             },
         ),
         (
-            float_meta(),
+            PhysicalType::Double,
             WcolColumn::F64 {
                 column: 0,
                 values: FloatValues::F64(&floats),
@@ -581,7 +560,7 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
             },
         ),
         (
-            int_meta(),
+            PhysicalType::Int64,
             WcolColumn::DictId {
                 column: 0,
                 ids: &ids,
@@ -590,7 +569,7 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
             },
         ),
         (
-            text_meta(),
+            PhysicalType::ByteArray,
             WcolColumn::Utf8 {
                 column: 0,
                 offsets: &offsets,
@@ -619,10 +598,13 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
 fn a_filter_tells_dictionaries_of_one_column_number_apart() {
     let of = |values: [i64; 2]| {
         [
-            (int_meta(), DictEntries::int64(&values)),
-            (float_meta(), DictEntries::double(&values.map(|v| v as f64))),
+            (PhysicalType::Int64, DictEntries::int64(&values)),
             (
-                text_meta(),
+                PhysicalType::Double,
+                DictEntries::double(&values.map(|v| v as f64)),
+            ),
+            (
+                PhysicalType::ByteArray,
                 DictEntries::byte_arrays(&values.map(|v| v.to_string())),
             ),
         ]
@@ -680,7 +662,7 @@ fn a_like_is_compiled_last() {
         compare(1, CmpOp::NotEq, Literal::Text(String::new())),
         compare(0, CmpOp::Gt, Literal::Int(1)),
     ];
-    let compiled = compile(&specs, &[int_meta(), text_meta()]).unwrap();
+    let compiled = compile(&specs, &[PhysicalType::Int64, PhysicalType::ByteArray]).unwrap();
     let preds: Vec<&CompiledPredicate> = compiled.iter().map(|filter| &filter.pred).collect();
     assert!(matches!(
         preds[..],
@@ -702,9 +684,9 @@ fn a_column_of_another_type_than_the_catalogs_is_a_bug() {
         value,
     };
     let filters = [
-        (equal(Literal::Int(7)), int_meta()),
-        (equal(Literal::float(7.0)), float_meta()),
-        (equal(Literal::Text("7".into())), text_meta()),
+        (equal(Literal::Int(7)), PhysicalType::Int64),
+        (equal(Literal::float(7.0)), PhysicalType::Double),
+        (equal(Literal::Text("7".into())), PhysicalType::ByteArray),
     ];
     let dictionary = |entries| OwnedColumn::dict_id(0, vec![0], vec![1], entries);
     let columns = [

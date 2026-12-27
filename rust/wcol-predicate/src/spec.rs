@@ -1,30 +1,7 @@
 //! The predicate vocabulary: a `WHERE` conjunct as the planner writes it, a task program
-//! carries it and [`compile`](crate::compile) turns it into a [`Filter`](crate::Filter); and
-//! what compiling needs to know of a column.
-
-use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+//! carries it and [`compile`](crate::compile) turns it into a [`Filter`](crate::Filter).
 
 use crate::float_key::float_key;
-
-/// Minimal column metadata for compile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ColumnMeta {
-    pub kind: ColumnKind,
-    pub physical: PhysicalType,
-}
-
-impl ColumnMeta {
-    pub fn of(column: &CatalogColumn) -> Self {
-        Self {
-            kind: column.kind,
-            physical: column.physical,
-        }
-    }
-
-    pub fn is_float(self) -> bool {
-        self.physical.is_float()
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {

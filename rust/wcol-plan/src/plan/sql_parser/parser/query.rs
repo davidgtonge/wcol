@@ -140,10 +140,7 @@ impl<'a> Parser<'a> {
     /// source a name, a nested query or a join of them; one row without FROM.
     fn parse_select_core(&mut self) -> PResult<Written<'a>> {
         self.expect(TokKind::KwSelect)?;
-        let distinct = self.eat(TokKind::KwDistinct)?;
-        if !distinct {
-            self.eat_keyword("all")?;
-        }
+        let distinct = self.eat_distinct()?;
         let select = self.parse_select_list()?;
         let (source, alias) = match self.eat(TokKind::KwFrom)? {
             true => self.parse_from()?,

@@ -1478,13 +1478,25 @@ fn all_is_a_column_only_in_quotes() {
         "SELECT g FROM t WHERE all > 1",
         "SELECT row_number() OVER (PARTITION BY all) FROM t",
         "SELECT row_number() OVER (ORDER BY ALL) FROM t",
+        "SELECT all FROM t",
+        "SELECT all, id FROM t",
+        "SELECT all AS a FROM t",
+        "SELECT COUNT(all) FROM t",
+        "SELECT median(all) FROM t",
     ] {
         let refused = parse_query(sql).map(|_| ()).map_err(|err| err.msg);
         let why = "ALL is a keyword here: a column of that name is written \"all\"";
         assert_eq!(refused, Err(why), "{sql}");
     }
     for sql in [
-        "SELECT all FROM t",
+        "SELECT g FROM t WHERE id > ALL (SELECT id FROM t)",
+        "SELECT g FROM t WHERE id = all(SELECT id FROM t)",
+        "SELECT g FROM t WHERE id <> ALL (1, 2)",
+    ] {
+        let refused = parse_query(sql).map(|_| ()).map_err(|err| err.msg);
+        assert_eq!(refused, Err("a comparison with ALL (...)"), "{sql}");
+    }
+    for sql in [
         "SELECT g FROM t GROUP BY ALL, g",
         "SELECT g FROM t ORDER BY ALL, g",
         "SELECT g FROM t ORDER BY all + 1",
@@ -1497,6 +1509,19 @@ fn all_is_a_column_only_in_quotes() {
     ] {
         assert!(parse_query(sql).is_ok(), "{sql}");
     }
-    let every = parse_query("SELECT ALL g FROM t").unwrap();
-    assert_eq!(every.select, parse_query("SELECT g FROM t").unwrap().select);
+    for (all, plain) in [
+        ("SELECT ALL g FROM t", "SELECT g FROM t"),
+        ("SELECT ALL (g) FROM t", "SELECT g FROM t"),
+        ("SELECT COUNT(ALL g) FROM t", "SELECT COUNT(g) FROM t"),
+        ("SELECT COUNT(ALL *) FROM t", "SELECT COUNT(*) FROM t"),
+        ("SELECT SUM(ALL g + 1) FROM t", "SELECT SUM(g + 1) FROM t"),
+        ("SELECT median(ALL g) FROM t", "SELECT median(g) FROM t"),
+    ] {
+        let select = |sql| {
+            parse_query(sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+                .select
+        };
+        assert_eq!(select(all), select(plain), "{all}");
+    }
 }

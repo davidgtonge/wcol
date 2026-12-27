@@ -234,6 +234,18 @@ impl<'a> Parser<'a> {
         Ok(self.is_keyword(word) && self.eat_ident_word(word)?)
     }
 
+    /// Whether the token is DISTINCT, which is then consumed, as is an ALL: it says what is so
+    /// without it. One that nothing follows for it to be of is left, a column's name.
+    fn eat_distinct(&mut self) -> PResult<bool> {
+        use TokKind::{Comma, Eof, KwAs, KwFrom, RParen, Semi};
+        let ends = |next: Tok<'_>| matches!(next.kind, Comma | Eof | KwAs | KwFrom | RParen | Semi);
+        if self.is_keyword("all") && !self.peek().is_some_and(ends) {
+            self.bump()?;
+            return Ok(false);
+        }
+        self.eat(TokKind::KwDistinct)
+    }
+
     /// Whether the token is `word`, an identifier in any case, which is then consumed.
     fn eat_ident_word(&mut self, word: &str) -> PResult<bool> {
         let found = self.cur_is(word);

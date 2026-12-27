@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["win32-x64"]' || '["linux-x64", "linux-arm64", "win32-x64", "darwin-arm64"]') }}
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64", "linux-arm64", "win32-x64"]' || '["linux-x64", "linux-arm64", "win32-x64", "darwin-arm64"]') }}
     runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","win32-x64":"windows-2022","darwin-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 45
     defaults:
@@ -120,7 +120,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/with"
           . "$RUNNER_TEMP/with/$([ "$RUNNER_OS" = Windows ] && echo Scripts || echo bin)/activate"
           pip install --quiet -r python/tests/requirements.txt python/wheels/*.whl
-          python python/tests/diagnose.py
+          pytest -v --durations=10 python/tests
       - name: Tests on Python 3.10, without them
         if: ${{ !cancelled() }}
         run: |
@@ -131,7 +131,7 @@ jobs:
           python --version
           pip install --quiet "$(grep pytest python/tests/requirements.txt)" python/wheels/*.whl
           pip list
-          python python/tests/diagnose.py
+          pytest -v python/tests --ignore=python/tests/test_arrow.py
       - name: Types
         if: ${{ !cancelled() && matrix.platform == 'linux-x64' }}
         run: |

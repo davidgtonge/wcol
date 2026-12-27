@@ -122,16 +122,6 @@ impl TableMemory {
     }
 }
 
-/// Breakdown of [`grow`]: exclusive nanoseconds, hashes never recomputed.
-///
-/// [`grow`]: super::grow
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct GrowNs {
-    pub reserve: u64,
-    pub slots: u64,
-    pub reindex: u64,
-}
-
 /// A table's size: its groups, and the bytes of its key and sketch arenas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableSize {
@@ -202,31 +192,6 @@ pub(super) fn key_buffers(groups: usize, packing: &Packing) -> Option<(usize, us
         Packing::Canonical => groups.checked_add(1)?.checked_mul(4)?,
     };
     Some((keys, groups.checked_mul(8)?))
-}
-
-pub(crate) fn grow_tick() -> Option<std::time::Instant> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Some(std::time::Instant::now())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        None
-    }
-}
-
-pub(crate) fn grow_elapsed(start: Option<std::time::Instant>) -> u64 {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        start
-            .and_then(|t| u64::try_from(t.elapsed().as_nanos()).ok())
-            .unwrap_or(0)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = start;
-        0
-    }
 }
 
 fn in_use(t: &GroupTable) -> InUse {

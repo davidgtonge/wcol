@@ -5,8 +5,8 @@ use crate::decoded::Decoded;
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus};
 use crate::table::{upsert, Batch, Consumed, GroupTable, Short};
 use crate::{
-    bypass, frame, pack, schema, At, Charge, Error, Input, Meter, PendingFrame, Receiving,
-    ReduceStats, Reducer, Scratch, Setup,
+    bypass, frame, pack, schema, At, Error, Input, PendingFrame, Receiving, ReduceStats, Reducer,
+    Scratch, Setup,
 };
 
 /// A frame came after an output frame carried the passed rows of them all.
@@ -64,16 +64,15 @@ pub(crate) fn receive(
     table: &mut GroupTable,
     decoded: &mut Decoded,
     scratch: &mut Scratch,
-    meter: &mut Meter,
+    stats: &mut ReduceStats,
 ) -> Result<Received, Error> {
     loop {
         let At::Applying(f) = &mut from.at else {
-            match take_frame(setup, input, from, decoded, meter)? {
+            match take_frame(setup, input, from, decoded, stats)? {
                 None => continue,
                 Some(Received::Ended) => {}
                 Some(stopped) => return Ok(stopped),
             }
-            meter.charge(Charge::Other);
             if !setup.config.schema.grouped() && table.is_empty() {
                 add_null_row(setup, table, scratch)?;
             }
@@ -82,7 +81,6 @@ pub(crate) fn receive(
         let stream = &mut input.streams[f.stream];
         match (decoded.waiting(), decoded.end() == f.header.rows) {
             (false, true) => {
-                meter.charge(Charge::Release);
                 stream::consume(stream, f.frame);
                 let passed = input.passed_rows.ok_or(SENT_EARLY)?;
                 let passed = passed.checked_add(f.header.passed_rows);
@@ -90,18 +88,15 @@ pub(crate) fn receive(
                 from.at = At::Between;
             }
             (false, false) => {
-                meter.charge(Charge::Decode);
                 let (rows, out) = decoded.take(f.header.rows);
                 let payload = stream::payload(stream, f.frame);
                 frame::decode_rows(payload, &setup.config.schema, &f.header, rows, out);
             }
             (true, _) => {
-                meter.charge(Charge::Upsert);
                 let payload = stream::payload(stream, f.frame);
                 let batch = decoded.batch(f.header.keys(payload), f.header.sketches(payload));
                 let ids = &mut scratch.ids;
-                let (applied, short) =
-                    apply_slice(batch, &mut from.intake, table, ids, &mut meter.stats)?;
+                let (applied, short) = apply_slice(batch, &mut from.intake, table, ids, stats)?;
                 decoded.applied(applied);
                 if let Some(short) = short {
                     return Ok(Received::Short(short));
@@ -118,9 +113,8 @@ fn take_frame(
     input: &mut Input,
     from: &mut Receiving,
     decoded: &mut Decoded,
-    meter: &mut Meter,
+    stats: &mut ReduceStats,
 ) -> Result<Option<Received>, Error> {
-    meter.charge(Charge::Inspect);
     let mut found = Received::Ended;
     let n = input.streams.len();
     for stream in (input.next..n).chain(0..input.next) {
@@ -131,10 +125,8 @@ fn take_frame(
                 match frame.kind {
                     FrameKind::End => stream::consume(s, frame),
                     FrameKind::Partial => {
-                        meter.charge(Charge::Open);
                         decoded.begin();
-                        from.at =
-                            At::Applying(open_frame(setup, s, stream, frame, &mut meter.stats)?);
+                        from.at = At::Applying(open_frame(setup, s, stream, frame, stats)?);
                     }
                     kind => return Err(Error::UnexpectedFrame { stream, kind }),
                 }

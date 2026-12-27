@@ -14,7 +14,7 @@ use crate::table::{
     self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, FoldError, GroupTable,
     Part, Short,
 };
-use crate::{Error, Folded, Group, Meter, Resident, Scratch, Sent, Setup};
+use crate::{Error, Folded, Group, ReduceStats, Resident, Scratch, Sent, Setup};
 
 /// Cut the table's groups, which are whole, to those the output keeps: those a HAVING drops gone,
 /// then a cut to any's first still owed, or a rank's, which sorts no more than it must. They go
@@ -159,7 +159,7 @@ pub(crate) fn unfold(
     resident: &mut Resident,
     folded: &mut Folded,
     ids: &mut [u32],
-    meter: &mut Meter,
+    stats: &mut ReduceStats,
 ) -> Result<(), Error> {
     let Some(len) = folded.key_len.take() else {
         return Ok(());
@@ -179,7 +179,7 @@ pub(crate) fn unfold(
             Ok(Consumed::All) => return Ok(()),
             Ok(Consumed::Stopped(0, Short::Wide(w))) => {
                 table::store_as(&mut resident.table, s.packing());
-                refit(setup, resident, meter, w)?;
+                refit(setup, resident, stats, w)?;
             }
             _ => return Err(Error::Internal("a group does not fit its own table again")),
         }

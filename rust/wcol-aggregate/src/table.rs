@@ -65,7 +65,7 @@ pub(crate) use batch::{Consumed, KeyBatch, Part, Short};
 pub(crate) use index::tag_of;
 pub(crate) use index::{index_full, slot_count, Find};
 pub use memory::{bytes_for, Bytes, States, TableMemory, TableSize};
-pub(crate) use memory::{clear, grow_elapsed, grow_tick, memory, release, GrowNs};
+pub(crate) use memory::{clear, memory, release};
 pub(crate) use rows::TableRows;
 
 use index::{warms, Index, EMPTY, PREFETCHES};

@@ -89,7 +89,7 @@ pub fn run(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats) {
     (out, stats)
 }
 
-/// [`run`] with exclusive reducer buckets.
+/// [`run`] with what the reducer counted.
 pub fn run_full(inputs: &[Vec<u8>], config: Config) -> (Vec<u8>, RunStats, ReduceStats) {
     let mut stats = RunStats::default();
     let mut r = Reducer::new(config).unwrap();

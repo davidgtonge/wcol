@@ -464,8 +464,17 @@ pub struct ClaimUnit {
 /// unit's id (`u32`, little endian) for this scan, or [`NO_UNIT`] when none is left.
 pub const CLAIM_SOURCE: u16 = u16::MAX;
 pub const NO_UNIT: u32 = u32::MAX;
-/// A scan's claim tickets, apart from its read tickets.
+/// A scan's claim tickets, and those of its reads, apart from them.
 pub const CLAIM_TICKETS: std::ops::Range<u32> = 0x2000_0000..0x4000_0000;
+pub const READ_TICKETS: std::ops::Range<u32> = 0x6000_0000..0x8000_0000;
+
+/// The ticket of `tickets` after `ticket`: the first again after the last.
+pub(crate) fn ticket_after(ticket: u32, tickets: std::ops::Range<u32>) -> u32 {
+    match ticket + 1 {
+        next if next < tickets.end => next,
+        _ => tickets.start,
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -230,10 +230,7 @@ impl Output {
     pub(crate) fn end(&mut self) -> WcolResult<()> {
         match self {
             Output::Rows(rows) => rows.end(),
-            Output::Combine(combines) => {
-                combines.end();
-                Ok(())
-            }
+            Output::Combine(combines) => combines.end(),
         }
     }
 
@@ -388,10 +385,8 @@ impl Combines {
         self.item(port)?.write(port, out, batch)
     }
 
-    pub(crate) fn end(&mut self) {
-        for item in &mut self.items {
-            item.end();
-        }
+    pub(crate) fn end(&mut self) -> WcolResult<()> {
+        self.items.iter_mut().try_for_each(CombineOutput::end)
     }
 
     fn close(&mut self) {

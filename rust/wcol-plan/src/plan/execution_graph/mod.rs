@@ -2,6 +2,7 @@
 //!
 //! The host runs this graph; it does not re-derive placement or HTTP vs RPC.
 
+use crate::plan::job::Host;
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::NodeProgram;
@@ -201,7 +202,7 @@ pub enum RootOutputKind {
     /// Root task emits a Parquet file (ordered export). Unordered export has no edges:
     /// every task writes its own file.
     Parquet,
-    /// Root task, on the coordinator's slot, writes the client JSON ([`write_json_at_root`]).
+    /// Root task writes the client JSON ([`write_json_at_root`]).
     Json,
 }
 
@@ -265,15 +266,16 @@ pub fn attach_output_plan(
     }))
 }
 
-/// A JSON job's root writes the client JSON when it runs on the coordinator's slot, so its rows
-/// are never encoded as frames for the coordinator to decode again. A root on a node keeps
-/// sending row frames, which the host prints ([`result_json`]): node builds do not link the
-/// JSON writer. `row_cap` (0: none) bounds the rows printed, after the steps that fetch at most
-/// one more.
+/// A JSON job's root writes the client JSON where it can, so its rows are never encoded as frames
+/// for the host to decode again: anywhere on the native host, on Workers on the coordinator's
+/// slot. A root on a node there keeps sending row frames, which the host prints ([`result_json`]):
+/// node builds do not link the JSON writer. `row_cap` (0: none) bounds the rows printed, after the
+/// steps that fetch at most one more.
 pub fn write_json_at_root(
     exec: &mut ExecutionPlan,
     columns: &[ResultColumn],
     row_cap: u32,
+    host: Host,
 ) -> WcolResult<()> {
     let ExecutionPlan::Graph(graph) = exec else {
         return Ok(());
@@ -281,7 +283,7 @@ pub fn write_json_at_root(
     let root = (graph.tasks.iter_mut())
         .find(|task| task.id == graph.root_task_id)
         .ok_or("json graph has no root task")?;
-    if root.slot != SlotId::Coordinator {
+    if host == Host::Wasm && root.slot != SlotId::Coordinator {
         return Ok(());
     }
     let TaskProgram::Finaliser(finaliser) = &mut root.program else {
@@ -322,7 +324,7 @@ pub fn write_rows_at_producers(exec: &mut ExecutionPlan) {
 }
 
 /// The client JSON of a JSON job, from its root's bytes: as the root wrote it, or printed from
-/// its row frames (a root on a node, or the footer's row for a footer answer).
+/// its row frames (a root on a Workers node, or the footer's row for a footer answer).
 pub fn result_json(
     exec: &ExecutionPlan,
     columns: &[ResultColumn],

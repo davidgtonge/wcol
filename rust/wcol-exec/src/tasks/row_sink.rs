@@ -1,7 +1,7 @@
 //! Where a task's rows go: row frames for the coordinator, row frames by range or by key hash,
-//! Parquet bytes, client JSON (a root on the coordinator's slot), or a resident k-means (the `kmeans`
-//! feature). The scan task's row output and the finaliser's row tail both write through it,
-//! so both write the same bytes for the same rows.
+//! Parquet bytes, client JSON (a root on the coordinator's slot, or on the native host), or a
+//! resident k-means (the `kmeans` feature). The scan task's row output and the finaliser's row
+//! tail both write through it, so both write the same bytes for the same rows.
 
 use std::collections::VecDeque;
 
@@ -64,8 +64,8 @@ pub(crate) enum RowSink {
         pieces: VecDeque<Vec<u8>>,
         sent: usize,
     },
-    /// Client JSON on port 0, printed as the port drains. Only the coordinator build links the
-    /// writer: a root on a node sends row frames.
+    /// Client JSON on port 0, printed as the port drains. Workers' node builds do not link the
+    /// writer: a root there sends row frames.
     #[cfg(feature = "coordinator")]
     Json(JsonSink),
     /// A resident k-means, as the host loads it: the rows' features, then the

@@ -1313,7 +1313,7 @@ fn a_count_is_ranked_when_its_limits_ties_go_by_group_keys() {
 }
 
 #[test]
-fn only_a_root_on_the_coordinators_slot_writes_the_json() {
+fn a_root_writes_the_json_on_the_coordinators_slot_and_anywhere_natively() {
     let footer = flat_footer();
     let config = PhysicalPlannerConfig::default();
     let columns = vec![ResultColumn {
@@ -1336,32 +1336,35 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
     let on_node = build_aggregate_graph(programs, merge(&plan), &config, steps).unwrap();
     let mut on_node = ExecutionPlan::Graph(on_node);
     let node_wire = encode_execution_plan_wire(&on_node).unwrap();
-    write_json_at_root(&mut on_node, &columns, 5).unwrap();
+    write_json_at_root(&mut on_node, &columns, 5, Host::Wasm).unwrap();
     assert_eq!(
         encode_execution_plan_wire(&on_node).unwrap(),
         node_wire,
         "a root on a node keeps sending row frames"
     );
 
-    write_json_at_root(&mut colocated, &columns, 5).unwrap();
-    let ExecutionPlan::Graph(ExecutionGraph { root_output, .. }) = &colocated else {
-        panic!("expected a graph");
-    };
-    assert_eq!(*root_output, RootOutputKind::Json);
-    assert_eq!(
-        root_program(&colocated).steps.last(),
-        Some(&CoordinatorStep::Json {
-            columns: columns.clone(),
-            row_cap: 5
-        })
-    );
+    write_json_at_root(&mut on_node, &columns, 5, Host::Native).unwrap();
+    write_json_at_root(&mut colocated, &columns, 5, Host::Wasm).unwrap();
+    for exec in [&on_node, &colocated] {
+        let ExecutionPlan::Graph(ExecutionGraph { root_output, .. }) = exec else {
+            panic!("expected a graph");
+        };
+        assert_eq!(*root_output, RootOutputKind::Json);
+        assert_eq!(
+            root_program(exec).steps.last(),
+            Some(&CoordinatorStep::Json {
+                columns: columns.clone(),
+                row_cap: 5
+            })
+        );
+    }
     let text = r#"{"columns":["s"],"rows":[[1]]}"#;
     assert_eq!(
         result_json(&colocated, &columns, text.as_bytes(), 5).unwrap(),
         text
     );
     assert!(
-        write_json_at_root(&mut colocated, &columns, 5).is_err(),
+        write_json_at_root(&mut colocated, &columns, 5, Host::Wasm).is_err(),
         "a root writes the json once"
     );
 }

@@ -88,7 +88,6 @@ fn ask(engine: &Engine, sql: &str) -> Value {
         row_cap: 0,
         answer: u64::MAX,
         ahead: CACHE / 2,
-        time: None,
     };
     let answer = (engine.locate(&hits, None, &Until::Never))
         .and_then(|hits| engine.plan(&[hits], sql.into(), limits, &Until::Never))

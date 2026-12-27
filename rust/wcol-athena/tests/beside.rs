@@ -122,3 +122,15 @@ fn says_why_a_query_was_handed_over() {
     assert_eq!(failed.class(), ErrorClass::BadInput);
     assert!(failed.as_str().contains("no such column"), "{failed}");
 }
+
+/// Its name comes after its client has gone, and without that it would run to its end.
+#[test]
+fn a_query_whose_client_left_as_it_was_started_is_stopped() {
+    let (athena, beside) = beside();
+    *athena.slow.lock().unwrap() = Duration::from_millis(500);
+    let why = WcolError::new(ErrorClass::Refused, "not one of ours");
+    let is_gone = || !athena.started.lock().unwrap().is_empty();
+    let handed = beside.delegate(THEIRS, 0, &why, &is_gone);
+    assert!(handed.answer.unwrap().is_err());
+    assert_eq!(*athena.stopped.lock().unwrap(), ["0"]);
+}

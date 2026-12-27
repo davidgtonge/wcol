@@ -126,7 +126,7 @@ impl Spill {
 
     /// The I/O of `run`, the op `session` offers, in the task's own block, lent until the op
     /// completes ([`Lent`]): a put writes its part from where it lies there
-    /// ([`RUN_PARTS`](super::RUN_PARTS)), and a read lands there.
+    /// ([`Sizes::run_parts`](super::wiring::Sizes)), and a read lands there.
     pub fn lend(&mut self, session: &mut StreamPoolSession, run: &RunOp) -> WcolResult<SpillIo> {
         match run {
             RunOp::Put(put) => {
@@ -189,9 +189,8 @@ impl Spill {
     }
 }
 
-/// A spill op the task's own session offered that no run of its file answers: the session
-/// and the host disagree, which is a bug of ours.
-/// Out of the way of the ops that complete, which are many.
+/// An answer that is not to the op the task waits for. Out of the way of the ops that complete,
+/// which are many.
 #[cold]
 fn not_asked(waits: SpillOp, op: SpillOp) -> WcolError {
     bug(format!(
@@ -199,6 +198,8 @@ fn not_asked(waits: SpillOp, op: SpillOp) -> WcolError {
     ))
 }
 
+/// A spill op the task's own session offered that no run of its file answers: the session
+/// and the host disagree, which is a bug of ours.
 fn bug(why: String) -> WcolError {
     WcolError::new(ErrorClass::Bug, why)
 }

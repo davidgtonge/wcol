@@ -104,6 +104,28 @@ pub(super) struct Out {
     pub stream: Stream,
 }
 
+/// A task's producer ends, in port order whatever order they were made in, as only
+/// [`Self::new`] makes one: a port is searched for among them.
+#[derive(Default)]
+pub(super) struct Outs(Vec<Out>);
+
+impl Outs {
+    pub fn new(mut outs: Vec<Out>) -> Self {
+        outs.sort_unstable_by_key(|out| out.port);
+        Self(outs)
+    }
+
+    /// The end of the edge that leaves on `port`, if one does: a sink's port has none.
+    pub fn of_port(&mut self, port: u32) -> Option<&mut Out> {
+        let at = self.0.binary_search_by_key(&port, |out| out.port).ok()?;
+        self.0.get_mut(at)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Out> {
+        self.0.iter()
+    }
+}
+
 /// How far a producer's stream is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stream {

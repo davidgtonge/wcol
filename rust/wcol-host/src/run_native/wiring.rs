@@ -12,16 +12,68 @@
 
 use std::collections::HashMap;
 
+use wcol_exec::stream_pool::PoolPorts;
 use wcol_exec::transport::port_budget::{port_bytes, Slots, EDGE_BYTES, OUTPUT_SLOTS};
+use wcol_exec::transport::spill::RunParts;
 use wcol_plan::plan::execution_graph::{EdgeStream, EdgeTransport, ExecutionEdge, ExecutionTask};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Tasks sharing a group target: each task opens with its own.
+const BUDGET_SHARE: u32 = 1;
+/// A run is an extent of its task's file ([`spill`](super::spill)), which takes parts of any size:
+/// each part is written from the task's own block, with no part buffer in its floor.
+const RUN_PARTS: RunParts = RunParts::Any;
+
+/// What a task's session opens with besides its program, and what its floor is counted for: one
+/// value for both, so that what is reserved is what opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Sizes {
+    pub ports: PoolPorts,
+    pub budget_share: u32,
+    pub run_parts: RunParts,
+}
+
+impl Sizes {
+    pub fn new(ports: PoolPorts) -> Self {
+        Self {
+            ports,
+            budget_share: BUDGET_SHARE,
+            run_parts: RUN_PARTS,
+        }
+    }
+}
+
+/// A task's ports, and its place among the tasks they join it to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TaskPorts {
-    pub inputs: u32,
-    pub outputs: u32,
+    pub sizes: Sizes,
     pub sink: bool,
     /// The longest path to it from a task with no inputs: scans are tier 0.
     pub tier: u32,
+}
+
+impl TaskPorts {
+    /// The ports of a task of `tier` with an edge on each of `inputs` input ports and `outputs`
+    /// output ports, each the size of an edge's buffers. One with no output edge is a sink, whose
+    /// one output port keeps its share.
+    pub fn new(inputs: u32, outputs: u32, tier: u32) -> Self {
+        let sink = outputs == 0;
+        let slots = Slots {
+            input: EDGE_BYTES,
+            output: match sink {
+                true => port_bytes(OUTPUT_SLOTS, 1),
+                false => EDGE_BYTES,
+            },
+        };
+        Self {
+            sizes: Sizes::new(PoolPorts {
+                inputs,
+                outputs: outputs.max(1),
+                slots,
+            }),
+            sink,
+            tier,
+        }
+    }
 }
 
 /// An edge between task indexes, not ids.
@@ -38,8 +90,6 @@ pub(super) struct Wiring {
     /// By task index, in plan order.
     pub tasks: Vec<TaskPorts>,
     pub wires: Vec<Wire>,
-    /// Each task's slot sizes, by task index.
-    pub slots: Vec<Slots>,
 }
 
 pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<Wiring, String> {
@@ -87,31 +137,10 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
     }
     let outputs = output_ports(tasks, edges, &wires)?;
     let tiers = tiers(tasks.len(), &wires)?;
-    let ports: Vec<TaskPorts> = (0..tasks.len())
-        .map(|at| TaskPorts {
-            inputs: inputs[at],
-            outputs: outputs[at].max(1),
-            sink: outputs[at] == 0,
-            tier: tiers[at],
-        })
+    let tasks = (0..tasks.len())
+        .map(|at| TaskPorts::new(inputs[at], outputs[at], tiers[at]))
         .collect();
-    let slots = ports.iter().map(slots).collect();
-    Ok(Wiring {
-        tasks: ports,
-        wires,
-        slots,
-    })
-}
-
-/// The slot sizes of a task's ports.
-pub(super) fn slots(task: &TaskPorts) -> Slots {
-    Slots {
-        input: EDGE_BYTES,
-        output: match task.sink {
-            true => port_bytes(OUTPUT_SLOTS, 1),
-            false => EDGE_BYTES,
-        },
-    }
+    Ok(Wiring { tasks, wires })
 }
 
 /// Each task's output ports, 0 for a sink. Every port has exactly one edge, and a task sends

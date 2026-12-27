@@ -154,7 +154,7 @@ CPython 3.10 or later, but not its free-threaded build, on:
 
 On x64 the CPU needs AVX2: Intel since 2013, AMD since 2015.
 
-It reads files on local disk. It does not read over HTTP, or from Arrow in memory yet.
+It reads and writes files on local disk, not over HTTP or in S3. It does not read Arrow in memory yet.
 
 ## Licence
 

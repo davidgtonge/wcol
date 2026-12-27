@@ -17,7 +17,8 @@
 //!
 //! With an Athena beside it ([`athena`](crate::athena)), every query that is not answered here goes
 //! there: one that the engine refuses or fails, that comes when no turn is free, or that Athena may
-//! read otherwise, whose SQL is Trino's. So does what is no query, a write among them.
+//! read otherwise, whose SQL is Trino's. So does what is no query, a write among them. Only one whose
+//! answer finds no room is told to come back, as Athena's answer would need the same.
 //! `x-wcol-engine` says which of the two answered, and `x-wcol-reason` why it was not this one.
 
 use std::borrow::Cow;
@@ -39,7 +40,7 @@ use crate::athena::Athena;
 use crate::background;
 use crate::callers::Callers;
 use crate::engine::{Answer, Engine, Limits};
-use crate::room::{Room, Share};
+use crate::room::{NoRoom, Room, Share, NO_ROOM};
 use crate::stop::{Stop, Watch, Why};
 use crate::tables::Table;
 use crate::versions::Versions;
@@ -118,6 +119,8 @@ pub(crate) struct Answered {
 pub(crate) enum Failed {
     /// No turn came in time.
     Crowded,
+    /// It ran, and there is no room for its answer while others are sent.
+    Unheld,
     Query(WcolError),
 }
 
@@ -125,6 +128,7 @@ impl Failed {
     pub fn reason(&self) -> &str {
         match self {
             Self::Crowded => "no turn was free",
+            Self::Unheld => NO_ROOM,
             Self::Query(why) => why.as_str(),
         }
     }
@@ -140,6 +144,15 @@ impl Failed {
 impl From<WcolError> for Failed {
     fn from(why: WcolError) -> Self {
         Self::Query(why)
+    }
+}
+
+impl From<NoRoom> for Failed {
+    fn from(why: NoRoom) -> Self {
+        match why {
+            NoRoom::Now => Self::Unheld,
+            NoRoom::Ever(_) => Self::Query(why.into()),
+        }
     }
 }
 
@@ -248,6 +261,8 @@ impl Server {
             Err(why) => why,
         };
         match (why, &self.athena) {
+            // Athena's answer would need the same room, and be paid for.
+            (why @ Failed::Unheld, _) => failed(503, why.reason()),
             // Nobody is there to read what Athena would be paid for.
             (why, Some(beside)) if stop.why() != Some(Why::Left) => beside.delegate(
                 sql,

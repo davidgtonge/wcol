@@ -6,7 +6,7 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError};
 
 /// The answers of the largest size that there is room for.
 pub const LARGEST: u64 = 4;
@@ -26,6 +26,30 @@ pub struct Share {
     room: Arc<Room>,
     /// The answer's bytes.
     bytes: u64,
+}
+
+/// What is said of [`NoRoom::Now`].
+pub const NO_ROOM: &str = "no room for the answer: others are still being sent";
+
+/// Why an answer is not held.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoRoom {
+    /// It is larger than this many bytes, the most of any.
+    Ever(u64),
+    /// Others are held.
+    Now,
+}
+
+impl From<NoRoom> for WcolError {
+    fn from(why: NoRoom) -> Self {
+        match why {
+            NoRoom::Ever(most) => {
+                let why = format!("the answer takes more than {most} bytes");
+                Self::new(ErrorClass::Refused, why)
+            }
+            NoRoom::Now => Self::new(ErrorClass::Retryable, NO_ROOM),
+        }
+    }
 }
 
 /// What an answer of `bytes` takes.
@@ -60,20 +84,18 @@ impl Room {
 
 impl Share {
     /// Have room for `bytes` more, which is waited for at most `wait`.
-    pub fn grow(&mut self, bytes: u64, wait: Duration) -> WcolResult<()> {
+    pub fn grow(&mut self, bytes: u64, wait: Duration) -> Result<(), NoRoom> {
         let room = &self.room;
         let grown = self.bytes.saturating_add(bytes);
         if grown > room.most {
-            let why = format!("the answer takes more than {} bytes", room.most);
-            return Err(WcolError::new(ErrorClass::Refused, why));
+            return Err(NoRoom::Ever(room.most));
         }
         let more = taken(grown) - taken(self.bytes);
         let full = |free: &mut u64| *free < more;
         let waited = (room.freed).wait_timeout_while(room.lock(), wait, full);
         let (mut free, _) = waited.unwrap_or_else(PoisonError::into_inner);
         if *free < more {
-            let why = "no room for the answer: others are still being sent";
-            return Err(WcolError::new(ErrorClass::Retryable, why));
+            return Err(NoRoom::Now);
         }
         *free -= more;
         self.bytes = grown;
@@ -94,27 +116,24 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use wcol_data::error::{ErrorClass, WcolResult};
-
-    use super::{Room, LARGEST, SMALL};
+    use super::{NoRoom, Room, LARGEST, SMALL};
 
     const MOST: u64 = 10 * SMALL;
 
     #[test]
     fn an_answer_takes_room_until_it_is_sent() {
-        let class = |got: WcolResult<()>| got.unwrap_err().class();
         let room = Arc::new(Room::new(MOST));
         let mut held: Vec<_> = (0..LARGEST).map(|_| room.share()).collect();
         for share in &mut held {
             share.grow(SMALL, Duration::ZERO).unwrap();
             share.grow(MOST - SMALL, Duration::ZERO).unwrap();
-            assert_eq!(class(share.grow(1, Duration::ZERO)), ErrorClass::Refused);
+            assert_eq!(share.grow(1, Duration::ZERO), Err(NoRoom::Ever(MOST)));
         }
         let mut next = room.share();
         // A small one needs none.
         next.grow(SMALL, Duration::ZERO).unwrap();
         let little = Duration::from_millis(20);
-        assert_eq!(class(next.grow(1, little)), ErrorClass::Retryable);
+        assert_eq!(next.grow(1, little), Err(NoRoom::Now));
         thread::scope(|scope| {
             let waits = scope.spawn(|| next.grow(MOST - SMALL, Duration::from_secs(20)));
             thread::sleep(little);

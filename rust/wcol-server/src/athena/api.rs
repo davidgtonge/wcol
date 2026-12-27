@@ -29,6 +29,7 @@ use super::request::{About, Asked, Batch, Start};
 use super::result_set::ResultSet;
 use super::CATALOG;
 use crate::aws::{message, unheard};
+use crate::room::NoRoom;
 use crate::server::{held, Failed, Server};
 use crate::stop::{Stop, Watch, Why};
 
@@ -61,11 +62,12 @@ impl Server {
         match share.grow((*body).as_ref().len() as u64, Duration::ZERO) {
             Ok(()) => Reply::Json(status, headers, held(body, share)),
             // Which Athena's clients take to ask again later.
-            Err(why) if why.class() == ErrorClass::Retryable => {
+            Err(why @ NoRoom::Now) => {
+                let why = WcolError::from(why);
                 let why = json!({ "__type": "TooManyRequestsException", "Message": why.as_str() });
                 said(400, &why)
             }
-            Err(why) => said(400, &invalid(why.as_str())),
+            Err(why @ NoRoom::Ever(_)) => said(400, &invalid(WcolError::from(why).as_str())),
         }
     }
 
@@ -265,9 +267,9 @@ fn handed_over(beside: &Beside, asked: &Asked, why: &str) -> Reply {
     }
 }
 
-/// The query that is `asked` for started in Athena, asked again where Athena is busy: under a token, by which it
-/// is started once. No watch is over it, so it is wanted to its end, which its attempts and their time
-/// limit bound.
+/// The query that is `asked` for started in Athena, asked again where Athena is busy: under a token,
+/// by which it is started once. No watch is over it, so it is wanted to its end, which its attempts
+/// and their time limit bound.
 fn delegated(beside: &Beside, asked: &Asked) -> Outcome {
     let start = || {
         let mut request = asked.whole()?;

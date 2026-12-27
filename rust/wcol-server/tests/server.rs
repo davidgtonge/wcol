@@ -783,6 +783,33 @@ fn athenas_clients_are_told_no_more_than_there_is_room_for() {
     assert!(athena.started.lock().unwrap().is_empty());
 }
 
+/// Athena's answer would need the room that there is not, and be paid for. An answer to a client of
+/// Athena's own API stays there until it is fetched.
+#[test]
+fn athena_is_not_paid_for_what_finds_no_room() {
+    let athena = Arc::new(athena::Athena::default());
+    let says = Says::Rows(vec![("id", "bigint")], vec![some(&["1"])]);
+    athena.answers.lock().unwrap().insert(large(), says);
+    let mut settings = SETTINGS;
+    settings.limits.answer = 5 << 20;
+    let address = start_beside(&Arc::new(warehouse()), settings, Some(&athena));
+    let slow: Vec<_> = (0..5)
+        .map(|_| unread(&address, "/query HTTP/1.1", &large()))
+        .collect();
+    let crowded = ask(&address, &large());
+    assert_eq!(crowded.status, 503);
+    assert_eq!(crowded.retry_after.as_deref(), Some("1"));
+    assert!(athena.started.lock().unwrap().is_empty());
+
+    let id = begin(&address, &large(), "a");
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+    assert_eq!(athena.started.lock().unwrap().len(), 1);
+    drop(slow);
+    let got = until(&address, &large(), |got| got.status == 200);
+    assert_eq!(got.engine.as_deref(), Some("wcol"));
+    assert_eq!(athena.started.lock().unwrap().len(), 1);
+}
+
 /// Nothing is started for it, here or in Athena, so nothing is there to be said again.
 #[test]
 fn what_is_not_athenas_request_is_refused() {

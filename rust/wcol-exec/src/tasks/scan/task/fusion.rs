@@ -1,6 +1,6 @@
 //! Which of a scan's predicates its scanner fuses, and the columns it must still lend.
 
-use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_parquet::{ColumnRole, Listed};
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -72,11 +72,10 @@ pub(super) fn split_fusion(
         specs.push(spec);
         spec_from_filter.push(i);
     }
-    let meta: Vec<wcol_predicate::ColumnMeta> = planned
-        .iter()
-        .map(|&catalog_id| wcol_predicate::ColumnMeta::of(&program.catalog[catalog_id as usize]))
+    let physical: Vec<PhysicalType> = (planned.iter())
+        .map(|&catalog_id| program.catalog[catalog_id as usize].physical)
         .collect();
-    let plan = wcol_parquet::plan_fusion(&specs, &meta);
+    let plan = wcol_parquet::plan_fusion(&specs, &physical);
     let mut fused_slots = vec![false; planned.len()];
     let mut residual_slots = vec![false; planned.len()];
     for &i in &plan.residual {
@@ -202,13 +201,13 @@ pub(super) fn bound_column(rows: &Rows, catalog: &[CatalogColumn], planned: &[u3
 /// bound to drop rows there.
 pub(super) fn bound_slot(column: u32, catalog: &[CatalogColumn], planned: &[u32]) -> Option<u32> {
     let slot = planned.iter().position(|&id| id == column)?;
-    let meta = wcol_predicate::ColumnMeta::of(catalog.get(column as usize)?);
+    let physical = catalog.get(column as usize)?.physical;
     let probe = Predicate::Compare {
         column: 0,
         op: CmpOp::LtEq,
         value: Literal::Int(0),
     };
-    let fused = wcol_parquet::plan_fusion(&[probe], &[meta])
+    let fused = wcol_parquet::plan_fusion(&[probe], &[physical])
         .residual
         .is_empty();
     fused.then_some(slot as u32)

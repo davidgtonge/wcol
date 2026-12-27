@@ -80,6 +80,16 @@ pub struct Groups {
     pub computed: Vec<GroupValue>,
 }
 
+impl Groups {
+    /// Whether they are none at all, as beside rows.
+    fn is_empty(&self) -> bool {
+        self.catalog.is_empty()
+            && self.group_by.is_empty()
+            && self.aggregates.is_empty()
+            && self.computed.is_empty()
+    }
+}
+
 const ADD_MULTIPLE: u8 = 0;
 const KEY_PLUS: u8 = 1;
 const CONSTANT: u8 = 2;
@@ -237,7 +247,7 @@ fn read_program(op: u8, cur: &mut Cursor<'_>) -> Result<FinaliseProgram, Malform
                 "a streaming finaliser reads one producer",
             ))
         }
-        ROWS if decode_groups(cur)? == Groups::default() => FinaliseInput::Rows,
+        ROWS if decode_groups(cur)?.is_empty() => FinaliseInput::Rows,
         ROWS => return Err(Malformed::Invalid("a row finaliser has no groups")),
         tag => return unknown("finaliser input", tag),
     };

@@ -21,7 +21,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use crate::export::Progress;
 use crate::native_job::NEVER;
 use crate::query::{Limits, Query, Table, Tables};
-use args::{about, parse_args, takes, Args, On, Takes};
+use args::{about, parse_args, takes, Args, On, Output, Takes};
 pub use args::{parse_source, parse_types};
 use ending::{begin, within};
 use wcol_host::alloc_track;
@@ -62,10 +62,12 @@ fn answer(
             let tasks = ran.graphs.iter().map(|graph| graph.kinds.len()).sum();
             (tasks, String::new())
         }
-        Some((target, options)) => {
-            let ran = query.export(target.clone(), options, executor, &NEVER, |target| {
-                begin(target, export)
-            })?;
+        Some(Output {
+            target,
+            row_group_rows,
+        }) => {
+            let begin = |target| begin(target, export);
+            let ran = query.export(target.clone(), *row_group_rows, executor, &NEVER, begin)?;
             let wrote = ran.written;
             let s = if wrote.files == 1 { "" } else { "s" };
             let wrote = format!(

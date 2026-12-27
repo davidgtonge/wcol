@@ -20,7 +20,7 @@ use wcol::package::part_of_memory;
 use wcol::query::{Limits, Planned};
 
 use crate::exec::{For, WcolExec, LEAST_MEMORY};
-use crate::files::{self, Files};
+use crate::files::{self, Files, Listed};
 use crate::select::{self, Aggregates, Kind, Left, Part};
 use crate::Asked;
 
@@ -40,8 +40,8 @@ pub fn accelerated(context: SessionContext) -> SessionContext {
 pub struct Accelerator {
     rest: Arc<dyn QueryPlanner + Send + Sync>,
     files: Arc<Files>,
-    /// Which kinds of query WCOL is given: those it [`is_faster`] at, but where a test asks for all.
-    takes: fn(Kind) -> bool,
+    /// Which queries WCOL is given: [`least_rows`], but where a test asks for more.
+    least_rows: fn(Kind) -> Option<usize>,
 }
 
 impl fmt::Debug for Accelerator {
@@ -52,41 +52,47 @@ impl fmt::Debug for Accelerator {
     }
 }
 
-/// Whether WCOL is faster at queries of `kind`, as measured (`docs/datafusion.md`): where it is not
-/// at one of them, or no one has looked, DataFusion does them all.
-fn is_faster(kind: Kind) -> bool {
+/// The rows of the smallest table over which WCOL is faster at queries of `kind`, as measured
+/// (`docs/datafusion.md`): over a smaller one, opening its scans takes longer than it wins. `None`
+/// where it is not faster at one of them, or no one has looked: DataFusion does them all.
+fn least_rows(kind: Kind) -> Option<usize> {
     match kind {
-        Kind::First { filtered } => filtered,
-        Kind::FirstGroups(Aggregates::None | Aggregates::Counts | Aggregates::Lengths) => true,
-        // Of every row, DataFusion has counts, MIN and MAX in the files' metadata.
-        Kind::Whole {
+        Kind::First { filtered: true }
+        | Kind::FirstGroups(Aggregates::None | Aggregates::Counts | Aggregates::Lengths)
+        | Kind::Whole {
             works_out: Aggregates::None | Aggregates::Counts,
-            filtered,
-        } => filtered,
+            filtered: true,
+        } => Some(3_000_000),
         Kind::Whole {
             works_out: Aggregates::Distinct,
             ..
-        } => true,
+        } => Some(10_000_000),
+        // Of every row, DataFusion has counts, MIN and MAX in the files' metadata.
         Kind::Whole {
+            works_out: Aggregates::None | Aggregates::Counts,
+            filtered: false,
+        }
+        | Kind::Whole {
             works_out: Aggregates::Lengths | Aggregates::Sums,
             ..
         }
+        | Kind::First { filtered: false }
         | Kind::FirstGroups(Aggregates::Sums | Aggregates::Distinct)
         | Kind::FirstBySmallKey(_)
-        | Kind::Groups(_) => false,
+        | Kind::Groups(_) => None,
     }
 }
 
-/// The parts of `plan` that WCOL can do, of the kinds that it `takes`, each with its place among the plan's
-/// nodes from the top, or why there is none.
+/// The parts of `plan` that WCOL can do, of the kinds that have `least_rows`, each with its place among
+/// the plan's nodes from the top, or why there is none.
 fn parts(
     plan: &LogicalPlan,
-    takes: fn(Kind) -> bool,
+    least_rows: fn(Kind) -> Option<usize>,
 ) -> Result<std::result::Result<Vec<(usize, Part)>, Left>> {
     let (mut at, mut parts, mut left) = (0, Vec::new(), None);
     plan.apply(|node| {
         match select::part(node) {
-            Some(Ok(part)) if takes(part.select.kind()) => parts.push((at, part)),
+            Some(Ok(part)) if least_rows(part.select.kind()).is_some() => parts.push((at, part)),
             Some(Ok(part)) => left = left.take().or(Some(Left::Kind(part.select.kind()))),
             Some(Err(why)) => left = left.take().or(Some(why)),
             None => {}
@@ -109,7 +115,7 @@ impl Accelerator {
         Self {
             rest,
             files: Arc::default(),
-            takes: is_faster,
+            least_rows,
         }
     }
 
@@ -120,7 +126,7 @@ impl Accelerator {
         plan: &LogicalPlan,
         session: &dyn Session,
     ) -> Result<std::result::Result<LogicalPlan, Left>> {
-        let parts = match parts(plan, self.takes)? {
+        let parts = match parts(plan, self.least_rows)? {
             Ok(parts) => parts,
             Err(why) => return Ok(Err(why)),
         };
@@ -188,7 +194,12 @@ impl Accelerator {
         if memory < LEAST_MEMORY {
             return Err(Left::Session("the session's memory pool is too small"));
         }
-        let paths = files::listed(&part.scan, session).await?;
+        let Listed { paths, rows } = files::listed(&part.scan, session).await?;
+        let kind = part.select.kind();
+        let is_small = |rows: &usize| (self.least_rows)(kind).is_some_and(|least| *rows < least);
+        if let Some(rows) = rows.filter(is_small) {
+            return Err(Left::Small { kind, rows });
+        }
         let workers = session.config().target_partitions();
         let files = Arc::clone(&self.files);
         // It reads files that are not open yet.

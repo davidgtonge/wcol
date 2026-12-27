@@ -403,7 +403,6 @@ mod tests {
             offset: 4,
             length: 1,
             rows,
-            dictionary_in_span: false,
             codec: 0,
             uncompressed: std::num::NonZeroU64::new(1),
             encodings: None,

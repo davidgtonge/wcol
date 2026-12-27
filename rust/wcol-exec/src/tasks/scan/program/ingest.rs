@@ -10,8 +10,6 @@ pub struct IngestGroupChunk {
     pub offset: u64,
     pub codec: i32,
     pub length: u32,
-    /// Parquet column chunk includes a dictionary page (preserve `DictId` in decode).
-    pub dict_encoded: bool,
     /// The column chunk's pages once decompressed, headers included, if its footer says
     /// ([`Chunk::uncompressed`]): the same on every read of the chunk. The scanner sizes its page
     /// arena from it.
@@ -40,7 +38,6 @@ impl IngestGroupChunk {
             offset: pages.start,
             codec: pages.codec,
             length: 0,
-            dict_encoded: false,
             uncompressed: pages.uncompressed,
             encodings: pages.encodings,
             dictionary_bytes: pages.dictionary,

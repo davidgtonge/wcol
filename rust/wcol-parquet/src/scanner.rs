@@ -14,7 +14,6 @@ use crate::codec::Decompressor;
 use crate::column::{
     ChunkReader, ColumnError, Dictionaries, Fill, Filling, Load, Loading, Output, Place, Problem,
 };
-use crate::encoding::Physical;
 use crate::footer::Footer;
 use crate::fusion::{ColumnPlan, ColumnPreds, ColumnRole, Fusion};
 use crate::schedule::{Chunk, Op, Read};
@@ -24,8 +23,8 @@ use crate::{
     SourceNs,
 };
 use queue::Queue;
-use wcol_data::catalog::ColumnKind;
-use wcol_predicate::{ColumnMeta, Predicate};
+use wcol_data::catalog::PhysicalType;
+use wcol_predicate::Predicate;
 
 /// Whether row groups can be asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -624,24 +623,14 @@ fn compile(
     columns: &[usize],
     specs: &[Predicate],
 ) -> Result<(), Error> {
-    let meta: Vec<ColumnMeta> = columns
-        .iter()
-        .map(|&column| {
-            let physical = physical(footer, column);
-            ColumnMeta {
-                kind: match physical {
-                    Physical::ByteArray | Physical::FixedLenByteArray(_) => ColumnKind::Text,
-                    _ => ColumnKind::Number,
-                },
-                physical: physical.into(),
-            }
-        })
+    let physical: Vec<PhysicalType> = (columns.iter())
+        .map(|&column| physical(footer, column).into())
         .collect();
     let refused = Error::Config(Setting::Fusion);
     // A predicate left unevaluated would pass every row, or none.
-    let evaluates = |spec: &Predicate| fusion::evaluates(spec, &meta);
+    let evaluates = |spec: &Predicate| fusion::evaluates(spec, &physical);
     let compiled = (specs.iter().all(evaluates))
-        .then(|| wcol_predicate::compile(specs, &meta))
+        .then(|| wcol_predicate::compile(specs, &physical))
         .flatten()
         .ok_or(refused)?;
     for (slot, plan) in plans.iter_mut().enumerate() {

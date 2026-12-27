@@ -84,12 +84,13 @@ pub enum CrossSlot {
 /// Production default is a **16 MiB** target a reducer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HashAggregateConfig {
-    /// Start spilling when one reducer's accounted group table reaches this.
-    /// Accounted bytes include keys, accumulators, retained hash capacity, and the interner.
-    pub target_group_bytes: u64,
-    /// Who sizes a reducer's table: the plan, or the host when it opens the graph
-    /// ([`reducer_target`]). Not the reducer count.
-    pub tables: Tables,
+    /// Where each reducer's table, and that of the finaliser that merges their output, starts to
+    /// spill. Its bytes include keys, accumulators, retained hash capacity, and the interner. On
+    /// Workers, where each reducer has an isolate of its own, and in any job that fixes it, the
+    /// plan's bytes. The native host gives each table an even share of the memory it runs the
+    /// graph in, when it opens the graph (`docs/native-host.md` section 6). The counts of tasks
+    /// go by [`Self::table_bytes`].
+    pub spill_target: SpillTarget,
     /// The most reducers the planner picks on its own, in all, for an aggregate whose scans
     /// combine it in several families; it refuses the plan instead of going past this. An
     /// explicit `reducers` is bounded only by the stream limit. At least 1.
@@ -100,8 +101,8 @@ pub struct HashAggregateConfig {
     /// The count a job fixes. `None` uses the memory estimate. One stays on gather, but for
     /// `COUNT(DISTINCT)`s of several columns, which need two.
     pub reducers: Option<FixedReducers>,
-    /// Spill overflow groups to R2 instead of hard-failing the group budget. On by
-    /// default so a skewed reducer degrades to runs rather than failing the job.
+    /// Whether reducers may spill groups past their target, as they may unless a job says not: no
+    /// group is then written to R2, and a plan with reducers is refused.
     pub group_spill_enabled: bool,
 }
 
@@ -151,8 +152,7 @@ impl Default for PhysicalPlannerConfig {
 impl Default for HashAggregateConfig {
     fn default() -> Self {
         Self {
-            target_group_bytes: 16 * 1024 * 1024,
-            tables: Tables::Planned,
+            spill_target: SpillTarget::Bytes(TABLE_BYTES),
             // Up to the stream limit. The estimate picks more than 64 only for groups that do
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
@@ -160,6 +160,20 @@ impl Default for HashAggregateConfig {
             max_shards: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
             reducers: None,
             group_spill_enabled: true,
+        }
+    }
+}
+
+/// What a reducer's table is planned to hold, unless a job says.
+const TABLE_BYTES: u64 = 16 * 1024 * 1024;
+
+impl HashAggregateConfig {
+    /// What a table is counted to hold, for how many tasks hold them all: its target, or what the
+    /// plan's own would be where the host sizes it.
+    pub fn table_bytes(&self) -> u64 {
+        match self.spill_target {
+            SpillTarget::Bytes(bytes) => bytes,
+            SpillTarget::HostShare => TABLE_BYTES,
         }
     }
 }
@@ -227,7 +241,7 @@ impl PhysicalPlannerConfig {
     /// changes nothing but the shards.
     pub fn within(&mut self, memory: u64) {
         let hash = &mut self.hash_aggregate;
-        let tables = memory / hash.target_group_bytes.max(1);
+        let tables = memory / hash.table_bytes().max(1);
         let reducers = largest_reducer_count(u32::try_from(tables).unwrap_or(u32::MAX));
         hash.max_reducers = hash.max_reducers.min(reducers);
         let scans = memory / 8 * SCAN_EIGHTHS;
@@ -263,8 +277,8 @@ impl PhysicalPlannerConfig {
             (hash.max_reducers == 0, "hash_aggregate.max_reducers"),
             (hash.max_shards == 0, "hash_aggregate.max_shards"),
             (
-                hash.target_group_bytes == 0,
-                "hash_aggregate.target_group_bytes",
+                hash.spill_target == SpillTarget::Bytes(0),
+                "hash_aggregate.spill_target",
             ),
         ];
         if let Some(&(_, setting)) = zero.iter().find(|(is_zero, _)| *is_zero) {
@@ -366,26 +380,6 @@ pub const MAX_SCANS: u32 = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS a
 /// both.
 pub const MAX_SIDE_SCANS: u32 = MAX_SCANS / 2;
 
-/// Who sizes a reducer's table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tables {
-    /// The plan, to `target_group_bytes`: on Workers, where each reducer has an isolate of its
-    /// own, and in any job that fixes the target.
-    Planned,
-    /// The native host, to each table's even share of the memory it runs the graph in, when it
-    /// opens the graph (`docs/native-host.md` section 6): the plan gives no target of its own.
-    HostShare,
-}
-
-/// The spill target of a graph's reducers, and of the finaliser that merges their output: the
-/// planned target, or none of the plan's own, the host sizing each table to its share.
-pub fn reducer_target(hash: &HashAggregateConfig) -> SpillTarget {
-    match hash.tables {
-        Tables::Planned => SpillTarget::Bytes(hash.target_group_bytes),
-        Tables::HostShare => SpillTarget::HostShare,
-    }
-}
-
 /// Estimated group state the gather plan may hold in one place. There every scan aggregates
 /// its own rows and the coordinator merges the partials, so only partial rows cross the
 /// network; a hash exchange ships every source row to reducers. Below this the merge is
@@ -413,6 +407,10 @@ pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
 /// reducer ingests a bounded share in parallel. A memory need above the host limit is capped
 /// instead of refused when spill can absorb the excess, or when the need is only an upper
 /// bound: a reducer that really overflows fails with the group-budget error.
+///
+/// Memory counts under a host's share too, though the host fits the tables to it: more reducers
+/// have smaller tables, and fewer were no faster
+/// (`docs/diary/experiments/reducer-count-and-port-costs.md`).
 pub fn auto_reducer_count(
     groups: u64,
     source_rows: u64,
@@ -425,8 +423,7 @@ pub fn auto_reducer_count(
         return Ok(1);
     }
     let largest = largest_reducer_count(hash.max_reducers);
-    let memory = match hash_reducer_count(groups, bytes_per_group, hash.target_group_bytes, largest)
-    {
+    let memory = match hash_reducer_count(groups, bytes_per_group, hash.table_bytes(), largest) {
         Ok(count) => count,
         Err(_) if hash.group_spill_enabled || matches!(need, GroupBytes::UpperBound(_)) => largest,
         Err(err) => return Err(err),
@@ -445,11 +442,11 @@ pub fn auto_reducer_count(
 }
 
 /// How many tasks a hash join runs: enough that each holds at most
-/// `target_group_bytes` of the build side's `build_bytes`, and joins at most
+/// [`HashAggregateConfig::table_bytes`] of the build side's `build_bytes`, and joins at most
 /// [`ROWS_PER_REDUCER`] of the probe side's `probe_rows`, as a power of two the host fans out
 /// to, at most `max_reducers`: a task's build rows past its memory fail it.
 pub fn join_task_count(build_bytes: u64, probe_rows: u64, hash: &HashAggregateConfig) -> u32 {
-    let memory = build_bytes.div_ceil(hash.target_group_bytes.max(1));
+    let memory = build_bytes.div_ceil(hash.table_bytes().max(1));
     let input = probe_rows.div_ceil(ROWS_PER_REDUCER);
     let need = memory.max(input).max(1).next_power_of_two();
     let largest = largest_reducer_count(hash.max_reducers);

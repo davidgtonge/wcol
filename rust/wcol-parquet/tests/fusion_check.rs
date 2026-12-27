@@ -1,25 +1,18 @@
 //! Fusion's pieces against known values: the kernel each page gets, and the predicates' kernels.
 
-use wcol_data::catalog::{ColumnKind, PhysicalType};
+use wcol_data::catalog::PhysicalType;
 use wcol_data::mask::for_each_set;
 use wcol_data::IntValues;
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::predicate;
 use wcol_parquet::selection::Selection;
 use wcol_parquet::{ColumnPlan, ColumnPreds, PageKernel};
-use wcol_predicate::{CmpOp, ColumnMeta, CompiledPredicate, Literal, Predicate, TextPred};
+use wcol_predicate::{CmpOp, CompiledPredicate, Literal, Predicate, TextPred};
 use wcol_predicate::{IntPred, List};
 
 /// The plan of a column of `physical` type, kept or not, filtered by `specs`.
 fn plan(physical: PhysicalType, materialize: bool, specs: &[Predicate]) -> ColumnPlan {
-    let meta = ColumnMeta {
-        kind: match physical.is_bytes() {
-            true => ColumnKind::Text,
-            false => ColumnKind::Number,
-        },
-        physical,
-    };
-    let compiled = wcol_predicate::compile(specs, &[meta]).expect("compiles");
+    let compiled = wcol_predicate::compile(specs, &[physical]).expect("compiles");
     let preds = ColumnPreds::of(compiled.into_iter().map(|filter| filter.pred));
     ColumnPlan {
         materialize,
@@ -216,18 +209,9 @@ fn dict_rle_run_updates_mask_range() {
 #[test]
 fn plan_fusion_accepts_scanner_shapes_only() {
     let columns = [
-        ColumnMeta {
-            kind: ColumnKind::Number,
-            physical: PhysicalType::Int64,
-        },
-        ColumnMeta {
-            kind: ColumnKind::Number,
-            physical: PhysicalType::Double,
-        },
-        ColumnMeta {
-            kind: ColumnKind::Text,
-            physical: PhysicalType::ByteArray,
-        },
+        PhysicalType::Int64,
+        PhysicalType::Double,
+        PhysicalType::ByteArray,
     ];
     let specs = [
         Predicate::Compare {

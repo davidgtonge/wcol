@@ -1,9 +1,5 @@
-//! Coordinator fragment wire format. The planner chooses the steps; this module encodes them.
-
-//! Coordinator operators for a row query: sort, limit, and project after the exchange, then the
-//! sink: Parquet, or client JSON on the coordinator's slot.
-//!
-//! The program carries no SQL. Node row frames are merged in node order on one ingress.
+//! What a finaliser does with the rows it reads, or makes of its groups: its steps, in the order
+//! the planner chose, then its sink, and their wire format.
 
 use crate::program::codec::{
     decode_sort_key, decode_window, encode_sort_key, encode_window, push_str, push_u32, push_u64,
@@ -111,7 +107,7 @@ pub(crate) fn read_export_columns(cur: &mut Cursor<'_>) -> Result<Vec<ExportColu
     cur.list(|cur| {
         Ok(ExportColumn {
             name: cur.text()?,
-            optional: cur.u8()? != 0,
+            optional: cur.flag("column's NULLs' flag")?,
             physical: PhysicalType::from_code(cur.i32()?)
                 .ok_or(Malformed::Invalid("column physical type is invalid"))?,
             type_length: cur.i32()?,
@@ -177,7 +173,7 @@ pub enum CoordinatorStep {
         fetch: Option<u64>,
     },
     /// The rows `ids` names, in that order, put back together from a late read's column
-    /// groups by their `row_id` column (`ops::sort::rows_by_id`). `beside` is one more column
+    /// groups by their `row_id` column (`GatheredRows::by_id`). `beside` is one more column
     /// group, which the planner holds already: row frames of those rows, with their row ids,
     /// or none.
     RowsById {
@@ -301,10 +297,7 @@ fn decode_listed(cur: &mut Cursor<'_>) -> Result<Listed, Malformed> {
         2 => CoordinatorStep::Sort(cur.list(decode_sort_key)?),
         3 => {
             let skip = cur.u64()?;
-            let fetch = match cur.u8()? {
-                0 => None,
-                _ => Some(cur.u64()?),
-            };
+            let fetch = cur.option("option's flag", Cursor::u64)?;
             CoordinatorStep::Limit { skip, fetch }
         }
         4 => {

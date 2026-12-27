@@ -1,8 +1,9 @@
 //! Draining a combiner: a flush's groups, or forwarded rows, written a frame at a time.
 
-use super::{keyed, run_at, CombineError, Combiner, Common, Forwarded, Local, Mode};
+use super::{keyed, CombineError, Combiner, Common, Forwarded, Local, Mode};
 use crate::frame::{self, Label, RawRows};
 use crate::pack::Packing;
+use crate::partitions;
 use crate::stream::HEADER_BYTES;
 use crate::table::TableRows;
 use core::mem::take;
@@ -139,7 +140,7 @@ impl Local {
         };
         let (schema, payload) = (&c.config.schema, c.config.frame_bytes - HEADER_BYTES);
         let (partition, groups) = (flush.partition, flush.end);
-        let run = &c.order[flush.next..c.starts[partition as usize] as usize];
+        let run = &c.order[flush.next..c.ends[partition as usize] as usize];
         let mut rows = TableRows {
             table: &self.table,
             ids: run.iter().copied(),
@@ -159,7 +160,7 @@ impl Local {
         flush.next += n;
         let wrote = Wrote::Frame { partition, len };
         if flush.next < groups {
-            flush.partition = run_at(&c.starts, flush.next);
+            flush.partition = partitions::at(&c.ends, flush.next);
             return Ok(Some((wrote, None)));
         }
         // The table stays whole until its groups are written.
@@ -241,7 +242,7 @@ impl Forward {
                     true => Drain::Rows {
                         next,
                         end,
-                        partition: run_at(&c.starts, next),
+                        partition: partitions::at(&c.ends, next),
                     },
                     false => Drain::None,
                 };
@@ -269,7 +270,7 @@ impl Forward {
             return Err(CombineError::Internal("an input for each aggregate"));
         }
         let p = partition as usize;
-        let ids = &c.order[next..c.starts[p] as usize];
+        let ids = &c.order[next..c.ends[p] as usize];
         let keyed = keyed(schema, rows);
         let open = match self.open[p] {
             Some(open) => {

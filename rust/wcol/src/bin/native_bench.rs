@@ -392,14 +392,14 @@ struct Process {
 }
 
 impl Process {
-    fn sample(&mut self, (resident, footprint): (u64, u64)) {
-        if footprint > self.footprint_peak {
-            self.footprint_peak = footprint;
+    fn sample(&mut self, now: OsMemory) {
+        if now.footprint > self.footprint_peak {
+            self.footprint_peak = now.footprint;
             self.live_at_footprint_peak = alloc_track::snapshot().live_bytes;
         }
-        if resident > self.resident_peak {
-            self.resident_peak = resident;
-            self.footprint_at_resident_peak = footprint;
+        if now.resident > self.resident_peak {
+            self.resident_peak = now.resident;
+            self.footprint_at_resident_peak = now.footprint;
         }
     }
 
@@ -421,15 +421,15 @@ impl Process {
 /// Run `work` while another thread samples the process's memory every [`SAMPLE_EVERY`], and
 /// once more when it ends: `None` where the OS does not say.
 fn sampled<T>(work: impl FnOnce() -> T) -> (T, Option<Process>) {
-    let Some((resident_start, footprint_start)) = os_memory() else {
+    let Some(start) = os_memory() else {
         return (work(), None);
     };
     let done = AtomicBool::new(false);
     let (out, process) = std::thread::scope(|scope| {
         let sampler = scope.spawn(|| {
             let mut process = Process {
-                footprint_start,
-                resident_start,
+                footprint_start: start.footprint,
+                resident_start: start.resident,
                 ..Process::default()
             };
             while !done.load(Ordering::Relaxed) {
@@ -460,43 +460,43 @@ impl Drop for Stop<'_> {
     }
 }
 
-/// The process's resident bytes and physical footprint, from the OS.
+/// The process's memory in bytes, as the OS counts it.
+#[derive(Clone, Copy)]
+struct OsMemory {
+    resident: u64,
+    footprint: u64,
+}
+
 #[cfg(target_os = "macos")]
-fn os_memory() -> Option<(u64, u64)> {
+fn os_memory() -> Option<OsMemory> {
     // SAFETY: `proc_pid_rusage` only writes the struct it is given, and zeroes are a valid one.
     let info = unsafe {
         let mut info: libc::rusage_info_v4 = std::mem::zeroed();
         let buffer = (&mut info as *mut libc::rusage_info_v4).cast();
         (libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, buffer) == 0).then_some(info)
     }?;
-    Some((info.ri_resident_size, info.ri_phys_footprint))
+    Some(OsMemory {
+        resident: info.ri_resident_size,
+        footprint: info.ri_phys_footprint,
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn os_memory() -> Option<(u64, u64)> {
+fn os_memory() -> Option<OsMemory> {
     None
 }
 
-/// The machine's paging counters, in pages: every process's paging moves them, so a run's
+/// The machine's paging counters by name, in pages: every process's paging moves them, so a run's
 /// deltas say what the machine was doing while it ran, not what the run cost.
 #[derive(Clone, Copy)]
-struct Paging([u64; 6]);
+struct Paging([(&'static str, u64); 6]);
 
 impl Paging {
-    const NAMES: [&'static str; 6] = [
-        "pageins",
-        "pageouts",
-        "compressions",
-        "decompressions",
-        "swapins",
-        "swapouts",
-    ];
-
     fn since(&self, at: Paging) -> Value {
-        let deltas = Self::NAMES.iter().zip(self.0.iter().zip(at.0));
+        let deltas = self.0.iter().zip(at.0);
         Value::Object(
             deltas
-                .map(|(name, (to, at))| (name.to_string(), json!(to.saturating_sub(at))))
+                .map(|(&(name, to), (_, at))| (name.to_string(), json!(to.saturating_sub(at))))
                 .collect(),
         )
     }
@@ -519,12 +519,12 @@ fn paging() -> Option<Paging> {
         (read == libc::KERN_SUCCESS).then_some(s)
     }?;
     Some(Paging([
-        s.pageins,
-        s.pageouts,
-        s.compressions,
-        s.decompressions,
-        s.swapins,
-        s.swapouts,
+        ("pageins", s.pageins),
+        ("pageouts", s.pageouts),
+        ("compressions", s.compressions),
+        ("decompressions", s.decompressions),
+        ("swapins", s.swapins),
+        ("swapouts", s.swapouts),
     ]))
 }
 

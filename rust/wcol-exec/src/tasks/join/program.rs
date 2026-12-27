@@ -203,7 +203,7 @@ fn read_program(cur: &mut Cursor<'_>) -> Result<JoinProgram, Malformed> {
         Ok(KeyPair {
             build: cur.u32()?,
             probe: cur.u32()?,
-            null_safe: cur.u8()? != 0,
+            null_safe: cur.flag("join key's flag")?,
         })
     })?;
     let residual = body.list(decode_predicate)?;

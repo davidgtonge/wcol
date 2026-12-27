@@ -33,7 +33,6 @@ pub fn two_row_groups() -> Vec<IngestGroup> {
         offset,
         codec: SNAPPY,
         length,
-        dict_encoded: column == 2,
         uncompressed: std::num::NonZeroU64::new(u64::from(row_group) * 1000 + u64::from(column)),
         encodings: Some(1),
         page_ranges: PageRanges::Believed,

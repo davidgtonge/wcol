@@ -48,7 +48,7 @@ impl Driver {
                 Input::Stream(_) => None,
             },
             Driver::Scan(scan) => scan.task.growth().map(Wait::Grow),
-            Driver::Join(join) => Wait::of_rows(join.task.growth(), join.task.spilling()),
+            Driver::Join(join) => Wait::of_rows(join.growth(), join.spilling()),
             Driver::PageCopy(_) => None,
         }
     }
@@ -64,9 +64,7 @@ impl Driver {
                 }
                 Input::Rows(_) | Input::Stream(_) => None,
             },
-            Driver::Join(join) if join.task.spilling().is_some() => {
-                Some(Reads::Rows(join.task.read_into()))
-            }
+            Driver::Join(join) if join.spilling().is_some() => Some(Reads::Rows(join.read_into())),
             Driver::Join(_) | Driver::Scan(_) | Driver::PageCopy(_) => None,
         }
     }
@@ -124,7 +122,7 @@ impl StreamPoolSession {
                 scan.task.grown(grant).map_err(WcolError::from)
             }
             (Driver::Finalise(f), _) => f.complete(answer),
-            (Driver::Join(join), _) => join.task.complete(answer),
+            (Driver::Join(join), _) => join.complete(answer),
             (Driver::Scan(_), HostAnswer::Run(_)) | (Driver::PageCopy(_), _) => {
                 Err(WcolError::from("spill on a session that does not spill"))
             }

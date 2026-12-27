@@ -11,6 +11,7 @@ use wcol_data::error::ErrorClass;
 use wcol_data::{DictEntries, Entries};
 use wcol_parquet::arena::TooLarge;
 use wcol_parquet::column::Shortage;
+use wcol_parquet::footer::PageRanges;
 
 fn at(source: u16, row_group: u32) -> RowGroupAt {
     RowGroupAt { source, row_group }
@@ -90,6 +91,7 @@ fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
             dictionary: None,
             codec: Codec::Uncompressed.code(),
             encodings: Some(Encoding::Dictionary.codes()),
+            page_ranges: PageRanges::Believed,
         };
         Footer::new(vec![column], vec![1], vec![chunk]).unwrap()
     };
@@ -147,6 +149,7 @@ fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
         length: 0,
         uncompressed: None,
         encodings: None,
+        page_ranges: PageRanges::Believed,
         dictionary_bytes: None,
         int_range,
     };
@@ -316,6 +319,7 @@ fn short_of_room(file: &[u8], size: u64) -> ParquetScan {
                 length: file.len() as u32 - 4,
                 uncompressed: NonZeroU64::new(size),
                 encodings: Some(1),
+                page_ranges: PageRanges::Believed,
                 dictionary_bytes: None,
                 int_range: None,
             }],

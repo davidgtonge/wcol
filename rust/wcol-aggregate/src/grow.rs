@@ -8,7 +8,7 @@ use crate::columns::Widen;
 use crate::machine::Answer;
 use crate::schema::Schema;
 use crate::spill::{Blocks, Spills};
-use crate::state::{Common, Grown, Growth, Resident, Room, Scratch, Setup, Source};
+use crate::state::{Common, Grown, Growth, Resident, Room, Setup, Source, TakeScratch};
 use crate::table::{self, GroupTable, Part, Short, TableSize};
 use crate::{pack, spill, Config, ConfigError, Error, ReduceStats};
 
@@ -91,7 +91,7 @@ fn ask_to_grow(r: &mut Common, source: Source, part: Part) -> Result<Room, Error
     }
     *r.stats.spill.at_size.of(part) += 1;
     let aggs = r.setup.config.schema.aggs();
-    without_growth(aggs, &mut r.resident.table, &mut r.scratch, part)
+    without_growth(aggs, &mut r.resident.table, &mut r.scratch.take, part)
 }
 
 /// What to ask the host for to grow the table's `part`; none when it cannot grow
@@ -376,7 +376,7 @@ pub(crate) fn answered(r: &mut Common, growth: Growth, answer: Answer) -> Result
         (Answer::Refused, Grown::Table { part, .. }) => {
             *refused.of(part) += 1;
             let aggs = r.setup.config.schema.aggs();
-            without_growth(aggs, &mut r.resident.table, &mut r.scratch, part)
+            without_growth(aggs, &mut r.resident.table, &mut r.scratch.take, part)
         }
         (Answer::Refused, Grown::Widen(w)) => {
             refused.widen += 1;
@@ -389,7 +389,7 @@ pub(crate) fn answered(r: &mut Common, growth: Growth, answer: Answer) -> Result
 fn without_growth(
     aggs: &[Agg],
     table: &mut GroupTable,
-    scratch: &mut Scratch,
+    scratch: &mut TakeScratch,
     part: Part,
 ) -> Result<Room, Error> {
     Ok(match spill::repacked(aggs, table, part, scratch)? {

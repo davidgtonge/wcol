@@ -25,6 +25,7 @@ use crate::tasks::finalise::coordinator::{
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scanner_settings};
 use wcol_aggregate::combine::Route;
+use wcol_parquet::footer::PageRanges;
 
 pub(super) const SCAN_WIRE_VERSION: u8 = 14;
 
@@ -136,6 +137,10 @@ fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) 
             push_var(out, chunk.uncompressed.map_or(0, NonZeroU64::get));
             push_option(out, chunk.encodings);
             push_option(out, chunk.dictionary_bytes);
+            out.push(match chunk.page_ranges {
+                PageRanges::Believed => 0,
+                PageRanges::Ignored => 1,
+            });
             match chunk.int_range {
                 None => out.push(0),
                 Some((min, max)) => {
@@ -171,6 +176,10 @@ fn decode_row_groups(cur: &mut Cursor<'_>) -> Result<RowGroups, Malformed> {
                     uncompressed: NonZeroU64::new(cur.var()?),
                     encodings: cur.option("option's flag", Cursor::var)?,
                     dictionary_bytes: cur.option("option's flag", Cursor::var)?,
+                    page_ranges: cur.tag(
+                        &[PageRanges::Believed, PageRanges::Ignored],
+                        "belief in page ranges",
+                    )?,
                     int_range: cur.option("integer range's flag", |cur| {
                         Ok((cur.var_signed()?, cur.var_signed()?))
                     })?,

@@ -271,6 +271,7 @@ fn a_flat_file_is_read() {
         dictionary: None,
         codec: Codec::Snappy.code(),
         encodings: Some(1 | 1 << 3),
+        page_ranges: PageRanges::Believed,
     };
     assert_eq!(*footer.chunk(1, 1), chunk);
     let column = ColumnType {
@@ -279,6 +280,28 @@ fn a_flat_file_is_read() {
         codec: Codec::Snappy,
     };
     assert_eq!(footer.column_type(1, 1), Ok(column));
+}
+
+#[test]
+fn only_parquet_net_misstates_timestamps() {
+    for writer in [
+        "Parquet.Net version 4.25.0 (build 687fbb462e94eddd1dc5a0aa26f33ba8e53f60e3)",
+        "Parquet.Net version 6.2.0 (build 57c3494f8d)",
+        "Parquet.Net version LocalDev (build Local)",
+        "Parquet.Net",
+    ] {
+        assert!(misstates_timestamps(writer.as_bytes()), "{writer}");
+    }
+    for writer in [
+        "",
+        "parquet-mr version 1.16.0 (build 402c3810c372d29603e181771acebfecc71bef61)",
+        "parquet-cpp-arrow version 26.0.0",
+        "parquet-rs version 4.1.0",
+        "DuckDB version v2.0.0-dev88462 (build 38479865",
+        "compact-parquet-thrift",
+    ] {
+        assert!(!misstates_timestamps(writer.as_bytes()), "{writer}");
+    }
 }
 
 #[test]

@@ -160,7 +160,7 @@ fn unmarked(mut answer: Value) -> Value {
 }
 
 /// Files whose statistics are wrong, which an answer from them alone repeats.
-const WRONG_STATISTICS: [&str; 3] = ["corrupt_stats", "out_of_range_stats", "understated_stats"];
+const WRONG_STATISTICS: [&str; 2] = ["out_of_range_stats", "understated_stats"];
 
 /// Queries of the feature matrix and over DuckDB's files: over each table as Arrow, in each
 /// layout, the answer is the one over its file, or both are refused.

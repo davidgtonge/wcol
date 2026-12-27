@@ -1,8 +1,9 @@
 //! A column of an owned batch: its values by their kind, and a dictionary's entries appended to
 //! it as plain values.
 
+use crate::batch::dictionary::{DictEntries, DictRef, Entries};
 use crate::batch::values::{FloatVec, IntVec};
-use crate::batch::wcol_batch::{holds_null, text_end, DictEntries, DictRef, Entries, WcolColumn};
+use crate::batch::wcol_batch::{holds_null, text_end, WcolColumn};
 use crate::error::WcolResult;
 
 /// A column of an [`OwnedWcolBatch`].

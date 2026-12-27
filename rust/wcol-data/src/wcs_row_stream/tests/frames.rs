@@ -1,4 +1,5 @@
 use super::*;
+use crate::wcs::FRAME_END;
 
 /// Frames are cut to the slot and written whole, straight into it: a slot short of the next
 /// frame takes none of it.

@@ -7,6 +7,7 @@ use wcol_data::catalog::{PhysicalType, TimeUnit};
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
+use wcol_parquet::footer::PageRanges;
 
 /// One column chunk from cached footer metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub struct ChunkMeta {
     pub encodings: Option<u64>,
     /// Its dictionary page's bytes on disk ([`wcol_parquet::footer_plan::Chunk::dictionary_bytes`]).
     pub dictionary_bytes: Option<u64>,
+    /// Whether its page headers' ranges are believed ([`wcol_parquet::footer::Chunk::page_ranges`]).
+    pub page_ranges: PageRanges,
     /// Footer integer `(min, max)` of the chunk's non-null values (see [`int_range`]).
     pub int_range: Option<(i64, i64)>,
 }
@@ -473,6 +476,7 @@ impl ParquetMetadataCatalog {
                             uncompressed: chunk.pages.uncompressed,
                             encodings: chunk.pages.encodings,
                             dictionary_bytes: chunk.pages.dictionary,
+                            page_ranges: chunk.pages.page_ranges,
                             int_range: int_range(chunk.min_i64, chunk.max_i64),
                         })
                         .collect(),

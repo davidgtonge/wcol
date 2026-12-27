@@ -3,6 +3,7 @@
 
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+use wcol_parquet::footer::PageRanges;
 
 const SNAPPY: i32 = 1;
 
@@ -34,6 +35,7 @@ pub fn two_row_groups() -> Vec<IngestGroup> {
         length,
         uncompressed: std::num::NonZeroU64::new(u64::from(row_group) * 1000 + u64::from(column)),
         encodings: Some(1),
+        page_ranges: PageRanges::Believed,
         dictionary_bytes: (column == 2).then_some(100),
         int_range: None,
     };

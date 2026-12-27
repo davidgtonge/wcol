@@ -7,6 +7,7 @@ use crate::program::stream_program::{decode_catalog, plan_operator};
 use crate::program::types::{AggKind, KeyOrder, SortTarget};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use wcol_data::catalog::{Logical, PhysicalType};
+use wcol_parquet::footer::PageRanges;
 use wcol_predicate::{CmpOp, Literal};
 
 const SIZED: ScannerSettings = ScannerSettings {
@@ -287,6 +288,33 @@ fn a_model_scan_round_trips() {
     });
     let program = program(Vec::new(), rows(vec![2, 0], Keep::All, model));
     assert_eq!(round_trip(&program), program);
+}
+
+/// Which chunks' page ranges to ignore crosses with the program; a byte that says neither is
+/// refused, never taken for belief.
+#[test]
+fn whether_a_chunks_page_ranges_are_believed_crosses() {
+    let with = |ranges| {
+        let mut program = program(Vec::new(), count_by(2, 1));
+        let ScanInput::Parquet(parquet) = &mut program.source.input else {
+            unreachable!("a Parquet scan");
+        };
+        parquet.groups[1].chunks[0].page_ranges = ranges;
+        program
+    };
+    let ignored = with(PageRanges::Ignored);
+    assert_eq!(round_trip(&ignored), ignored);
+    let mut bytes = encode_scan_program(&ignored);
+    let believed = encode_scan_program(&with(PageRanges::Believed));
+    let differ: Vec<usize> = (0..bytes.len())
+        .filter(|&at| bytes[at] != believed[at])
+        .collect();
+    let [at] = differ[..] else {
+        panic!("one byte says so, not {differ:?}");
+    };
+    bytes[at] = 2;
+    let (_, mut body) = plan_operator(&bytes).unwrap();
+    assert!(decode_scan_program(&mut body).is_err());
 }
 
 #[test]

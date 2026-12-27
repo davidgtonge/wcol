@@ -22,7 +22,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use crate::export::Progress;
 use crate::native_job::NEVER;
 use crate::query::{Limits, Query, Table, Tables};
-use args::{about, parse_args, takes, Args, Takes};
+use args::{about, parse_args, takes, Args, On, Takes};
 pub use args::{parse_source, parse_types};
 use ending::{begin, within};
 use wcol_host::alloc_track;
@@ -49,14 +49,14 @@ fn answer(
         uncut: args.settings.uncut(),
     };
     let (tables, asked) = open(args.tables.iter().map(table).collect())?;
-    let scans = || tables.scans(takes.threads, takes.budget);
+    let scans = || tables.scans(takes.on.workers(), takes.budget);
     let limits = Limits {
         scans: args.settings.nodes.map_or_else(scans, NonZeroU32::get),
         memory: takes.budget,
     };
-    let executor = match takes.threads {
-        0 => Executor::Single(Order::Tiers),
-        workers => Executor::Threads(tables.threads(workers)),
+    let executor = match takes.on {
+        On::Own => Executor::Single(Order::Tiers),
+        On::Workers(workers) => Executor::Threads(tables.threads(workers.get())),
     };
     let query = Query {
         tables: Arc::new(tables),
@@ -86,11 +86,7 @@ fn answer(
         }
     };
     let ms = started.elapsed().as_secs_f64() * 1000.0;
-    let on = match takes.threads {
-        0 => "one thread".to_string(),
-        workers => format!("{workers} workers"),
-    };
-    let asked = asked();
+    let (on, asked) = (takes.on, asked());
     Ok(format!("{ms:.1} ms, {tasks} tasks on {on}{wrote}{asked}"))
 }
 

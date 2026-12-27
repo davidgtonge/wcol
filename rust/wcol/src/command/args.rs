@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fmt::{self, Display, Formatter};
 use std::mem::size_of;
 use std::num::{IntErrorKind, NonZeroU32, NonZeroU64, NonZeroUsize, ParseIntError};
 use std::path::{Path, PathBuf};
@@ -46,8 +47,8 @@ pub(super) struct Args {
 
 /// How a query runs, whatever it is.
 pub(super) struct Settings {
-    /// None is this process's share of the cores.
-    pub threads: Option<usize>,
+    /// None is a worker for each of this process's share of the cores.
+    pub on: Option<On>,
     /// How many such processes run at once.
     pub share: NonZeroUsize,
     /// None is as many as suit the files ([`Tables::scans`](crate::query::Tables::scans)).
@@ -62,7 +63,7 @@ pub(super) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            threads: None,
+            on: None,
             share: NonZeroUsize::MIN,
             nodes: None,
             memory: None,
@@ -91,11 +92,41 @@ struct Given {
     options: Options,
 }
 
+/// The threads a query's tasks run on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum On {
+    /// The command's own, and no other: `--threads 0`.
+    Own,
+    Workers(NonZeroUsize),
+}
+
+impl On {
+    fn of(threads: usize) -> Self {
+        NonZeroUsize::new(threads).map_or(Self::Own, Self::Workers)
+    }
+
+    /// How many workers there are beside the command's own thread.
+    pub fn workers(self) -> usize {
+        match self {
+            Self::Own => 0,
+            Self::Workers(workers) => workers.get(),
+        }
+    }
+}
+
+impl Display for On {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Own => f.write_str("one thread"),
+            Self::Workers(workers) => write!(f, "{workers} workers"),
+        }
+    }
+}
+
 /// What a query takes of the machine.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Takes {
-    /// Its workers; 0 runs the single-thread executor.
-    pub threads: usize,
+    pub on: On,
     /// Bytes each of its graphs runs within.
     pub budget: u64,
 }
@@ -117,7 +148,7 @@ pub(super) fn takes(settings: &Settings) -> WcolResult<Takes> {
         }
     };
     Ok(Takes {
-        threads: (settings.threads).unwrap_or_else(|| (cores() / settings.share).max(1)),
+        on: (settings.on).unwrap_or_else(|| On::of((cores() / settings.share).max(1))),
         budget,
     })
 }
@@ -145,7 +176,7 @@ fn given(mut args: impl Iterator<Item = OsString>) -> Result<Given, String> {
     while let Some(arg) = args.next() {
         let flag = arg.to_str().unwrap_or_default();
         match flag {
-            "--threads" => settings.threads = Some(number(args.next(), flag)?),
+            "--threads" => settings.on = Some(On::of(number(args.next(), flag)?)),
             "--share" => settings.share = number(args.next(), flag)?,
             "--nodes" => settings.nodes = Some(number(args.next(), flag)?),
             "--memory" => settings.memory = Some(number(args.next(), flag)?),
@@ -354,18 +385,19 @@ mod tests {
         };
         let unsaid = parse(&["--share", "4"]);
         assert_eq!(
-            (unsaid.threads, unsaid.share.get(), unsaid.memory),
+            (unsaid.on, unsaid.share.get(), unsaid.memory),
             (None, 4, None)
         );
         assert!(!unsaid.uncut());
 
         let said = parse(&["--threads", "3", "--memory", "1000", "--nodes", "1"]);
         let taken = Takes {
-            threads: 3,
+            on: On::Workers(NonZeroUsize::new(3).unwrap()),
             budget: 1000,
         };
         assert_eq!(takes(&said).unwrap(), taken);
         assert!(said.uncut());
+        assert_eq!(parse(&["--threads", "0"]).on, Some(On::Own));
     }
 
     #[test]

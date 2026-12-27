@@ -574,8 +574,10 @@ impl OwnedWcolBatch {
             }
             gather(&mut dest.nulls, col.nulls(), rows);
         }
-        let next = self.row_count + rows.len();
-        self.set_row_count(next)
+        // Not checked again by [`Self::set_row_count`]: every column took a value and a presence
+        // for each of `rows`, and a top-k comes here for each row it keeps, of every column.
+        self.row_count += rows.len();
+        Ok(())
     }
 
     /// Build a batch view whose column slices borrow `self`, its columns in `out`, which is

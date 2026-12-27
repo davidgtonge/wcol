@@ -132,8 +132,8 @@ fn exit_code(class: ErrorClass) -> u8 {
 }
 
 /// Run the command with `args`, what follows its name: the process's exit code, 0 for an answer
-/// or else its failure's ([`exit_code`]). It has the process to itself, whose standard output and
-/// error it writes to.
+/// or else its failure's (`docs/command.md`, "Errors"). It has the process to itself, whose standard
+/// output and error it writes to.
 pub fn run(args: impl Iterator<Item = impl Into<OsString>>) -> u8 {
     let args: Vec<OsString> = args.map(Into::into).collect();
     let ran = match about(&args) {

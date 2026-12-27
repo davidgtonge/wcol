@@ -31,7 +31,7 @@ use wcol_host::run_native::{Executor, Source, Threads, IO_PLACES};
 pub use rows::Planned;
 
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
-const BATCH_ROWS: u32 = 32_768;
+pub const BATCH_ROWS: u32 = 32_768;
 
 /// The most threads that read files elsewhere, each of which waits for a server and not for this
 /// machine's disk: as many as a run has places for reads.
@@ -155,9 +155,7 @@ impl Tables {
     }
 
     /// Whether each file is still the one its path names, with nothing written to it. Of one that
-    /// is elsewhere only its server knows, so that is no ([`Stores::is_current`] asks).
-    ///
-    /// [`Stores::is_current`]: crate::remote::Stores::is_current
+    /// is elsewhere only its server knows, so that is no (`remote::Stores::is_current` asks).
     pub fn current(&self) -> bool {
         !self.any_elsewhere() && self.current_here()
     }

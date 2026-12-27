@@ -179,7 +179,7 @@ fn decode_nested(cur: &mut Cursor<'_>, depth: usize) -> Result<Predicate, Malfor
         4 | 8 => {
             let column = cur.u32()?;
             let pattern = cur.text()?;
-            let negated = cur.u8()? != 0;
+            let negated = cur.flag("negation's flag")?;
             match tag {
                 4 => Predicate::Like {
                     column,
@@ -195,7 +195,7 @@ fn decode_nested(cur: &mut Cursor<'_>, depth: usize) -> Result<Predicate, Malfor
         }
         5 => {
             let column = cur.u32()?;
-            let negated = cur.u8()? != 0;
+            let negated = cur.flag("negation's flag")?;
             let values = cur.list(decode_literal)?;
             Predicate::In {
                 column,
@@ -205,7 +205,7 @@ fn decode_nested(cur: &mut Cursor<'_>, depth: usize) -> Result<Predicate, Malfor
         }
         6 => {
             let column = cur.u32()?;
-            let negated = cur.u8()? != 0;
+            let negated = cur.flag("negation's flag")?;
             Predicate::IsNull { column, negated }
         }
         7 => {
@@ -259,10 +259,7 @@ pub fn encode_agg(agg: &AggExpr, out: &mut Vec<u8>) {
 
 pub fn decode_agg(cur: &mut Cursor<'_>) -> Result<AggExpr, Malformed> {
     let kind = decode_agg_kind(cur)?;
-    let column = match cur.u8()? {
-        0 => None,
-        _ => Some(cur.u32()?),
-    };
+    let column = cur.option("option's flag", Cursor::u32)?;
     let offset = cur.u8()? as i8;
     Ok(AggExpr {
         kind,
@@ -292,8 +289,8 @@ pub fn decode_sort_key(cur: &mut Cursor<'_>) -> Result<SortKey, Malformed> {
         2 => SortTarget::Aggregate(cur.u32()?),
         tag => return unknown("sort key", tag),
     };
-    let descending = cur.u8()? != 0;
-    let nulls_first = cur.u8()? != 0;
+    let descending = cur.flag("sort order's flag")?;
+    let nulls_first = cur.flag("sort order's flag")?;
     Ok(SortKey {
         target,
         order: KeyOrder {
@@ -379,7 +376,7 @@ fn decode_frame(cur: &mut Cursor<'_>) -> Result<Frame, Malformed> {
         2 => Ok(Frame::Peers),
         4 => {
             let mut bound = || -> Result<_, Malformed> {
-                let bounded = cur.u8()? != 0;
+                let bounded = cur.flag("frame bound's flag")?;
                 Ok(Some(cur.i64()?).filter(|_| bounded))
             };
             Ok(Frame::Rows {
@@ -405,7 +402,7 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
         },
         4 => {
             let kind = decode_agg_kind(cur)?;
-            let present = cur.u8()? != 0;
+            let present = cur.flag("window's flag")?;
             let column = cur.u32()?;
             WindowFunction::Aggregate {
                 kind,
@@ -417,7 +414,7 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
             column: cur.u32()?,
             by: cur.i64()?,
             default: {
-                let present = cur.u8()? != 0;
+                let present = cur.flag("window's flag")?;
                 Some(cur.u32()?).filter(|_| present)
             },
         },
@@ -440,7 +437,7 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
         partition: cur.list(Cursor::u32)?,
         order: cur.list(decode_sort_key)?,
         at_most: {
-            let limited = cur.u8()? != 0;
+            let limited = cur.flag("window's flag")?;
             Some(cur.u64()?).filter(|_| limited)
         },
     })

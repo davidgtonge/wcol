@@ -47,3 +47,38 @@ fn a_regex_and_a_like_round_trip_as_themselves() {
         assert!(cur.exhausted());
     }
 }
+
+/// A flag's byte is 0 or 1, whatever follows it: nothing, a value only where it is set, or a
+/// value either way. Any other byte is a damaged program, not a flag that is set.
+#[test]
+fn a_flag_of_another_byte_is_refused() {
+    fn refuses<T: std::fmt::Debug>(
+        what: &'static str,
+        wire: Vec<u8>,
+        at: usize,
+        read: fn(&mut Cursor<'_>) -> Result<T, Malformed>,
+    ) {
+        let mut damaged = wire.clone();
+        assert_eq!(std::mem::replace(&mut damaged[at], 2), 1);
+        assert!(read(&mut Cursor::new(&wire)).is_ok());
+        let error = read(&mut Cursor::new(&damaged)).unwrap_err();
+        assert_eq!(error, Malformed::UnknownTag { what, tag: 2 });
+    }
+    let mut key = Vec::new();
+    let target = SortTarget::Column(4);
+    let order = KeyOrder::DESCENDING;
+    encode_sort_key(&SortKey { target, order }, &mut key);
+    refuses("sort order's flag", key, 5, decode_sort_key);
+    let mut sum = Vec::new();
+    let agg = AggExpr {
+        kind: AggKind::Sum,
+        column: Some(4),
+        offset: 0,
+    };
+    encode_agg(&agg, &mut sum);
+    refuses("option's flag", sum, 1, decode_agg);
+    let mut frame = Vec::new();
+    let (start, end) = (Some(-1), None);
+    encode_frame(Frame::Rows { start, end }, &mut frame);
+    refuses("frame bound's flag", frame, 1, decode_frame);
+}

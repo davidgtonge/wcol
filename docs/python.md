@@ -67,6 +67,14 @@ with wcol.connect(tables) as db:
 
 Its queries run one at a time, from any thread.
 
+## Read files in S3
+
+```python
+wcol.query({"hits": "s3://my-bucket/hits.parquet"}, sql, s3=True)
+```
+
+It finds your credentials [as the `wcol` command does](command.md#files-in-s3-and-at-urls). It is off unless you ask for it: if others choose the names of the files, they would read with your credentials. S3 charges for each request, and a query makes at least one for each file.
+
 ## Set the memory and threads
 
 ```python

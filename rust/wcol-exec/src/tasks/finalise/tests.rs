@@ -41,8 +41,6 @@ fn program() -> FinaliseProgram {
         }),
         tail: TailProgram {
             steps: vec![
-                CoordinatorStep::Keep(7),
-                CoordinatorStep::IntegerSums(vec![1, 4]),
                 CoordinatorStep::Sort(vec![SortKey {
                     target: SortTarget::Aggregate(1),
                     order: KeyOrder::DESCENDING,
@@ -52,11 +50,6 @@ fn program() -> FinaliseProgram {
                     fetch: Some(10),
                 },
                 CoordinatorStep::Project(vec![0, 2]),
-                CoordinatorStep::RowsById {
-                    row_id: 3,
-                    ids: vec![-1, 7, 1 << 40],
-                    beside: vec![1, 2, 3],
-                },
             ],
             sink: FinaliseSink::Parquet {
                 format: ExportFormat::plain(4096),
@@ -113,6 +106,7 @@ fn groups() -> Groups {
                 right: Operand::Float(1.5f64.to_bits()),
             }),
         ],
+        keep: Some(0),
     }
 }
 
@@ -168,47 +162,50 @@ fn computing(value: GroupValue) -> FinaliseProgram {
     }
 }
 
-/// The wire has a place for groups in every finaliser; one of rows that fills any of it is
-/// refused, for the task would drop what it says.
 #[test]
-fn a_row_finaliser_round_trips_and_has_no_groups() {
-    let rows = FinaliseProgram {
-        producer_count: 1,
-        input: FinaliseInput::Rows,
-        ..program()
-    };
-    let decoded = decode_finalise_program(&encode_finalise_program(&rows)).unwrap();
-    assert_eq!(format!("{decoded:?}"), format!("{rows:?}"));
-    let Groups {
-        catalog,
-        group_by,
-        aggregates,
-        ..
-    } = groups();
-    let none = Groups::default;
-    let fields = [
-        Groups { catalog, ..none() },
-        Groups { group_by, ..none() },
-        Groups {
-            aggregates,
-            ..none()
-        },
-        Groups {
-            computed: vec![GroupValue::Constant(1)],
-            ..none()
+fn a_row_finaliser_round_trips() {
+    let inputs = [
+        RowsInput::Sent { sums: vec![1, 4] },
+        RowsInput::ReadBack {
+            row_id: 3,
+            ids: vec![-1, 7, 1 << 40],
+            beside: vec![1, 2, 3],
         },
     ];
-    for groups in fields {
-        // A stream's bytes, its input's tag after the header and the count of its producers.
-        let mut bytes = encode_finalise_program(&FinaliseProgram {
-            input: FinaliseInput::Stream(groups),
-            ..rows.clone()
+    for input in inputs {
+        let rows = FinaliseProgram {
+            producer_count: 0,
+            input: FinaliseInput::Rows(input),
+            ..program()
+        };
+        let bytes = encode_finalise_program(&rows);
+        assert_eq!(decode_finalise_program(&bytes).unwrap(), rows);
+        assert_refuses_damage("finaliser program", &bytes, |bytes| {
+            Ok(decode_finalise_program(bytes)?)
         });
-        assert!(decode_finalise_program(&bytes).is_ok());
-        let tag = plan_header(OP_FINALISE).len() + 4;
-        assert_eq!(std::mem::replace(&mut bytes[tag], ROWS), STREAM);
-        let err = decode_finalise_program(&bytes).unwrap_err();
-        assert!(err.to_string().contains("no groups"), "{err}");
+    }
+}
+
+/// A finaliser keeps groups by a value it computes: one past those it does is refused, not
+/// read as another column.
+#[test]
+fn a_finaliser_keeps_groups_by_a_value_it_computes() {
+    let keeping = |keep| {
+        let groups = Groups {
+            keep: Some(keep),
+            ..groups()
+        };
+        decode_finalise_program(&encode_finalise_program(&FinaliseProgram {
+            producer_count: 1,
+            input: FinaliseInput::Stream(groups),
+            ..program()
+        }))
+    };
+    let computed = groups().computed.len() as u32;
+    assert!(keeping(computed - 1).is_ok());
+    for past in [computed, u32::MAX] {
+        let err = keeping(past).unwrap_err();
+        assert!(err.to_string().contains("no value it computes"), "{err}");
     }
 }
 

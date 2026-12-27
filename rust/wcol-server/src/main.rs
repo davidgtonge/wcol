@@ -62,6 +62,7 @@ use wcol::query::{self, is_elsewhere};
 use wcol_athena::Athena;
 use wcol_cache::Blocks;
 use wcol_data::error::WcolError;
+use wcol_data::stop::Until;
 use wcol_host::alloc_track;
 use wcol_host::file_at::temp_file_in;
 use wcol_host::usable_memory::{budget_of, usable_memory};
@@ -137,6 +138,8 @@ struct Args {
     dialect: Dialect,
     run: Run,
     limits: Limits,
+    /// How long a query may work, `None` for as long as it takes.
+    time: Option<Duration>,
     cache: Cache,
 }
 
@@ -167,6 +170,24 @@ enum Of {
     Athena(String),
 }
 
+/// The bytes that are divided among queries.
+#[derive(Clone, Copy)]
+enum Memory {
+    /// As whoever runs them says: all of it is for their graphs.
+    Given(u64),
+    /// The machine's: what else the process and the system need comes out of it.
+    Machine(u64),
+}
+
+/// A query's own part of the memory.
+#[derive(Debug, PartialEq, Eq)]
+struct Part {
+    /// Bytes each of its graphs runs within.
+    graph: u64,
+    /// The most bytes of its answer.
+    answer: u64,
+}
+
 impl Run {
     /// Its queries that run at once.
     fn at_once(&self) -> usize {
@@ -174,6 +195,42 @@ impl Run {
             Self::One { .. } => 1,
             Self::Serve { at_once, .. } => *at_once,
         }
+    }
+
+    /// The most bytes of a lake's metadata and footers that are kept from one query to the next.
+    fn kept(&self) -> u64 {
+        match self {
+            Self::One { tables, .. }
+            | Self::Serve {
+                of: Of::Tables(tables),
+                ..
+            } if !any_iceberg(tables) => 0,
+            Self::One { .. } | Self::Serve { .. } => KEPT_BYTES + FOOTER_BYTES,
+        }
+    }
+
+    /// The part of `memory` that each of its queries has.
+    fn part(&self, memory: Memory) -> Part {
+        let (Memory::Given(all) | Memory::Machine(all)) = memory;
+        // One from an argument has no other beside it, and its caller chose its rows.
+        let (answer, answers) = match self {
+            Self::One { .. } => (u64::MAX, 0),
+            Self::Serve { of, .. } => {
+                let answer = ANSWER_BYTES.min(all / ANSWER_PART);
+                // Athena's clients may ask for theirs again, for which there is as much room.
+                let rooms = match of {
+                    Of::Tables(_) => 1,
+                    Of::Athena(_) => 2,
+                };
+                (answer, rooms * LARGEST * answer)
+            }
+        };
+        let share = self.at_once() as u64;
+        let graph = match memory {
+            Memory::Given(all) => all / share,
+            Memory::Machine(all) => budget_of(all.saturating_sub(self.kept() + answers), share),
+        };
+        Part { graph, answer }
     }
 }
 
@@ -215,7 +272,7 @@ fn run() -> Result<(), String> {
                 text: &sql,
                 dialect: args.dialect,
             };
-            one(&engine, &tables, sql, args.limits)
+            one(&engine, &tables, sql, args.limits, args.time)
         }
         Run::Serve {
             of,
@@ -228,6 +285,7 @@ fn run() -> Result<(), String> {
                 dialect: args.dialect,
                 at_once,
                 limits: args.limits,
+                time: args.time,
                 heavy,
                 wait: WAIT,
                 hold: HOLD,
@@ -260,16 +318,22 @@ fn run() -> Result<(), String> {
 /// An error unless the server at `address` answers queries.
 fn health(address: &str) -> Result<(), String> {
     let url = format!("http://{address}/health");
-    match Services::new(HEALTH_LIMIT, 0).ask("GET", &url, &[], "") {
+    match Services::new(HEALTH_LIMIT, 0).ask("GET", &url, &[], "", &Until::Never) {
         Ok((200, _)) => Ok(()),
         Err(why) => Err(why.to_string()),
         Ok((status, _)) => Err(format!("it answered {status}")),
     }
 }
 
-fn one(engine: &Engine, tables: &[Table], sql: Sql<'_>, limits: Limits) -> Result<(), String> {
+fn one(
+    engine: &Engine,
+    tables: &[Table],
+    sql: Sql<'_>,
+    limits: Limits,
+    time: Option<Duration>,
+) -> Result<(), String> {
     let stop = Stop::default();
-    let answered = Watch::new(&stop, limits.time, &|| false).over(|until| {
+    let answered = Watch::new(&stop, time, &|| false).over(|until| {
         let started = Instant::now();
         let tables = (tables.iter())
             .map(|table| engine.locate(table, None, until))
@@ -300,6 +364,10 @@ fn one(engine: &Engine, tables: &[Table], sql: Sql<'_>, limits: Limits) -> Resul
         match blocks.unwritten {
             0 => {}
             blocks => eprintln!("{blocks} blocks were not cached: the disk did not take them"),
+        }
+        match blocks.unread {
+            0 => {}
+            blocks => eprintln!("{blocks} blocks were fetched again: the disk did not give them"),
         }
     }
     Ok(())
@@ -352,7 +420,7 @@ fn parse_args(given: &[String]) -> Result<Args, String> {
             "--at-once" => at_once = Some(positive(args.next(), "--at-once")?),
             "--heavy" => heavy = Some(number(args.next(), "--heavy")?),
             "--threads" => threads = Some(positive(args.next(), "--threads")?),
-            "--memory" => memory = Some(number::<u64>(args.next(), "--memory")?),
+            "--memory" => memory = Some(number(args.next(), "--memory")?),
             "--time-limit" => {
                 time = Some(Duration::from_secs(number(args.next(), "--time-limit")?));
             }
@@ -386,52 +454,30 @@ fn parse_args(given: &[String]) -> Result<Args, String> {
             }
         }
     };
-    let share = run.at_once() as u64;
-    let kept = match &run {
-        Run::One { tables, .. }
-        | Run::Serve {
-            of: Of::Tables(tables),
-            ..
-        } if !any_iceberg(tables) => 0,
-        // A lake's metadata and footers.
-        Run::One { .. } | Run::Serve { .. } => KEPT_BYTES + FOOTER_BYTES,
-    };
-    let all = match memory {
-        Some(memory) => memory,
-        None => usable_memory().ok_or("cannot read the machine's memory: give --memory")?,
-    };
-    // One from an argument has no other beside it, and its caller chose its rows.
-    let (answer, answers) = match &run {
-        Run::One { .. } => (u64::MAX, 0),
-        Run::Serve { of, .. } => {
-            let answer = ANSWER_BYTES.min(all / ANSWER_PART);
-            // Athena's clients may ask for theirs again, for which there is as much room.
-            let rooms = match of {
-                Of::Tables(_) => 1,
-                Of::Athena(_) => 2,
-            };
-            (answer, rooms * LARGEST * answer)
+    let memory = match memory {
+        Some(given) => Memory::Given(given),
+        None => {
+            let machine =
+                usable_memory().ok_or("cannot read the machine's memory: give --memory")?;
+            Memory::Machine(machine)
         }
     };
-    let memory = match memory {
-        Some(memory) => memory / share,
-        None => budget_of(all.saturating_sub(kept + answers), share),
-    };
+    let part = run.part(memory);
     let workers = threads.unwrap_or_else(|| available_parallelism().map_or(1, |cores| cores.get()));
     let limits = Limits {
         workers,
-        memory,
+        memory: part.graph,
         row_cap,
-        answer,
+        answer: part.answer,
         // Half the cache among them, so that what is fetched is there still when its scan comes
         // to it.
-        ahead: cache.bytes / 2 / share,
-        time,
+        ahead: cache.bytes / 2 / run.at_once() as u64,
     };
     Ok(Args {
         dialect: dialect.unwrap_or(usual),
         run,
         limits,
+        time,
         cache,
     })
 }
@@ -539,4 +585,57 @@ fn in_front_of(database: String) -> Result<(Lake, Athena), String> {
     let (s3, athena, glue) = connect().map_err(|why| why.to_string())?;
     let lake = Lake::new(Catalog::Glue(glue), S3::new(s3, STORE_REQUESTS));
     Ok((lake, athena))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+
+    fn serving(of: Of) -> Run {
+        Run::Serve {
+            of,
+            listen: LISTEN.into(),
+            callers: Callers::of(Vec::new()).unwrap(),
+            at_once: 4,
+            heavy: HEAVY,
+        }
+    }
+
+    fn part(run: &Run, memory: Memory) -> (u64, u64) {
+        let Part { graph, answer } = run.part(memory);
+        (graph, answer)
+    }
+
+    #[test]
+    fn queries_share_what_the_machine_has_beside_what_is_kept_and_sent() {
+        let one = Run::One {
+            sql: "SELECT 1".into(),
+            tables: Vec::new(),
+        };
+        let files = serving(Of::Tables(Vec::new()));
+        let orders = parse_table("orders=sales.orders").unwrap();
+        let lake = serving(Of::Tables(vec![orders]));
+        let athena = serving(Of::Athena("sales".into()));
+
+        // What is given is the queries', and is divided and no more.
+        assert_eq!(part(&one, Memory::Given(GIB)), (GIB, u64::MAX));
+        for run in [&files, &lake, &athena] {
+            assert_eq!(part(run, Memory::Given(GIB)), (256 * MIB, 32 * MIB));
+        }
+
+        let machine = Memory::Machine(16 * GIB);
+        assert_eq!(part(&one, machine), (15 * GIB, u64::MAX));
+        // Four answers of 64 MiB, as many again for Athena's clients, and what a lake has kept.
+        let beside = |bytes: u64| (budget_of(16 * GIB - bytes, 4), 64 * MIB);
+        let kept = KEPT_BYTES + FOOTER_BYTES;
+        assert_eq!(part(&files, machine), beside(256 * MIB));
+        assert_eq!(part(&lake, machine), beside(256 * MIB + kept));
+        assert_eq!(part(&athena, machine), beside(512 * MIB + kept));
+
+        // Less than is kept leaves none.
+        assert_eq!(part(&athena, Memory::Machine(MIB)).0, 0);
+    }
 }

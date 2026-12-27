@@ -17,8 +17,6 @@ pub struct ChunkMeta {
     pub offset: u64,
     pub length: u64,
     pub rows: u64,
-    /// The data span already contains the dictionary page.
-    pub dictionary_in_span: bool,
     /// Parquet compression codec of the column chunk (a decoder input).
     pub codec: i32,
     /// Its pages' bytes once decompressed ([`wcol_parquet::footer_plan::Chunk::uncompressed`]).
@@ -474,7 +472,6 @@ impl ParquetMetadataCatalog {
                             offset: chunk.pages.start,
                             length: chunk.pages.len,
                             rows: footer.row_groups[chunk.row_group as usize],
-                            dictionary_in_span: chunk.pages.dictionary.is_some(),
                             codec: chunk.pages.codec,
                             uncompressed: chunk.pages.uncompressed,
                             encodings: chunk.pages.encodings,

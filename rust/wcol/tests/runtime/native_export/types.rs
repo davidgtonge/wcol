@@ -91,9 +91,9 @@ fn a_computed_column_is_exported_as_it_prints() {
             let many = folder.join("many");
             for (target, path) in [
                 (Target::File(file.clone()), &file),
-                (Target::Folder(many.clone()), &many),
+                (Target::folder(many.clone()), &many),
             ] {
-                export(&source, sql, target, &Options::default(), executor, BUDGET)
+                export(&source, sql, target, None, executor, BUDGET)
                     .unwrap_or_else(|err| panic!("{sql}: {err}"));
                 for written in files(path) {
                     let leaves = &footer(&File::open(written).unwrap()).unwrap().leaves;
@@ -130,11 +130,10 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
     let folder = Folder::new("late");
     let source = hits_subset_path();
     let (file, whole) = (folder.join("late.parquet"), folder.join("whole.parquet"));
-    let options = Options::default();
     let planned = |sql: &str| {
         let target = Target::File(file.clone());
         let opened = File::open(&source).unwrap();
-        plan(&export_request(&source, &opened, sql, &target, &options, BUDGET).unwrap()).unwrap()
+        plan(&export_request(&source, &opened, sql, &target, None, BUDGET).unwrap()).unwrap()
     };
     // The late read's pick is a step that prints row ids; one pass has no step.
     let JobPlan::Parquet(Stage::Step, ParquetGraph { columns, .. }) = planned(&late) else {
@@ -152,7 +151,7 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
         &source,
         &late,
         Target::File(file.clone()),
-        &options,
+        None,
         executor,
         BUDGET,
     )
@@ -161,7 +160,7 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
         &source,
         &one_pass,
         Target::File(whole.clone()),
-        &options,
+        None,
         executor,
         BUDGET,
     )
@@ -221,15 +220,7 @@ fn a_column_a_file_cannot_type_is_refused() {
         };
         let sql = format!("SELECT {select} FROM t{grouped}");
         let target = Target::File(folder.join("x.parquet"));
-        let err = export(
-            &source,
-            &sql,
-            target,
-            &Options::default(),
-            threads(),
-            BUDGET,
-        )
-        .unwrap_err();
+        let err = export(&source, &sql, target, None, threads(), BUDGET).unwrap_err();
         assert_eq!(
             (err.class(), err.to_string().as_str()),
             (
@@ -274,7 +265,7 @@ fn a_date_past_what_a_file_holds_is_refused() {
     for executor in [Executor::Single(Order::Tiers), threads()] {
         let target = Target::File(folder.join("x.parquet"));
         let sql = "SELECT CAST(ts AS DATE) AS x FROM t";
-        let err = export(&source, sql, target, &Options::default(), executor, BUDGET).unwrap_err();
+        let err = export(&source, sql, target, None, executor, BUDGET).unwrap_err();
         assert_eq!(err.class(), ErrorClass::Refused, "{err}");
         let past = "value 13343998895 does not fit INT32";
         assert!(err.to_string().ends_with(past), "{err}");
@@ -295,7 +286,7 @@ fn export_tables(
         .map(|(name, _)| NativeTable::one(name))
         .collect();
     let hints = PlannerHints::native(Some(BUDGET));
-    let job = parquet_job(&named, sql, &target, &Options::default(), hints);
+    let job = parquet_job(&named, sql, &target, None, hints);
     let read = (tables.iter().zip(&files)).map(|((_, path), file)| table_file(path, file));
     let request = PlanRequest {
         max_nodes: 3,
@@ -372,10 +363,7 @@ fn a_window_sum_is_typed_over_whatever_its_scans_read() {
         fs::write(&t, rows).unwrap();
         fs::write(&u, right).unwrap();
         let (parquet, empty) = (folder.join("t.parquet"), folder.join("e.parquet"));
-        let groups = Options {
-            target_row_group_rows: NonZeroU32::new(8),
-            ..Options::default()
-        };
+        let groups = NonZeroU32::new(8);
         for (path, sql) in [
             (&parquet, "SELECT * FROM t"),
             (&empty, "SELECT * FROM t WHERE a < 0"),
@@ -385,7 +373,7 @@ fn a_window_sum_is_typed_over_whatever_its_scans_read() {
                 &t,
                 sql,
                 Target::File(path.clone()),
-                &groups,
+                groups,
                 threads(),
                 BUDGET,
             )

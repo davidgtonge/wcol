@@ -294,3 +294,12 @@ fn a_full_queue_is_a_bug() {
     let why = "an edge queue is full, which its places rule out".to_string();
     assert_eq!(said(fourth.clone().err().unwrap()), (ErrorClass::Bug, why));
 }
+
+/// A task's ends are found by their ports whatever order they were made in, and a port with no
+/// edge, a sink's, finds none.
+#[test]
+fn an_end_is_found_by_its_port_whatever_order_the_ends_came_in() {
+    let mut outs = Outs::new([5, 0, 3].map(|port| edge(0, port, 1, 0).0).into());
+    let found = [0, 1, 3, 5].map(|port| outs.of_port(port).map(|out| out.port));
+    assert_eq!(found, [Some(0), None, Some(3), Some(5)]);
+}

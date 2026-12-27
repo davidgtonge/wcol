@@ -12,13 +12,18 @@ use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use server::{serve, Pace, Reply, Request};
 use temp::TempPath;
-use wcol::query::{Table, Tables};
+use wcol::query::{Limits, Query, Table, Tables};
+use wcol::remote::Stores;
+use wcol::Threads;
 use wcol_data::error::ErrorClass;
+use wcol_data::stop::Until;
 
 /// Made up, and in no message.
 const SECRET: &str = "HUSH/secret";
@@ -303,6 +308,15 @@ fn what_is_not_read_from_elsewhere_is_refused() {
     );
 }
 
+fn table(file: &str) -> Table {
+    Table {
+        name: "hits".into(),
+        files: vec![file.into()],
+        types: Vec::new(),
+        uncut: false,
+    }
+}
+
 /// A program may be given names by those it answers, whom it does not let use its credentials or
 /// reach its network.
 #[test]
@@ -311,16 +325,52 @@ fn the_library_reads_only_this_machine() {
         "s3://lake/a.parquet",
         "HTTPS://lake.test/a.parquet?Signature=HUSH",
     ] {
-        let table = Table {
-            name: "hits".into(),
-            files: vec![name.into()],
-            types: Vec::new(),
-            uncut: false,
-        };
-        let why = Tables::open(vec![table]).map(drop).unwrap_err();
+        let why = Tables::open(vec![table(name)]).map(drop).unwrap_err();
         assert_eq!(why.class(), ErrorClass::Refused);
         assert!(!why.as_str().contains("HUSH"), "{why}");
     }
+}
+
+#[test]
+fn a_program_that_asks_for_s3_gets_no_url() {
+    let url = table("https://lake.test/a.parquet?Signature=HUSH");
+    let opened = Stores::of_s3().open(vec![url], &Until::Never);
+    let why = opened.map(drop).unwrap_err();
+    assert_eq!(why.class(), ErrorClass::Refused);
+    assert!(why.as_str().contains("copy it"), "{why}");
+    assert!(!why.as_str().contains("HUSH"), "{why}");
+}
+
+/// A server that takes a request and says nothing is waited for 15 s, and asked four times.
+#[test]
+fn a_query_that_is_stopped_waits_for_no_server() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (asked, path, stopping) = (AtomicU32::new(0), hits(), Arc::clone(&stop));
+    let server = at(serve("127.0.0.1:0", move |request| {
+        if asked.fetch_add(1, Ordering::SeqCst) > 0 {
+            stopping.store(true, Ordering::SeqCst);
+            thread::sleep(Duration::from_secs(20));
+        }
+        part(&path, request, "\"1\"")
+    }));
+    let file = table(&format!("{server}/hits.parquet"));
+    let tables = Stores::default().open(vec![file], &Until::from(Arc::clone(&stop)));
+    let query = Query {
+        tables: Arc::new(tables.unwrap()),
+        sql: "SELECT MAX(URL) FROM hits".into(),
+        limits: Limits {
+            scans: 1,
+            memory: 256 << 20,
+        },
+    };
+    let began = Instant::now();
+    let ran = query.rows(Threads::new(1), &stop, |_| Ok(|_| Ok(())));
+    assert_eq!(ran.unwrap_err().class(), ErrorClass::Retryable);
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
 }
 
 /// Settings that are wrong stop a query of S3, and one of a file here never sees them.

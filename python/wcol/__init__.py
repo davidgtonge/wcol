@@ -1,4 +1,4 @@
-"""SQL over Parquet and CSV files on disk, inside Python.
+"""SQL over Parquet and CSV files on disk, and Parquet files in S3, inside Python.
 
     import pyarrow, wcol
 
@@ -42,7 +42,12 @@ Tables = Mapping[str, Union[Path, Sequence[Path], Table]]
 
 
 def query(
-    tables: Tables, sql: str, *, threads: int | None = None, memory: int | None = None
+    tables: Tables,
+    sql: str,
+    *,
+    threads: int | None = None,
+    memory: int | None = None,
+    s3: bool = False,
 ) -> Answer:
     """Ask `sql` of `tables`, each a file, a list of files or a `Table`, by its name in the SQL.
 
@@ -51,21 +56,24 @@ def query(
     `threads` run the query: by default one for each core. `memory` is how many bytes it may use:
     past it, a query writes to temporary files, or is refused if it cannot. By default that is a
     quarter of what the process may use. Each query has its own.
+
+    With `s3`, a file may also be Parquet in S3, as `"s3://bucket/key"`, read with the credentials
+    that this process has. Whoever names the files then chooses what is read with them.
     """
-    return Answer(_connection(tables, threads, memory, parts=4), sql)
+    return Answer(_connection(tables, threads, memory, s3, parts=4), sql)
 
 
 def connect(
-    tables: Tables, *, threads: int | None = None, memory: int | None = None
+    tables: Tables, *, threads: int | None = None, memory: int | None = None, s3: bool = False
 ) -> Connection:
     """Keep `tables` open for many queries, which run one at a time, from any thread.
 
     The first query opens the files.
 
-    `threads` and `memory` are as for `query`, but as only one query runs, `memory` is the limit for
+    `threads`, `memory` and `s3` are as for `query`, but as only one query runs, `memory` is the limit for
     all of them together, and by default half of what the process may use.
     """
-    return Connection(_connection(tables, threads, memory, parts=2))
+    return Connection(_connection(tables, threads, memory, s3, parts=2))
 
 
 class Connection:
@@ -160,7 +168,7 @@ class Answer:
 
 
 def _connection(
-    tables: Tables, threads: int | None, memory: int | None, parts: int
+    tables: Tables, threads: int | None, memory: int | None, s3: bool, parts: int
 ) -> _native.Connection:
     if not tables:
         raise ValueError("A query reads at least one table.")
@@ -168,7 +176,7 @@ def _connection(
         if value is not None and not (isinstance(value, int) and value > 0):
             raise ValueError(f"{name} must be a whole number above 0.")
     named = [(name, *_files(table)) for name, table in tables.items()]
-    return _native.Connection(named, threads, memory, parts)
+    return _native.Connection(named, threads, memory, parts, s3)
 
 
 def _files(given: Path | Sequence[Path] | Table) -> tuple[list[str], Mapping[str, str]]:

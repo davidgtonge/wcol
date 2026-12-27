@@ -6,6 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -25,10 +26,14 @@ pub struct Athena {
     pub answers: Mutex<BTreeMap<String, Says>>,
     /// The queries started, whose numbers name them.
     pub started: Mutex<Vec<String>>,
+    /// The operations asked of it.
+    pub asked: Mutex<Vec<String>>,
     /// Which query each token started.
     tokens: Mutex<BTreeMap<String, usize>>,
     /// Requests yet to be told to come back.
     pub busy: Mutex<u32>,
+    /// How long it takes to say that a query is started.
+    pub slow: Mutex<Duration>,
     /// Queries started whose client is not told so.
     pub lost: Mutex<u32>,
     /// Times yet to say of any query that it runs.
@@ -112,6 +117,7 @@ fn connection(athena: &Athena, mut to: TcpStream) -> io::Result<()> {
             )?;
             continue;
         }
+        athena.asked.lock().unwrap().push(action.to_owned());
         let (status, answer) = match took(&athena.busy) {
             true => (
                 400,
@@ -119,8 +125,12 @@ fn connection(athena: &Athena, mut to: TcpStream) -> io::Result<()> {
             ),
             false => answer(athena, action, &serde_json::from_slice(&body).unwrap()),
         };
-        if action == "StartQueryExecution" && status == 200 && took(&athena.lost) {
-            return Ok(());
+        if action == "StartQueryExecution" && status == 200 {
+            if took(&athena.lost) {
+                return Ok(());
+            }
+            let slow = *athena.slow.lock().unwrap();
+            thread::sleep(slow);
         }
         let answer = answer.to_string();
         let length = answer.len();
@@ -184,16 +194,18 @@ fn answer(athena: &Athena, action: &str, request: &Value) -> (u16, Value) {
         json!({ "__type": "InvalidRequestException", "Message": why })
     };
     if action == "BatchGetQueryExecution" {
-        return (
-            200,
-            json!({
-                "QueryExecutions": [],
-                "UnprocessedQueryExecutionIds": (request["QueryExecutionIds"].as_array().unwrap())
-                    .iter()
-                    .map(|id| json!({ "QueryExecutionId": id }))
-                    .collect::<Vec<_>>(),
-            }),
-        );
+        drop(started);
+        let ids = request["QueryExecutionIds"].as_array().unwrap();
+        let (mut known, mut unknown) = (Vec::new(), Vec::new());
+        for id in ids {
+            let id = json!({ "QueryExecutionId": id });
+            match answer(athena, "GetQueryExecution", &id) {
+                (200, mut said) => known.push(said["QueryExecution"].take()),
+                _ => unknown.push(id),
+            }
+        }
+        let said = json!({ "QueryExecutions": known, "UnprocessedQueryExecutionIds": unknown });
+        return (200, said);
     }
     let id = &request["QueryExecutionId"];
     let Some(id) = id
@@ -223,6 +235,9 @@ fn answer(athena: &Athena, action: &str, request: &Value) -> (u16, Value) {
                 "Status": status,
                 "Statistics": { "DataScannedInBytes": 1000 },
             } })
+        }
+        ("GetQueryRuntimeStatistics", _) => {
+            json!({ "QueryRuntimeStatistics": { "Rows": { "OutputRows": 1 } } })
         }
         ("GetQueryResults", Some(Says::Rows(columns, rows))) => {
             let header = columns

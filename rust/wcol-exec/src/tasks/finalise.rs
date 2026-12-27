@@ -20,7 +20,8 @@ pub(crate) use task::{FinaliseAction, FinaliseTask, Input, Rows};
 pub use values::ValuesError;
 
 use crate::program::codec::{
-    decode_count_bound, decode_schema_inputs, encode_count_bound, encode_schema_inputs,
+    decode_count_bound, decode_schema_inputs, encode_count_bound, encode_schema_inputs, push_u32,
+    push_u64,
 };
 use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
@@ -54,9 +55,32 @@ pub enum FinaliseInput {
     /// One reducer's output, every group once and final: each frame's rows go to the tail as
     /// it lands, with no table. A shard export.
     Stream(Groups),
-    /// Each producer's row frames, with no groups: a row query's scans, a late read's, or one
-    /// range's of a range sort. Each slot's rows go to the tail as they land.
-    Rows,
+    /// Each producer's row frames, with no groups. Each slot's rows go to the tail as they land.
+    Rows(RowsInput),
+}
+
+/// What the rows of a row finaliser's frames are.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowsInput {
+    /// Its rows as they come: a row query's scans', a window task's, or one range's of a range
+    /// sort. `sums` are the columns that are integer sums a task before made: `i64`, or exact
+    /// decimal text in a batch where one outgrew `i64`. A sort orders them as integers; any
+    /// other text is a table's, and orders as bytes whatever it spells.
+    Sent { sums: Vec<u32> },
+    /// A late read's column groups. Its rows are those `ids` names, in that order, put back
+    /// together by their `row_id` column before any step (`GatheredRows::by_id`). `beside` is
+    /// one more column group, which the planner holds already: row frames of those rows, with
+    /// their row ids, or none.
+    ReadBack {
+        row_id: u32,
+        ids: Vec<i64>,
+        beside: Vec<u8>,
+    },
+}
+
+impl RowsInput {
+    /// Rows as they come, no column an integer sum.
+    pub const PLAIN: Self = Self::Sent { sums: Vec::new() };
 }
 
 /// The partials a table merges, sized to `spill_target` as a reducer's is, spilling to the runs
@@ -78,7 +102,13 @@ pub struct Groups {
     pub aggregates: Vec<AggExpr>,
     /// Values computed for each group from its final values, numbered after the aggregates.
     pub computed: Vec<GroupValue>,
+    /// Which of `computed` is the truth that keeps a group, as HAVING does: the final values
+    /// drop the rest as they land, before any step.
+    pub keep: Option<u32>,
 }
+
+/// The version of a finaliser's program, its input's and its tail's bytes.
+const FINALISE_WIRE_VERSION: u8 = 12;
 
 const ADD_MULTIPLE: u8 = 0;
 const KEY_PLUS: u8 = 1;
@@ -201,9 +231,11 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<GroupValue, Malformed> {
 const MERGE: u8 = 0;
 const STREAM: u8 = 1;
 const ROWS: u8 = 2;
+const READ_BACK: u8 = 3;
 
 pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
     let mut out = plan_header(OP_FINALISE);
+    out.push(FINALISE_WIRE_VERSION);
     out.extend_from_slice(&program.producer_count.to_le_bytes());
     encode_input(&mut out, &program.input);
     let tail = encode_tail(&program.tail);
@@ -222,6 +254,7 @@ fn read_program(op: u8, cur: &mut Cursor<'_>) -> Result<FinaliseProgram, Malform
     if op != OP_FINALISE {
         return Err(Malformed::Invalid("not a finaliser program"));
     }
+    cur.version(FINALISE_WIRE_VERSION)?;
     let producer_count = cur.u32()?;
     let input = match cur.u8()? {
         MERGE if producer_count == 0 => return Err(Malformed::Invalid("no producers")),
@@ -237,8 +270,14 @@ fn read_program(op: u8, cur: &mut Cursor<'_>) -> Result<FinaliseProgram, Malform
                 "a streaming finaliser reads one producer",
             ))
         }
-        ROWS if decode_groups(cur)? == Groups::default() => FinaliseInput::Rows,
-        ROWS => return Err(Malformed::Invalid("a row finaliser has no groups")),
+        ROWS => FinaliseInput::Rows(RowsInput::Sent {
+            sums: cur.list(Cursor::u32)?,
+        }),
+        READ_BACK => FinaliseInput::Rows(RowsInput::ReadBack {
+            row_id: cur.u32()?,
+            ids: cur.list(Cursor::i64)?,
+            beside: cur.list(Cursor::u8)?,
+        }),
         tag => return unknown("finaliser input", tag),
     };
     let tail = decode_tail(cur.bytes()?)?;
@@ -250,7 +289,6 @@ fn read_program(op: u8, cur: &mut Cursor<'_>) -> Result<FinaliseProgram, Malform
     })
 }
 
-/// `input`, then its groups, which rows have none of.
 fn encode_input(out: &mut Vec<u8>, input: &FinaliseInput) {
     match input {
         FinaliseInput::Merge(merge) => {
@@ -264,9 +302,26 @@ fn encode_input(out: &mut Vec<u8>, input: &FinaliseInput) {
             out.push(STREAM);
             encode_groups(out, groups);
         }
-        FinaliseInput::Rows => {
+        FinaliseInput::Rows(RowsInput::Sent { sums }) => {
             out.push(ROWS);
-            encode_groups(out, &Groups::default());
+            push_u32(out, sums.len() as u32);
+            for column in sums {
+                push_u32(out, *column);
+            }
+        }
+        FinaliseInput::Rows(RowsInput::ReadBack {
+            row_id,
+            ids,
+            beside,
+        }) => {
+            out.push(READ_BACK);
+            push_u32(out, *row_id);
+            push_u32(out, ids.len() as u32);
+            for id in ids {
+                push_u64(out, *id as u64);
+            }
+            push_u32(out, beside.len() as u32);
+            out.extend_from_slice(beside);
         }
     }
 }
@@ -276,6 +331,13 @@ fn encode_groups(out: &mut Vec<u8>, groups: &Groups) {
     out.extend_from_slice(&(groups.computed.len() as u32).to_le_bytes());
     for computed in &groups.computed {
         encode_value(*computed, out);
+    }
+    match groups.keep {
+        Some(at) => {
+            out.push(1);
+            push_u32(out, at);
+        }
+        None => out.push(0),
     }
 }
 
@@ -289,11 +351,18 @@ fn decode_groups(cur: &mut Cursor<'_>) -> Result<Groups, Malformed> {
             "a computed value reads no aggregate or key",
         ));
     }
+    let keep = cur.option("option's flag", Cursor::u32)?;
+    if keep.is_some_and(|at| at as usize >= computed.len()) {
+        return Err(Malformed::Invalid(
+            "a finaliser keeps groups by no value it computes",
+        ));
+    }
     Ok(Groups {
         catalog,
         group_by,
         aggregates,
         computed,
+        keep,
     })
 }
 

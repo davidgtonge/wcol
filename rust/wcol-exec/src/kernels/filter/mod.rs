@@ -1,11 +1,11 @@
 //! `WHERE` predicates as packed row masks over [`WcolBatch`] columns: predicates evaluated once
 //! per dictionary entry, so the filter knows nothing about the source format.
 
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_data::mask::{clear_tail, is_zero, words_for};
 use wcol_data::WcolBatch;
-use wcol_predicate::{ColumnMeta, Conjunction, Predicate, Tested, FILTER_BYTES};
+use wcol_predicate::{Conjunction, Predicate, Tested, FILTER_BYTES};
 
 use crate::kernels::compute::{Regex, REGEX_BYTES};
 
@@ -84,7 +84,7 @@ impl BatchFilter {
                 _ => {}
             }
         }
-        let columns: Vec<ColumnMeta> = catalog.iter().map(ColumnMeta::of).collect();
+        let columns: Vec<PhysicalType> = catalog.iter().map(|c| c.physical).collect();
         let tests = (predicates.iter())
             .filter(|p| !matches!(p, Predicate::Or(_) | Predicate::Regex { .. }));
         Ok(

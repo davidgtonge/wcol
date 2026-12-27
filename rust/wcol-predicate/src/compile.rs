@@ -2,18 +2,18 @@
 
 use crate::batch::{CompiledPredicate, Filter};
 use crate::float;
-use crate::integer::{self, IntPred};
-use crate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
+use crate::integer;
+use crate::spec::{CmpOp, Literal, Predicate};
 use crate::text::{compile_like, compile_text_compare, compile_text_in, TextPred};
-use wcol_data::catalog::{ColumnKind, PhysicalType};
+use wcol_data::catalog::PhysicalType::{self, *};
 
-/// Compile plan filters. `None` means a filter shape these kernels do not run: a column past
+/// Compile plan filters, each on the column of `columns` it names. `None` means a filter shape these kernels do not run: a column past
 /// `columns`; a text compared with a number, ordered against a text, or in a list with a
 /// number; a LIKE of a number; an OR or a regular expression, which their callers run. Every
 /// caller takes `None` as that one answer and evaluates the filter another way, or refuses it.
 pub fn compile<'a>(
     predicates: impl IntoIterator<Item = &'a Predicate>,
-    columns: &[ColumnMeta],
+    columns: &[PhysicalType],
 ) -> Option<Vec<Filter>> {
     let predicates = predicates.into_iter();
     // Exact, as a floor counts them.
@@ -68,30 +68,30 @@ fn predicate_rank(filter: &Filter) -> u8 {
     }
 }
 
-fn compile_one(predicate: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
-    let meta = |column: u32| columns.get(column as usize).copied();
+fn compile_one(predicate: &Predicate, columns: &[PhysicalType]) -> Option<Filter> {
+    let physical = |column: u32| columns.get(column as usize).copied();
     let (column, pred) = match predicate {
         Predicate::Compare { column, op, value } => {
-            (column, compile_compare(meta(*column)?, *op, value)?)
+            (column, compile_compare(physical(*column)?, *op, value)?)
         }
         Predicate::In {
             column,
             values,
             negated,
-        } => (column, compile_in(meta(*column)?, values, *negated)?),
+        } => (column, compile_in(physical(*column)?, values, *negated)?),
         Predicate::Like {
             column,
             pattern,
             negated,
-        } => match meta(*column)?.kind {
-            ColumnKind::Text => {
-                let like = compile_like(pattern, *negated);
-                (column, CompiledPredicate::Text(like))
+        } => {
+            if !physical(*column)?.is_bytes() {
+                return None;
             }
-            ColumnKind::Number => return None,
-        },
+            let like = compile_like(pattern, *negated);
+            (column, CompiledPredicate::Text(like))
+        }
         Predicate::IsNull { column, negated } => {
-            meta(*column)?;
+            physical(*column)?;
             let pred = match negated {
                 true => CompiledPredicate::NotNull,
                 false => CompiledPredicate::Null,
@@ -108,40 +108,42 @@ fn compile_one(predicate: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> 
     })
 }
 
-fn compile_compare(meta: ColumnMeta, op: CmpOp, value: &Literal) -> Option<CompiledPredicate> {
-    Some(if meta.kind == ColumnKind::Text {
-        // No kernel compares text with a number, which DuckDB casts; the planner refuses it.
-        let Literal::Text(text) = value else {
-            return None;
-        };
-        CompiledPredicate::Text(compile_text_compare(op, text)?)
-    } else if meta.is_float() {
-        CompiledPredicate::Float(float::compile_compare(op, value))
-    } else {
-        of_integers(meta, integer::compile_compare(op, value)?)
+fn compile_compare(
+    physical: PhysicalType,
+    op: CmpOp,
+    value: &Literal,
+) -> Option<CompiledPredicate> {
+    Some(match physical {
+        ByteArray | FixedLenByteArray => {
+            // No kernel compares text with a number, which DuckDB casts; the planner refuses it.
+            let Literal::Text(text) = value else {
+                return None;
+            };
+            CompiledPredicate::Text(compile_text_compare(op, text)?)
+        }
+        Float | Double => CompiledPredicate::Float(float::compile_compare(op, value)),
+        Int32 => CompiledPredicate::Int(integer::compile_compare(op, value)?.narrow_i32()),
+        Boolean | Int64 | Int96 => CompiledPredicate::Int(integer::compile_compare(op, value)?),
     })
 }
 
-fn compile_in(meta: ColumnMeta, values: &[Literal], negated: bool) -> Option<CompiledPredicate> {
-    Some(if meta.kind == ColumnKind::Text {
-        let texts = values.iter().map(|value| match value {
-            Literal::Text(text) => Some(text.as_str()),
-            Literal::Int(_) | Literal::Float(_) => None,
-        });
-        let texts: Vec<&str> = texts.collect::<Option<_>>()?;
-        CompiledPredicate::Text(compile_text_in(&texts, negated))
-    } else if meta.is_float() {
-        CompiledPredicate::Float(float::compile_in(values, negated))
-    } else {
-        of_integers(meta, integer::compile_in(values, negated))
-    })
-}
-
-/// `pred` of a column of integers: without what an INT32 cannot be, if they are.
-fn of_integers(meta: ColumnMeta, pred: IntPred) -> CompiledPredicate {
-    CompiledPredicate::Int(match meta.physical == PhysicalType::Int32 {
-        true => pred.narrow_i32(),
-        false => pred,
+fn compile_in(
+    physical: PhysicalType,
+    values: &[Literal],
+    negated: bool,
+) -> Option<CompiledPredicate> {
+    Some(match physical {
+        ByteArray | FixedLenByteArray => {
+            let texts = values.iter().map(|value| match value {
+                Literal::Text(text) => Some(text.as_str()),
+                Literal::Int(_) | Literal::Float(_) => None,
+            });
+            let texts: Vec<&str> = texts.collect::<Option<_>>()?;
+            CompiledPredicate::Text(compile_text_in(&texts, negated))
+        }
+        Float | Double => CompiledPredicate::Float(float::compile_in(values, negated)),
+        Int32 => CompiledPredicate::Int(integer::compile_in(values, negated).narrow_i32()),
+        Boolean | Int64 | Int96 => CompiledPredicate::Int(integer::compile_in(values, negated)),
     })
 }
 

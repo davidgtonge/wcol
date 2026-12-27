@@ -12,6 +12,7 @@ use wcol_exec::transport::spill::GrowPlan;
 
 use super::super::memory::tests::{freed, PoolKey, Standing};
 use super::super::memory::{Floor, ScanFloor, Turns};
+use super::super::pick::SplitMix;
 use super::super::run::{Idle, State};
 use super::super::spill::tests::grown;
 use super::*;
@@ -27,6 +28,12 @@ const GROWTH: GrowPlan = GrowPlan {
 
 /// What a run takes of a task that spills.
 const RUN: u64 = 6;
+
+/// Not open yet, and on the ready queue.
+const QUEUED: State = Life::Unopened {
+    task: (),
+    queued: true,
+};
 
 const BLOCKED: State = Life::Parked {
     task: (),
@@ -50,6 +57,12 @@ enum Event {
     Finished(usize),
     /// Its worker has freed the finished task.
     Freed(usize),
+    /// The executor takes the task at this place in the ready queue, and it fails to open. The run
+    /// is then over: no task is taken again, but those that run go on.
+    FailsToOpen(usize),
+    /// The running task fails in its pass, and the run with it. One task fails at most, by either
+    /// event, and only of two, to keep the states few.
+    Failed(usize),
     /// No task is ready: the decision of a worker with nothing to run, others running or not.
     Idle,
 }
@@ -87,8 +100,10 @@ struct Task {
     read_out: bool,
     /// An event came since its last pass began, and it is not queued to see it.
     unseen: bool,
-    /// It found no room to open, and no task has ended since.
+    /// It found no room to open, or failed to, and no task has ended since.
     waits_its_turn: bool,
+    /// It failed, and is kept in its slot until the run has stopped: no pass sees what comes.
+    failed: bool,
     /// What it holds of the budget past its floor.
     grown: u64,
 }
@@ -123,7 +138,6 @@ impl Clone for Table<(), (), ()> {
             refused: self.refused.clone(),
             ready: self.ready.clone(),
             queued: self.queued,
-            turned_away: self.turned_away.clone(),
             completions: self.completions.clone(),
             pending: self.pending.iter().map(flag).collect(),
             claims: self.claims.clone(),
@@ -149,11 +163,7 @@ impl Model {
         let pool = Pool::new(shape.budget, 0, floors).unwrap();
         Self {
             shape,
-            table: Table::new(
-                vec![Life::Unopened(()); shape.tasks],
-                Claims::new(&[]),
-                pool,
-            ),
+            table: Table::new(vec![QUEUED; shape.tasks], Claims::new(&[]), pool),
             tasks: vec![Task::default(); shape.tasks],
             over: None,
             trace: Vec::new(),
@@ -201,11 +211,25 @@ impl Model {
         matches!(self.life(at), Life::Ending | Life::Ended(()))
     }
 
+    /// Whether a task has failed, and with it the run: a worker asks before it takes a task.
+    fn has_failed(&self) -> bool {
+        self.tasks.iter().any(|task| task.failed)
+    }
+
     fn enabled(&self, event: Event) -> bool {
         let done = |at: usize| self.runs(at) && self.tasks[at].growth == Growth::None;
+        let takes = |index: usize| index < self.table.ready.len() && !self.has_failed();
+        let may_fail = self.shape.tasks == 2 && !self.has_failed();
         self.over.is_none()
             && match event {
-                Event::Start(index) => index < self.table.ready.len(),
+                Event::Start(index) => takes(index),
+                Event::FailsToOpen(index) => {
+                    may_fail && takes(index) && {
+                        let at = self.table.ready[index];
+                        self.life(at) == QUEUED && self.table.pool.clone().open(at).is_some()
+                    }
+                }
+                Event::Failed(at) => self.runs(at) && may_fail,
                 Event::Wake(_) => true,
                 Event::Grow(at) | Event::Finished(at) => done(at),
                 Event::Grown(at) => self.runs(at) && self.tasks[at].growth == Growth::Granted,
@@ -219,7 +243,7 @@ impl Model {
                 Event::Land(at) => self.tasks[at].read_out,
                 Event::Blocked(at) => self.runs(at) && self.tasks[at].growth != Growth::Granted,
                 Event::Freed(at) => self.life(at) == Life::Ending,
-                Event::Idle => self.table.ready.is_empty(),
+                Event::Idle => self.table.ready.is_empty() && !self.has_failed(),
             }
     }
 
@@ -304,6 +328,17 @@ impl Model {
                 self.tasks[at].grown = 0;
                 (self.tasks.iter_mut()).for_each(|asked| asked.waits_its_turn = false);
             }
+            Event::FailsToOpen(index) => {
+                let at = table.ready[index];
+                let started = table.start(index).unwrap().expect("there is room");
+                table.failed(at, started.task).unwrap();
+                self.tasks[at].failed = true;
+                self.tasks[at].waits_its_turn = true;
+            }
+            Event::Failed(at) => {
+                table.failed(at, Taken::Open(())).unwrap();
+                self.tasks[at].failed = true;
+            }
             Event::Idle => {
                 let io = self.tasks.iter().filter(|asked| asked.read_out).count();
                 let idle = table.idle(io, 0);
@@ -327,7 +362,7 @@ impl Model {
             }
         }
         // An executor tells a worker of each task queued, by this count.
-        let taken = usize::from(matches!(event, Event::Start(_)));
+        let taken = usize::from(matches!(event, Event::Start(_) | Event::FailsToOpen(_)));
         let table = &self.table;
         assert_eq!(
             table.ready.len() + taken - ready,
@@ -355,14 +390,13 @@ impl Model {
         for (at, asked) in self.tasks.iter().enumerate() {
             let life = self.life(at);
             let place = self.place(at);
-            assert!(place.legal(), "{at} is at {place:?}: {trace:?}");
+            let legal = place.legal() || (asked.failed && place.left_by_a_failure());
+            assert!(legal, "{at} is at {place:?}: {trace:?}");
             let ready = table.ready.iter().filter(|&&ready| ready == at).count();
             assert!(ready <= 1, "{at} is queued twice: {trace:?}");
-            let turned_away = life == Life::Unopened(()) && ready == 0;
+            let turned_away = matches!(life, Life::Unopened { queued: false, .. });
             assert_eq!(turned_away, asked.waits_its_turn, "{at}'s turn: {trace:?}");
-            let listed = table.turned_away.iter().filter(|&&away| away == at);
-            assert_eq!(listed.count(), usize::from(turned_away), "{at}: {trace:?}");
-            let lost = life == BLOCKED && asked.unseen;
+            let lost = life == BLOCKED && asked.unseen && !asked.failed;
             assert!(!lost, "{at} lost a wake: {trace:?}");
 
             let come = &table.completions[at];
@@ -378,11 +412,12 @@ impl Model {
             held += asked.grown + come.iter().filter(granted).count() as u64 * GROWTH.bytes();
             held += match life {
                 // One that takes turns holds nothing yet.
-                Life::Unopened(()) if self.shape.turns == Turns::Allowed => 0,
+                Life::Unopened { .. } if self.shape.turns == Turns::Allowed && !asked.failed => 0,
                 Life::Ended(()) => OUTPUTS,
-                Life::Unopened(()) | Life::Parked { .. } | Life::Running { .. } | Life::Ending => {
-                    FLOOR
-                }
+                Life::Unopened { .. }
+                | Life::Parked { .. }
+                | Life::Running { .. }
+                | Life::Ending => FLOOR,
             };
         }
         let budget = self.shape.budget;
@@ -409,6 +444,8 @@ impl Model {
             Event::Blocked,
             Event::Finished,
             Event::Freed,
+            Event::FailsToOpen,
+            Event::Failed,
         ];
         (of_a_task.into_iter())
             .flat_map(|event| (0..self.tasks.len()).map(event))
@@ -446,14 +483,19 @@ impl Place {
             pending,
         } = self;
         let there = match life {
-            // One not ready waits its turn to open, and none has asked for anything.
-            Life::Unopened(()) => !come,
+            // None has asked for anything.
+            Life::Unopened { queued, .. } => ready == queued && !come,
             Life::Parked { queued, .. } => ready == queued && (queued || !come),
             // What comes as it runs wakes it.
             Life::Running { woken } => !ready && (woken || !come),
             Life::Ending | Life::Ended(()) => !ready && !come,
         };
         there && pending == come
+    }
+
+    /// Whether a task that failed may be there besides: blocked, with what came for it as it ran.
+    fn left_by_a_failure(self) -> bool {
+        self.life == BLOCKED && !self.ready && self.come && self.pending
     }
 
     fn all() -> impl Iterator<Item = Place> {
@@ -470,10 +512,12 @@ impl Place {
 }
 
 /// Every state of a task's slot.
-fn lives() -> [State; 7] {
+fn lives() -> [State; 8] {
+    let unopened = |queued| Life::Unopened { task: (), queued };
     let parked = |queued| Life::Parked { task: (), queued };
     [
-        Life::Unopened(()),
+        unopened(true),
+        unopened(false),
         parked(true),
         parked(false),
         Life::Running { woken: false },
@@ -484,8 +528,8 @@ fn lives() -> [State; 7] {
 }
 
 /// Check every state the model reaches, and that from each the run can still end, unless it
-/// has stalled, every task blocked with nothing out. Gives where each task was to `places`,
-/// and what the pool held for it to `standings`.
+/// has failed, or stalled, every task blocked with nothing out. Gives where each task was to
+/// `places`, and what the pool held for it to `standings`.
 fn explore(shape: Shape, places: &mut HashSet<Place>, standings: &mut HashSet<Standing>) {
     let first = Model::new(shape);
     let mut seen = HashMap::from([(first.key(), 0)]);
@@ -497,7 +541,8 @@ fn explore(shape: Shape, places: &mut HashSet<Place>, standings: &mut HashSet<St
     let mut from = 0;
     while let Some(model) = next.pop_front() {
         model.check();
-        places.extend((0..shape.tasks).map(|at| model.place(at)));
+        let went_on = (0..shape.tasks).filter(|&at| !model.tasks[at].failed);
+        places.extend(went_on.map(|at| model.place(at)));
         standings.extend((0..shape.tasks).map(|at| model.table.pool.standing(at)));
         if model.over == Some(Idle::Done) {
             ends.push(from);
@@ -521,9 +566,9 @@ fn explore(shape: Shape, places: &mut HashSet<Place>, standings: &mut HashSet<St
             ends.extend(&before[state]);
         }
     }
-    let states = seen.into_iter().map(|(key, state)| (key.over, state));
-    for (over, state) in states {
-        let ends = can_end[state] || over == Some(Idle::Stalled);
+    for (key, state) in seen {
+        let failed = key.tasks.iter().any(|task| task.failed);
+        let ends = can_end[state] || failed || key.over == Some(Idle::Stalled);
         assert!(ends, "never ends: {:?}", ways[state]);
     }
 }
@@ -553,12 +598,63 @@ fn no_sequence_of_events_breaks_the_table_of_two_tasks_or_three() {
         explore(shape, &mut places, &mut standings);
     }
     let legal: HashSet<Place> = Place::all().filter(|place| place.legal()).collect();
-    assert_eq!((Place::all().count(), legal.len()), (56, 10));
+    assert_eq!((Place::all().count(), legal.len()), (64, 10));
     assert_eq!(
         places, legal,
         "a task was where it may not be, or never where it may"
     );
     assert_eq!(standings, Standing::legal(), "as much, of the pool");
+}
+
+/// A large scan that small ones leave too little room for is passed over each time one of them
+/// ends, however the ready tasks are picked, and still opens: every end tries it again, no scan
+/// comes back once it has ended, and alone it always fits.
+#[test]
+fn each_scan_that_waits_its_turn_opens_in_the_end() {
+    const SMALL: usize = 6;
+    let scan = |bytes| Floor {
+        bytes,
+        scan: Some(ScanFloor {
+            asks: 0,
+            turns: Turns::Allowed,
+        }),
+        ..Floor::default()
+    };
+    // Two small ones fit at once, and the large one beside none.
+    let floors: Vec<Floor> = std::iter::once(scan(90))
+        .chain((0..SMALL).map(|_| scan(40)))
+        .collect();
+    let mut passed_over = HashSet::new();
+    for seed in 0..200 {
+        let pool = Pool::new(100, 0, floors.clone()).unwrap();
+        let mut table: Table<(), (), ()> =
+            Table::new(vec![QUEUED; floors.len()], Claims::new(&[]), pool);
+        let mut pick = SplitMix(seed);
+        let (mut running, mut opened, mut turned_away) = (VecDeque::new(), Vec::new(), 0);
+        while table.unfinished() > 0 {
+            // Every worker is busy, or none has a task it can open: the oldest ends.
+            if running.len() == 2 || table.ready().is_empty() {
+                let at = running.pop_front().expect("one runs while any waits");
+                table.passed(at, (), true).unwrap();
+                table.ended(at, freed(), drop).unwrap();
+                continue;
+            }
+            let index = pick.below(table.ready().len() as u64) as usize;
+            let at = table.ready()[index];
+            match table.start(index).unwrap() {
+                Some(_) => {
+                    running.push_back(at);
+                    opened.push(at);
+                }
+                None => turned_away += usize::from(at == 0),
+            }
+        }
+        opened.sort_unstable();
+        assert!(opened.into_iter().eq(0..floors.len()), "seed {seed}");
+        passed_over.insert(turned_away);
+    }
+    // Before the first end, and after every other's but the last.
+    assert_eq!(passed_over.iter().max(), Some(&SMALL), "{passed_over:?}");
 }
 
 /// A completion that lands waits for a task that will apply it, and wakes it, so that none is

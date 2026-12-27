@@ -58,6 +58,7 @@ The table is now a Parquet file under `data/dbt/tables/analytics/days/`.
 | Setting | Meaning |
 |---|---|
 | `path` | The folder that holds your files, and that tables are kept in. It must be there. If it is relative, it is so to the project's folder, the one with `dbt_project.yml` |
+| `sources_in_s3` | `true` lets [a source be in S3](#sources-in-s3). It is off unless set |
 | `schema` | The folder of a model's table, unless the model sets another |
 | `threads` | How many models dbt works on at once |
 | `prefix` | The folder in `path` where the adapter keeps its tables, `dbt` unless set |
@@ -84,7 +85,19 @@ sources:
             wcol: { keys: [raw/hits-1.parquet, raw/hits-2.parquet], types: { EventDate: DATE } }
 ```
 
-A `key` is a file's path in the profile's `path`, or an absolute one. It is not a URL: copy files from S3 or the web to this machine first. `keys` are Parquet files with the same columns, each named: `*` does not work. `types` names integer columns that hold days (`DATE`) or seconds (`TIMESTAMP_S`) since 1970, or columns of a CSV file to read as text (`VARCHAR`).
+A `key` is a file's path in the profile's `path`, or an absolute one. It can be [in S3](#sources-in-s3) if the profile allows that, but not at a URL: copy those files to this machine first. `keys` are Parquet files with the same columns, each named: `*` does not work. `types` names integer columns that hold days (`DATE`) or seconds (`TIMESTAMP_S`) since 1970, or columns of a CSV file to read as text (`VARCHAR`).
+
+### Sources in S3
+
+With `sources_in_s3: true` in the profile, beside `path`, a key can be the name of a Parquet file in S3:
+
+```yaml
+wcol: { key: s3://my-bucket/raw/orders.parquet }
+```
+
+It needs AWS credentials where the AWS tools have them, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` or your AWS profile: [the whole list](../docs/command.md#files-in-s3-and-at-urls). None go in dbt's profile. S3 charges for requests, and each query of a source, a test's too, makes at least one for each file. A source that many models read is cheaper as a model of its own, which they then read from this machine.
+
+It is a setting because a dbt package can declare sources too, and dbt would read them with your credentials. Models and seeds stay in `path`: WCOL does not write to S3. CSV files and `*` do not work there.
 
 ## Models
 

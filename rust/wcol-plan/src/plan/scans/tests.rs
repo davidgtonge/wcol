@@ -24,7 +24,6 @@ fn sample_meta() -> ParquetMetadataCatalog {
         offset,
         length: 64,
         rows: 10,
-        dictionary_in_span: column == 1,
         codec: 1,
         uncompressed: NonZeroU64::new(64),
         encodings: None,
@@ -110,7 +109,6 @@ fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
         assert_eq!(groups.len(), 1);
         for chunk in &groups[0].chunks {
             assert_eq!((chunk.codec, chunk.length), (1, 64));
-            assert_eq!(chunk.dict_encoded, chunk.column == 1);
         }
     }
     let scans = node_scans(&plan.scans, &|_, _, _| 0).unwrap();
@@ -142,7 +140,6 @@ fn scan_of(source: u16, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Sca
         offset: 0,
         codec: 1,
         length: 10,
-        dict_encoded: false,
         uncompressed: NonZeroU64::new(10),
         encodings: None,
         page_ranges: PageRanges::Believed,
@@ -485,7 +482,6 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
         offset: 0,
         codec: 1,
         length: 64,
-        dict_encoded: false,
         uncompressed: NonZeroU64::new(64),
         encodings: None,
         page_ranges: PageRanges::Believed,
@@ -534,7 +530,6 @@ fn bounded_objects() -> Vec<ParquetObject> {
         offset: 0,
         length: 64,
         rows: 10,
-        dictionary_in_span: false,
         codec: 1,
         uncompressed: NonZeroU64::new(64),
         encodings: None,

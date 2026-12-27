@@ -9,10 +9,13 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use wcol::export::{Options, Progress, Target, Unfinished, Written};
-use wcol::package::{self, part_of_memory, Named, CLOSED, PANICKED};
-use wcol::query::{check_written_here, Query};
+use wcol::export::{Progress, Target, Unfinished, Written};
+use wcol::package::{self, part_of_memory, Files, Named, CLOSED, PANICKED};
+use wcol::query::{check_written_here, is_elsewhere, Query};
+use wcol::remote::Stores;
 use wcol::{Executor, Threads};
+use wcol_data::error::{ErrorClass, WcolError as Why};
+use wcol_data::stop::Until;
 
 use crate::answer::{Answer, Reading};
 use crate::failure::{Failure, WcolError};
@@ -34,15 +37,32 @@ pub struct Connection {
 #[pymethods]
 impl Connection {
     #[new]
-    fn new(tables: Vec<Named>, threads: Option<usize>, memory: Option<u64>, parts: u64) -> Self {
-        Self {
-            tables: package::Connection::new(tables),
+    fn new(
+        tables: Vec<Named>,
+        threads: Option<usize>,
+        memory: Option<u64>,
+        parts: u64,
+        s3: bool,
+    ) -> PyResult<Self> {
+        let mut names = tables.iter().flat_map(|(_, files, _)| files);
+        let files = match s3 {
+            true => Files::HereOrS3(Stores::of_s3()),
+            false if names.any(|name| is_elsewhere(name)) => {
+                // Without its name, as a URL's query may be a signature.
+                let why = "files are read on this machine and, if you give `s3=True`, in S3; copy \
+                           a file at a URL to either first";
+                return Err(Failure::from(Why::new(ErrorClass::Refused, why)).into());
+            }
+            false => Files::Here,
+        };
+        Ok(Self {
+            tables: package::Connection::new(tables, files),
             threads,
             memory,
             parts,
             turns: Arc::default(),
             closed: AtomicBool::new(false),
-        }
+        })
     }
 
     /// Run `sql` once it is its turn, and wait for its first batch. Most of what can fail has
@@ -64,11 +84,11 @@ impl Connection {
     fn export(&self, py: Python<'_>, sql: String, to: PathBuf) -> PyResult<(u64, u64, usize)> {
         check_written_here(&to).map_err(Failure::from)?;
         let _turn = self.turn(py)?;
-        let stop = AtomicBool::new(false);
+        let stop = Arc::new(AtomicBool::new(false));
         let exported = self.run(py, sql, &stop, |query, threads| {
             let begin = |target| Unfinished::begin(target, &Progress::default());
             let on = Executor::Threads(threads);
-            Ok(query.export(Target::named(to), &Options::default(), on, &stop, begin)?)
+            Ok(query.export(Target::named(to), None, on, &stop, begin)?)
         })?;
         let Written { rows, bytes, files } = exported.written;
         Ok((rows, bytes, files))
@@ -104,12 +124,13 @@ impl Connection {
         &self,
         py: Python<'_>,
         sql: String,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
         run: impl FnOnce(Query, Threads) -> Result<T, Failure> + Send,
     ) -> PyResult<T> {
         let query = || {
             let memory = self.memory.map_or_else(|| part_of_memory(self.parts), Ok);
-            let (query, threads) = self.tables.query(sql, self.threads, memory)?;
+            let until = Until::from(Arc::clone(stop));
+            let (query, threads) = self.tables.query(sql, self.threads, memory, &until)?;
             // Closed as this query waited its turn, it keeps no file that this one opened.
             if self.closed.load(Ordering::Relaxed) {
                 self.tables.close();

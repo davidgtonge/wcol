@@ -20,8 +20,8 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::refusal::UNSUPPORTED;
 use crate::plan::result::{
-    export_tail, finalize_steps, result_columns, row_frames, row_sink, row_steps,
-    window_root_steps, window_task_steps,
+    export_tail, finalize_steps, result_columns, row_frames, row_sink, row_steps, window_root_rows,
+    window_task_steps,
 };
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::from_trino;
@@ -39,6 +39,7 @@ use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
+use wcol_exec::tasks::finalise::RowsInput;
 use wcol_exec::tasks::reduce::aggregate_error;
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_parquet::footer_plan::Leaf;
@@ -402,7 +403,7 @@ pub(crate) fn shape_graph(
                 steps: fetched(*sink, steps),
                 sink: row_sink(*sink, catalog(&programs), windows, columns)?,
             };
-            let root = row_root_program(programs.len() as u32, tail);
+            let root = row_root_program(programs.len() as u32, RowsInput::PLAIN, tail);
             build_row_graph(programs, root, config)
         }
         // Each window task computes the windows of the partitions it holds, then a root orders,
@@ -419,13 +420,14 @@ pub(crate) fn shape_graph(
             let window = window_task_steps(windows, sort, *limit, project.as_deref());
             let project = root_project(*sink, project, columns);
             let project = project.as_deref();
-            let steps = window_root_steps(windows, catalog(&programs), sort, *limit, project)?;
+            let rows = window_root_rows(windows, catalog(&programs))?;
+            let steps = row_steps(&[], sort, *limit, project);
             let root = TailProgram {
                 steps: fetched(*sink, steps),
                 sink: row_sink(*sink, catalog(&programs), windows, columns)?,
             };
             let tasks = (partitioning.partitions, *writers);
-            build_hash_window_graph(programs, config, window, root, tasks)
+            build_hash_window_graph(programs, config, window, (rows, root), tasks)
         }
         Shape::Gather(merge) => {
             let tail = merge_tail(merge, columns, catalog(&programs))?;

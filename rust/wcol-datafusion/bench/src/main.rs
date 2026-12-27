@@ -12,6 +12,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use wcol_datafusion::accelerated;
 
 /// DataFusion's authors measure with it, and it is faster for both than the system's.
+#[cfg(feature = "mimalloc")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

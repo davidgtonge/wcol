@@ -3,10 +3,12 @@
 mod warehouse;
 
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use warehouse::{lake, name, warehouse, TOKEN};
 use wcol_data::error::ErrorClass;
-use wcol_data::stop::Until;
+use wcol_data::stop::{Switch, Until};
 use wcol_lake::{Lake, Snapshot};
 
 fn snapshot(lake: &Lake, table: &str) -> Snapshot {
@@ -40,6 +42,30 @@ fn names_the_files_a_query_may_need() {
     let read = served.asked.lock().unwrap();
     assert_eq!(read.len(), asked, "all of it was kept");
     assert!(read.iter().all(|(path, _)| !path.contains("/data/")));
+}
+
+/// However long the catalog says nothing.
+#[test]
+fn a_catalog_is_asked_no_longer_than_it_is_wanted() {
+    let served = Arc::new(warehouse());
+    let lake = lake(&served, TOKEN);
+    let silent = served.tables.lock().unwrap();
+    let switch = Switch::default();
+    let until = switch.until();
+    thread::scope(|scope| {
+        let asked = scope.spawn(|| lake.metadata_location(&name("events"), &until));
+        thread::sleep(Duration::from_millis(200));
+        switch.set();
+        let began = Instant::now();
+        while !asked.is_finished() && began.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let took = began.elapsed();
+        drop(silent);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        let why = asked.join().unwrap().unwrap_err();
+        assert_eq!(why.class(), ErrorClass::Retryable, "{why}");
+    });
 }
 
 #[test]

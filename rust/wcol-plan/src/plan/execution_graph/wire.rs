@@ -37,7 +37,7 @@ impl TaskKind {
             TaskProgram::Join(_) => Self::Join,
             TaskProgram::Finaliser(finaliser) => match finaliser.input {
                 FinaliseInput::Stream(_) => Self::ShardExport,
-                FinaliseInput::Merge(_) | FinaliseInput::Rows => Self::Finaliser,
+                FinaliseInput::Merge(_) | FinaliseInput::Rows(_) => Self::Finaliser,
             },
         }
     }

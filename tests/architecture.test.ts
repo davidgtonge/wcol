@@ -42,7 +42,7 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
 
 /** The modules of `wcol-aggregate` that compute, on buffers alone (its AGENTS.md). */
 const AGGREGATE_KERNELS = [
-  "agg", "arena", "bypass", "bytes", "columns", "fold", "frame", "heap", "key", "pack", "rank", "raw", "run", "schema", "sketch", "stream", "table", "text",
+  "agg", "arena", "bypass", "bytes", "columns", "fold", "frame", "heap", "key", "pack", "partitions", "rank", "raw", "run", "schema", "sketch", "stream", "table", "text",
 ];
 
 /**

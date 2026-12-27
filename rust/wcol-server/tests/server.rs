@@ -41,8 +41,8 @@ const SETTINGS: Settings = Settings {
         row_cap: 0,
         answer: 64 << 20,
         ahead: 32 << 20,
-        time: None,
     },
+    time: None,
     heavy: 1 << 30,
     wait: NEVER,
     hold: Duration::from_secs(2),
@@ -274,7 +274,7 @@ fn turns_a_crowd_away_and_stops_what_takes_too_long() {
         .all(|got| got.status == 503 && got.retry_after.is_some()));
 
     let mut hasty = SETTINGS;
-    hasty.limits.time = Some(Duration::from_millis(50));
+    hasty.time = Some(Duration::from_millis(50));
     let got = ask(&start(&slow(), hasty), SUM);
     assert_eq!(got.status, 400);
     assert!(
@@ -289,7 +289,7 @@ fn turns_a_crowd_away_and_stops_what_takes_too_long() {
 fn a_time_limit_holds_while_the_store_is_silent() {
     let served = Arc::new(warehouse());
     let mut settings = SETTINGS;
-    settings.limits.time = Some(Duration::from_millis(500));
+    settings.time = Some(Duration::from_millis(500));
     let address = start(&served, settings);
     let silent = served.failures.lock().unwrap();
     let asked = Instant::now();
@@ -664,7 +664,7 @@ fn athena_takes_a_crowd_and_what_takes_too_long() {
     assert_eq!(here.count(), 1);
 
     let mut hasty = SETTINGS;
-    hasty.limits.time = Some(Duration::from_millis(50));
+    hasty.time = Some(Duration::from_millis(50));
     let address = start_beside(&served(), hasty, Some(&athena));
     assert_eq!(by(ask(&address, SUM), "athena", "time limit"), wanted);
 }
@@ -1026,7 +1026,7 @@ fn a_long_query_is_stopped_or_goes_on_in_athena() {
         hold: Duration::from_millis(50),
         ..SETTINGS
     };
-    settings.limits.time = Some(Duration::from_millis(200));
+    settings.time = Some(Duration::from_millis(200));
     let address = start_beside(&served(), settings, Some(&athena));
 
     let stopped = begin(&address, SUM, "a");

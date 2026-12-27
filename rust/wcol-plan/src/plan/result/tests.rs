@@ -86,12 +86,11 @@ fn a_row_export_types_a_column_as_it_prints() {
     }
 }
 
-/// A root that orders its window tasks' rows is told which columns are integer sums, which a
-/// task sends as text where one outgrew `i64`: not a float's sum, a count, or a column's own
-/// values, and not where it orders nothing.
+/// A root of window tasks is told which columns of their rows are integer sums, which a task
+/// sends as text where one outgrew `i64`: not a float's sum, a count, or a column's own values.
 #[test]
-fn a_window_root_that_sorts_is_told_its_integer_sums() {
-    use wcol_exec::program::types::{Frame, KeyOrder};
+fn a_window_root_is_told_its_integer_sums() {
+    use wcol_exec::program::types::Frame;
     let catalog = [
         held(PhysicalType::Int64, Logical::None),
         held(PhysicalType::Double, Logical::None),
@@ -114,28 +113,13 @@ fn a_window_root_that_sorts_is_told_its_integer_sums() {
         window(9, aggregate(AggKind::Count, 0)),
         window(10, WindowFunction::RowNumber),
     ];
-    let sort = [SortKey {
-        target: SortTarget::Column(7),
-        order: KeyOrder::ASCENDING,
-    }];
-    let root = |windows: &[Window], sort: &[SortKey]| {
-        window_root_steps(windows, &catalog, sort, None, None)
-    };
-    let steps = root(&windows, &sort).unwrap();
-    assert_eq!(
-        steps,
-        [
-            CoordinatorStep::IntegerSums(vec![7]),
-            CoordinatorStep::Sort(sort.to_vec())
-        ]
-    );
-    assert_eq!(
-        root(&windows[1..], &sort).unwrap(),
-        [CoordinatorStep::Sort(sort.to_vec())]
-    );
-    assert!(root(&windows, &[]).unwrap().is_empty());
+    let rows = window_root_rows(&windows, &catalog).unwrap();
+    assert_eq!(rows, RowsInput::Sent { sums: vec![7] });
+    let none = window_root_rows(&windows[1..], &catalog).unwrap();
+    assert_eq!(none, RowsInput::PLAIN);
     // A sum of a column the catalog lacks is no float: the planner mistook its own columns.
-    let error = root(&[window(7, aggregate(AggKind::Sum, 2))], &sort).unwrap_err();
+    let lacking = [window(7, aggregate(AggKind::Sum, 2))];
+    let error = window_root_rows(&lacking, &catalog).unwrap_err();
     let said = "window column 2 is not in the catalog";
     assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, said));
 }

@@ -80,9 +80,6 @@ pub struct Limits {
     pub answer: u64,
     /// Bytes of the cache it fills at most ahead of its scans.
     pub ahead: u64,
-    /// How long it may work, `None` for as long as it takes. Whoever runs it holds it to that
-    /// ([`Watch`](wcol_request::stop::Watch)).
-    pub time: Option<Duration>,
 }
 
 /// Where a query's time went.
@@ -475,7 +472,6 @@ mod tests {
             row_cap: 0,
             answer: u64::MAX,
             ahead: 0,
-            time: None,
         };
         let engine = Engine { remote: None };
         let version = engine.locate(&table, None, &Until::Never).unwrap();

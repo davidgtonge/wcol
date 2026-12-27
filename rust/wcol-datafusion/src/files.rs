@@ -116,8 +116,15 @@ fn metadata_bytes(tables: &Tables) -> usize {
     2 * chunks.sum::<usize>()
 }
 
-/// The paths of the files that `scan` is of, as DataFusion lists them now.
-pub async fn listed(scan: &TableScan, session: &dyn Session) -> Result<Vec<PathBuf>, Left> {
+/// The files of a table, as DataFusion lists them now.
+pub struct Listed {
+    pub paths: Vec<PathBuf>,
+    /// The rows of them all, which DataFusion knows unless the session collects no statistics.
+    pub rows: Option<usize>,
+}
+
+/// The files that `scan` is of.
+pub async fn listed(scan: &TableScan, session: &dyn Session) -> Result<Listed, Left> {
     let provider = source_as_provider(&scan.source).ok();
     let table = (provider.as_deref()).and_then(|table| table.downcast_ref::<ListingTable>());
     let table = table.ok_or(Left::Table("its table is not one of files"))?;
@@ -163,7 +170,8 @@ pub async fn listed(scan: &TableScan, session: &dyn Session) -> Result<Vec<PathB
         return Err(Left::Table("its table has more than 100 files"));
     }
     paths.sort_unstable();
-    Ok(paths)
+    let rows = listed.statistics.num_rows.get_value().copied();
+    Ok(Listed { paths, rows })
 }
 
 /// Whether this build of WCOL reads `tables`' files as they are compressed, which it would else say

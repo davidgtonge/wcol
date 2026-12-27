@@ -8,6 +8,40 @@ use serde::Deserialize;
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
+/// The operations that this server knows of, which are those that name queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Start,
+    Batch,
+    /// It is about one query, by its name.
+    About(Question),
+}
+
+/// What is asked of a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Question {
+    Execution,
+    Results,
+    /// Which only Athena has, of its own.
+    Statistics,
+    Stop,
+}
+
+impl Operation {
+    /// The one that Athena calls `name`; `None` if it names no query.
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "StartQueryExecution" => Self::Start,
+            "BatchGetQueryExecution" => Self::Batch,
+            "GetQueryExecution" => Self::About(Question::Execution),
+            "GetQueryResults" => Self::About(Question::Results),
+            "GetQueryRuntimeStatistics" => Self::About(Question::Statistics),
+            "StopQueryExecution" => Self::About(Question::Stop),
+            _ => return None,
+        })
+    }
+}
+
 /// `StartQueryExecution`'s.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -51,7 +85,7 @@ pub struct Acl {
     pub s3_acl_option: String,
 }
 
-/// One that is about a query: `GetQueryExecution`'s, `GetQueryResults`'s or `StopQueryExecution`'s.
+/// A [`Question`]'s.
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct About {

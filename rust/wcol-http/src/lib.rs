@@ -89,6 +89,10 @@ pub struct Connections {
     pub left: u64,
 }
 
+/// Before a connection is asked for again when none could be accepted: where the process has no file
+/// left to open, the same one fails again at once, until another closes.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
+
 /// Serve `handler` on `listener`, each connection on its own thread, for as long as the process
 /// lives. One past the most `connections` is answered 503 and closed, with no thread. A
 /// connection that fails is logged, to standard error, and the others go on.
@@ -96,17 +100,34 @@ pub fn serve<F>(listener: &TcpListener, connections: Connections, handler: F)
 where
     F: Fn(Request<'_>) -> Reply + Send + Sync + 'static,
 {
+    serve_each(listener.incoming(), connections, handler);
+}
+
+/// [`serve`] the connections that `streams` gives, until it ends.
+fn serve_each<F>(
+    streams: impl Iterator<Item = io::Result<TcpStream>>,
+    connections: Connections,
+    handler: F,
+) where
+    F: Fn(Request<'_>) -> Reply + Send + Sync + 'static,
+{
     let most = connections.most;
     let handler = Arc::new(handler);
     let open = Arc::new(AtomicUsize::new(0));
-    for stream in listener.incoming() {
+    let mut is_failing = false;
+    for stream in streams {
         let stream = match stream {
             Ok(stream) => stream,
             Err(why) => {
-                eprintln!("accepting a connection: {why}");
+                if !is_failing {
+                    eprintln!("accepting a connection: {why}");
+                }
+                is_failing = true;
+                thread::sleep(ACCEPT_PAUSE);
                 continue;
             }
         };
+        is_failing = false;
         // Only this thread adds, so the count never passes the limit.
         if open.load(Ordering::Acquire) >= most {
             let busy = Reply::Text(503, format!("more than {most} connections"));
@@ -658,5 +679,21 @@ mod tests {
         assert!(Head::parse(head).is_err());
         let head = b"PUT /input/0 HTTP/1.1\r\nContent-Length: 10\r\n\r\n";
         assert_eq!(Head::parse(head).unwrap().length, 10);
+    }
+
+    /// As when the process has no file left to open: the same connection fails again at once.
+    #[test]
+    fn a_connection_that_is_not_accepted_is_not_asked_for_at_once_again() {
+        let began = Instant::now();
+        let failures = (0..3).map(|_| Err(io::Error::other("no file is left")));
+        let connections = Connections {
+            most: 1,
+            idle: None,
+            request: None,
+            reply: None,
+            left: 0,
+        };
+        serve_each(failures, connections, |_| Reply::Text(200, String::new()));
+        assert!(began.elapsed() >= Duration::from_millis(100));
     }
 }

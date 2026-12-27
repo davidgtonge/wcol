@@ -10,13 +10,12 @@ use std::time::{Duration, Instant};
 
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::stream_pool::{
-    PoolPorts, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
+    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use wcol_exec::tasks::scan::held::HeldTable;
-use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{GrowPlan, HostAnswer, RunOutcome};
 
-use super::edge::{In, Out, Port, Stream};
+use super::edge::{In, Outs, Port, Stream};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use super::error::task_error;
@@ -25,8 +24,8 @@ use super::measure::{Ended, Measured};
 use super::memory::{Freed, Room};
 use super::run::{Asked, BadTransition, Life};
 use super::spill::{spill_step, Grown, Spill, SpillOp, SpillStep};
-use super::wiring::TaskPorts;
-use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
+use super::wiring::{Sizes, TaskPorts};
+use super::{NativeError, Wait};
 use crate::alloc_track;
 use crate::file_at::storage_failed;
 
@@ -64,7 +63,7 @@ pub(super) fn ended<W>(slots: Vec<Slot<W>>) -> Result<Vec<Ended<W>>, NativeError
         .into_iter()
         .map(|slot| match slot {
             Slot::Ended(end) => Ok(end),
-            Slot::Unopened(_) | Slot::Parked { .. } | Slot::Running { .. } | Slot::Ending => {
+            Slot::Unopened { .. } | Slot::Parked { .. } | Slot::Running { .. } | Slot::Ending => {
                 Err(NativeError::Scheduler(slot.bad(Asked::HaveEnded)))
             }
         })
@@ -77,7 +76,7 @@ pub(super) struct Task<W> {
     pub(super) id: u32,
     pub(super) session: StreamPoolSession,
     pub(super) ports: TaskPorts,
-    pub(super) outs: Vec<Out>,
+    pub(super) outs: Outs,
     pub(super) ins: Vec<In>,
     pub(super) spill: Spill,
     /// Where a sink writes its output.
@@ -119,14 +118,13 @@ pub(super) enum Submitted {
     Done(Completion),
 }
 
-/// A task before its session opens: its program, its ports and their slots, and the ends of
-/// its edges, which exist before it does (`edge.rs`).
+/// A task before its session opens: its program, its ports, and the ends of its edges, which
+/// exist before it does (`edge.rs`).
 pub(super) struct Unopened<W> {
     pub(super) id: u32,
     pub(super) program: Vec<u8>,
     pub(super) ports: TaskPorts,
-    pub(super) slots: Slots,
-    pub(super) outs: Vec<Out>,
+    pub(super) outs: Outs,
     pub(super) ins: Vec<In>,
     pub(super) spill: Spill,
     pub(super) sink: Option<W>,
@@ -155,17 +153,17 @@ impl<W> Unopened<W> {
         let mut measured = Measured::default();
         let session = measured
             .heap(|| {
-                let ports = PoolPorts {
-                    inputs: self.ports.inputs,
-                    outputs: self.ports.outputs,
-                    slots: self.slots,
-                };
+                let Sizes {
+                    ports,
+                    budget_share,
+                    run_parts,
+                } = self.ports.sizes;
                 match &self.opening {
                     Opening::HeldScan(table) => {
                         StreamPoolSession::open_held_scan(&self.program, ports, Arc::clone(table))
                     }
                     Opening::Program => {
-                        StreamPoolSession::open_graph(&self.program, ports, BUDGET_SHARE, RUN_PARTS)
+                        StreamPoolSession::open_graph(&self.program, ports, budget_share, run_parts)
                     }
                 }
             })
@@ -178,10 +176,8 @@ impl<W> Unopened<W> {
         Ok((session, measured))
     }
 
-    /// The task, with its session open, and its edges' producer ends in port order: each port
-    /// has one ([`wiring`](super::wiring)).
-    pub(super) fn opened(mut self, (session, measured): (StreamPoolSession, Measured)) -> Task<W> {
-        self.outs.sort_unstable_by_key(|out| out.port);
+    /// The task, with its session open.
+    pub(super) fn opened(self, (session, measured): (StreamPoolSession, Measured)) -> Task<W> {
         Task {
             id: self.id,
             session,
@@ -199,7 +195,7 @@ impl<W> Slot<W> {
     /// The tier of the task in a slot an executor starts with: unopened or parked.
     pub(super) fn tier(&self) -> u32 {
         match self {
-            Slot::Unopened(unopened) => unopened.ports.tier,
+            Slot::Unopened { task, .. } => task.ports.tier,
             Slot::Parked { task, .. } => task.ports.tier,
             Slot::Running { .. } | Slot::Ending | Slot::Ended(_) => u32::MAX,
         }
@@ -212,8 +208,15 @@ pub(super) fn waiting<W: Write>(slots: &[Slot<W>]) -> Vec<(u32, Wait)> {
         .iter()
         .filter_map(|slot| match slot {
             Slot::Parked { task, .. } => Some((task.id, task.wait())),
-            // Queued until it first runs, so never what a stall waits on.
-            Slot::Unopened(_) | Slot::Running { .. } | Slot::Ending | Slot::Ended(_) => None,
+            Slot::Unopened {
+                task,
+                queued: false,
+            } => Some((task.id, Wait::Room)),
+            // Ready, running or ended, it waits on nothing.
+            Slot::Unopened { queued: true, .. }
+            | Slot::Running { .. }
+            | Slot::Ending
+            | Slot::Ended(_) => None,
         })
         .collect()
 }
@@ -267,6 +270,9 @@ impl<W: Write> Task<W> {
 
     /// Run while the task makes progress: whether it finished, every output taken and every
     /// stream's end sent ([`Self::check_done`]).
+    // On its own: inlined in the executor's loop it shares a frame of 9 KiB with every place a task
+    // is moved through, and Q13 takes 0.3% more instructions.
+    #[inline(never)]
     pub(super) fn run_until_blocked(
         &mut self,
         at: usize,
@@ -370,12 +376,10 @@ impl<W: Write> Task<W> {
         let id = self.id;
         let fail = |error: WcolError| task_error(id, error);
         while let Some(port) = self.session.changed_output() {
-            // `outs` is in port order ([`Unopened::opened`]); a sink's port 0 has none.
-            let Ok(at) = self.outs.binary_search_by_key(&port, |out| out.port) else {
+            let Some(out) = self.outs.of_port(port) else {
                 any |= self.write_sink(port)?;
                 continue;
             };
-            let out = &mut self.outs[at];
             let moved = out.moves(&mut self.session).map_err(fail)?;
             any |= moved.any;
             self.measured.output_bytes += moved.carried as u64;
@@ -485,10 +489,10 @@ impl<W: Write> Task<W> {
 
     /// An error, a bug, if the task, whose session has finished, is not: its end would free what a
     /// spill op uses, or leave a consumer waiting. A session finishes only once it has nothing out
-    /// and all it sends is in its ports, which the same round then moves. [`RUN_PARTS`] is part of
-    /// why: each write is a whole part, so it is done only when its put is. Given equal parts, a
-    /// write is done with its bytes still held for a later put: show this again before that. Reads
-    /// are the exception: some may be out, and land late ([`Self::end`]).
+    /// and all it sends is in its ports, which the same round then moves. [`Sizes::run_parts`] is
+    /// part of why: each write is a whole part, so it is done only when its put is. Given equal
+    /// parts, a write is done with its bytes still held for a later put: show this again before
+    /// that. Reads are the exception: some may be out, and land late ([`Self::end`]).
     fn check_done(&self) -> Result<(), NativeError> {
         let sunk = self.sink.is_none() || self.session.output_done(0) == 1;
         let sent = self.outs.iter().all(|out| out.stream == Stream::Ended);
@@ -501,7 +505,8 @@ impl<W: Write> Task<W> {
     }
 
     pub(super) fn wait(&self) -> Wait {
-        let filled = (0..self.ports.outputs).any(|port| self.session.output_len(port) > 0);
+        let filled =
+            (0..self.ports.sizes.ports.outputs).any(|port| self.session.output_len(port) > 0);
         if filled || self.outs.iter().any(|out| out.empty) {
             Wait::Output
         } else if self.ins.iter().any(|into| into.state != Port::Closed) {

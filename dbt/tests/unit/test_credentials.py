@@ -14,7 +14,7 @@ CLOUDFLARE = {
 
 def test_a_target_is_a_path_or_a_deployment():
     here = WcolCredentials(path="data", schema="shop")
-    assert dict(here.connection_info()) == {"path": "data", "prefix": "dbt", "schema": "shop"}
+    assert dict(here.connection_info()) == {"path": "data", "sources_in_s3": False, "prefix": "dbt", "schema": "shop"}
     there = WcolCredentials(**CLOUDFLARE, schema="shop")
     assert dict(there.connection_info())["url"] == "https://wcol.example"
     assert here.unique_field != there.unique_field
@@ -28,6 +28,7 @@ def test_a_target_is_a_path_or_a_deployment():
         ({"path": ""}, "cannot be empty"),
         ({"path": "data", "token": "t"}, "takes no token"),
         ({"path": "data", "iceberg_catalog": "main"}, "takes no iceberg_catalog"),
+        ({**CLOUDFLARE, "sources_in_s3": True}, "for a target with a path"),
         ({**CLOUDFLARE, "prefix": "/"}, "prefix cannot be empty"),
         *(({"path": "data", "prefix": prefix}, "names a folder in its path") for prefix in ("..", "a/../../b", "a\\..", "c:/x")),
     ],

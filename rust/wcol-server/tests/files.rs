@@ -27,7 +27,6 @@ const LIMITS: Limits = Limits {
     row_cap: 0,
     answer: u64::MAX,
     ahead: 32 << 20,
-    time: None,
 };
 
 /// A folder of `test`'s own, with nothing in it.
@@ -255,51 +254,136 @@ fn an_engine_of_files_here_reads_no_url() {
     assert_eq!(site.asked(), 0);
 }
 
-/// The command with room for few files, as `limit` sets it, and what it says up to its address.
+/// A server with room for few files, by the command.
 #[cfg(unix)]
-fn with_few_files(test: &str, limit: &str) -> (Running, Vec<String>) {
-    let path = folder(test).join("ids.csv");
-    std::fs::write(&path, "id\n1\n").unwrap();
-    let run = format!("{limit}; exec \"$@\"");
-    let served = Command::new("/bin/sh")
-        .args(["-c", &run, "sh", env!("CARGO_BIN_EXE_wcol-server")])
-        .args(["--source", &format!("ids={}", path.display())])
-        .args(["--listen", "127.0.0.1:0"])
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut served = Running(served.unwrap());
-    let mut said = Vec::new();
-    for line in BufReader::new(served.0.stderr.take().unwrap()).lines() {
-        said.push(line.unwrap());
-        if said[said.len() - 1].starts_with("listening on ") {
-            break;
+struct Few {
+    /// What it said before it listened.
+    warned: Vec<String>,
+    address: String,
+    /// What it says since. It ends if nobody could hear it.
+    says: std::io::Lines<BufReader<std::process::ChildStderr>>,
+    process: Running,
+}
+
+#[cfg(unix)]
+impl Few {
+    /// Of table `ids`, of file `source`, with the files that `limit` allows.
+    fn start(source: &str, limit: &str) -> Self {
+        let run = format!("{limit}; exec \"$@\"");
+        let served = Command::new("/bin/sh")
+            .args(["-c", &run, "sh", env!("CARGO_BIN_EXE_wcol-server")])
+            .args(["--source", &format!("ids={source}")])
+            .args(["--listen", "127.0.0.1:0"])
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut process = Running(served.unwrap());
+        let mut says = BufReader::new(process.0.stderr.take().unwrap()).lines();
+        let mut warned = Vec::new();
+        loop {
+            let line = says.next().expect("it ended").unwrap();
+            match line.strip_prefix("listening on ") {
+                None => warned.push(line),
+                Some(address) => {
+                    return Self {
+                        warned,
+                        address: address.into(),
+                        says,
+                        process,
+                    }
+                }
+            }
         }
     }
-    (served, said)
+
+    /// So many connections that ask nothing, once it had the time to take them.
+    fn hold(&self, connections: usize) -> Vec<std::net::TcpStream> {
+        let open = |_| std::net::TcpStream::connect(&self.address).unwrap();
+        let held = (0..connections).map(open).collect();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        held
+    }
+
+    /// The status and the text of its answer to `sql`, on a connection that `agent` keeps.
+    fn ask(&self, agent: &ureq::Agent, sql: &str) -> (u16, String) {
+        let answer = agent.post(&format!("http://{}/query", self.address));
+        let answer = answer.send(sql).unwrap();
+        let status = answer.status().as_u16();
+        (status, answer.into_body().read_to_string().unwrap())
+    }
+}
+
+#[cfg(unix)]
+fn agent() -> ureq::Agent {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .http_status_as_error(false);
+    agent.build().into()
+}
+
+/// A file of one row.
+#[cfg(unix)]
+fn ids(test: &str) -> String {
+    let path = folder(test).join("ids.csv");
+    std::fs::write(&path, "id\n7\n").unwrap();
+    path.display().to_string()
 }
 
 /// Each of its connections is one.
 #[cfg(unix)]
 #[test]
 fn the_command_makes_room_for_its_connections() {
-    let (_served, said) = with_few_files("soft", "ulimit -S -n 40");
-    let [listening] = &said[..] else {
-        panic!("{said:?}")
-    };
-    let address = listening.strip_prefix("listening on ").unwrap();
-    let open = || std::net::TcpStream::connect(address).unwrap();
-    let _held: Vec<_> = (0..100).map(|_| open()).collect();
-    let most = Some(std::time::Duration::from_secs(10));
-    let agent = ureq::Agent::config_builder().timeout_global(most).build();
-    let asked = ureq::Agent::from(agent)
-        .post(&format!("http://{address}/query"))
-        .send("SELECT id FROM ids");
-    let answer: Value = serde_json::from_reader(asked.unwrap().into_body().into_reader()).unwrap();
-    assert_eq!(answer["rows"], json!([[1]]));
+    let served = Few::start(&ids("soft"), "ulimit -S -n 40");
+    assert!(served.warned.is_empty(), "{:?}", served.warned);
+    let _held = served.hold(100);
+    let (_, answer) = served.ask(&agent(), "SELECT id FROM ids");
+    assert!(answer.contains("[[7]]"), "{answer}");
 
-    let (_served, said) = with_few_files("hard", "ulimit -n 40");
+    let served = Few::start(&ids("hard"), "ulimit -n 40");
     let few = "this process may open 40 files, and its connections may need 256:";
-    assert!(said[0].starts_with(few), "{said:?}");
+    assert!(served.warned[0].starts_with(few), "{:?}", served.warned);
+}
+
+/// A client that comes when no file is left is answered once others have gone, and the log is not
+/// filled meanwhile.
+#[cfg(unix)]
+#[test]
+fn a_client_waits_while_no_file_is_left() {
+    let served = Few::start(&ids("no-file-left"), "ulimit -n 40");
+    drop(served.hold(60));
+    let (_, answer) = served.ask(&agent(), "SELECT id FROM ids");
+    assert!(answer.contains("[[7]]"), "{answer}");
+
+    drop(served.process);
+    let said = served.says.map_while(Result::ok);
+    let refused = said.filter(|line| line.starts_with("accepting a connection"));
+    let refused = refused.count();
+    assert!((1..10).contains(&refused), "{refused} lines");
+}
+
+/// A query with no file left for a connection of its own fails as one that may be asked again.
+#[cfg(unix)]
+#[test]
+fn a_query_may_be_asked_again_when_no_file_is_left_for_its_reads() {
+    let bytes = std::fs::read(warehouse::fixtures().join(FILES[0])).unwrap();
+    // Each request needs a connection of its own.
+    let site = server::serve("127.0.0.1:0", move |request| Reply {
+        close: true,
+        ..Reply::bytes(request, &bytes, "\"v1\"")
+    });
+    let source = format!("http://{}/ids.parquet", site.unwrap());
+    let served = Few::start(&source, "ulimit -n 40");
+    // This one's connection is open before the others are.
+    let agent = agent();
+    assert_eq!(served.ask(&agent, "SELECT").0, 400);
+
+    let held = served.hold(60);
+    let (status, why) = served.ask(&agent, "SELECT * FROM ids");
+    assert_eq!(status, 503, "{why}");
+    assert!(why.contains("Too many open files"), "{why}");
+    drop(held);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let (status, answer) = served.ask(&agent, "SELECT * FROM ids");
+    assert_eq!(status, 200, "{answer}");
 }
 
 struct Running(std::process::Child);

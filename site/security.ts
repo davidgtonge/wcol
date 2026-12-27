@@ -127,7 +127,7 @@ export function security(): string {
 
 <h2>Your data</h2>
 <ul>
-<li><strong>On your machine,</strong> the <code>wcol</code> command makes no network connections unless you name a file <a href="/docs/command/#files-in-s3-and-at-urls">in S3 or at a URL</a>. Then it connects to that server, and to one that it redirects to. Your AWS secret key signs requests to S3 and is never sent. The Node.js and Python packages read only files on the machine, as a program may be given their names by other people. WCOL reads the files you name and never changes them. Some queries write temporary files, which hold your data unencrypted and are deleted when the query ends, even if it crashes.</li>
+<li><strong>On your machine,</strong> the <code>wcol</code> command makes no network connections unless you name a file <a href="/docs/command/#files-in-s3-and-at-urls">in S3 or at a URL</a>. Then it connects to that server, and to one that it redirects to. Your AWS secret key signs requests to S3 and is never sent. The Node.js package reads only files on the machine, as a program may be given their names by other people, and so does the Python package unless the program asks for files in S3. WCOL reads the files you name and never changes them. Some queries write temporary files, which hold your data unencrypted and are deleted when the query ends, even if it crashes.</li>
 <li><strong>In the browser,</strong> a file you open stays on your computer. If you enter a URL, your browser fetches the file straight from that server.</li>
 <li><strong>On Cloudflare,</strong> WCOL runs in your own account and reads from your own R2 storage.</li>
 </ul>

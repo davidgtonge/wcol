@@ -295,11 +295,13 @@ fn a_model_scan_round_trips() {
 #[test]
 fn whether_a_chunks_page_ranges_are_believed_crosses() {
     let with = |ranges| {
+        let mut groups = two_row_groups();
+        groups[1].chunks[0].page_ranges = ranges;
         let mut program = program(Vec::new(), count_by(2, 1));
-        let ScanInput::Parquet(parquet) = &mut program.source.input else {
-            unreachable!("a Parquet scan");
-        };
-        parquet.groups[1].chunks[0].page_ranges = ranges;
+        program.source.input = ScanInput::Parquet(RowGroups {
+            groups,
+            scan: SIZED,
+        });
         program
     };
     let ignored = with(PageRanges::Ignored);

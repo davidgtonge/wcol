@@ -10,7 +10,8 @@ use super::cursor::Cursor;
 use super::error::{unknown, Malformed};
 use super::stream_program::{decode_catalog, encode_catalog};
 use super::types::{
-    AggExpr, AggKind, Frame, KeyOrder, Pick, SortKey, SortTarget, Window, WindowFunction,
+    AggExpr, AggKind, Frame, KeyOrder, Pick, Rank, SortKey, SortTarget, Window, WindowAggregate,
+    WindowFunction,
 };
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
@@ -303,24 +304,23 @@ pub fn decode_sort_key(cur: &mut Cursor<'_>) -> Result<SortKey, Malformed> {
 pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
     push_u32(out, window.column);
     match window.function {
-        WindowFunction::RowNumber => out.push(1),
-        WindowFunction::Rank => out.push(2),
-        WindowFunction::DenseRank => out.push(3),
+        // Its limit is the window's last bytes.
+        WindowFunction::Rank { rank, at_most: _ } => out.push(match rank {
+            Rank::RowNumber => 1,
+            Rank::Rank => 2,
+            Rank::DenseRank => 3,
+        }),
         WindowFunction::PercentRank => out.push(7),
         WindowFunction::CumeDist => out.push(8),
         WindowFunction::Ntile { buckets } => {
             out.push(9);
             push_u64(out, buckets.get());
         }
-        WindowFunction::Aggregate {
-            kind,
-            column,
-            frame,
-        } => {
+        WindowFunction::Aggregate { of, frame } => {
             out.push(4);
-            encode_agg_kind(kind, out);
-            out.push(u8::from(column.is_some()));
-            push_u32(out, column.unwrap_or(0));
+            encode_agg_kind(of.kind(), out);
+            out.push(u8::from(of.column().is_some()));
+            push_u32(out, of.column().unwrap_or(0));
             encode_frame(frame, out);
         }
         WindowFunction::Shift {
@@ -354,8 +354,8 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
     for key in &window.order {
         encode_sort_key(key, out);
     }
-    out.push(u8::from(window.at_most.is_some()));
-    push_u64(out, window.at_most.unwrap_or(0));
+    out.push(u8::from(window.at_most().is_some()));
+    push_u64(out, window.at_most().unwrap_or(0));
 }
 
 fn encode_frame(frame: Frame, out: &mut Vec<u8>) {
@@ -390,10 +390,14 @@ fn decode_frame(cur: &mut Cursor<'_>) -> Result<Frame, Malformed> {
 
 pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
     let column = cur.u32()?;
-    let function = match cur.u8()? {
-        1 => WindowFunction::RowNumber,
-        2 => WindowFunction::Rank,
-        3 => WindowFunction::DenseRank,
+    let ranked = |rank| WindowFunction::Rank {
+        rank,
+        at_most: None,
+    };
+    let mut function = match cur.u8()? {
+        1 => ranked(Rank::RowNumber),
+        2 => ranked(Rank::Rank),
+        3 => ranked(Rank::DenseRank),
         7 => WindowFunction::PercentRank,
         8 => WindowFunction::CumeDist,
         9 => WindowFunction::Ntile {
@@ -405,8 +409,8 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
             let present = cur.flag("window's flag")?;
             let column = cur.u32()?;
             WindowFunction::Aggregate {
-                kind,
-                column: present.then_some(column),
+                of: WindowAggregate::new(kind, present.then_some(column))
+                    .ok_or(Malformed::Invalid("an aggregate no window has"))?,
                 frame: decode_frame(cur)?,
             }
         }
@@ -431,15 +435,20 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
         },
         tag => return unknown("window function", tag),
     };
+    let partition = cur.list(Cursor::u32)?;
+    let order = cur.list(decode_sort_key)?;
+    let limited = cur.flag("window's flag")?;
+    let limit = Some(cur.u64()?).filter(|_| limited);
+    match &mut function {
+        WindowFunction::Rank { at_most, .. } => *at_most = limit,
+        _ if limited => return Err(Malformed::Invalid("a limit on a window that is not a rank")),
+        _ => {}
+    }
     Ok(Window {
         column,
         function,
-        partition: cur.list(Cursor::u32)?,
-        order: cur.list(decode_sort_key)?,
-        at_most: {
-            let limited = cur.flag("window's flag")?;
-            Some(cur.u64()?).filter(|_| limited)
-        },
+        partition,
+        order,
     })
 }
 

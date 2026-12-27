@@ -29,8 +29,8 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::types::{
-    AggExpr, AggKind, Apply, GroupValue, KeyOrder, Operand, SortKey, SortTarget, ValueOp, Window,
-    WindowFunction,
+    AggExpr, AggKind, Apply, GroupValue, KeyOrder, Operand, Rank, SortKey, SortTarget, ValueOp,
+    Window, WindowAggregate, WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{
     CoordinatorStep, ExportColumn, ExportFormat, FinaliseSink, TailProgram,
@@ -1470,10 +1470,12 @@ fn a_limited_rank_asks_room_for_the_rows_it_keeps() {
     let run = |at_most| {
         let window = Window {
             column: 9,
-            function: WindowFunction::RowNumber,
+            function: WindowFunction::Rank {
+                rank: Rank::RowNumber,
+                at_most,
+            },
             partition: vec![REGION],
             order: vec![sort(USER, true)],
-            at_most,
         };
         let steps = vec![CoordinatorStep::Window(vec![window])];
         let program =
@@ -1558,7 +1560,6 @@ fn window_over(column: u32, function: WindowFunction, partition: &[u32]) -> Wind
         function,
         partition: partition.to_vec(),
         order: vec![sort(PRICE, true)],
-        at_most: None,
     }
 }
 
@@ -1568,25 +1569,20 @@ fn window_over(column: u32, function: WindowFunction, partition: &[u32]) -> Wind
 /// of any.
 #[test]
 fn a_window_refused_room_spills_its_rows_by_partition() {
-    let rank = window_over(20, WindowFunction::RowNumber, &[USER]);
-    let first = Window {
-        at_most: Some(2),
-        ..rank.clone()
-    };
+    let rank = |rank, at_most| WindowFunction::Rank { rank, at_most };
     let sum = WindowFunction::Aggregate {
-        kind: AggKind::Sum,
-        column: Some(USER),
+        of: WindowAggregate::Sum(USER),
         frame: crate::program::types::Frame::Peers,
     };
     let cases = [
-        vec![rank.clone()],
-        vec![first],
+        vec![window_over(20, rank(Rank::RowNumber, None), &[USER])],
+        vec![window_over(20, rank(Rank::RowNumber, Some(2)), &[USER])],
         // They share USER alone.
         vec![
             window_over(20, sum, &[URL, USER]),
-            window_over(21, WindowFunction::Rank, &[USER]),
+            window_over(21, rank(Rank::Rank, None), &[USER]),
         ],
-        vec![window_over(20, WindowFunction::DenseRank, &[URL])],
+        vec![window_over(20, rank(Rank::DenseRank, None), &[URL])],
     ];
     let input = (60_000, 7000);
     for windows in cases {
@@ -1604,7 +1600,7 @@ fn a_window_refused_room_spills_its_rows_by_partition() {
         // A part of its rows is more than this has room for, so most are written twice, unless
         // a rank's limit cuts them first.
         let twice = spill(192 << 10, RunParts::Any);
-        let cut = windows[0].at_most.is_some();
+        let cut = windows[0].at_most().is_some();
         assert!(cut || 2 * twice > 3 * once, "{twice} and {once} bytes");
     }
 }
@@ -1613,7 +1609,11 @@ fn a_window_refused_room_spills_its_rows_by_partition() {
 /// one whose windows share no partition does.
 #[test]
 fn a_window_whose_partition_does_not_fit_is_refused() {
-    let ranked = |partition: &[u32]| [window_over(20, WindowFunction::RowNumber, partition)];
+    let rank = WindowFunction::Rank {
+        rank: Rank::RowNumber,
+        at_most: None,
+    };
+    let ranked = |partition: &[u32]| [window_over(20, rank, partition)];
     let refused = |windows: &[Window], users, room| {
         let (ran, host) = windowed(windows, (60_000, users), RunParts::Any, room);
         let error = ran.unwrap_err();

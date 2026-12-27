@@ -58,20 +58,26 @@ def test_an_answer_of_no_rows_keeps_its_columns_and_their_types(tmp_path):
 
 
 def test_a_process_ends_while_its_threads_write(tmp_path):
-    # Its last collection of garbage takes a while, as that of a process with much loaded does.
-    program = f"""
-import gc, threading, time, wcol
+    # Its last collection of garbage takes a while, as that of a process with much loaded does. Not
+    # by `time.sleep`, which on Windows waits for an event that is closed by then.
+    program = """
+import gc, sys, threading, time, wcol
+
+source, to, sql = sys.argv[1:]
 
 def write(n):
-    wcol.query({{"t": [{str(HITS)!r}] * 8}}, {GROUPED!r}).write_parquet(f"{{{str(tmp_path)!r}}}/{{n}}/")
+    wcol.query({"t": [source] * 8}, sql).write_parquet(f"{to}/{n}/")
 
 for n in range(4):
     threading.Thread(target=write, args=(n,), daemon=True).start()
 time.sleep(0.2)
-gc.callbacks.append(lambda *_: time.sleep(0.2))
+held = threading.Lock()
+held.acquire()
+gc.callbacks.append(lambda *_, held=held: held.acquire(timeout=0.2))
 """
+    command = [sys.executable, "-c", program, HITS, tmp_path, GROUPED]
     for _ in range(4):
-        ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=60)
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=60)
         assert (ran.returncode, ran.stderr) == (0, "")
 
 

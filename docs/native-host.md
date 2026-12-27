@@ -785,8 +785,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     pages in the 6.3 GiB it held; with huge pages off the kernel took 7 s. On a good hour,
     with 4 to 6 GiB free in blocks the size of a huge page, going without them costs a little:
     on six threads nine queries took 6% longer from start to exit on three cores, and 13% on
-    six. On twelve threads the difference was within the noise of three runs. The cost is
-    mostly after the answer. A group-by without huge pages takes 0.1 to 0.5 s longer to exit,
+    six. Twelve threads, over more rounds: five group-bys that do not stall took 1.12 times
+    as long (1.09 to 1.18, the range that holds 90% of resampled rounds), and four smaller
+    queries 1.13 times (1.09 to 1.18), which is 10 to 25 ms on the three that take about
+    0.1 s. With 58 MiB free the same four took 0.43 of the time (0.30 to 0.53) for going
+    without. A group-by pays mostly after its answer: it takes 0.1 to 0.5 s longer to exit,
     the kernel freeing its memory by the small page, and the time `wcol` prints leaves that
     out.
   - **CI's runners**, fresh virtual machines with 16 GB, 12 of it file cache. Early in a
@@ -809,8 +812,12 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   its good hours to be spared the bad ones. A process that answers one query and exits pays
   the longer exit each time; one that stays up does not. And where the kernel hands out huge
   pages unasked (THP `always`), the process gives up those too, which it would have had
-  without a stall while they lasted; keeping them means telling mimalloc not to ask rather
-  than turning them off, and un-asking for the first GiB it reserved before `main`.
+  without a stall while they lasted. Keeping them was tried and not adopted
+  (`docs/diary/experiments/not-asking-for-huge-pages.md`). Telling mimalloc not to ask once
+  the arguments are read is too late: it has asked for its first GiB before `main`, all that a
+  small query uses, and on a bad hour four of them took 2.33 times as long as with huge pages
+  off. Telling it before `main` took 0.9 of the time with pages free and lost nothing on a bad
+  hour, but it rests on the order in which mimalloc starts, and nothing would show it broken.
 - **An export under a budget below 256 MiB gives freed pages back at once** (2026-12-23,
   `alloc_track::free_at_once`). It frees batches and encoded pages all the time, so mimalloc's
   second of kept pages holds 50 to 130 MB of them however small the budget. Converting 105

@@ -69,7 +69,10 @@ pub(super) fn job_tables(host: &PlanRequest) -> WcolResult<Sources> {
         let ids = object_ids(table, read.len());
         // They are of physical types alone, which typing a column leaves as it is.
         let statistics = host.statistics.get(at).cloned().flatten();
-        if (statistics.as_ref()).is_some_and(|known| known.objects.len() != read.len()) {
+        if statistics
+            .as_ref()
+            .is_some_and(|known| !are_of(known, &read))
+        {
             return Err(format!("statistics of other files than table {table} has").into());
         }
         sources.add_own(table, ids.into_iter().zip(read).collect(), statistics);
@@ -78,6 +81,12 @@ pub(super) fn job_tables(host: &PlanRequest) -> WcolResult<Sources> {
         return Err("more files or Iceberg tables than the job has".into());
     }
     Ok(sources)
+}
+
+/// Whether `known` may be the statistics of `files`: it is of as many, each of as many rows.
+fn are_of(known: &ParquetMetadataCatalog, files: &[TableFile]) -> bool {
+    let rows = known.objects.iter().map(|object| object.rows);
+    rows.eq(files.iter().map(TableFile::rows))
 }
 
 /// `files`, all of `source`'s, with each column it types read as its type.

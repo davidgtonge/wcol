@@ -26,7 +26,6 @@ pub use tables::table_statistics;
 
 #[cfg(feature = "native")]
 use crate::plan::column_types::stored_type;
-use crate::plan::distributed::estimate_output_bytes;
 use crate::plan::execution_graph::{write_json_at_root, ExecutionPlan};
 use crate::plan::fingerprint_keys::{fingerprint_query, has_row_ids, top_counts};
 use crate::plan::iceberg_append::AppendTarget;
@@ -359,7 +358,7 @@ impl Planned<'_> {
         read.iter().try_fold(0u64, |bytes, table| {
             let files = table.files();
             let bytes_per_row = 16u64.saturating_mul(files.leaves()?.len().max(1) as u64);
-            let read = estimate_output_bytes(files.rows(), 1_000_000, bytes_per_row);
+            let read = files.rows().saturating_mul(bytes_per_row);
             Ok(bytes.saturating_add(read))
         })
     }

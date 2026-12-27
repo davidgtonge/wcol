@@ -41,12 +41,26 @@ pub(crate) fn int_range(min: Option<i64>, max: Option<i64>) -> Option<(i64, i64)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParquetObject {
     pub object_id: String,
+    /// Those its table has deleted among them.
+    pub rows: u64,
     pub chunks: Vec<ChunkMeta>,
     /// [`wcol_parquet::Plan::deleted`].
     pub deleted: Vec<Arc<[u32]>>,
 }
 
 impl ParquetObject {
+    /// One of `chunks`, in a footer's order, whose table has deleted none of its rows.
+    #[cfg(test)]
+    pub(crate) fn of_chunks(object_id: impl Into<String>, chunks: Vec<ChunkMeta>) -> Self {
+        let groups = chunks.chunk_by(|a, b| a.row_group == b.row_group);
+        Self {
+            object_id: object_id.into(),
+            rows: groups.map(|group| group[0].rows).sum(),
+            chunks,
+            deleted: Vec::new(),
+        }
+    }
+
     /// The rows of `row_group` its table has deleted.
     pub fn deleted(&self, row_group: u32) -> Arc<[u32]> {
         let deleted = self.deleted.get(row_group as usize);
@@ -439,6 +453,7 @@ impl ParquetMetadataCatalog {
                 .iter()
                 .map(|(object_id, footer)| ParquetObject {
                     object_id: object_id.to_string(),
+                    rows: footer.rows,
                     chunks: footer
                         .chunks
                         .iter()

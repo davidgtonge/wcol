@@ -372,10 +372,17 @@ fn a_damaged_footer_is_named_once() {
 /// job gives its columns, and is refused where they are of other files than the job's.
 #[test]
 fn kept_statistics_plan_as_derived_ones_do() {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/features/tiny.parquet");
-    let footer = Arc::new(wcol_parquet::open_plan(&path).unwrap().1);
-    let files = vec![TableFile::Parquet(footer.clone()); 2];
+    let fixture = |name: &str| {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/features");
+        let path = std::path::Path::new(folder).join(name);
+        Arc::new(wcol_parquet::open_plan(&path).unwrap().1)
+    };
+    let footer = fixture("tiny.parquet");
+    let file = |footer: &Arc<Plan>| TableFile::Parquet(footer.clone());
+    let files = [file(&footer), file(&footer)];
+    // As many, the second not the job's.
+    let others = [file(&footer), file(&fixture("people.parquet"))];
+    assert_ne!(others[0].rows(), others[1].rows());
     for types in ["{}", r#"{"id":"DATE"}"#] {
         for sql in [
             "SELECT COUNT(*), MIN(n), MAX(n) FROM t",
@@ -402,11 +409,13 @@ fn kept_statistics_plan_as_derived_ones_do() {
                 encode_job_plan(&kept).unwrap() == encode_job_plan(&derived).unwrap(),
                 "{sql}"
             );
-            let other = plan(vec![table_statistics("t", &files[..1])]);
-            assert_eq!(
-                other.map(drop).unwrap_err().as_str(),
-                "statistics of other files than table t has"
-            );
+            for other in [&files[..1], &others] {
+                let refused = plan(vec![table_statistics("t", other)]);
+                assert_eq!(
+                    refused.map(drop).unwrap_err().as_str(),
+                    "statistics of other files than table t has"
+                );
+            }
         }
     }
 }

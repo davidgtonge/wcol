@@ -6,12 +6,15 @@
 //! again come at once. "Far behind" is measured against the other requests of the same host in the
 //! same time, and never a speed: on a slow line, or from a slow server, all are slow and none is
 //! behind.
+//!
+//! Each host has its own turns too, so that one that says nothing holds up no request of another.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::client::Usage;
+use crate::turns::Turns;
 
 /// How many times as much the others are given in the time of an answer that has fallen behind.
 /// Connections that share a line get parts of it that differ, but seldom by so much.
@@ -24,8 +27,21 @@ const RECORD: u64 = 16 << 10;
 /// so no query fails that would have finished.
 const REPEATS: u32 = 2;
 
-/// All of a client's requests so far, by host. The client has the only one.
-pub(crate) struct Traffic(Mutex<BTreeMap<String, Sums>>);
+/// All of a client's requests so far, by host. The client has the only one. It keeps each host for
+/// good: they are those of the files that whoever runs this names, or their catalog does, and of
+/// where those redirect.
+pub(crate) struct Traffic {
+    /// The most requests of a host at once.
+    at_once: usize,
+    hosts: Mutex<BTreeMap<String, Arc<Host>>>,
+}
+
+pub(crate) struct Host {
+    /// Of requests for its files, held until each has given all its bytes. One that it redirects
+    /// keeps its turn here.
+    pub turns: Turns,
+    sums: Mutex<Sums>,
+}
 
 #[derive(Clone, Copy)]
 struct Sums {
@@ -38,9 +54,8 @@ struct Sums {
 }
 
 /// A request of `host`, open until it is dropped.
-pub(crate) struct Open<'a> {
-    traffic: &'a Traffic,
-    host: String,
+pub(crate) struct Open {
+    host: Arc<Host>,
     /// The host's sums as it was sent, without it.
     before: Sums,
     /// The bytes of its answer so far.
@@ -95,44 +110,63 @@ impl Progress {
 }
 
 impl Traffic {
-    pub fn new() -> Self {
-        Self(Mutex::new(BTreeMap::new()))
+    pub fn new(at_once: usize) -> Self {
+        Self {
+            at_once,
+            hosts: Mutex::default(),
+        }
     }
 
     /// Of all hosts.
     pub fn usage(&self) -> Usage {
-        let hosts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        (hosts.values()).fold(Usage::default(), |sum, host| sum + host.asked)
+        let hosts = unpoisoned(&self.hosts);
+        (hosts.values()).fold(Usage::default(), |sum, host| {
+            sum + unpoisoned(&host.sums).asked
+        })
     }
 
-    /// Count a request of `host` that is sent now.
-    pub fn open(&self, host: String) -> Open<'_> {
-        let before = self.with(&host, |sums| {
+    pub fn of(&self, host: String) -> Arc<Host> {
+        let mut hosts = unpoisoned(&self.hosts);
+        let host = hosts.entry(host).or_insert_with(|| {
+            Arc::new(Host {
+                turns: Turns::new(self.at_once),
+                sums: Mutex::new(Sums::from(Instant::now())),
+            })
+        });
+        Arc::clone(host)
+    }
+}
+
+impl Host {
+    /// Count a request of it that is sent now.
+    pub fn open(self: Arc<Self>) -> Open {
+        let before = self.with(|sums| {
             let before = *sums;
             sums.asked.requests += 1;
             sums.open += 1;
             before
         });
         Open {
-            traffic: self,
-            host,
+            host: self,
             before,
             given: 0,
         }
     }
 
-    /// `f` of `host`'s sums up to now.
-    fn with<T>(&self, host: &str, f: impl FnOnce(&mut Sums) -> T) -> T {
-        let mut hosts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    /// `f` of its sums up to now.
+    fn with<T>(&self, f: impl FnOnce(&mut Sums) -> T) -> T {
+        let mut sums = unpoisoned(&self.sums);
+        let sums = &mut *sums;
         let now = Instant::now();
-        if !hosts.contains_key(host) {
-            hosts.insert(host.into(), Sums::from(now));
-        }
-        let sums = hosts.get_mut(host).expect("it was inserted");
         sums.waited += now.saturating_duration_since(sums.at) * sums.open;
         sums.at = now;
         f(sums)
     }
+}
+
+/// Each holder leaves what it locks whole.
+fn unpoisoned<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Sums {
@@ -146,21 +180,21 @@ impl Sums {
     }
 }
 
-impl Open<'_> {
+impl Open {
     /// Count `bytes` more of its answer.
     pub fn give(&mut self, bytes: u64) {
         self.given += bytes;
-        (self.traffic).with(&self.host, |sums| sums.asked.bytes += bytes);
+        self.host.with(|sums| sums.asked.bytes += bytes);
     }
 
     /// Count that the rest of its answer is asked for again.
     pub fn repeated(&self) {
-        (self.traffic).with(&self.host, |sums| sums.asked.repeats += 1);
+        self.host.with(|sums| sums.asked.repeats += 1);
     }
 
     /// How the others did since it was sent.
     pub fn others(&self) -> Others {
-        let (before, now) = (&self.before, self.traffic.with(&self.host, |sums| *sums));
+        let (before, now) = (&self.before, self.host.with(|sums| *sums));
         let open = now.at.saturating_duration_since(before.at);
         Others {
             // Those that were open as it was sent, and those sent after it.
@@ -171,9 +205,9 @@ impl Open<'_> {
     }
 }
 
-impl Drop for Open<'_> {
+impl Drop for Open {
     fn drop(&mut self) {
-        self.traffic.with(&self.host, |sums| sums.open -= 1);
+        self.host.with(|sums| sums.open -= 1);
     }
 }
 
@@ -269,8 +303,8 @@ mod tests {
 
     #[test]
     fn an_answer_is_told_of_the_others_of_its_host_in_its_own_time() {
-        let traffic = Traffic::new();
-        let open = |host: &str| traffic.open(host.into());
+        let traffic = Traffic::new(1);
+        let open = |host: &str| traffic.of(host.into()).open();
         let mut before = open("lake");
         before.give(1000);
         drop(before);

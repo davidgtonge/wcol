@@ -416,11 +416,7 @@ mod tests {
                 chunk(row_group, rows[1], 1, None),
             ]
         });
-        let hits = ParquetObject {
-            object_id: "hits.parquet".to_string(),
-            chunks: chunks.collect(),
-            deleted: Vec::new(),
-        };
+        let hits = ParquetObject::of_chunks("hits.parquet", chunks.collect());
         let metadata = ParquetMetadataCatalog {
             objects: vec![hits],
             leaves: (columns.iter())

@@ -17,7 +17,7 @@ pub struct Address(Url);
 pub type Web = Client<Servers>;
 
 impl Web {
-    /// Asks for at most `at_once` things at a time, and keeps as many connections open.
+    /// Asks each host for at most `at_once` things at a time, and keeps as many connections open.
     pub fn new(at_once: usize) -> Self {
         Self::with(Servers, at_once, Patience::default())
     }

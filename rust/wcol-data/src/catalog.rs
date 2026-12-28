@@ -1,6 +1,6 @@
 //! A scan's column catalog: what each column is, as filters, group keys and sinks read it.
 
-/// What a scan column is, for filters and group keys. Callers map Parquet physical types onto this.
+/// What a scan column is, for filters and group keys: [`PhysicalType::kind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnKind {
     Number,
@@ -183,6 +183,14 @@ impl PhysicalType {
         matches!(self, Self::ByteArray | Self::FixedLenByteArray)
     }
 
+    /// What a column of it is to SQL.
+    pub fn kind(self) -> ColumnKind {
+        match self.is_bytes() {
+            true => ColumnKind::Text,
+            false => ColumnKind::Number,
+        }
+    }
+
     /// Its name in the Parquet format.
     pub fn name(self) -> &'static str {
         match self {
@@ -202,7 +210,6 @@ impl PhysicalType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogColumn {
     pub name: String,
-    pub kind: ColumnKind,
     pub physical: PhysicalType,
     pub type_length: i32,
     pub logical: Logical,
@@ -215,6 +222,10 @@ pub struct CatalogColumn {
 }
 
 impl CatalogColumn {
+    pub fn kind(&self) -> ColumnKind {
+        self.physical.kind()
+    }
+
     /// Whether a row may be NULL: OPTIONAL, and not proven free of NULLs.
     pub fn may_be_null(&self) -> bool {
         self.max_def > 0 && !self.null_free

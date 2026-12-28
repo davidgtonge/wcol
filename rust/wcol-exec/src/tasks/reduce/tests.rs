@@ -13,14 +13,11 @@ use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::Cut;
 use wcol_data::error::{ErrorClass, WcolError};
 
-use crate::program::error::tests::{assert_refuses_damage, changed};
+use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version, changed};
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
-use crate::program::Cursor;
 use crate::stream_pool::{PoolPorts, StreamPoolSession, STEP_FAILED};
-use crate::tasks::reduce::program::{
-    decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
-};
+use crate::tasks::reduce::program::{decode_hash_reducer_program, HashReducerProgram, SpillTarget};
 use crate::testutil::{
     self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
     SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
@@ -87,6 +84,7 @@ fn a_damaged_reducer_program_is_refused() {
     let decode = |bytes: &[u8]| Ok(decode_hash_reducer_program(&mut plan_operator(bytes)?.1)?);
     let bytes = program(SPILLED);
     assert_refuses_damage("reducer program", &bytes, decode);
+    assert_refuses_version("reducer program", &bytes, decode);
     // The aggregates sent, where they are not its own, end the program: without them it is whole.
     let mut sending = decode(&bytes).unwrap();
     sending.emit_aggregates = Some(sending.aggregates.clone());
@@ -102,19 +100,6 @@ fn a_damaged_reducer_program_is_refused() {
             assert_eq!(read, sending);
         }
     }
-}
-
-/// A body another version laid out is refused, not read as this one's.
-#[test]
-fn a_program_of_another_version_is_refused() {
-    let bytes = program(RESIDENT);
-    let (_, mut planned) = plan_operator(&bytes).unwrap();
-    let planned = decode_hash_reducer_program(&mut planned).unwrap();
-    let mut body = Vec::new();
-    encode_hash_reducer_body(&planned, &mut body);
-    body[0] += 1;
-    let refused = decode_hash_reducer_program(&mut Cursor::new(&body)).unwrap_err();
-    assert!(refused.to_string().contains("version 2"), "{refused}");
 }
 
 /// A spill target encodes at one length, sized or not, so a program its host sizes is as long

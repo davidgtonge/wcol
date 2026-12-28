@@ -1,6 +1,6 @@
 use super::*;
 use wcol_aggregate::{canonical_key_hash, frame, pack, schema, table};
-use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_data::error::ErrorClass;
 use wcol_data::{encode_frame, FRAME_END};
 use wcol_exec::program::types::{AggExpr, AggKind};
@@ -13,7 +13,6 @@ use wcol_http::Method;
 fn region() -> CatalogColumn {
     CatalogColumn {
         name: "RegionID".into(),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int32,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,

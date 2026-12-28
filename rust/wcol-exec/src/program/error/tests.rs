@@ -1,4 +1,5 @@
 use super::*;
+use crate::program::stream_program::plan_header;
 use wcol_data::error::{ErrorClass, WcolResult};
 
 /// `bytes` damaged: cut short anywhere they are refused, and with any byte changed they are read
@@ -28,6 +29,21 @@ pub(crate) fn assert_refuses_damage<T>(
     }
 }
 
+/// `bytes`, a whole `program`, written in the next version is refused as that, whatever its
+/// layout would be: the version comes before anything it speaks for.
+pub(crate) fn assert_refuses_version<T>(
+    program: &str,
+    bytes: &[u8],
+    decode: impl Fn(&[u8]) -> WcolResult<T>,
+) {
+    let header = plan_header(bytes[5], bytes[6]);
+    assert_eq!(bytes[..header.len()], header);
+    let (written, expected) = (bytes[6] + 1, bytes[6]);
+    let refused = decode(&[&bytes[..6], &[written]].concat());
+    let why = format!("{program}: version {written}, expected {expected}");
+    assert_eq!(refused.err().unwrap().as_str(), why);
+}
+
 /// `bytes` with one byte changed, for each at `from` or past it.
 pub(crate) fn changed(bytes: &[u8], from: usize) -> impl Iterator<Item = Vec<u8>> + '_ {
     let flips = |at| [1, 0x80, 0xff].map(|flip| (at, flip));
@@ -54,7 +70,13 @@ fn an_error_names_its_program_and_what_was_wrong_with_it() {
         "join program: cut short"
     );
     assert_eq!(
-        said(ProgramKind::Finalise, Malformed::Version(3)),
-        "finaliser program: version 3 is not the one read here"
+        said(
+            ProgramKind::Finalise,
+            Malformed::Version {
+                written: 3,
+                expected: 12
+            }
+        ),
+        "finaliser program: version 3, expected 12"
     );
 }

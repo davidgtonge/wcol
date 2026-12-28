@@ -142,9 +142,9 @@ fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
 /// [`grow::growth`] reads a refusal, and spills.
 #[test]
 fn a_table_of_pairs_holds_no_more_than_their_fold_numbers() {
-    let pairs = vec![spec(schema::COUNT_DISTINCT, Agg::Count)];
+    let pairs = vec![spec(AggKind::CountDistinct, Agg::Count)];
     let pairs = Schema::new(2, 0, 0, pairs).unwrap();
-    let groups = Schema::new(2, 0, 0, vec![spec(schema::COUNT_STAR, Agg::Count)]).unwrap();
+    let groups = Schema::new(2, 0, 0, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
     for (schema, most) in [(pairs, (1 << 31) - 1), (groups, u32::MAX as usize - 1)] {
         let mut config = Config {
             inputs: 1,
@@ -176,7 +176,7 @@ fn a_table_of_pairs_holds_no_more_than_their_fold_numbers() {
 /// a cut worked out from it would drop groups past an OFFSET of 2^32.
 #[test]
 fn a_cut_past_an_offset_the_label_cannot_say_keeps_every_group_it_must() {
-    let schema = Schema::new(1, 0, 0, vec![spec(schema::COUNT_STAR, Agg::Count)]).unwrap();
+    let schema = Schema::new(1, 0, 0, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
     let dims = |skip, fetch, cut| {
         dims(&Config {
             schema: schema.clone(),

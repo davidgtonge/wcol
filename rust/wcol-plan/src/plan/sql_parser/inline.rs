@@ -34,6 +34,8 @@ pub enum Value {
         units: i128,
         scale: u8,
     },
+    /// An integer SUM past 64 bits.
+    Sum(i128),
     /// A finite double, and what DuckDB computes it as.
     Float(f64, NumberKind),
     Text(String),
@@ -57,6 +59,7 @@ impl Value {
         match self {
             Self::Int(value) => Expr::Int(*value),
             &Self::Decimal { units, scale } => Expr::Number(Number::Scaled { units, scale }),
+            &Self::Sum(units) => Expr::Number(Number::Scaled { units, scale: 0 }),
             &Self::Float(value, kind) => Expr::Number(Number::Double(value, kind)),
             Self::Text(text) => Expr::Str(Cow::Borrowed(text)),
             Self::Date(day) => Expr::cast(Expr::Str(Cow::Borrowed(day)), "date"),

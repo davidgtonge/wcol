@@ -2,6 +2,7 @@ use super::super::{plan_lowered, plan_query, Column, Numbers, OutputItem, Predic
 use super::*;
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::sql_parser::{self, inline, parse_query, Answer, NumberKind};
+use wcol_exec::program::types;
 use wcol_predicate::{CmpOp, Literal};
 
 /// A DECIMAL(15, 2), a DECIMAL(9, 1) of 32 bits, an integer and a DOUBLE; a row id follows.
@@ -189,7 +190,10 @@ fn a_groups_decimals_are_computed_by_their_digits() {
 }
 
 /// How `sql`, whose one subquery gave `answer`, prints its first column, and as what number.
-fn answered(sql: &str, answer: sql_parser::Value) -> Result<(Print, NumberKind), PlanError> {
+fn answered(
+    sql: &str,
+    answer: sql_parser::Value,
+) -> Result<(Print, Option<NumberKind>), PlanError> {
     let answers = [Answer::Values(vec![answer])];
     let written = parse_query(sql).unwrap();
     let (query, items) = inline(&written, &answers).unwrap();
@@ -202,7 +206,7 @@ fn answered(sql: &str, answer: sql_parser::Value) -> Result<(Print, NumberKind),
 fn a_subquerys_number_keeps_how_it_is_held() {
     let scaled = |units| sql_parser::Value::Decimal { units, scale: 2 };
     let near = || sql_parser::Value::Float(23.400000000000002, NumberKind::Near);
-    let decimal = |scale| Ok((Print::Decimal { scale }, NumberKind::Scaled));
+    let decimal = |scale| Ok((Print::Decimal { scale }, Some(NumberKind::Scaled)));
     let max = "(SELECT MAX(m) FROM t)";
     for (sql, expected) in [
         (format!("SELECT {max} FROM t"), decimal(2)),
@@ -216,7 +220,7 @@ fn a_subquerys_number_keeps_how_it_is_held() {
         ),
         (
             format!("SELECT x * {max} FROM t"),
-            Ok((Print::Plain, NumberKind::Double)),
+            Ok((Print::Plain, Some(NumberKind::Double))),
         ),
     ] {
         assert_eq!(answered(&sql, scaled(-361)), expected, "{sql}");
@@ -228,7 +232,7 @@ fn a_subquerys_number_keeps_how_it_is_held() {
     ] {
         assert_eq!(
             answered(&sql, near()),
-            Ok((Print::Plain, NumberKind::Near)),
+            Ok((Print::Plain, Some(NumberKind::Near))),
             "{sql}"
         );
     }
@@ -257,6 +261,69 @@ fn a_subquerys_decimal_past_64_bits_is_a_double_or_refused() {
         answered("SELECT (SELECT SUM(m) FROM t) FROM t", past()),
         Err(PAST)
     );
+}
+
+/// An integer SUM past 64 bits is a number, not the text its digits come as: in arithmetic of a row
+/// the double nearest it, of a group exact, and those digits as a result column alone.
+#[test]
+fn a_subquerys_integer_sum_past_64_bits_is_a_number() {
+    let past = i128::from(i64::MAX) + 5;
+    let sum = "(SELECT SUM(n) FROM t)";
+    let planned = |sql: &str| {
+        let answers = [Answer::Values(vec![sql_parser::Value::Sum(past)])];
+        let written = parse_query(sql).unwrap();
+        let (query, items) = inline(&written, &answers).unwrap();
+        plan_lowered(query, &items, &columns()).map(|(plan, _)| plan)
+    };
+    let computed = |value: &str| -> Vec<ColumnExpr> {
+        let plan = planned(&format!("SELECT {value} FROM t")).unwrap();
+        (plan.computed.into_iter().map(|column| column.expr)).collect()
+    };
+    let digits = ColumnExpr::Constant(Value::Text(past.to_string()));
+    assert_eq!(computed(sum), [digits]);
+    for value in [
+        format!("n + {sum}"),
+        format!("GREATEST(n, {sum})"),
+        format!("COALESCE({sum}, 0)"),
+    ] {
+        let double = ColumnExpr::Constant(Value::Float((past as f64).to_bits()));
+        assert!(computed(&value).contains(&double), "{value}");
+    }
+    assert!(planned(&format!("SELECT n FROM t WHERE n < {sum}")).is_ok());
+
+    let plan = planned(&format!("SELECT SUM(n) - {sum} FROM t")).unwrap();
+    let agg = plan.aggregate().unwrap();
+    let mut values: Vec<i128> = Vec::new();
+    for value in &agg.computed {
+        let int = |value| Some(types::Num::Int(value));
+        let read = |operand| match operand {
+            Operand::Computed(at) => int(values[at as usize]),
+            _ => int(0),
+        };
+        values.push(match value {
+            GroupValue::Constant(value) => (*value).into(),
+            GroupValue::Apply(apply) => match apply.eval(read) {
+                Ok(Some(types::Num::Int(value))) => value,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        });
+    }
+    assert_eq!(values.last(), Some(&-past));
+}
+
+/// `-x` gives a DOUBLE's zero the other sign, which `0 - x` does not; no other number's has one.
+#[test]
+fn a_double_is_negated_by_its_sign() {
+    use ArithOp::{Mul, Sub};
+    assert_eq!(value("-x").1, [int(-1), arith(Mul, 3, 5, Type::Float)]);
+    assert_eq!(value("0 - x").1, [int(0), arith(Sub, 5, 3, Type::Float)]);
+    assert_eq!(value("-n").1, value("0 - n").1);
+    assert_eq!(value("-m"), value("0 - m"));
+    let zero = |value: f64| ColumnExpr::Constant(Value::Float(value.to_bits()));
+    assert_eq!(value("-0e0").1, [zero(-0.0)]);
+    assert_eq!(value("0 - 0e0").1, [zero(0.0)]);
+    assert_eq!(value("-0.0").1, [zero(0.0)]);
 }
 
 /// The remainder by 0 of a DECIMAL that a double holds is NULL, as NULLIF makes the divisor.

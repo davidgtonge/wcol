@@ -34,6 +34,7 @@ const LIMITS: Limits = Limits {
 };
 const HITS: &str = "data/hits_subset_500k.parquet";
 const DECIMALS: &str = "tests/fixtures/features/decimals.parquet";
+const BIGINTS: &str = "tests/fixtures/limits/duckdb_limits.parquet";
 /// Two hundred rows of hits, every column in dictionary ids, no page compressed.
 const UNCOMPRESSED: &str = "tests/fixtures/features/codec_uncompressed.parquet";
 
@@ -345,12 +346,34 @@ fn a_value_beside_an_empty_subquery_is_of_its_columns_type() {
 
 /// Its digits are not known where only a double holds it, as the message says.
 #[test]
-fn a_subquerys_decimal_past_64_bits_is_refused_but_as_a_double() {
-    let past = "NULLIF(id, 1) + (SELECT SUM(big) * 1.00001 FROM hits)";
-    let refused = rows(&open(DECIMALS, &format!("SELECT {past} FROM hits")).unwrap());
-    assert_eq!(refused.unwrap_err().class(), ErrorClass::Refused);
-    let double = format!("SELECT CAST({past} AS DOUBLE) AS v FROM hits");
-    assert_eq!(rows(&open(DECIMALS, &double).unwrap()).unwrap().2, None);
+fn a_subquerys_number_past_64_bits_is_refused_but_as_a_double() {
+    let decimal = "NULLIF(id, 1) + (SELECT SUM(big) * 1.00001 FROM hits)";
+    let integer = "1 + (SELECT SUM(b) FROM hits WHERE b > 0)";
+    for (file, past) in [(DECIMALS, decimal), (BIGINTS, integer)] {
+        let refused = rows(&open(file, &format!("SELECT {past} FROM hits")).unwrap());
+        assert_eq!(refused.unwrap_err().class(), ErrorClass::Refused);
+        let double = format!("SELECT CAST({past} AS DOUBLE) AS v FROM hits");
+        assert_eq!(rows(&open(file, &double).unwrap()).unwrap().2, None);
+    }
+}
+
+/// An integer SUM past 64 bits that a subquery gives is a column of the answer by its digits.
+#[test]
+fn a_subquerys_sum_past_64_bits_is_a_column_by_its_digits() {
+    let sum = "SELECT SUM(b) FROM hits WHERE b > 0";
+    let whole = rows(&open(BIGINTS, sum).unwrap()).unwrap().1;
+    for sql in [
+        format!("SELECT ({sum}) AS v FROM hits LIMIT 1"),
+        format!("SELECT ({sum}) AS v"),
+    ] {
+        let (columns, given, odd) = rows(&open(BIGINTS, &sql).unwrap()).unwrap();
+        assert_eq!(
+            (columns[0].ty, odd),
+            (ResultType::IntegerSum, None),
+            "{sql}"
+        );
+        assert_eq!(given, whole, "{sql}");
+    }
 }
 
 const EVERY_ROW: &str = "SELECT WatchID, URL FROM hits";

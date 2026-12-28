@@ -130,7 +130,7 @@ pub(in crate::plan::sql_parser) fn exact_number(value: &Expr<'_>) -> Option<Exac
                     digits: a.checked_add(b)?,
                     frac,
                 },
-                BinOp::Sub => Exact {
+                BinOp::Sub | BinOp::Neg => Exact {
                     digits: a.checked_sub(b)?,
                     frac,
                 },
@@ -178,9 +178,10 @@ fn exact(number: Number<'_>) -> Option<Exact> {
 
 /// A number token's value, its exponent applied: `None` past 36 significant digits.
 pub(super) fn number_text(text: &str) -> Option<Exact> {
+    let text = text.replace('_', "");
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
-        None => (text, 0),
+        None => (text.as_str(), 0),
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let digits = format!("{whole}{fraction}");

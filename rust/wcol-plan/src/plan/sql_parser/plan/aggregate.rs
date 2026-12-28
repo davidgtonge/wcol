@@ -6,11 +6,13 @@ use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::output::{output_name, unfiltered};
 use super::scaled::{literal, Groups, Held};
-use super::{Column, Columns, NotNumbers, Numbers, PlanError, TYPED};
+use super::{Column, Columns, NotNumbers, NumberKind, Numbers, PlanError, TYPED};
 use crate::plan::logical::Having;
 use crate::plan::sql_parser::unnest::reads;
 use crate::plan::sql_parser::walk::{children, visit_mut};
-use crate::plan::sql_parser::{AggFn, BinOp, CastKind, Expr, Function, Ident, Over, SpreadOf};
+use crate::plan::sql_parser::{
+    AggFn, BinOp, CastKind, Expr, Function, Ident, Number, Over, SpreadOf,
+};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::result_columns::Print;
@@ -174,6 +176,9 @@ pub(super) fn group_operand(
         if let Some((units, scale)) = number.scaled() {
             return Ok(groups.add(GroupValue::Constant(units), Held::Decimal(scale)));
         }
+        if let &Number::Scaled { units, scale: 0 } = number {
+            return Ok(groups.integer(units));
+        }
     }
     match expr_to_literal(expr) {
         Some(Literal::Int(value)) => return Ok(Operand::Int(value)),
@@ -186,10 +191,17 @@ pub(super) fn group_operand(
         None => {}
     }
     let (op, left, right) = match expr {
+        Expr::Binary {
+            op: BinOp::Neg,
+            right,
+            ..
+        } if cols.number_kind(right) == NumberKind::Double => {
+            return groups.compute(ValueOp::Mul, right, &Expr::Int(-1), cols);
+        }
         Expr::Binary { op, left, right } => {
             let op = match op {
                 BinOp::Add => ValueOp::Add,
-                BinOp::Sub => ValueOp::Sub,
+                BinOp::Sub | BinOp::Neg => ValueOp::Sub,
                 BinOp::Mul => ValueOp::Mul,
                 BinOp::Div => ValueOp::Div,
                 BinOp::Rem => return Err(PlanError::Unsupported("% over aggregates")),

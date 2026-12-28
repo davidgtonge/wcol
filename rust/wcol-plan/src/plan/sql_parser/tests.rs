@@ -446,7 +446,7 @@ fn casts_bind_tighter_than_arithmetic() {
     assert_eq!(
         item("SELECT -a::bigint % 3 FROM t"),
         binary(
-            BinOp::Sub,
+            BinOp::Neg,
             Expr::Int(0),
             binary(BinOp::Rem, cast(a(), "bigint"), Expr::Int(3))
         )
@@ -478,7 +478,7 @@ fn concat_binds_looser_than_arithmetic() {
         Expr::Str("a".into()),
         binary(BinOp::Add, b, Expr::Int(1)),
     );
-    let negated = binary(BinOp::Sub, Expr::Int(0), c);
+    let negated = binary(BinOp::Neg, Expr::Int(0), c);
     assert_eq!(q.select[0].expr, binary(BinOp::Concat, joined, negated));
     assert!(parse_query("SELECT a | b FROM t").is_err());
 }
@@ -956,6 +956,45 @@ fn select_distinct() {
             .distinct
     );
     assert!(parse_query("SELECT DISTINCT FROM t").is_err());
+}
+
+/// A `_` between two digits is no part of the number, in the whole, the fraction or the exponent.
+/// What else follows a number at once is the next token, an alias here, as in DuckDB.
+#[test]
+fn a_numbers_digits_are_grouped_by_underscores() {
+    let double = |expr: &Expr<'_>| match expr {
+        Expr::Int(value) => Some(*value as f64),
+        Expr::Number(number) => number.double(),
+        _ => None,
+    };
+    for (number, value, alias) in [
+        ("1_000", 1000.0, None),
+        ("1_0.5", 10.5, None),
+        ("1.2_5", 1.25, None),
+        ("1e1_0", 1e10, None),
+        ("1_0.5e+0_1", 105.0, None),
+        ("1__0", 1.0, Some("__0")),
+        ("1_", 1.0, Some("_")),
+        ("1.5_", 1.5, Some("_")),
+        ("1e1_", 10.0, Some("_")),
+        ("1_000a", 1000.0, Some("a")),
+        ("1 _000", 1.0, Some("_000")),
+    ] {
+        let sql = format!("SELECT {number} FROM t");
+        let item = &parse_query(&sql).unwrap().select[0];
+        let named = item.alias.map(|alias| alias.0);
+        assert_eq!((double(&item.expr), named), (Some(value), alias), "{sql}");
+    }
+    let least = parse_query("SELECT -9_223_372_036_854_775_808 FROM t").unwrap();
+    assert_eq!(least.select[0].expr, Expr::Int(i64::MIN));
+    for sql in ["1_.5", "1._5", "1e-_1", "1.5.5"] {
+        assert!(
+            parse_query(&format!("SELECT {sql} FROM t")).is_err(),
+            "{sql}"
+        );
+    }
+    let query = parse_query("SELECT a FROM t LIMIT 1_0 OFFSET 2_0").unwrap();
+    assert_eq!((query.limit, query.offset), (Some(10), Some(20)));
 }
 
 /// WITH names queries, each with its columns' names or none; a FROM nests a query, its alias

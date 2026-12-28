@@ -50,6 +50,7 @@ fn mix(state: &mut [u32; 4], block: &[u8; BLOCK]) {
         *state = state.wrapping_add(add);
     }
 }
+
 /// The MD5 of `value`, as RFC 1321 has it, in hexadecimal digits.
 pub(super) fn hex(value: &[u8]) -> [u8; DIGITS] {
     let mut state = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];

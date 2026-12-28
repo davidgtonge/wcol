@@ -442,4 +442,34 @@ mod tests {
         not_text[4] = 0xff;
         assert_eq!(decoded(&not_text).err(), bug("run read key not utf-8"));
     }
+
+    /// The bytes of an op's plan: a host may be of another build than the engine.
+    #[test]
+    fn an_op_s_bytes_are_these() {
+        let put = RunPutPlan {
+            object_key: run_object_key(26, 1_234_567),
+            part: 3,
+            last: true,
+            byte_length: 1 << 40,
+        };
+        let mut wire = b"\x2b\0\0\0wcol-spill/000000000000001a/run-1234567.bin".to_vec();
+        wire.extend(b"\x03\0\0\0\x01\0\0\0\0\0\x01\0\0");
+        assert_eq!(encode_run_put_open(&put).unwrap(), wire);
+        let read = RunReadPlan {
+            object_key: run_object_key(0, 7),
+            until: 1 << 33,
+            offset: 4096,
+            length: 1000,
+        };
+        let mut wire = b"\x2a\0\0\0wcol-spill/0000000000000000/run-000007.bin".to_vec();
+        wire.extend(b"\0\0\0\0\x02\0\0\0\0\x10\0\0\0\0\0\0\xe8\x03\0\0");
+        assert_eq!(encode_run_read_open(&read).unwrap(), wire);
+        let grow = GrowPlan {
+            extra_bytes: 1 << 16,
+            temporary_bytes: 4096,
+            or_spill_rows: true,
+        };
+        let wire = b"\0\0\x01\0\0\0\0\0\0\x10\0\0\0\0\0\0\x01";
+        assert_eq!(encode_grow(grow), wire);
+    }
 }

@@ -432,6 +432,7 @@ pub fn null_print(of: CastKind) -> Print {
             utc,
         },
         CastKind::Decimal { scale, .. } => Print::Decimal { scale },
+        CastKind::Printed(print) => print,
         CastKind::Int32
         | CastKind::Int64
         | CastKind::Double
@@ -442,7 +443,7 @@ pub fn null_print(of: CastKind) -> Print {
 }
 
 /// The type of a NULL among values held as `held` that print as `print`, which
-/// [`Columns::null`] makes a column of. A DECIMAL has the most digits. WCOL computes no TIME or
+/// [`Columns::null`] makes a column of. A DECIMAL has the most digits. WCOL computes no
 /// UUID.
 pub fn null_type(print: Print, held: Type) -> CastKind {
     match (print, held) {
@@ -451,9 +452,16 @@ pub fn null_type(print: Print, held: Type) -> CastKind {
         (Print::Plain, Type::Text) => CastKind::Text,
         (Print::Boolean, _) => CastKind::Boolean,
         (Print::Date, _) => CastKind::Date,
-        (Print::Timestamp { utc, .. }, _) => CastKind::Timestamp { utc },
+        (
+            Print::Timestamp {
+                unit: TimeUnit::Micros,
+                utc,
+            },
+            _,
+        ) => CastKind::Timestamp { utc },
         (Print::Decimal { scale }, _) => CastKind::Decimal { digits: 38, scale },
-        (Print::Time { .. } | Print::Uuid, _) => CastKind::Other,
+        (Print::Time { .. } | Print::Timestamp { .. }, _) => CastKind::Printed(print),
+        (Print::Uuid, _) => CastKind::Other,
     }
 }
 

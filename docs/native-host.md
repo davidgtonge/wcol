@@ -506,7 +506,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   rest.
 - **Claims:** answered by the worker between steps, from one queue per claim group, seeded with
   each scan's `own_units` (`claims.rs`, `Claims::next`; built). A scan that runs out takes another scan's units in its group, as the
-  coordinator's queue lets it. A claim needs no I/O, so it is not sent to an I/O thread.
+  coordinator's queue lets it. A group is the scans of one file, or here all of a table's: each then
+  lists every row group of the table, so not where the list would be over 1 MiB a scan, nor where
+  the scans have under 64 MiB each (`sharing` in `wcol-plan`'s `plan/scans.rs`). A claim needs no I/O, so it is not sent to an I/O thread.
 - **Sinks:** a task with no outgoing edge writes the run's output on port 0 (the finaliser's
   rows, a row scan's rows, or a Parquet export's bytes) to a writer the caller gives
   `run_native` for it (`sink: impl FnMut(u32) -> W`, `W: Write + Send`).

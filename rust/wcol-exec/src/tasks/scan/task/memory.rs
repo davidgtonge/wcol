@@ -140,7 +140,7 @@ fn parquet_bytes(program: &ScanProgram, parquet: &RowGroups) -> Result<usize, Sc
 /// each group's chunks as planned and as its footer's.
 pub fn listed_bytes(groups: &[IngestGroup], columns: usize) -> usize {
     let chunks: usize = groups.iter().map(|group| group.chunks.len()).sum();
-    let planned = groups.len() * size_of::<IngestGroup>() + chunks * size_of::<IngestGroupChunk>();
+    let planned = size_of_val(groups) + chunks * size_of::<IngestGroupChunk>();
     // A footer row group's rows and where it is, and its chunks.
     let read = groups.len() * (size_of::<u64>() + size_of::<RowGroupAt>())
         + groups.len() * columns * size_of::<Chunk>();

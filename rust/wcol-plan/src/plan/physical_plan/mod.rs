@@ -325,7 +325,7 @@ fn place_units(
     let mut capped = config.clone();
     capped.max_nodes = cap;
     // An object gets a node of its own while there are enough: the scans of one object balance
-    // at run time, which those of several do not.
+    // at run time, which those of several do only where all of a table's share (`Sharing`).
     let objects = object_count(&units).min(cap as usize);
     let count = (planned_node_slots(planned_bytes, &capped) as usize).max(objects);
     let nodes = count.min(nodes as usize);

@@ -2,14 +2,12 @@
 
 use super::tables::job_tables;
 use super::{next_graph, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
-use crate::plan::execution_graph::{
-    attach_output_plan, parquet_export_shard_task_ids, ExecutionPlan,
-};
+use crate::plan::execution_graph::{attach_output_plan, ExecutionPlan};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::job::{bind_partition_columns, ExportFiles, ExportTo, JobRequest};
 use crate::plan::output_plan::{
-    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, workers_for_target_file,
-    OutputDestination, OutputFinalizer, OutputLayout, OutputPlan, TARGET_ROW_GROUP_ROWS,
+    default_layout_for_parquet_job, workers_for_target_file, OutputDestination, OutputLayout,
+    OutputPlan, TARGET_ROW_GROUP_ROWS,
 };
 use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
@@ -106,8 +104,7 @@ pub(super) fn plan_export(
     let layout = destination.layout.clone().unwrap_or_else(|| {
         default_layout_for_parquet_job(&plan.shape, estimated, *target_file_bytes)
     });
-    let finalizer = finalizer_for_single_file_layout(&exec, &layout);
-    let mut exec = attach_output_plan(exec, destination.output(layout), finalizer)?;
+    let mut exec = attach_output_plan(exec, destination.output(layout))?;
     destination.written_as(&mut exec)?;
     let last = destination.graph(exec, columns, plan.estimated_group_bytes);
     Ok(JobPlan::Parquet(Stage::Last, last))
@@ -174,7 +171,7 @@ impl<'h> Destination<'h> {
     /// object laid out as the job asks, else as a single file, as an ordered export's is.
     fn late(&self, exec: ExecutionPlan) -> WcolResult<ExecutionPlan> {
         let layout = self.layout.clone().unwrap_or(OutputLayout::SingleFile);
-        attach_output_plan(exec, self.output(layout), OutputFinalizer::None)
+        attach_output_plan(exec, self.output(layout))
     }
 
     /// Make the files `exec` writes the table's, of an append.
@@ -224,23 +221,6 @@ fn partition_columns(by: &[String], columns: &[OutputItem]) -> WcolResult<Vec<u3
 fn export_sql(sql: &Option<String>, table: &str) -> String {
     sql.clone()
         .unwrap_or_else(|| format!("SELECT * FROM \"{table}\""))
-}
-
-fn finalizer_for_single_file_layout(
-    exec: &ExecutionPlan,
-    layout: &OutputLayout,
-) -> OutputFinalizer {
-    if !matches!(layout, OutputLayout::SingleFile) {
-        return OutputFinalizer::None;
-    }
-    let ExecutionPlan::Graph(graph) = exec else {
-        return OutputFinalizer::None;
-    };
-    let shard_ids = parquet_export_shard_task_ids(graph);
-    if shard_ids.len() > 1 {
-        return concat_finalizer_for_graph_tasks(&shard_ids);
-    }
-    OutputFinalizer::None
 }
 
 /// How a job writes its files. On Workers they stay as they were. The native host writes them to a

@@ -46,11 +46,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61"],
     ),
-    (
-        "a subquery's DATE or TIMESTAMP in a HAVING, or its NULL, which has no type here, beside a \
-         text",
-        &["DW11", "DW15"],
-    ),
+    ("a subquery's DATE or TIMESTAMP in a HAVING", &["DW11"]),
     ("hash", &["E34"]),
     (
         "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
@@ -74,7 +70,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     ("a constant without FROM", &["S19"]),
     ("a text cast to a BOOLEAN", &["DW130"]),
-    ("DISTINCT ON", &["G26"]),
     (
         "a FULL JOIN's USING column named alone, or in a *",
         &["MT77", "MT130"],

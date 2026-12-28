@@ -1,7 +1,7 @@
 //! The day a time is in, DuckDB's cast to a DATE, and the names of a date's fields.
 
 use super::{fold, interval, Columns, Interval, PlanError, TYPED};
-use crate::plan::sql_parser::Expr;
+use crate::plan::sql_parser::{CastKind, Expr};
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::kernels::compute::Format;
 use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type, Value};
@@ -36,14 +36,12 @@ impl Columns<'_, '_> {
     /// itself; or of a local TIMESTAMP. An instant's day is a time zone's.
     pub(super) fn day(&mut self, cast: &Expr<'_>, time: &Expr<'_>) -> Result<u32, PlanError> {
         if let Some(days) = fold::date(cast) {
-            let column = self.add(ColumnExpr::Constant(Value::Int(days * 86_400)))?;
-            let unit = TimeUnit::Seconds;
-            return self.add(ColumnExpr::Day { column, unit });
+            return self.add_printed(ColumnExpr::Constant(Value::Int(days)), Some(Print::Date));
         }
         let column = self.resolve(time)?;
         match self.print(column) {
             Print::Date => Ok(column),
-            _ if self.is_null(column) => Ok(column),
+            _ if self.is_null(column) => self.null(CastKind::Date),
             Print::Timestamp { unit, utc: false } => self.add(ColumnExpr::Day { column, unit }),
             _ => Err(PlanError::Unsupported(
                 "a cast to DATE but of 'YYYY-MM-DD', a DATE or a TIMESTAMP without a time zone",
@@ -144,12 +142,15 @@ impl Columns<'_, '_> {
         const ZONED: PlanError = PlanError::Unsupported(
             "days or more added to a TIMESTAMP with a time zone, in which their lengths are",
         );
+        if let Some(CastKind::Timestamp { utc: true }) = time.written_null() {
+            return self.null(CastKind::Timestamp { utc: true });
+        }
         let calendar = by.months != 0 || by.days != 0;
         let column = self.resolve(time)?;
         let (ticks, utc) = match self.print(column) {
             Print::Date => (Ticks::Days, false),
             Print::Timestamp { unit, utc } => (Ticks::Of(unit), utc),
-            _ if self.is_null(column) => return Ok(column),
+            _ if self.is_null(column) => return self.null(CastKind::Timestamp { utc: false }),
             _ => return Err(interval::ALONE),
         };
         if utc && calendar {
@@ -243,8 +244,8 @@ impl Columns<'_, '_> {
         match self.print(column) {
             Print::Date => Ok(Ticks::Days),
             Print::Timestamp { unit, .. } => Ok(Ticks::Of(unit)),
-            // Of NULL, a field is NULL in any.
-            _ if self.is_null(column) => Ok(Ticks::Days),
+            // Of a NULL without a type, a field is NULL in any.
+            _ if self.is_null(column) && self.ty(column) == Some(Type::Int) => Ok(Ticks::Days),
             _ => Err(PlanError::Unsupported(
                 "a date field of other than a date or time",
             )),

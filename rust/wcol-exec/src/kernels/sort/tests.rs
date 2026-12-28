@@ -157,6 +157,51 @@ fn integer_and_string_order_matches_a_reference_sort() {
     }
 }
 
+/// Rows tied on some keys and not on others, on all of them too: they go by each key in turn, as
+/// where whole rows are compared, and those tied on all stay as they came.
+#[test]
+fn rows_sort_by_each_key_in_turn() {
+    let rows = 500;
+    let values = |of: i64| (0..rows).map(move |row: i64| (row * row * 7 + row * 13) % 1009 % of);
+    let whole = vec![1; rows as usize];
+    let gaps: Vec<u8> = values(3).map(|value| u8::from(value != 0)).collect();
+    let text = |value: i64| ["", "a", "ab", "b"][value as usize].as_bytes();
+    let (mut offsets, mut bytes) = (vec![0], Vec::new());
+    for value in values(4) {
+        bytes.extend_from_slice(text(value));
+        offsets.push(bytes.len() as u32);
+    }
+    let floats = values(5).map(|value| [0.0, -0.0, f64::NAN, -1.5, 2.0][value as usize]);
+    let batch = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, values(6).map(|value| value - 3).collect(), whole.clone()),
+        OwnedColumn::i64(1, values(7).collect(), gaps),
+        OwnedColumn::f64(2, floats.collect(), whole.clone()),
+        OwnedColumn::utf8(3, offsets, bytes, whole),
+    ])
+    .unwrap();
+    let columns = GatheredRows::gather(vec![batch], &[]).unwrap().columns;
+    for places in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2]] {
+        for bits in 0..16_usize {
+            let keys: Vec<(usize, RowSortKey)> = (places.iter().enumerate())
+                .map(|(at, &column)| {
+                    let order = KeyOrder {
+                        descending: bits >> at & 1 != 0,
+                        nulls_first: bits >> (3 - at) & 1 != 0,
+                    };
+                    (column as usize, RowSortKey { column, order })
+                })
+                .collect();
+            for keys in [&keys[..2], &keys[..]] {
+                let mut order: Vec<usize> = (0..rows as usize).rev().collect();
+                let mut expect = order.clone();
+                order_rows(&mut order, &columns, keys);
+                expect.sort_by(|&a, &b| cmp_rows(&columns, keys, a, b));
+                assert_eq!(order, expect, "{keys:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn dictionary_ids_sort_as_their_values_across_scopes() {
     let mut left = OwnedWcolBatch::of_columns(vec![

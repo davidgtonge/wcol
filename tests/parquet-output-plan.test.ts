@@ -23,7 +23,7 @@ describe("output plan wire", () => {
     const prefix = new TextEncoder().encode("p/");
     pushU32(prefix.byteLength);
     parts.push(...prefix);
-    parts.push(1); // finalizer: concat parquet
+    parts.push(1); // joined shards
     pushU32(2);
     pushU32(0);
     pushU32(1);
@@ -33,10 +33,7 @@ describe("output plan wire", () => {
     assert.equal(plan.kind, "graph");
     if (plan.kind !== "graph") return;
     assert.equal(plan.output?.layout, "single_file");
-    assert.equal(plan.finalizer.kind, "concat_parquet");
-    if (plan.finalizer.kind === "concat_parquet") {
-      assert.deepEqual(plan.finalizer.partitionOrder, [0, 1]);
-    }
+    assert.deepEqual(plan.joinedShards, [0, 1]);
     // A layout Rust does not write is a broken plan.
     wire[layout] = 3;
     assert.throws(() => decodeExecutionPlanWire(wire), /unknown output layout 3/);

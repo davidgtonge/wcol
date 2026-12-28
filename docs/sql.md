@@ -52,7 +52,7 @@ Refused:
 
 Runs:
 
-- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is NULL, and one of several is an error.
+- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is a NULL of its column's type, and one of several is an error.
 - A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
 - `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
 
@@ -63,7 +63,7 @@ Refused:
 - `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
 - A subquery of a `TIME` or `UUID` column, or of a `TIMESTAMP` in nanoseconds.
-- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`, and one that is NULL beside a text: `COALESCE((SELECT MAX(ts) …), '1900-01-01')`. Write `TIMESTAMP '1900-01-01'`.
+- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`.
 - `NOT IN` of more than 4 MiB of values (about 65,000 numbers) with a NULL among them.
 - `GROUP BY` or `HAVING` of an alias beside several subqueries that depend on the outer row. Write the expression out.
 
@@ -74,7 +74,7 @@ Runs:
 - `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT_IF`, `BOOL_OR` and `BOOL_AND`.
 - All of these within an expression, and over aggregates: `RANK() OVER (ORDER BY COUNT(*) DESC)`.
 - Any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end.
-- `QUALIFY`.
+- `QUALIFY`, and a window that a `WINDOW` clause names: `SUM(x) OVER w … WINDOW w AS (PARTITION BY g)`.
 
 Refused:
 
@@ -82,7 +82,7 @@ Refused:
 - `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
 - A fraction as the default of a `LAG` or `LEAD` of a computed `DECIMAL`, as in `LAG(x * 0.5, 1, 0.35)`, which DuckDB rounds to the places of `x * 0.5`. Write `CAST(x AS DOUBLE) * 0.5`.
 - `NTILE` of anything but a whole number written in the query, at least 1. DuckDB also takes a column, and gives NULL for a NULL; it refuses 0 and less only where there are rows.
-- `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
+- `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames, and a window made of a named one: `OVER (w ORDER BY x)`.
 - A window in `WHERE`: write `QUALIFY`.
 - `QUALIFY` by the alias of anything but a window or a group's value, or by an alias that is a column's name too, which DuckDB reads as the column.
 - `EXISTS`, or a subquery that depends on the outer row, in `QUALIFY` or in the `ORDER BY` of a query with one.
@@ -101,6 +101,7 @@ Runs:
 - `ORDER BY ALL`: every `SELECT` item in turn, all in the one direction written after it, as `ORDER BY ALL DESC NULLS FIRST`. A column named `all` is written `"all"`, here and everywhere else.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
 - `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
+- `SELECT DISTINCT ON (g) …`: of the rows alike in `g`, the first in the query's `ORDER BY`. Without one, it is any of them. In a `UNION` it goes in brackets.
 
 NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
 
@@ -113,7 +114,7 @@ Refused:
 - `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
 - A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.
 - A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT`.
-- `DISTINCT ON`.
+- `DISTINCT ON` of a subquery, beside `QUALIFY`, of a place after a `*`, or of an expression that reads a `SELECT` item by its name.
 - `GROUP BY ALL` of a `*`; of a `SELECT` item with both an aggregate and a column outside one, such as `a + COUNT(*)`; of a window over columns without an aggregate, such as `RANK() OVER (ORDER BY g)`; and of subqueries and constants alone.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` by a column that `SELECT` writes in another case.
 - `ORDER BY ALL` of a `*`.
@@ -179,6 +180,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - A condition is a `BOOLEAN`, and may stand where any value may: `SELECT a > b AS over, x IS NULL, status LIKE 'p%', TRUE`, `GROUP BY status = 'paid'`, `SUM(a > b)`. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
 - A `BOOLEAN` is 1 or 0 in a JSON answer, a column of a file or a condition alike. Arrow, Python, Node.js and an exported Parquet file have a boolean.
 - Beside a number a `BOOLEAN` counts as 1 or 0: `b = 1`, `COALESCE(b, 5)`. `CAST(b AS VARCHAR)` is `true` or `false`. `CAST(x AS BOOLEAN)` takes a number or a `BOOLEAN`, but not a text. Arithmetic of a `BOOLEAN`, `b + 1` or `n + (SELECT MAX(b) FROM t)`, is refused, as in DuckDB: write `CAST(b AS INTEGER) + 1`. `AVG(b)`, `MAX(b) + 1` and a `BOOLEAN` beside a `DOUBLE` or `DECIMAL` in `CASE` or `COALESCE` run, with its 1 or 0, where DuckDB refuses them.
+- `NULL` may stand where any value may, `SELECT NULL AS x` too, and `CAST(NULL AS VARCHAR)` is a `NULL` of that type. One without a cast takes the type of what it is beside, in a `CASE` or in the other queries of a `UNION`, and is an `INTEGER` alone, as in DuckDB. One with a cast gives way to a value beside it that WCOL does not cast to its type, where DuckDB may: `COALESCE(seen_at, CAST(NULL AS TIMESTAMP))` of a `TIMESTAMPTZ` is a `TIMESTAMPTZ`, and `CAST(NULL AS VARCHAR)` beside a number is a number.
 - A `UUID` cannot be compared with a text.
 
 ### Computing
@@ -194,7 +196,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - `DATE_DIFF` counts the boundaries crossed, and `DATE_SUB` the whole units, from `'year'` to `'millisecond'`, `DATE_DIFF` not in weeks: from 23:00 to 01:00 is a day by the first and none by the second. Between two `TIMESTAMP`s in UTC with microseconds `DATE_SUB` is exact, and DuckDB's may differ.
 - `CAST(x AS DATE)` of a `TIMESTAMP` that is not in UTC is its day. A text column cannot be cast to a `DATE`.
 - `INTERVAL '1 year'`, `INTERVAL '3' MONTH`, `INTERVAL 5 DAY` and `'1 day'::INTERVAL` can be added to or taken from a `DATE` or `TIMESTAMP`, a literal or a column, which gives a `TIMESTAMP`, as in DuckDB: in microseconds, or in nanoseconds of a `TIMESTAMP` in nanoseconds. An interval is one constant: whole numbers of `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century` or `millennium`, singular or plural. Months are added first, and a day past the end of the new month becomes its last day: `DATE '2020-01-31' + INTERVAL 1 MONTH` is `2020-02-29 00:00:00`. A result past the range of a `TIMESTAMP` fails the query.
-- An infinite date or time in a file prints as `infinity`, and stays infinite in `DATE_TRUNC`, moved by an `INTERVAL` and cast to a `TIMESTAMP`. `DATE_SUB` of one, and `DATE_DIFF` in hours or less, is `NULL`. WCOL computes the rest as with any other date: its `EXTRACT`, its `DATE_DIFF` in days or more, and an infinite `TIMESTAMP` cast to a `DATE`, are of a year far off, where DuckDB has `NULL` or `infinity`.
+- An infinite date or time in a file prints as `infinity`, and stays infinite in `DATE_TRUNC`, moved by an `INTERVAL` and cast to a `TIMESTAMP` or `DATE`. Its `EXTRACT`, `DATE_DIFF` and `DATE_SUB` are `NULL`.
 - A `DATE` past what a `TIMESTAMP` holds, the years 290309 BC to 294247, fails the query in `DATE_TRUNC`, moved by an `INTERVAL` or cast to a `TIMESTAMP`, as in DuckDB.
 - A `TIMESTAMP` in UTC takes hours and shorter units only: DuckDB moves one by days and months in its time zone. A column, a result or a sum of intervals cannot itself be an `INTERVAL`.
 - `CAST(x AS VARCHAR)` of a `DATE` or `TIMESTAMP` is DuckDB's text, a `TIMESTAMP` in UTC with `+00` after it: `2020-01-02`, `2020-01-02 03:04:05.12`, and `0044-03-15 (BC)`.

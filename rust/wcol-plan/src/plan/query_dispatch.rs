@@ -35,7 +35,7 @@ use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{CatalogColumn, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedColumn, OwnedWcolBatch};
-use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type};
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Ticks, Type};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
@@ -110,12 +110,14 @@ pub(crate) fn row_id_catalog_column() -> CatalogColumn {
 /// the rest INT64 ([`ColumnExpr::ty`]), NULL where its input is, so the reducer proves nothing
 /// of it that its input's entry does not prove. Two numbers' arithmetic or comparison is NULL
 /// where either may be; a `CASE`, a remainder (by zero) and a float's arithmetic (past f64)
-/// may be NULL anywhere, as a `TRY_CAST` may. It has no logical type: what its integer means is
+/// may be NULL anywhere, as a `TRY_CAST` may, and a `DATE_SUB` where a date or time it reads may be
+/// `infinite`. It has no logical type: what its integer means is
 /// for its result column's print to say, as an answer and an export read it
 /// ([`row_export`](super::result::row_export)).
 pub(crate) fn computed_catalog_column(
     computed: &Computed,
     catalog: &[CatalogColumn],
+    infinite: impl Fn(u32, Ticks) -> bool,
 ) -> WcolResult<CatalogColumn> {
     let read = |id: u32| {
         (catalog.get(id as usize)).ok_or_else(|| {
@@ -156,13 +158,18 @@ pub(crate) fn computed_catalog_column(
         | ColumnExpr::Arith {
             of: Type::Float, ..
         } => true,
-        ColumnExpr::Arith { left, right, .. }
-        | ColumnExpr::Compare { left, right, .. }
-        | ColumnExpr::DateSub {
-            from: left,
-            to: right,
-            ..
-        } => read(left)?.may_be_null() || read(right)?.may_be_null(),
+        ColumnExpr::Arith { left, right, .. } | ColumnExpr::Compare { left, right, .. } => {
+            read(left)?.may_be_null() || read(right)?.may_be_null()
+        }
+        ColumnExpr::DateSub {
+            from, to, ticks, ..
+        } => {
+            let [from_ticks, to_ticks] = ticks;
+            read(from)?.may_be_null()
+                || read(to)?.may_be_null()
+                || infinite(from, from_ticks)
+                || infinite(to, to_ticks)
+        }
         ColumnExpr::Concat { ref parts } => (parts.iter()).try_fold(false, |any, &part| {
             Ok::<_, WcolError>(any || read(part)?.may_be_null())
         })?,

@@ -7,8 +7,9 @@
 use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
-    join_shape, join_task_count, row_id_column, GraphMemory, LeafStats, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, MAX_SIDE_SCANS,
+    join_shape, join_task_count, may_be_infinite, row_id_column, GraphMemory, LeafStats,
+    ParquetMetadataCatalog, PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan,
+    MAX_SIDE_SCANS,
 };
 use crate::plan::query_dispatch::{
     computed_catalog_column, leaf_columns, lower_rows, node_programs, row_id_catalog_column,
@@ -204,8 +205,16 @@ impl PlannedJoin<'_> {
             }
         }
         catalog.push(row_id_catalog_column());
+        let range = |id: u32| {
+            let (table, leaf) = match id.checked_sub(widths[0]) {
+                None => (&tables[0], id),
+                Some(leaf) => (&tables[1], leaf),
+            };
+            table.metadata.leaf(leaf)?.int_range
+        };
+        let infinite = |id, ticks| may_be_infinite(id, ticks, computed, &range);
         for column in computed {
-            let entry = computed_catalog_column(column, &catalog)?;
+            let entry = computed_catalog_column(column, &catalog, infinite)?;
             catalog.push(entry);
         }
         catalog.extend_from_within(catalog.len() - computed.len()..);

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Execution: the stream pool's tasks, the kernels they call, their programs, ports and spill, and the Wasm exports"
 license = "MIT"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true

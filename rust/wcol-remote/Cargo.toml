@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Files elsewhere, read by byte ranges: objects of S3 and files at URLs"
 license = "MIT"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true

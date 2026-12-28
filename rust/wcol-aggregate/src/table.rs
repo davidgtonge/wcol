@@ -65,14 +65,16 @@ pub(crate) use batch::{Consumed, KeyBatch, Part, Short};
 pub(crate) use index::tag_of;
 pub(crate) use index::{index_full, slot_count, Find};
 pub use memory::{bytes_for, Bytes, States, TableMemory, TableSize};
-pub(crate) use memory::{clear, memory, release};
+pub(crate) use memory::{clear, memory, release, MOST_GROUPS};
 pub(crate) use rows::TableRows;
 
 use index::{warms, Index, EMPTY, PREFETCHES};
 use keys::{KeyStore, Keys, Store};
 use memory::InUse;
 
-pub(crate) use pairs::{fold_pairs, fold_room, fold_widen, group_pairs, store_as, FoldError};
+pub(crate) use pairs::{
+    fold_pairs, fold_room, fold_widen, group_pairs, store_as, FoldError, MOST_PAIRS,
+};
 pub(crate) use resize::{grow, largest_buffer, retain_counts, retain_ids, shrink_groups, widen};
 
 pub(crate) struct GroupTable {

@@ -19,6 +19,10 @@ use crate::sketch;
 /// rest is its group's number.
 const PRESENT: u32 = 1 << 31;
 
+/// The most pairs a table holds, so that each one's group's number leaves [`PRESENT`] free
+/// ([`Schema::most_groups`]).
+pub(crate) const MOST_PAIRS: usize = PRESENT as usize - 1;
+
 /// A group's sum in [`held_bound`] whose first sketch is dense.
 const DENSE_FIRST: u32 = u32::MAX;
 
@@ -45,7 +49,7 @@ impl Grouped<'_> {
 /// again.
 pub(crate) fn group_pairs<'a>(t: &mut GroupTable, s: &Schema, order: &'a mut [u32]) -> Grouped<'a> {
     let n = t.len;
-    assert!(n < PRESENT as usize, "{n} pairs");
+    assert!(n <= MOST_PAIRS, "{n} pairs");
     if !s.output().grouped() {
         // Every pair is of the one group, which [`crate::spill::fold`] folds alone.
         let groups = usize::from(n > 0);

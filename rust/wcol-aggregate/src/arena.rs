@@ -98,9 +98,15 @@ impl Slot {
         }
     }
 
-    /// The bytes of its holder the slot spans.
+    /// The bytes of its holder the slot spans, for a slot known to lie in them: the end of one
+    /// read from a frame not yet checked may be past a 32-bit `usize`.
     pub fn range(self) -> core::ops::Range<usize> {
         self.at as usize..self.at as usize + self.capacity as usize
+    }
+
+    /// Where the slot starts in its holder's bytes.
+    pub(crate) fn start(self) -> usize {
+        self.at as usize
     }
 
     /// The bytes the slot spans.

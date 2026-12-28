@@ -269,6 +269,22 @@ fn the_table_is_the_largest_that_fits_its_part_of_the_shared_target_and_blocks_t
     }
 }
 
+/// The most a host's share can be asks for as many groups as a table holds, fewer of a
+/// COUNT(DISTINCT)'s pairs, and the reducer takes that config.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn an_unsized_table_plans_no_more_groups_than_the_reducer_holds() {
+    for (kind, most) in [
+        (Kind::CountDistinct, i32::MAX as usize),
+        (Kind::Sum, u32::MAX as usize - 1),
+    ] {
+        let mut program = program(&[REGION], vec![agg(kind, Some(USER))]);
+        program.spill.0 = SpillTarget::HostShare;
+        let config = config(&program, 1, MAX_FRAME).unwrap();
+        assert_eq!(config.groups, most, "{kind:?}");
+    }
+}
+
 /// A reducer sized to a share holds the most, no more than planned, whose table's growth past
 /// the planned floor and blocks in memory fit the share, the old buffer of its table's move into
 /// its largest size apart, which it reports; its target gives that reducer back, and its floor

@@ -13,7 +13,7 @@ use crate::partials::{
 };
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::schema;
-use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, KeyKind, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
 
@@ -57,12 +57,16 @@ pub(crate) enum Keys {
 }
 
 impl Keys {
+    fn key_kinds(self) -> &'static [KeyKind] {
+        match self {
+            Keys::Numeric => &[KeyKind::Int, KeyKind::Float],
+            Keys::Strings => &[KeyKind::String, KeyKind::Int, KeyKind::String],
+        }
+    }
+
     pub(crate) fn schema(self) -> Schema {
         let specs = KINDS.map(|(kind, column, agg)| AggSpec { kind, column, agg });
-        match self {
-            Keys::Numeric => Schema::new(2, 0b10, 0, specs.to_vec()).unwrap(),
-            Keys::Strings => Schema::new(3, 0, 0b101, specs.to_vec()).unwrap(),
-        }
+        Schema::new(self.key_kinds(), specs.to_vec()).unwrap()
     }
 
     /// The canonical key of `parts`, written out here as `key.rs` documents it: the NULL mask,
@@ -198,7 +202,12 @@ pub(crate) fn snapshot(
             PartialGroup { key, stats }
         })
         .collect::<Vec<_>>();
-    let mut merged = PartialSnapshot {
+    // A node's partial has each key once.
+    let mut seen = BTreeMap::new();
+    for group in groups {
+        seen.entry(group.key.clone()).or_insert(group);
+    }
+    PartialSnapshot {
         grouped: true,
         order_groups_by_count: false,
         limit: u32::MAX,
@@ -208,28 +217,9 @@ pub(crate) fn snapshot(
             .iter()
             .map(|&(kind, column, _)| PartialAggSpec { kind, column })
             .collect(),
-        groups: Vec::new(),
-        key_len: 0,
-        key_float_mask: 0,
-        key_string_mask: 0,
-    };
-    let schema = keys.schema();
-    (
-        merged.key_len,
-        merged.key_float_mask,
-        merged.key_string_mask,
-    ) = match keys {
-        Keys::Numeric => (2, 0b10, 0),
-        Keys::Strings => (3, 0, 0b101),
-    };
-    debug_assert_eq!(schema.max_key_bytes() > 0, merged.key_len > 0);
-    // A node's partial has each key once.
-    let mut seen = BTreeMap::new();
-    for group in groups {
-        seen.entry(group.key.clone()).or_insert(group);
+        groups: seen.into_values().collect(),
+        key_kinds: keys.key_kinds().to_vec(),
     }
-    merged.groups = seen.into_values().collect();
-    merged
 }
 
 /// One input stream: WCS1 Partial frames of `frames` snapshots, then End.
@@ -344,12 +334,13 @@ pub(crate) enum Pairs {
 }
 
 impl Pairs {
-    /// Key parts, float parts and string parts, the value last.
-    fn wire(self) -> (usize, u32, u32) {
+    /// The key parts' kinds, the value's last.
+    fn key_kinds(self) -> &'static [KeyKind] {
+        use KeyKind::{Float, Int, String};
         match self {
-            Pairs::Ungrouped => (1, 0, 0),
-            Pairs::Numeric => (3, 0b010, 0),
-            Pairs::Strings => (4, 0, 0b1101),
+            Pairs::Ungrouped => &[Int],
+            Pairs::Numeric => &[Int, Float, Int],
+            Pairs::Strings => &[String, Int, String, String],
         }
     }
 
@@ -362,8 +353,7 @@ impl Pairs {
         let specs = DISTINCT_KINDS[..aggs]
             .iter()
             .map(|&(kind, column, agg)| AggSpec { kind, column, agg });
-        let (parts, floats, strings) = self.wire();
-        Schema::new(parts, floats, strings, specs.collect()).unwrap()
+        Schema::new(self.key_kinds(), specs.collect()).unwrap()
     }
 
     /// The keys of the groups the pairs fold into, which a rank's ties are cut by.
@@ -425,7 +415,6 @@ pub(crate) fn distinct_snapshot(
         seen.entry(key.clone())
             .or_insert(PartialGroup { key, stats });
     }
-    let (key_len, key_float_mask, key_string_mask) = pairs.wire();
     PartialSnapshot {
         grouped: pairs.groups().is_some(),
         order_groups_by_count: false,
@@ -437,9 +426,7 @@ pub(crate) fn distinct_snapshot(
             .map(|&(kind, column, _)| PartialAggSpec { kind, column })
             .collect(),
         groups: seen.into_values().collect(),
-        key_len: key_len as u8,
-        key_float_mask,
-        key_string_mask,
+        key_kinds: pairs.key_kinds().to_vec(),
     }
 }
 
@@ -476,15 +463,15 @@ impl Approx {
         self.kinds().into_iter().map(|(_, _, agg)| agg).collect()
     }
 
-    /// The group's part, and a pair's value.
-    pub(crate) fn key_parts(self) -> usize {
-        1 + usize::from(matches!(self, Approx::Pairs))
+    /// The kinds of the group's part, and of a pair's value.
+    fn key_kinds(self) -> Vec<KeyKind> {
+        vec![KeyKind::Int; 1 + usize::from(matches!(self, Approx::Pairs))]
     }
 
     pub(crate) fn schema(self) -> Schema {
         let specs = self.kinds().into_iter();
         let specs = specs.map(|(kind, column, agg)| AggSpec { kind, column, agg });
-        Schema::new(self.key_parts(), 0, 0, specs.collect()).unwrap()
+        Schema::new(&self.key_kinds(), specs.collect()).unwrap()
     }
 }
 
@@ -551,9 +538,7 @@ pub(crate) fn sketch_snapshot(
             .map(|(kind, column, _)| PartialAggSpec { kind, column })
             .collect(),
         groups: seen.into_values().collect(),
-        key_len: shape.key_parts() as u8,
-        key_float_mask: 0,
-        key_string_mask: 0,
+        key_kinds: shape.key_kinds(),
     }
 }
 
@@ -619,10 +604,10 @@ impl Distinct {
             seen.entry(key.clone())
                 .or_insert(PartialGroup { key, stats });
         }
-        let (aggs, (key_len, key_float_mask, key_string_mask)) = match self {
-            Distinct::Exact(pairs) => (DISTINCT_KINDS.to_vec(), pairs.wire()),
-            Distinct::Alone(pairs) => (DISTINCT_KINDS[..ALONE].to_vec(), pairs.wire()),
-            Distinct::WithSketch => (Approx::Pairs.kinds(), (2, 0, 0)),
+        let (aggs, key_kinds) = match self {
+            Distinct::Exact(pairs) => (DISTINCT_KINDS.to_vec(), pairs.key_kinds()),
+            Distinct::Alone(pairs) => (DISTINCT_KINDS[..ALONE].to_vec(), pairs.key_kinds()),
+            Distinct::WithSketch => (Approx::Pairs.kinds(), &[KeyKind::Int; 2][..]),
         };
         PartialSnapshot {
             grouped: true,
@@ -635,9 +620,7 @@ impl Distinct {
                 .map(|(kind, column, _)| PartialAggSpec { kind, column })
                 .collect(),
             groups: seen.into_values().collect(),
-            key_len: key_len as u8,
-            key_float_mask,
-            key_string_mask,
+            key_kinds: key_kinds.to_vec(),
         }
     }
 

@@ -3,7 +3,9 @@ use crate::agg::{Agg, State, MAX_COUNT};
 use crate::arena::Slot;
 use crate::bytes::le_u32;
 use crate::pack::MAX_FIXED;
-use crate::schema::{canonical_key_hash, is_canonical_key, put_key, AggKind, Part, Proofs};
+use crate::schema::{
+    canonical_key_hash, is_canonical_key, put_key, AggKind, KeyKind, Part, Proofs,
+};
 use crate::sketch::{DENSE, SPARSE};
 use crate::stream::{MAX_FRAME, MAX_PAYLOAD};
 use crate::table::Batch;
@@ -17,7 +19,7 @@ fn schema() -> Schema {
         spec(AggKind::Min, Agg::MinFloat),
         spec(AggKind::ApproxDistinct, Agg::Sketch),
     ];
-    Schema::new(3, 0b100, 0b010, specs).unwrap()
+    Schema::new(&[KeyKind::Int, KeyKind::String, KeyKind::Float], specs).unwrap()
 }
 
 fn sparse(entries: &[(u16, u8)]) -> Vec<u8> {
@@ -170,8 +172,12 @@ fn empty_sketch_states_take_no_sketch_bytes() {
 
 #[test]
 fn pairs_and_ungrouped_rows_round_trip() {
-    let pairs = Schema::new(2, 0, 0b01, vec![spec(AggKind::CountDistinct, Agg::Count)]).unwrap();
-    let ungrouped = Schema::new(0, 0, 0, vec![spec(AggKind::Sum, Agg::SumFloat)]).unwrap();
+    let pairs = Schema::new(
+        &[KeyKind::String, KeyKind::Int],
+        vec![spec(AggKind::CountDistinct, Agg::Count)],
+    )
+    .unwrap();
+    let ungrouped = Schema::new(&[], vec![spec(AggKind::Sum, Agg::SumFloat)]).unwrap();
     let cases = [
         (pairs, vec![Part::Bytes(b"group"), Part::Int(9)]),
         (ungrouped, vec![]),
@@ -203,7 +209,11 @@ fn an_empty_frame_round_trips() {
 
 #[test]
 fn frames_hold_max_rows_shortest_rows_and_a_longest_key_alone() {
-    let s = Schema::new(2, 0, 0, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
+    let s = Schema::new(
+        &[KeyKind::Int; 2],
+        vec![spec(AggKind::CountStar, Agg::Count)],
+    )
+    .unwrap();
     let (n, key) = (max_rows(&s, MAX_PAYLOAD), s.min_stored_key_bytes());
     assert!(fits(&s, MAX_PAYLOAD, n, n * key, 0));
     assert!(!fits(&s, MAX_PAYLOAD, n + 1, (n + 1) * key, 0));
@@ -306,19 +316,31 @@ fn a_frame_of_another_schema_is_rejected() {
     let s = schema();
     let payload = encoded(&s, groups(2).all());
     let others = [
-        Schema::new(3, 0b100, 0b010, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap(),
-        Schema::new(3, 0b000, 0b010, s.specs().to_vec()).unwrap(),
-        Schema::new(3, 0b100, 0b001, s.specs().to_vec()).unwrap(),
+        Schema::new(
+            &[KeyKind::Int, KeyKind::String, KeyKind::Float],
+            vec![spec(AggKind::CountStar, Agg::Count)],
+        )
+        .unwrap(),
+        Schema::new(
+            &[KeyKind::Int, KeyKind::String, KeyKind::Int],
+            s.specs().to_vec(),
+        )
+        .unwrap(),
+        Schema::new(
+            &[KeyKind::String, KeyKind::Int, KeyKind::Float],
+            s.specs().to_vec(),
+        )
+        .unwrap(),
         {
             let mut specs = s.specs().to_vec();
             specs[1].column = 2;
-            Schema::new(3, 0b100, 0b010, specs).unwrap()
+            Schema::new(&[KeyKind::Int, KeyKind::String, KeyKind::Float], specs).unwrap()
         },
         // The same SUM, kept as a float.
         {
             let mut specs = s.specs().to_vec();
             specs[1].agg = Agg::SumFloat;
-            Schema::new(3, 0b100, 0b010, specs).unwrap()
+            Schema::new(&[KeyKind::Int, KeyKind::String, KeyKind::Float], specs).unwrap()
         },
     ];
     for other in others {
@@ -413,7 +435,11 @@ fn one_row(s: &Schema, key: &[u8], row: &[u64]) -> Vec<u8> {
 #[test]
 fn keys_that_put_key_would_not_write_are_rejected() {
     // GROUP BY (int, string, float).
-    let s = Schema::new(3, 0b100, 0b010, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
+    let s = Schema::new(
+        &[KeyKind::Int, KeyKind::String, KeyKind::Float],
+        vec![spec(AggKind::CountStar, Agg::Count)],
+    )
+    .unwrap();
     let mut key = vec![0; s.max_key_bytes()];
     let len = put_key(
         &s,
@@ -457,7 +483,7 @@ fn keys_that_put_key_would_not_write_are_rejected() {
         "short"
     );
     // Without strings, a key not its packing's length: a canonical one.
-    let numeric = Schema::new(1, 0, 0, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
+    let numeric = Schema::new(&[KeyKind::Int], vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
     let mut key = vec![0; numeric.max_key_bytes()];
     let len = put_key(&numeric, &[Part::Int(5)], &mut key).unwrap();
     let canonical = one_row(&numeric, &key[..len], &row);
@@ -472,9 +498,7 @@ fn keys_that_put_key_would_not_write_are_rejected() {
 #[test]
 fn states_the_reducer_cannot_hold_are_rejected() {
     let s = Schema::new(
-        0,
-        0,
-        0,
+        &[],
         vec![
             spec(AggKind::CountStar, Agg::Count),
             spec(AggKind::Min, Agg::MinFloat),
@@ -616,7 +640,7 @@ fn packed_schema() -> Schema {
         nullable_keys: 0b110,
         ..Proofs::none(3, &specs)
     };
-    let s = Schema::new(3, 0b010, 0, specs).unwrap();
+    let s = Schema::new(&[KeyKind::Int, KeyKind::Float, KeyKind::Int], specs).unwrap();
     s.with_proofs(proofs).unwrap()
 }
 
@@ -711,7 +735,7 @@ fn packed_keys_are_read_only_by_their_schema_and_only_when_they_pack_canonical_k
         nullable_keys: 0b110,
         ..Proofs::none(3, &specs)
     };
-    let wider = Schema::new(3, 0b010, 0, specs)
+    let wider = Schema::new(&[KeyKind::Int, KeyKind::Float, KeyKind::Int], specs)
         .unwrap()
         .with_proofs(wider)
         .unwrap();
@@ -743,23 +767,27 @@ fn packed_keys_are_accepted_only_when_each_packs_a_canonical_key() {
         nullable_keys: 0,
         ..Proofs::none(2, &count())
     };
-    let never_null = Schema::new(2, 0, 0, count())
+    let never_null = Schema::new(&[KeyKind::Int; 2], count())
         .unwrap()
         .with_proofs(never_null)
         .unwrap();
     let cases: [(Schema, KeyParts); 6] = [
-        (Schema::new(2, 0, 0, count()).unwrap(), &|v, null| {
-            ints(v * 1000 + 7, (!null).then_some(-v)).to_vec()
-        }),
-        (Schema::new(2, 0, 0, vec![distinct]).unwrap(), &|v, null| {
-            ints(v, (!null).then_some(v << 40)).to_vec()
-        }),
-        (Schema::new(1, 0, 0, vec![distinct]).unwrap(), &|v, null| {
-            ints(0, (!null).then_some(v))[1..].to_vec()
-        }),
-        (Schema::new(1, 1, 0, count()).unwrap(), &|v, null| {
-            vec![or_null(null, Part::Float(v as f64 / 2.0))]
-        }),
+        (
+            Schema::new(&[KeyKind::Int; 2], count()).unwrap(),
+            &|v, null| ints(v * 1000 + 7, (!null).then_some(-v)).to_vec(),
+        ),
+        (
+            Schema::new(&[KeyKind::Int; 2], vec![distinct]).unwrap(),
+            &|v, null| ints(v, (!null).then_some(v << 40)).to_vec(),
+        ),
+        (
+            Schema::new(&[KeyKind::Int], vec![distinct]).unwrap(),
+            &|v, null| ints(0, (!null).then_some(v))[1..].to_vec(),
+        ),
+        (
+            Schema::new(&[KeyKind::Float], count()).unwrap(),
+            &|v, null| vec![or_null(null, Part::Float(v as f64 / 2.0))],
+        ),
         (packed_schema(), &|v, null| {
             let float = or_null(null, Part::Float(v as f64 / 2.0));
             vec![Part::Int(v - 2), float, or_null(null, Part::Int(-v << 20))]
@@ -804,7 +832,7 @@ fn text_schema() -> Schema {
         spec(AggKind::CountStar, Agg::Count),
         spec(AggKind::Max, Agg::MaxText),
     ];
-    Schema::new(1, 0, 0b1, specs).unwrap()
+    Schema::new(&[KeyKind::String], specs).unwrap()
 }
 
 fn text_state(value: &[u8]) -> Vec<u8> {

@@ -36,7 +36,7 @@ use wcol_aggregate::agg::Agg;
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::{DecodeError, Origin, Rows};
 use wcol_aggregate::pack::MAX_FIXED;
-use wcol_aggregate::schema::{read_key, AggKind, Schema};
+use wcol_aggregate::schema::{read_key, AggKind, KeyKind, Schema};
 use wcol_aggregate::stream::MAX_PAYLOAD;
 
 use crate::kernels::sort::{
@@ -525,13 +525,10 @@ fn retain(column: &mut PlainCol, kept: &[usize]) {
 /// group's value is NULL.
 fn kinds(schema: &Schema) -> Vec<(Resolved, bool)> {
     let keys = (0..schema.key_parts()).map(|part| {
-        let bit = 1 << part;
-        let kind = if schema.string_keys() & bit != 0 {
-            Resolved::Bytes
-        } else if schema.float_keys() & bit != 0 {
-            Resolved::F64
-        } else {
-            Resolved::I64
+        let kind = match schema.key_kind(part) {
+            KeyKind::Int => Resolved::I64,
+            KeyKind::Float => Resolved::F64,
+            KeyKind::String => Resolved::Bytes,
         };
         (kind, true)
     });

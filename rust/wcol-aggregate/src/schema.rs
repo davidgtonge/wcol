@@ -14,26 +14,60 @@ use crate::run;
 use crate::stream::MAX_PAYLOAD;
 use crate::{ConfigError, Invalid};
 
-/// The wire kind of `COUNT(DISTINCT col)`: in a partial, the state of each (group, value) pair,
-/// the value being the last key part. It is a count nothing reads: a pair counts once when its
-/// value is present, so a combiner whose every aggregate is one leaves it 0 ([`crate::fold`]).
-pub const COUNT_DISTINCT: u8 = 7;
+/// What an aggregate computes. Its number is part of [`Schema::fingerprint`], which every task of
+/// a job compares, and is written nowhere else: no kind is ever read back from a number.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggKind {
+    /// `COUNT(*)`, apart from a column's COUNT.
+    CountStar = 0,
+    Count = 1,
+    Sum = 2,
+    Avg = 3,
+    Min = 4,
+    Max = 5,
+    /// `approx_count_distinct(col)`: a count of the non-NULL rows and a sketch.
+    ApproxDistinct = 6,
+    /// `COUNT(DISTINCT col)`: in a partial, the state of each (group, value) pair, the value being
+    /// the last key part. It is a count nothing reads: a pair counts once when its value is
+    /// present, so a combiner whose every aggregate is one leaves it 0 (`fold.rs`).
+    CountDistinct = 7,
+    /// A [`Agg::Codeviation`] over its count: a population's variance or covariance.
+    VarPop = 8,
+    /// A [`Agg::Codeviation`] over one less than its count: a sample's.
+    VarSamp = 9,
+}
 
-/// The wire kinds of the aggregates of those names, COUNT(*) apart from a column's COUNT.
-pub const COUNT_STAR: u8 = 0;
-pub const COUNT: u8 = 1;
-pub const SUM: u8 = 2;
-pub const AVG: u8 = 3;
-pub const MIN: u8 = 4;
-pub const MAX: u8 = 5;
+impl AggKind {
+    /// Whether an aggregate of this kind may keep its state as `agg`.
+    fn keeps(self, agg: Agg) -> bool {
+        use Agg::*;
+        match self {
+            Self::CountStar | Self::Count | Self::CountDistinct => agg == Count,
+            Self::Sum | Self::Avg => matches!(agg, SumInt | SumFloat),
+            Self::Min => matches!(agg, MinInt | MinFloat | MinText),
+            Self::Max => matches!(agg, MaxInt | MaxFloat | MaxText),
+            Self::ApproxDistinct => agg == Sketch,
+            Self::VarPop | Self::VarSamp => agg == Codeviation,
+        }
+    }
 
-/// The wire kind of `approx_count_distinct(col)`: a count of the non-NULL rows and a sketch.
-pub const APPROX_DISTINCT: u8 = 6;
-
-/// The wire kinds of a [`Agg::Codeviation`] over its count, a population's variance or
-/// covariance, and over one less than its count, a sample's.
-pub const VAR_POP: u8 = 8;
-pub const VAR_SAMP: u8 = 9;
+    /// Whether an aggregate of this kind may be proven to count its rows
+    /// ([`Proofs::counts_rows`]).
+    fn may_count_rows(self) -> bool {
+        match self {
+            Self::Count | Self::CountDistinct => false,
+            Self::CountStar
+            | Self::Sum
+            | Self::Avg
+            | Self::Min
+            | Self::Max
+            | Self::ApproxDistinct
+            | Self::VarPop
+            | Self::VarSamp => true,
+        }
+    }
+}
 
 /// What every partial frame of a job carries, fixed by the plan.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,7 +110,7 @@ impl Proofs {
         Self {
             key_widths: vec![8; key_parts],
             nullable_keys: parts_mask(key_parts),
-            counts_rows: specs.iter().map(|s| s.kind == COUNT_STAR).collect(),
+            counts_rows: specs.iter().map(|s| s.kind == AggKind::CountStar).collect(),
         }
     }
 }
@@ -91,20 +125,18 @@ pub(crate) enum Keys {
     Pairs { value: Layout, output: Box<Schema> },
 }
 
-/// One aggregate: its wire kind ([`COUNT_STAR`], [`COUNT`], [`SUM`], [`AVG`], [`MIN`], [`MAX`],
-/// [`APPROX_DISTINCT`], [`COUNT_DISTINCT`], [`VAR_POP`], [`VAR_SAMP`]), its wire column id, and
-/// the state the reducer keeps for it.
+/// One aggregate: its kind, its wire column id, and the state the reducer keeps for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AggSpec {
-    pub kind: u8,
+    pub kind: AggKind,
     pub column: u32,
     pub agg: Agg,
 }
 
 impl Schema {
     /// A schema of `key_parts` key parts, the parts in `float_keys` floats and those in
-    /// `string_keys` strings. With a [`COUNT_DISTINCT`] aggregate, rows are (group, value) pairs
-    /// whose value is the last key part, and every such aggregate must count it (the same wire
+    /// `string_keys` strings. With an [`AggKind::CountDistinct`] aggregate, rows are (group, value)
+    /// pairs whose value is the last key part, and every such aggregate must count it (the same wire
     /// column).
     pub fn new(
         key_parts: usize,
@@ -119,19 +151,7 @@ impl Schema {
         if key_parts == 0 && specs.is_empty() {
             return Err(ConfigError::Invalid(Invalid::Empty));
         }
-        let fits = |s: &AggSpec| {
-            use Agg::*;
-            matches!(
-                (s.kind, s.agg),
-                (COUNT_STAR | COUNT | COUNT_DISTINCT, Count)
-                    | (SUM | AVG, SumInt | SumFloat)
-                    | (MIN, MinInt | MinFloat | MinText)
-                    | (MAX, MaxInt | MaxFloat | MaxText)
-                    | (APPROX_DISTINCT, Sketch)
-                    | (VAR_POP | VAR_SAMP, Codeviation)
-            )
-        };
-        if !specs.iter().all(fits) {
+        if !specs.iter().all(|s| s.kind.keeps(s.agg)) {
             return Err(ConfigError::Invalid(Invalid::AggregateState));
         }
         let keys = keys(key_parts, float_keys, string_keys, &specs)?;
@@ -174,7 +194,7 @@ impl Schema {
                 .specs
                 .iter()
                 .zip(&proofs.counts_rows)
-                .all(|(s, &rows)| !rows || !matches!(s.kind, COUNT | COUNT_DISTINCT));
+                .all(|(s, &rows)| !rows || s.kind.may_count_rows());
         if !(widths && nullable && counts) {
             return Err(ConfigError::Invalid(Invalid::Proofs));
         }
@@ -308,7 +328,11 @@ impl Schema {
     /// it counts, so its rows update no state, and a group's row is its pairs whose value is
     /// present, counted in each word ([`crate::fold`]).
     pub(crate) fn counts_only(&self) -> bool {
-        self.pairs() && self.specs.iter().all(|spec| spec.kind == COUNT_DISTINCT)
+        self.pairs()
+            && self
+                .specs
+                .iter()
+                .all(|spec| spec.kind == AggKind::CountDistinct)
     }
 
     pub(crate) fn keys(&self) -> &Keys {
@@ -433,7 +457,7 @@ impl Schema {
             .chain(self.string_keys.to_le_bytes());
         let specs = self.specs.iter().flat_map(|s| {
             let [c0, c1, c2, c3] = s.column.to_le_bytes();
-            [s.kind, c0, c1, c2, c3, s.agg as u8]
+            [s.kind as u8, c0, c1, c2, c3, s.agg as u8]
         });
         head.chain(specs).fold(0xcbf2_9ce4_8422_2325, fnv)
     }
@@ -461,7 +485,7 @@ fn parts_mask(parts: usize) -> u32 {
     }
 }
 
-/// What a schema's rows are keyed by: groups, or with a [`COUNT_DISTINCT`], (group, value)
+/// What a schema's rows are keyed by: groups, or with an [`AggKind::CountDistinct`], (group, value)
 /// pairs, which fold into groups of the same parts but the last, counted by COUNTs.
 pub(crate) fn keys(
     key_parts: usize,
@@ -476,7 +500,7 @@ pub(crate) fn keys(
             .count();
         Layout::new(parts.len() - strings, strings)
     };
-    let mut distinct = specs.iter().filter(|s| s.kind == COUNT_DISTINCT);
+    let mut distinct = specs.iter().filter(|s| s.kind == AggKind::CountDistinct);
     let Some(first) = distinct.next() else {
         return Ok(Keys::Groups(layout(0..key_parts)));
     };
@@ -489,7 +513,10 @@ pub(crate) fn keys(
     let last = key_parts - 1;
     let group = (1u32 << last) - 1;
     let counts = specs.iter().map(|&s| match s.kind {
-        COUNT_DISTINCT => AggSpec { kind: COUNT, ..s },
+        AggKind::CountDistinct => AggSpec {
+            kind: AggKind::Count,
+            ..s
+        },
         _ => s,
     });
     let output = Schema::new(

@@ -228,8 +228,7 @@ fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans
     assert_eq!(text.output().max_key_bytes(), 12, "the region alone");
     assert_eq!(
         text.specs()[0].kind,
-        wcol_aggregate::schema::COUNT_DISTINCT,
-        "COUNT(DISTINCT)'s kind tag"
+        wcol_aggregate::schema::AggKind::CountDistinct,
     );
 }
 

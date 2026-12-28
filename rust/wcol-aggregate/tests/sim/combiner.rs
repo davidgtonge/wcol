@@ -13,7 +13,7 @@ use wcol_aggregate::combine::{
 };
 use wcol_aggregate::pack::CANONICAL;
 use wcol_aggregate::schema;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 
@@ -161,15 +161,15 @@ fn a_distinct_only_combiner_sends_counts_of_0_that_fold_to_the_rows_distinct_val
 #[test]
 fn a_combiner_allocates_its_bytes_once_and_never_after() {
     use wcol_aggregate::agg::Input;
-    use wcol_aggregate::schema::{Part, APPROX_DISTINCT};
+    use wcol_aggregate::schema::Part;
     let aggs = vec![
         AggSpec {
-            kind: 0,
+            kind: AggKind::CountStar,
             column: 1,
             agg: Agg::Count,
         },
         AggSpec {
-            kind: APPROX_DISTINCT,
+            kind: AggKind::ApproxDistinct,
             column: 1,
             agg: Agg::Sketch,
         },
@@ -248,12 +248,12 @@ fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
     const WINDOW: usize = 1 << 18;
     const BATCH: usize = 1 << 12;
     let count = AggSpec {
-        kind: 0,
+        kind: AggKind::CountStar,
         column: 1,
         agg: Agg::Count,
     };
     let sum = AggSpec {
-        kind: 2,
+        kind: AggKind::Sum,
         agg: Agg::SumInt,
         ..count
     };

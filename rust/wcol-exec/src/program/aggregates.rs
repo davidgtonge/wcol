@@ -1,4 +1,4 @@
-//! What the tasks and the planner check of a program's aggregates, their kinds' numbers, and how
+//! What the tasks and the planner check of a program's aggregates, their kinds in partials, and how
 //! a text value becomes a `COUNT(DISTINCT)` key.
 
 use crate::program::types::{AggExpr, AggKind};
@@ -41,19 +41,20 @@ pub fn hashes_text_distinct(
             .is_some_and(|column| column.kind == ColumnKind::Text)
 }
 
-/// The number of `kind` in a job's partials.
-pub fn kind_tag(kind: AggKind) -> u8 {
+/// `kind` as a job's partials name it.
+pub fn partial_kind(kind: AggKind) -> schema::AggKind {
+    use schema::AggKind as Partial;
     match kind {
-        AggKind::CountStar => schema::COUNT_STAR,
-        AggKind::Count => schema::COUNT,
-        AggKind::Sum => schema::SUM,
-        AggKind::Avg => schema::AVG,
-        AggKind::Min => schema::MIN,
-        AggKind::Max => schema::MAX,
-        AggKind::ApproxDistinct => schema::APPROX_DISTINCT,
-        AggKind::CountDistinct => schema::COUNT_DISTINCT,
-        AggKind::VarPop => schema::VAR_POP,
-        AggKind::VarSamp => schema::VAR_SAMP,
+        AggKind::CountStar => Partial::CountStar,
+        AggKind::Count => Partial::Count,
+        AggKind::Sum => Partial::Sum,
+        AggKind::Avg => Partial::Avg,
+        AggKind::Min => Partial::Min,
+        AggKind::Max => Partial::Max,
+        AggKind::ApproxDistinct => Partial::ApproxDistinct,
+        AggKind::CountDistinct => Partial::CountDistinct,
+        AggKind::VarPop => Partial::VarPop,
+        AggKind::VarSamp => Partial::VarSamp,
     }
 }
 

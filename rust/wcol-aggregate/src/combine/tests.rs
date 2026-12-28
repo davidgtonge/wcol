@@ -6,7 +6,7 @@ use crate::agg::{self, Agg, FloatRows, Input, IntRows, State};
 use crate::arena::Slot;
 use crate::frame::{decode_rows, open, Origin, RowsOut};
 use crate::pack::{CANONICAL, MAX_FIXED};
-use crate::schema::{canonical_key_hash, put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
+use crate::schema::{canonical_key_hash, put_key, AggKind, Part};
 use crate::sketch;
 use crate::stream::{HEADER_BYTES, MAX_PAYLOAD};
 use crate::table::{Batch, Consumed};
@@ -15,10 +15,10 @@ use crate::testutil::{self, row_of, spec, upsert, EachRow, Groups, Rng};
 /// GROUP BY (int, string) with COUNT(*), SUM of an int, MIN of a float and approx distinct.
 fn schema() -> Schema {
     let specs = vec![
-        spec(0, Agg::Count),
-        spec(2, Agg::SumInt),
-        spec(4, Agg::MinFloat),
-        spec(APPROX_DISTINCT, Agg::Sketch),
+        spec(AggKind::CountStar, Agg::Count),
+        spec(AggKind::Sum, Agg::SumInt),
+        spec(AggKind::Min, Agg::MinFloat),
+        spec(AggKind::ApproxDistinct, Agg::Sketch),
     ];
     Schema::new(2, 0, 0b10, specs).unwrap()
 }
@@ -126,9 +126,9 @@ fn numbers() -> Schema {
         0,
         0b10,
         vec![
-            spec(0, Agg::Count),
-            spec(2, Agg::SumInt),
-            spec(4, Agg::MinFloat),
+            spec(AggKind::CountStar, Agg::Count),
+            spec(AggKind::Sum, Agg::SumInt),
+            spec(AggKind::Min, Agg::MinFloat),
         ],
     )
     .unwrap()
@@ -572,7 +572,7 @@ fn passed_rows_go_on_each_flushs_first_frame() {
 #[test]
 fn pairs_route_by_their_group_or_by_the_whole_pair() {
     // GROUP BY one int, COUNT(DISTINCT) of an int: the pair's value is the second part.
-    let s = Schema::new(2, 0, 0, vec![spec(COUNT_DISTINCT, Agg::Count)]).unwrap();
+    let s = Schema::new(2, 0, 0, vec![spec(AggKind::CountDistinct, Agg::Count)]).unwrap();
     let mut input = Groups::of(&s);
     let mut key = vec![0; s.max_key_bytes()];
     for group in 0..4 {
@@ -683,7 +683,7 @@ fn a_batch_with_too_few_ids_or_offsets_out_of_order_is_refused() {
 /// though each step is a key's length in 32 bits and the last lies within the bytes.
 #[test]
 fn packed_key_offsets_that_start_again_are_refused() {
-    let schema = Schema::new(1, 0, 0, vec![spec(0, Agg::Count)]).unwrap();
+    let schema = Schema::new(1, 0, 0, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
     let Packing::Fixed(fixed) = schema.packing() else {
         panic!("a number's keys are packed");
     };
@@ -814,7 +814,8 @@ fn capped_frames_fit_their_cap_and_merge_to_the_same_groups() {
 fn the_smallest_cap_holds_one_group_with_its_largest_sketch() {
     // A string key and a sketch; and a sketch alone.
     let strings = schema();
-    let sketch_only = Schema::new(1, 0, 0, vec![spec(APPROX_DISTINCT, Agg::Sketch)]).unwrap();
+    let sketch_only =
+        Schema::new(1, 0, 0, vec![spec(AggKind::ApproxDistinct, Agg::Sketch)]).unwrap();
     for s in [&strings, &sketch_only] {
         let key = s.min_stored_key_bytes();
         let smallest = HEADER_BYTES + frame::bytes(s, 1, key, s.max_sketch_bytes());
@@ -1431,7 +1432,10 @@ fn counted(parts: usize, strings: u32) -> Schema {
         parts,
         0,
         strings,
-        vec![spec(0, Agg::Count), spec(2, Agg::SumInt)],
+        vec![
+            spec(AggKind::CountStar, Agg::Count),
+            spec(AggKind::Sum, Agg::SumInt),
+        ],
     )
     .unwrap()
 }

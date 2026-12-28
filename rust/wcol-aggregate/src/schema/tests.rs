@@ -7,7 +7,7 @@ use crate::{ConfigError, Invalid};
 #[test]
 fn put_key_rejects_parts_that_do_not_fit_the_schema() {
     // GROUP BY (string, int, string).
-    let s = Schema::new(3, 0, 0b101, vec![spec(0, Agg::Count)]).unwrap();
+    let s = Schema::new(3, 0, 0b101, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
     let mut key = vec![0; s.max_key_bytes() + 1];
     let a = Part::Bytes(b"a");
     assert_eq!(
@@ -22,7 +22,7 @@ fn put_key_rejects_parts_that_do_not_fit_the_schema() {
     assert_eq!(put_key(&s, &float, &mut key), Err(KeyError::Type(1)));
     let int = [Part::Int(3), Part::Int(1), a];
     assert_eq!(put_key(&s, &int, &mut key), Err(KeyError::Type(0)));
-    let f = Schema::new(1, 0b1, 0, vec![spec(0, Agg::Count)]).unwrap();
+    let f = Schema::new(1, 0b1, 0, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
     assert_eq!(
         put_key(&f, &[Part::Int(1)], &mut key),
         Err(KeyError::Type(0))
@@ -39,22 +39,55 @@ fn put_key_rejects_parts_that_do_not_fit_the_schema() {
 
 #[test]
 fn invalid_schemas_are_rejected() {
-    let count = spec(0, Agg::Count);
+    let count = spec(AggKind::CountStar, Agg::Count);
     assert!(Schema::new(0, 0, 0, vec![]).is_err());
     assert!(Schema::new(1, 0b10, 0, vec![count]).is_err());
     assert!(Schema::new(1, 0, 0b10, vec![count]).is_err());
     assert!(Schema::new(2, 0b10, 0b10, vec![count]).is_err());
-    assert!(Schema::new(1, 0, 0, vec![AggSpec { kind: 2, ..count }]).is_err());
+    assert!(Schema::new(
+        1,
+        0,
+        0,
+        vec![AggSpec {
+            kind: AggKind::Sum,
+            ..count
+        }]
+    )
+    .is_err());
     assert!(Schema::new(33, 0, 0, vec![count]).is_err());
     let state = Err(ConfigError::Invalid(Invalid::AggregateState));
     assert_eq!(
-        Schema::new(1, 0, 0, vec![spec(6, Agg::Count)]).map(drop),
+        Schema::new(1, 0, 0, vec![spec(AggKind::ApproxDistinct, Agg::Count)]).map(drop),
         state
     );
     assert_eq!(
-        Schema::new(1, 0, 0, vec![spec(2, Agg::Sketch)]).map(drop),
+        Schema::new(1, 0, 0, vec![spec(AggKind::Sum, Agg::Sketch)]).map(drop),
         state
     );
+}
+
+/// A fingerprint must be the same on every host, whichever build it runs: each kind's number, and
+/// so the fingerprint made of them, stays as it is.
+#[test]
+fn an_aggregate_s_kind_keeps_its_number_and_a_schema_its_fingerprint() {
+    use AggKind::*;
+    let kinds = [
+        CountStar,
+        Count,
+        Sum,
+        Avg,
+        Min,
+        Max,
+        ApproxDistinct,
+        CountDistinct,
+        VarPop,
+        VarSamp,
+    ];
+    let numbers = kinds.map(|kind| kind as u8);
+    assert_eq!(numbers, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let specs = vec![spec(Sum, Agg::SumInt), spec(VarSamp, Agg::Codeviation)];
+    let s = Schema::new(2, 0b01, 0b10, specs).unwrap();
+    assert_eq!(s.fingerprint(), 0x9cf4_cd51_32e2_88a4);
 }
 
 /// A run's shape marks which held states are text, by their order among the held states
@@ -64,10 +97,10 @@ fn invalid_schemas_are_rejected() {
 fn held_states_mark_their_texts_and_a_row_holds_at_most_three() {
     let held = |aggs: &[Agg]| {
         let kind = |agg| match agg {
-            Agg::MinText => 4,
-            Agg::MaxText => 5,
-            Agg::Sketch => APPROX_DISTINCT,
-            _ => 0,
+            Agg::MinText => AggKind::Min,
+            Agg::MaxText => AggKind::Max,
+            Agg::Sketch => AggKind::ApproxDistinct,
+            _ => AggKind::CountStar,
         };
         Schema::new(
             1,
@@ -86,8 +119,14 @@ fn held_states_mark_their_texts_and_a_row_holds_at_most_three() {
 #[test]
 fn read_key_gives_back_what_put_key_wrote() {
     // GROUP BY (string, int, float), and pairs whose value is a float.
-    let groups = Schema::new(3, 0b100, 0b001, vec![spec(0, Agg::Count)]).unwrap();
-    let pairs = Schema::new(3, 0b100, 0b001, vec![spec(COUNT_DISTINCT, Agg::Count)]).unwrap();
+    let groups = Schema::new(3, 0b100, 0b001, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
+    let pairs = Schema::new(
+        3,
+        0b100,
+        0b001,
+        vec![spec(AggKind::CountDistinct, Agg::Count)],
+    )
+    .unwrap();
     let cases: [&[Part]; 4] = [
         &[Part::Bytes(b"ab"), Part::Int(-7), Part::Float(2.5)],
         &[Part::Null, Part::Null, Part::Null],
@@ -106,7 +145,7 @@ fn read_key_gives_back_what_put_key_wrote() {
         }
     }
     // Floats come back canonical.
-    let s = Schema::new(1, 1, 0, vec![spec(0, Agg::Count)]).unwrap();
+    let s = Schema::new(1, 1, 0, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
     let mut key = vec![0; s.max_key_bytes()];
     let len = put_key(&s, &[Part::Float(-0.0)], &mut key).unwrap();
     let back: Vec<_> = read_key(&s, &key[..len]).collect();
@@ -117,7 +156,18 @@ fn read_key_gives_back_what_put_key_wrote() {
 #[test]
 fn proofs_that_do_not_fit_their_schema_are_rejected() {
     // GROUP BY (int, float): COUNT(*), SUM.
-    let s = || Schema::new(2, 0b10, 0, vec![spec(0, Agg::Count), spec(2, Agg::SumInt)]).unwrap();
+    let s = || {
+        Schema::new(
+            2,
+            0b10,
+            0,
+            vec![
+                spec(AggKind::CountStar, Agg::Count),
+                spec(AggKind::Sum, Agg::SumInt),
+            ],
+        )
+        .unwrap()
+    };
     assert_eq!(
         s().proofs(),
         &Proofs {
@@ -149,10 +199,10 @@ fn proofs_that_do_not_fit_their_schema_are_rejected() {
         ..proofs(vec![4, 8], vec![true, true])
     };
     assert_eq!(s().with_proofs(nulls_past_the_parts).map(drop), invalid);
-    let pairs = Schema::new(2, 0, 0, vec![spec(COUNT_DISTINCT, Agg::Count)]).unwrap();
+    let pairs = Schema::new(2, 0, 0, vec![spec(AggKind::CountDistinct, Agg::Count)]).unwrap();
     let distinct = pairs.with_proofs(proofs(vec![8, 8], vec![true]));
     assert_eq!(distinct.map(drop), invalid, "a COUNT(DISTINCT) folds");
-    let count = Schema::new(1, 0, 0, vec![spec(1, Agg::Count)]).unwrap();
+    let count = Schema::new(1, 0, 0, vec![spec(AggKind::Count, Agg::Count)]).unwrap();
     let column = count.with_proofs(proofs(vec![8], vec![true]));
     assert_eq!(
         column.map(drop),
@@ -190,8 +240,8 @@ fn folded(s: &Schema, parts: &[Part]) -> (u64, u64) {
 
 #[test]
 fn a_key_hashes_alike_in_every_form() {
-    let count = spec(0, Agg::Count);
-    let distinct = spec(COUNT_DISTINCT, Agg::Count);
+    let count = spec(AggKind::CountStar, Agg::Count);
+    let distinct = spec(AggKind::CountDistinct, Agg::Count);
     // (INT32 nullable, float, INT8) as groups, then as a pair's group with an INT64 value
     // that may be NULL.
     let groups = Schema::new(3, 0b010, 0, vec![count]).unwrap();
@@ -279,7 +329,7 @@ fn a_key_hashes_alike_in_every_form() {
 
 #[test]
 fn keys_hash_apart_by_their_nulls_and_strings_and_alike_by_canonical_floats() {
-    let count = spec(0, Agg::Count);
+    let count = spec(AggKind::CountStar, Agg::Count);
     let hash = |s: &Schema, parts: &[Part]| {
         let mut key = vec![0; s.max_key_bytes()];
         let len = put_key(s, parts, &mut key).unwrap();

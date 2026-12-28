@@ -12,7 +12,7 @@ use crate::columns::{Merged, Widen};
 use crate::fold;
 use crate::key;
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
-use crate::schema::{group_hash, Schema, COUNT_DISTINCT};
+use crate::schema::{group_hash, AggKind, Schema};
 use crate::sketch;
 
 /// The bit of a pair's word in [`group_pairs`]'s `order` that says its value is present; the
@@ -103,7 +103,7 @@ fn part_hash(s: &Schema, key: &[u8], at: usize) -> u64 {
 ///
 /// [`Columns::fold_widen`]: crate::columns::Columns::fold_widen
 pub(crate) fn fold_widen(t: &GroupTable, s: &Schema) -> Option<Widen> {
-    let distinct = |a: usize| s.specs()[a].kind == COUNT_DISTINCT;
+    let distinct = |a: usize| s.specs()[a].kind == AggKind::CountDistinct;
     t.states.fold_widen(t.len, distinct)
 }
 

@@ -67,6 +67,8 @@ fn reads_trinos_names() {
         ("date(at)", "CAST(at AS date)"),
         ("mod(id, 10)", "id % 10"),
         ("approx_distinct(url)", "APPROX_COUNT_DISTINCT(url)"),
+        ("count_if(id > 1)", "COUNT(CASE WHEN id > 1 THEN 1 END)"),
+        ("bool_or(id > 1)", "BOOL_OR(id > 1)"),
         ("date_trunc('hour', at)", "date_trunc('hour', at)"),
         ("trim(url, 'x')", "trim(url, 'x')"),
         (

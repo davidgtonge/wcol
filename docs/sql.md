@@ -92,7 +92,7 @@ Refused:
 Runs:
 
 - Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`.
-- `ANY_VALUE(x)`: the least of a group's values, and `NULL` only where all are. DuckDB gives the first it reads, which is not the same one every time.
+- `ANY_VALUE(x)`: the least of a group's values, and `NULL` only where all are. DuckDB gives the first it reads, which is not the same one every time. At most three of texts run in one `GROUP BY`, counting its `MIN` and `MAX` of texts too.
 - `COUNT_IF(x > 1)`, `BOOL_OR` and `BOOL_AND` of a condition or a `BOOLEAN`. Of no rows, or of NULLs alone, each is NULL, `COUNT_IF` too, as in DuckDB; Trino's, in its dialect, is 0.
 - `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`, `VAR_SAMP`, `VAR_POP`, `COVAR_SAMP`, `COVAR_POP` and `CORR` of numbers, computed in `DOUBLE`.
 - `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same.

@@ -133,6 +133,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
                 AggFn::Avg => "avg",
                 AggFn::Min => "min",
                 AggFn::Max => "max",
+                AggFn::AnyValue => "any_value",
                 AggFn::ApproxDistinct => "approx_count_distinct",
                 AggFn::Spread(spread) => spread.name,
                 AggFn::Truths(truths) => truths.name,

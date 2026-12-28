@@ -244,7 +244,7 @@ impl<'a> Scope<'_, 'a> {
                 AggFn::Count | AggFn::ApproxDistinct => Int53,
                 AggFn::Sum => return Ok(self.of(arg)?.map(sum)),
                 AggFn::Avg | AggFn::Spread(_) => Float64,
-                AggFn::Min | AggFn::Max => return self.of(arg),
+                AggFn::Min | AggFn::Max | AggFn::AnyValue => return self.of(arg),
                 AggFn::Truths(truths) if truths.of == TruthsOf::Count => IntegerSum,
                 AggFn::Truths(_) => Boolean,
                 AggFn::Quantile(quantile) => match (quantile.of, self.of(arg)?) {

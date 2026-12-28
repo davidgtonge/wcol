@@ -76,6 +76,7 @@ pub const IO_THREADS: usize = 16;
 
 /// The threaded executor's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Threads {
     /// The most workers that run tasks.
     pub workers: usize,

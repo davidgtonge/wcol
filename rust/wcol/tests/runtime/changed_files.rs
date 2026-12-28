@@ -93,20 +93,12 @@ fn fixture() -> Vec<u8> {
 
 /// `sql` over the file at `path`, open and its footer read.
 fn open(path: &Path, sql: &str) -> Query {
-    let table = Table {
-        name: "t".into(),
-        files: vec![path.into()],
-        types: Vec::new(),
-        uncut: false,
-    };
-    Query {
-        tables: Arc::new(Tables::open(vec![table]).unwrap()),
-        sql: sql.into(),
-        limits: Limits {
-            scans: 2,
-            memory: 1 << 30,
-        },
-    }
+    let table = Table::new("t", vec![path.into()]);
+    Query::new(
+        Arc::new(Tables::open(vec![table]).unwrap()),
+        sql,
+        Limits::new(2, 1 << 30),
+    )
 }
 
 #[test]

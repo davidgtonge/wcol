@@ -345,12 +345,7 @@ fn each_table_is_looked_at_by_itself() {
         std::fs::rename(&next, &path).unwrap();
     };
     write("1\n");
-    let here = Table::Files(wcol::query::Table {
-        name: "here".into(),
-        files: vec![path.clone()],
-        types: Vec::new(),
-        uncut: false,
-    });
+    let here = Table::Files(wcol::query::Table::new("here", vec![path.clone()]));
     let mode = Mode::Alone(vec![table("events", "events"), here]);
     let address = start_of(&served, mode, SETTINGS);
     let silent = served.failures.lock().unwrap();
@@ -400,12 +395,7 @@ fn a_site_that_says_nothing_holds_up_no_other() {
     let (at, elsewhere) = (silent.serve(), other.serve());
     let table = |name: &str, at: &str, files: usize| {
         let files = (0..files).map(|file| format!("{at}/{name}/{file}.parquet").into());
-        Table::Files(wcol::query::Table {
-            name: name.into(),
-            files: files.collect(),
-            types: Vec::new(),
-            uncut: false,
-        })
+        Table::Files(wcol::query::Table::new(name, files.collect()))
     };
     // Looking at these alone takes all the requests that a store may have at once.
     let mut tables: Vec<Table> = (["a", "b", "c", "d"].iter())

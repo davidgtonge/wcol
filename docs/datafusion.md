@@ -166,7 +166,7 @@ makes the file, of 10 million rows, which it downloads:
 ```text
 cd rust/wcol-datafusion/bench
 duckdb < hits.sql
-RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits_10m.parquet ../../../clickbench/wcol/queries.sql
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits=hits_10m.parquet ../../../clickbench/wcol/queries.sql
 ```
 
 - **A time is the median** of 5 runs, planning included, that the three take in turns, and of 50 for
@@ -179,7 +179,13 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits_10m.parquet ../../.
 - **"Times faster" is against the better of DataFusion's two,** query by query. Below 1, DataFusion
   alone is faster.
 - **CPU time is beside it,** as a query may be faster only for keeping more threads busy.
-- **It checks the number of rows of each answer,** not the rows: the tests of the crate do that.
+- **Planning is timed by itself too,** until there is a plan to run.
+- **It fails if two answers have different numbers of rows,** and lists the queries whose rows are
+  not all the same: ties and the last digits of an average may differ.
+- **It lists the queries that WCOL leaves whole,** with the reason, and they count in the means.
+- **For TPC-H at scale 1** run `duckdb < tpch.sql`, and give all eight tables, as
+  `lineitem=lineitem.parquet,orders=orders.parquet` and so on, and `tpch_queries.sql`. WCOL leaves
+  all 22 queries to DataFusion: 18 read a join, and Q1, Q6, Q15 and Q20 compute with decimals.
 
 ## A WCOL query as a table
 

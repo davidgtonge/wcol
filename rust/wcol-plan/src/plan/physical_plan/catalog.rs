@@ -193,7 +193,11 @@ fn day_statistics(
     distinct: Option<u64>,
     range: Option<IntRange>,
 ) -> (Option<u64>, Option<IntRange>) {
-    let day = |value: i64| value.div_euclid(Ticks::Of(unit).per_day());
+    let ticks = Ticks::Of(unit);
+    let day = |value: i64| match ticks.is_infinite(value) {
+        true => value.signum() * Ticks::Days.infinity(),
+        false => value.div_euclid(ticks.per_day()),
+    };
     let range = range.map(|(min, max)| (day(min), day(max)));
     let days = range.and_then(|(min, max)| u64::try_from(max - min + 1).ok());
     (min_known(distinct, days), range)
@@ -246,6 +250,9 @@ pub(crate) fn may_be_infinite(
             ColumnExpr::DateTrunc { column, ticks, .. }
             | ColumnExpr::AddInterval { column, ticks, .. } => {
                 may_be_infinite(column, ticks, computed, range)
+            }
+            ColumnExpr::Day { column, unit } => {
+                may_be_infinite(column, Ticks::Of(unit), computed, range)
             }
             _ => true,
         },
@@ -371,9 +378,17 @@ impl ParquetMetadataCatalog {
             | ColumnExpr::AddInterval { column: id, .. }
             | ColumnExpr::Strftime { column: id, .. }
             | ColumnExpr::Printed { column: id, .. } => (distinct(id), None),
-            ColumnExpr::DateSub { from, to, .. } => {
+            ColumnExpr::DateSub {
+                from,
+                to,
+                field,
+                ticks,
+            } => {
                 let pairs = distinct(from).zip(distinct(to));
-                (pairs.and_then(|(from, to)| from.checked_mul(to)), None)
+                let days = (range(to).zip(range(from)))
+                    .filter(|_| field == DateField::Day && ticks == [Ticks::Days; 2])
+                    .and_then(|(to, from)| arith_range(ArithOp::Sub, to, from, IntWidth::Int64));
+                (pairs.and_then(|(from, to)| from.checked_mul(to)), days)
             }
             ColumnExpr::ByteLength { text }
             | ColumnExpr::CharLength { text }
@@ -554,10 +569,16 @@ mod tests {
             field: DateField::Hour,
             ticks,
         };
+        let day_of = |column| ColumnExpr::Day {
+            column,
+            unit: TimeUnit::Micros,
+        };
         let computed = [
             (10, start(0, Ticks::Days)),
             (11, start(3, micros)),
             (12, ColumnExpr::Constant(Value::Int(i64::MAX))),
+            (13, day_of(4)),
+            (14, day_of(3)),
         ]
         .map(|(id, expr)| Computed { id, expr });
         let last = i64::from(i32::MAX);
@@ -570,7 +591,14 @@ mod tests {
         ];
         let infinite =
             |id, ticks| may_be_infinite(id, ticks, &computed, &|id: u32| ranges[id as usize]);
-        for (id, expected) in [(0, false), (1, true), (2, true), (3, true)] {
+        for (id, expected) in [
+            (0, false),
+            (1, true),
+            (2, true),
+            (3, true),
+            (13, false),
+            (14, true),
+        ] {
             assert_eq!(infinite(id, Ticks::Days), expected, "{id}");
         }
         for (id, expected) in [(4, false), (3, true), (10, false), (11, true), (12, true)] {

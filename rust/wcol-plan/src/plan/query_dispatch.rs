@@ -576,7 +576,9 @@ mod tests {
             };
             parse_arranged(sql, &[], &Names::default()).map(drop)
         };
-        for name in ["#0", "#k0", "#K12", "#s1.2", "#side", "#high", "#v"] {
+        for name in [
+            "#0", "#k0", "#K12", "#s1.2", "#side", "#between", "#high", "#v",
+        ] {
             for sql in [
                 format!("SELECT a AS \"{name}\" FROM t"),
                 format!("SELECT a FROM t \"{name}\""),

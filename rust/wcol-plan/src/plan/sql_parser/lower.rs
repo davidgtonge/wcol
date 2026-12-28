@@ -507,7 +507,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             None => expr.clone(),
             Some(values) => Expr::In {
                 left: boxed(left)?,
-                values,
+                values: values.into_iter().map(operand).collect(),
                 negated: *negated,
             },
         },
@@ -566,8 +566,18 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         | Expr::Like { .. }
         | Expr::IsNull { .. }
         | Expr::Between { .. }
-        | Expr::Call { .. }
-        | Expr::In { .. } => of_parts()?,
+        | Expr::Call { .. } => of_parts()?,
+        Expr::In {
+            left,
+            values,
+            negated,
+        } => Expr::In {
+            left: boxed(left)?,
+            values: (values.iter())
+                .map(|value| lower(value).map(operand))
+                .collect::<Result<_, _>>()?,
+            negated: *negated,
+        },
         Expr::Cast { expr, to } => cast(lower(expr)?, *to),
     })
 }
@@ -612,7 +622,7 @@ pub(super) fn between<'a>(
 /// back, as they hold for NULL as for TRUE and FALSE. A number is its comparison with 0. Any
 /// other stays `NOT`, for the planner: of a pattern's function, such as `regexp_matches`, it
 /// plans the match negated.
-fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
+pub(super) fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
     let not = |predicate: Box<Expr<'a>>| Box::new(negate(*predicate));
     match predicate {
         Expr::Compare { op, left, right } => Expr::Compare {

@@ -114,7 +114,7 @@ Refused:
 - A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT`.
 - `DISTINCT ON`.
 - `GROUP BY ALL` of a `*`; of a `SELECT` item with both an aggregate and a column outside one, such as `a + COUNT(*)`; of a window over columns without an aggregate, such as `RANK() OVER (ORDER BY g)`; and of subqueries and constants alone.
-- `ROLLUP`, `CUBE` and `GROUPING SETS` by a `BOOLEAN`, or by a column that `SELECT` writes in another case.
+- `ROLLUP`, `CUBE` and `GROUPING SETS` by a column that `SELECT` writes in another case.
 - `ORDER BY ALL` of a `*`.
 
 A quantile counts each different value of a group. The groups go to disk where they do not fit in memory, but the different values of any one group must fit, at about 75 bytes each, and 16 to 48 more for each other aggregate beside it: a median of a hundred million different numbers, without `GROUP BY`, is refused in less than some 8 GB. Between two infinities of a `FLOAT`, DuckDB's `QUANTILE_CONT` is NaN; WCOL's is infinity, as both have it of a `DOUBLE`.
@@ -141,9 +141,8 @@ Refused:
 - `FLOOR`, `CEIL`, a cast to an integer or a text, and `ROUND` to fewer digits than it has, of a `DECIMAL` or its `SUM`. Cast it to `DOUBLE` first.
 - A text compared with a number, even in quotes: `id = '1'`.
 - `CAST` to `DOUBLE` of a key that is text, or of a text's `MIN` or `MAX`. Write `TRY_CAST`, which runs.
-- Casts of a float, a truth, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
+- Casts of a float, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast, casts of a text to `BOOLEAN`, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
 - `CASE x WHEN` where `x` holds a subquery.
-- A comparison, `LIKE` or `TRUE` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
 - `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
 - `IS DISTINCT FROM`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
 
@@ -176,7 +175,9 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - A column of plain whole numbers next to `'2020-01-02'` is read as days since 1970.
 - A number next to a `FLOAT`, as in `f = 0.1`, is the `FLOAT` nearest it, as in DuckDB. One with an exponent, such as `1e-1`, is a `DOUBLE`, and no `FLOAT` is equal to 0.1 as a `DOUBLE`.
 - A `DECIMAL` compares exactly: `dec = 1.155` on a `DECIMAL(4, 2)` matches no row, and `dec > 1.155` matches the rows above 1.15.
-- `TRUE` and `FALSE` are the numbers 1 and 0, which a `BOOLEAN` column holds. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
+- A condition is a `BOOLEAN`, and may stand where any value may: `SELECT a > b AS over, x IS NULL, status LIKE 'p%', TRUE`, `GROUP BY status = 'paid'`, `SUM(a > b)`. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
+- A `BOOLEAN` is 1 or 0 in a JSON answer, a column of a file or a condition alike. Arrow, Python, Node.js and an exported Parquet file have a boolean.
+- Beside a number a `BOOLEAN` counts as 1 or 0: `b = 1`, `COALESCE(b, 5)`. `CAST(b AS VARCHAR)` is `true` or `false`. `CAST(x AS BOOLEAN)` takes a number or a `BOOLEAN`, but not a text. Arithmetic of a `BOOLEAN`, `b + 1` or `n + (SELECT MAX(b) FROM t)`, is refused, as in DuckDB: write `CAST(b AS INTEGER) + 1`. `AVG(b)`, `MAX(b) + 1` and a `BOOLEAN` beside a `DOUBLE` or `DECIMAL` in `CASE` or `COALESCE` run, with its 1 or 0, where DuckDB refuses them.
 - A `UUID` cannot be compared with a text.
 
 ### Computing
@@ -192,7 +193,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - `DATE_DIFF` counts the boundaries crossed, and `DATE_SUB` the whole units, from `'year'` to `'millisecond'`, `DATE_DIFF` not in weeks: from 23:00 to 01:00 is a day by the first and none by the second. Between two `TIMESTAMP`s in UTC with microseconds `DATE_SUB` is exact, and DuckDB's may differ.
 - `CAST(x AS DATE)` of a `TIMESTAMP` that is not in UTC is its day. A text column cannot be cast to a `DATE`.
 - `INTERVAL '1 year'`, `INTERVAL '3' MONTH`, `INTERVAL 5 DAY` and `'1 day'::INTERVAL` can be added to or taken from a `DATE` or `TIMESTAMP`, a literal or a column, which gives a `TIMESTAMP`, as in DuckDB: in microseconds, or in nanoseconds of a `TIMESTAMP` in nanoseconds. An interval is one constant: whole numbers of `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century` or `millennium`, singular or plural. Months are added first, and a day past the end of the new month becomes its last day: `DATE '2020-01-31' + INTERVAL 1 MONTH` is `2020-02-29 00:00:00`. A result past the range of a `TIMESTAMP` fails the query.
-- Infinite dates and times are not supported: `TIMESTAMP 'infinity' - INTERVAL 1 DAY` gives a finite time, where DuckDB gives `infinity`.
+- An infinite date or time in a file prints as `infinity`, but WCOL computes with it as with any other: moved by an `INTERVAL` it is finite, where in DuckDB it stays infinite.
 - A `TIMESTAMP` in UTC takes hours and shorter units only: DuckDB moves one by days and months in its time zone. A column, a result or a sum of intervals cannot itself be an `INTERVAL`.
 - `CAST(x AS VARCHAR)` of a `DATE` or `TIMESTAMP` is DuckDB's text, a `TIMESTAMP` in UTC with `+00` after it: `2020-01-02`, `2020-01-02 03:04:05.12`, and `0044-03-15 (BC)`.
 - `STRFTIME(x, format)` of a `DATE` or `TIMESTAMP` is DuckDB's text, of one format for every row: `%Y`, `%y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%b`, `%B`, `%a`, `%A`, `%j` and `%%`, and any other text as it stands. Other codes, an empty format and one that writes more than 256 bytes are refused. A fraction of a second is dropped. A `TIMESTAMP` in UTC is written in UTC, as `EXTRACT` reads it, which is DuckDB's answer with its `TimeZone` set to `UTC`.

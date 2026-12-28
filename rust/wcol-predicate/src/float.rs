@@ -54,7 +54,7 @@ fn literal_f64(value: &Literal) -> Option<f64> {
 }
 
 /// The floats that compare so with `value`; `None` where it is a text that names none.
-pub fn compile_compare(op: CmpOp, value: &Literal) -> Option<FloatPred> {
+pub(crate) fn compile_compare(op: CmpOp, value: &Literal) -> Option<FloatPred> {
     const LEAST: f64 = f64::NEG_INFINITY;
     const MOST: f64 = f64::INFINITY;
     let v = literal_f64(value)?;
@@ -82,7 +82,7 @@ pub fn compile_compare(op: CmpOp, value: &Literal) -> Option<FloatPred> {
 
 /// The floats `values` lists, or, `negated`, all others; `None` where one is a text that names
 /// none.
-pub fn compile_in(values: &[Literal], negated: bool) -> Option<FloatPred> {
+pub(crate) fn compile_in(values: &[Literal], negated: bool) -> Option<FloatPred> {
     let keys = values.iter().map(|value| literal_f64(value).map(float_key));
     let list = List::of(keys.collect::<Option<Vec<_>>>()?);
     Some(if !negated && list.is_empty() {
@@ -90,4 +90,28 @@ pub fn compile_in(values: &[Literal], negated: bool) -> Option<FloatPred> {
     } else {
         FloatPred::In { list, negated }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_float_pred_variants_cover_the_enum() {
+        let one = Literal::float(1.0);
+        let compare = |op| compile_compare(op, &one).unwrap();
+        assert!(matches!(compare(CmpOp::Eq), FloatPred::Range { .. }));
+        assert!(matches!(compare(CmpOp::NotEq), FloatPred::NotEq(_)));
+        let one = [one.clone()];
+        let of = |values: &[Literal], negated| compile_in(values, negated).unwrap();
+        assert!(matches!(of(&[], false), FloatPred::Never));
+        assert!(matches!(
+            of(&one, false),
+            FloatPred::In { negated: false, .. }
+        ));
+        assert!(matches!(
+            of(&one, true),
+            FloatPred::In { negated: true, .. }
+        ));
+    }
 }

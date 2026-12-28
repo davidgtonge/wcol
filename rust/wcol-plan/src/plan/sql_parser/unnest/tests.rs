@@ -11,10 +11,11 @@ pub fn unnested(sql: &str) -> Result<Written<'_>, PlanError> {
     let names = Box::leak(Box::default());
     let table = TableShape {
         name: "t",
-        columns: vec!["k", "f"],
+        columns: vec!["k", "f", "s"],
         #[cfg(feature = "trino")]
         alike: Vec::new(),
-        joins_on: vec![true, false],
+        joins_on: vec![true, false, true],
+        is_bytes: vec![false, false, true],
         rows: 1,
         values: Box::new(|_| None),
     };
@@ -440,7 +441,7 @@ fn refuses_what_it_does_not_rewrite_by_name() {
         }
     }
     refuses(
-        "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.k <> h.k) GROUP BY k",
+        "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.s <> h.s) GROUP BY k",
         "but on an equality",
     );
     refuses(

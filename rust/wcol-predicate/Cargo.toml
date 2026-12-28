@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Typed predicate compile, mask operations, and batch filter evaluation"
-publish = false
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true

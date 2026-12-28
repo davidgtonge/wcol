@@ -104,7 +104,7 @@ fn rewrite<'a>(
     set_operation(query, &ctes, names)?;
     join(query, &ctes, names);
     sets_as_exists(query);
-    extremes(query);
+    extremes(query, &ctes, tables);
     semi_join(query, &ctes, tables)?;
     exists_to_in(query, &ctes)?;
     ranks(query, &ctes, names);

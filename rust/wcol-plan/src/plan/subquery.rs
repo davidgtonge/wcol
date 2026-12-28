@@ -180,6 +180,7 @@ impl Sources {
                 name: &table.name,
                 columns: leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
                 joins_on: leaves.iter().map(|leaf| joins_on(leaf.physical)).collect(),
+                is_bytes: (leaves.iter().map(|leaf| leaf.physical.is_bytes())).collect(),
                 #[cfg(feature = "trino")]
                 alike: leaves.iter().map(alike).collect(),
                 rows: files.iter().map(|(_, file)| file.rows()).sum(),

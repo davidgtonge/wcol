@@ -184,6 +184,9 @@ fn cast_statistics(
         }
         CastTo::Int64 | CastTo::TryInt64 => (distinct, range),
         CastTo::Float | CastTo::TryFloat => (distinct, None),
+        // Those it keeps are the column's own.
+        CastTo::Digits(_) | CastTo::TryDigits(_) => (distinct, range),
+        CastTo::Shortened(_) => (distinct, None),
     }
 }
 

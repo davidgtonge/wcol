@@ -562,3 +562,50 @@ fn an_integer_quotient_does_not_open() {
     let said = "not a number expression: an integer quotient";
     assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, said));
 }
+
+/// An integer is cast to a DECIMAL of so many digits, and to one of fewer places, as DuckDB casts
+/// one: half away from zero, and at 10^digits it fails or, tried, is NULL.
+#[test]
+fn a_decimals_digits_are_checked_and_rounded_off() {
+    const MOST: i64 = 1_000_000_000_000_000_000;
+    let cast = |values: &[i64], to| {
+        let rows = values.len();
+        let column = WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I64(values),
+            present: &vec![1; rows],
+        };
+        let expr = ColumnExpr::Cast { column: 0, to };
+        let found = computed(expr, (rows, &[column]), &[Int64], &[], None)?;
+        let int = |value| match value {
+            Some(Num::Int(value)) => Some(value),
+            _ => None,
+        };
+        Ok::<_, String>(found.into_iter().map(int).collect::<Vec<_>>())
+    };
+    let near = [999, -999, 1000, -1000];
+    let kept = vec![Some(999), Some(-999), None, None];
+    assert_eq!(cast(&near, CastTo::TryDigits(3)), Ok(kept));
+    assert_eq!(
+        cast(&near[..2], CastTo::Digits(3)),
+        Ok(vec![Some(999), Some(-999)])
+    );
+    for past in [&near[2..3], &near[3..]] {
+        assert!(cast(past, CastTo::Digits(3)).unwrap_err().contains("row 0"));
+    }
+    let edges = [MOST - 1, 1 - MOST, MOST, i64::MIN];
+    let kept = vec![Some(MOST - 1), Some(1 - MOST), None, None];
+    assert_eq!(cast(&edges, CastTo::TryDigits(18)), Ok(kept));
+    assert_eq!(cast(&[0, 1], CastTo::TryDigits(0)), Ok(vec![Some(0), None]));
+
+    let ties = [125, -125, 124, -124, 0];
+    let rounded = [13, -13, 12, -12, 0].map(Some).to_vec();
+    assert_eq!(cast(&ties, CastTo::Shortened(1)), Ok(rounded));
+    let ends = [i64::MAX, i64::MIN, MOST / 2, MOST / 2 - 1];
+    let rounded = [9, -9, 1, 0].map(Some).to_vec();
+    assert_eq!(cast(&ends, CastTo::Shortened(18)), Ok(rounded));
+    assert_eq!(
+        cast(&ends, CastTo::Shortened(0)),
+        Ok(ends.map(Some).to_vec())
+    );
+}

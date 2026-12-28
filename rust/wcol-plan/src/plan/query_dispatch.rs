@@ -147,7 +147,7 @@ pub(crate) fn computed_catalog_column(
     let may_be_null = match *expr {
         ColumnExpr::Case { .. }
         | ColumnExpr::Cast {
-            to: CastTo::TryInt32 | CastTo::TryInt64 | CastTo::TryFloat,
+            to: CastTo::TryInt32 | CastTo::TryInt64 | CastTo::TryFloat | CastTo::TryDigits(_),
             ..
         }
         | ColumnExpr::Arith {

@@ -157,10 +157,11 @@ impl Columns<'_, '_> {
                 AggFn::Quantile(_) => self.number_kind(arg).between(),
             },
             Expr::Window(window) => self.number_kind(&window.function),
-            Expr::Cast { expr, to } => self.number_kind(expr).cast(match to.kind {
-                CastKind::Double => Double,
-                _ => Integer,
-            }),
+            Expr::Cast { expr, to } => match to.kind {
+                CastKind::Decimal { .. } => Scaled,
+                CastKind::Double => self.number_kind(expr).cast(Double),
+                _ => self.number_kind(expr).cast(Integer),
+            },
             Expr::Case {
                 branches,
                 otherwise,

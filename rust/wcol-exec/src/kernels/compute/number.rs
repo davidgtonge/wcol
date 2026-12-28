@@ -79,6 +79,8 @@ enum IntOp {
     Cast(Fit),
     /// A `TRY_CAST`: a value past them is NULL.
     TryCast(Fit),
+    /// Its last digits rounded off, those below this power of ten.
+    Shorten(i64),
     /// A date's or time's field, or its start, of values counting this many a day.
     Part(DateField, i64),
     Trunc(DateField, i64),
@@ -109,6 +111,8 @@ enum IntArith {
 enum Fit {
     Int32,
     Int64,
+    /// Those nearer zero than this power of ten.
+    Below(i64),
 }
 
 /// Integers of floats.
@@ -124,6 +128,7 @@ impl Fit {
         let width = match self {
             Fit::Int32 => INT32,
             Fit::Int64 => INT64,
+            Fit::Below(limit) => 1 - limit..=limit - 1,
         };
         Some(value).filter(|value| width.contains(value))
     }
@@ -134,6 +139,7 @@ impl Fit {
         let fits = match self {
             Fit::Int32 => (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x),
             Fit::Int64 => (-TWO_63..TWO_63).contains(&x),
+            Fit::Below(limit) => x.abs() < limit as f64,
         };
         fits.then_some(x as i64)
     }
@@ -181,7 +187,7 @@ impl Number {
                 (left, Some(right), kernel)
             }
             ColumnExpr::Cast { column, to } => {
-                (column, None, Kernel::cast(to, float(column), batch_rows))
+                (column, None, Kernel::cast(to, float(column), batch_rows)?)
             }
             ColumnExpr::Math { column, f } => {
                 let kernel = Kernel::Floats(FloatOp::Math(f), Buffers::one(batch_rows));
@@ -321,6 +327,9 @@ impl Number {
                     }
                     IntOp::Cast(fit) => checked(one, out, present, kept, |x, _| fit.keeps(x)),
                     IntOp::TryCast(fit) => tried(a, a_present, out, present, |x| fit.keeps(x)),
+                    IntOp::Shorten(power) => {
+                        checked(one, out, present, kept, |x, _| Some(shortened(x, power)))
+                    }
                     IntOp::Part(field, per_day) => {
                         date_part(one, out, present, kept, field, per_day)
                     }
@@ -446,10 +455,14 @@ impl Kernel {
     }
 
     /// A cast to `to`, of floats or else of integers.
-    fn cast(to: CastTo, of_floats: bool, batch_rows: usize) -> Self {
+    fn cast(to: CastTo, of_floats: bool, batch_rows: usize) -> WcolResult<Self> {
         let ints = |op| Self::Ints(op, Buffers::one(batch_rows));
         let floats = |op| Self::FloatsToInts(op, Buffers::one(batch_rows));
-        match (to, of_floats) {
+        let power = |digits: u8| {
+            (10i64.checked_pow(digits.into()))
+                .ok_or("not a number expression: a digit past 64 bits")
+        };
+        Ok(match (to, of_floats) {
             (CastTo::Float | CastTo::TryFloat, _) => {
                 Self::Floats(FloatOp::Cast, Buffers::one(batch_rows))
             }
@@ -461,8 +474,30 @@ impl Kernel {
             (CastTo::Int64, false) => ints(IntOp::Cast(Fit::Int64)),
             (CastTo::TryInt32, false) => ints(IntOp::TryCast(Fit::Int32)),
             (CastTo::TryInt64, false) => ints(IntOp::TryCast(Fit::Int64)),
-        }
+            (CastTo::Digits(digits), true) => floats(FloatToInt::Cast(Fit::Below(power(digits)?))),
+            (CastTo::TryDigits(digits), true) => {
+                floats(FloatToInt::TryCast(Fit::Below(power(digits)?)))
+            }
+            (CastTo::Digits(digits), false) => ints(IntOp::Cast(Fit::Below(power(digits)?))),
+            (CastTo::TryDigits(digits), false) => ints(IntOp::TryCast(Fit::Below(power(digits)?))),
+            (CastTo::Shortened(digits), false) => ints(IntOp::Shorten(power(digits)?)),
+            (CastTo::Shortened(_), true) => {
+                return Err("not a number expression: the digits of a float".into())
+            }
+        })
     }
+}
+
+/// `x` in units `power` times as large, half away from zero.
+fn shortened(x: i64, power: i64) -> i64 {
+    let (whole, rest) = (x / power, x % power);
+    // Twice the rest of 10^18 passes no `i64`, and of 1 there is none.
+    whole
+        + if 2 * rest.abs() >= power {
+            rest.signum()
+        } else {
+            0
+        }
 }
 
 /// Two operands' values and presence.

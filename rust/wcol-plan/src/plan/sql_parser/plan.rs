@@ -32,6 +32,7 @@ mod pattern;
 mod read_filters;
 mod scaled;
 mod single;
+mod to_decimal;
 mod truth;
 #[cfg(test)]
 mod typed_tests;

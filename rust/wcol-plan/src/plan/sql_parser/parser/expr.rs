@@ -460,6 +460,9 @@ impl<'a> Parser<'a> {
             CastKind::Double if name.eq_ignore_ascii_case("double") => {
                 self.eat_ident_word("precision")?;
             }
+            CastKind::Decimal { .. } if self.eat(TokKind::LParen)? => {
+                to.kind = self.parse_decimal()?;
+            }
             CastKind::Timestamp { utc: false } if name.eq_ignore_ascii_case("timestamp") => {
                 let with = self.eat_ident_word("with")?;
                 if with || self.eat_ident_word("without")? {
@@ -473,6 +476,26 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         Ok(to)
+    }
+
+    /// `10, 2)` or `10)`, of a DECIMAL whose bracket is open.
+    fn parse_decimal(&mut self) -> PResult<CastKind> {
+        let at = self.cur.start;
+        let digits = self.parse_u64()?;
+        let scale = match self.eat(TokKind::Comma)? {
+            true => self.parse_u64()?,
+            false => 0,
+        };
+        self.expect(TokKind::RParen)?;
+        match (u8::try_from(digits), u8::try_from(scale)) {
+            (Ok(digits @ 1..=38), Ok(scale)) if scale <= digits => {
+                Ok(CastKind::Decimal { digits, scale })
+            }
+            _ => Err(ParseError::unsupported(
+                "a DECIMAL but of 1 to 38 digits, no more of them after its point",
+                at,
+            )),
+        }
     }
 
     /// `CASE WHEN p THEN x ... [ELSE y] END`, from its `CASE`. `CASE value WHEN x THEN ...` is

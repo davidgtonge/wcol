@@ -153,8 +153,17 @@ pub(super) fn group_operand(
         distinct,
     } = expr
     {
-        reads_numbers(*func, arg, cols)?;
-        return aggregate_operand(*func, arg, *distinct, cols, groups);
+        let planned = groups.agg.aggregates.len();
+        let operand = aggregate_operand(*func, arg, *distinct, cols, groups);
+        // Asked only of one that failed or reads a text, as asking copies the columns.
+        let of_text = |added: &AggExpr| {
+            let kind = added.column.and_then(|id| cols.kind(id));
+            kind == Some(ColumnKind::Text)
+        };
+        if operand.is_err() || groups.agg.aggregates[planned..].iter().any(of_text) {
+            reads_numbers(*func, arg, cols)?;
+        }
+        return operand;
     }
     if let Some(key) =
         (cols.find(expr)).and_then(|id| groups.agg.group_by.iter().position(|&k| k == id))

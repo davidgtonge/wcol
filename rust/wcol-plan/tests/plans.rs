@@ -91,14 +91,10 @@ fn create_model_plans_its_select_as_a_row_graph() {
     };
     assert_eq!(name, "m");
     assert_eq!(options.clusters, 2);
-    let ExecutionPlan::Graph(ExecutionGraph {
-        tasks, root_output, ..
-    }) = exec
-    else {
+    let ExecutionPlan::Graph(graph) = exec else {
         panic!("model input should be a physical row graph");
     };
-    assert!(!tasks.is_empty());
-    assert_eq!(root_output, RootOutputKind::Rows);
+    assert_eq!(graph.root_output(), Ok(RootOutputKind::Rows));
 }
 
 /// Exchange keys of the one hash exchange in `sql`'s plan on the 500k hits subset.

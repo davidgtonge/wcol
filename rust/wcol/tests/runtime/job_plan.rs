@@ -114,10 +114,10 @@ fn run_graph(file: &[u8], exec: &ExecutionPlan) -> (RootOutputKind, Vec<Vec<u8>>
 }
 
 fn root_output(exec: &ExecutionPlan) -> RootOutputKind {
-    let ExecutionPlan::Graph(ExecutionGraph { root_output, .. }) = exec else {
+    let ExecutionPlan::Graph(graph) = exec else {
         panic!("expected a graph");
     };
-    *root_output
+    graph.root_output().unwrap()
 }
 
 fn export_sized(

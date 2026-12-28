@@ -7,6 +7,13 @@ impl<'a> Parser<'a> {
     /// `[WITH ...] select [op select ...] [ORDER BY ...] [LIMIT ...]`: a query, INTERSECT binding
     /// tighter than UNION and EXCEPT, and its ORDER BY and LIMIT the whole set operation's.
     pub(super) fn parse_select(&mut self) -> PResult<Written<'a>> {
+        let outer = std::mem::take(&mut self.windows);
+        let query = self.parse_own_select()?;
+        self.windows = outer;
+        Ok(query)
+    }
+
+    fn parse_own_select(&mut self) -> PResult<Written<'a>> {
         let with = self.parse_with()?;
         let mut query = self.parse_intersection()?;
         while let Some(op) = self.parse_set_op(&[SetOpKind::Union, SetOpKind::Except])? {
@@ -142,10 +149,11 @@ impl<'a> Parser<'a> {
         Ok(Written::plain(vec![Expr::Star], source))
     }
 
-    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [QUALIFY ...]`, its
-    /// source a name, a nested query or a join of them; one row without FROM.
+    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [WINDOW ...]
+    /// [QUALIFY ...]`, its source a name, a nested query or a join of them; one row without FROM.
     fn parse_select_core(&mut self) -> PResult<Written<'a>> {
         self.expect(TokKind::KwSelect)?;
+        self.windows = self.windows_ahead()?;
         let mut distinct = self.eat_distinct()?;
         let first_of = match distinct {
             true => self.parse_distinct_on()?,
@@ -181,10 +189,13 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.parse_windows()?;
         let qualify = match self.eat_ident_word("QUALIFY")? {
             true => Some(self.parse_value()?),
             false => None,
         };
+        // As in DuckDB, an ORDER BY does not have them.
+        self.windows.clear();
         if let Some(at) = grouped_all {
             let all = by_all::keys(&select).map_err(|msg| ParseError::unsupported(msg, at))?;
             // Groups are distinct rows already, and so is an aggregate's one.

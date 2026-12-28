@@ -5,6 +5,7 @@ mod distinct_on;
 mod expr;
 mod predicate;
 mod query;
+mod window_clause;
 
 use super::*;
 use std::borrow::Cow;
@@ -39,6 +40,16 @@ pub(super) struct Parser<'a> {
     pub(super) with: Vec<Ident<'a>>,
     /// The keys of a DISTINCT ON just read, whose query's ORDER BY says which rows are first.
     first_of: Vec<Expr<'a>>,
+    /// Those the WINDOW clause of the query being read names.
+    windows: Vec<(Ident<'a>, Over<'a>)>,
+}
+
+/// What a window function is over, as `OVER (...)` or a WINDOW clause writes it.
+#[derive(Clone)]
+struct Over<'a> {
+    partition: Vec<Expr<'a>>,
+    order: Vec<OrderItem<'a>>,
+    frame: Option<WindowFrame>,
 }
 
 /// `"sales"."orders"`: a table by its database, or by its catalog and database.
@@ -75,6 +86,7 @@ impl<'a> Parser<'a> {
             within: Vec::new(),
             with: Vec::new(),
             first_of: Vec::new(),
+            windows: Vec::new(),
         })
     }
 
@@ -181,10 +193,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether the token is a name that may alias what precedes it: not a word that goes on
-    /// with a join, a set operation or the rows to fetch.
+    /// with a join, a set operation, a window or the rows to fetch.
     fn alias_follows(&self) -> bool {
         let words = "join inner left right full cross natural semi anti asof positional on using \
-                     union intersect except qualify fetch";
+                     union intersect except qualify window fetch";
         self.is_name() && !words.split(' ').any(|word| self.cur_is(word))
     }
 

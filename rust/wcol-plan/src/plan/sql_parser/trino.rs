@@ -9,7 +9,7 @@ use super::lexer::{Lexer, TokKind};
 use super::walk::{children, children_mut, exprs_mut, size, visit_queries};
 use super::{
     AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, Names as MadeUp, PlanError,
-    Query, SelectItem, Source, TableShape, Written,
+    Query, SelectItem, Source, TableShape, TruthsOf, Written,
 };
 use regex::Pattern;
 
@@ -299,6 +299,19 @@ impl<'c, 'a> Names<'c, 'a> {
                     return Err("the least or greatest of doubles");
                 }
                 AggFn::Min | AggFn::Max => {}
+                // There a count of no row is 0.
+                AggFn::Truths(truths) if truths.of == TruthsOf::Count => {
+                    if truths.name != "count_if" || *distinct {
+                        return Err("a function that may differ");
+                    }
+                    let when = std::mem::replace(&mut **arg, Expr::Null);
+                    **arg = Expr::Case {
+                        branches: vec![(when, Expr::Int(1))],
+                        otherwise: None,
+                    };
+                    *func = AggFn::Count;
+                }
+                AggFn::Truths(_) => {}
                 // Trino's name for it is another: see `read_call`.
                 AggFn::ApproxDistinct => return Err("a function that may differ"),
                 AggFn::Spread(_) | AggFn::Quantile(_) => {

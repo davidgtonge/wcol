@@ -110,7 +110,7 @@ pub(crate) fn id_room(footer: &Footer, column: usize) -> IdRoom {
 
 /// The row groups a scan reads: those of some rows.
 fn read_row_groups(footer: &Footer) -> impl Iterator<Item = usize> + Clone + '_ {
-    (0..footer.row_groups.len()).filter(|&g| footer.row_groups[g] > 0)
+    (0..footer.row_groups().len()).filter(|&g| footer.row_groups()[g] > 0)
 }
 
 fn bytes<T>(len: usize) -> usize {
@@ -384,7 +384,7 @@ pub(crate) fn check(footer: &Footer, config: &Config) -> Result<(), Error> {
 
 /// Check that this build decompresses every chunk of `columns`, which [`check_columns`] passed.
 pub(crate) fn check_decodes(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
-    for row_group in 0..footer.row_groups.len() {
+    for row_group in 0..footer.row_groups().len() {
         for &column in columns {
             let codec = chunk_codec(footer, row_group, column);
             if !codec.decodes() {
@@ -404,7 +404,7 @@ pub(crate) fn codecs<'a>(
     footer: &'a Footer,
     columns: &'a [usize],
 ) -> impl Iterator<Item = Codec> + 'a {
-    let row_groups = 0..footer.row_groups.len();
+    let row_groups = 0..footer.row_groups().len();
     row_groups.flat_map(move |g| columns.iter().map(move |&c| chunk_codec(footer, g, c)))
 }
 
@@ -428,7 +428,7 @@ fn check_columns(footer: &Footer, columns: &[usize]) -> Result<(), Error> {
         footer
             .layout(column)
             .map_err(|why| unsupported(None, why))?;
-        for row_group in 0..footer.row_groups.len() {
+        for row_group in 0..footer.row_groups().len() {
             footer
                 .column_type(row_group, column)
                 .map_err(|why| unsupported(Some(row_group), why))?;

@@ -46,7 +46,7 @@ struct Run {
 
 /// Scan with `config` through the simulated host, with `latency` seconds a read.
 fn simulate(bytes: &[u8], footer: &Footer, config: Config, latency: f64) -> Run {
-    let row_groups = footer.row_groups.len();
+    let row_groups = footer.row_groups().len();
     let mut scanner = Scanner::new(footer.clone(), config, Fusion::default()).unwrap();
     let mut run = Run::default();
     let mut clock = 0.0;

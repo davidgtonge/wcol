@@ -141,7 +141,7 @@ impl Scanner {
         let Fusion { roles, specs, rows } = fusion;
         let n = config.columns.len();
         let every = roles.is_empty() || roles.len() == n;
-        if !every || !rows.fits(&footer.row_groups) {
+        if !every || !rows.fits(footer.row_groups()) {
             return Err(Error::Config(Setting::Fusion));
         }
         let physical = |k: usize| physical(&footer, config.columns[k]);
@@ -290,6 +290,7 @@ impl Scanner {
     }
 
     /// Buffers dropped so far because the queue's head would otherwise have waited forever.
+    #[cfg(feature = "test-support")]
     pub fn drops(&self) -> u64 {
         self.window.drops
     }
@@ -398,7 +399,7 @@ impl Scanner {
     /// Queue the row groups given, and begin the first if none is being decoded.
     fn admit(&mut self, given: &[usize]) -> Result<(), Error> {
         let room = self.config.queued_row_groups - self.given.row_groups().len();
-        let known = given.iter().all(|&g| g < self.footer.row_groups.len());
+        let known = given.iter().all(|&g| g < self.footer.row_groups().len());
         let counted = (1..=room).contains(&given.len());
         if self.supply == Supply::Ended || !counted || !known {
             return Err(Error::RowGroups);
@@ -406,7 +407,7 @@ impl Scanner {
         self.supply = Supply::Open;
         let idle = self.given.row_groups().is_empty();
         for &g in given {
-            let rows = self.footer.row_groups[g];
+            let rows = self.footer.row_groups()[g];
             let chunks = self.config.columns.iter().map(|&column| {
                 let chunk = self.footer.chunk(g, column);
                 let end = chunk.start + if rows == 0 { 0 } else { chunk.len };
@@ -425,7 +426,7 @@ impl Scanner {
     fn begin(&mut self) -> Result<(), Error> {
         self.current.clear();
         while let Some(&g) = self.given.row_groups().first() {
-            let rows = self.footer.row_groups[g];
+            let rows = self.footer.row_groups()[g];
             if rows == 0 {
                 self.given.pop();
                 continue;
@@ -484,7 +485,7 @@ impl Scanner {
             output.keep_from(rows, &mut self.strings[region.clone()]);
         }
         self.current.done += rows as u64;
-        let total = self.footer.row_groups[self.given.row_groups()[0]];
+        let total = self.footer.row_groups()[self.given.row_groups()[0]];
         if self.current.done < total {
             self.fill(total);
             return Ok(());

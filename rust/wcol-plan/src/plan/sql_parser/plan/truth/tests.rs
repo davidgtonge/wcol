@@ -105,6 +105,8 @@ fn a_truth_beside_a_number_is_a_number() {
         ("MAX(b) + 1", Print::Plain),
         ("(COUNT(*) > 1) + 1", Print::Plain),
         ("COUNT(*) > 1", Print::Boolean),
+        ("BOOL_OR(n > 1)", Print::Boolean),
+        ("COUNT_IF(b)", Print::Plain),
     ] {
         let (_, items) = plan(&format!("SELECT {value} AS v FROM t")).unwrap();
         assert_eq!(items[0].print, print, "{value}");
@@ -147,8 +149,30 @@ fn what_no_truth_takes_is_refused() {
         "CAST(s AS BOOLEAN)",
         "MEDIAN(b)",
         "s AND b",
+        "BOOL_AND(n)",
+        "COUNT_IF(n) OVER ()",
     ] {
         let sql = format!("SELECT {value} AS v FROM t");
         assert!(plan(&sql).is_err(), "{value}");
+    }
+}
+
+/// An aggregate of conditions is one of their 1s and 0s, which skips a NULL as it does.
+#[test]
+fn an_aggregate_of_conditions_is_one_of_numbers() {
+    let aggregates = |sql: &str| {
+        let (plan, _) = plan(&format!("SELECT {sql} FROM t")).unwrap();
+        plan.aggregate().unwrap().aggregates.clone()
+    };
+    for (written, plain) in [
+        ("BOOL_OR(n > 1)", "MAX(n > 1)"),
+        ("BOOL_AND(b)", "MIN(b)"),
+        ("COUNT_IF(n > 1)", "SUM(n > 1)"),
+        (
+            "COUNTIF(b) FILTER (WHERE n > 1)",
+            "SUM(b) FILTER (WHERE n > 1)",
+        ),
+    ] {
+        assert_eq!(aggregates(written), aggregates(plain), "{written}");
     }
 }

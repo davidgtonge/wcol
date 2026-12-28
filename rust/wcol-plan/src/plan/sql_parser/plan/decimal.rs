@@ -149,7 +149,7 @@ impl Columns<'_, '_> {
                 }
             }
             Expr::Agg { func, arg, .. } => match func {
-                AggFn::Count | AggFn::ApproxDistinct => Integer,
+                AggFn::Count | AggFn::ApproxDistinct | AggFn::Truths(_) => Integer,
                 AggFn::Avg => self.number_kind(arg).computed().cast(Double),
                 AggFn::Sum if self.number_kind(arg) == Single => Double,
                 AggFn::Spread(_) => Double,

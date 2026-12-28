@@ -197,13 +197,14 @@ fn a_cast_names_its_type_as_trino_does() {
         "int4",
         "text",
         "datetime",
-        "timestamptz",
-        "TIMESTAMP WITH TIME ZONE",
     ] {
         let sql = format!("SELECT CAST('2020-01-01' AS {to}) AS c FROM t");
         let why = "a cast but to INTEGER, BIGINT, DOUBLE, BOOLEAN, VARCHAR, DATE or TIMESTAMP";
         assert_eq!(refused(&sql, &COLUMNS), Err(why), "{to}");
     }
+    let sql = "SELECT CAST('2020-01-01' AS TIMESTAMP WITH TIME ZONE) AS c FROM t";
+    let why = "a TIMESTAMP with a time zone, there of milliseconds";
+    assert_eq!(refused(sql, &COLUMNS), Err(why));
 }
 
 #[test]

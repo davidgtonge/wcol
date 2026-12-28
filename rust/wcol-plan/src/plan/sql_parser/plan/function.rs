@@ -129,6 +129,7 @@ impl Columns<'_, '_> {
                 [text, Expr::Str(pattern), Expr::Str(replacement), Expr::Str(options)],
             ) => self.regexp_replace(text, pattern, replacement, options)?,
             (Lower, [text]) => self.map_text(text, TextMap::Lower)?,
+            (Md5, [text]) => self.map_text(text, TextMap::Md5)?,
             (Upper, [text]) => self.map_text(text, TextMap::Upper)?,
             (Trim, args) => self.trim(Ends::Both, args)?,
             (Ltrim, args) => self.trim(Ends::Start, args)?,

@@ -114,6 +114,7 @@ const REPLACE: u8 = 4;
 const SUBSTRING: u8 = 5;
 const AFFIX: u8 = 6;
 const SPLIT_PART: u8 = 9;
+const MD5: u8 = 10;
 
 fn read_type(cur: &mut Cursor<'_>) -> Result<Type, Malformed> {
     match cur.u8()? {
@@ -381,6 +382,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                 }
                 TextMap::Lower => out.push(LOWER),
                 TextMap::Upper => out.push(UPPER),
+                TextMap::Md5 => out.push(MD5),
                 TextMap::Trim { ends, of } => {
                     out.push(TRIM);
                     out.push(ends_tag(*ends));
@@ -546,6 +548,7 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
                     replacement: cur.text()?,
                 },
                 LOWER => TextMap::Lower,
+                MD5 => TextMap::Md5,
                 UPPER => TextMap::Upper,
                 TRIM => TextMap::Trim {
                     ends: cur.tag(&ENDS, "choice of ends")?,

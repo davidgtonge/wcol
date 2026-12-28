@@ -826,7 +826,7 @@ fn a_text_function_becomes_a_text_column() {
     assert_eq!(texts.aggregate().unwrap().group_by, vec![4]);
     let chained = plan(
         "SELECT LOWER(TRIM(URL, ' ')) AS k, SUBSTRING(UPPER(URL), 2, 3), SUBSTR(URL, 2), \
-         REPLACE(URL, 'a', 'bc') FROM hits GROUP BY 1, 2, 3, 4",
+         REPLACE(URL, 'a', 'bc'), MD5(URL) FROM hits GROUP BY 1, 2, 3, 4, 5",
     )
     .unwrap();
     let map = |text, map| ColumnExpr::MapText { text, map };
@@ -859,11 +859,14 @@ fn a_text_function_becomes_a_text_column() {
                 }
             ),
             map(2, TextMap::Replace { from, to }),
+            map(2, TextMap::Md5),
         ]
     );
     for sql in [
         "SELECT REGEXP_REPLACE(Income, 'a', 'b') AS k FROM hits GROUP BY k",
         "SELECT LOWER(Income) AS k FROM hits GROUP BY k",
+        "SELECT MD5(Income) AS k FROM hits GROUP BY k",
+        "SELECT MD5(URL, URL) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, 0, 2) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, -2, 2) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, 1, 0 - 1) AS k FROM hits GROUP BY k",

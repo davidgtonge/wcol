@@ -177,6 +177,7 @@ fn an_expression_is_typed_by_its_parts() {
         ("POSITION('a' IN name)", Int53),
         ("UPPER(name)", Text),
         ("UPPER(raw)", Text),
+        ("MD5(name)", Text),
         ("CONCAT(name, small)", Text),
         ("EXTRACT(YEAR FROM day)", Int53),
         ("YEAR(day)", Int53),

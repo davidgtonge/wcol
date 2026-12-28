@@ -152,6 +152,8 @@ pub enum TextMap {
         separator: String,
         part: i64,
     },
+    /// The MD5 of its bytes, in 32 lower-case hexadecimal digits.
+    Md5,
     /// `before`, the value, then `after`: `||` of one text column and constants.
     Affix {
         before: String,

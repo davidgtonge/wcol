@@ -90,6 +90,10 @@ fn expressions_round_trip() {
             map: TextMap::Upper,
         },
         ColumnExpr::MapText {
+            text: 3,
+            map: TextMap::Md5,
+        },
+        ColumnExpr::MapText {
             text: 9,
             map: TextMap::Trim {
                 ends: Ends::End,

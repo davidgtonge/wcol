@@ -241,6 +241,7 @@ fn says_what_may_differ() {
             "of a subquery",
         ),
         ("SELECT regexp_split(url, 'x') AS r FROM t", "a function"),
+        ("SELECT md5(url) AS h FROM t", "MD5(text) runs"),
         ("SELECT TRIM(url, url) AS c FROM t", "a function"),
         ("SELECT date_diff('dow', at, at) AS d FROM t", "a function"),
         ("SELECT date_sub('day', at, at) AS d FROM t", "a function"),

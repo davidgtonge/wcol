@@ -8,7 +8,7 @@ A release is a git tag `vMAJOR.MINOR.PATCH`, such as `v0.2.1`. The tag is the on
 
 - The `wcol` command takes its version from the tag when the release workflow builds it (`WCOL_VERSION`, read in `rust/wcol/src/command.rs`). Built any other way, `wcol --version` says `development build`.
 - The npm packages and the Python package get the tag's version as their workflows build them. `nodejs/package.json` and `python/pyproject.toml` say `0.0.0` in the tree.
-- The crates in `rust/` and the root `package.json` say `0.1.0` and are never bumped. None of them is published under that number.
+- The crates in `rust/` and the root `package.json` say `0.1.0` and are never bumped. `scripts/crates.ts` gives those for crates.io the tag's version as they are packaged.
 
 ## Steps
 
@@ -38,6 +38,58 @@ To build and test the packages of a tag again (`npm.yml` publishes only from a p
 gh workflow run npm.yml -f tag=v0.2.2
 gh workflow run pypi.yml -f tag=v0.2.2
 ```
+
+## The Rust crates
+
+Nothing is on crates.io yet. `wcol-datafusion` is built on eleven more crates of this repository, and crates.io takes a crate only if all that it is built on are there too, optional ones included. So twelve go up together: `wcol-data`, `wcol-predicate`, `wcol-aggregate`, `wcol-parquet`, `wcol-exec`, `wcol-iceberg`, `wcol-plan`, `wcol-host`, `wcol-remote`, `wcol`, `wcol-arrow` and `wcol-datafusion`.
+
+- **Three are for others to use:** `wcol`, `wcol-arrow` and `wcol-datafusion`. The rest say on their pages that they are internal and promise nothing.
+- **`wcol` needs another name there,** as `wcol` is another project's. `MAIN` in `scripts/crates.ts` is the only place that says it. The library is `wcol` whatever it is, so code says `use wcol::`.
+- **All have the release's version,** and ask for exactly that version of each other. Cargo takes `0.3.1` for `0.3.0`, but not `0.4.0`. So a release that changes a public name of the three, or needs a new major version of DataFusion or of `arrow`, or a newer Rust, is a new minor version.
+- **`crates.yml` packages them,** builds each from its package, and runs a query in a program built on the packages. It does so on a pull request that changes their manifests, and by hand.
+
+To try it on your machine, in a checkout that you can throw away, as it changes `rust/`:
+
+```bash
+export RUSTUP_TOOLCHAIN=1.95.0
+node scripts/crates.ts stage 0.3.0
+(cd rust && cargo package --allow-dirty $(node ../scripts/crates.ts list))
+scripts/crates-try.sh /tmp/try
+```
+
+### The first time
+
+crates.io takes a crate's first version only with a token, not from a workflow.
+
+1. Choose `MAIN`, and merge that. Tag the release as above, then see `crates.yml` pass for it: `gh workflow run crates.yml --ref v0.3.0`.
+2. Sign in to [crates.io](https://crates.io) with GitHub and verify your e-mail address there. Under Account Settings, API Tokens, make a token that expires in a week, may `publish-new` and `publish-update`, and is for the crates `wcol*`.
+3. Publish from a checkout of the tag, in `bash`. crates.io takes five new crates at once and then one every ten minutes, so this takes over an hour. Stop it if it fails for another reason than that limit. Run again, it goes on from where it was:
+
+   ```bash
+   git worktree add --detach ../wcol-release v0.3.0 && cd ../wcol-release
+   export RUSTUP_TOOLCHAIN=1.95.0
+   node scripts/crates.ts stage 0.3.0
+   cargo login
+   cd rust
+   while missing=$(node ../scripts/crates.ts unpublished 0.3.0) && [ -n "$missing" ]; do
+     cargo publish --allow-dirty --no-verify $missing || sleep 600
+   done
+   cargo logout
+   ```
+
+4. Revoke the token on crates.io.
+5. For each of the twelve on crates.io, under Settings, Trusted Publishing, add GitHub: owner `davidgtonge`, repository `wcol`, workflow `crates.yml`, environment `crates-io`.
+6. On GitHub, under Settings, Environments, make `crates-io`, with yourself as its required reviewer and only tags `v*` allowed. Do this before the next step: GitHub makes an environment that is not there, and nothing would wait for you.
+7. Set the repository variable `CRATES_PUBLISH` to `on`.
+8. Say in `docs/arrow.md` and `docs/datafusion.md` that the crates are on crates.io, and under which names.
+
+### Each time after
+
+```bash
+gh workflow run crates.yml --ref v0.3.1
+```
+
+Then approve the `crates-io` environment on its run. Run again after a failure, it goes on from where it stopped. A version on crates.io can be yanked, but never replaced.
 
 ## After a release
 

@@ -276,6 +276,7 @@ fn planned() -> Vec<Column<'static>> {
         },
         print: ty.print(),
         side: None,
+        read: true,
     };
     columns().into_iter().map(column).collect()
 }

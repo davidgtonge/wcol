@@ -2,7 +2,7 @@
 //! per node slot and the tasks the plan's shape runs after them, or (for a footer-only count)
 //! the finished answer. Placement, reads and the shape all come from [`lower_to_physical`].
 
-use crate::plan::column_types::{check_read, narrowest, print};
+use crate::plan::column_types::{check_read, is_read, narrowest, print};
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::execution_graph::{
     build_aggregate_graph, build_hash_graph, build_hash_window_graph, build_parquet_parts,
@@ -321,6 +321,7 @@ pub(crate) fn leaf_columns<'a>(leaves: &'a [Leaf], numbers: &[NumberKind]) -> Ve
             numbers: Numbers::of(leaf.physical, number(at)),
             print: print(leaf.logical),
             side: None,
+            read: is_read(leaf),
         })
         .collect()
 }

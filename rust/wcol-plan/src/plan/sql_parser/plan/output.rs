@@ -80,6 +80,22 @@ fn item_name(item: &SelectItem<'_>, columns: &[Column<'_>]) -> String {
     }
 }
 
+/// `arg`, an aggregate's argument, as the query wrote it: without its FILTER, which the parser
+/// writes as a `CASE` that has no name.
+pub(in crate::plan::sql_parser) fn unfiltered<'e, 'a>(mut arg: &'e Expr<'a>) -> &'e Expr<'a> {
+    while let Expr::Case {
+        branches,
+        otherwise: None,
+    } = arg
+    {
+        let [(_, value)] = branches.as_slice() else {
+            break;
+        };
+        arg = value;
+    }
+    arg
+}
+
 /// DuckDB's column name for an unaliased expression: `count_star()`, `sum(a)`,
 /// `count(DISTINCT a)`, `sum((a + 1))`.
 pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {

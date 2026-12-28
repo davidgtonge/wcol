@@ -536,7 +536,11 @@ fn a_column_of_a_type_wcol_lacks_is_refused_only_if_read() {
         .unwrap();
         let sum = rows(&t, "SELECT SUM(n), COUNT(*) FROM t").unwrap();
         assert_eq!(sum["rows"].to_string(), "[[3,2]]");
-        for sql in ["SELECT l FROM t", "SELECT COUNT(*) FROM t WHERE l IS NULL"] {
+        for sql in [
+            "SELECT l FROM t",
+            "SELECT SUM(l) FROM t",
+            "SELECT COUNT(*) FROM t WHERE l IS NULL",
+        ] {
             let why = rows(&t, sql).unwrap_err();
             assert_eq!(why.class(), ErrorClass::Refused);
             assert!(why.as_str().contains("column l is "), "{why}");

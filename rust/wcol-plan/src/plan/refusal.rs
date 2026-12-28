@@ -78,8 +78,21 @@ impl core::fmt::Display for Refusal {
 }
 
 impl From<Refusal> for WcolError {
+    /// An aggregate of a column that is not there, or of a text where it takes numbers, is a bug
+    /// here: the planner refuses such a query before, by the function's name.
     fn from(refusal: Refusal) -> Self {
-        refused(refusal.to_string())
+        use Unsupported::{NoSuchColumn, NotANumber};
+        let class = match &refusal {
+            Refusal::ScanTask(ScanTaskError::Combine(why))
+            | Refusal::Reducer(why)
+            | Refusal::Finaliser(why)
+                if matches!(why, NoSuchColumn(_) | NotANumber(_)) =>
+            {
+                ErrorClass::Bug
+            }
+            _ => ErrorClass::Refused,
+        };
+        Self::new(class, refusal.to_string())
     }
 }
 
@@ -115,9 +128,9 @@ impl From<sql_parser::ParseError> for WcolError {
 impl From<sql_parser::PlanError> for WcolError {
     fn from(error: sql_parser::PlanError) -> Self {
         let class = match error {
-            sql_parser::PlanError::Unsupported(_) | sql_parser::PlanError::UnsupportedFor(..) => {
-                ErrorClass::Refused
-            }
+            sql_parser::PlanError::Unsupported(_)
+            | sql_parser::PlanError::UnsupportedFor(..)
+            | sql_parser::PlanError::NotNumbers(_) => ErrorClass::Refused,
             sql_parser::PlanError::UnknownColumn(_)
             | sql_parser::PlanError::TextForNumber
             | sql_parser::PlanError::NumberForText

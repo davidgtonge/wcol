@@ -432,12 +432,12 @@ fn a_case_is_of_its_values_type() {
         otherwise: None,
         of: Type::Int,
     };
-    assert_eq!(null, [none, case(&[8, N], None, Type::Int)]);
+    assert_eq!(null, [none.clone(), case(&[8, N], None, Type::Int)]);
+    assert_eq!(exprs("CASE WHEN n > 1 THEN NULL END"), [none]);
     for value in [
         "CASE WHEN n > 1 THEN d ELSE ts END",
         "CASE WHEN n > 1 THEN d ELSE 0 END",
         "CASE WHEN n > 1 THEN u END",
-        "CASE WHEN n > 1 THEN NULL END",
     ] {
         assert!(
             matches!(select(value), Err(PlanError::Unsupported(_))),

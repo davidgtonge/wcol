@@ -517,8 +517,7 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
         let found = (view.columns.iter())
             .find(|found| found.column() == column.column)
             .ok_or("a subquery's rows lack its column")?;
-        let mask = batch.effective_selection_mask();
-        for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
+        for row in 0..view.row_count {
             let value = match found.entry(row)? {
                 None => Value::Null,
                 Some(Entry::Int(days)) if date => {

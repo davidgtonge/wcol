@@ -94,14 +94,8 @@ impl ResidentExec {
         if view.columns.len() != self.kernel.config.dimensions {
             return Err("resident feature count mismatch".into());
         }
-        let rows = (0..view.row_count)
-            .filter(|row| {
-                batch
-                    .selection_mask()
-                    .is_none_or(|mask| mask.is_selected(*row))
-            })
-            .count();
-        let values = rows
+        let values = view
+            .row_count
             .checked_mul(view.columns.len())
             .and_then(|added| raw.len().checked_add(added))
             .ok_or("resident feature size overflow")?;
@@ -117,12 +111,6 @@ impl ResidentExec {
             })?;
         self.load_peak = self.load_peak.max(load_peak);
         for row in 0..view.row_count {
-            if batch
-                .selection_mask()
-                .is_some_and(|mask| !mask.is_selected(row))
-            {
-                continue;
-            }
             for column in view.columns {
                 let value = match (column, column.entry(row)?) {
                     // A text column is refused even where its row is NULL: the request names

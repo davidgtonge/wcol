@@ -437,7 +437,7 @@ pub fn row_frames(batch: OwnedWcolBatch) -> WcolResult<Vec<u8>> {
     egress.drain_to_vec()
 }
 
-/// The selected values of I64 column `column` in WCS1 row frames, which must end, in frame
+/// The values of I64 column `column` in WCS1 row frames, which must end, in frame
 /// order.
 pub fn i64_column_values(wcs: &[u8], column: u32) -> WcolResult<Vec<i64>> {
     let mut ingress = RowBatchWcsIngress::new();
@@ -452,12 +452,7 @@ pub fn i64_column_values(wcs: &[u8], column: u32) -> WcolResult<Vec<i64>> {
         else {
             return Err(format!("row frames have no integer column {column}").into());
         };
-        let mask = batch.effective_selection_mask();
-        values.extend(
-            (0..view.row_count)
-                .filter(|&row| mask.is_selected(row))
-                .map(|row| ids.get(row)),
-        );
+        values.extend((0..view.row_count).map(|row| ids.get(row)));
     }
     Ok(values)
 }

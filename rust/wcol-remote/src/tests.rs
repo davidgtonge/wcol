@@ -902,6 +902,28 @@ fn left(ask: impl FnOnce(&Until) -> WcolError) -> Duration {
     })
 }
 
+/// Its store takes a little of it at a time, each soon enough.
+#[test]
+fn an_upload_that_is_no_longer_wanted_ends() {
+    let store = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Config {
+        endpoint: format!("http://{}", store.local_addr().unwrap()),
+        service: "s3",
+        region: "eu-west-1".into(),
+        identity: None,
+    };
+    thread::spawn(move || {
+        let (mut stream, mut some) = (store.accept().unwrap().0, [0; 64 << 10]);
+        while stream.read(&mut some).is_ok_and(|read| read > 0) {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let store = S3::with(Buckets(config), 1, QUICK);
+    let bytes = vec![0; 32 << 20];
+    let took = left(|until| store.put(&object(), &bytes, Vec::new(), until).unwrap_err());
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
 /// Whether its service says nothing, or that it is busy, a question that is no longer wanted ends
 /// and is not sent again.
 #[test]

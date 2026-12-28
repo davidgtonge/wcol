@@ -6,7 +6,7 @@
 //! Sums and averages of doubles may differ in their last digits, as they do from run to run.
 
 use super::lexer::{Lexer, TokKind};
-use super::walk::{children, children_mut, exprs_mut, size, visit_queries};
+use super::walk::{children, children_mut, exprs_mut, has_query, size, visit_queries};
 use super::{
     AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, Names as MadeUp, PlanError,
     Query, SelectItem, Source, TableShape, TruthsOf, Written,
@@ -644,14 +644,6 @@ fn repeatable<'a>(expr: &Expr<'a>) -> Result<Expr<'a>, &'static str> {
         true => Err("a function read as one of its argument twice, of a subquery or a long one"),
         false => Ok(expr.clone()),
     }
-}
-
-fn has_query(expr: &Expr<'_>) -> bool {
-    let is_one = matches!(
-        expr,
-        Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists { .. }
-    );
-    is_one || children(expr).into_iter().any(has_query)
 }
 
 fn taken<'a>(expr: &mut Expr<'a>) -> Expr<'a> {

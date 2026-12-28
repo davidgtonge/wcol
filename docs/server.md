@@ -62,7 +62,7 @@ The catalog is asked every 5 s for each table's current version, each table by i
 
 Status 503 means to ask again: the server is full, or a table could not be read just then. `server-timing` in an answer's headers says where its time went.
 
-A query stops when its time limit passes, even while S3 says nothing, or when its client closes the connection. While an answer is being [written to S3](athena.md) for Athena's API, the write that has begun, of 16 KiB, is first let end, which may take up to 15 s.
+A query stops when its time limit passes, even while S3 says nothing, or when its client closes the connection. A connection to S3 that is just being opened is first waited for, which may take up to 5 s. While an answer is being [written to S3](athena.md) for Athena's API, the write that has begun, of 16 KiB, is first let end, which may take up to 15 s.
 
 What is held for clients is bounded:
 

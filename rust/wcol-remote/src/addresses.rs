@@ -21,6 +21,10 @@ use wcol_data::stop::{Until, LOOK};
 
 use crate::ticks::{until, unwanted};
 
+/// For how many times as long as they are fresh addresses are used while they are looked up again.
+/// Later their host may have left them to another, which would not be asked again.
+const USED: u32 = 10;
+
 /// The addresses of hosts, by `look_up`, which are looked up again when `fresh` has passed.
 ///
 /// The system's lookup takes as long as it likes, so each is on a thread of its own, and whoever
@@ -99,13 +103,16 @@ where
         let of_host = Arc::clone(unpoisoned(&self.hosts).entry(host.into()).or_default());
         let mut state = unpoisoned(&of_host.state);
         let is_old = |found: &Found| found.at.elapsed() >= self.fresh;
-        let is_due = !state.is_looked_up && state.found.as_ref().is_none_or(is_old);
-        if is_due {
-            self.look_up(host, &of_host)?;
-            state.is_looked_up = true;
+        if !state.is_looked_up && state.found.as_ref().is_none_or(is_old) {
+            let begun = self.look_up(host, &of_host);
+            state.is_looked_up = begun.is_ok();
+            if state.found.is_none() {
+                begun?;
+            }
         }
-        // The others go on with those known while this one asks.
-        while state.is_looked_up && (is_due || state.found.is_none()) {
+        let used = self.fresh.saturating_mul(USED);
+        let is_usable = |found: &Found| found.at.elapsed() < used;
+        while state.is_looked_up && !state.found.as_ref().is_some_and(is_usable) {
             if until.is_over() {
                 return Err(unwanted());
             }
@@ -225,6 +232,36 @@ mod tests {
         });
         let ports = [(); 4].map(|()| addresses.of("lake:443", &Until::Never).unwrap()[0].port());
         assert_eq!(ports, [0, 1, 1, 3]);
+    }
+
+    /// Not if they are so old that another may have them by now.
+    #[test]
+    fn known_addresses_are_used_while_they_are_looked_up_again() {
+        static LOOKUPS: AtomicU16 = AtomicU16::new(0);
+        let fresh = Duration::from_millis(100);
+        let (silent, end) = mpsc::channel::<()>();
+        let end = std::sync::Mutex::new(end);
+        let addresses = Addresses::new(fresh, move |_: &str| {
+            let port = LOOKUPS.fetch_add(1, Ordering::Relaxed);
+            if port > 0 {
+                let _ = end.lock().unwrap().recv();
+            }
+            Ok(vec![([127, 0, 0, 1], port).into()])
+        });
+        let ended = Switch::default();
+        ended.set();
+        let port = || Some(addresses.of("lake:443", &ended.until()).ok()?[0].port());
+        addresses.of("lake:443", &Until::Never).unwrap();
+        thread::sleep(fresh);
+        assert_eq!(port(), Some(0));
+        thread::sleep(fresh * super::USED);
+        assert_eq!(port(), None);
+        drop(silent);
+        assert_eq!(
+            addresses.of("lake:443", &Until::Never).unwrap()[0].port(),
+            1
+        );
+        assert_eq!(LOOKUPS.load(Ordering::Relaxed), 2);
     }
 
     /// Each leaves by its own limit. The lookup goes on for whoever still waits, and for the next.

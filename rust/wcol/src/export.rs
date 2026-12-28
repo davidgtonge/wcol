@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_plan::plan::job::{Dialect, ExportTo, Job, JobRequest, PlannerHints};
+use wcol_plan::plan::job::{Dialect, ExportFiles, ExportTo, Job, JobRequest, PlannerHints};
 use wcol_plan::plan::job_plan::{self, plan_next, JobPlan, ParquetGraph, PlanRequest};
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
@@ -89,13 +89,16 @@ pub fn parquet_job(
     row_group_rows: Option<NonZeroU32>,
     hints: PlannerHints,
 ) -> Job {
-    let (layout, partition_by, file_bytes) = match target {
-        Target::File(_) => (OutputLayout::SingleFile, Vec::new(), None),
+    let (files, file_bytes) = match target {
+        Target::File(_) => (ExportFiles::Single, None),
         Target::Folder {
             partition_by,
             file_bytes,
             ..
-        } => (OutputLayout::Partitioned, partition_by.clone(), *file_bytes),
+        } => match partition_by.is_empty() {
+            true => (ExportFiles::Partitioned, *file_bytes),
+            false => (ExportFiles::By(partition_by.clone()), *file_bytes),
+        },
     };
     Job {
         request: JobRequest::Parquet {
@@ -103,8 +106,7 @@ pub fn parquet_job(
             sources: tables.iter().map(NativeTable::source).collect(),
             sql: Some(sql.into()),
             to: ExportTo::Host,
-            partition_by,
-            layout: Some(layout),
+            files,
             // The planner takes as many scans as files of this size need. One byte needs them all.
             target_file_bytes: file_bytes.map_or(1, NonZeroU64::get),
             target_row_group_rows: row_group_rows.map_or(ROW_GROUP_ROWS, NonZeroU32::get),

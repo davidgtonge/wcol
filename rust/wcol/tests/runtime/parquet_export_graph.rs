@@ -7,7 +7,8 @@ use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{EdgeStream, ExecutionGraph, ExecutionPlan, RootOutputKind};
 use wcol_plan::plan::job::{
-    Dialect, ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
+    Dialect, ExportFiles, ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints,
+    TableLocation,
 };
 use wcol_plan::plan::job_plan::{plan_next, plan_with, JobPlan, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::{
@@ -38,8 +39,7 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
             bucket: "output".into(),
             prefix: "out/".into(),
         },
-        partition_by: vec![],
-        layout: None,
+        files: ExportFiles::Planned,
         target_file_bytes: 999_999_999,
         target_row_group_rows: 4096,
         idempotency_key: None,

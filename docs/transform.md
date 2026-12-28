@@ -133,7 +133,7 @@ Other programs can read them too. They are ordinary Parquet files.
 
 To decide yourself, add one of these to `output`:
 
-- `"layout": "single-file"` writes one file, whatever the query.
+- `"layout": "single-file"` writes one file, whatever the query. WCOL refuses it beside [`partitionBy`](#a-folder-for-each-value), which writes one or more for each value.
 - `"layout": "partitioned"` lets it write several.
 - `"targetFileBytes"` is the size to aim for, 512 MiB unless set. It is not a limit: files can come out smaller or larger.
 

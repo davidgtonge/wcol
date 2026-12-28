@@ -175,17 +175,17 @@ fn a_sort_by_few_values_has_duckdbs_order() {
     let ranges = fixture_path(RANGES);
     let target = Target::File(source.clone());
     export(&ranges, written, target, None, threads(), BUDGET).unwrap();
-    // The number of keys, which come first, and of files, one perhaps of no rows.
+    // The number of keys, which come first, and of files.
     let queries = [
-        (1, 2, "SELECT one, n FROM t ORDER BY one"),
+        (1, 1, "SELECT one, n FROM t ORDER BY one"),
         (1, 2, "SELECT two, n FROM t ORDER BY two DESC"),
         (1, 3, "SELECT three, n FROM t ORDER BY three"),
         (1, 3, "SELECT three, n FROM t ORDER BY three DESC"),
-        (1, 2, "SELECT gap, n FROM t ORDER BY gap"),
-        (1, 2, "SELECT gap, n FROM t ORDER BY gap DESC NULLS FIRST"),
+        (1, 1, "SELECT gap, n FROM t ORDER BY gap"),
+        (1, 1, "SELECT gap, n FROM t ORDER BY gap DESC NULLS FIRST"),
         (2, 3, "SELECT two, three, n FROM t ORDER BY two DESC, three"),
-        (1, 3, "SELECT 'a' AS same, n FROM t ORDER BY same"),
-        (1, 2, "SELECT 7 AS same, n FROM t ORDER BY same DESC"),
+        (1, 2, "SELECT 'a' AS same, n FROM t ORDER BY same"),
+        (1, 1, "SELECT 7 AS same, n FROM t ORDER BY same DESC"),
     ];
     let answers = duckdb_answers(&source, "native_export_few", &queries.map(|(.., sql)| sql));
     let parsed = |rows: Vec<String>| -> Vec<Vec<serde_json::Value>> {

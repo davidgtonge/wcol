@@ -192,8 +192,9 @@ fn selected<'s, 'a>(expr: &Expr<'a>, select: &'s [SelectItem<'a>]) -> Option<&'s
 
 /// Spells out each `t.*` of `query`, which reads `scope`, as the columns of `t`, and each `*` as
 /// those of every side, where the query's rewrites or its other clauses need to know them: of a
-/// JOIN, in a query with a subquery, or whose SELECT items it groups by or counts. Of one table,
-/// `t.*` is else the `*` it is. A star of a JOIN of a side whose columns are not known stays.
+/// JOIN, in a query with a subquery, or whose SELECT items it groups by or counts; and each that
+/// excludes some. Of one table, `t.*` is else the `*` it is. A star of a JOIN of a side whose
+/// columns are not known stays.
 fn spell_out<'a: 't, 't>(
     query: &mut Written<'a>,
     scope: &Scope<'_, 'a, 't>,
@@ -207,14 +208,19 @@ fn spell_out<'a: 't, 't>(
         || exprs(query).into_iter().any(holds_query);
     let mut select = Vec::with_capacity(query.select.len());
     for item in std::mem::take(&mut query.select) {
-        let columns = match item.expr {
+        let columns = match &item.expr {
             Expr::Star if told => columns_of_all(scope, names)?,
             Expr::Star => None,
-            Expr::StarOf(table) => {
-                let side = side_named(scope, table)?;
-                match told {
-                    true => columns_of(side, scope, names)?,
-                    false => None,
+            Expr::StarOf { table, exclude } => {
+                let side = table.map(|table| side_named(scope, table)).transpose()?;
+                let all = || match side {
+                    Some(side) => columns_of(side, scope, names),
+                    None => columns_of_all(scope, names),
+                };
+                match exclude.is_empty() {
+                    true if told => all()?,
+                    true => None,
+                    false => Some(without(all()?, exclude)?),
                 }
             }
             _ => {
@@ -233,6 +239,27 @@ fn spell_out<'a: 't, 't>(
     }
     query.select = select;
     Ok(())
+}
+
+/// `columns`, those of a `*`, but for those named in `exclude`, each of which is one of them.
+fn without<'a>(
+    columns: Option<Vec<SelectItem<'a>>>,
+    exclude: &[Ident<'a>],
+) -> Result<Vec<SelectItem<'a>>, PlanError> {
+    let mut columns = columns.ok_or(PlanError::Unsupported(
+        "a * EXCLUDE of a table or query whose columns WCOL does not know apart",
+    ))?;
+    for &name in exclude {
+        let all = columns.len();
+        columns.retain(|item| item.name().is_none_or(|own| !same_name(own, name)));
+        if columns.len() == all {
+            return Err(PlanError::UnknownColumn(name.0.into()));
+        }
+    }
+    match columns.is_empty() {
+        true => Err(PlanError::Invalid("a * that EXCLUDE leaves no column")),
+        false => Ok(columns),
+    }
 }
 
 /// The side of `scope` named `table`, which no other has the name of.

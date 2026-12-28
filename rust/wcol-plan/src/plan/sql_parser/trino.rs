@@ -332,7 +332,7 @@ impl<'c, 'a> Names<'c, 'a> {
             Expr::StarBut(_) | Expr::ColumnOr { .. } | Expr::Resolved { .. } => {
                 return Err("a rewritten query")
             }
-            Expr::StarOf(_) => return Err("a * of one table"),
+            Expr::StarOf { .. } => return Err("a * of one table, or with EXCLUDE"),
             Expr::Int(_)
             | Expr::Number(_)
             | Expr::Str(_)

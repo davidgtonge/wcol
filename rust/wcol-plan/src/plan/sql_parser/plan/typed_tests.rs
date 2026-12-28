@@ -5,7 +5,7 @@ use super::*;
 use crate::plan::sql_parser::parse_query;
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, DateField, PrintedTime, Ticks, Type, Value,
+    Branch, CastTo, ColumnExpr, DateField, PrintedTime, Ticks, Type, Value,
 };
 use wcol_predicate::Literal;
 
@@ -250,7 +250,7 @@ fn what_a_typed_value_does_not_mean_is_refused() {
 }
 
 /// EXTRACT gives a date's or time's field as an integer, and DATE_TRUNC its start as a
-/// TIMESTAMP of the same unit, or of seconds of a DATE; of a TIME or a plain integer they are
+/// TIMESTAMP of the same unit, or of microseconds of a DATE; of a TIME or a plain integer they are
 /// refused, but the minute of integer seconds, as ClickBench reads them.
 #[test]
 fn dates_and_times_give_their_fields_and_starts() {
@@ -274,6 +274,13 @@ fn dates_and_times_give_their_fields_and_starts() {
                 field: DateField::Day,
                 ticks: Ticks::Days,
             },
+            ColumnExpr::AddInterval {
+                column: 9,
+                ticks: Ticks::Of(TimeUnit::Seconds),
+                unit: TimeUnit::Micros,
+                months: 0,
+                add: 0,
+            },
             ColumnExpr::DateTrunc {
                 column: TS,
                 field: DateField::Month,
@@ -287,7 +294,7 @@ fn dates_and_times_give_their_fields_and_starts() {
         prints,
         [
             Print::Plain,
-            timestamp(TimeUnit::Seconds),
+            timestamp(TimeUnit::Micros),
             timestamp(TimeUnit::Micros),
             Print::Plain
         ]
@@ -358,26 +365,23 @@ fn two_columns_compare_as_one_type() {
     let compare = |op, left, right| ColumnExpr::Compare { op, left, right };
     assert_eq!(exprs("d < d"), [compare(CmpOp::Lt, D, D)]);
     assert_eq!(exprs("tz >= tz"), [compare(CmpOp::GtEq, TZ, TZ)]);
-    let midnight = [
-        ColumnExpr::DateTrunc {
-            column: D,
-            field: DateField::Day,
-            ticks: Ticks::Days,
-        },
-        ColumnExpr::Constant(Value::Int(1_000_000)),
-        ColumnExpr::Arith {
-            op: ArithOp::Mul,
-            left: 8,
-            right: 9,
-            of: Type::Int,
-        },
-    ];
-    let with = |last| [&midnight[..], &[last]].concat();
-    assert_eq!(exprs("ts = d"), with(compare(CmpOp::Eq, TS, 10)));
-    assert_eq!(exprs("d > ts"), with(compare(CmpOp::Gt, 10, TS)));
-    // The start of a DATE's day is a TIMESTAMP of seconds already.
-    let seconds = exprs("DATE_TRUNC('month', d) = d");
-    assert_eq!(seconds[2..], [compare(CmpOp::Eq, 8, 9)]);
+    let midnight = ColumnExpr::AddInterval {
+        column: D,
+        ticks: Ticks::Days,
+        unit: TimeUnit::Micros,
+        months: 0,
+        add: 0,
+    };
+    assert_eq!(
+        exprs("ts = d"),
+        [midnight.clone(), compare(CmpOp::Eq, TS, 8)]
+    );
+    assert_eq!(
+        exprs("d > ts"),
+        [midnight.clone(), compare(CmpOp::Gt, 8, TS)]
+    );
+    let start = exprs("DATE_TRUNC('month', d) = d");
+    assert_eq!(start[2..], [midnight, compare(CmpOp::Eq, 9, 10)]);
     for filter in [
         "tz > d", "ts = tz", "dec > d", "t < ts", "u = u", "n = d", "n > u",
     ] {
@@ -461,10 +465,10 @@ fn a_timestamp_casts_to_its_day() {
     assert_eq!(output[0].print, Print::Date);
     let (planned, output) = plan("SELECT CAST(DATE_TRUNC('month', d) AS DATE) FROM t").unwrap();
     assert_eq!(
-        planned.computed[1].expr,
+        planned.computed[2].expr,
         ColumnExpr::Day {
-            column: 8,
-            unit: TimeUnit::Seconds
+            column: 9,
+            unit: TimeUnit::Micros
         }
     );
     assert_eq!(output[0].print, Print::Date);

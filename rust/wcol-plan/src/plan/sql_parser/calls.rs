@@ -77,18 +77,18 @@ impl<'a> Expr<'a> {
     pub(super) fn substring(args: impl Into<Vec<Self>>) -> Self {
         made("substring", Function::Substring, args)
     }
-}
 
-#[cfg(feature = "trino")]
-impl<'a> Expr<'a> {
     pub(super) fn date_sub(unit: impl Into<Cow<'a, str>>, from: Self, to: Self) -> Self {
         made("date_sub", Function::DateSub, [text(unit), from, to])
     }
 
-    pub(super) fn date_trunc(unit: &'static str, time: Self) -> Self {
+    pub(super) fn date_trunc(unit: impl Into<Cow<'a, str>>, time: Self) -> Self {
         made("date_trunc", Function::DateTrunc, [text(unit), time])
     }
+}
 
+#[cfg(feature = "trino")]
+impl<'a> Expr<'a> {
     pub(super) fn epoch(time: Self) -> Self {
         made("epoch", Function::Epoch, [time])
     }

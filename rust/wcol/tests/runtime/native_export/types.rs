@@ -21,6 +21,15 @@ fn a_computed_column_is_exported_as_it_prints() {
             &[INT64, millis],
         ),
         (
+            "SELECT i, DATE_TRUNC('month', d) AS x, \
+             MAX(DATE_TRUNC('month', d)) OVER (PARTITION BY bo) AS y FROM t",
+            &[INT64, micros, micros],
+        ),
+        (
+            "SELECT DATE_TRUNC('month', d) AS x, COUNT(*) AS c FROM t GROUP BY 1",
+            &[micros, INT64],
+        ),
+        (
             "SELECT i, CAST(ts AS DATE) AS x, DATE_TRUNC('day', ts) AS y, \
              DATE_TRUNC('hour', tz) AS z, d, ts_ms FROM t",
             &[INT64, DATE, micros, instant, DATE, millis],
@@ -240,7 +249,7 @@ fn rows_read_late_are_exported_as_the_querys_columns() {
     );
 }
 
-/// A file cannot say what a DECIMAL, a TIME, a UUID or a TIMESTAMP in seconds is, so a query
+/// A file cannot say what a DECIMAL, a TIME or a UUID is, so a query
 /// whose answer prints one is refused before it writes anything, computed or not.
 #[test]
 fn a_column_a_file_cannot_type_is_refused() {
@@ -251,11 +260,7 @@ fn a_column_a_file_cannot_type_is_refused() {
         "i, dec4 AS x",
         "i, t AS x",
         "i, uuid AS x",
-        // A DATE's months begin at midnights, which WCOL counts in seconds.
-        "i, DATE_TRUNC('month', d) AS x",
-        "i, MAX(DATE_TRUNC('month', d)) OVER (PARTITION BY bo) AS x",
         "bo, MIN(dec4 * 2) AS x",
-        "DATE_TRUNC('month', d) AS x, COUNT(*) AS c",
     ] {
         let grouped = match select.starts_with("i,") {
             true => "",

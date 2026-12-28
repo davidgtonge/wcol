@@ -337,6 +337,13 @@ impl<'a> Scope<'_, 'a> {
                 Lower | Upper | Trim | Ltrim | Rtrim | Replace | RegexpReplace | Substring | Right
                 | SplitPart | Strftime,
             ) => Text,
+            // Milliseconds between two times of 64 bits may pass 2^53.
+            Some(DateDiff | DateSub)
+                if matches!(args, [Expr::Str(unit), ..]
+                    if unit.eq_ignore_ascii_case("millisecond")) =>
+            {
+                Int64
+            }
             Some(
                 Length | ByteLength | DateDiff | DateSub | Extract | Field(_) | RowNumber | Rank
                 | DenseRank | Ntile | Grouping,
@@ -345,7 +352,7 @@ impl<'a> Scope<'_, 'a> {
             // seconds, and its minute's start may lie below 32 bits.
             Some(DateTrunc) => match args.get(1).map_or(Ok(None), |time| self.of(time))? {
                 Some(ResultType::Date) => ResultType::Timestamp {
-                    unit: TimeUnit::Seconds,
+                    unit: TimeUnit::Micros,
                     utc: false,
                 },
                 Some(Int32) => Int53,

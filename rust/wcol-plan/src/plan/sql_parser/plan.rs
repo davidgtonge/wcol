@@ -31,6 +31,7 @@ mod pattern;
 #[cfg(feature = "iceberg")]
 mod read_filters;
 mod scaled;
+mod single;
 #[cfg(test)]
 mod typed_tests;
 mod window;
@@ -41,6 +42,7 @@ use filter::collect_filters;
 use guard::Rows;
 use output::{group_items, row_items};
 use scaled::Groups;
+use single::round_beside_singles;
 
 pub(super) use aggregate::has_aggregate;
 pub(super) use day::field as date_field;
@@ -238,7 +240,8 @@ pub fn plan_query(
     plan_lowered(query, &written, columns)
 }
 
-/// `query`, each of its names that only `columns` settle ([`Expr::ColumnOr`]) settled.
+/// `query`, what only `columns` settle settled: its names ([`Expr::ColumnOr`]), and then each
+/// literal beside a FLOAT.
 fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
     let mut settle = |expr: &mut Expr<'a>| {
         while let Expr::ColumnOr { column, otherwise } = expr {
@@ -250,13 +253,19 @@ fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
         }
         true
     };
-    visit_all(&mut query, &mut settle);
+    visit_clauses(&mut query, &mut settle);
+    visit_clauses(&mut query, &mut round_beside_singles(columns));
+    query
+}
+
+/// Visits each expression of `query`, its JOIN's ON among them.
+fn visit_clauses<'a>(query: &mut Query<'a>, visit: &mut impl FnMut(&mut Expr<'a>) -> bool) {
+    visit_all(query, visit);
     if let Reads::Join(join) = &mut query.from {
         if let Some(on) = &mut join.on {
-            visit_mut(on, &mut settle);
+            visit_mut(on, visit);
         }
     }
-    query
 }
 
 /// [`plan_query`] of a query of one table in the forms [`super::inline`] gives, whose result columns

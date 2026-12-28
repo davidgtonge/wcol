@@ -429,7 +429,7 @@ fn a_window_sum_is_typed_over_whatever_its_scans_read() {
         let refused = answered(&[("t", none.clone())], &over("b", "t"), reducers).unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
         assert!(
-            refused.as_str().contains("not a plain number"),
+            refused.as_str().ends_with("needs numbers, and b is text"),
             "{refused:?}"
         );
     }

@@ -329,8 +329,7 @@ impl HashGraph<'_> {
                 stream: EdgeStream::Whole,
             });
         }
-        let root_output = sink_output(self.merge.sink);
-        Ok(ExecutionGraph::new(tasks, edges, export_base, root_output))
+        Ok(ExecutionGraph::new(tasks, edges, export_base))
     }
 
     /// One finaliser on the coordinator's slot, which merges the reducers it reads.
@@ -358,8 +357,7 @@ impl HashGraph<'_> {
         edges.extend(whole_streams(read, &root, self.config));
         let root_id = root.id;
         tasks.push(root);
-        let root_output = sink_output(self.merge.sink);
-        Ok(ExecutionGraph::new(tasks, edges, root_id, root_output))
+        Ok(ExecutionGraph::new(tasks, edges, root_id))
     }
 }
 

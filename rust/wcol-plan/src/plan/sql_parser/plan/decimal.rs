@@ -245,6 +245,7 @@ mod tests {
             numbers: Some(float.map_or(Numbers::Int64, Numbers::Float)),
             print: Print::Plain,
             side: None,
+            read: true,
         };
         let step = |name, kind| column(name, Some(kind));
         let table = [

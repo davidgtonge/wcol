@@ -8,7 +8,7 @@
 
 use super::constants::constant;
 use super::over_groups::{ungrouped_ordinals, Groups};
-use super::plan::output_name;
+use super::plan::{output_name, unfiltered};
 use super::split::{is_alias, nest};
 use super::union::named;
 use super::walk::{children, children_mut, exprs, nested_mut};
@@ -221,7 +221,8 @@ impl<'a> Counted<'_, 'a> {
     }
 
     /// `SUM(arg)`, from the counted groups' sums. One of integers may pass the 64 bits a column
-    /// holds, so it is two columns: the 2^32s in it ([`Function::High`]), none in a float's, and the rest.
+    /// holds, so it is two columns: the 2^32s in it ([`Function::High`]), none in a float's, and
+    /// the rest.
     fn sum(&mut self, arg: &Expr<'a>) -> Result<Expr<'a>, PlanError> {
         let times = |high| Expr::binary(BinOp::Mul, high, Expr::Int(1 << 32));
         let sum = Expr::aggregate(AggFn::Sum, arg.clone());
@@ -276,7 +277,10 @@ impl<'a> Counted<'_, 'a> {
         let past = Expr::aggregate(AggFn::Min, Expr::binary(BinOp::Sub, place.clone(), whole));
         let first = least(upto.clone(), CmpOp::Gt, place.clone());
         let second = least(before(upto), CmpOp::GtEq, place);
-        Ok(Expr::between(first, second, past))
+        let of = unfiltered(arg);
+        let written = output_name(&Expr::aggregate(AggFn::Quantile(quantile), of.clone()));
+        let written = [written, output_name(of)];
+        Ok(Expr::between(written, first, second, past))
     }
 
     /// The columns of `arg` as a value quantiles are of.

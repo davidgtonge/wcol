@@ -13,7 +13,7 @@ use crate::oracle::{assert_same, distinct_oracle, oracle, read_output};
 use crate::partials::{canonical_hash, PartialGroup, PartialSnapshot};
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::pack::CANONICAL;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{
@@ -106,7 +106,7 @@ fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
     // buffer. Held beside its new one it would pass what the growth was granted, which counts
     // rows, keys, hashes and the order as old buffers, and not the index.
     let count = AggSpec {
-        kind: 0,
+        kind: AggKind::CountStar,
         column: u32::MAX,
         agg: Agg::Count,
     };

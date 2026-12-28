@@ -5,8 +5,8 @@ use super::{text_end, RowSortKey};
 use crate::program::types::KeyOrder;
 use wcol_aggregate::Fold;
 use wcol_data::error::WcolResult;
+use wcol_data::float_key::float_key;
 use wcol_data::OwnedColumn;
-use wcol_predicate::float_key::float_key;
 
 pub(crate) enum ColData {
     I64(Vec<i64>),

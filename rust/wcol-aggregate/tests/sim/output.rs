@@ -8,7 +8,7 @@ use crate::inputs::{
 use crate::oracle::{assert_same, assert_top, oracle, output_labels, read_output, Summary};
 use crate::partials::{canonical_hash, PartialSnapshot};
 use wcol_aggregate::agg::Agg;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::{frame, Config, ConfigError, Cut, Emit, Error, Invalid, Limit, Reducer};
 use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
@@ -68,7 +68,7 @@ fn output_frames_carry_each_groups_hash_resident_or_spilled() {
         let (schema, lacked) = (
             keys.schema(),
             AggSpec {
-                kind: 2,
+                kind: AggKind::Sum,
                 column: 9,
                 agg: Agg::SumInt,
             },

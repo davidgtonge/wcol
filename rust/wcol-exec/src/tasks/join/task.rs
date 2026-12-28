@@ -531,7 +531,7 @@ pub fn task_bytes(
     let columns = build.len() + probe.len() + program.computed.len();
     let has_text = (build.iter().chain(probe))
         .filter_map(|column| program.catalog.get(column.to as usize))
-        .any(|column| column.kind == ColumnKind::Text);
+        .any(|column| column.kind() == ColumnKind::Text);
     let limits = COMPUTED_LIMITS(batch_rows);
     let output = output_bytes(
         &program.output,

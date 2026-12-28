@@ -117,7 +117,7 @@ impl Model {
                 next.over = true;
             }
             Event::Freed if matches!(self.life, Life::Ending) => {
-                next.life.ended(|| ()).unwrap();
+                next.life.ended(()).unwrap();
             }
             Event::Start
             | Event::TurnedAway
@@ -210,7 +210,7 @@ fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
         }),
         (Some(Asked::Fail), |life| life.failed(Taken::Unopened(()))),
         (Some(Asked::Fail), |life| life.failed(Taken::Open(()))),
-        (Some(Asked::End), |life| life.ended(|| ())),
+        (Some(Asked::End), |life| life.ended(())),
     ];
     let [unopened, waits, queued, blocked, running, woken, ending, ended] = all();
     let no = None;

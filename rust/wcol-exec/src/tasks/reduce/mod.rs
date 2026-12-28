@@ -30,6 +30,7 @@ use crate::program::cursor::Cursor;
 use crate::program::stream_program::{plan_header, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
+    REDUCER_WIRE_VERSION,
 };
 use crate::transport::runs::{Next, Spill};
 #[cfg(feature = "native")]
@@ -39,7 +40,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 /// The reducer's program: `OP_HASH_REDUCER` and its [`HashReducerProgram`].
 pub fn encode_program(program: &HashReducerProgram) -> Vec<u8> {
-    let mut out = plan_header(OP_HASH_REDUCER);
+    let mut out = plan_header(OP_HASH_REDUCER, REDUCER_WIRE_VERSION);
     encode_hash_reducer_body(program, &mut out);
     out
 }

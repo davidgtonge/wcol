@@ -16,6 +16,7 @@ fn columns() -> Vec<Column<'static>> {
         }),
         print,
         side: None,
+        read: true,
     };
     vec![
         column("m", Print::Decimal { scale: 2 }, false, false),

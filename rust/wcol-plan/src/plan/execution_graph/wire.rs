@@ -69,14 +69,14 @@ pub(crate) fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec
             out.extend_from_slice(rows);
             Ok(out)
         }
-        ExecutionPlan::Graph(ExecutionGraph {
-            tasks,
-            edges,
-            root_task_id,
-            root_output,
-            output,
-            finalizer,
-        }) => {
+        ExecutionPlan::Graph(graph) => {
+            let ExecutionGraph {
+                tasks,
+                edges,
+                root_task_id,
+                output,
+                finalizer,
+            } = graph;
             let mut out = vec![WIRE_TAG_EXECUTION_GRAPH];
             push_len(&mut out, tasks.len());
             for task in tasks {
@@ -108,7 +108,7 @@ pub(crate) fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec
                 out.extend_from_slice(&edge.stream.wire().to_le_bytes());
             }
             out.extend_from_slice(&root_task_id.to_le_bytes());
-            out.push(match root_output {
+            out.push(match graph.root_output()? {
                 RootOutputKind::Rows => 0,
                 RootOutputKind::Parquet => 1,
                 RootOutputKind::Json => 2,

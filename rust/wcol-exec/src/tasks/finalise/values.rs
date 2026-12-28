@@ -36,7 +36,7 @@ use wcol_aggregate::agg::Agg;
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::{DecodeError, Origin, Rows};
 use wcol_aggregate::pack::MAX_FIXED;
-use wcol_aggregate::schema::{read_key, Schema, MAX, MIN, SUM};
+use wcol_aggregate::schema::{read_key, AggKind, Schema};
 use wcol_aggregate::stream::MAX_PAYLOAD;
 
 use crate::kernels::sort::{
@@ -536,14 +536,24 @@ fn kinds(schema: &Schema) -> Vec<(Resolved, bool)> {
         (kind, true)
     });
     let aggregates = schema.aggs().iter().zip(schema.specs()).map(|(&g, spec)| {
-        let extreme = matches!(spec.kind, SUM | MIN | MAX);
+        // Whether its value is of its column's type, not worked out from it.
+        let of_column = match spec.kind {
+            AggKind::Sum | AggKind::Min | AggKind::Max => true,
+            AggKind::CountStar
+            | AggKind::Count
+            | AggKind::CountDistinct
+            | AggKind::ApproxDistinct
+            | AggKind::Avg
+            | AggKind::VarPop
+            | AggKind::VarSamp => false,
+        };
         match g {
             Agg::Count | Agg::Sketch => (Resolved::I64, false),
             Agg::MinText | Agg::MaxText => (Resolved::Bytes, false),
-            Agg::SumInt | Agg::MinInt | Agg::MaxInt if extreme => (Resolved::Wide, false),
+            Agg::SumInt | Agg::MinInt | Agg::MaxInt if of_column => (Resolved::Wide, false),
             Agg::SumInt | Agg::MinInt | Agg::MaxInt => (Resolved::F64, false),
             Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat | Agg::Codeviation => {
-                (Resolved::F64, extreme)
+                (Resolved::F64, of_column)
             }
         }
     });

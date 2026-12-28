@@ -10,7 +10,7 @@ use crate::oracle::{
 };
 use crate::partials::{canonical_hash, PartialSnapshot};
 use wcol_aggregate::agg::Agg;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::{schema, Config, Cut, Limit};
 use wcol_data::wcs::{encode_frame, FRAME_END};
@@ -164,7 +164,7 @@ fn a_count_distinct_schema_needs_its_value_and_one_column() {
         column,
         agg: Agg::Count,
     };
-    let distinct = schema::COUNT_DISTINCT;
+    let distinct = AggKind::CountDistinct;
     assert!(Schema::new(0, 0, 0, vec![spec(distinct, 4)]).is_err());
     assert!(Schema::new(2, 0, 0, vec![spec(distinct, 4), spec(distinct, 5)]).is_err());
     let s = Schema::new(2, 0b10, 0, vec![spec(distinct, 4), spec(distinct, 4)]).unwrap();
@@ -173,7 +173,7 @@ fn a_count_distinct_schema_needs_its_value_and_one_column() {
     assert!(!out.pairs() && out.grouped());
     assert_eq!(
         out.specs(),
-        [spec(1, 4), spec(1, 4)],
+        [spec(AggKind::Count, 4), spec(AggKind::Count, 4)],
         "COUNT(DISTINCT)s output as COUNTs"
     );
     assert_eq!(

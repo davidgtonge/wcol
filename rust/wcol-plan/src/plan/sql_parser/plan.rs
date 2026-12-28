@@ -48,7 +48,7 @@ pub use decimal::NumberKind;
 pub(super) use exact::{exact_number, timestamp, Exact};
 pub(super) use interval::{moved, unit as interval_unit, Interval, DAY as MICROS_PER_DAY};
 pub(super) use literal::expr_to_literal;
-pub(super) use output::output_name;
+pub(super) use output::{output_name, unfiltered};
 #[cfg(feature = "iceberg")]
 pub use read_filters::read_filters;
 pub(super) use scaled::literal as decimal_literal;
@@ -95,6 +95,9 @@ pub struct Column<'a> {
     pub print: Print,
     /// In a join, the name of the side whose column it is ([`super::Reads::Join`]).
     pub side: Option<&'a str>,
+    /// Whether WCOL reads its type. If not, a query that reads it is refused by that type once
+    /// it is planned, so no refusal here may say what the column holds.
+    pub read: bool,
 }
 
 /// One result column, in `SELECT` order.
@@ -124,6 +127,9 @@ pub enum PlanError {
     /// As [`Self::Unsupported`], with why this query's own text is: what its pattern has that the
     /// scan does not run.
     UnsupportedFor(&'static str, Box<str>),
+    /// An aggregate of numbers, of a value that is none. Boxed, as every frame of the planner's
+    /// recursion has room for an error.
+    NotNumbers(Box<NotNumbers>),
     /// A name no column of what the query reads has.
     UnknownColumn(Box<str>),
     TextForNumber,
@@ -142,11 +148,31 @@ pub enum PlanError {
     Bug(&'static str),
 }
 
+/// An `aggregate` that needs numbers, the `value` it is of, each as the query wrote it, and what
+/// the value is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotNumbers {
+    pub(super) aggregate: String,
+    pub(super) value: String,
+    pub(super) is: &'static str,
+}
+
 impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported(what) => write!(f, "unsupported sql: {what}"),
             Self::UnsupportedFor(what, why) => write!(f, "unsupported sql: {what}: {why}"),
+            Self::NotNumbers(why) => {
+                let NotNumbers {
+                    aggregate,
+                    value,
+                    is,
+                } = why.as_ref();
+                write!(
+                    f,
+                    "unsupported sql: {aggregate} needs numbers, and {value} is {is}"
+                )
+            }
             Self::UnknownColumn(what) => write!(f, "unknown column \"{what}\""),
             Self::TextForNumber => f.write_str("a text literal is compared with a numeric column"),
             Self::NumberForText => f.write_str("a number literal is compared with a text column"),

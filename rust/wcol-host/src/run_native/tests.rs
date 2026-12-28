@@ -422,7 +422,6 @@ pub(super) fn scanning(id: u32) -> Slot<Vec<u8>> {
 pub(super) fn scan_of_a_chunk(offset: u64) -> TaskProgram {
     let id = catalog::CatalogColumn {
         name: "id".into(),
-        kind: catalog::ColumnKind::Number,
         physical: catalog::PhysicalType::Int64,
         type_length: 0,
         logical: catalog::Logical::None,

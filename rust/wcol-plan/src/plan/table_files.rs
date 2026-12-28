@@ -3,9 +3,8 @@
 
 use crate::plan::refusal::{bad_input, Unread};
 use std::sync::Arc;
-use wcol_data::catalog::PhysicalType;
 
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_parquet::footer_plan::Leaf;
 use wcol_parquet::Plan;
@@ -166,10 +165,6 @@ impl<'a> TableFiles<'a> {
         };
         let column = |(leaf, null_free): (&Leaf, bool)| CatalogColumn {
             name: leaf.name.clone(),
-            kind: match PhysicalType::is_bytes(leaf.physical) {
-                true => ColumnKind::Text,
-                false => ColumnKind::Number,
-            },
             physical: leaf.physical,
             type_length: leaf.type_length.unwrap_or(-1),
             logical: leaf.logical,

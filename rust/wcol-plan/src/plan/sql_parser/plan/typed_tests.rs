@@ -35,6 +35,7 @@ fn columns() -> Vec<Column<'static>> {
         numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
         print,
         side: None,
+        read: true,
     };
     let number = ColumnKind::Number;
     vec![
@@ -211,7 +212,6 @@ fn what_a_typed_value_does_not_mean_is_refused() {
     for sql in [
         "SELECT SUM(d) FROM t",
         "SELECT AVG(ts) FROM t",
-        "SELECT SUM(u) FROM t",
         "SELECT MIN(d + 1) FROM t",
         "SELECT d + 1, COUNT(*) FROM t GROUP BY d + 1",
         "SELECT LENGTH(u), COUNT(*) FROM t GROUP BY LENGTH(u)",
@@ -234,6 +234,12 @@ fn what_a_typed_value_does_not_mean_is_refused() {
             "{sql}"
         );
     }
+    let of_a_uuid = PlanError::NotNumbers(Box::new(NotNumbers {
+        aggregate: "sum(u)".into(),
+        value: "u".into(),
+        is: "a UUID",
+    }));
+    assert_eq!(plan("SELECT SUM(u) FROM t").err(), Some(of_a_uuid));
     // A plain column takes them still, and a typed column's count.
     plan("SELECT SUM(n + 1), MIN(n - 1), n + 1 AS k FROM t GROUP BY n + 1").unwrap();
     plan(

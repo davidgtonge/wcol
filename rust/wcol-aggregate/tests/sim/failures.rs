@@ -10,7 +10,7 @@ use crate::inputs::{grouped_schema, input, int_stat, Keys, Rng};
 use crate::partials::{frames_of, PartialAggSpec, PartialGroup, PartialSnapshot, PartialStat};
 use wcol_aggregate::agg::{Agg, AggError};
 use wcol_aggregate::frame::DecodeError;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
 use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{
@@ -213,7 +213,7 @@ fn a_key_longer_than_any_group_fails_the_reducer() {
     // With a sketch, a row whose sketch is empty has room for a key past the longest: one
     // whose row fills a frame with longest sketches.
     let specs = vec![AggSpec {
-        kind: schema::APPROX_DISTINCT,
+        kind: AggKind::ApproxDistinct,
         column: 1,
         agg: Agg::Sketch,
     }];
@@ -303,7 +303,7 @@ fn failures_are_terminal_and_explicit() {
 #[test]
 fn an_overflowing_sum_fails_the_reducer() {
     let specs = vec![AggSpec {
-        kind: 2,
+        kind: AggKind::Sum,
         column: 1,
         agg: Agg::SumInt,
     }];
@@ -318,7 +318,10 @@ fn an_overflowing_sum_fails_the_reducer() {
         limit: u32::MAX,
         offset: 0,
         passed_rows: 0,
-        aggs: vec![PartialAggSpec { kind: 2, column: 1 }],
+        aggs: vec![PartialAggSpec {
+            kind: AggKind::Sum,
+            column: 1,
+        }],
         groups: vec![PartialGroup {
             key: vec![],
             stats: vec![big],

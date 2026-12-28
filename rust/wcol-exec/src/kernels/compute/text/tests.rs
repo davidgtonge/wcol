@@ -1,6 +1,6 @@
 use super::regex::tests::{replaced_text, HOST};
 use super::*;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_data::DictRef;
 
 use crate::kernels::compute::tests::{limits, strings, text_column, Rng};
@@ -47,9 +47,8 @@ fn a_replacement_writes_within_its_growth() {
 }
 
 fn catalog() -> Vec<CatalogColumn> {
-    let column = |name: &str, kind, physical| CatalogColumn {
+    let column = |name: &str, physical| CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
@@ -58,8 +57,8 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column("Referer", ColumnKind::Text, PhysicalType::ByteArray),
-        column("SearchEngineID", ColumnKind::Number, PhysicalType::Int32),
+        column("Referer", PhysicalType::ByteArray),
+        column("SearchEngineID", PhysicalType::Int32),
     ]
 }
 

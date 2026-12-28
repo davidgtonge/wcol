@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::catalog::PhysicalType;
 use crate::error::{ErrorClass, WcolError, WcolResult};
 use crate::{DictEntries, Entries};
 
@@ -14,6 +15,8 @@ const DICT_PAYLOAD_BYTES: u8 = 2;
 const DICT_PAYLOAD_NUMERIC: u8 = 3;
 /// String body starts here: scope, column, start_index, tag, count.
 const DICT_HEADER: usize = 17;
+/// Before each text of a string body: its length.
+const DICT_TEXT_LEN: usize = 4;
 const DICT_NUMERIC_BODY: usize = 19;
 
 /// The column of a scope that a dictionary on the wire is of: its frames name both.
@@ -33,6 +36,20 @@ pub(crate) struct Chunk {
     pub bytes: usize,
 }
 
+/// Whether a chunk of at most `max_payload` holds each of `entries` from entry `from`. It reads
+/// nothing but their ends, in vector lanes, as it asks of every entry a scan sends.
+pub(crate) fn chunks_hold(entries: Entries<'_>, from: usize, max_payload: usize) -> bool {
+    let Entries::Bytes(ends, _) = entries else {
+        return true;
+    };
+    let first = if from == 0 { ends.first() } else { None };
+    let longest = ends[from.saturating_sub(1)..]
+        .windows(2)
+        .map(|ends| ends[1].wrapping_sub(ends[0]))
+        .fold(first.map_or(0, |&end| end), u32::max);
+    longest as usize <= max_payload.saturating_sub(DICT_HEADER + DICT_TEXT_LEN)
+}
+
 /// The chunk of `dict`, `of`'s, from entry `from` that holds as many entries as fit
 /// `max_payload`. A dictionary is at least one chunk, as a batch is at least one frame: the
 /// receiver decodes ids against it, so an empty one goes as a chunk of no entries. An entry no
@@ -49,20 +66,19 @@ pub(crate) fn dictionary_chunk(
         return Err(WcolError::from("dictionary from_entry out of range"));
     }
     // An entry no frame holds is WCOL's limit on valid data.
-    let too_large = || {
-        WcolError::new(
-            ErrorClass::Refused,
-            format!(
-            "wcs: dictionary_entry_too_large (scope={} column={} index={from} max={max_payload})",
-            of.scope, of.column
-        ),
-        )
+    let too_large = |entry: usize| {
+        let entry = format!(
+            "a value of column {} takes {entry} bytes, more than the {max_payload} WCOL can send \
+             in one frame",
+            of.column
+        );
+        WcolError::new(ErrorClass::Refused, entry)
     };
     let (end, bytes) = match numeric(entries) {
         Some((_, width, _)) => {
             let fit = max_payload.saturating_sub(DICT_NUMERIC_BODY) / width;
             if fit == 0 {
-                return Err(too_large());
+                return Err(too_large(DICT_NUMERIC_BODY + width));
             }
             let end = total.min(from + fit);
             (end, DICT_NUMERIC_BODY + (end - from) * width)
@@ -70,14 +86,16 @@ pub(crate) fn dictionary_chunk(
         None => {
             let (mut end, mut bytes) = (from, DICT_HEADER);
             while end < total {
-                let entry = 4 + entries.held_bytes(end)?.len();
+                let entry = DICT_TEXT_LEN + entries.held_bytes(end)?.len();
                 if bytes + entry > max_payload {
                     break;
                 }
                 (end, bytes) = (end + 1, bytes + entry);
             }
             if end == from && from < total {
-                return Err(too_large());
+                return Err(too_large(
+                    DICT_HEADER + DICT_TEXT_LEN + entries.held_bytes(from)?.len(),
+                ));
             }
             (end, bytes)
         }
@@ -109,7 +127,7 @@ pub(crate) fn write_dictionary_chunk(
     match numeric(all) {
         Some((physical, width, raw)) => {
             out[DICT_TAG_AT] = DICT_PAYLOAD_NUMERIC;
-            out[17] = physical;
+            out[17] = physical.code() as u8;
             out[18] = width as u8;
             out[DICT_NUMERIC_BODY..]
                 .copy_from_slice(&raw[entries.start * width..entries.end * width]);
@@ -130,14 +148,14 @@ pub(crate) fn write_dictionary_chunk(
 
 /// A numeric dictionary's Parquet physical type, width and entries: numbers travel at their
 /// Parquet width. `None` for byte entries.
-fn numeric(entries: Entries<'_>) -> Option<(u8, usize, &[u8])> {
+fn numeric(entries: Entries<'_>) -> Option<(PhysicalType, usize, &[u8])> {
     match entries {
         Entries::Bytes(..) => None,
-        Entries::Bools(raw) => Some((0, 1, raw)),
-        Entries::Int32(raw) => Some((1, 4, raw)),
-        Entries::Int64(raw) => Some((2, 8, raw)),
-        Entries::Float(raw) => Some((4, 4, raw)),
-        Entries::Double(raw) => Some((5, 8, raw)),
+        Entries::Bools(raw) => Some((PhysicalType::Boolean, 1, raw)),
+        Entries::Int32(raw) => Some((PhysicalType::Int32, 4, raw)),
+        Entries::Int64(raw) => Some((PhysicalType::Int64, 8, raw)),
+        Entries::Float(raw) => Some((PhysicalType::Float, 4, raw)),
+        Entries::Double(raw) => Some((PhysicalType::Double, 8, raw)),
     }
 }
 
@@ -266,14 +284,15 @@ fn decode_numeric_entries(payload: &[u8], count: usize) -> WcolResult<DictEntrie
     if payload.len() < 2 {
         return Err(WcolError::from("truncated numeric dictionary"));
     }
-    let (physical, width) = (payload[0], payload[1] as usize);
+    let physical = PhysicalType::from_code(payload[0].into());
+    let width = payload[1] as usize;
     let raw = &payload[2..];
     let wrap: fn(Arc<Vec<u8>>) -> DictEntries = match (physical, width) {
-        (0, 1) => DictEntries::Bools,
-        (1, 4) => DictEntries::Int32,
-        (2, 8) => DictEntries::Int64,
-        (4, 4) => DictEntries::Float,
-        (5, 8) => DictEntries::Double,
+        (Some(PhysicalType::Boolean), 1) => DictEntries::Bools,
+        (Some(PhysicalType::Int32), 4) => DictEntries::Int32,
+        (Some(PhysicalType::Int64), 8) => DictEntries::Int64,
+        (Some(PhysicalType::Float), 4) => DictEntries::Float,
+        (Some(PhysicalType::Double), 8) => DictEntries::Double,
         _ => return Err(WcolError::from("unsupported numeric dictionary type")),
     };
     if raw.len()
@@ -395,14 +414,19 @@ mod dictionary_frame_tests {
     }
 
     #[test]
-    fn oversized_dictionary_entry_is_explicit() {
-        let huge = vec![b'x'; crate::wcs::WCS_MAX_PAYLOAD];
-        let dict = DictEntries::byte_arrays(&[std::str::from_utf8(&huge).unwrap()]);
-        let err = encode_dictionary_frames(&dict, 0, crate::wcs::WCS_MAX_PAYLOAD).unwrap_err();
-        assert!(
-            err.as_str().contains("dictionary_entry_too_large"),
-            "{}",
-            err
+    fn an_entry_no_chunk_holds_is_refused_and_foreseen() {
+        const MOST: usize = 64;
+        let fits = "x".repeat(MOST - DICT_HEADER - DICT_TEXT_LEN);
+        let long = format!("{fits}x");
+        let dict = DictEntries::byte_arrays(&["a", &long, &fits]);
+        let holds = |from| chunks_hold(dict.as_entries(), from, MOST);
+        assert_eq!([0, 1, 2, 3].map(holds), [false, false, true, true]);
+        assert_eq!(encode_dictionary_frames(&dict, 2, MOST).unwrap().len(), 1);
+        let refused = encode_dictionary_frames(&dict, 0, MOST).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused);
+        assert_eq!(
+            refused.as_str(),
+            "a value of column 7 takes 65 bytes, more than the 64 WCOL can send in one frame"
         );
     }
 

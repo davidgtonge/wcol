@@ -197,7 +197,9 @@ impl StepTables {
 /// `exec`, a step's, if it writes a table: a graph that writes Parquet.
 fn table_graph(exec: &ExecutionPlan) -> Option<&ExecutionGraph> {
     match exec {
-        ExecutionPlan::Graph(graph) if graph.root_output == RootOutputKind::Parquet => Some(graph),
+        ExecutionPlan::Graph(graph) if graph.root_output() == Ok(RootOutputKind::Parquet) => {
+            Some(graph)
+        }
         ExecutionPlan::Graph(_) | ExecutionPlan::Footer(_) => None,
     }
 }

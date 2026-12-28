@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::ErrorClass;
+use wcol_data::float_key::float_key;
 use wcol_data::mask::{count, for_each_set, full_mask, is_set};
 use wcol_data::{
     DictEntries, DictRef, FloatValues, IntValues, OwnedColumn, OwnedWcolBatch, WcolBatch,
     WcolColumn,
 };
 use wcol_predicate::float::FloatPred;
-use wcol_predicate::float_key::float_key;
 use wcol_predicate::integer::{retain_ints, IntPred};
 use wcol_predicate::mask::{retain, retain_range};
 use wcol_predicate::text::TextPred;
@@ -285,60 +285,87 @@ fn a_number_against_a_text_column_does_not_compile() {
 
 #[test]
 fn compiled_int_pred_variants_cover_the_enum() {
+    use wcol_predicate::integer::{compile_compare, compile_in};
+    let compare = |op| compile_compare(op, &Literal::Int(1)).unwrap();
     assert!(matches!(
-        wcol_predicate::integer::int_pred(CmpOp::Eq, 1),
+        compare(CmpOp::Eq),
         IntPred::Range { lo: 1, hi: 1 }
     ));
+    assert!(matches!(compare(CmpOp::NotEq), IntPred::NotEq(1)));
+    let one = [Literal::Int(1)];
+    let of = |values: &[Literal], negated| compile_in(values, negated).unwrap();
+    assert!(matches!(of(&[], false), IntPred::Never));
     assert!(matches!(
-        wcol_predicate::integer::int_pred(CmpOp::NotEq, 1),
-        IntPred::NotEq(1)
+        of(&one, false),
+        IntPred::In { negated: false, .. }
     ));
-    assert!(matches!(
-        wcol_predicate::integer::compile_in(&[], false),
-        IntPred::Never
-    ));
-    assert!(matches!(
-        wcol_predicate::integer::compile_in(&[Literal::Int(1)], false),
-        IntPred::In {
-            list: List::Small(_),
-            negated: false
-        }
-    ));
-    let many: Vec<Literal> = (0..12).map(Literal::Int).collect();
-    assert!(matches!(
-        wcol_predicate::integer::compile_in(&many, false),
-        IntPred::In {
-            list: List::Set(_),
-            negated: false
-        }
-    ));
-    assert!(matches!(
-        wcol_predicate::integer::compile_in(&many, true),
-        IntPred::In {
-            list: List::Set(_),
-            negated: true
-        }
-    ));
+    assert!(matches!(of(&one, true), IntPred::In { negated: true, .. }));
 }
 
 #[test]
 fn compiled_float_pred_variants_cover_the_enum() {
-    let eq = wcol_predicate::float::compile_compare(CmpOp::Eq, &Literal::float(1.0));
-    assert!(matches!(eq, FloatPred::Range { .. }));
-    let ne = wcol_predicate::float::compile_compare(CmpOp::NotEq, &Literal::float(1.0));
-    assert!(matches!(ne, FloatPred::NotEq(_)));
+    use wcol_predicate::float::{compile_compare, compile_in};
+    let one = Literal::float(1.0);
+    let compare = |op| compile_compare(op, &one).unwrap();
+    assert!(matches!(compare(CmpOp::Eq), FloatPred::Range { .. }));
+    assert!(matches!(compare(CmpOp::NotEq), FloatPred::NotEq(_)));
+    let one = [one.clone()];
+    let of = |values: &[Literal], negated| compile_in(values, negated).unwrap();
+    assert!(matches!(of(&[], false), FloatPred::Never));
     assert!(matches!(
-        wcol_predicate::float::compile_in(&[], false),
-        FloatPred::Never
-    ));
-    assert!(matches!(
-        wcol_predicate::float::compile_in(&[Literal::float(1.0)], false),
+        of(&one, false),
         FloatPred::In { negated: false, .. }
     ));
     assert!(matches!(
-        wcol_predicate::float::compile_in(&[Literal::float(1.0)], true),
+        of(&one, true),
         FloatPred::In { negated: true, .. }
     ));
+}
+
+/// A text compares with a number only where it names a float and the column holds floats: no
+/// other filter of one compiles, so its caller refuses it rather than keep every row, or none.
+#[test]
+fn a_text_that_names_no_number_of_the_column_does_not_compile() {
+    use PhysicalType::*;
+    let text = |text: &str| Literal::Text(text.into());
+    let compiles = |physical, value: Literal| {
+        let ops = [CmpOp::Eq, CmpOp::NotEq, CmpOp::Lt, CmpOp::GtEq];
+        let compares = ops.map(|op| Predicate::Compare {
+            column: 0,
+            op,
+            value: value.clone(),
+        });
+        let lists = [false, true].map(|negated| Predicate::In {
+            column: 0,
+            values: vec![Literal::Int(1), value.clone()],
+            negated,
+        });
+        let compiled = (compares.iter().chain(&lists))
+            .map(|spec| compile([spec], &[physical]).is_some())
+            .collect::<Vec<_>>();
+        assert!(compiled.iter().all(|&one| one == compiled[0]), "{value:?}");
+        compiled[0]
+    };
+    for physical in [Boolean, Int32, Int64, Int96] {
+        assert!(compiles(physical, Literal::Int(5)), "{physical:?}");
+        for value in ["inf", "nan", "5", "x"] {
+            assert!(!compiles(physical, text(value)), "{physical:?} {value}");
+        }
+    }
+    for physical in [Float, Double] {
+        for (value, names) in [
+            ("inf", true),
+            ("-Infinity", true),
+            ("nan", true),
+            ("5", false),
+        ] {
+            assert_eq!(
+                compiles(physical, text(value)),
+                names,
+                "{physical:?} {value}"
+            );
+        }
+    }
 }
 
 /// Every float comparison with every edge of DuckDB's order keeps the rows whose keys compare so:
@@ -752,7 +779,7 @@ fn a_predicate_keeps_the_same_rows_however_many_are_selected() {
         IntPred::AnyValid,
         IntPred::Never,
         IntPred::In {
-            list: List::Small(vec![0, 4]),
+            list: List::of([0, 4]),
             negated: true,
         },
     ];

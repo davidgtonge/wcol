@@ -244,7 +244,7 @@ impl<'a> Scope<'_, 'a> {
                 AggFn::Count | AggFn::ApproxDistinct => Int53,
                 AggFn::Sum => return Ok(self.of(arg)?.map(sum)),
                 AggFn::Avg | AggFn::Spread(_) => Float64,
-                AggFn::Min | AggFn::Max => return self.of(arg),
+                AggFn::Min | AggFn::Max | AggFn::AnyValue => return self.of(arg),
                 AggFn::Truths(truths) if truths.of == TruthsOf::Count => IntegerSum,
                 AggFn::Truths(_) => Boolean,
                 AggFn::Quantile(quantile) => match (quantile.of, self.of(arg)?) {
@@ -337,8 +337,8 @@ impl<'a> Scope<'_, 'a> {
         let first = || args.first().map_or(Ok(None), |value| self.of(value));
         Ok(Some(match function {
             Some(
-                Lower | Upper | Trim | Ltrim | Rtrim | Replace | RegexpReplace | Substring | Right
-                | SplitPart | Strftime,
+                Lower | Upper | Trim | Ltrim | Rtrim | Replace | RegexpExtract | RegexpReplace
+                | Substring | Right | SplitPart | Strftime,
             ) => Text,
             // Milliseconds between two times of 64 bits may pass 2^53.
             Some(DateDiff | DateSub)

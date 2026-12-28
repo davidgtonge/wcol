@@ -153,7 +153,9 @@ impl Columns<'_, '_> {
                 AggFn::Avg => self.number_kind(arg).computed().cast(Double),
                 AggFn::Sum if self.number_kind(arg) == Single => Double,
                 AggFn::Spread(_) => Double,
-                AggFn::Sum | AggFn::Min | AggFn::Max => self.number_kind(arg).computed(),
+                AggFn::Sum | AggFn::Min | AggFn::Max | AggFn::AnyValue => {
+                    self.number_kind(arg).computed()
+                }
                 AggFn::Quantile(_) => self.number_kind(arg).between(),
             },
             Expr::Window(window) => self.number_kind(&window.function),
@@ -206,9 +208,9 @@ impl Columns<'_, '_> {
             Some(
                 ByteLength | Concat | ConcatWs | Contains | DateDiff | DateSub | DateTrunc
                 | EndsWith | Extract | Field(_) | Glob | Grouping | High | ILike | Left | Length
-                | LikeEscape | Lower | Ltrim | RegexpFullMatch | RegexpMatches | RegexpReplace
-                | Replace | Right | Rtrim | Sign | SplitPart | StartsWith | Strftime | Strpos
-                | Substring | ToDateTime | Trim | Upper,
+                | LikeEscape | Lower | Ltrim | RegexpExtract | RegexpFullMatch | RegexpMatches
+                | RegexpReplace | Replace | Right | Rtrim | Sign | SplitPart | StartsWith
+                | Strftime | Strpos | Substring | ToDateTime | Trim | Upper,
             ) => Integer,
             Some(DenseRank | Ntile | Rank | RowNumber) => Integer,
             Some(CumeDist | PercentRank) => Double,

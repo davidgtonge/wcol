@@ -250,9 +250,12 @@ pub(super) fn reads_numbers(
     cols: &Columns<'_, '_>,
 ) -> Result<(), PlanError> {
     let read = match func {
-        AggFn::Count | AggFn::Min | AggFn::Max | AggFn::Quantile(_) | AggFn::Truths(_) => {
-            return Ok(())
-        }
+        AggFn::Count
+        | AggFn::Min
+        | AggFn::Max
+        | AggFn::AnyValue
+        | AggFn::Quantile(_)
+        | AggFn::Truths(_) => return Ok(()),
         AggFn::Spread(spread) if spread.of_pairs() => sides(arg).to_vec(),
         AggFn::Sum | AggFn::Avg | AggFn::ApproxDistinct | AggFn::Spread(_) => vec![arg.clone()],
     };
@@ -583,7 +586,8 @@ fn agg_kind(func: AggFn) -> Result<AggKind, PlanError> {
         AggFn::Count => AggKind::Count,
         AggFn::Sum => AggKind::Sum,
         AggFn::Avg => AggKind::Avg,
-        AggFn::Min => AggKind::Min,
+        // The least is one of them.
+        AggFn::Min | AggFn::AnyValue => AggKind::Min,
         AggFn::Max => AggKind::Max,
         AggFn::ApproxDistinct => AggKind::ApproxDistinct,
         AggFn::Quantile(_) => return Err(PlanError::Unsupported("a quantile as one aggregate")),

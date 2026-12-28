@@ -83,13 +83,6 @@ type OutputPlan = {
   readonly layout: OutputLayout;
 };
 
-/** By wire byte (Rust `OutputFinalizer`). */
-export const OUTPUT_FINALIZERS = ["none", "concat_parquet"] as const;
-
-type OutputFinalizer =
-  | { readonly kind: "none" }
-  | { readonly kind: "concat_parquet"; readonly partitionOrder: readonly number[] };
-
 /**
  * Result columns (Rust `encode_result_columns`): each output name, the root's row-frame
  * column that holds it, and how it prints. Empty when the planner wrote none. Only
@@ -104,7 +97,8 @@ export type ExecutionPlan =
       readonly rootTaskId: number;
       readonly rootOutput: RootOutputKind;
       readonly output?: OutputPlan;
-      readonly finalizer: OutputFinalizer;
+      /** The tasks whose files, in this order, make the one object asked for, if several do. */
+      readonly joinedShards: readonly number[];
       readonly resultColumns: Uint8Array;
     };
 
@@ -213,9 +207,8 @@ export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
   const edges = Array.from({ length: wire.u32() }, () => edgeOf(wire));
   const rootTaskId = wire.u32();
   const rootOutput = wireEnum(ROOT_OUTPUTS, wire.u8(), "root output");
-  // A wire flag: 0 or 1, nothing else.
+  // Wire flags: 0 or 1, nothing else.
   const output = wireEnum([false, true], wire.u8(), "output flag") ? outputPlanOf(wire) : undefined;
-  const finalizerKind = wireEnum(OUTPUT_FINALIZERS, wire.u8(), "finalizer");
-  const finalizer: OutputFinalizer = finalizerKind === "none" ? { kind: finalizerKind } : { kind: finalizerKind, partitionOrder: wire.u32s() };
-  return { kind: "graph", tasks, edges, rootTaskId, rootOutput, output, finalizer, resultColumns: resultColumns(wire) };
+  const joinedShards = wireEnum([false, true], wire.u8(), "joined shards flag") ? wire.u32s() : [];
+  return { kind: "graph", tasks, edges, rootTaskId, rootOutput, output, joinedShards, resultColumns: resultColumns(wire) };
 }

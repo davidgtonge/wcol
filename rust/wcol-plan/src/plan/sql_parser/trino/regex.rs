@@ -1,6 +1,7 @@
 //! Trino's regular expressions, which Joni runs, as those here that find the same: what a pattern
 //! may hold is listed, and the rest refused. `docs/sql.md` says where a match may still differ.
 
+use crate::plan::sql_parser::plan::whole_text;
 use regex_syntax::ast::parse::Parser;
 use regex_syntax::ast::{
     AssertionKind, Ast, ClassSet, ClassSetItem, GroupKind, HexLiteralKind, Literal, LiteralKind,
@@ -99,17 +100,16 @@ impl Pattern {
         Ok(out)
     }
 
-    /// A pattern that takes the whole of a text that has a match, and the replacement that leaves
-    /// the match's `group`, 0 the match itself.
+    /// [`whole_text`] of it.
     pub fn extract(&self, group: i64) -> Result<(String, String), &'static str> {
-        let text = &self.text;
-        let around = |inner: String| format!(r"(?s:^.*?){inner}(?s:.*$)");
-        if group == 0 {
-            return Ok((around(format!("({text})")), r"\1".into()));
-        }
-        let at = usize::try_from(group - 1).map_err(|_| DIFFERS)?;
-        match self.groups.get(at) {
-            Some(true) if group <= 9 => Ok((around(format!("(?:{text})")), format!(r"\{group}"))),
+        let group = usize::try_from(group).map_err(|_| DIFFERS)?;
+        // The match is one that every match has.
+        let always = match group {
+            0 => Some(&true),
+            group => self.groups.get(group - 1),
+        };
+        match always {
+            Some(true) if group <= 9 => Ok(whole_text(&self.text, group)),
             Some(true) => Err("a group past the ninth"),
             // Trino gives NULL for one the match leaves out.
             Some(false) => Err("a group that a match may leave out"),

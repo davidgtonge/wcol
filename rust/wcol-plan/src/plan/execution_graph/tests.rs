@@ -224,6 +224,19 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         partitions,
         "expected one parquet shard writer per range partition"
     );
+    // They are joined where the output plan asks for one file, and only there.
+    assert!(partitions > 1 && graph.joined_shards().is_empty());
+    for (layout, joined) in [
+        (OutputLayout::SingleFile, &shards[..]),
+        (OutputLayout::Partitioned, &[]),
+        (OutputLayout::Hive, &[]),
+    ] {
+        graph.output = Some(OutputPlan {
+            destination: under_a_prefix(),
+            layout,
+        });
+        assert_eq!(graph.joined_shards(), joined);
+    }
     // A writer that sends on is not a sink, so not a shard: no planned graph has one today.
     let sends_on = shards[0];
     graph.edges.push(ExecutionEdge {
@@ -1421,7 +1434,7 @@ fn under_a_prefix() -> OutputDestination {
 fn an_export_to_its_hosts_own_place_does_not_encode() {
     let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
     let output = one_file(OutputDestination::Host);
-    let export = attach_output_plan(exec, output, OutputFinalizer::None).unwrap();
+    let export = attach_output_plan(exec, output).unwrap();
     let error = encode_execution_plan_wire(&export).unwrap_err();
     assert_eq!(error.class(), wcol_data::error::ErrorClass::Bug);
 }
@@ -1430,23 +1443,20 @@ fn an_export_to_its_hosts_own_place_does_not_encode() {
 fn an_export_encodes_with_its_output_trailer() {
     let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
     let output = one_file(under_a_prefix());
-    let finalizer = OutputFinalizer::ConcatParquet {
-        partition_order: vec![3, 1, 2],
+    let trailer = |joined: &[u32]| {
+        let mut trailer = Vec::new();
+        encode_output_trailer(&mut trailer, Some(&output), joined).unwrap();
+        trailer
     };
-    let mut trailer = Vec::new();
-    encode_output_trailer(&mut trailer, Some(&output), &finalizer).unwrap();
-    // An output, single file, its bucket and prefix, then concat and its order.
-    let written = [
-        &[1, 0][..],
-        b"\x06\0\0\0bucket",
-        b"\x07\0\0\0jobs/1/",
-        &[1],
-        &[3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
-    ];
-    assert_eq!(trailer, written.concat());
-    let export = attach_output_plan(exec, output, finalizer).unwrap();
+    // An output, single file, its bucket and prefix, then whether shards are joined, and which.
+    let to = [&[1, 0][..], b"\x06\0\0\0bucket", b"\x07\0\0\0jobs/1/"].concat();
+    let joined = [1, 3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+    assert_eq!(trailer(&[3, 1, 2]), [&to[..], &joined].concat());
+    assert_eq!(trailer(&[]), [&to[..], &[0]].concat());
+    // Its one writer's file is the object.
+    let export = attach_output_plan(exec, output.clone()).unwrap();
     let wire = encode_execution_plan_wire(&export).unwrap();
-    assert!(wire.ends_with(&trailer));
+    assert!(wire.ends_with(&trailer(&[])));
 }
 
 /// An export is planned as scans; a footer's answer reaching its output plan is a bug.
@@ -1455,7 +1465,7 @@ fn a_footer_answer_given_an_output_plan_is_the_planners_bug() {
     use wcol_data::error::ErrorClass;
     let output = one_file(under_a_prefix());
     let footer = ExecutionPlan::Footer(Vec::new());
-    let error = attach_output_plan(footer, output, OutputFinalizer::None).unwrap_err();
+    let error = attach_output_plan(footer, output).unwrap_err();
     assert_eq!(
         (error.class(), error.as_str()),
         (ErrorClass::Bug, "a footer answer has no output plan")

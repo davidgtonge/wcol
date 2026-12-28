@@ -41,7 +41,6 @@ use wcol_parquet::Codec;
 
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
-    ("text functions: regexp_extract", &["E17"]),
     (
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61"],
@@ -51,7 +50,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
         &[
-            "A22", "A23", "A24", "A30", "A33", "A34", "A46", "A47", "A51", "S18",
+            "A23", "A24", "A30", "A33", "A34", "A46", "A47", "A51", "S18",
         ],
     ),
     (

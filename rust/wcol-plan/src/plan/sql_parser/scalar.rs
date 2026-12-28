@@ -17,8 +17,8 @@ use super::unnest::{
 };
 use super::walk::{children, children_mut, visit_all, visit_mut};
 use super::{
-    AggFn, Expr, Ident, Names, OrderItem, PlanError, SelectItem, Source, Subquery, TableShape,
-    Written,
+    AggFn, Expr, Ident, Names, OrderItem, PlanError, SelectItem, Source, Stem, Subquery,
+    TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -296,7 +296,7 @@ fn over_aggregates<'a>(
         if aggregate {
             let found = aggregates.iter().find(|item| item.expr == *expr);
             let name = found.and_then(|item| item.alias).unwrap_or_else(|| {
-                let name = names.made_up(format!("#s{at}.{}", aggregates.len()));
+                let name = names.made_up(Stem::Subquery, format_args!("{at}.{}", aggregates.len()));
                 aggregates.push(SelectItem {
                     expr: expr.clone(),
                     alias: Some(name),
@@ -681,7 +681,7 @@ fn lift_groups<'a>(
         return (children_mut(expr).into_iter())
             .try_for_each(|part| lift_groups(part, query, outer, inner, names));
     }
-    let name = names.made_up(format!("#g{}", inner.len()));
+    let name = names.made_up(Stem::Group, inner.len());
     *expr = Expr::Ident(column(expr, name, inner)?);
     Some(())
 }

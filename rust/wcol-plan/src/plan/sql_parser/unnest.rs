@@ -34,7 +34,7 @@ use super::union::{each_once, sides, union, unwrap};
 use super::walk::{children, nested_mut, visit_all, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, SelectItem, SetOpKind,
-    Source, Subquery, TableShape, Written,
+    Source, Stem, Subquery, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -238,7 +238,7 @@ fn fused_join<'a>(
     let sides = [left_name, right_name].into_iter().zip(selects);
     for ((side, items), given) in sides.zip(given) {
         for (item, given) in items.into_iter().zip(given) {
-            let joined = names.made_up(format!("#{}", select.len()));
+            let joined = names.made_up(Stem::Column, select.len());
             renamed.push((side, item.name(), given.then_some(joined)));
             select.push(SelectItem {
                 expr: item.expr,

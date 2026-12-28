@@ -2,6 +2,57 @@
 
 use super::Ident;
 use std::cell::OnceCell;
+use std::fmt::Display;
+
+/// Defines [`Stem`], so that none can be left out of what [`is_made_up`] knows.
+macro_rules! stems {
+    ($($stem:ident = $text:literal,)*) => {
+        /// What a name the rewrites make up begins with: most then have a number, or two with a
+        /// point between them.
+        #[derive(Clone, Copy)]
+        pub(super) enum Stem {
+            $($stem,)*
+        }
+
+        impl Stem {
+            const ALL: &[Self] = &[$(Self::$stem,)*];
+
+            pub(super) const fn text(self) -> &'static str {
+                match self {
+                    $(Self::$stem => $text,)*
+                }
+            }
+        }
+    };
+}
+
+stems! {
+    Column = "#",
+    Apart = "#a",
+    All = "#all",
+    Between = "#between",
+    Group = "#g",
+    High = "#high",
+    Join = "#j",
+    Key = "#k",
+    Outer = "#o",
+    Qualify = "#q",
+    Row = "#r",
+    Subquery = "#s",
+    Side = "#side",
+    Table = "#t",
+    Unnamed = "#u",
+    UpTo = "#upto",
+    Value = "#v",
+    Window = "#w",
+}
+
+impl Stem {
+    /// The name that is the stem alone.
+    pub(super) const fn name(self) -> Ident<'static> {
+        Ident(self.text())
+    }
+}
 
 /// Names the rewrites make up (`#g0`, `#w0`, `#0`), kept beside the SQL so that a syntax tree
 /// borrows them as it borrows the SQL: a list of cells, as a name handed out must stay put
@@ -32,17 +83,15 @@ impl Names {
         Ident(self.name.get_or_init(|| name.into()))
     }
 
-    /// [`Self::add`] of a `name` the rewrites make up, which a query may not write
-    /// ([`is_made_up`]).
-    pub(super) fn made_up(&self, name: String) -> Ident<'_> {
-        debug_assert!(is_made_up(&name), "{name} is not one of MADE_UP");
-        self.add(name)
+    /// The name of `stem` and `number`, or two numbers with a point between them.
+    pub(super) fn made_up(&self, stem: Stem, number: impl Display) -> Ident<'_> {
+        self.add(format!("{}{number}", stem.text()))
     }
 
     /// A name no other here is: `stem` and how many names there are. No name [`Self::add`]ed is
     /// such a stem and a number, so a table or column named so is told from any other.
-    pub(super) fn fresh(&self, stem: &str) -> Ident<'_> {
-        self.made_up(format!("{stem}{}", self.len()))
+    pub(super) fn fresh(&self, stem: Stem) -> Ident<'_> {
+        self.made_up(stem, self.len())
     }
 
     fn len(&self) -> usize {
@@ -51,18 +100,12 @@ impl Names {
     }
 }
 
-/// What the names the rewrites make up begin with, past their `#`: most then have a number, or
-/// two with a point between them.
-const MADE_UP: [&str; 18] = [
-    "", "a", "all", "between", "g", "high", "j", "k", "o", "q", "r", "s", "side", "t", "u", "upto",
-    "v", "w",
-];
-
 /// Whether `name`, in either case, is one that the rewrites make up. Any other of `#`, such as
 /// `# of rows`, is a query's to write.
 pub(super) fn is_made_up(name: &str) -> bool {
-    name.strip_prefix('#').is_some_and(|name| {
-        let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        !name.is_empty() && MADE_UP.iter().any(|own| own.eq_ignore_ascii_case(stem))
-    })
+    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    name != "#"
+        && Stem::ALL
+            .iter()
+            .any(|own| own.text().eq_ignore_ascii_case(stem))
 }

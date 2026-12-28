@@ -9,7 +9,8 @@ use super::nest_join::{named, tables};
 use super::unnest::{keep_names, resolve, source_name, Ctes};
 use super::walk::{visit_all, visit_mut};
 use super::{
-    Cte, Expr, Ident, JoinKind, Joined, Names, PlanError, SelectItem, Source, Subquery, Written,
+    Cte, Expr, Ident, JoinKind, Joined, Names, PlanError, SelectItem, Source, Stem, Subquery,
+    Written,
 };
 
 /// `query`, while its FROM is an INNER or CROSS JOIN with a side of one row, reading the other
@@ -29,7 +30,7 @@ pub(super) fn one_row<'a>(
         let others = self::columns(&other.source, query, outer);
         let source = match row.source {
             Source::Nested { query: nested, .. } => {
-                let name = names.made_up(format!("#r{}", query.from.with.len()));
+                let name = names.made_up(Stem::Row, query.from.with.len());
                 query.from.with.push(Cte {
                     id: 0,
                     name,

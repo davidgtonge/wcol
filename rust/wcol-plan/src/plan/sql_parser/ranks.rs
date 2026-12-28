@@ -9,7 +9,7 @@ use super::inline::has_window;
 use super::scalar::{correlated, named};
 use super::unnest::{column_of, derived, nests, resolve, source_name, Ctes};
 use super::walk::{visit_all, visit_mut};
-use super::{AggFn, BinOp, Expr, Ident, Names, OrderItem, SelectItem, Window, Written};
+use super::{AggFn, BinOp, Expr, Ident, Names, OrderItem, SelectItem, Stem, Window, Written};
 use wcol_predicate::CmpOp;
 
 /// Each correlated subquery of `query` that counts the rows of a WITH query before one of the
@@ -122,7 +122,7 @@ fn place<'a>(
         })
     };
     let mut by = |upto: usize| {
-        let name = names.made_up(format!("#r{}", ranked.len()));
+        let name = names.made_up(Stem::Row, ranked.len());
         let part = |&(own, desc): &(Ident<'a>, bool)| OrderItem {
             expr: Expr::Ident(own),
             desc,

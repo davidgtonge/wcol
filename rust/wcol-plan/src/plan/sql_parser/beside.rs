@@ -14,16 +14,17 @@ use super::scalar::{Lookup, FIRST_GROUPS};
 use super::unnest::{column_of, derived, nests, reads, resolve, source_name, Ctes};
 use super::walk::{children, exprs, nested, nested_mut, visit_all, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, Names, PlanError, SelectItem, Source, Subquery, Written,
+    Expr, Ident, Join, JoinKind, Joined, Names, PlanError, SelectItem, Source, Stem, Subquery,
+    Written,
 };
 use wcol_predicate::CmpOp;
 
 /// What a join names the rows of a subquery it reads.
-const BESIDE: Ident<'static> = Ident("#s");
+const BESIDE: Ident<'static> = Stem::Subquery.name();
 /// What it names what a query without a name reads.
-const READ: Ident<'static> = Ident("#o");
+const READ: Ident<'static> = Stem::Outer.name();
 /// What it names the one column of a set.
-const VALUE: Ident<'static> = Ident("#v");
+const VALUE: Ident<'static> = Stem::Value.name();
 
 /// `query`, which names what it reads `outer`, LEFT JOINed to the rows `lookups` read, grouped by
 /// the keys they are correlated on, so that each of its rows has one row there or none: to one
@@ -496,7 +497,7 @@ fn beside_column<'a>(
 ) -> Expr<'a> {
     let named = selected.iter().find(|item| item.expr == *expr);
     let column = named.and_then(|item| item.alias).unwrap_or_else(|| {
-        let name = names.made_up(format!("#k{}", selected.len()));
+        let name = names.made_up(Stem::Key, selected.len());
         selected.push(SelectItem {
             expr: expr.clone(),
             alias: Some(name),
@@ -543,7 +544,7 @@ fn next_name<'a>(query: &Written<'a>, names: &'a Names) -> Ident<'a> {
     }
     match joins {
         0 => BESIDE,
-        joins => names.made_up(format!("#s{joins}")),
+        joins => names.made_up(Stem::Subquery, joins),
     }
 }
 

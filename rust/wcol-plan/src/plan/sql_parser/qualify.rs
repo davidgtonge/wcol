@@ -10,7 +10,8 @@ use super::quantiles::has_quantile;
 use super::unnest::nests;
 use super::walk::{children, exprs, visit_mut};
 use super::{
-    Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem, Source, TableShape, Written,
+    Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem, Source, Stem, TableShape,
+    Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -439,7 +440,7 @@ fn sides<'a: 't, 't>(
             let (left, right) = (&mut join.left, &mut join.right);
             for side in [&mut *left, &mut *right] {
                 if side.alias.is_none() && matches!(side.source, Source::Nested { .. }) {
-                    side.alias = Some(names.fresh("#u"));
+                    side.alias = Some(names.fresh(Stem::Unnamed));
                 }
             }
             let mut both = sides(&mut left.source, left.alias, known, outer, names)?;

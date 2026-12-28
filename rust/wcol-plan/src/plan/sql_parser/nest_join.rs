@@ -7,7 +7,7 @@ use super::lower::same_name;
 use super::unnest::{derived, keep_names, reads, source_name};
 use super::walk::{children, exprs, exprs_mut, nested, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, Names, PlanError, Query, SelectItem, Source, Written,
+    Expr, Ident, Join, JoinKind, Joined, Names, PlanError, Query, SelectItem, Source, Stem, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -62,7 +62,7 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
         .partition(|conjunct| !kind.pads()[at] && asks_only(conjunct, &inner));
     *where_ = conjunction(rest);
 
-    let nested = names.fresh("#j");
+    let nested = names.fresh(Stem::Join);
     let aliases: Vec<_> = select.iter().filter_map(|item| item.alias).collect();
     let aliased = |expr: &Expr<'a>| matches!(expr, Expr::Ident(name) if named(*name, &aliases));
     keep_names(select, names);
@@ -148,7 +148,7 @@ pub(super) fn rows_apart<'a>(query: &mut Written<'a>, names: &'a Names) -> Resul
     let source = std::mem::replace(&mut query.from.source, Source::OneRow);
 
     // A query in this one may nest its own rows so, and read these.
-    let nested = names.fresh("#a");
+    let nested = names.fresh(Stem::Apart);
     let aliases: Vec<_> = query.select.iter().filter_map(|item| item.alias).collect();
     let aliased = |expr: &Expr<'a>| matches!(expr, Expr::Ident(name) if named(*name, &aliases));
     keep_names(&mut query.select, names);
@@ -262,7 +262,7 @@ impl<'a> Read<'a> {
     fn column(&mut self, expr: &Expr<'a>) -> Ident<'a> {
         let read = self.columns.iter().find(|item| item.expr == *expr);
         read.and_then(|item| item.alias).unwrap_or_else(|| {
-            let name = self.names.fresh("#j");
+            let name = self.names.fresh(Stem::Join);
             self.columns.push(SelectItem {
                 expr: expr.clone(),
                 alias: Some(name),

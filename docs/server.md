@@ -100,6 +100,8 @@ Heavy queries run in the background on half the cores, half as many at once, so 
 
 This does not help a query's first time. If many people ask heavy queries that nobody asked before, short ones may wait up to 5 s for them to be planned, and may get status 503. The plans that wait take memory beside the queries' own: about 9 MB each for 100 columns of 1,000 row groups. A smaller `--at-once` gives each query more memory, and a larger `--heavy` lets more queries count as short.
 
+What a query fetches ahead of its scans takes up to 64 MiB beside its part of the memory, which no limit counts.
+
 If one person asks one query at a time, set `--at-once 1` and a large `--heavy`: each then has all the memory and cores.
 
 A second or two after the last heavy query, the server gives the memory that queries freed back to the system. Until then it is kept for the next one.

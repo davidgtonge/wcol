@@ -385,15 +385,36 @@ fn a_full_join_drops_no_row_of_a_side() {
     }
 }
 
-/// After a SEMI or ANTI JOIN its right side's columns are gone, as DuckDB has them.
+/// After a SEMI or ANTI JOIN its right side's columns are gone, as DuckDB has them, for a window
+/// too.
 #[test]
 fn a_semi_join_s_right_columns_are_refused_after_it() {
     for sql in [
         "SELECT b.id FROM hits a SEMI JOIN hits b ON a.n = b.n",
         "SELECT a.id FROM hits a ANTI JOIN hits b ON a.n = b.n WHERE b.id > 1",
+        "SELECT a.id, RANK() OVER (ORDER BY b.id) AS r FROM hits a SEMI JOIN hits b ON a.n = b.n",
+        "SELECT b.id, RANK() OVER (ORDER BY a.id) AS r FROM hits a ANTI JOIN hits b ON a.n = b.n",
     ] {
         let refused = plan(sql, tiny(), CrossSlot::Thread).unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused, "{sql}: {refused}");
+        assert_eq!(
+            refused.to_string(),
+            "a column of a SEMI or ANTI JOIN's right side after the join",
+            "{sql}"
+        );
+    }
+}
+
+/// A window's own column is made of the joined rows, of no side.
+#[test]
+fn a_window_runs_over_a_semi_join_s_rows() {
+    for join in ["SEMI", "ANTI"] {
+        let sql = format!(
+            "SELECT a.id, RANK() OVER (PARTITION BY a.g ORDER BY a.n + 1) AS r \
+             FROM hits a {join} JOIN hits b ON a.n = b.n ORDER BY r"
+        );
+        let planned = plan(&sql, tiny(), CrossSlot::Thread);
+        assert!(planned.is_ok(), "{join}: {:?}", planned.err());
     }
 }
 

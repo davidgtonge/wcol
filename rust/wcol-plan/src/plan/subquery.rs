@@ -81,14 +81,15 @@ pub struct SourceTable {
     places: Range<usize>,
     /// [`TableFiles::statistics`] of its files, if the host keeps them.
     statistics: Option<Arc<ParquetMetadataCatalog>>,
-    /// Of a step's table, what DuckDB computes the numbers of each of its columns as.
-    numbers: Option<Vec<NumberKind>>,
+    /// Of a step's table, what DuckDB computes each of its columns as: `None` of a text.
+    numbers: Option<Vec<Option<NumberKind>>>,
 }
 
 /// The columns a step writes.
 pub(crate) struct StepColumns {
     pub results: Vec<ResultColumn>,
-    numbers: Vec<NumberKind>,
+    /// What DuckDB computes each as: `None` of a text.
+    numbers: Vec<Option<NumberKind>>,
 }
 
 impl StepColumns {
@@ -113,8 +114,8 @@ impl SourceTable {
         self.numbers.is_none()
     }
 
-    /// What DuckDB computes the numbers of its columns as: of a step's table alone.
-    pub fn numbers(&self) -> &[NumberKind] {
+    /// What DuckDB computes its columns as: of a step's table alone.
+    pub fn numbers(&self) -> &[Option<NumberKind>] {
         self.numbers.as_deref().unwrap_or(&[])
     }
 
@@ -137,7 +138,7 @@ impl Sources {
         files: Vec<(String, TableFile)>,
         hosted: usize,
         statistics: Option<Arc<ParquetMetadataCatalog>>,
-        numbers: Option<Vec<NumberKind>>,
+        numbers: Option<Vec<Option<NumberKind>>>,
     ) {
         let start = self.tables.last().map_or(0, |table| table.places.end);
         self.tables.push(SourceTable {
@@ -535,21 +536,26 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
                     },
                     _ => Value::Int(value),
                 },
-                Some(Entry::Float(value)) => Value::float(value, number)
-                    .ok_or_else(|| refused("a subquery's NaN or infinity"))?,
+                Some(Entry::Float(value)) => {
+                    Value::float(value, number.unwrap_or(NumberKind::Double))
+                        .ok_or_else(|| refused("a subquery's NaN or infinity"))?
+                }
                 Some(Entry::Bytes(bytes)) => {
                     let Ok(text) = std::str::from_utf8(bytes) else {
                         return Ok(Err(refused("a subquery's text that is not UTF-8")));
                     };
-                    match column.print {
-                        // A SUM past `i64`, as the finaliser writes it.
-                        Print::Decimal { scale } => {
-                            let units = text.parse().map_err(|err: std::num::ParseIntError| {
-                                format!("a subquery's DECIMAL: {err}")
-                            })?;
-                            Value::Decimal { units, scale }
-                        }
-                        _ => Value::Text(text.to_owned()),
+                    // A SUM past `i64`, as the finaliser writes it.
+                    let units = || {
+                        let units = text.parse::<i128>();
+                        units.map_err(|err| format!("a subquery's SUM: {err}"))
+                    };
+                    match (column.print, number) {
+                        (Print::Decimal { scale }, _) => Value::Decimal {
+                            units: units()?,
+                            scale,
+                        },
+                        (_, Some(_)) => Value::Sum(units()?),
+                        (_, None) => Value::Text(text.to_owned()),
                     }
                 }
             };
@@ -614,6 +620,7 @@ pub fn one_row(
                 print = Print::Date;
                 int(days_from_text(date.as_bytes()).ok_or("a subquery's DATE")?)
             }
+            Some(Value::Sum(units)) => text(&units.to_string()),
             Some(Value::Text(value)) => text(value),
             Some(Value::Null) | None => OwnedColumn::i64(column, vec![0], vec![0]),
         });

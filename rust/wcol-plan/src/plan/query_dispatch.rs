@@ -304,7 +304,7 @@ pub(crate) fn plan_inlined(
     query: Query<'_>,
     written: &[SelectItem<'_>],
     leaves: &[Leaf],
-    numbers: &[NumberKind],
+    numbers: &[Option<NumberKind>],
 ) -> WcolResult<PlannedQuery> {
     plan_lowered(query, written, &leaf_columns(leaves, numbers)).map_err(sql_error)
 }
@@ -312,8 +312,14 @@ pub(crate) fn plan_inlined(
 /// What the SQL frontend knows of a file's columns, `leaves`: of a step's, `numbers` too, what
 /// DuckDB computes each as, for a file says of a DECIMAL held in a double only that it is one. A
 /// file's own doubles are DOUBLEs.
-pub(crate) fn leaf_columns<'a>(leaves: &'a [Leaf], numbers: &[NumberKind]) -> Vec<Column<'a>> {
-    let number = |at: usize| numbers.get(at).copied().unwrap_or(NumberKind::Double);
+pub(crate) fn leaf_columns<'a>(
+    leaves: &'a [Leaf],
+    numbers: &[Option<NumberKind>],
+) -> Vec<Column<'a>> {
+    let number = |at: usize| {
+        let known = numbers.get(at).copied().flatten();
+        known.unwrap_or(NumberKind::Double)
+    };
     (leaves.iter().enumerate())
         .map(|(at, leaf)| Column {
             name: leaf.name.as_str(),

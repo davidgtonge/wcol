@@ -152,6 +152,17 @@ pub(super) fn regex_options(
     Ok((pattern, flags))
 }
 
+/// A pattern that takes the whole of a text `pattern` finds a match in, and the replacement that
+/// leaves the first match's `group`, 0 the match itself.
+pub(in crate::plan::sql_parser) fn whole_text(pattern: &str, group: usize) -> (String, String) {
+    let (found, group) = match group {
+        0 => (format!("({pattern})"), 1),
+        group => (format!("(?:{pattern})"), group),
+    };
+    let whole = format!("(?s:^.*?){found}(?s:.*$)");
+    (whole, format!(r"\{group}"))
+}
+
 /// `text` as a regular expression matching itself: each character one gives a meaning escaped.
 pub(super) fn escaped(text: &str) -> String {
     let mut out = String::with_capacity(2 * text.len());

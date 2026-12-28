@@ -85,7 +85,7 @@ test("a gather root's inputs share the budget, checked before the root answers",
     ],
     rootTaskId: 2,
     rootOutput: "rows",
-    finalizer: { kind: "none" },
+    joinedShards: [],
     resultColumns: new Uint8Array(),
   };
   // Each scan sends its 5 MiB to the root directly, as node scans do; the runner learns what it

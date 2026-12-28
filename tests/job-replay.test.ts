@@ -15,7 +15,7 @@ function plan(partial: Pick<GraphPlan, "tasks" | "edges"> & { rootTaskId?: numbe
     edges: partial.edges,
     rootTaskId: partial.rootTaskId ?? partial.tasks[partial.tasks.length - 1]!.id,
     rootOutput: "rows",
-    finalizer: { kind: "none" },
+    joinedShards: [],
     resultColumns: new Uint8Array(),
   };
 }

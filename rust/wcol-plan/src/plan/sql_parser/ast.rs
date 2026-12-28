@@ -390,7 +390,8 @@ pub enum Expr<'a> {
     /// only a SELECT item.
     StarBut(usize),
     /// `t.*`, each column of `t`, or `*`, each of every table, without those `EXCLUDE` names: only
-    /// a SELECT item, and none after [`super::qualify`], which spells it out.
+    /// a SELECT item, and none after [`super::qualify`], which spells it out. A `*` without EXCLUDE
+    /// is read as [`Expr::Star`].
     StarOf {
         table: Option<Ident<'a>>,
         exclude: Vec<Ident<'a>>,

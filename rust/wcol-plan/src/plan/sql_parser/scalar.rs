@@ -466,7 +466,7 @@ fn set_as_exists<'a>(
 /// some row where it does of the least or the greatest, asked where a group has room for both
 /// ([`has_room`]).
 pub(super) fn extremes<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, tables: &[TableShape<'_>]) {
-    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+    let Some(outer) = query.name() else {
         return;
     };
     let all = query.where_.take().map_or_else(Vec::new, conjuncts);

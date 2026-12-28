@@ -235,7 +235,7 @@ fn nest_tested<'a>(query: &mut Written<'a>, id: usize) -> Option<()> {
     let pads = join.kind.pads();
     let sides = [&join.left, &join.right].into_iter().zip(pads);
     let (at, name) = sides.enumerate().find_map(|(at, (side, padded))| {
-        let name = side.alias.or(source_name(&side.source))?;
+        let name = side.name()?;
         (!padded && reads_only(&tested, &[name])).then_some((at, name))
     })?;
     let select = columns_read(query, name)?;

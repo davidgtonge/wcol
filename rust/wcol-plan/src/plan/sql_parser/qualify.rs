@@ -209,25 +209,23 @@ fn spell_out<'a: 't, 't>(
         || exprs(query).into_iter().any(holds_query);
     let mut select = Vec::with_capacity(query.select.len());
     for item in std::mem::take(&mut query.select) {
-        let columns = match &item.expr {
-            Expr::Star if told => columns_of_all(scope, names)?,
-            Expr::Star => None,
-            Expr::StarOf { table, exclude } => {
-                let side = table.map(|table| side_named(scope, table)).transpose()?;
-                let all = || match side {
-                    Some(side) => columns_of(side, scope, names),
-                    None => columns_of_all(scope, names),
-                };
-                match exclude.is_empty() {
-                    true if told => all()?,
-                    true => None,
-                    false => Some(without(all()?, exclude)?),
-                }
-            }
+        let (table, exclude): (_, &[_]) = match &item.expr {
+            Expr::Star => (None, &[]),
+            Expr::StarOf { table, exclude } => (*table, exclude),
             _ => {
                 select.push(item);
                 continue;
             }
+        };
+        let side = table.map(|table| side_named(scope, table)).transpose()?;
+        let all = || match side {
+            Some(side) => columns_of(side, scope, names),
+            None => columns_of_all(scope, names),
+        };
+        let columns = match exclude {
+            [] if told => all()?,
+            [] => None,
+            _ => Some(without(all()?, exclude)?),
         };
         match columns {
             Some(columns) => select.extend(columns),

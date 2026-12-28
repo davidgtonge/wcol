@@ -115,18 +115,18 @@ pub(crate) fn type_nulls<From>(
 }
 
 /// Casts each integer `query` selects, whose plan would write `own`, that `table` holds as a
-/// float.
+/// float. Whether there is any.
 pub(crate) fn cast_floats(
     query: &mut Query<'_>,
     own: &[(ExportColumn, Print)],
     table: &[(ExportColumn, Print)],
-) -> WcolResult<()> {
+) -> WcolResult<bool> {
     let cast = |((own, _), (table, _)): (&(ExportColumn, Print), &(ExportColumn, Print))| {
         PhysicalType::is_integer(own.physical) && PhysicalType::is_float(table.physical)
     };
     let casts: Vec<bool> = own.iter().zip(table).map(cast).collect();
     if !casts.contains(&true) {
-        return Ok(());
+        return Ok(false);
     }
     // Only its table says which column of a `*` is which.
     if query.select.iter().any(|item| item.expr.is_star()) {
@@ -137,7 +137,7 @@ pub(crate) fn cast_floats(
     for (item, _) in (query.select.iter_mut().zip(casts)).filter(|(_, cast)| *cast) {
         item.expr = Expr::cast(std::mem::replace(&mut item.expr, Expr::Null), "double");
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The columns of the Parquet files `exec`'s tasks write, a list for each task that writes one.

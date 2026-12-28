@@ -190,10 +190,14 @@ impl PlannedJoin<'_> {
 
     /// The joined rows' columns: each table's, those of a side the join pads with NULLs
     /// nullable, a row id's place, then each computed column, and each again, as a side that
-    /// computes it for its key sends it ([`Joining::sent`]).
+    /// computes it for its key sends it ([`Joining::sent`]): there, of the type of the file's
+    /// column it is equated with, whose unit and scale the plan has it in.
     fn joined_catalog(&self) -> WcolResult<Vec<CatalogColumn>> {
         let Self {
-            tables, computed, ..
+            tables,
+            computed,
+            split,
+            ..
         } = self;
         let widths = catalog_widths(tables);
         let mut catalog = [&tables[0].catalog[..], &tables[1].catalog[..]].concat();
@@ -218,6 +222,11 @@ impl PlannedJoin<'_> {
             catalog.push(entry);
         }
         catalog.extend_from_within(catalog.len() - computed.len()..);
+        for key in &split.keys {
+            if let Some((sent, stored)) = key.computed_and_stored() {
+                catalog[sent as usize].logical = catalog[stored as usize].logical;
+            }
+        }
         Ok(catalog)
     }
 

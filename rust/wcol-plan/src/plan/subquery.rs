@@ -594,6 +594,7 @@ fn integer(value: i64, print: Print) -> Option<Value> {
             units: value.into(),
             scale,
         },
+        Print::Boolean => Value::Truth(value != 0),
         Print::Plain | Print::Time { .. } | Print::Uuid => Value::Int(value),
     })
 }
@@ -630,6 +631,10 @@ pub fn one_row(
         let int = |value: i64| OwnedColumn::i64(column, vec![value], vec![1]);
         made.push(match one_value(values).map_err(sql_error)? {
             Some(Value::Int(value)) => int(*value),
+            Some(&Value::Truth(truth)) => {
+                print = Print::Boolean;
+                int(truth.into())
+            }
             Some(Value::Float(value, _)) => OwnedColumn::f64(column, vec![*value], vec![1]),
             Some(&Value::Decimal { units, scale }) => {
                 print = Print::Decimal { scale };

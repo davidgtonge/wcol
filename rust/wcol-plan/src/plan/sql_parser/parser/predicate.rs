@@ -1,12 +1,12 @@
-//! Conditions: OR, AND, comparisons, and the subqueries they test.
+//! Conditions: OR, AND, comparisons, and the subqueries they test. A condition is a value too,
+//! and a value a condition: the planner says which one of them can be.
 
-use super::super::fold::is_number;
 use super::*;
 use wcol_predicate::CmpOp;
 
 impl<'a> Parser<'a> {
-    /// `p [OR p ...]`, each `p` a conjunction: AND binds tighter than OR.
-    pub(super) fn parse_or_predicate(&mut self) -> PResult<Expr<'a>> {
+    /// `p [OR p ...]`, each `p` a conjunction, as AND binds tighter than OR: or one value.
+    pub(super) fn parse_value(&mut self) -> PResult<Expr<'a>> {
         let mut left = self.parse_and_predicate()?;
         while self.eat(TokKind::KwOr)? {
             self.grow()?;
@@ -39,18 +39,14 @@ impl<'a> Parser<'a> {
                 negated => Expr::Not(Box::new(negated)),
             });
         }
-        if self.eat_ident_word("exists")? {
+        if self.cur_is("exists") && self.calls() {
+            self.bump()?;
             self.expect(TokKind::LParen)?;
             let query = self.parse_subquery()?;
             return Ok(Expr::Exists {
                 query,
                 negated: false,
             });
-        }
-        if self.cur.kind == TokKind::LParen {
-            if let Some(nested) = self.parse_nested_predicate() {
-                return Ok(nested);
-            }
         }
         // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | [NOT] BETWEEN | IS [NOT] NULL | <cmp> <expr>
         let left = self.parse_expr_bp(0)?;
@@ -160,38 +156,11 @@ impl<'a> Parser<'a> {
             TokKind::Le => CmpOp::LtEq,
             TokKind::Gt => CmpOp::Gt,
             TokKind::Ge => CmpOp::GtEq,
-            // A value no operator follows is a predicate of its own: `regexp_matches(URL, 'x')`.
-            _ if stands_alone(&left) => return Ok(left),
-            _ => {
-                return Err(ParseError::unsupported(
-                    "expected comparison operator",
-                    self.cur.start,
-                ))
-            }
+            _ => return Ok(left),
         };
         self.bump()?;
         let right = self.parse_expr_bp(0)?;
         Ok(Expr::compare(op, left, right))
-    }
-
-    /// `( p AND ... )` as a predicate, or `None`, with the parser where it was, when the
-    /// parenthesis opens an expression instead (`(a + 1) = 2`). An expression parsed after a
-    /// failed attempt tries none of its own, so nesting costs at most its depth in passes.
-    fn parse_nested_predicate(&mut self) -> Option<Expr<'a>> {
-        let before = self.clone();
-        let nested = self.deeper(|parser| {
-            parser.bump()?;
-            let predicate = parser.parse_or_predicate()?;
-            parser.expect(TokKind::RParen)?;
-            Ok(predicate)
-        });
-        // A value alone may be an operand, as in `(length(URL)) > 2`: it is read as an
-        // expression, a predicate where no operator follows it.
-        let nested = nested.ok().filter(|predicate| !stands_alone(predicate));
-        if nested.is_none() {
-            *self = before;
-        }
-        nested
     }
 
     /// Whether what follows a `(` is a query through its `)`, which may begin with queries in
@@ -246,11 +215,6 @@ impl<'a> Parser<'a> {
             query: Box::new(query),
         })
     }
-}
-
-/// Whether `expr`, which no operator follows, may be a condition: a function, or a number.
-fn stands_alone(expr: &Expr<'_>) -> bool {
-    matches!(expr, Expr::Call { .. }) || is_number(expr)
 }
 
 /// The function `name` of `args`, a pattern's match, or its NOT.

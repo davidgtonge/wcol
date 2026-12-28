@@ -328,7 +328,7 @@ pub(crate) fn leaf_columns<'a>(
             name: leaf.name.as_str(),
             kind: leaf.physical.kind(),
             numbers: Numbers::of(leaf.physical, number(at, leaf)),
-            print: print(leaf.logical),
+            print: print(leaf.logical, leaf.physical),
             side: None,
             read: is_read(leaf),
         })

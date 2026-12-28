@@ -312,15 +312,18 @@ impl Number {
                         let second = read_column(batch, second)?;
                         let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
                         let both = (a, a_present, b, b_present);
-                        let endless =
-                            holds_infinite(from, &a[..rows]) || holds_infinite(to, &b[..rows]);
+                        let endless = |at: usize, ticks: Ticks, values: &[i64]| {
+                            let whole = || holds_infinite(ticks, &values[..rows]);
+                            self.constants[at].map_or_else(whole, |value| ticks.is_infinite(value))
+                        };
+                        let (of_from, of_to) = (endless(0, from, a), endless(1, to, b));
                         let failure = match (field, from, to) {
                             (DateField::Day, Ticks::Days, Ticks::Days) => {
                                 checked(both, out, present, kept, |x, y| y.checked_sub(x))
                             }
                             // Of an infinite one, NULL, they may be too many.
                             _ => checked(both, out, present, kept, |x, y| {
-                                if endless && (from.is_infinite(x) || to.is_infinite(y)) {
+                                if of_from && from.is_infinite(x) || of_to && to.is_infinite(y) {
                                     return Some(0);
                                 }
                                 whole_fields(
@@ -330,8 +333,12 @@ impl Number {
                                 )
                             }),
                         };
-                        null_infinite(present, a, from);
-                        null_infinite(present, b, to);
+                        if of_from {
+                            null_infinite(present, a, from);
+                        }
+                        if of_to {
+                            null_infinite(present, b, to);
+                        }
                         failure
                     }
                     IntOp::Day(ticks) => {
@@ -345,7 +352,9 @@ impl Number {
                     IntOp::Part(field, ticks) => {
                         let per_day = ticks.per_day();
                         let failure = date_part(one, out, present, kept, field, per_day);
-                        null_infinite(present, a, ticks);
+                        if holds_infinite(ticks, &a[..rows]) {
+                            null_infinite(present, a, ticks);
+                        }
                         failure
                     }
                     IntOp::Trunc(field, ticks) => date_trunc(one, out, present, kept, field, ticks),
@@ -683,15 +692,15 @@ fn finite(
 
 /// The rows of an infinite one of `values`, counting `ticks`, made NULL.
 fn null_infinite(present: &mut [u8], values: &[i64], ticks: Ticks) {
-    if holds_infinite(ticks, &values[..present.len()]) {
-        (present.iter_mut().zip(values)).for_each(|(n, &x)| *n &= u8::from(!ticks.is_infinite(x)));
-    }
+    (present.iter_mut().zip(values)).for_each(|(n, &x)| *n &= u8::from(!ticks.is_infinite(x)));
 }
 
-/// Whether one of `values`, counting `ticks`, is infinite: every one is tested, which a loop does
-/// several at a time.
+/// Whether one of `values`, counting `ticks`, is infinite: every one is tested, into a number as
+/// wide as it is, which a loop does several at a time.
 fn holds_infinite(ticks: Ticks, values: &[i64]) -> bool {
-    (values.iter()).fold(false, |any, &value| any | ticks.is_infinite(value))
+    let infinity = ticks.infinity();
+    let is_one = |value: i64| i64::from(value == infinity) | i64::from(value == -infinity);
+    (values.iter()).fold(0, |any, &value| any | is_one(value)) != 0
 }
 
 const NANOS_A_DAY: i64 = 86_400_000_000_000;

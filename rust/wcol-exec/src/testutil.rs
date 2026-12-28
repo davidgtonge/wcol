@@ -24,7 +24,7 @@ use crate::tasks::output::combine::testing::scan_stream;
 use crate::tasks::reduce::frames::decode;
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{GrowPlan, HostAnswer, HostOp, Run, RunParts, RUN_PART_BYTES};
-use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_data::{OwnedColumn, OwnedWcolBatch};
 
 pub(crate) const URL: u32 = 0;
@@ -42,9 +42,8 @@ pub(crate) const STEP_WORK: u32 = 64;
 pub(crate) const BATCH_ROWS: usize = 2000;
 
 pub(crate) fn catalog() -> Vec<CatalogColumn> {
-    let column = |name: &str, kind, physical| CatalogColumn {
+    let column = |name: &str, physical| CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
@@ -53,10 +52,10 @@ pub(crate) fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column("URL", ColumnKind::Text, PhysicalType::ByteArray),
-        column("RegionID", ColumnKind::Number, PhysicalType::Int32),
-        column("UserID", ColumnKind::Number, PhysicalType::Int64),
-        column("Price", ColumnKind::Number, PhysicalType::Double),
+        column("URL", PhysicalType::ByteArray),
+        column("RegionID", PhysicalType::Int32),
+        column("UserID", PhysicalType::Int64),
+        column("Price", PhysicalType::Double),
     ]
 }
 

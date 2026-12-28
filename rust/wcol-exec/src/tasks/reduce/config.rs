@@ -367,7 +367,7 @@ pub fn schema(
         .chain(&distinct)
         .map(|&id| column(id))
         .collect::<Result<Vec<_>, _>>()?;
-    let key_kind = |c: &&CatalogColumn| match c.kind {
+    let key_kind = |c: &&CatalogColumn| match c.kind() {
         // A hashed value, the only key part, is an integer, as the scans key it.
         ColumnKind::Text if hashed => KeyKind::Int,
         ColumnKind::Text => KeyKind::String,
@@ -381,11 +381,11 @@ pub fn schema(
             // Checked: every aggregate but COUNT(*) names a column.
             let id = || agg.column.ok_or(Unsupported::Invalid("no column".into()));
             let numeric = |int: Agg, float: Agg| match column(id()?)? {
-                c if c.kind != ColumnKind::Number => Err(Unsupported::NotANumber(id()?)),
+                c if c.kind() != ColumnKind::Number => Err(Unsupported::NotANumber(id()?)),
                 c if PhysicalType::is_float(c.physical) => Ok(float),
                 _ => Ok(int),
             };
-            let extreme = |int: Agg, float: Agg, text: Agg| match column(id()?)?.kind {
+            let extreme = |int: Agg, float: Agg, text: Agg| match column(id()?)?.kind() {
                 ColumnKind::Text => Ok(text),
                 ColumnKind::Number => numeric(int, float),
             };

@@ -108,7 +108,7 @@ pub struct Groups {
 }
 
 /// The version of a finaliser's program, its input's and its tail's bytes.
-const FINALISE_WIRE_VERSION: u8 = 12;
+const FINALISE_WIRE_VERSION: u8 = 13;
 
 const ADD_MULTIPLE: u8 = 0;
 const KEY_PLUS: u8 = 1;
@@ -234,8 +234,7 @@ const ROWS: u8 = 2;
 const READ_BACK: u8 = 3;
 
 pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
-    let mut out = plan_header(OP_FINALISE);
-    out.push(FINALISE_WIRE_VERSION);
+    let mut out = plan_header(OP_FINALISE, FINALISE_WIRE_VERSION);
     out.extend_from_slice(&program.producer_count.to_le_bytes());
     encode_input(&mut out, &program.input);
     let tail = encode_tail(&program.tail);

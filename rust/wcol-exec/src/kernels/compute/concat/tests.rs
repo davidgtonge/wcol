@@ -1,4 +1,4 @@
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType};
 use wcol_data::{DictEntries, DictRef, FloatValues, IntValues};
 
 use super::*;
@@ -8,9 +8,8 @@ use crate::program::compute::{ColumnExpr, Computed, Value};
 
 /// A text column 0, an INT32 column 1, a text column 2 of dictionary ids and an INT64 one 3.
 fn catalog() -> Vec<CatalogColumn> {
-    let column = |kind, physical| CatalogColumn {
+    let column = |physical| CatalogColumn {
         name: String::new(),
-        kind,
         physical,
         type_length: 0,
         logical: Logical::None,
@@ -19,10 +18,10 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column(ColumnKind::Text, PhysicalType::ByteArray),
-        column(ColumnKind::Number, PhysicalType::Int32),
-        column(ColumnKind::Text, PhysicalType::ByteArray),
-        column(ColumnKind::Number, PhysicalType::Int64),
+        column(PhysicalType::ByteArray),
+        column(PhysicalType::Int32),
+        column(PhysicalType::ByteArray),
+        column(PhysicalType::Int64),
     ]
 }
 

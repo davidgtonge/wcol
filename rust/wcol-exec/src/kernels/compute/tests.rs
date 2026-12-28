@@ -511,7 +511,6 @@ fn row_ids_go_on_through_a_row_group_from_its_first_row() {
 fn an_expression_tells_dictionaries_of_one_column_number_apart() {
     let text = CatalogColumn {
         name: String::new(),
-        kind: ColumnKind::Text,
         physical: PhysicalType::ByteArray,
         type_length: 0,
         logical: Logical::None,

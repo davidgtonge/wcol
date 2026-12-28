@@ -17,10 +17,9 @@ const USER: u32 = 2;
 const PRICE: u32 = 3;
 const ROWS: usize = 300;
 
-fn column(name: &str, kind: ColumnKind, physical: PhysicalType) -> CatalogColumn {
+fn column(name: &str, physical: PhysicalType) -> CatalogColumn {
     CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
@@ -33,10 +32,10 @@ fn column(name: &str, kind: ColumnKind, physical: PhysicalType) -> CatalogColumn
 /// ClickBench's column types: a text URL, an INT32 region, an INT64 user, and a DOUBLE.
 fn catalog() -> Vec<CatalogColumn> {
     vec![
-        column("URL", ColumnKind::Text, PhysicalType::ByteArray),
-        column("RegionID", ColumnKind::Number, PhysicalType::Int32),
-        column("UserID", ColumnKind::Number, PhysicalType::Int64),
-        column("Price", ColumnKind::Number, PhysicalType::Double),
+        column("URL", PhysicalType::ByteArray),
+        column("RegionID", PhysicalType::Int32),
+        column("UserID", PhysicalType::Int64),
+        column("Price", PhysicalType::Double),
     ]
 }
 

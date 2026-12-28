@@ -134,7 +134,7 @@ pub(crate) fn fingerprint_query(
     let text = top.2;
     // What the table's statistics settle comes before the plan is copied and its keys derived,
     // which copies those statistics too: the key's kind, then its rows, a pass over row groups.
-    let stored_text = (catalog.get(text as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
+    let stored_text = (catalog.get(text as usize)).is_some_and(|c| c.kind() == ColumnKind::Text);
     let many_valued = stored_text && !few_valued_key(text, metadata);
     // A table that cannot be read, or ties that cannot be broken, fail the query here as they
     // fail its one graph, which reads the same row groups and breaks the same ties.
@@ -377,22 +377,21 @@ mod tests {
         last_rows: u64,
     ) -> WcolResult<Option<FingerprintQuery>> {
         let columns = [
-            ("ClientIP", ColumnKind::Number, PhysicalType::Int32),
-            ("URL", ColumnKind::Text, PhysicalType::ByteArray),
+            ("ClientIP", PhysicalType::Int32),
+            ("URL", PhysicalType::ByteArray),
         ];
         let table: Vec<Column> = (columns.iter())
-            .map(|&(name, kind, _)| Column {
+            .map(|&(name, physical)| Column {
                 name,
-                kind,
-                numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
+                kind: physical.kind(),
+                numbers: (physical.kind() == ColumnKind::Number).then_some(Numbers::Int64),
                 print: Print::Plain,
                 side: None,
             })
             .collect();
         let catalog: Vec<CatalogColumn> = (columns.iter())
-            .map(|&(name, kind, physical)| CatalogColumn {
+            .map(|&(name, physical)| CatalogColumn {
                 name: name.to_string(),
-                kind,
                 physical,
                 ..row_id_catalog_column()
             })
@@ -424,7 +423,7 @@ mod tests {
                 .zip([None, dictionary])
                 .map(|(column, dictionary_bytes)| LeafStats {
                     dictionary_bytes,
-                    ..LeafStats::of(column.2)
+                    ..LeafStats::of(column.1)
                 })
                 .collect(),
             ..ParquetMetadataCatalog::default()

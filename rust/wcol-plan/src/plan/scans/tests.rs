@@ -5,7 +5,7 @@ use crate::plan::physical_plan::{
     PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, Writers,
 };
 use std::num::NonZeroU64;
-use wcol_data::catalog::{ColumnKind, Logical};
+use wcol_data::catalog::Logical;
 use wcol_data::error::ErrorClass;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::Print;
@@ -337,7 +337,6 @@ fn source() -> ScanSource {
 fn output(shape: &Shape) -> ScanOutput {
     let catalog = [0, 1].map(|column| CatalogColumn {
         name: format!("c{column}"),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,

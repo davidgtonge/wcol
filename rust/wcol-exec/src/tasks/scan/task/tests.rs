@@ -18,7 +18,7 @@ use crate::transport::port_budget::Slots;
 use crate::transport::spill::{Grant, Room};
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_data::error::ErrorClass;
 use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
@@ -656,7 +656,6 @@ fn numbers(names: &[&str]) -> Vec<CatalogColumn> {
         .iter()
         .map(|name| CatalogColumn {
             name: (*name).into(),
-            kind: ColumnKind::Number,
             physical: INT64,
             type_length: 0,
             logical: wcol_data::catalog::Logical::None,
@@ -829,7 +828,6 @@ fn a_text_min_too_long_to_hold_is_refused() {
     let mut catalog = numbers(&["g"]);
     catalog.push(CatalogColumn {
         name: "s".into(),
-        kind: ColumnKind::Text,
         physical: PhysicalType::ByteArray,
         type_length: 0,
         max_def: 1,

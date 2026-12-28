@@ -3,7 +3,7 @@ use crate::program::compute::MathFn;
 use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
 use crate::program::stream_program::OP_SCAN;
 use crate::program::stream_program::{decode_catalog, plan_operator};
-use crate::program::types::{AggKind, KeyOrder, SortTarget};
+use crate::program::types::{AggKind, KeyOrder, Rank, SortTarget, WindowFunction};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_parquet::footer::PageRanges;
@@ -194,6 +194,15 @@ fn every_output_round_trips() {
         keys: vec![key(0)],
         n: 10,
     };
+    let first = Window {
+        column: 9,
+        function: WindowFunction::Rank {
+            rank: Rank::Rank,
+            at_most: Some(3),
+        },
+        partition: vec![2],
+        order: vec![key(0)],
+    };
     let ranges = RowSend::Ranges {
         keys: vec![key(0)],
         splits: vec![vec![Literal::Int(0)], vec![Literal::Int(1)]],
@@ -215,6 +224,10 @@ fn every_output_round_trips() {
         program(
             Vec::new(),
             rows(vec![0, 2, 3], Keep::Any(10), RowSend::Coordinator),
+        ),
+        program(
+            Vec::new(),
+            rows(vec![0, 2, 3], Keep::First(first), RowSend::Coordinator),
         ),
         program(vec![gt(1, 3)], rows(vec![0, 2, 3], Keep::All, ranges)),
         program(Vec::new(), rows(vec![2, 0], Keep::All, parquet)),

@@ -704,6 +704,8 @@ pub enum AggFn {
     Min,
     Max,
     ApproxDistinct,
+    /// One of a group's values, whichever, but NULL only where all are.
+    AnyValue,
     Spread(Spread),
     Quantile(Quantile),
     Truths(Truths),
@@ -712,13 +714,14 @@ pub enum AggFn {
 impl AggFn {
     /// The one a call of `name` is, if any but a quantile, which takes other arguments.
     pub(super) fn named(name: &str) -> Option<Self> {
-        const ALL: [(&str, AggFn); 6] = [
+        const ALL: [(&str, AggFn); 7] = [
             ("count", AggFn::Count),
             ("sum", AggFn::Sum),
             ("avg", AggFn::Avg),
             ("min", AggFn::Min),
             ("max", AggFn::Max),
             ("approx_count_distinct", AggFn::ApproxDistinct),
+            ("any_value", AggFn::AnyValue),
         ];
         (ALL.into_iter())
             .find(|(own, _)| own.eq_ignore_ascii_case(name))

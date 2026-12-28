@@ -2,6 +2,9 @@
 //! their columns' types say, and each column holds what its type, given before the first row, says
 //! it does.
 
+#[path = "../common/temp.rs"]
+mod temp;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::PathBuf;
@@ -10,14 +13,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
+use temp::TempPath;
 use wcol::native_job::footer;
 use wcol::query::{Batch, Column, Limits, Planned, Query, Table, Tables};
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn, OwnedData};
+use wcol_data::{holds_null, DictEntries, Entry, FloatVec, OwnedColumn, OwnedData, OwnedWcolBatch};
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::tasks::finalise::json::write_value;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_host::run_native::{Executor, Order, Threads};
+use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::ResultType;
 
 /// One, so that of rows that tie, a query's two runs keep the same.
@@ -564,4 +570,49 @@ fn a_table_is_all_its_files() {
     let missing = sum(&[tiny, "none.parquet"]).unwrap_err();
     assert_eq!(missing.class(), ErrorClass::BadInput);
     assert!(missing.as_str().contains("none.parquet: "), "{missing}");
+}
+
+/// A text no frame holds is refused where a row the query keeps has it, by the scan that would
+/// send it, and nowhere else: a dictionary that has one goes as its rows' values.
+#[test]
+fn a_dictionarys_text_too_long_to_send_is_refused_only_where_a_row_has_it() {
+    let long = "x".repeat(70_000);
+    let texts = ["one", "two", &long];
+    let ids = Vec::from_iter((0..5_000).map(|row| if row == 777 { 2 } else { row % 2 }));
+    let present = vec![1; ids.len()];
+    let column = OwnedColumn::dict_id(0, ids, present, DictEntries::byte_arrays(&texts));
+    let schema = ParquetSinkColumn {
+        name: "s".into(),
+        optional: false,
+        physical: PhysicalType::ByteArray,
+        type_length: 0,
+        logical: Logical::String,
+        field_id: None,
+    };
+    let mut encode =
+        ParquetEncode::open_typed(vec![schema], ParquetEncodeConfig::default()).unwrap();
+    let batch = OwnedWcolBatch::of_columns(vec![column]).unwrap();
+    encode.push_rows(&batch).unwrap();
+    encode.finish_file().unwrap();
+    let mut file = Vec::new();
+    encode.take_output(&mut file);
+    let path = TempPath::new("long-text.parquet");
+    std::fs::write(&path, file).unwrap();
+    let query = |sql: &str| query(vec![table("t", &[path.to_str().unwrap()])], sql).unwrap();
+
+    let kept = query("SELECT s FROM t WHERE length(s) < 10");
+    let texts = (0..5_000)
+        .filter(|row| row != &777)
+        .map(|row| texts[row % 2]);
+    let texts = Vec::from_iter(texts.map(|text| serde_json::json!([text])));
+    assert_eq!(json(&kept).unwrap()["rows"], Value::Array(texts.clone()));
+    assert_eq!(rows(&kept).unwrap().1, texts);
+
+    let all = query("SELECT s FROM t");
+    for refused in [json(&all).unwrap_err(), rows(&all).unwrap_err()] {
+        assert_eq!(refused.class(), ErrorClass::Refused, "{refused}");
+        let said = "bytes, more than the 65523 WCOL can send in one frame";
+        assert!(refused.as_str().contains("a row takes 7"), "{refused}");
+        assert!(refused.as_str().ends_with(said), "{refused}");
+    }
 }

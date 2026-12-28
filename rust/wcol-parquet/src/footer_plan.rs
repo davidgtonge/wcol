@@ -42,7 +42,7 @@ pub struct Plan {
     pub chunks: Vec<Chunk>,
     /// Each leaf's. Kept per leaf rather than per chunk, as only the leaf's are read: a footer
     /// of many row groups would copy each chunk's texts.
-    pub extremes: Vec<Extremes>,
+    pub split_hints: Vec<SplitHint>,
 }
 
 impl Plan {
@@ -63,19 +63,19 @@ pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, FooterPlanEr
         .checked_sub(8)
         .and_then(|end| end.checked_sub(metadata.len() as u64))
         .ok_or(footer::FooterError::Trailer)?;
-    let mut extremes = Vec::new();
+    let mut split_hints = Vec::new();
     let mut footer = footer::map_chunks(metadata, data_end, |info, pages| {
         let leaf = info.index as usize;
-        if leaf >= extremes.len() {
-            extremes.resize(leaf + 1, Extremes::Unknown);
+        if leaf >= split_hints.len() {
+            split_hints.resize(leaf + 1, SplitHint::Unknown);
         }
         let physical = info.physical_type.and_then(PhysicalType::from_code);
         let (min, max) = stat_bytes(info);
-        extremes[leaf].widen(physical, min, max);
+        split_hints[leaf].widen(physical, min, max);
         chunk(info, pages)
     })?;
-    extremes.resize(footer.leaves.len(), Extremes::Unknown);
-    // Of a TIMESTAMP, an integer, so its extremes are unknown already.
+    split_hints.resize(footer.leaves.len(), SplitHint::Unknown);
+    // Of a TIMESTAMP, an integer, so its hint is unknown already.
     for leaf in footer.misstated_leaves() {
         for chunk in footer.chunks_of(leaf) {
             chunk.int_range = None;
@@ -89,15 +89,16 @@ pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, FooterPlanEr
         row_groups: footer.row_groups,
         deleted: Vec::new(),
         chunks: footer.chunks,
-        extremes,
+        split_hints,
     })
 }
 
-/// The least and greatest values of a leaf that its statistics name, each if one does: a hint,
-/// not proof, for a chunk without statistics may hold others. An integer's are its
-/// [`leaf_int_ranges`].
+/// Where to split a range sort by a leaf's values: between the least and the greatest that its
+/// statistics name. Good for nothing else, as it proves nothing of the rows: a chunk without
+/// statistics may hold others. An integer's bounds are proof, so of a type of their own
+/// ([`leaf_int_ranges`]).
 #[derive(Clone, Debug, Default, PartialEq)]
-pub enum Extremes {
+pub enum SplitHint {
     #[default]
     Unknown,
     /// Of a FLOAT or DOUBLE, ordered as numbers: never NaN, which has no place among them.
@@ -106,7 +107,7 @@ pub enum Extremes {
     Bytes(Bounds<Vec<u8>>),
 }
 
-/// The least and the greatest value of a leaf, each if its statistics say.
+/// A least and a greatest value, each if the statistics say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bounds<T> {
     pub min: Option<T>,
@@ -120,7 +121,7 @@ impl<T> Bounds<T> {
     };
 }
 
-impl Extremes {
+impl SplitHint {
     /// Take in a chunk's raw least and greatest statistics, of its `physical` type. One that no
     /// value of the type is stored as says nothing, and nor does an empty byte array, which some
     /// writers give for one they left out.
@@ -283,12 +284,12 @@ pub fn leaf_null_free(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<bool> {
     free
 }
 
-/// The extremes of each of `leaves` leaves over a table's footers.
-pub fn leaf_extremes(leaves: usize, plans: &[&Plan]) -> Vec<Extremes> {
-    let mut all = vec![Extremes::Unknown; leaves];
+/// The split hint of each of `leaves` leaves over a table's footers.
+pub fn leaf_split_hints(leaves: usize, plans: &[&Plan]) -> Vec<SplitHint> {
+    let mut all = vec![SplitHint::Unknown; leaves];
     for plan in plans {
-        for (extremes, of_plan) in all.iter_mut().zip(&plan.extremes) {
-            extremes.merge(of_plan);
+        for (hint, of_plan) in all.iter_mut().zip(&plan.split_hints) {
+            hint.merge(of_plan);
         }
     }
     all
@@ -491,7 +492,7 @@ mod tests {
             row_groups: groups.iter().map(|group| group.0).collect(),
             deleted: Vec::new(),
             chunks: (0..).zip(groups).map(chunk).collect(),
-            extremes: vec![Extremes::Unknown],
+            split_hints: vec![SplitHint::Unknown],
         }
     }
 
@@ -525,36 +526,36 @@ mod tests {
     }
 
     /// Of chunks' least and greatest `stats`, in one file and in a file each.
-    fn extremes(physical: PhysicalType, stats: &[(&[u8], &[u8])]) -> Extremes {
-        let mut one = Extremes::Unknown;
+    fn split_hint(physical: PhysicalType, stats: &[(&[u8], &[u8])]) -> SplitHint {
+        let mut one = SplitHint::Unknown;
         let files: Vec<Plan> = (stats.iter())
             .map(|&(min, max)| {
                 one.widen(Some(physical), Some(min), Some(max));
                 let mut file = int_plan(&[]);
-                file.extremes[0].widen(Some(physical), Some(min), Some(max));
+                file.split_hints[0].widen(Some(physical), Some(min), Some(max));
                 file
             })
             .collect();
         let files: Vec<&Plan> = files.iter().collect();
-        assert_eq!(leaf_extremes(1, &files), [one.clone()]);
+        assert_eq!(leaf_split_hints(1, &files), [one.clone()]);
         one
     }
 
-    fn doubles(stats: &[(f64, f64)]) -> Extremes {
+    fn doubles(stats: &[(f64, f64)]) -> SplitHint {
         let bytes: Vec<_> = (stats.iter())
             .map(|(min, max)| (min.to_le_bytes(), max.to_le_bytes()))
             .collect();
         let stats: Vec<(&[u8], &[u8])> = (bytes.iter())
             .map(|(min, max)| (min.as_slice(), max.as_slice()))
             .collect();
-        extremes(PhysicalType::Double, &stats)
+        split_hint(PhysicalType::Double, &stats)
     }
 
     /// As little-endian bytes, 1.0 sorts before 0.1, and a negative number after both.
     #[test]
     fn floats_are_ordered_as_numbers() {
         let between = |min: f64, max: f64| {
-            Extremes::Float(Bounds {
+            SplitHint::Float(Bounds {
                 min: Some(min),
                 max: Some(max),
             })
@@ -566,24 +567,24 @@ mod tests {
         let floats = [1.0f32, 0.1].map(f32::to_le_bytes);
         let stats = floats.each_ref().map(|v| (v.as_slice(), v.as_slice()));
         let least = f64::from(0.1f32);
-        assert_eq!(extremes(PhysicalType::Float, &stats), between(least, 1.0));
+        assert_eq!(split_hint(PhysicalType::Float, &stats), between(least, 1.0));
         // NaN has no place among numbers, whichever chunk has it.
         let nan = (f64::NAN, f64::NAN);
         assert_eq!(doubles(&[nan, (1.0, 2.0), nan]), between(1.0, 2.0));
-        assert_eq!(doubles(&[nan]), Extremes::Unknown);
+        assert_eq!(doubles(&[nan]), SplitHint::Unknown);
     }
 
     #[test]
     fn a_statistic_of_no_value_says_nothing() {
-        let short = extremes(PhysicalType::Double, &[(&[0; 4], &[0; 9])]);
-        assert_eq!(short, Extremes::Unknown);
-        let text = extremes(PhysicalType::ByteArray, &[(b"", b"b"), (b"a", b"ab")]);
+        let short = split_hint(PhysicalType::Double, &[(&[0; 4], &[0; 9])]);
+        assert_eq!(short, SplitHint::Unknown);
+        let text = split_hint(PhysicalType::ByteArray, &[(b"", b"b"), (b"a", b"ab")]);
         let bounds = Bounds {
             min: Some(b"a".to_vec()),
             max: Some(b"b".to_vec()),
         };
-        assert_eq!(text, Extremes::Bytes(bounds));
-        let int = extremes(PhysicalType::Int64, &[(&[1; 8], &[2; 8])]);
-        assert_eq!(int, Extremes::Unknown, "a range, leaf_int_ranges'");
+        assert_eq!(text, SplitHint::Bytes(bounds));
+        let int = split_hint(PhysicalType::Int64, &[(&[1; 8], &[2; 8])]);
+        assert_eq!(int, SplitHint::Unknown, "a range, leaf_int_ranges'");
     }
 }

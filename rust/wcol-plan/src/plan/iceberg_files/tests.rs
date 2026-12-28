@@ -25,7 +25,7 @@ fn file(leaves: Vec<(Option<i32>, Leaf)>) -> Plan {
         },
         ..absent(leaf as u32, row_group, 0)
     };
-    let extremes = (0..leaves.len()).map(extremes_of).collect();
+    let split_hints = (0..leaves.len()).map(hint_of).collect();
     Plan {
         rows: 30,
         field_ids,
@@ -33,15 +33,15 @@ fn file(leaves: Vec<(Option<i32>, Leaf)>) -> Plan {
         chunks: (0..2)
             .flat_map(|group| (0..leaves.len()).map(move |leaf| chunk(group, leaf)))
             .collect(),
-        extremes,
+        split_hints,
         leaves,
         deleted: Vec::new(),
     }
 }
 
-fn extremes_of(leaf: usize) -> Extremes {
+fn hint_of(leaf: usize) -> SplitHint {
     let value = Some(vec![leaf as u8]);
-    Extremes::Bytes(Bounds {
+    SplitHint::Bytes(Bounds {
         min: value.clone(),
         max: value,
     })
@@ -81,7 +81,7 @@ fn columns_are_found_by_id_whatever_their_name_and_place() {
         places(&table[1]),
         [(0, 0, 2), (0, 1, 1), (1, 0, 2), (1, 1, 1)]
     );
-    assert_eq!(table[0].extremes, [extremes_of(1), Extremes::Unknown]);
+    assert_eq!(table[0].split_hints, [hint_of(1), SplitHint::Unknown]);
     // The absent column's statistics say it is all NULL.
     assert_eq!(table[0].chunks[1], absent(1, 0, 10));
     assert_eq!(table[0].chunks[3].null_count, Some(20));

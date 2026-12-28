@@ -375,7 +375,7 @@ fn read_back_scans(
                 .cloned()
                 .collect(),
             // A read-back sorts nothing.
-            extremes: Vec::new(),
+            split_hints: Vec::new(),
         })
         .collect();
     let width = |column: u32| {

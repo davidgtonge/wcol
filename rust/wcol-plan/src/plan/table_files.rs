@@ -269,7 +269,7 @@ mod tests {
             row_groups: Vec::new(),
             deleted: Vec::new(),
             chunks: Vec::new(),
-            extremes: Vec::new(),
+            split_hints: Vec::new(),
         }
     }
 

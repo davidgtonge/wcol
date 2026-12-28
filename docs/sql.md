@@ -141,7 +141,7 @@ Refused:
 - `FLOOR`, `CEIL`, a cast to an integer or a text, and `ROUND` to fewer digits than it has, of a `DECIMAL` or its `SUM`. Cast it to `DOUBLE` first.
 - A text compared with a number, even in quotes: `id = '1'`.
 - `CAST` to `DOUBLE` of a key that is text, or of a text's `MIN` or `MAX`. Write `TRY_CAST`, which runs.
-- Casts of a float, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast, casts of a text to `BOOLEAN`, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
+- Casts of a float, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast and casts of a text to `BOOLEAN` or `DECIMAL`.
 - `CASE x WHEN` where `x` holds a subquery.
 - `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
 - `IS DISTINCT FROM`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
@@ -187,6 +187,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - A `FLOAT` is computed with as a `DOUBLE`, where [DuckDB](queries.md#differences-from-duckdb) rounds each result to 32 bits. It prints as one too: 0.1 is `0.10000000149011612`.
 - Arithmetic of a `DECIMAL` is exact. `+`, `-` and `%` keep as many digits after the point as the side with more, and `*` as many as both together. Next to a float, or divided, it becomes a float. `ABS`, `SIGN`, `GREATEST`, `LEAST`, `CASE`, `COALESCE` and `NULLIF` take one too. The `DECIMAL` a subquery gives, as `(SELECT MAX(price) FROM t)`, is exact as well.
 - A `DECIMAL` computed for a row has at most 18 digits after its point and must fit in 64 bits, or the query fails. DuckDB has 38 digits and 128 bits. A `SUM` may be larger.
+- `CAST(x AS DECIMAL(p, s))` takes a number, a `DECIMAL` or a `BOOLEAN`, and rounds half away from zero. Past `p` digits it fails the query, and `TRY_CAST` gives `NULL`. `p` may be up to 38, but a value past 64 bits fails the query under either. A number written with a point, and its products and sums with whole numbers, are cast by their digits: `CAST(n * 0.35 AS DECIMAL(10, 1))` is exact.
 - An integer `SUM` past 64 bits that a subquery gives is exact as a result column and in a comparison. In arithmetic, `CASE`, `COALESCE`, `GREATEST` or `LEAST` of a row it is the float nearest it.
 - `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE`, `SECOND` or `MILLISECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
 - `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'millisecond'`, is a `TIMESTAMP`.

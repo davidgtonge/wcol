@@ -52,7 +52,15 @@ impl Columns<'_, '_> {
         }
         let id = self.as_operand(id)?;
         if self.ty(id) == Some(Type::Float) {
-            self.jumping([value])?;
+            let named = matches!(
+                value,
+                Expr::Ident(_) | Expr::Qualified { .. } | Expr::Resolved { .. }
+            );
+            if self.jumping([value])? == NumberKind::Single && !named {
+                return Err(PlanError::Unsupported(
+                    "a cast of a computed FLOAT to a DECIMAL: write CAST(x AS DOUBLE) for the FLOAT",
+                ));
+            }
             let id = self.guarded(id, Type::Float)?;
             return self.float_decimal(id, to, failing);
         }
@@ -189,3 +197,6 @@ const WHOLE: CastType<'static> = CastType {
     },
     name: "decimal",
 };
+
+#[cfg(test)]
+mod tests;

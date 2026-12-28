@@ -17,7 +17,18 @@ pub(crate) enum ColData {
     },
     /// An integer column that outgrew `i64` somewhere: a sum.
     Wide(Vec<i128>),
+    /// A text column a window added, whose texts are those of the other columns gathered: the one
+    /// at place `of` among them, at each of `rows`, or for [`OWN_DEFAULT`] the one at `default`,
+    /// at the row itself. So it holds no text, whatever its rows'.
+    Picked {
+        of: usize,
+        default: Option<usize>,
+        rows: Vec<u32>,
+    },
 }
+
+/// The row of a [`ColData::Picked`] that has the default's text.
+pub(crate) const OWN_DEFAULT: u32 = u32::MAX;
 
 pub(crate) struct PlainCol {
     pub(crate) id: u32,
@@ -38,6 +49,7 @@ impl PlainCol {
                 offsets.reserve(rows);
                 bytes.reserve_exact(text);
             }
+            ColData::Picked { rows: picked, .. } => picked.reserve(rows),
         }
     }
 
@@ -47,12 +59,34 @@ impl PlainCol {
             ColData::I64(_) => size_of::<i64>(),
             ColData::F64(_) => size_of::<f64>(),
             ColData::Wide(_) => size_of::<i128>(),
-            ColData::Bytes { .. } => size_of::<u32>(),
+            ColData::Bytes { .. } | ColData::Picked { .. } => size_of::<u32>(),
         }
     }
 
-    /// Fold each row's value into its place in `folds`, whether it has one first.
-    pub(super) fn fold(&self, folds: &mut [Fold]) {
+    /// Whether it is of texts.
+    pub(super) fn is_text(&self) -> bool {
+        matches!(self.data, ColData::Bytes { .. } | ColData::Picked { .. })
+    }
+
+    /// Its text at `row`, one of `columns`: none for a NULL, or where it is not of texts.
+    pub(super) fn text<'a>(&'a self, columns: &'a [Self], row: usize) -> &'a [u8] {
+        match &self.data {
+            ColData::Bytes { offsets, bytes } => {
+                &bytes[offsets[row] as usize..offsets[row + 1] as usize]
+            }
+            ColData::Picked { of, default, rows } if self.present[row] != 0 => {
+                match (rows[row], default) {
+                    (OWN_DEFAULT, Some(default)) => columns[*default].text(columns, row),
+                    (picked, _) => columns[*of].text(columns, picked as usize),
+                }
+            }
+            _ => &[],
+        }
+    }
+
+    /// Fold the value of each row of it, one of `columns`, into its place in `folds`, whether it
+    /// has one first.
+    pub(super) fn fold(&self, columns: &[Self], folds: &mut [Fold]) {
         fn each(folds: &mut [Fold], present: &[u8], value: impl Fn(Fold, usize) -> Fold) {
             for (row, (fold, &present)) in folds.iter_mut().zip(present).enumerate() {
                 *fold = match present {
@@ -73,28 +107,30 @@ impl PlainCol {
                 let value = values[row];
                 fold.word(value as u64).word((value >> 64) as u64)
             }),
-            ColData::Bytes { offsets, bytes } => each(folds, present, |fold, row| {
-                fold.string(&bytes[offsets[row] as usize..offsets[row + 1] as usize])
-            }),
+            ColData::Bytes { .. } | ColData::Picked { .. } => {
+                each(folds, present, |fold, row| {
+                    fold.string(self.text(columns, row))
+                });
+            }
         }
     }
 
-    /// Its rows `order` names, in that order.
-    pub(super) fn ordered(&self, order: &[usize]) -> WcolResult<Self> {
+    /// The rows `order` names of it, one of `columns`, in that order.
+    pub(super) fn ordered(&self, columns: &[Self], order: &[usize]) -> WcolResult<Self> {
         let data = match &self.data {
             ColData::I64(values) => ColData::I64(order.iter().map(|&row| values[row]).collect()),
             ColData::F64(values) => ColData::F64(order.iter().map(|&row| values[row]).collect()),
             ColData::Wide(values) => ColData::Wide(order.iter().map(|&row| values[row]).collect()),
-            ColData::Bytes { offsets, bytes } => {
-                let span = |row: usize| offsets[row] as usize..offsets[row + 1] as usize;
-                let len: usize = order.iter().map(|&row| span(row).len()).sum();
+            ColData::Bytes { .. } | ColData::Picked { .. } => {
+                let text = |row| self.text(columns, row);
+                let len: usize = order.iter().map(|&row| text(row).len()).sum();
                 // The last offset is the largest: if it fits, every one does.
                 text_end(len, "sort string offset overflow")?;
                 let mut out_offsets = Vec::with_capacity(order.len() + 1);
                 let mut out_bytes = Vec::with_capacity(len);
                 out_offsets.push(0);
                 for &row in order {
-                    out_bytes.extend_from_slice(&bytes[span(row)]);
+                    out_bytes.extend_from_slice(text(row));
                     out_offsets.push(out_bytes.len() as u32);
                 }
                 ColData::Bytes {
@@ -142,6 +178,7 @@ pub(crate) fn push_resolved_null(col: &mut PlainCol) {
         ColData::Wide(values) => values.push(0),
         ColData::F64(values) => values.push(0.0),
         ColData::Bytes { offsets, .. } => offsets.push(*offsets.last().unwrap_or(&0)),
+        ColData::Picked { rows, .. } => rows.push(0),
     }
     col.present.push(0);
 }
@@ -168,7 +205,7 @@ pub(crate) fn cmp_rows(
     b: usize,
 ) -> std::cmp::Ordering {
     for &(slot, key) in keys {
-        let ord = cmp_cell(&columns[slot], a, b, key.order);
+        let ord = cmp_cell(columns, &columns[slot], a, b, key.order);
         if ord.is_ne() {
             return ord;
         }
@@ -176,7 +213,14 @@ pub(crate) fn cmp_rows(
     std::cmp::Ordering::Equal
 }
 
-pub(crate) fn cmp_cell(col: &PlainCol, a: usize, b: usize, order: KeyOrder) -> std::cmp::Ordering {
+/// The values at rows `a` and `b` of `col`, one of `columns`, in `order`.
+pub(crate) fn cmp_cell(
+    columns: &[PlainCol],
+    col: &PlainCol,
+    a: usize,
+    b: usize,
+    order: KeyOrder,
+) -> std::cmp::Ordering {
     let pa = col.present[a] != 0;
     let pb = col.present[b] != 0;
     cmp_sort_presence(pa, pb, order, || match &col.data {
@@ -188,6 +232,7 @@ pub(crate) fn cmp_cell(col: &PlainCol, a: usize, b: usize, order: KeyOrder) -> s
             let right = &bytes[offsets[b] as usize..offsets[b + 1] as usize];
             left.cmp(right)
         }
+        ColData::Picked { .. } => col.text(columns, a).cmp(col.text(columns, b)),
     })
 }
 
@@ -228,14 +273,19 @@ pub(crate) fn cmp_sort_presence(
     }
 }
 
-/// `column`'s rows in `order`.
-pub(crate) fn ordered(column: &PlainCol, order: &[usize]) -> WcolResult<OwnedColumn> {
-    let PlainCol { id, data, present } = column.ordered(order)?;
+/// The rows in `order` of `column`, one of `columns`.
+pub(crate) fn ordered(
+    columns: &[PlainCol],
+    column: &PlainCol,
+    order: &[usize],
+) -> WcolResult<OwnedColumn> {
+    let PlainCol { id, data, present } = column.ordered(columns, order)?;
     Ok(match data {
         ColData::I64(values) => OwnedColumn::i64(id, values, present),
         ColData::F64(values) => OwnedColumn::f64(id, values, present),
         ColData::Wide(values) => wide_integers(id, &values, present)?,
         ColData::Bytes { offsets, bytes } => OwnedColumn::utf8(id, offsets, bytes, present),
+        ColData::Picked { .. } => return Err("ordered rows of another column's texts".into()),
     })
 }
 

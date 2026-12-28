@@ -134,7 +134,7 @@ fn shift(
     rest: &[Expr<'_>],
     cols: &mut Columns<'_, '_>,
 ) -> Result<WindowFunction, PlanError> {
-    let column = number(arg, cols)?;
+    let column = cols.resolve(arg)?;
     let (rows, default) = match rest {
         [] => (Some(1), None),
         [rows] => (whole(rows), None),
@@ -169,21 +169,10 @@ fn pick(
     cols: &mut Columns<'_, '_>,
 ) -> Result<WindowFunction, PlanError> {
     Ok(WindowFunction::Pick {
-        column: number(arg, cols)?,
+        column: cols.resolve(arg)?,
         row,
         frame: frame(window.frame, !window.order.is_empty())?,
     })
-}
-
-/// The column `arg` is, one of numbers: a date's or time's are of its units.
-fn number(arg: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
-    let column = cols.resolve(arg)?;
-    match cols.kind(column) {
-        Some(ColumnKind::Number) => Ok(column),
-        _ => Err(PlanError::Unsupported(
-            "a window LAG, LEAD, FIRST_VALUE, LAST_VALUE, MIN or MAX of text",
-        )),
-    }
 }
 
 /// The whole number `expr` is written as.

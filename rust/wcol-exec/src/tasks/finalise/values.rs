@@ -384,7 +384,7 @@ impl FinalValues {
         }
         let made = (columns.iter().zip(&seen)).map(|(column, seen)| match &column.data {
             ColData::Wide(values) if seen.past_i64 => ordered_decimals(column, values, order),
-            _ => ordered(column, order),
+            _ => ordered(&columns, column, order),
         });
         (made.collect::<Result<_, _>>())
             .and_then(|made| OwnedWcolBatch::of_rows(order.len(), made))
@@ -416,7 +416,7 @@ impl FinalValues {
             .iter()
             .map(|column| match &column.data {
                 ColData::Bytes { bytes, .. } => bytes.len(),
-                ColData::I64(_) | ColData::F64(_) | ColData::Wide(_) => 0,
+                ColData::I64(_) | ColData::F64(_) | ColData::Wide(_) | ColData::Picked { .. } => 0,
             })
             .sum();
         let row = size_of::<usize>() + row_width(&self.kinds, Lies::InBatch);
@@ -488,6 +488,7 @@ fn truncate(column: &mut PlainCol, rows: usize) {
             offsets.truncate(rows + 1);
             bytes.truncate(offsets[rows] as usize);
         }
+        ColData::Picked { rows: picked, .. } => picked.truncate(rows),
     }
 }
 
@@ -518,6 +519,7 @@ fn retain(column: &mut PlainCol, kept: &[usize]) {
             offsets.truncate(kept.len() + 1);
             bytes.truncate(end);
         }
+        ColData::Picked { rows, .. } => retain_values(rows, kept),
     }
 }
 
@@ -644,6 +646,7 @@ fn vector_bytes(column: &PlainCol) -> usize {
             ColData::F64(values) => most(values),
             ColData::Wide(values) => most(values),
             ColData::Bytes { offsets, bytes } => most(offsets) + most(bytes),
+            ColData::Picked { rows, .. } => most(rows),
         }
 }
 

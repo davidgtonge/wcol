@@ -319,6 +319,17 @@ fn add(rows: &mut OwnedWcolBatch, column: OwnedColumn) {
         .unwrap();
 }
 
+/// A column of texts, `None` a NULL.
+fn text(column: u32, values: &[Option<impl AsRef<str>>]) -> OwnedColumn {
+    let (mut offsets, mut bytes) = (vec![0], Vec::new());
+    for value in values {
+        bytes.extend(value.iter().flat_map(|value| value.as_ref().bytes()));
+        offsets.push(bytes.len() as u32);
+    }
+    let present = values.iter().map(|v| u8::from(v.is_some())).collect();
+    OwnedColumn::utf8(column, offsets, bytes, present)
+}
+
 /// The rows of `batch` [`first_rows`] keeps, copied.
 fn firsts(batch: &OwnedWcolBatch, selected: Option<&[u32]>, window: &Window) -> OwnedWcolBatch {
     let mut buf = Vec::new();
@@ -592,6 +603,67 @@ fn a_shift_past_its_partition_reads_its_default() {
     assert!((refused.err()).is_some_and(|err| err.as_str().contains("not of its column's type")));
 }
 
+/// A window of texts holds which row's each row has, not the texts, and those of its default
+/// are the row's own. A window, a sort and a hash of it read the texts, and its rows leave a
+/// batch at a time by what they take written out.
+#[test]
+fn a_window_of_texts_holds_none() {
+    let long = "x".repeat(1000);
+    let name = [Some("b"), None, Some(&*long), Some("a")];
+    let other = [Some("own"), Some(""), None, Some("a")];
+    let id = [Some(0), Some(1), Some(2), Some(3)];
+    let mut batch = batch(&[&id]);
+    add(&mut batch, text(1, &name));
+    add(&mut batch, text(2, &other));
+    let shift = |column, by, default| WindowFunction::Shift {
+        column,
+        by,
+        default,
+    };
+    let greatest = WindowFunction::Pick {
+        column: 1,
+        row: Pick::Greatest,
+        frame: Frame::PARTITION,
+    };
+    let windows = [
+        (5, shift(1, -1, Some(2))),
+        (6, greatest),
+        // Of a window's texts, and one ordered by them.
+        (7, shift(5, 1, Some(6))),
+    ]
+    .map(|(column, function)| Window {
+        column,
+        ..window(function, &[], &[key(0, false)])
+    });
+    let by_lag = Window {
+        column: 8,
+        ..window(ranked(Rank::Rank), &[], &[key(5, true)])
+    };
+    let mut rows = GatheredRows::gather(vec![batch], &[]).unwrap();
+    add_windows(&mut rows, &windows).unwrap();
+    add_windows(&mut rows, &[by_lag]).unwrap();
+    for column in &rows.columns[3..6] {
+        assert!(matches!(column.data, ColData::Picked { .. }));
+    }
+    let hashes = |column| rows.hashes(&[column]).unwrap();
+    assert_eq!(hashes(5)[1], hashes(1)[0]);
+    assert_eq!(hashes(6)[0], hashes(1)[2]);
+
+    let (mut lag, mut lead, mut ranks, mut batches) = (Vec::new(), Vec::new(), Vec::new(), 0);
+    while let Some(out) = rows.next_batch(2500).unwrap() {
+        lag.extend(cells(&out, 5));
+        lead.extend(cells(&out, 7));
+        ranks.extend(cells(&out, 8));
+        assert_eq!(cells(&out, 6), vec![long.clone(); out.row_count()]);
+        batches += 1;
+    }
+    assert_eq!(lag, strings(&["own", "b", "NULL", &long]));
+    assert_eq!(lead, strings(&["b", "NULL", &long, &long]));
+    assert_eq!(ranks, strings(&["2", "3", "4", "1"]));
+    // Each row takes over 1,000 bytes, though the columns read hold them once.
+    assert_eq!(batches, 3);
+}
+
 /// The bounds of ROWS frames before, around and after a row, and past its partition's edges.
 const BOUNDS: [Option<i64>; 8] = [
     None,
@@ -703,12 +775,16 @@ fn a_pick_is_a_row_of_its_frame() {
         &mut rows,
         OwnedColumn::f64(3, floats, v.iter().map(|v| u8::from(v.is_some())).collect()),
     );
+    // As texts of one length, whose bytes order as the numbers do.
+    let padded = |value: i64| format!("{:03}", value + 100);
+    let texts: Vec<_> = v.iter().map(|v| v.map(padded)).collect();
+    add(&mut rows, text(4, &texts));
     let rows = [rows];
     for start in BOUNDS {
         for end in BOUNDS {
             for (pick, column) in [Pick::First, Pick::Last, Pick::Least, Pick::Greatest]
                 .into_iter()
-                .flat_map(|pick| [(pick, 2), (pick, 3)])
+                .flat_map(|pick| [(pick, 2), (pick, 3), (pick, 4)])
             {
                 let expect: Vec<String> = (0..n as usize)
                     .map(|row| {
@@ -720,7 +796,11 @@ fn a_pick_is_a_row_of_its_frame() {
                             Pick::Least => values.flatten().min(),
                             Pick::Greatest => values.flatten().max(),
                         };
-                        value.map_or("NULL".to_string(), |value| value.to_string())
+                        let print = |value: i64| match column {
+                            4 => padded(value),
+                            _ => value.to_string(),
+                        };
+                        value.map_or("NULL".to_string(), print)
                     })
                     .collect();
                 let function = WindowFunction::Pick {
@@ -797,9 +877,13 @@ fn a_float_sum_keeps_nothing_of_the_rows_that_left_its_frame() {
 /// A value written to a column that has no room for it fails: it would be a zero.
 #[test]
 fn a_value_goes_only_in_a_column_of_its_type() {
-    let mut ranks = Values::of(ranked(Rank::Rank), None, 1).unwrap();
+    let of = |function| {
+        let window = window(function, &[], &[]);
+        Values::of(function, &Reads::of(&[], &window).unwrap(), 1).unwrap()
+    };
+    let mut ranks = of(ranked(Rank::Rank));
     assert!(ranks.set_int(0, 2).is_ok() && ranks.set_float(0, 0.5, 1).is_err());
-    let mut shares = Values::of(WindowFunction::CumeDist, None, 1).unwrap();
+    let mut shares = of(WindowFunction::CumeDist);
     assert!(shares.set_float(0, 0.5, 1).is_ok() && shares.set_int(0, 2).is_err());
 }
 

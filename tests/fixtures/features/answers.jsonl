@@ -256,7 +256,7 @@
 {"id":"A22e","rows":[[7,"paid",7.125]]}
 {"id":"A22f","rows":[[null,null,null]]}
 {"id":"A22g","ordered":true,"rows":[[null,8.125,null,null],["open",5.4375,"open",4],["paid",6.625,"paid",4],["void",5.75,"void",4]]}
-{"id":"A22h","ordered":true,"rows":[[0,"even customer","0","group 0",null,20,380],[1,"odd customer","1","group 1","x",20,400]]}
+{"id":"A22h","ordered":true,"rows":[[0,"even customer","0",null,20,380],[1,"odd customer","1","x",20,400]]}
 {"id":"A23","rows":[["9223369186199968220"]]}
 {"id":"A24","rows":[["4611687214012840539"]]}
 {"id":"A25","estimates":[0,1],"rows":[[34565,60650]]}

@@ -1,6 +1,6 @@
 use super::*;
 use crate::plan::logical::{Aggregate, Having};
-use crate::plan::sql_parser::parse_query;
+use crate::plan::sql_parser::{parse_query, CastKind};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError};
@@ -65,14 +65,14 @@ fn a_subquery_answer_holds_sql_null_rules() {
         let not = if negated { "NOT " } else { "" };
         format!("SELECT COUNT(*) FROM hits WHERE Income {not}IN (SELECT Income FROM hits)")
     };
-    let one_null = || vec![Value::Int(1), Value::Null];
+    let one_null = || vec![Value::Int(1), Value::Null(CastKind::Int64)];
     assert_eq!(filter(&listed(false), vec![]), none);
     assert_eq!(filter(&listed(true), vec![]), every);
     assert_eq!(filter(&listed(true), one_null()), none);
     let one = plan("SELECT COUNT(*) FROM hits WHERE Income IN (1)").unwrap();
     assert_eq!(filter(&listed(false), one_null()), one.filter);
     let compared = "SELECT COUNT(*) FROM hits WHERE (SELECT MAX(Income) FROM hits) < Income";
-    assert_eq!(filter(compared, vec![Value::Null]), none);
+    assert_eq!(filter(compared, vec![Value::Null(CastKind::Int64)]), none);
     assert!(matches!(
         plan(&listed(false)),
         Err(PlanError::Unsupported(_))

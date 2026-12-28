@@ -29,7 +29,7 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
 ) -> Option<Expr<'a>> {
     use Function::*;
     Some(match (function?, args) {
-        (TryCast, [Expr::Null]) => Expr::Null,
+        (TryCast, [null]) if null.is_null_literal() => null.clone(),
         // A cast that never fails, whatever it is of, is its own TRY_CAST.
         (TryCast, [cast @ Expr::Cast { to, .. }]) if cast_to(to.kind).is_none() => cast.clone(),
         (Extract, [Expr::Str(field), time]) => Expr::Call {
@@ -492,7 +492,7 @@ fn joined<'a>(before: &str, args: &[Expr<'a>]) -> Expr<'a> {
         let cast = Expr::cast(arg.clone(), "varchar");
         let part = Expr::binary(BinOp::Concat, text(before), cast);
         match arg {
-            Expr::Null => text(""),
+            null if null.is_null_literal() => text(""),
             Expr::Str(_) | Expr::Int(_) => part,
             _ => Expr::Case {
                 branches: vec![(Expr::not_null(arg.clone()), part)],

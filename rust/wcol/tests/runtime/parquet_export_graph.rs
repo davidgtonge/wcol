@@ -74,16 +74,11 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
 #[test]
 fn hash_parquet_without_order_by_emits_export_shards() {
     let exec = parquet_export("SELECT d, COUNT(*) AS c FROM t GROUP BY d");
-    let ExecutionPlan::Graph(ExecutionGraph {
-        tasks,
-        edges,
-        root_output,
-        ..
-    }) = exec
-    else {
+    let ExecutionPlan::Graph(graph) = exec else {
         panic!("expected graph");
     };
-    assert_eq!(root_output, RootOutputKind::Parquet);
+    assert_eq!(graph.root_output(), Ok(RootOutputKind::Parquet));
+    let ExecutionGraph { tasks, edges, .. } = graph;
     // Each hash reducer feeds its own shard export task, a finaliser that streams that
     // reducer's groups to its file (the host runs it beside the reducer). Nothing
     // concatenates them.

@@ -201,15 +201,34 @@ impl EdgeStream {
     }
 }
 
+/// What a task that sends nothing on writes to the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootOutputKind {
-    /// Root task emits typed row frames.
+    /// Typed row frames.
     Rows,
-    /// Root task emits a Parquet file (ordered export). Unordered export has no edges:
-    /// every task writes its own file.
+    /// A Parquet file. An export of rows as they come has no edges: every task writes its own.
     Parquet,
-    /// Root task writes the client JSON ([`write_json_at_root`]).
+    /// The client JSON ([`write_json_at_root`]).
     Json,
+}
+
+impl RootOutputKind {
+    fn of(program: &TaskProgram) -> Self {
+        let rows = |output: &ScanOutput| match output {
+            ScanOutput::Rows(rows) if matches!(rows.send, RowSend::Parquet { .. }) => Self::Parquet,
+            _ => Self::Rows,
+        };
+        match program {
+            TaskProgram::Scan(scan) => rows(&scan.output),
+            TaskProgram::Join(join) => rows(&join.output),
+            TaskProgram::Finaliser(finaliser) => match finaliser.tail.sink {
+                FinaliseSink::Rows => Self::Rows,
+                FinaliseSink::Parquet { .. } => Self::Parquet,
+                FinaliseSink::Json { .. } => Self::Json,
+            },
+            TaskProgram::Reducer(_) => Self::Rows,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,7 +244,6 @@ pub struct ExecutionGraph {
     pub tasks: Vec<ExecutionTask>,
     pub edges: Vec<ExecutionEdge>,
     pub root_task_id: u32,
-    pub root_output: RootOutputKind,
     /// Where an export's files go ([`attach_output_plan`]).
     pub output: Option<OutputPlan>,
     pub finalizer: OutputFinalizer,
@@ -233,20 +251,21 @@ pub struct ExecutionGraph {
 
 impl ExecutionGraph {
     /// A graph that no output plan is attached to.
-    fn new(
-        tasks: Vec<ExecutionTask>,
-        edges: Vec<ExecutionEdge>,
-        root_task_id: u32,
-        root_output: RootOutputKind,
-    ) -> Self {
+    fn new(tasks: Vec<ExecutionTask>, edges: Vec<ExecutionEdge>, root_task_id: u32) -> Self {
         Self {
             tasks,
             edges,
             root_task_id,
-            root_output,
             output: None,
             finalizer: OutputFinalizer::None,
         }
+    }
+
+    /// What its root writes to the host.
+    pub fn root_output(&self) -> WcolResult<RootOutputKind> {
+        let root = self.tasks.iter().find(|task| task.id == self.root_task_id);
+        let root = root.ok_or("the graph has no root task")?;
+        Ok(RootOutputKind::of(&root.program))
     }
 
     /// The tasks no edge leaves, in plan order: each writes to the host.
@@ -292,17 +311,17 @@ pub(crate) fn write_json_at_root(
     if host == Host::Wasm && root.slot != SlotId::Coordinator {
         return Ok(());
     }
+    let writes = RootOutputKind::of(&root.program);
     let TaskProgram::Finaliser(finaliser) = &mut root.program else {
         return Err("json root is not a finaliser".into());
     };
-    if graph.root_output != RootOutputKind::Rows {
-        return Err(format!("a json root that writes {:?}", graph.root_output).into());
+    if writes != RootOutputKind::Rows {
+        return Err(format!("a json root that writes {writes:?}").into());
     }
     finaliser.tail.sink = FinaliseSink::Json {
         columns: columns.to_vec(),
         row_cap,
     };
-    graph.root_output = RootOutputKind::Json;
     Ok(())
 }
 
@@ -339,7 +358,7 @@ pub fn result_json(
     row_cap: u32,
 ) -> WcolResult<String> {
     let sent = match exec {
-        ExecutionPlan::Graph(graph) => graph.root_output,
+        ExecutionPlan::Graph(graph) => graph.root_output()?,
         ExecutionPlan::Footer(_) => RootOutputKind::Rows,
     };
     match sent {
@@ -363,30 +382,13 @@ pub(crate) fn edge_transport(
     }
 }
 
-/// Whether `program` writes a Parquet file: a scan or a join of its own rows, or a finaliser of
-/// groups or rows.
-fn writes_parquet_file(program: &TaskProgram) -> bool {
-    let sends_parquet = |output: &ScanOutput| match output {
-        ScanOutput::Rows(rows) => matches!(rows.send, RowSend::Parquet { .. }),
-        _ => false,
-    };
-    match program {
-        TaskProgram::Scan(scan) => sends_parquet(&scan.output),
-        TaskProgram::Join(join) => sends_parquet(&join.output),
-        TaskProgram::Finaliser(finaliser) => {
-            matches!(finaliser.tail.sink, FinaliseSink::Parquet { .. })
-        }
-        TaskProgram::Reducer(_) => false,
-    }
-}
-
 /// Tasks that each write one Parquet attempt object, ascending: every task that writes Parquet
 /// and sends nothing on, as `run_native` finds its sinks. A gather's root is one; a range sort
 /// has one per range, a hash export one per reducer, and an export of rows as they come one per
 /// scan or join task.
 pub fn parquet_export_shard_task_ids(graph: &ExecutionGraph) -> Vec<u32> {
     let mut ids: Vec<u32> = (graph.sinks())
-        .filter(|task| writes_parquet_file(&task.program))
+        .filter(|task| RootOutputKind::of(&task.program) == RootOutputKind::Parquet)
         .map(|task| task.id)
         .collect();
     ids.sort_unstable();

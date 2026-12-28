@@ -318,7 +318,9 @@ impl<S: Store> Client<S> {
                     continue;
                 }
                 Err(Failed::Passing(_) | Failed::WholeFile) if attempt < self.patience.attempts => {
-                    thread::sleep(wait);
+                    if !until.is_over() {
+                        thread::sleep(wait);
+                    }
                     wait *= 2;
                     attempt += 1;
                     continue;

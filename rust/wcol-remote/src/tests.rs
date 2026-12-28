@@ -386,7 +386,7 @@ fn answers_that_are_all_slow_are_left_to_come() {
     assert_eq!((web.usage().repeats, asked.lock().unwrap().len()), (0, 8));
 }
 
-/// One that waits for a head, for more of a body or for a turn ends, and none is sent again.
+/// One that waits for a head, for more of a body or for a turn ends at once, and none is sent again.
 #[test]
 fn what_is_no_longer_wanted_is_waited_for_no_longer() {
     let stopped = |client: &Arc<S3>| {
@@ -427,8 +427,13 @@ fn what_is_no_longer_wanted_is_waited_for_no_longer() {
             region: "eu-west-1".into(),
             identity: None,
         };
+        // It would pause for longer than this test takes.
+        let patience = Patience {
+            backoff: Duration::from_secs(5),
+            ..Patience::default()
+        };
         // One at a time, so that the other waits for its turn.
-        stopped(&Arc::new(S3::with(Buckets(config), 1, Patience::default())));
+        stopped(&Arc::new(S3::with(Buckets(config), 1, patience)));
     }
     assert_eq!(asked.load(Ordering::Relaxed), 2);
 }

@@ -363,9 +363,10 @@ impl Few {
         held
     }
 
-    /// Its answer to `sql` of `status`, on a connection that `agent` keeps. It is asked for again
-    /// until it comes, as it takes the server a while to see that connections were closed.
-    fn ask(&self, status: u16, agent: &ureq::Agent, sql: &str) -> String {
+    /// Have it answer `sql` with `status` and a text that has `says`, on a connection that `agent`
+    /// keeps. It is asked again until it does, as it takes the server a while to see that connections
+    /// were closed. So an answer before that one must leave nothing that keeps it from coming.
+    fn ask(&self, agent: &ureq::Agent, sql: &str, (status, says): (u16, &str)) {
         let began = std::time::Instant::now();
         loop {
             let asked = agent.post(&format!("http://{}/query", self.address));
@@ -374,7 +375,7 @@ impl Few {
                 Ok((status, answer.into_body().read_to_string()?))
             });
             match given {
-                Ok((given, answer)) if given == status => return answer,
+                Ok((given, answer)) if given == status && answer.contains(says) => return,
                 given => assert!(began.elapsed().as_secs() < 20, "{given:?}"),
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -411,8 +412,7 @@ fn the_command_makes_room_for_its_connections() {
     let served = Few::start(&ids("soft"), "ulimit -S -n 40");
     assert!(served.warned.is_empty(), "{:?}", served.warned);
     let _held = served.hold(100);
-    let answer = served.ask(200, &agent(), "SELECT id FROM ids");
-    assert!(answer.contains("[[7]]"), "{answer}");
+    served.ask(&agent(), "SELECT id FROM ids", (200, "[[7]]"));
 
     let served = Few::start(&ids("hard"), "ulimit -n 40");
     let few = "this process may open 40 files, and its connections may need 256:";
@@ -426,8 +426,7 @@ fn the_command_makes_room_for_its_connections() {
 fn a_client_waits_while_no_file_is_left() {
     let mut served = Few::start(&ids("no-file-left"), "ulimit -n 40");
     drop(served.fill());
-    let answer = served.ask(200, &agent(), "SELECT id FROM ids");
-    assert!(answer.contains("[[7]]"), "{answer}");
+    served.ask(&agent(), "SELECT id FROM ids", (200, "[[7]]"));
 
     drop(served.process);
     let said = served.says.map_while(Result::ok);
@@ -440,22 +439,35 @@ fn a_client_waits_while_no_file_is_left() {
 #[test]
 fn a_query_may_be_asked_again_when_no_file_is_left_for_its_reads() {
     let bytes = std::fs::read(warehouse::fixtures().join(FILES[0])).unwrap();
-    // Each request needs a connection of its own.
-    let site = server::serve("127.0.0.1:0", move |request| Reply {
-        close: true,
-        ..Reply::bytes(request, &bytes, "\"v1\"")
-    });
+    let is_full = Arc::new(AtomicBool::new(false));
+    let site = {
+        let is_full = Arc::clone(&is_full);
+        server::serve("127.0.0.1:0", move |request| {
+            // A query that finds a file after all gets nothing that would be kept for the next.
+            let answer = match is_full.load(Ordering::Relaxed) {
+                true => Reply::status(503),
+                false => Reply::bytes(request, &bytes, "\"v1\""),
+            };
+            // Each request needs a connection of its own. Were it not told, the server might keep one
+            // that is closed, and have its file for the next.
+            Reply {
+                close: true,
+                ..answer.with("connection", "close")
+            }
+        })
+    };
     let source = format!("http://{}/ids.parquet", site.unwrap());
     let mut served = Few::start(&source, "ulimit -n 40");
     // This one's connection is open before the others are.
     let agent = agent();
-    served.ask(400, &agent, "SELECT");
+    served.ask(&agent, "SELECT", (400, ""));
 
+    is_full.store(true, Ordering::Relaxed);
     let held = served.fill();
-    let why = served.ask(503, &agent, "SELECT * FROM ids");
-    assert!(why.contains("Too many open files"), "{why}");
+    served.ask(&agent, "SELECT * FROM ids", (503, "Too many open files"));
     drop(held);
-    served.ask(200, &agent, "SELECT * FROM ids");
+    is_full.store(false, Ordering::Relaxed);
+    served.ask(&agent, "SELECT * FROM ids", (200, ""));
 }
 
 struct Running(std::process::Child);

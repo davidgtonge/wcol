@@ -41,7 +41,11 @@ impl Columns<'_, '_> {
         if is_written(value) {
             return self.written_decimal(value, to, failing);
         }
-        let by_digits = self.scaled_exactly(value);
+        // An integer has its digits already, and is what the parts of one computed so are cast from.
+        let by_digits = match self.number_kind(value) {
+            NumberKind::Integer => None,
+            _ => self.scaled_exactly(value),
+        };
         let value = by_digits.as_ref().unwrap_or(value);
         let id = self.resolve(value)?;
         let id = self.truth_number(id)?;

@@ -26,6 +26,7 @@ mod kept_rows;
 mod lexer;
 mod lift;
 mod lower;
+mod names;
 mod nest_join;
 mod one_row;
 mod order_joins;
@@ -55,6 +56,8 @@ pub use functions::Function;
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
+use names::is_made_up;
+pub use names::Names;
 pub(crate) use nest_join::UNEQUATED;
 use parser::*;
 #[cfg(feature = "native")]

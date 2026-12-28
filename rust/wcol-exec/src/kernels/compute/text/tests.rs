@@ -184,13 +184,13 @@ fn a_replacement_copies_what_a_repeated_value_wrote() {
         bytes.extend_from_slice(values[at(row)].as_bytes());
         offsets.push(bytes.len() as u32);
     }
-    let nulls: Vec<u8> = (0..rows).map(|row| u8::from(row % 9 != 4)).collect();
+    let present: Vec<u8> = (0..rows).map(|row| u8::from(row % 9 != 4)).collect();
     let columns = [WcolColumn::Utf8 {
         column: 0,
         offsets: &offsets,
         lengths: None,
         bytes: &bytes,
-        nulls: &nulls,
+        present: &present,
     }];
     let batch = WcolBatch {
         row_count: rows,
@@ -217,7 +217,7 @@ fn a_replacement_copies_what_a_repeated_value_wrote() {
                     Some(_) if !kept(row) => String::new(),
                     _ => replaced_text(HOST, r"\1", value),
                 };
-                (nulls[row] != 0).then_some(replaced)
+                (present[row] != 0).then_some(replaced)
             })
             .collect();
         assert_eq!(got, want, "{selected:?}");
@@ -233,7 +233,7 @@ fn a_replacement_derives_a_dictionary_once() {
     let columns = [WcolColumn::DictId {
         column: 0,
         ids: &[1, 0, 2, 2],
-        nulls: &[1, 1, 1, 0],
+        present: &[1, 1, 1, 0],
         dictionary: DictRef::Shared(&words),
     }];
     let batch = WcolBatch {
@@ -469,7 +469,7 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
                     .collect()
             })
             .collect();
-        let nulls: Vec<u8> = (0..rows).map(|_| u8::from(rng.below(5) != 0)).collect();
+        let present: Vec<u8> = (0..rows).map(|_| u8::from(rng.below(5) != 0)).collect();
         let mut offsets = vec![0u32];
         let mut bytes = Vec::new();
         for value in &values {
@@ -484,12 +484,12 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
             offsets: &offsets,
             lengths: None,
             bytes: &bytes,
-            nulls: &nulls,
+            present: &present,
         }];
         let coded = [WcolColumn::DictId {
             column: 0,
             ids: &ids,
-            nulls: &nulls,
+            present: &present,
             dictionary: DictRef::Shared(&dictionary),
         }];
         let first = &maps[rng.below(maps.len() as u64) as usize];
@@ -525,7 +525,7 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
                 })
                 .unwrap();
             for row in 0..rows {
-                let present = nulls[row] != 0;
+                let present = present[row] != 0;
                 let mapped = map_text(first, &values[row]);
                 let most = Growth::of(first).most(values[row].len(), 1).unwrap();
                 assert!(mapped.len() <= most, "{first:?} {:?}", values[row]);

@@ -12,13 +12,13 @@ pub enum WcolColumn<'a> {
     I64 {
         column: u32,
         values: IntValues<'a>,
-        nulls: &'a [u8],
+        present: &'a [u8],
     },
     /// Floats, at their physical width ([`FloatValues`]).
     F64 {
         column: u32,
         values: FloatValues<'a>,
-        nulls: &'a [u8],
+        present: &'a [u8],
     },
     /// Row `r`, where present, is entry `ids[r]` of `dictionary`: a present row's id is below
     /// the dictionary's length, and a NULL row's means nothing. Whoever makes one keeps that: a
@@ -30,7 +30,7 @@ pub enum WcolColumn<'a> {
     DictId {
         column: u32,
         ids: &'a [u32],
-        nulls: &'a [u8],
+        present: &'a [u8],
         dictionary: DictRef<'a>,
     },
     /// PLAIN BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY rows.
@@ -42,14 +42,14 @@ pub enum WcolColumn<'a> {
         /// `None` means packed offsets (`len == rows + 1`). `Some` means page-lent starts.
         lengths: Option<&'a [u32]>,
         bytes: &'a [u8],
-        nulls: &'a [u8],
+        present: &'a [u8],
     },
 }
 
-/// Whether a presence vector, as [`WcolColumn::nulls`] gives one, marks a row NULL. Its
+/// Whether a presence vector, as [`WcolColumn::present`] gives one, marks a row NULL. Its
 /// least byte, not a search for a 0: that runs a vector of rows at a time.
-pub fn holds_null(nulls: &[u8]) -> bool {
-    nulls.iter().fold(u8::MAX, |least, &n| least.min(n)) == 0
+pub fn holds_null(present: &[u8]) -> bool {
+    present.iter().fold(u8::MAX, |least, &n| least.min(n)) == 0
 }
 
 /// `len` bytes of a column's text as its last offset, its largest: if it fits, every one does.
@@ -114,12 +114,12 @@ impl<'a> WcolColumn<'a> {
     }
 
     /// Whether each row is present (non-zero) or NULL (0).
-    pub fn nulls(&self) -> &'a [u8] {
+    pub fn present(&self) -> &'a [u8] {
         match *self {
-            Self::I64 { nulls, .. }
-            | Self::F64 { nulls, .. }
-            | Self::DictId { nulls, .. }
-            | Self::Utf8 { nulls, .. } => nulls,
+            Self::I64 { present, .. }
+            | Self::F64 { present, .. }
+            | Self::DictId { present, .. }
+            | Self::Utf8 { present, .. } => present,
         }
     }
 
@@ -127,7 +127,7 @@ impl<'a> WcolColumn<'a> {
     /// id past its dictionary's entries. Panics past the last row, as a slice index does.
     #[inline]
     pub fn entry(&self, row: usize) -> Result<Option<Entry<'a>>, &'static str> {
-        if self.nulls()[row] == 0 {
+        if self.present()[row] == 0 {
             return Ok(None);
         }
         Ok(Some(match *self {
@@ -169,10 +169,10 @@ impl<'a> WcolColumn<'a> {
             } => utf8_span(offsets, lengths, bytes, row),
             Self::DictId {
                 ids,
-                nulls,
+                present,
                 dictionary,
                 ..
-            } if nulls[row] != 0 => dictionary
+            } if present[row] != 0 => dictionary
                 .as_entries()
                 .bytes(ids[row] as usize)
                 .unwrap_or_default(),
@@ -216,7 +216,7 @@ pub struct WcolBatch<'a> {
 impl WcolBatch<'_> {
     /// The text of its rows that `selected` selects (mask words of its rows; all without):
     /// each string column's values, and each byte dictionary column's entries. What a copy of
-    /// them ([`OwnedWcolBatch::from_view`]) holds past their offsets, ids and nulls, or holds
+    /// them ([`OwnedWcolBatch::from_view`]) holds past their offsets, ids and presence, or holds
     /// once a row stream sends their ids as plain values ([`OwnedWcolBatch::expand_dicts`]).
     /// Computed before the copy, so its room can be asked for first. Summed as a `u64`: rows
     /// may share a dictionary entry, so where `usize` is 32 bits their sum may pass it, and is
@@ -283,23 +283,23 @@ mod tests {
 
     #[test]
     fn an_entry_is_the_rows_value_whatever_holds_it() {
-        let nulls = &[1, 0][..];
+        let present = &[1, 0][..];
         let ints = WcolColumn::I64 {
             column: 0,
             values: IntValues::I32(&[-7, 9]),
-            nulls,
+            present,
         };
         let floats = WcolColumn::F64 {
             column: 0,
             values: FloatValues::F32(&[1.5, 9.0]),
-            nulls,
+            present,
         };
         let text = WcolColumn::Utf8 {
             column: 0,
             offsets: &[0, 2, 3],
             lengths: None,
             bytes: b"abc",
-            nulls,
+            present,
         };
         for (column, value) in [
             (ints, Entry::Int(-7)),
@@ -317,7 +317,7 @@ mod tests {
         let column = WcolColumn::DictId {
             column: 0,
             ids: &[1, 2, 2],
-            nulls: &[1, 1, 0],
+            present: &[1, 1, 0],
             dictionary: DictRef::Shared(&dictionary),
         };
         assert_eq!(column.entry(0), Ok(Some(Entry::Bytes(b"bc"))));

@@ -397,14 +397,14 @@ fn send_referenced(
     mut stage: impl FnMut(StagedDictionary) -> WcolResult<()>,
 ) -> WcolResult<StreamRows> {
     let scope = batch.dict_scope();
-    batch.remap_dict_ids(|column, ids, nulls, dictionary| {
+    batch.remap_dict_ids(|column, ids, present, dictionary| {
         // The receiver decodes ids against the column's dictionary, so its first rows of the
         // scope bring one, even with no entries.
         let first = !columns.contains_key(&column);
         let local = columns.entry(column).or_default();
         let base = local.len();
         let mut added = Vec::new();
-        for (id, &present) in ids.iter_mut().zip(nulls) {
+        for (id, &present) in ids.iter_mut().zip(present) {
             // A null row's id is never read: it goes as 0, in range or not.
             *id = match present {
                 0 => 0,

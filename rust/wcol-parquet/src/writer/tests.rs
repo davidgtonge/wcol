@@ -56,7 +56,7 @@ fn presence_goes_on_from_one_batch_to_the_next() {
     let batch = WcolColumn::I64 {
         column: 0,
         values: wcol_data::IntValues::I64(&[0, 1, 2, 3, 4, 5, 6]),
-        nulls: &[1, 0, 1, 1, 0, 1, 1],
+        present: &[1, 0, 1, 1, 0, 1, 1],
     };
     held.extend(&schema, &batch, Selected::of(None, 7).first(5))
         .unwrap();

@@ -29,14 +29,14 @@ fn cells(batches: &[OwnedWcolBatch]) -> Vec<(i64, i64)> {
         let view = batch.view_with(&mut columns);
         let [WcolColumn::I64 {
             values: keys,
-            nulls,
+            present,
             ..
         }, WcolColumn::I64 { values: places, .. }] = *view.columns
         else {
             panic!("two integer columns");
         };
         cells.extend((0..view.row_count).map(|row| {
-            let key = if nulls[row] == 0 { -1 } else { keys.get(row) };
+            let key = if present[row] == 0 { -1 } else { keys.get(row) };
             (key, places.get(row))
         }));
     }

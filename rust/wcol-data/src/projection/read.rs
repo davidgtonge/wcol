@@ -31,7 +31,7 @@ pub fn decode_projection(
         return Err(WcolError::from("truncated projection header"));
     };
     let mut columns = Vec::with_capacity(col_count);
-    for &[c0, c1, c2, c3, kind, value_width, null_encoding, _, o0, o1, o2, o3, l0, l1, l2, l3] in
+    for &[c0, c1, c2, c3, kind, value_width, present_encoding, _, o0, o1, o2, o3, l0, l1, l2, l3] in
         entries
     {
         let col_id = u32::from_le_bytes([c0, c1, c2, c3]);
@@ -45,9 +45,9 @@ pub fn decode_projection(
         }
 
         if kind == PROJ_KIND_UTF8 {
-            let (offsets, bytes, nulls) =
-                decode_utf8_column(body, offset, section_len, null_encoding, rows)?;
-            columns.push(OwnedColumn::utf8(col_id, offsets, bytes, nulls));
+            let (offsets, bytes, present) =
+                decode_utf8_column(body, offset, section_len, present_encoding, rows)?;
+            columns.push(OwnedColumn::utf8(col_id, offsets, bytes, present));
             continue;
         }
         let vw = value_width;
@@ -68,23 +68,23 @@ pub fn decode_projection(
             return Err(WcolError::from("projection section too small"));
         }
         let raw = &body[offset..offset + values_bytes];
-        let null_raw = &body[offset + values_bytes..offset + section_len];
+        let present_raw = &body[offset + values_bytes..offset + section_len];
 
         match kind {
             PROJ_KIND_I64 => {
-                let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-                columns.push(OwnedColumn::i64(col_id, read_ints(raw, vw), nulls));
+                let present = decode_present(present_raw, present_encoding, rows)?;
+                columns.push(OwnedColumn::i64(col_id, read_ints(raw, vw), present));
             }
             PROJ_KIND_DICT_ID => {
-                let nulls = decode_nulls(null_raw, null_encoding, rows)?;
+                let present = decode_present(present_raw, present_encoding, rows)?;
                 let (ids, dictionary) = (read_dict_ids(raw, vw), dictionary(col_id)?);
-                check_ids(&ids, &nulls, dictionary.as_entries().len())?;
-                columns.push(OwnedColumn::dict_id(col_id, ids, nulls, dictionary));
+                check_ids(&ids, &present, dictionary.as_entries().len())?;
+                columns.push(OwnedColumn::dict_id(col_id, ids, present, dictionary));
             }
             PROJ_KIND_F64 => {
-                let nulls = decode_nulls(null_raw, null_encoding, rows)?;
+                let present = decode_present(present_raw, present_encoding, rows)?;
                 let values = read_each(raw, f64::from_le_bytes);
-                columns.push(OwnedColumn::f64(col_id, values, nulls));
+                columns.push(OwnedColumn::f64(col_id, values, present));
             }
             _ => return Err(WcolError::from("unsupported projection column kind")),
         }
@@ -113,9 +113,9 @@ fn read_dict_ids(raw: &[u8], width: u8) -> Vec<u32> {
 
 /// Whether each present row's id has one of `entries`, as [`WcolColumn::DictId`] says it does:
 /// the rows come from another worker. A NULL row's id may be anything.
-fn check_ids(ids: &[u32], nulls: &[u8], entries: usize) -> WcolResult<()> {
+fn check_ids(ids: &[u32], present: &[u8], entries: usize) -> WcolResult<()> {
     let past = |&(&id, &present): &(&u32, &u8)| present != 0 && id as usize >= entries;
-    match ids.iter().zip(nulls).find(past) {
+    match ids.iter().zip(present).find(past) {
         None => Ok(()),
         Some((id, _)) => {
             Err(format!("dictionary id {id} past its dictionary's {entries} entries").into())
@@ -139,12 +139,12 @@ fn take_word(bytes: &[u8]) -> Option<(u32, &[u8])> {
     Some((u32::from_le_bytes(*word), rest))
 }
 
-/// A text section's offsets, bytes and nulls.
+/// A text section's offsets, bytes and presence.
 fn decode_utf8_column(
     body: &[u8],
     offset: usize,
     section_len: usize,
-    null_encoding: u8,
+    present_encoding: u8,
     rows: usize,
 ) -> WcolResult<(Vec<u32>, Vec<u8>, Vec<u8>)> {
     let offsets_bytes = rows
@@ -180,21 +180,21 @@ fn decode_utf8_column(
     }
     let bytes_at = offset + header;
     let bytes = body[bytes_at..bytes_at + byte_len].to_vec();
-    let null_raw = &body[offset + values_bytes..offset + section_len];
-    let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-    Ok((offsets, bytes, nulls))
+    let present_raw = &body[offset + values_bytes..offset + section_len];
+    let present = decode_present(present_raw, present_encoding, rows)?;
+    Ok((offsets, bytes, present))
 }
 
-fn decode_nulls(null_raw: &[u8], null_encoding: u8, rows: usize) -> WcolResult<Vec<u8>> {
-    match null_encoding {
+fn decode_present(present_raw: &[u8], present_encoding: u8, rows: usize) -> WcolResult<Vec<u8>> {
+    match present_encoding {
         PROJ_NULL_ALL_VALID => Ok(vec![1u8; rows]),
         PROJ_NULL_BITMAP => {
             let need = rows.div_ceil(8);
-            if null_raw.len() < need {
+            if present_raw.len() < need {
                 return Err(WcolError::from("projection null bitmap truncated"));
             }
             let mut out = vec![0; rows];
-            for (rows, &byte) in out.chunks_mut(8).zip(null_raw) {
+            for (rows, &byte) in out.chunks_mut(8).zip(present_raw) {
                 for (bit, present) in rows.iter_mut().enumerate() {
                     *present = (byte >> bit) & 1;
                 }

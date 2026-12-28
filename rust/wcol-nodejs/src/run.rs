@@ -168,7 +168,7 @@ mod tests {
     fn integers(values: Vec<i64>) -> OwnedColumn {
         OwnedColumn {
             column: 0,
-            nulls: vec![1; values.len()],
+            present: vec![1; values.len()],
             data: OwnedData::I64(IntVec::I64(values)),
         }
     }
@@ -204,7 +204,7 @@ mod tests {
         let digits = b"170141183460469231731687303715884105727".to_vec();
         let past = OwnedColumn {
             column: 1,
-            nulls: vec![1],
+            present: vec![1],
             data: OwnedData::Utf8 {
                 offsets: vec![0, digits.len() as u32],
                 bytes: digits,

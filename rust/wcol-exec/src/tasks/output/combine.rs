@@ -543,7 +543,7 @@ fn place(places: &mut Places, inputs: &Inputs, batch: &WcolBatch<'_>) -> WcolRes
         let at = find(id)?;
         places.keys.push(at);
         // A NULL's run and mask cost a pass a batch that finds one.
-        if holds_null(batch.columns[at].nulls()) {
+        if holds_null(batch.columns[at].present()) {
             places.null_keys |= 1 << k;
         }
     }

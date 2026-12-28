@@ -19,7 +19,7 @@ fn decode_first(body: &[u8], check: impl FnOnce(WcolColumn<'_>)) {
 
 /// The body of every row of `columns`, as long as it was sized.
 fn encode_projection_columns(columns: &[WcolColumn<'_>]) -> WcolResult<Vec<u8>> {
-    let rows = columns.first().map_or(0, |column| column.nulls().len());
+    let rows = columns.first().map_or(0, |column| column.present().len());
     let batch = WcolBatch {
         row_count: rows,
         dict_scope: 0,
@@ -30,11 +30,11 @@ fn encode_projection_columns(columns: &[WcolColumn<'_>]) -> WcolResult<Vec<u8>> 
     Ok(out)
 }
 
-fn dict_ids<'a>(column: u32, ids: &'a [u32], nulls: &'a [u8]) -> WcolColumn<'a> {
+fn dict_ids<'a>(column: u32, ids: &'a [u32], present: &'a [u8]) -> WcolColumn<'a> {
     WcolColumn::DictId {
         column,
         ids,
-        nulls,
+        present,
         dictionary: DictRef::Lent(Entries::Int64(&[])),
     }
 }
@@ -48,27 +48,27 @@ fn a_row_range_is_written_as_its_rows_alone() {
     let ids = [3u32, 1, 2, 999, 0];
     let (offsets, bytes) = ([10u32, 12, 12, 15, 16, 20], *b"..ab.cde.f.ghij");
     let bytes = [&[0u8; 10][..], &bytes[..]].concat();
-    let nulls = [1u8, 0, 1, 1, 1];
+    let present = [1u8, 0, 1, 1, 1];
     let columns = |rows: std::ops::Range<usize>| {
-        let nulls = &nulls[rows.clone()];
+        let present = &present[rows.clone()];
         [
             WcolColumn::I64 {
                 column: 0,
                 values: IntValues::I64(&ints[rows.clone()]),
-                nulls,
+                present,
             },
             WcolColumn::F64 {
                 column: 1,
                 values: FloatValues::F32(&floats[rows.clone()]),
-                nulls,
+                present,
             },
-            dict_ids(2, &ids[rows.clone()], nulls),
+            dict_ids(2, &ids[rows.clone()], present),
             WcolColumn::Utf8 {
                 column: 3,
                 offsets: &offsets[rows.start..rows.end + 1],
                 lengths: None,
                 bytes: &bytes,
-                nulls,
+                present,
             },
         ]
     };
@@ -180,7 +180,7 @@ enum Values {
 
 fn random_column(rng: &mut Rng, rows: usize) -> (Values, Vec<u8>) {
     let nulls_one_in = [0, 0, 2, 40][rng.below(4) as usize];
-    let nulls = (0..rows)
+    let present = (0..rows)
         .map(|_| u8::from(nulls_one_in == 0 || rng.below(nulls_one_in) != 0))
         .collect();
     let values = match rng.below(7) {
@@ -201,19 +201,19 @@ fn random_column(rng: &mut Rng, rows: usize) -> (Values, Vec<u8>) {
             Values::Strings(offsets, bytes)
         }
     };
-    (values, nulls)
+    (values, present)
 }
 
-fn view_of<'a>(column: u32, values: &'a Values, nulls: &'a [u8]) -> WcolColumn<'a> {
+fn view_of<'a>(column: u32, values: &'a Values, present: &'a [u8]) -> WcolColumn<'a> {
     let ints = |values| WcolColumn::I64 {
         column,
         values,
-        nulls,
+        present,
     };
     let floats = |values| WcolColumn::F64 {
         column,
         values,
-        nulls,
+        present,
     };
     match values {
         Values::I64(v) => ints(IntValues::I64(v)),
@@ -221,13 +221,13 @@ fn view_of<'a>(column: u32, values: &'a Values, nulls: &'a [u8]) -> WcolColumn<'
         Values::Bools(v) => ints(IntValues::Bools(v)),
         Values::F64(v) => floats(FloatValues::F64(v)),
         Values::F32(v) => floats(FloatValues::F32(v)),
-        Values::Ids(ids) => dict_ids(column, ids, nulls),
+        Values::Ids(ids) => dict_ids(column, ids, present),
         Values::Strings(offsets, bytes) => WcolColumn::Utf8 {
             column,
             offsets,
             lengths: None,
             bytes,
-            nulls,
+            present,
         },
     }
 }
@@ -248,7 +248,7 @@ fn stepped_sizing_finds_what_the_search_found() {
         let columns: Vec<_> = data
             .iter()
             .enumerate()
-            .map(|(at, (values, nulls))| view_of(at as u32, values, nulls))
+            .map(|(at, (values, present))| view_of(at as u32, values, present))
             .collect();
         let view = WcolBatch {
             row_count: rows,
@@ -276,8 +276,8 @@ fn stepped_sizing_finds_what_the_search_found() {
 #[test]
 fn dict_id_projection_layout() {
     let ids = [0u32, 1, 2, 3];
-    let nulls = [1u8; 4];
-    let body = encode_projection_columns(&[dict_ids(7, &ids, &nulls)]).unwrap();
+    let present = [1u8; 4];
+    let body = encode_projection_columns(&[dict_ids(7, &ids, &present)]).unwrap();
     assert_eq!(&body[..8], PROJ_MAGIC);
     assert_eq!(u32::from_le_bytes(body[8..12].try_into().unwrap()), 4);
     assert_eq!(body[20], PROJ_KIND_DICT_ID);
@@ -289,12 +289,12 @@ fn dict_id_projection_layout() {
 fn dict_null_bitmap_size_when_sparse() {
     let rows = 32_768usize;
     let mut ids = Vec::with_capacity(rows);
-    let mut nulls = Vec::with_capacity(rows);
+    let mut present = Vec::with_capacity(rows);
     for row in 0..rows {
         ids.push((row % 18) as u32);
-        nulls.push(if row % 3 == 0 { 0 } else { 1 });
+        present.push(if row % 3 == 0 { 0 } else { 1 });
     }
-    let body = encode_projection_columns(&[dict_ids(1, &ids, &nulls)]).unwrap();
+    let body = encode_projection_columns(&[dict_ids(1, &ids, &present)]).unwrap();
     let section_len = u32::from_le_bytes(body[28..32].try_into().unwrap()) as usize;
     assert_eq!(body[22], PROJ_NULL_BITMAP);
     assert_eq!(section_len, 36_864);
@@ -307,8 +307,8 @@ fn adv_engine_id_synthetic_size() {
     for row in 0..rows {
         ids.push((row % 18) as u32);
     }
-    let nulls = vec![1u8; rows];
-    let body = encode_projection_columns(&[dict_ids(1, &ids, &nulls)]).unwrap();
+    let present = vec![1u8; rows];
+    let body = encode_projection_columns(&[dict_ids(1, &ids, &present)]).unwrap();
     let col_id = u32::from_le_bytes(body[16..20].try_into().unwrap());
     assert_eq!(col_id, 1);
     let offset = u32::from_le_bytes(body[24..28].try_into().unwrap()) as usize;
@@ -332,8 +332,8 @@ fn adv_engine_id_synthetic_size() {
 fn dict_id_width_edges() {
     for (max_id, expected_w) in [(255u32, 1u8), (256, 2), (65535, 2), (65536, 4)] {
         let ids = [0, max_id];
-        let nulls = [1u8, 1];
-        let body = encode_projection_columns(&[dict_ids(0, &ids, &nulls)]).unwrap();
+        let present = [1u8, 1];
+        let body = encode_projection_columns(&[dict_ids(0, &ids, &present)]).unwrap();
         assert_eq!(body[21], expected_w);
         decode_first(&body, |column| match column {
             WcolColumn::DictId { ids: back, .. } => assert_eq!(back[1], max_id),
@@ -346,8 +346,8 @@ fn dict_id_width_edges() {
 /// worker's; a NULL row's may be anything, even with no entries at all.
 #[test]
 fn a_present_id_past_its_dictionary_is_an_error() {
-    let decode = |nulls: [u8; 2], entries| {
-        let body = encode_projection_columns(&[dict_ids(0, &[1, 7], &nulls)]).unwrap();
+    let decode = |present: [u8; 2], entries| {
+        let body = encode_projection_columns(&[dict_ids(0, &[1, 7], &present)]).unwrap();
         decode_with(&body, entries).map(drop)
     };
     let failed = decode([1, 1], 7).unwrap_err();
@@ -364,17 +364,17 @@ fn a_present_id_past_its_dictionary_is_an_error() {
 /// FLOAT is the frame of the same values as `i64` and `f64`, so its readers see no width.
 #[test]
 fn narrow_columns_encode_as_their_widened_values() {
-    let nulls = [1u8, 0, 1, 1];
+    let present = [1u8, 0, 1, 1];
     let encode = |column| encode_projection_columns(&[column]).unwrap();
     let ints = |values| WcolColumn::I64 {
         column: 3,
         values,
-        nulls: &nulls,
+        present: &present,
     };
     let floats = |values| WcolColumn::F64 {
         column: 3,
         values,
-        nulls: &nulls,
+        present: &present,
     };
     let int32 = [i32::MIN, 0, -7, i32::MAX];
     let wide = int32.map(i64::from);
@@ -398,11 +398,11 @@ fn narrow_columns_encode_as_their_widened_values() {
 
 #[test]
 fn every_body_carries_the_one_magic_and_no_other_decodes() {
-    let nulls = [1u8];
+    let present = [1u8];
     let mut body = encode_projection_columns(&[WcolColumn::F64 {
         column: 0,
         values: FloatValues::F64(&[1.5]),
-        nulls: &nulls,
+        present: &present,
     }])
     .unwrap();
     assert_eq!(&body[..8], PROJ_MAGIC);
@@ -426,11 +426,11 @@ fn i64_width_roundtrip() {
     ];
     for &(value, expected_w) in cases {
         let values = [value];
-        let nulls = [1u8];
+        let present = [1u8];
         let body = encode_projection_columns(&[WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(&values),
-            nulls: &nulls,
+            present: &present,
         }])
         .unwrap();
         assert_eq!(body[21], expected_w, "value {value}");

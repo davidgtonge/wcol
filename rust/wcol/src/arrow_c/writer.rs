@@ -264,20 +264,20 @@ impl ArrowArray {
     }
 
     fn of_column(column: OwnedColumn, ty: ResultType, rows: usize) -> WcolResult<Self> {
-        let nulls = column.nulls;
+        let present = column.present;
         let fits = match &column.data {
             OwnedData::I64(values) => values.view().len() == rows,
             OwnedData::F64(values) => values.view().len() == rows,
             OwnedData::Utf8 { offsets, .. } => offsets.len() == rows + 1,
             OwnedData::DictId { ids, .. } => ids.len() == rows,
         };
-        if !fits || nulls.len() != rows {
+        if !fits || present.len() != rows {
             return Err("a column that is not as long as its batch".into());
         }
         let buffers = match column.data {
             // Whatever its type, if no row has a value.
-            OwnedData::I64(_) if nulls.iter().all(|valid| *valid == 0) => zeros(ty, rows),
-            OwnedData::I64(values) => vec![integers(values, &nulls, ty)?],
+            OwnedData::I64(_) if present.iter().all(|valid| *valid == 0) => zeros(ty, rows),
+            OwnedData::I64(values) => vec![integers(values, &present, ty)?],
             OwnedData::F64(values) => vec![floats(values, ty)?],
             OwnedData::Utf8 { offsets, bytes } => match ty {
                 ResultType::Text | ResultType::Bytes => strings(offsets, bytes, ty)?,
@@ -297,18 +297,18 @@ impl ArrowArray {
             },
             OwnedData::DictId { .. } => return Err("a dictionary's ids".into()),
         };
-        let nulls = holds_null(&nulls).then_some(&nulls[..]);
-        Ok(Self::new(rows, nulls, buffers, Children::new(Vec::new())))
+        let present = holds_null(&present).then_some(&present[..]);
+        Ok(Self::new(rows, present, buffers, Children::new(Vec::new())))
     }
 
-    /// `rows` rows of `buffers`, NULL where `nulls` holds 0.
+    /// `rows` rows of `buffers`, NULL where `present` holds 0.
     fn new(
         rows: usize,
-        nulls: Option<&[u8]>,
+        present: Option<&[u8]>,
         mut buffers: Vec<Values>,
         children: Children<ArrowArray>,
     ) -> Self {
-        let valid = nulls.map(|nulls| bits(nulls, |valid| *valid != 0));
+        let valid = present.map(|present| bits(present, |valid| *valid != 0));
         let mut pointers = vec![valid.as_ref().map_or(null(), Values::pointer)];
         pointers.extend(buffers.iter().map(Values::pointer));
         // A vector that moves leaves what it holds, and so what the pointers are to, in place.
@@ -320,7 +320,9 @@ impl ArrowArray {
         }));
         // SAFETY: the box just made, which stays where it is until `release_array`.
         let held = unsafe { &mut *owner };
-        let null_count = nulls.map_or(0, |nulls| nulls.iter().filter(|valid| **valid == 0).count());
+        let null_count = present.map_or(0, |present| {
+            present.iter().filter(|valid| **valid == 0).count()
+        });
         Self {
             length: rows as i64,
             null_count: null_count as i64,

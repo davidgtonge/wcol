@@ -64,25 +64,28 @@ impl ReadNumber {
         input: WcolColumn<'_>,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
-        nulls: &mut [u8],
+        present: &mut [u8],
     ) -> WcolResult<()> {
-        let (ids, present) = match input {
-            WcolColumn::Utf8 { nulls, .. } => (None, nulls),
+        let (ids, valued) = match input {
+            WcolColumn::Utf8 { present, .. } => (None, present),
             WcolColumn::DictId {
                 column,
                 ids,
-                nulls,
+                present,
                 dictionary,
             } => {
                 self.read_entries(batch.dictionary_id(column, dictionary), dictionary);
-                (Some(ids), nulls)
+                (Some(ids), present)
             }
             _ => return Err(format!("computed column {id} needs text").into()),
         };
-        for (row, (null, &present)) in nulls[..batch.row_count].iter_mut().zip(present).enumerate()
+        for (row, (null, &valued)) in present[..batch.row_count]
+            .iter_mut()
+            .zip(valued)
+            .enumerate()
         {
             *null = 0;
-            if present == 0 || !selected.is_none_or(|words| is_set(words, row)) {
+            if valued == 0 || !selected.is_none_or(|words| is_set(words, row)) {
                 continue;
             }
             let value = match ids {
@@ -129,18 +132,18 @@ impl ReadNumber {
         WcolError::new(ErrorClass::BadInput, why)
     }
 
-    /// The last batch's `rows` rows, as column `id` whose presence is `nulls`.
-    pub(super) fn view<'a>(&'a self, id: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
+    /// The last batch's `rows` rows, as column `id` whose presence is `present`.
+    pub(super) fn view<'a>(&'a self, id: u32, rows: usize, present: &'a [u8]) -> WcolColumn<'a> {
         match &self.rows {
             Rows::Ints(values) => WcolColumn::I64 {
                 column: id,
                 values: IntValues::I64(&values[..rows]),
-                nulls,
+                present,
             },
             Rows::Floats(values) => WcolColumn::F64 {
                 column: id,
                 values: FloatValues::F64(&values[..rows]),
-                nulls,
+                present,
             },
         }
     }

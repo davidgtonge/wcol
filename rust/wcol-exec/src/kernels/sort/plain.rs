@@ -22,14 +22,14 @@ pub(crate) enum ColData {
 pub(crate) struct PlainCol {
     pub(crate) id: u32,
     pub(crate) data: ColData,
-    pub(crate) nulls: Vec<u8>,
+    pub(crate) present: Vec<u8>,
 }
 
 impl PlainCol {
     /// Room for `rows` more rows, and for `text` more bytes of a string column's: all at once,
     /// so a copy holds what [`OwnedWcolBatch::gather_bytes`] counts, not its doubling.
     pub(super) fn reserve(&mut self, rows: usize, text: usize) {
-        self.nulls.reserve(rows);
+        self.present.reserve(rows);
         match &mut self.data {
             ColData::I64(values) => values.reserve(rows),
             ColData::F64(values) => values.reserve(rows),
@@ -53,25 +53,27 @@ impl PlainCol {
 
     /// Fold each row's value into its place in `folds`, whether it has one first.
     pub(super) fn fold(&self, folds: &mut [Fold]) {
-        fn each(folds: &mut [Fold], nulls: &[u8], value: impl Fn(Fold, usize) -> Fold) {
-            for (row, (fold, &present)) in folds.iter_mut().zip(nulls).enumerate() {
+        fn each(folds: &mut [Fold], present: &[u8], value: impl Fn(Fold, usize) -> Fold) {
+            for (row, (fold, &present)) in folds.iter_mut().zip(present).enumerate() {
                 *fold = match present {
                     0 => fold.word(0),
                     _ => value(fold.word(1), row),
                 };
             }
         }
-        let nulls = &self.nulls;
+        let present = &self.present;
         match &self.data {
-            ColData::I64(values) => each(folds, nulls, |fold, row| fold.word(values[row] as u64)),
+            ColData::I64(values) => each(folds, present, |fold, row| fold.word(values[row] as u64)),
             ColData::F64(values) => {
-                each(folds, nulls, |fold, row| fold.word(float_key(values[row])));
+                each(folds, present, |fold, row| {
+                    fold.word(float_key(values[row]))
+                });
             }
-            ColData::Wide(values) => each(folds, nulls, |fold, row| {
+            ColData::Wide(values) => each(folds, present, |fold, row| {
                 let value = values[row];
                 fold.word(value as u64).word((value >> 64) as u64)
             }),
-            ColData::Bytes { offsets, bytes } => each(folds, nulls, |fold, row| {
+            ColData::Bytes { offsets, bytes } => each(folds, present, |fold, row| {
                 fold.string(&bytes[offsets[row] as usize..offsets[row + 1] as usize])
             }),
         }
@@ -104,7 +106,7 @@ impl PlainCol {
         Ok(Self {
             id: self.id,
             data,
-            nulls: order.iter().map(|&row| self.nulls[row]).collect(),
+            present: order.iter().map(|&row| self.present[row]).collect(),
         })
     }
 }
@@ -122,7 +124,7 @@ pub(crate) fn plain_col(id: u32, kind: Resolved) -> PlainCol {
     PlainCol {
         id,
         data,
-        nulls: Vec::new(),
+        present: Vec::new(),
     }
 }
 
@@ -141,7 +143,7 @@ pub(crate) fn push_resolved_null(col: &mut PlainCol) {
         ColData::F64(values) => values.push(0.0),
         ColData::Bytes { offsets, .. } => offsets.push(*offsets.last().unwrap_or(&0)),
     }
-    col.nulls.push(0);
+    col.present.push(0);
 }
 
 pub(crate) fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> WcolResult<()> {
@@ -150,7 +152,7 @@ pub(crate) fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> WcolR
     };
     bytes.extend_from_slice(value);
     offsets.push(text_end(bytes.len(), "sort string offset overflow")?);
-    col.nulls.push(present);
+    col.present.push(present);
     Ok(())
 }
 
@@ -175,8 +177,8 @@ pub(crate) fn cmp_rows(
 }
 
 pub(crate) fn cmp_cell(col: &PlainCol, a: usize, b: usize, order: KeyOrder) -> std::cmp::Ordering {
-    let pa = col.nulls[a] != 0;
-    let pb = col.nulls[b] != 0;
+    let pa = col.present[a] != 0;
+    let pb = col.present[b] != 0;
     cmp_sort_presence(pa, pb, order, || match &col.data {
         ColData::I64(values) => values[a].cmp(&values[b]),
         ColData::Wide(values) => values[a].cmp(&values[b]),
@@ -228,12 +230,12 @@ pub(crate) fn cmp_sort_presence(
 
 /// `column`'s rows in `order`.
 pub(crate) fn ordered(column: &PlainCol, order: &[usize]) -> WcolResult<OwnedColumn> {
-    let PlainCol { id, data, nulls } = column.ordered(order)?;
+    let PlainCol { id, data, present } = column.ordered(order)?;
     Ok(match data {
-        ColData::I64(values) => OwnedColumn::i64(id, values, nulls),
-        ColData::F64(values) => OwnedColumn::f64(id, values, nulls),
-        ColData::Wide(values) => wide_integers(id, &values, nulls)?,
-        ColData::Bytes { offsets, bytes } => OwnedColumn::utf8(id, offsets, bytes, nulls),
+        ColData::I64(values) => OwnedColumn::i64(id, values, present),
+        ColData::F64(values) => OwnedColumn::f64(id, values, present),
+        ColData::Wide(values) => wide_integers(id, &values, present)?,
+        ColData::Bytes { offsets, bytes } => OwnedColumn::utf8(id, offsets, bytes, present),
     })
 }
 
@@ -244,10 +246,10 @@ pub(crate) fn ordered_decimals(
     values: &[i128],
     order: &[usize],
 ) -> WcolResult<OwnedColumn> {
-    let rows = order.iter().map(|&row| (values[row], column.nulls[row]));
+    let rows = order.iter().map(|&row| (values[row], column.present[row]));
     let (offsets, bytes) = decimal_text(rows)?;
-    let nulls = order.iter().map(|&row| column.nulls[row]).collect();
-    Ok(OwnedColumn::utf8(column.id, offsets, bytes, nulls))
+    let present = order.iter().map(|&row| column.present[row]).collect();
+    Ok(OwnedColumn::utf8(column.id, offsets, bytes, present))
 }
 
 /// An integer column that may outgrow `i64`: `i64` when every value fits, else exact

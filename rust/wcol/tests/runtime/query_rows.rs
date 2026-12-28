@@ -157,7 +157,7 @@ fn entry(column: &OwnedColumn, row: usize) -> Option<Entry<'_>> {
         }
         OwnedData::DictId { .. } => panic!("a dictionary's ids"),
     };
-    (column.nulls[row] != 0).then_some(entry)
+    (column.present[row] != 0).then_some(entry)
 }
 
 fn misfit(columns: &[Column], batch: &Batch) -> Option<String> {
@@ -175,7 +175,7 @@ fn misfit(columns: &[Column], batch: &Batch) -> Option<String> {
 
 /// Whether `rows` values are of `ty`.
 fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
-    let nulls = &column.nulls;
+    let present = &column.present;
     match &column.data {
         OwnedData::I64(values) => {
             let (least, most) = match ty {
@@ -190,12 +190,12 @@ fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
                 // Only where no row has a value.
                 _ => (1, 0),
             };
-            let mut held = nulls.iter().zip(values.view().iter());
-            nulls.len() == rows
+            let mut held = present.iter().zip(values.view().iter());
+            present.len() == rows
                 && held.all(|(valid, value)| *valid == 0 || (least..=most).contains(&value))
         }
         OwnedData::F64(_) => {
-            matches!(ty, ResultType::Float32 | ResultType::Float64) && nulls.len() == rows
+            matches!(ty, ResultType::Float32 | ResultType::Float64) && present.len() == rows
         }
         OwnedData::Utf8 { offsets, .. } => {
             let text = match ty {
@@ -204,11 +204,11 @@ fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
                 | ResultType::IntegerSum
                 | ResultType::Decimal { .. } => true,
                 ResultType::Uuid => {
-                    holds_null(nulls) || offsets.windows(2).all(|w| w[1] - w[0] == 16)
+                    holds_null(present) || offsets.windows(2).all(|w| w[1] - w[0] == 16)
                 }
                 _ => false,
             };
-            text && nulls.len() == rows && offsets.len() == rows + 1
+            text && present.len() == rows && offsets.len() == rows + 1
         }
         OwnedData::DictId { .. } => false,
     }

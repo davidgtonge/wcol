@@ -264,7 +264,7 @@ impl ParquetEncode {
         }
         let mut bytes = self.value_bytes();
         let filled = rows.first(most).position(|row| {
-            let valued = texts().filter(|column| has_value(column.nulls(), row));
+            let valued = texts().filter(|column| has_value(column.present(), row));
             bytes += valued
                 .map(|column| column.text(row).len() + BYTE_ARRAY_OVERHEAD)
                 .sum::<usize>();
@@ -412,9 +412,9 @@ impl ParquetEncode {
     }
 }
 
-/// Whether row `row` has a value, by its column's `nulls`.
-fn has_value(nulls: &[u8], row: usize) -> bool {
-    nulls.get(row).is_none_or(|&present| present != 0)
+/// Whether row `row` has a value, by its column's `present`.
+fn has_value(present: &[u8], row: usize) -> bool {
+    present.get(row).is_none_or(|&present| present != 0)
 }
 
 /// The dictionary `column`'s ids index, shared rather than copied; none if it is plain.

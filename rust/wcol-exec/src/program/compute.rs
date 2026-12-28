@@ -73,6 +73,15 @@ impl Ticks {
     }
 }
 
+/// A date or time column that has a text, as DuckDB casts one to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrintedTime {
+    /// Days since 1970-01-01.
+    Date,
+    /// So many of `unit` since 1970-01-01 00:00, an instant if `utc`.
+    Timestamp { unit: TimeUnit, utc: bool },
+}
+
 /// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastTo {
@@ -248,6 +257,8 @@ pub enum ColumnExpr {
         ticks: Ticks,
         format: String,
     },
+    /// A date or time as the text it prints as: DuckDB's cast to VARCHAR.
+    Printed { column: u32, print: PrintedTime },
     /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
@@ -300,7 +311,8 @@ impl ColumnExpr {
             | Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
             | Self::AddInterval { column, .. }
-            | Self::Strftime { column, .. } => Some(column),
+            | Self::Strftime { column, .. }
+            | Self::Printed { column, .. } => Some(column),
             Self::ByteLength { text }
             | Self::CharLength { text }
             | Self::Fingerprint { text }
@@ -332,6 +344,7 @@ impl ColumnExpr {
             | Self::DateTrunc { column, .. }
             | Self::AddInterval { column, .. }
             | Self::Strftime { column, .. }
+            | Self::Printed { column, .. }
             | Self::MinuteOfHour { seconds: column }
             | Self::ByteLength { text: column }
             | Self::CharLength { text: column }
@@ -407,6 +420,7 @@ impl ColumnExpr {
             Self::Constant(Value::Text(_))
             | Self::MapText { .. }
             | Self::Strftime { .. }
+            | Self::Printed { .. }
             | Self::Concat { .. } => Type::Text,
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
             Self::Constant(Value::Float(_))

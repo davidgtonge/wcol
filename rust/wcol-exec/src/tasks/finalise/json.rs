@@ -12,7 +12,7 @@ use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 
-use crate::kernels::print_time::{write_date, write_time_of_day};
+use crate::kernels::print_time::{write_date, write_time_of_day, write_timestamp};
 use crate::program::result_columns::{Print, ResultColumn};
 
 /// `{"columns":[..],"rows":[[..],..]}`, written as rows arrive. With a row cap above zero, at
@@ -273,14 +273,8 @@ pub fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResu
             out.push('"');
         }
         (Print::Timestamp { unit, utc }, Entry::Int(value)) => {
-            let per_day = ticks_per_day(unit);
             out.push('"');
-            write_date(out, value.div_euclid(per_day));
-            out.push(' ');
-            write_time_of_day(out, value.rem_euclid(per_day), unit);
-            if utc {
-                out.push_str("+00");
-            }
+            write_timestamp(out, value, unit, utc);
             out.push('"');
         }
         (Print::Uuid, Entry::Bytes(bytes)) if bytes.len() == 16 => {

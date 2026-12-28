@@ -11,7 +11,7 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `answers` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
 | `low-memory` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a query or export killed at a memory limit, a wrong answer, a refusal |
 | `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older C library |
-| `wheel` | `pypi.yml` | PRs that change the Python package or the dbt adapter, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older C library |
+| `wheel` | `pypi.yml` | PRs that change the Python package, the dbt adapter or the feature matrix, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older C library |
 | `package` | `crates.yml` | PRs that change a crate's manifest, by hand | x86-64 | a crate that does not build from its package, a query of the packages that WCOL has no part in |
 | `datafusion` | `datafusion.yml` | PRs that change its crate or what that is built on, a push to main that does | x86-64 | lint, a Rust test |
 | `ClickBench beside DataFusion` | `datafusion-bench.yml` | by hand, PRs labelled `datafusion-bench` | x86-64, arm64 | a query that fails, or answers of different numbers of rows; never speed |

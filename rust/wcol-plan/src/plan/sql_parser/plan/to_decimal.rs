@@ -41,7 +41,7 @@ impl Columns<'_, '_> {
         if is_written(value) {
             return self.written_decimal(value, to, failing);
         }
-        let by_digits = self.by_digits(value);
+        let by_digits = self.scaled_exactly(value);
         let value = by_digits.as_ref().unwrap_or(value);
         let id = self.resolve(value)?;
         let id = self.truth_number(id)?;
@@ -72,14 +72,14 @@ impl Columns<'_, '_> {
                 to: CastTo::Shortened(from - to.scale),
             };
             let id = self.add_printed(shorter, Some(Print::Decimal { scale: to.scale }))?;
-            return self.within(id, to, failing);
+            return self.held_to(id, to, failing);
         }
         // Checked before it is multiplied, which then passes 64 bits only as a longer DECIMAL.
         let before = Decimal {
             digits: to.digits - to.scale + from,
             scale: from,
         };
-        let id = self.within(id, before, failing)?;
+        let id = self.held_to(id, before, failing)?;
         self.printed(id, from, to.scale)
     }
 
@@ -153,7 +153,7 @@ impl Columns<'_, '_> {
     }
 
     /// Column `id` of the units of `of`, if they are no more than its digits.
-    fn within(&mut self, id: u32, of: Decimal, failing: Failing) -> Result<u32, PlanError> {
+    fn held_to(&mut self, id: u32, of: Decimal, failing: Failing) -> Result<u32, PlanError> {
         let Decimal { digits, scale } = of;
         if digits > MAX_DIGITS {
             return self.printed(id, scale, scale);
@@ -167,7 +167,7 @@ impl Columns<'_, '_> {
 
     /// `expr`, a DECIMAL that a double may not hold, computed by its digits: each integer in it a
     /// DECIMAL too. `None` of one that has a part which is a double.
-    fn by_digits<'e>(&self, expr: &Expr<'e>) -> Option<Expr<'e>> {
+    fn scaled_exactly<'e>(&self, expr: &Expr<'e>) -> Option<Expr<'e>> {
         let kind = self.number_kind(expr);
         match expr {
             _ if literal(expr).is_some() || kind == NumberKind::Scaled => Some(expr.clone()),
@@ -181,8 +181,8 @@ impl Columns<'_, '_> {
                 right,
             } => Some(Expr::binary(
                 *op,
-                self.by_digits(left)?,
-                self.by_digits(right)?,
+                self.scaled_exactly(left)?,
+                self.scaled_exactly(right)?,
             )),
             _ => None,
         }

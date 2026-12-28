@@ -12,13 +12,11 @@ use super::inline::{grouped, has_window};
 use super::lower::{qualified, same_name};
 use super::plan::{has_aggregate, output_name};
 use super::split::{column, is_alias, nest};
-use super::unnest::{
-    column_of, covers, derived, hidden, nests, output_expr, reads, resolve, source_name, Ctes,
-};
+use super::unnest::{column_of, covers, derived, hidden, nests, output_expr, reads, resolve, Ctes};
 use super::walk::{children, children_mut, visit_all, visit_mut};
 use super::{
-    AggFn, Expr, Ident, Names, OrderItem, PlanError, SelectItem, Source, Subquery, TableShape,
-    Written,
+    AggFn, Expr, Ident, Names, OrderItem, PlanError, SelectItem, Source, Stem, Subquery,
+    TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -44,7 +42,7 @@ pub(super) fn scalars<'a>(
     ctes: &Ctes<'a>,
     names: &'a Names,
 ) -> Result<(), PlanError> {
-    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+    let Some(outer) = query.name() else {
         return Ok(());
     };
     let mut found: Vec<Written<'a>> = Vec::new();
@@ -209,9 +207,8 @@ fn lookup<'a>(
             "a correlated subquery but on equalities with the outer query's columns",
         ));
     }
-    let cut = groups.offset.is_some_and(|rows| rows > 0) || groups.limit == Some(0);
     let grouped = !groups.group_by.is_empty() || groups.having.is_some() || groups.distinct;
-    if cut || grouped || !groups.from.with.is_empty() {
+    if groups.may_skip_all() || grouped || !groups.from.with.is_empty() {
         return Err(PlanError::Unsupported(
             "a correlated subquery with WITH, DISTINCT, GROUP BY, HAVING, OFFSET or LIMIT 0",
         ));
@@ -252,7 +249,7 @@ fn lookup<'a>(
 /// Whether `rows`, a subquery's, are at most one for each value of `keys`: those of a grouped
 /// query, or a DISTINCT one, each of whose keys `keys` holds or `rows` equates with a constant.
 fn at_most_one<'a>(rows: &Written<'a>, keys: &[Expr<'a>], ctes: &Ctes<'a>) -> bool {
-    let name = rows.alias.or(source_name(&rows.from.source));
+    let name = rows.name();
     let Some((read, name)) = resolve(&rows.from.source, ctes).zip(name) else {
         return false;
     };
@@ -296,7 +293,7 @@ fn over_aggregates<'a>(
         if aggregate {
             let found = aggregates.iter().find(|item| item.expr == *expr);
             let name = found.and_then(|item| item.alias).unwrap_or_else(|| {
-                let name = names.made_up(format!("#s{at}.{}", aggregates.len()));
+                let name = names.made_up(Stem::Subquery, format_args!("{at}.{}", aggregates.len()));
                 aggregates.push(SelectItem {
                     expr: expr.clone(),
                     alias: Some(name),
@@ -316,7 +313,7 @@ fn over_aggregates<'a>(
 /// `query`, the grouped query reads their rows alone ([`first_groups`]).
 fn fused<'a>(query: &Written<'a>, lookups: &[&Lookup<'a>], ctes: &Ctes<'a>) -> Option<Written<'a>> {
     lookups.first()?;
-    let name = query.alias.or(source_name(&query.from.source))?;
+    let name = query.name()?;
     let mut groups = resolve(&query.from.source, ctes)?.clone();
     let (offset, limit) = (groups.offset.take(), groups.limit.take());
     let groups = Branch::of(groups).filter(|_| !hidden(&query.from.source, ctes))?;
@@ -374,7 +371,7 @@ fn cut_by<'a>(query: &Written<'a>, groups: &Branch<'a>) -> Option<(Vec<OrderItem
     if query.distinct || query.where_.is_some() || grouped(query) || windowed {
         return None;
     }
-    let outer = query.alias.or(source_name(&query.from.source))?;
+    let outer = query.name()?;
     let mut order = in_full(&query.order_by, &query.select)?;
     let mut held = true;
     for item in &mut order {
@@ -415,7 +412,7 @@ fn in_full<'a>(order: &[OrderItem<'a>], select: &[SelectItem<'a>]) -> Option<Vec
 /// rows as the `[NOT] EXISTS` it is: IN where such a row's `y` equals `x`, and NOT IN where none's
 /// does, nor may, `x` or `y` being NULL.
 pub(super) fn sets_as_exists(query: &mut Written<'_>) {
-    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+    let Some(outer) = query.name() else {
         return;
     };
     let all = query.where_.take().map_or_else(Vec::new, conjuncts);
@@ -469,7 +466,7 @@ fn set_as_exists<'a>(
 /// some row where it does of the least or the greatest, asked where a group has room for both
 /// ([`has_room`]).
 pub(super) fn extremes<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, tables: &[TableShape<'_>]) {
-    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+    let Some(outer) = query.name() else {
         return;
     };
     let all = query.where_.take().map_or_else(Vec::new, conjuncts);
@@ -507,10 +504,9 @@ fn extreme<'a>(
         CmpOp::NotEq if has_room(own, inner, ctes, tables) => vec![AggFn::Min, AggFn::Max],
         CmpOp::Eq | CmpOp::NotEq => return None,
     };
-    let cut = rows.offset.is_some_and(|rows| rows > 0) || rows.limit == Some(0);
     // A value of the whole table that may be NULL is a literal, which no scan tests.
     let untested = negated && keys.is_empty();
-    if cut || untested || rows.distinct || grouped(&rows) {
+    if rows.may_skip_all() || untested || rows.distinct || grouped(&rows) {
         return None;
     }
     let equalities =
@@ -567,7 +563,7 @@ fn has_room<'a>(
 /// reads, each other item, and each value beside a subquery, under a name in `names` if it has
 /// none. HAVING's conjuncts that hold a subquery are the row query's WHERE.
 pub(super) fn groups_apart<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<'a>> {
-    let outer = query.alias.or(source_name(&query.from.source))?;
+    let outer = query.name()?;
     let mut having = query.having.clone();
     if let Some(having) = &mut having {
         unalias(having, &query.select, &query.group_by);
@@ -681,7 +677,7 @@ fn lift_groups<'a>(
         return (children_mut(expr).into_iter())
             .try_for_each(|part| lift_groups(part, query, outer, inner, names));
     }
-    let name = names.made_up(format!("#g{}", inner.len()));
+    let name = names.made_up(Stem::Group, inner.len());
     *expr = Expr::Ident(column(expr, name, inner)?);
     Some(())
 }

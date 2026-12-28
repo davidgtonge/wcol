@@ -2,6 +2,7 @@
 
 use super::super::lower::same_name;
 use super::*;
+use wcol_exec::program::types::KeyOrder;
 
 impl<'a> Parser<'a> {
     /// `[WITH ...] select [op select ...] [ORDER BY ...] [LIMIT ...]`: a query, INTERSECT binding
@@ -28,9 +29,8 @@ impl<'a> Parser<'a> {
             let at = self.cur.start;
             query.order_by = match self.eat_ident_word("all")? {
                 true => {
-                    let (desc, nulls_first) = self.parse_direction()?;
-                    by_all::order(&query, desc, nulls_first)
-                        .map_err(|msg| ParseError::unsupported(msg, at))?
+                    let order = self.parse_direction()?;
+                    by_all::order(&query, order).map_err(|msg| ParseError::unsupported(msg, at))?
                 }
                 false => self.parse_order_list()?,
             };
@@ -578,12 +578,8 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             let expr = self.parse_value()?;
-            let (desc, nulls_first) = self.parse_direction()?;
-            items.push(OrderItem {
-                expr,
-                desc,
-                nulls_first,
-            });
+            let order = self.parse_direction()?;
+            items.push(OrderItem { expr, order });
             if !self.eat(TokKind::Comma)? {
                 break;
             }
@@ -591,10 +587,10 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
-    /// `[ASC | DESC] [NULLS FIRST | NULLS LAST]`: whether it is DESC, and whether NULLs are first.
-    fn parse_direction(&mut self) -> PResult<(bool, bool)> {
-        let desc = self.eat(TokKind::KwDesc)?;
-        if !desc {
+    /// `[ASC | DESC] [NULLS FIRST | NULLS LAST]`.
+    fn parse_direction(&mut self) -> PResult<KeyOrder> {
+        let descending = self.eat(TokKind::KwDesc)?;
+        if !descending {
             self.eat(TokKind::KwAsc)?;
         }
         let nulls_first = match self.eat_ident_word("NULLS")? {
@@ -605,7 +601,10 @@ impl<'a> Parser<'a> {
             }
             false => false,
         };
-        Ok((desc, nulls_first))
+        Ok(KeyOrder {
+            descending,
+            nulls_first,
+        })
     }
 }
 

@@ -597,6 +597,11 @@ fn a_constant_beside_keys_is_a_key() {
         "SELECT (SELECT MAX(a) FROM t) AS top, a FROM t GROUP BY 2",
         "SELECT (SELECT MAX(a) FROM t) AS top, a FROM t GROUP BY 2, 1",
     );
+    // Else a second graph would select the typed NULL.
+    rewrites(
+        "SELECT a, CAST(NULL AS VARCHAR) AS b, NULL AS c, COUNT(*) FROM t GROUP BY a",
+        "SELECT a, CAST(NULL AS VARCHAR) AS b, NULL AS c, COUNT(*) FROM t GROUP BY a, 2, 3",
+    );
     // Of the table's column `a`, if it has one, else of the constant.
     rewrites(
         "SELECT 1 AS a, COUNT(*) AS c FROM t GROUP BY a",

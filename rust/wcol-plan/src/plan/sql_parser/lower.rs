@@ -272,8 +272,7 @@ pub(super) fn lower<'a, From>(
         };
         Ok(OrderItem {
             expr: key(&item.expr, aliases)?,
-            desc: item.desc,
-            nulls_first: item.nulls_first,
+            order: item.order,
         })
     });
     let order_by = order_by.collect::<Result<_, PlanError>>()?;

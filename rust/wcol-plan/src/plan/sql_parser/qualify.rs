@@ -10,7 +10,8 @@ use super::quantiles::has_quantile;
 use super::unnest::nests;
 use super::walk::{children, exprs, visit_mut};
 use super::{
-    Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem, Source, TableShape, Written,
+    Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem, Source, Stem, TableShape,
+    Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -208,25 +209,23 @@ fn spell_out<'a: 't, 't>(
         || exprs(query).into_iter().any(holds_query);
     let mut select = Vec::with_capacity(query.select.len());
     for item in std::mem::take(&mut query.select) {
-        let columns = match &item.expr {
-            Expr::Star if told => columns_of_all(scope, names)?,
-            Expr::Star => None,
-            Expr::StarOf { table, exclude } => {
-                let side = table.map(|table| side_named(scope, table)).transpose()?;
-                let all = || match side {
-                    Some(side) => columns_of(side, scope, names),
-                    None => columns_of_all(scope, names),
-                };
-                match exclude.is_empty() {
-                    true if told => all()?,
-                    true => None,
-                    false => Some(without(all()?, exclude)?),
-                }
-            }
+        let (table, exclude): (_, &[_]) = match &item.expr {
+            Expr::Star => (None, &[]),
+            Expr::StarOf { table, exclude } => (*table, exclude),
             _ => {
                 select.push(item);
                 continue;
             }
+        };
+        let side = table.map(|table| side_named(scope, table)).transpose()?;
+        let all = || match side {
+            Some(side) => columns_of(side, scope, names),
+            None => columns_of_all(scope, names),
+        };
+        let columns = match exclude {
+            [] if told => all()?,
+            [] => None,
+            _ => Some(without(all()?, exclude)?),
         };
         match columns {
             Some(columns) => select.extend(columns),
@@ -439,7 +438,7 @@ fn sides<'a: 't, 't>(
             let (left, right) = (&mut join.left, &mut join.right);
             for side in [&mut *left, &mut *right] {
                 if side.alias.is_none() && matches!(side.source, Source::Nested { .. }) {
-                    side.alias = Some(names.fresh("#u"));
+                    side.alias = Some(names.fresh(Stem::Unnamed));
                 }
             }
             let mut both = sides(&mut left.source, left.alias, known, outer, names)?;

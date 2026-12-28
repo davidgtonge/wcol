@@ -1545,7 +1545,7 @@ fn nulls_sort_last_unless_said() {
     let order: Vec<_> = q
         .order_by
         .iter()
-        .map(|item| (item.desc, item.nulls_first))
+        .map(|item| (item.order.descending, item.order.nulls_first))
         .collect();
     let [last, first] = [false, true];
     assert_eq!(

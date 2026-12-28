@@ -421,11 +421,13 @@ pub(crate) fn check_exported(items: &[OutputItem]) -> WcolResult<()> {
         Print::Decimal { .. } | Print::Time { .. } | Print::Uuid => true,
     };
     items.iter().find(unsaid).map_or(Ok(()), |item| {
-        let message = format!(
-            "cannot export {}: WCOL writes Parquet's DATE and TIMESTAMP and no other logical type",
-            item.name
-        );
-        Err(refused(message))
+        let why = match item.print {
+            Print::Timestamp { .. } => {
+                "Parquet has no TIMESTAMP in whole seconds, so write CAST(.. AS TIMESTAMP)"
+            }
+            _ => "WCOL writes Parquet's DATE and TIMESTAMP and no other logical type",
+        };
+        Err(refused(format!("cannot export {}: {why}", item.name)))
     })
 }
 

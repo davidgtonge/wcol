@@ -324,3 +324,16 @@ fn every_kind_of_result_column_is_held_as_its_values_are() {
         }
     }
 }
+
+#[test]
+fn a_time_in_seconds_is_not_exported_as_it_is() {
+    let of = |unit| OutputItem {
+        name: "x".into(),
+        source: crate::plan::sql_parser::OutputSource::Column(0),
+        print: Print::Timestamp { unit, utc: false },
+        number: None,
+    };
+    assert!(check_exported(&[of(TimeUnit::Millis)]).is_ok());
+    let refused = check_exported(&[of(TimeUnit::Seconds)]).unwrap_err();
+    assert!(refused.as_str().contains("write CAST(.. AS TIMESTAMP)"));
+}

@@ -72,7 +72,7 @@ impl Columns<'_, '_> {
             (ToDateTime, [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
             (Epoch, [time]) => self.epoch(time)?,
             (Field(field), [time]) => self.date_part(field, time)?,
-            (DateTrunc, [Expr::Str(field), time]) => self.date_trunc(field, time)?,
+            (DateTrunc, [Expr::Str(field), time]) => return self.date_trunc(field, time),
             (Strftime, [time, format]) => self.strftime(time, format)?,
             (Length, [text]) => ColumnExpr::CharLength {
                 text: self.resolve_kind(text, ColumnKind::Text)?,
@@ -429,9 +429,15 @@ impl Columns<'_, '_> {
                     of: Type::Int,
                 });
             }
+            // The whole ones between the starts of the two each is in.
+            unit @ ("hour" | "minute" | "second" | "millisecond") => {
+                let [from, to] =
+                    [from, to].map(|time| Expr::date_trunc(unit.to_string(), time.clone()));
+                return self.resolve(&Expr::date_sub(unit.to_string(), from, to));
+            }
             _ => {
                 return Err(PlanError::Unsupported(
-                    "DATE_DIFF but of years, quarters, months or days",
+                    "DATE_DIFF of weeks, microseconds or a unit longer than a year",
                 ))
             }
         };

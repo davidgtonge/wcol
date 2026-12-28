@@ -312,11 +312,8 @@ pub(super) fn is_made_up(name: &str) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub struct CastType<'a> {
     pub kind: CastKind,
-    /// As written, which Trino's SQL is read by: it has fewer names for a type than DuckDB.
-    #[cfg_attr(
-        not(feature = "trino"),
-        expect(dead_code, reason = "only Trino's SQL is read by it")
-    )]
+    /// As written, which Trino's SQL is read by: it has fewer names for a type than DuckDB. Empty
+    /// of a type the query does not write, a subquery's NULL's.
     pub name: &'a str,
 }
 
@@ -332,9 +329,31 @@ pub enum CastKind {
     Timestamp {
         utc: bool,
     },
+    /// Of so many digits, `scale` of them after its point: a subquery's NULL alone is cast to one.
+    Decimal {
+        digits: u8,
+        scale: u8,
+    },
     Interval,
     /// Any other, or no type at all.
     Other,
+}
+
+impl CastKind {
+    /// Whether DuckDB casts a value of type `beside` to this one next to it, and WCOL does too.
+    pub(in crate::plan) fn widens(self, beside: Self) -> bool {
+        use CastKind::{Date, Decimal, Double, Int32, Int64, Timestamp};
+        match self {
+            Timestamp { utc: false } => beside == Date,
+            Double => matches!(beside, Int32 | Int64 | Decimal { .. }),
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_number(self) -> bool {
+        use CastKind::{Decimal, Double, Int32, Int64};
+        matches!(self, Int32 | Int64 | Double | Decimal { .. })
+    }
 }
 
 /// By any of its names a type is one, so `CAST(x AS INT)` is a key's `CAST(x AS integer)`. A cast
@@ -577,6 +596,42 @@ impl<'a> Expr<'a> {
         Self::Cast {
             expr: Box::new(expr),
             to: CastType::named(to),
+        }
+    }
+
+    /// NULL of type `kind`, which the query does not write: [`Self::null_as`].
+    pub(in crate::plan) fn null_of(kind: CastKind) -> Self {
+        Self::null_as(CastType { kind, name: "" })
+    }
+
+    /// NULL of type `to`: not cast, of one WCOL has no column of.
+    pub(super) fn null_as(to: CastType<'a>) -> Self {
+        match to.kind {
+            CastKind::Interval | CastKind::Other => Self::Null,
+            _ => Self::Cast {
+                expr: Box::new(Self::Null),
+                to,
+            },
+        }
+    }
+
+    /// The type the query itself casts NULL to, if this is such a cast. dbt's models write one
+    /// for any column, so it gives way: beside a value it is of the value's type, unless its own
+    /// is the wider ([`CastKind::widens`]), and as an argument of the type that is read. A
+    /// subquery's NULL does not, as its values would be refused there.
+    pub(in crate::plan) fn written_null(&self) -> Option<CastKind> {
+        match self {
+            Self::Cast { expr, to } if **expr == Self::Null && !to.name.is_empty() => Some(to.kind),
+            _ => None,
+        }
+    }
+
+    /// Whether it is NULL, as written or cast to a type.
+    pub(super) fn is_null_literal(&self) -> bool {
+        match self {
+            Self::Null => true,
+            Self::Cast { expr, .. } => matches!(**expr, Self::Null),
+            _ => false,
         }
     }
 

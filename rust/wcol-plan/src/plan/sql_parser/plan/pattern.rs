@@ -15,7 +15,7 @@ pub(super) fn like(
     cols: &mut Columns<'_, '_>,
 ) -> Result<Vec<Predicate>, PlanError> {
     let column = text_column(text, cols)?;
-    if matches!(pattern, Expr::Null) {
+    if pattern.is_null_literal() {
         return Ok(no_row(column).into());
     }
     let pattern = cols.constant_text(pattern).ok_or(PlanError::Unsupported(
@@ -32,7 +32,7 @@ pub(super) fn like(
 /// runs one. Nor does it test a column printing its own way, whose stored integer or bytes
 /// are not the text it prints.
 fn text_column(expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
-    let column = cols.text(expr)?;
+    let column = cols.resolve_as(expr, ColumnKind::Text)?;
     if !cols.print(column).is_stored() {
         return Err(PlanError::Unsupported(TYPED));
     }

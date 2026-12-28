@@ -569,7 +569,7 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     assert_eq!(ranges_of(&ascending, 0), [None; 4], "only the first key's");
     // Unit 1 holds a row group of no bounds, so it may hold anything: it goes last.
     let mut units = vec![0, 1, 3];
-    best_units_first(&mut units, &ascending);
+    best_first(&mut units, &mut ascending);
     assert_eq!(units, [3, 0, 1]);
     let mut descending = top_k_scan(vec![SortKey {
         order: KeyOrder::DESCENDING,
@@ -577,7 +577,7 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     }]);
     top_k_ranges(&mut descending, &bounded_objects());
     let mut units = vec![3, 1, 0];
-    best_units_first(&mut units, &descending);
+    best_first(&mut units, &mut descending);
     assert_eq!(units, [0, 3, 1]);
     // NULLs first leave no bound to test them by.
     let mut nulls_first = top_k_scan(vec![SortKey {
@@ -597,6 +597,36 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     top_k_ranges(&mut rows, &bounded_objects());
     assert_eq!(ranges_of(&rows, 1), [None; 4]);
     let mut units = vec![0, 1, 3];
-    best_units_first(&mut units, &rows);
+    best_first(&mut units, &mut rows);
     assert_eq!(units, [0, 1, 3]);
+}
+
+/// A scan that claims nothing, as one of several files, reads its row groups themselves in that
+/// order.
+#[test]
+fn a_top_k_scan_without_claims_reads_its_best_row_groups_first() {
+    let read = |key: SortKey, keep_all: bool| {
+        let mut program = top_k_scan(vec![key]);
+        program.source.claim_units.clear();
+        if let (true, ScanOutput::Rows(rows)) = (keep_all, &mut program.output) {
+            rows.keep = Keep::All;
+        }
+        top_k_ranges(&mut program, &bounded_objects());
+        best_first(&mut [], &mut program);
+        let groups = program.source.input.row_groups().iter();
+        groups.map(|group| group.row_group).collect::<Vec<_>>()
+    };
+    let ordered = |descending, nulls_first| SortKey {
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
+        ..key(1)
+    };
+    // That of no bounds, as one of NULLs alone has, last.
+    assert_eq!(read(ordered(false, false), false), [1, 3, 0, 2]);
+    assert_eq!(read(ordered(true, false), false), [0, 3, 1, 2]);
+    // NULLs first leave no bound, and rows that are all kept have none.
+    assert_eq!(read(ordered(false, true), false), [0, 1, 2, 3]);
+    assert_eq!(read(ordered(false, false), true), [0, 1, 2, 3]);
 }

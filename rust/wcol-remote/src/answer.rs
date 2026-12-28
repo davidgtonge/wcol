@@ -277,9 +277,14 @@ pub(crate) fn refused_size(response: &Response) -> Option<u64> {
 }
 
 /// What the first `name` element of the XML `body` holds, if that is a [`word`].
-fn element(body: &str, name: &str) -> Option<String> {
-    let (_, rest) = body.split_once(&format!("<{name}>"))?;
-    word(rest.split_once('<')?.0)
+pub(crate) fn element(body: &str, name: &str) -> Option<String> {
+    word(between(body, name)?)
+}
+
+/// The text of the first element `name` of `xml`, as it is written there.
+pub(crate) fn between<'t>(xml: &'t str, name: &str) -> Option<&'t str> {
+    let (_, rest) = xml.split_once(&format!("<{name}>"))?;
+    Some(rest.split_once(&format!("</{name}>"))?.0)
 }
 
 /// `text`, if a message may hold it: S3's words for errors and regions are letters, digits and

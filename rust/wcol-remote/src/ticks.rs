@@ -4,9 +4,11 @@
 //! ureq itself has one time for every read of a request, which the wait for the answer's head
 //! needs to be long.
 //!
-//! Every wait of theirs, for an answer's head too, also ends soon after its request is no longer
-//! wanted. ureq tells a connection nothing of the request that it waits for, and all of one request is
-//! one thread's: so for as long as [`wanted`] does its work, the thread says until when.
+//! Every wait of theirs for an answer also ends soon after its request is no longer wanted, and
+//! nothing more of a request is sent then. A write that has begun ends in its own time, as nobody can
+//! tell how much of it went if it is given up. ureq tells a connection nothing of the request that it
+//! waits for, and all of one request is one thread's: so for as long as [`wanted`] does its work, the
+//! thread says until when.
 
 use std::cell::RefCell;
 use std::io;
@@ -31,6 +33,16 @@ pub fn wanted<T>(until: &Until, work: impl FnOnce() -> T) -> T {
     }
     let _before = Before(UNTIL.replace(until.clone()));
     work()
+}
+
+/// How long the work that this thread does is wanted.
+pub fn until() -> Until {
+    UNTIL.with_borrow(Until::clone)
+}
+
+/// Why a wait ended that was no longer wanted.
+pub fn unwanted() -> Error {
+    Error::Io(io::Error::other("it is no longer wanted"))
 }
 
 /// Ends a wait for more of a body after so long. All other waits need a time of their own.
@@ -67,6 +79,9 @@ impl<T: Transport> Transport for Ticking<T> {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
+        if until().is_over() {
+            return Err(unwanted());
+        }
         self.transport.transmit_output(amount, timeout)
     }
 
@@ -75,7 +90,7 @@ impl<T: Transport> Transport for Ticking<T> {
         if timeout.after.is_not_happening() {
             timeout.per_read = Some(self.tick.into());
         }
-        let until = UNTIL.with_borrow(Until::clone);
+        let until = until();
         if matches!(until, Until::Never) {
             return self.transport.await_input(timeout);
         }
@@ -84,7 +99,7 @@ impl<T: Transport> Transport for Ticking<T> {
         let (began, most) = (Instant::now(), *whole.after);
         loop {
             if until.is_over() {
-                return Err(Error::Io(io::Error::other("it is no longer wanted")));
+                return Err(unwanted());
             }
             let left = most.saturating_sub(began.elapsed());
             let short = NextTimeout {

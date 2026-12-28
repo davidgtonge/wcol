@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use server::Reply;
@@ -239,6 +240,55 @@ fn a_file_is_another_when_one_of_its_stamps_changes() {
         assert!(why.contains("it changed while a query read it"), "{why}");
         assert!(!why.contains(&at) && !why.contains("t.parquet"), "{why}");
     }
+}
+
+/// What was asked for ahead of its scans is for rows that nobody wants. One worker has four scans, of
+/// twenty files each, which read a few of theirs ahead themselves. The last five of each are silent,
+/// and the first answers once one of those was asked for.
+#[test]
+fn a_query_that_has_its_rows_waits_for_no_others() {
+    const SILENT: Duration = Duration::from_secs(20);
+    let bytes = std::fs::read(warehouse::fixtures().join(FILES[0])).unwrap();
+    let (runs, asked) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let at = {
+        let (runs, asked) = (Arc::clone(&runs), Arc::clone(&asked));
+        server::serve("127.0.0.1:0", move |request| {
+            let file = request.path.trim_matches(|c: char| !c.is_ascii_digit());
+            let place = file.parse::<u32>().unwrap() % 20;
+            if runs.load(Ordering::Relaxed) && place >= 15 {
+                asked.store(true, Ordering::Relaxed);
+                std::thread::sleep(SILENT);
+            }
+            while runs.load(Ordering::Relaxed) && place == 0 && !asked.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            Reply::bytes(request, &bytes, "\"v1\"")
+        })
+    };
+    let at = at.unwrap();
+    let urls = (0..80).map(|file| format!("http://{at}/{file}.parquet"));
+    let table = Table::Files(query::Table {
+        name: "t".into(),
+        files: urls.map(Into::into).collect(),
+        types: Vec::new(),
+        uncut: false,
+    });
+    let engine = warehouse::remote(None);
+    let version = engine.read(&table, None, &Until::Never).unwrap();
+    runs.store(true, Ordering::Relaxed);
+    let began = Instant::now();
+    let sql = "SELECT id FROM t WHERE id % 2 < 2 LIMIT 1";
+    let limits = Limits {
+        workers: 1,
+        ..LIMITS
+    };
+    let versions = [version];
+    let planned = (engine.plan(&versions, sql.into(), limits, &Until::Never)).unwrap();
+    planned.run(limits.workers).unwrap().unwrap();
+    assert!(began.elapsed() < SILENT / 2, "{:?}", began.elapsed());
 }
 
 /// Without what reads files elsewhere, none is asked for.

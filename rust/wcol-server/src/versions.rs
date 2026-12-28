@@ -24,7 +24,8 @@ use crate::tables::{Table, Version};
 
 /// Tables asked after at once.
 pub(crate) const AT_ONCE: usize = CONNECTIONS;
-/// The most tables learned.
+/// The most names learned. One more takes the place of the one wanted longest ago that was never read,
+/// as a WITH's are not, nor those of tables that do not exist.
 const LEARNED: usize = 1000;
 /// How long a table is asked after that no query names.
 const WANTED: Duration = Duration::from_secs(60 * 60);
@@ -218,18 +219,25 @@ impl Versions {
             let known = |known: &&Arc<Known>| known.table.name().eq_ignore_ascii_case(name);
             if let Some(known) = tables.iter().find(known) {
                 known.lock().wanted = Instant::now();
-            } else if tables.len() < LEARNED {
-                // As Glue has all names.
-                let name = name.to_ascii_lowercase();
-                tables.push(Known::new(Table::Iceberg {
-                    of: IcebergName {
-                        catalog: String::new(),
-                        namespace: vec![database.to_owned()],
-                        table: name.clone(),
-                    },
-                    name,
-                }));
+                continue;
             }
+            if tables.len() == LEARNED {
+                let unread = (tables.iter().enumerate())
+                    .filter(|(_, known)| !known.is_read())
+                    .min_by_key(|(_, known)| known.lock().wanted);
+                let Some((unread, _)) = unread else { continue };
+                tables.remove(unread);
+            }
+            // As Glue has all names.
+            let name = name.to_ascii_lowercase();
+            tables.push(Known::new(Table::Iceberg {
+                of: IcebergName {
+                    catalog: String::new(),
+                    namespace: vec![database.to_owned()],
+                    table: name.clone(),
+                },
+                name,
+            }));
         }
     }
 
@@ -403,7 +411,7 @@ mod tests {
     use wcol_lake::Snapshot;
     use wcol_plan::plan::job::IcebergName;
 
-    use super::{Found, Known, Named, Next, Table, Version, Versions, AT_ONCE};
+    use super::{Found, Known, Named, Next, Table, Version, Versions, AT_ONCE, LEARNED};
 
     const EVERY: Duration = Duration::from_secs(5);
 
@@ -463,6 +471,32 @@ mod tests {
         assert_eq!(names, ["b", "a", "stalled"]);
         assert!(wait <= Duration::from_secs(2), "{wait:?}");
         assert_eq!(asked(&versions(&[])), (Vec::new(), EVERY));
+    }
+
+    /// As a WITH's names are, and those of tables that do not exist.
+    #[test]
+    fn names_of_no_table_leave_room_for_those_that_are_named_after_them() {
+        let versions = versions(&[("read", 0, None)]);
+        let named = |name: &str| {
+            let sql = format!("SELECT * FROM {name}");
+            versions.named_in(&sql).err().unwrap().to_string()
+        };
+        for n in 0..LEARNED {
+            named(&format!("made_up_{n}"));
+        }
+        let why = named("new");
+        assert!(
+            why.contains("table new: its current version is not known"),
+            "{why}"
+        );
+        let names: Vec<_> = (versions.known().iter())
+            .map(|known| known.table.name().to_owned())
+            .collect();
+        assert_eq!(names.len(), LEARNED);
+        assert!(names.iter().any(|name| name == "read"));
+        assert!(!names
+            .iter()
+            .any(|name| name == "made_up_0" || name == "made_up_1"));
     }
 
     #[test]

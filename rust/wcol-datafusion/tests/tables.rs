@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow_array::types::Int64Type;
-use arrow_array::{cast::AsArray, ArrayRef, Int32Array, RecordBatch, StringViewArray};
+use arrow_array::{cast::AsArray, ArrayRef, Int32Array, RecordBatch, StringArray, StringViewArray};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
 use datafusion_catalog::TableProvider;

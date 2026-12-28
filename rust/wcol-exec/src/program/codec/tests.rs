@@ -82,3 +82,110 @@ fn a_flag_of_another_byte_is_refused() {
     encode_frame(Frame::Rows { start, end }, &mut frame);
     refuses("frame bound's flag", frame, 1, decode_frame);
 }
+
+/// A window of `function` in hex: column 9, partitioned by column 2, ordered by column 1
+/// descending; `limit` its last bytes.
+fn window_wire(function: &str, limit: &str) -> Vec<u8> {
+    let wire = format!("09000000{function}01000000020000000100000001010000000100{limit}");
+    (0..wire.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&wire[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+const NO_LIMIT: &str = "000000000000000000";
+const THREE: &str = "010300000000000000";
+
+/// The bytes of a window of each function: another build may read them.
+#[test]
+fn a_window_s_bytes_are_these() {
+    use WindowAggregate::{Avg, Count, CountStar, Sum};
+    let rank = |rank, at_most| WindowFunction::Rank { rank, at_most };
+    let over = |frame| move |of| WindowFunction::Aggregate { of, frame };
+    let peers = over(Frame::Peers);
+    let two_back = over(Frame::Rows {
+        start: Some(-2),
+        end: None,
+    });
+    let shift = |by, default| WindowFunction::Shift {
+        column: 6,
+        by,
+        default,
+    };
+    let ntile = WindowFunction::Ntile {
+        buckets: NonZeroU64::new(4).unwrap(),
+    };
+    let least = WindowFunction::Pick {
+        column: 6,
+        row: Pick::Least,
+        frame: Frame::Peers,
+    };
+    let limited = [
+        (rank(Rank::RowNumber, Some(3)), "01", THREE),
+        (
+            rank(Rank::DenseRank, Some(u64::MAX)),
+            "03",
+            "01ffffffffffffffff",
+        ),
+    ];
+    let unlimited = [
+        (rank(Rank::Rank, None), "02"),
+        (WindowFunction::PercentRank, "07"),
+        (WindowFunction::CumeDist, "08"),
+        (ntile, "090400000000000000"),
+        (peers(CountStar), "0401000000000002"),
+        (peers(Count(6)), "0402010600000002"),
+        (
+            two_back(Sum(6)),
+            "0403010600000004\
+             01feffffffffffffff000000000000000000",
+        ),
+        (
+            two_back(Avg(6)),
+            "0404010600000004\
+             01feffffffffffffff000000000000000000",
+        ),
+        (shift(-1, Some(7)), "0506000000ffffffffffffffff0107000000"),
+        (shift(1, None), "050600000001000000000000000000000000"),
+        (least, "06060000000302"),
+    ]
+    .map(|(function, wire)| (function, wire, NO_LIMIT));
+    for (function, wire, limit) in limited.into_iter().chain(unlimited) {
+        let window = Window {
+            column: 9,
+            function,
+            partition: vec![2],
+            order: vec![SortKey {
+                target: SortTarget::Column(1),
+                order: KeyOrder::DESCENDING,
+            }],
+        };
+        let wire = window_wire(wire, limit);
+        let mut encoded = Vec::new();
+        encode_window(&window, &mut encoded);
+        assert_eq!(encoded, wire, "{function:?}");
+        assert_eq!(decode_window(&mut Cursor::new(&wire)), Ok(window));
+    }
+}
+
+/// Bytes that say what no window does are refused as they are read: a limit on another window
+/// than a rank, whose rows it would drop by their counts, and an aggregate no window has.
+#[test]
+fn what_no_window_does_is_refused() {
+    let limited = Malformed::Invalid("a limit on a window that is not a rank");
+    let aggregate = Malformed::Invalid("an aggregate no window has");
+    for (wire, limit, why) in [
+        // COUNT(*), COUNT, SUM and NTILE.
+        ("0401000000000002", THREE, limited),
+        ("0402010600000002", THREE, limited),
+        ("0403010600000002", THREE, limited),
+        ("090400000000000000", THREE, limited),
+        // COUNT(*) of a column, SUM of none, and MIN.
+        ("0401010600000002", NO_LIMIT, aggregate),
+        ("0403000000000002", NO_LIMIT, aggregate),
+        ("0405010600000002", NO_LIMIT, aggregate),
+    ] {
+        let wire = window_wire(wire, limit);
+        assert_eq!(decode_window(&mut Cursor::new(&wire)), Err(why));
+    }
+}

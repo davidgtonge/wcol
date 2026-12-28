@@ -251,7 +251,7 @@ impl Tail {
         else {
             return Ok(());
         };
-        let Some(window) = windows.iter().find(|window| window.at_most.is_some()) else {
+        let Some(window) = windows.iter().find(|window| window.at_most().is_some()) else {
             return Ok(());
         };
         // The last cut's rows are the first batch.

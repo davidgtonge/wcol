@@ -9,7 +9,7 @@ use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_data::error::ErrorClass;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::Print;
-use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
+use wcol_exec::program::types::{AggExpr, AggKind, Rank, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
@@ -448,10 +448,12 @@ fn rows_go_where_the_plan_sends_them() {
 fn a_window_is_sent_the_columns_it_reads() {
     let window = |partition: Vec<u32>, order: Vec<SortKey>| Window {
         column: 9,
-        function: WindowFunction::RowNumber,
+        function: WindowFunction::Rank {
+            rank: Rank::RowNumber,
+            at_most: None,
+        },
         partition,
         order,
-        at_most: None,
     };
     let sent = |windows, project| {
         let shape = Shape::Rows {

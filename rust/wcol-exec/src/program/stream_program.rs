@@ -1,6 +1,6 @@
 //! Task programs: opcodes, header, catalog encoding.
 
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType, TimeUnit};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 
 use super::cursor::Cursor;
 use super::error::{unknown, Malformed, ProgramKind, WireError};
@@ -101,11 +101,6 @@ pub fn decode_logical(cur: &mut Cursor<'_>) -> Result<Logical, Malformed> {
 pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
     out.extend_from_slice(&(catalog.len() as u32).to_le_bytes());
     for column in catalog {
-        let kind = match column.kind {
-            ColumnKind::Number => 0u8,
-            ColumnKind::Text => 1u8,
-        };
-        out.push(kind);
         out.extend_from_slice(&column.physical.code().to_le_bytes());
         out.extend_from_slice(&column.type_length.to_le_bytes());
         out.push(column.max_def);
@@ -120,7 +115,6 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
 
 pub fn decode_catalog(cur: &mut Cursor<'_>) -> Result<Vec<CatalogColumn>, Malformed> {
     cur.list(|cur| {
-        let kind = cur.tag(&[ColumnKind::Number, ColumnKind::Text], "column kind")?;
         let physical = PhysicalType::from_code(cur.i32()?)
             .ok_or(Malformed::Invalid("column physical type is invalid"))?;
         let type_length = cur.i32()?;
@@ -133,7 +127,6 @@ pub fn decode_catalog(cur: &mut Cursor<'_>) -> Result<Vec<CatalogColumn>, Malfor
             .to_string();
         Ok(CatalogColumn {
             name,
-            kind,
             physical,
             type_length,
             logical,
@@ -161,13 +154,15 @@ fn read_header(cur: &mut Cursor<'_>) -> Result<u8, Malformed> {
     cur.u8()
 }
 
-/// The header of a single-operator program, as `plan_operator` reads it; the operator's body
-/// follows.
-pub fn plan_header(op: u8) -> Vec<u8> {
+/// The header of a single-operator program, as `plan_operator` reads it, and the version of the
+/// operator's body, which follows. Each program's version is bumped with every change of its
+/// layout, the catalog's and any other part's too: a host refuses one written otherwise.
+pub fn plan_header(op: u8, version: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     out.push(PROGRAM_TAG);
     out.extend_from_slice(&1u32.to_le_bytes());
     out.push(op);
+    out.push(version);
     out
 }
 
@@ -179,7 +174,6 @@ mod tests {
     fn the_catalog_carries_every_logical_type() {
         let column = |logical| CatalogColumn {
             name: "a.b".into(),
-            kind: ColumnKind::Number,
             physical: PhysicalType::Int32,
             type_length: 0,
             logical,
@@ -238,7 +232,6 @@ mod tests {
     fn the_catalog_carries_a_name_past_64_kib() {
         let column = |name: String| CatalogColumn {
             name,
-            kind: ColumnKind::Text,
             physical: PhysicalType::ByteArray,
             type_length: 0,
             logical: Logical::String,

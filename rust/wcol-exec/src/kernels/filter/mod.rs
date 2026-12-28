@@ -216,7 +216,7 @@ fn reject_unsupported_predicates(
 ) -> WcolResult<()> {
     for predicate in predicates {
         if let Predicate::Like { column, .. } | Predicate::Regex { column, .. } = predicate {
-            if catalog.get(*column as usize).map(|c| c.kind) != Some(ColumnKind::Text) {
+            if catalog.get(*column as usize).map(CatalogColumn::kind) != Some(ColumnKind::Text) {
                 return Err("LIKE and regular expressions need a text column".into());
             }
         }

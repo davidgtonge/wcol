@@ -491,11 +491,12 @@ pub enum Expr<'a> {
         negated: bool,
     },
 
-    /// `left IS NOT DISTINCT FROM right`: equal, or both NULL. Only a JOIN's key, of a
-    /// column of each side, is planned.
-    NotDistinct {
+    /// `left IS DISTINCT FROM right`: unlike, a NULL like another alone, or `IS NOT DISTINCT FROM`
+    /// when negated. It is never NULL.
+    Distinct {
         left: Box<Expr<'a>>,
         right: Box<Expr<'a>>,
+        negated: bool,
     },
 
     /// `left [NOT] BETWEEN low AND high`, which lowering makes comparisons where it is a
@@ -638,6 +639,14 @@ impl<'a> Expr<'a> {
     /// TRUE or FALSE: its number cast, which `fold` reads.
     pub(super) fn truth(truth: bool) -> Self {
         Self::cast(Self::Int(truth.into()), "BOOLEAN")
+    }
+
+    pub(super) fn distinct(left: Self, right: Self, negated: bool) -> Self {
+        Self::Distinct {
+            left: Box::new(left),
+            right: Box::new(right),
+            negated,
+        }
     }
 
     pub(super) fn is_null(expr: Self) -> Self {

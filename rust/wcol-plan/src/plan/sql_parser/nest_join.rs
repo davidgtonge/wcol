@@ -100,7 +100,7 @@ pub(super) fn check_equated<'a>(query: &Written<'a>) -> Result<(), PlanError> {
         let equality = |expr: &Expr<'a>| {
             let equates = matches!(
                 expr,
-                Expr::NotDistinct { .. }
+                Expr::Distinct { .. }
                     | Expr::In { .. }
                     | Expr::Compare {
                         op: CmpOp::Eq | CmpOp::NotEq,

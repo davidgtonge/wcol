@@ -778,17 +778,32 @@ fn a_named_window_is_the_one_written() {
     }
 }
 
-/// `IS NOT DISTINCT FROM` parses as its own comparison; `IS DISTINCT FROM` does not parse.
+/// `IS [NOT] DISTINCT FROM` parses as its own comparison, and `IS TRUE` as one of it.
 #[test]
-fn is_not_distinct_from_parses() {
-    let query = parse_query("SELECT x FROM t WHERE a IS NOT DISTINCT FROM b + 1").unwrap();
+fn is_distinct_from_parses() {
+    let where_ = |sql: &str| {
+        let query = format!("SELECT x FROM t WHERE {sql}");
+        format!("{:?}", parse_query(&query).unwrap().where_.unwrap())
+    };
+    let distinct = "a IS DISTINCT FROM b + 1";
+    let query = format!("SELECT x FROM t WHERE {distinct}");
+    let query = parse_query(&query).unwrap();
     assert!(
-        matches!(query.where_, Some(Expr::NotDistinct { ref right, .. })
+        matches!(query.where_, Some(Expr::Distinct { ref right, negated: false, .. })
             if matches!(**right, Expr::Binary { .. })),
         "{:?}",
         query.where_
     );
-    assert!(parse_query("SELECT x FROM t WHERE a IS DISTINCT FROM b").is_err());
+    for (sql, same) in [
+        ("a IS TRUE", "CAST(a AS BOOLEAN) IS NOT DISTINCT FROM TRUE"),
+        (
+            "a IS NOT FALSE",
+            "CAST(a AS BOOLEAN) IS DISTINCT FROM FALSE",
+        ),
+    ] {
+        assert_eq!(where_(sql), where_(same), "{sql}");
+    }
+    assert!(parse_query("SELECT x FROM t WHERE a IS DISTINCT b").is_err());
 }
 
 #[test]

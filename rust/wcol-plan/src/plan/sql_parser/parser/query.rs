@@ -35,7 +35,7 @@ impl<'a> Parser<'a> {
                 false => self.parse_order_list()?,
             };
         }
-        self.first_of(&mut query, keys)?;
+        self.keep_first_of(&mut query, keys)?;
         // `LIMIT n OFFSET m` or `OFFSET m LIMIT n`, each at most once, or in the standard's words
         // `OFFSET m ROWS FETCH FIRST n ROWS ONLY`.
         loop {
@@ -155,11 +155,11 @@ impl<'a> Parser<'a> {
         self.expect(TokKind::KwSelect)?;
         self.windows = self.windows_ahead()?;
         let mut distinct = self.eat_distinct()?;
-        let first_of = match distinct {
+        let keys = match distinct {
             true => self.parse_distinct_on()?,
             false => Vec::new(),
         };
-        distinct &= first_of.is_empty();
+        distinct &= keys.is_empty();
         let select = self.parse_select_list()?;
         let (source, alias) = match self.eat(TokKind::KwFrom)? {
             true => self.parse_from()?,
@@ -202,7 +202,7 @@ impl<'a> Parser<'a> {
             distinct &= !all.grouped;
             group_by = all.keys;
         }
-        self.first_of = first_of;
+        self.first_of = keys;
         Ok(Query {
             distinct,
             select,

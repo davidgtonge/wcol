@@ -50,7 +50,7 @@ use super::io::{run_io, Completion, Io};
 use super::measure::{Ended, Waited};
 use super::memory::Memory;
 use super::pick::{earliest_tier, SplitMix};
-use super::run::{BadTransition, Idle, Passed, Taken};
+use super::run::{BadTransition, Idle, Passed, Ran, Taken};
 use super::spill::Grown;
 use super::table::Started;
 use super::task::{ended, waiting, Host, Slot, Submitted, Table, Task};
@@ -306,7 +306,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
         if state.over() {
             return;
         }
-        let Some(index) = earliest_tier(state.table.ready(), &shared.tiers) else {
+        let Some(place) = earliest_tier(state.table.ready(), &shared.tiers) else {
             match state.idles() {
                 // The worker that ended the last task has stopped the run.
                 Idle::Done => return,
@@ -324,7 +324,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             }
             continue;
         };
-        let started = shared.transition(&mut state, |state| state.table.start(index));
+        let started = shared.transition(&mut state, |state| state.table.start(place));
         // None there is room for, or none a slot gave, and then the run is over.
         let Some(Started { at, task, room }) = started.flatten() else {
             continue;
@@ -349,8 +349,8 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
 }
 
 /// Run task `at` until it is blocked, again while an event came as it ran, then park it, or
-/// end it if it finished, outside the lock: its memory is freed before it counts as ended. The
-/// scheduling state, locked.
+/// end it if it finished, outside the lock: its memory is freed before it counts as ended. Once
+/// the run is over it is put back as it is. The scheduling state, locked.
 fn run_task<'scope, W: Write + Send>(
     scope: &'scope Scope<'scope, '_>,
     shared: &'scope Shared<W>,
@@ -361,13 +361,14 @@ fn run_task<'scope, W: Write + Send>(
         let ran = caught(task.id, || {
             task.run_until_blocked(at, &mut Worker { scope, shared })
         });
-        let ran = match shared.stop.load(Ordering::Relaxed) {
-            true => Err(NativeError::Cancelled),
-            false => ran,
-        };
         let mut state = shared.lock();
-        let finished = match ran {
-            Ok(finished) => finished,
+        if shared.stop.load(Ordering::Relaxed) {
+            shared.fail(&mut state, NativeError::Cancelled);
+        }
+        let ran = match ran {
+            // Asked here, under the lock: the run may have failed since the pass last asked.
+            Ok(_) if state.over() => Ran::Stopped,
+            Ok(ran) => ran,
             Err(error) => {
                 shared.fail(&mut state, error);
                 let failed = Taken::Open(task);
@@ -375,7 +376,7 @@ fn run_task<'scope, W: Write + Send>(
                 return state;
             }
         };
-        match shared.transition(&mut state, |state| state.table.passed(at, task, finished)) {
+        match shared.transition(&mut state, |state| state.table.passed(at, task, ran)) {
             // Woken while it ran: run it again, with the lock released.
             Some((Passed::Again(again), _)) => task = again,
             Some((Passed::Parked, _)) | None => return state,

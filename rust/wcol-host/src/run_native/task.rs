@@ -15,14 +15,14 @@ use wcol_exec::stream_pool::{
 use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_exec::transport::spill::{GrowPlan, HostAnswer, RunOutcome};
 
-use super::edge::{In, Outs, Port, Stream};
+use super::edge::{In, Outs, Port, Sent};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use super::error::task_error;
 use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
 use super::memory::{Freed, Room};
-use super::run::{Asked, BadTransition, Life};
+use super::run::{Asked, BadTransition, Life, Ran};
 use super::spill::{spill_step, Grown, Spill, SpillOp, SpillStep};
 use super::wiring::{Sizes, TaskPorts};
 use super::{NativeError, Wait};
@@ -104,7 +104,7 @@ pub(super) trait Host {
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion>;
     /// Task `at` has grown: its growth's temporary bytes go back to the pool.
     fn grown(&mut self, at: usize, grown: Grown) -> Result<(), BadTransition>;
-    /// Another task failed, and the run stops.
+    /// The run is over, or its caller wants no answer: the task stops.
     fn cancelled(&self) -> bool;
 }
 
@@ -268,8 +268,8 @@ impl<W: Write> Task<W> {
         Ok((freed, end))
     }
 
-    /// Run while the task makes progress: whether it finished, every output taken and every
-    /// stream's end sent ([`Self::check_done`]).
+    /// Run while the task makes progress and the run goes on. It has finished once every output is
+    /// taken and every stream's end sent ([`Self::check_done`]).
     // On its own: inlined in the executor's loop it shares a frame of 9 KiB with every place a task
     // is moved through, and Q13 takes 0.3% more instructions.
     #[inline(never)]
@@ -277,12 +277,12 @@ impl<W: Write> Task<W> {
         &mut self,
         at: usize,
         host: &mut impl Host,
-    ) -> Result<bool, NativeError> {
+    ) -> Result<Ran, NativeError> {
         // The clock is read as a pass begins and ends, not at each step: Q13 makes about ninety steps
         // a pass on 500k rows of hits, and six reads at each took 2.6% of its instructions.
         let began = Instant::now();
         let mut wakes = Vec::new();
-        let finished = loop {
+        let ran = loop {
             let mut progress = self.apply(host.completions(at))?;
             progress |= self.move_edges(&mut wakes)?;
             let step = || self.spill.step(&mut self.session, STEP_WORK);
@@ -307,14 +307,17 @@ impl<W: Write> Task<W> {
             }
             if status & STEP_FINISHED != 0 {
                 self.check_done()?;
-                break true;
+                break Ran::Finished;
             }
-            if !progress || host.cancelled() {
-                break false;
+            if !progress {
+                break Ran::Blocked;
+            }
+            if host.cancelled() {
+                break Ran::Stopped;
             }
         };
         self.measured.run_time += began.elapsed();
-        Ok(finished)
+        Ok(ran)
     }
 
     /// Apply what has come for the task since its last pass: whether anything had. Most passes find
@@ -500,7 +503,7 @@ impl<W: Write> Task<W> {
     /// ([`Self::end`]).
     fn check_done(&self) -> Result<(), NativeError> {
         let sunk = self.sink.is_none() || self.session.output_done(0) == 1;
-        let sent = self.outs.iter().all(|out| out.stream == Stream::Ended);
+        let sent = self.outs.iter().all(|out| out.sent == Sent::Ended);
         let why = match (self.spill.op, sunk && sent) {
             (SpillOp::None, true) => return Ok(()),
             (SpillOp::None, false) => "finished with output left to send",
@@ -512,7 +515,7 @@ impl<W: Write> Task<W> {
     pub(super) fn wait(&self) -> Wait {
         let filled =
             (0..self.ports.sizes.ports.outputs).any(|port| self.session.output_len(port) > 0);
-        if filled || self.outs.iter().any(|out| out.empty) {
+        if filled || self.outs.iter().any(|out| out.sent == Sent::All) {
             Wait::Output
         } else if self.ins.iter().any(|into| into.state != Port::Closed) {
             Wait::Input

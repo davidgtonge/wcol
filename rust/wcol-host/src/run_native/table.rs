@@ -22,7 +22,9 @@ use wcol_exec::transport::spill::{Grant, GrowPlan};
 use super::claims::Claims;
 use super::io::Completion;
 use super::memory::{Freed, Pool, Room};
-use super::run::{idle, Asked, BadTransition, Enqueue, Idle, Life, Outstanding, Passed, Taken};
+use super::run::{
+    idle, Asked, BadTransition, Enqueue, Idle, Life, Outstanding, Passed, Ran, Taken,
+};
 use super::spill::Grown;
 
 /// The table of tasks not opened yet `U`, open `T` and ended `E`.
@@ -39,6 +41,11 @@ pub(super) struct Table<U, T, E> {
     /// Tasks not ended yet.
     unfinished: usize,
 }
+
+/// A place in the ready queue, as it is now: not a task, which the table's other calls take. To
+/// find a task's place there took up to 0.1% more instructions with 128 reducers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReadyPlace(pub usize);
 
 /// A task taken to run.
 pub(super) struct Started<U, T> {
@@ -118,10 +125,10 @@ impl<U, T, E> Table<U, T, E> {
         }
     }
 
-    /// Take the ready queue's task at `index` to run: `None` for a scan that waits its turn,
+    /// Take the task at `place` off the ready queue to run: `None` for a scan that waits its turn,
     /// which is queued again once a task ends ([`Pool::open`]).
-    pub fn start(&mut self, index: usize) -> Result<Option<Started<U, T>>, BadTransition> {
-        let at = self.ready.swap_remove(index);
+    pub fn start(&mut self, place: ReadyPlace) -> Result<Option<Started<U, T>>, BadTransition> {
+        let at = self.ready.swap_remove(place.0);
         let Some(room) = self.pool.open(at) else {
             self.slots[at].turned_away()?;
             return Ok(None);
@@ -130,15 +137,15 @@ impl<U, T, E> Table<U, T, E> {
         Ok(Some(Started { at, task, room }))
     }
 
-    /// A pass of `task`, task `at`, is over, `finished` or blocked: what became of it, and, of a
-    /// finished one, the completions that waited for it, for the caller to drop.
+    /// A pass of `task`, task `at`, is over: what became of it, and, of a finished one, the
+    /// completions that waited for it, for the caller to drop.
     pub fn passed(
         &mut self,
         at: usize,
         task: T,
-        finished: bool,
+        ran: Ran,
     ) -> Result<(Passed<T>, VecDeque<Completion>), BadTransition> {
-        let passed = self.slots[at].passed(task, finished)?;
+        let passed = self.slots[at].passed(task, ran)?;
         let late = match passed {
             Passed::End(_) => self.completions(at),
             Passed::Again(_) | Passed::Parked => VecDeque::new(),

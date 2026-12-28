@@ -280,8 +280,10 @@ or I/O is out; with neither, refuse the growths that wait, as no memory comes ba
 and with none of those, stalled, unless a crossing end is held that may still wake a task.
 
 There is no `Failed` state: a failed task ends the whole run. The threaded executor records the
-first error (`State::failed`), sets `Shared::over` so a running task stops at its next
-pass, and joins every thread, with the I/O in flight, before it returns. A
+first error (`State::failed`), sets `Signals::over` so that a running task stops after the
+step it is in, and joins every thread, with the I/O in flight, before it returns. A stopped task
+goes back in its slot whatever came for it as it ran, as its worker asks again, under the lock,
+whether the run is over (`a_task_woken_as_it_ran_makes_no_pass_once_the_run_is_over`). A
 task that fails, opening or running, goes back in its slot with its edge ends until then
 (`failed`), so the first error is its own: a neighbour cannot fail first at an end gone
 (`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours`).

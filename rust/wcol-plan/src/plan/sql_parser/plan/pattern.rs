@@ -16,7 +16,7 @@ pub(super) fn like(
     cols: &mut Columns<'_, '_>,
 ) -> Result<Vec<Predicate>, PlanError> {
     let column = text_column(text, cols)?;
-    if matches!(pattern, Expr::Null) {
+    if pattern.is_null_literal() {
         return Ok(no_row(column).into());
     }
     let pattern = cols.constant_text(pattern).ok_or(PlanError::Unsupported(

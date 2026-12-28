@@ -64,7 +64,8 @@ impl<'q, 'a> Columns<'q, 'a> {
             Expr::Resolved { column, .. } => Ok(*column),
             Expr::Str(text) => self.add(ColumnExpr::Constant(Value::Text(text.to_string()))),
             // An integer, which is cast to any number it is beside, or a text by [`Self::text`].
-            Expr::Null => self.add(ColumnExpr::null(Type::Int)),
+            Expr::Null => self.null(CastKind::Int64),
+            Expr::Cast { to, .. } if expr.is_null_literal() => self.null(to.kind),
             Expr::Binary { .. } if interval::beside(expr) => match interval::moved(expr) {
                 Some((time, by)) => self.later(time, by),
                 None => Err(interval::refusal(expr)),
@@ -103,11 +104,22 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
     }
 
+    /// The column that is NULL on every row, of type `of`.
+    pub(super) fn null(&mut self, of: CastKind) -> Result<u32, PlanError> {
+        let held = match of {
+            CastKind::Double => Type::Float,
+            CastKind::Text => Type::Text,
+            _ => Type::Int,
+        };
+        let print = Some(null_print(of)).filter(|print| *print != Print::Plain);
+        self.add_printed(ColumnExpr::null(held), print)
+    }
+
     /// `expr` resolved, for an operand read more than once: each reading of a nested one would
     /// resolve all it holds again. A constant stays as written, as what it is beside settles it,
     /// and so does a `||`, its parts resolved: one that it is a part of runs them together.
     pub(super) fn once<'e>(&mut self, expr: &Expr<'e>) -> Result<Expr<'e>, PlanError> {
-        let written = matches!(expr, Expr::Null | Expr::Number(_));
+        let written = matches!(expr, Expr::Number(_)) || expr.is_null_literal();
         if written || is_constant(expr) || exact_number(expr).is_some() {
             return Ok(expr.clone());
         }
@@ -122,7 +134,10 @@ impl<'q, 'a> Columns<'q, 'a> {
                 to: *to,
             },
             _ => match self.resolve(expr)? {
-                column if self.is_null(column) => Expr::Null,
+                column if self.is_null(column) => {
+                    let held = self.expr(column).map_or(Type::Int, ColumnExpr::ty);
+                    Expr::null_of(null_type(self.print(column), held))
+                }
                 column => Expr::Resolved {
                     column,
                     kind: self.number_kind(expr),
@@ -274,12 +289,11 @@ impl<'q, 'a> Columns<'q, 'a> {
         self.of_kind(id, kind)
     }
 
-    /// [`Self::resolve`] of an expression that is to be text, as NULL then is.
+    /// [`Self::resolve`] of an expression that is to be text, as a NULL not cast then is.
     pub(super) fn text(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        let id = self.resolve(expr)?;
-        match self.is_null(id) {
-            true => self.add(ColumnExpr::null(Type::Text)),
-            false => Ok(id),
+        match expr {
+            Expr::Null => self.null(CastKind::Text),
+            _ => self.resolve(expr),
         }
     }
 
@@ -377,6 +391,39 @@ impl<'q, 'a> Columns<'q, 'a> {
     /// What column `id` holds, a table's or a computed one.
     pub(super) fn kind(&self, id: u32) -> Option<ColumnKind> {
         column_kind(id, self.table).or_else(|| self.expr(id).map(ColumnExpr::kind))
+    }
+}
+
+/// How a column of NULLs of type `of` prints.
+pub fn null_print(of: CastKind) -> Print {
+    match of {
+        CastKind::Date => Print::Date,
+        CastKind::Timestamp { utc } => Print::Timestamp {
+            unit: TimeUnit::Micros,
+            utc,
+        },
+        CastKind::Decimal { scale, .. } => Print::Decimal { scale },
+        CastKind::Int32
+        | CastKind::Int64
+        | CastKind::Double
+        | CastKind::Text
+        | CastKind::Boolean
+        | CastKind::Interval
+        | CastKind::Other => Print::Plain,
+    }
+}
+
+/// The type of a NULL among values held as `held` that print as `print`, which
+/// [`Columns::null`] makes a column of. A DECIMAL has the most digits; WCOL computes no TIME or UUID.
+pub fn null_type(print: Print, held: Type) -> CastKind {
+    match (print, held) {
+        (Print::Plain, Type::Int) => CastKind::Int64,
+        (Print::Plain, Type::Float) => CastKind::Double,
+        (Print::Plain, Type::Text) => CastKind::Text,
+        (Print::Date, _) => CastKind::Date,
+        (Print::Timestamp { utc, .. }, _) => CastKind::Timestamp { utc },
+        (Print::Decimal { scale }, _) => CastKind::Decimal { digits: 38, scale },
+        (Print::Time { .. } | Print::Uuid, _) => CastKind::Other,
     }
 }
 

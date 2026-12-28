@@ -1,7 +1,7 @@
 //! The day a time is in, DuckDB's cast to a DATE, and the names of a date's fields.
 
 use super::{fold, interval, Columns, Interval, PlanError, TYPED};
-use crate::plan::sql_parser::Expr;
+use crate::plan::sql_parser::{CastKind, Expr};
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::kernels::compute::Format;
 use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type, Value};
@@ -43,7 +43,7 @@ impl Columns<'_, '_> {
         let column = self.resolve(time)?;
         match self.print(column) {
             Print::Date => Ok(column),
-            _ if self.is_null(column) => Ok(column),
+            _ if self.is_null(column) => self.null(CastKind::Date),
             Print::Timestamp { unit, utc: false } => self.add(ColumnExpr::Day { column, unit }),
             _ => Err(PlanError::Unsupported(
                 "a cast to DATE but of 'YYYY-MM-DD', a DATE or a TIMESTAMP without a time zone",
@@ -149,7 +149,7 @@ impl Columns<'_, '_> {
         let (ticks, utc) = match self.print(column) {
             Print::Date => (Ticks::Days, false),
             Print::Timestamp { unit, utc } => (Ticks::Of(unit), utc),
-            _ if self.is_null(column) => return Ok(column),
+            _ if self.is_null(column) => return self.null(CastKind::Timestamp { utc: false }),
             _ => return Err(interval::ALONE),
         };
         if utc && calendar {

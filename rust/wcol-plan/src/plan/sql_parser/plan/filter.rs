@@ -78,8 +78,8 @@ pub(super) fn collect_filter(
             // no row and NOT IN of none for every row, NULL's too; with a NULL among them, IN
             // holds only where a value matches, and NOT IN for no row.
             // Nor is NULL itself in any, or not in it.
-            let of_null = matches!(**left, Expr::Null) && !values.is_empty();
-            let null = of_null || values.iter().any(|value| matches!(value, Expr::Null));
+            let of_null = left.is_null_literal() && !values.is_empty();
+            let null = of_null || values.iter().any(Expr::is_null_literal);
             match (values.is_empty(), null, *negated || of_null) {
                 (true, _, false) | (_, true, true) => {
                     out.extend(no_row(column));
@@ -94,7 +94,7 @@ pub(super) fn collect_filter(
             }
             // A value the column cannot hold matches no row.
             let values = (values.iter())
-                .filter(|value| !matches!(value, Expr::Null))
+                .filter(|value| !value.is_null_literal())
                 .map(|value| match column_literal(value, column, cols)? {
                     ColumnLiteral::Plain(value) => Ok(Some(value)),
                     ColumnLiteral::Scaled(value) => Ok(value.value().map(Literal::Int)),

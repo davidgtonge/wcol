@@ -4,7 +4,7 @@
 
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::refusal::{bad_input, refused};
-use crate::plan::sql_parser::{Expr, Query};
+use crate::plan::sql_parser::{CastKind, Expr, Query};
 use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
@@ -64,6 +64,43 @@ fn union_column(
     Ok((column, *print))
 }
 
+/// Casts each untyped NULL that `operands` select to the type of its column in the first of them
+/// that selects a value there, of `types`; whether there is one. As for
+/// [`cast_floats`], a query of a `*` is left as it is.
+pub(crate) fn type_nulls<From>(
+    operands: &mut [&mut Query<'_, From>],
+    types: &[Vec<CastKind>],
+) -> bool {
+    let nulls = |query: &Query<'_, From>, at: usize| {
+        let star = query.select.iter().any(|item| item.expr.is_star());
+        !star && (query.select.get(at)).is_some_and(|item| item.expr == Expr::Null)
+    };
+    let columns = types.first().map_or(0, Vec::len);
+    let given: Vec<Option<CastKind>> = (0..columns)
+        .map(|at| {
+            let typed = |(query, _): &(&&mut Query<'_, From>, _)| !nulls(query, at);
+            let (_, types) = operands.iter().zip(types).find(typed)?;
+            types.get(at).copied()
+        })
+        .collect();
+    let mut found = false;
+    for query in operands {
+        for (at, ty) in given.iter().enumerate() {
+            let Some(kind) = ty.filter(|_| nulls(query, at)) else {
+                continue;
+            };
+            let typed = Expr::null_of(kind);
+            // Beside keys it is one of them.
+            if query.group_by.contains(&query.select[at].expr) {
+                query.group_by.push(typed.clone());
+            }
+            query.select[at].expr = typed;
+            found = true;
+        }
+    }
+    found
+}
+
 /// Casts each integer `query` selects, whose plan would write `own`, that `table` holds as a
 /// float.
 pub(crate) fn cast_floats(
@@ -119,6 +156,7 @@ pub(crate) fn written_columns(exec: &mut ExecutionPlan) -> Vec<&mut Vec<ExportCo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::sql_parser::{parse_query, Written};
     use wcol_data::catalog::TimeUnit;
     use wcol_data::error::ErrorClass;
 
@@ -164,6 +202,32 @@ mod tests {
         ];
         let table = union_columns(&[first.to_vec(), second.to_vec()]).unwrap();
         assert_eq!(table, expected);
+    }
+
+    /// A NULL without a type is of its column's in the first query that gives it one, and a key
+    /// beside others.
+    #[test]
+    fn a_null_takes_the_type_the_other_queries_give() {
+        let mut queries = [
+            parse_query("SELECT NULL, NULL, a, NULL FROM t GROUP BY a, NULL").unwrap(),
+            parse_query("SELECT 'x', NULL, NULL, CAST(NULL AS DATE) FROM t").unwrap(),
+        ];
+        use CastKind::{Date, Double, Int64, Text};
+        let types = [
+            vec![Int64, Int64, Double, Int64],
+            vec![Text, Int64, Int64, Date],
+        ];
+        assert!(type_nulls(&mut queries.each_mut(), &types));
+        let null = |ty| Expr::cast(Expr::Null, ty);
+        fn selected<'q, 'a>(query: &'q Written<'a>, at: usize) -> &'q Expr<'a> {
+            &query.select[at].expr
+        }
+        assert_eq!(selected(&queries[0], 0), &null("varchar"));
+        assert_eq!(selected(&queries[0], 1), &Expr::Null);
+        assert_eq!(selected(&queries[0], 3), &null("date"));
+        assert!(queries[0].group_by.contains(&null("varchar")));
+        assert_eq!(selected(&queries[1], 2), &null("double"));
+        assert!(!type_nulls(&mut queries.each_mut(), &types));
     }
 
     #[test]

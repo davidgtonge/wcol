@@ -185,9 +185,17 @@ pub(super) fn group_operand(
     }
     let (op, left, right) = match expr {
         // NULL where 0 is 0.
-        Expr::Null => {
-            let zero = Operand::Int(0);
-            return Ok(groups.apply(ValueOp::NullIf, zero, zero, Held::Int));
+        null if null.is_null_literal() => {
+            let of = match null {
+                Expr::Cast { to, .. } => to.kind,
+                _ => CastKind::Int64,
+            };
+            let (zero, held) = match of {
+                CastKind::Double => (Operand::Float(0), Held::Float),
+                CastKind::Decimal { scale, .. } => (Operand::Int(0), Held::Decimal(scale)),
+                _ => (Operand::Int(0), Held::Int),
+            };
+            return Ok(groups.apply(ValueOp::NullIf, zero, zero, held));
         }
         Expr::Binary {
             op: BinOp::Neg,

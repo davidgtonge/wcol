@@ -6,13 +6,14 @@
 use super::walk::nested_mut;
 use super::{fold, Expr, Written};
 
-/// Whether `expr` is a literal, a negative number's and a DATE's or TIMESTAMP's too, or a value
-/// subquery.
+/// Whether `expr` is a literal, a negative number's, a DATE's or TIMESTAMP's and NULL too, or a
+/// value subquery.
 pub(super) fn constant(expr: &Expr<'_>) -> bool {
     matches!(
         expr,
         Expr::Int(_) | Expr::Number(_) | Expr::Str(_) | Expr::Subquery(_)
-    ) || fold::is_constant(expr)
+    ) || expr.is_null_literal()
+        || fold::is_constant(expr)
 }
 
 /// `query`, and each query in it, with each constant beside its keys one key more, by its place in

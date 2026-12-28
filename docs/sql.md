@@ -52,7 +52,7 @@ Refused:
 
 Runs:
 
-- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is NULL, and one of several is an error.
+- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is a NULL of its column's type, and one of several is an error.
 - A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
 - `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
 
@@ -63,7 +63,7 @@ Refused:
 - `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
 - A subquery of a `TIME` or `UUID` column, or of a `TIMESTAMP` in nanoseconds.
-- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`, and one that is NULL beside a text: `COALESCE((SELECT MAX(ts) …), '1900-01-01')`. Write `TIMESTAMP '1900-01-01'`.
+- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`.
 - `NOT IN` of more than 4 MiB of values (about 65,000 numbers) with a NULL among them.
 - `GROUP BY` or `HAVING` of an alias beside several subqueries that depend on the outer row. Write the expression out.
 
@@ -177,6 +177,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - A number next to a `FLOAT`, as in `f = 0.1`, is the `FLOAT` nearest it, as in DuckDB. One with an exponent, such as `1e-1`, is a `DOUBLE`, and no `FLOAT` is equal to 0.1 as a `DOUBLE`.
 - A `DECIMAL` compares exactly: `dec = 1.155` on a `DECIMAL(4, 2)` matches no row, and `dec > 1.155` matches the rows above 1.15.
 - `TRUE` and `FALSE` are the numbers 1 and 0, which a `BOOLEAN` column holds. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
+- `NULL` may stand where any value may, `SELECT NULL AS x` too, and `CAST(NULL AS VARCHAR)` is a `NULL` of that type. One without a cast takes the type of what it is beside, in a `CASE` or in the other queries of a `UNION`, and is an `INTEGER` alone, as in DuckDB.
 - A `UUID` cannot be compared with a text.
 
 ### Computing

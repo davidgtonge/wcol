@@ -332,6 +332,11 @@ pub enum CastKind {
     Timestamp {
         utc: bool,
     },
+    /// Of so many digits, `scale` of them after its point: a subquery's NULL alone is cast to one.
+    Decimal {
+        digits: u8,
+        scale: u8,
+    },
     Interval,
     /// Any other, or no type at all.
     Other,
@@ -577,6 +582,26 @@ impl<'a> Expr<'a> {
         Self::Cast {
             expr: Box::new(expr),
             to: CastType::named(to),
+        }
+    }
+
+    /// NULL of type `kind`: not cast, of one WCOL has no column of.
+    pub(in crate::plan) fn null_of(kind: CastKind) -> Self {
+        match kind {
+            CastKind::Interval | CastKind::Other => Self::Null,
+            _ => Self::Cast {
+                expr: Box::new(Self::Null),
+                to: CastType { kind, name: "" },
+            },
+        }
+    }
+
+    /// Whether it is NULL, as written or cast to a type.
+    pub(super) fn is_null_literal(&self) -> bool {
+        match self {
+            Self::Null => true,
+            Self::Cast { expr, .. } => matches!(**expr, Self::Null),
+            _ => false,
         }
     }
 

@@ -135,9 +135,9 @@ pub struct AggSpec {
 
 impl Schema {
     /// A schema of `key_parts` key parts, the parts in `float_keys` floats and those in
-    /// `string_keys` strings. With an [`AggKind::CountDistinct`] aggregate, rows are (group, value)
-    /// pairs whose value is the last key part, and every such aggregate must count it (the same wire
-    /// column).
+    /// `string_keys` strings. With an [`AggKind::CountDistinct`] aggregate, rows are
+    /// (group, value) pairs whose value is the last key part, and every such aggregate must count
+    /// it (the same wire column).
     pub fn new(
         key_parts: usize,
         float_keys: u32,

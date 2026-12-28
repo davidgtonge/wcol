@@ -300,6 +300,37 @@ fn a_joined_file_keeps_its_parts_statistics() {
     assert!(ranges.iter().all(|range| *range.end() < 6144));
 }
 
+/// A join's batches each bring a dictionary of the texts they hold: a row group has the rows of
+/// many, and each row its own texts.
+#[test]
+fn a_join_of_texts_writes_row_groups_of_many_batches() {
+    let folder = Folder::new("joined-texts");
+    let (many, path) = (folder.join("many.parquet"), folder.join("joined.parquet"));
+    let source = fixture_path(RANGES);
+    let write = |from: &Path, sql: &str, to: &Path| {
+        let target = Target::File(to.to_path_buf());
+        export(from, sql, target, None, threads(), BUDGET)
+            .unwrap()
+            .written
+            .rows
+    };
+    let copies = "SELECT a.n * 50 + b.n AS k, a.s FROM t AS a JOIN t AS b ON a.n % 1 = b.n % 1 \
+                  WHERE b.n < 50";
+    assert_eq!(write(&source, copies, &many), 307_200);
+    let join = "SELECT a.k, a.s, b.s AS r FROM t AS a \
+                LEFT JOIN t AS b ON a.k = b.k AND b.k % 8 = 1 WHERE a.k % 5 = 0";
+    assert_eq!(write(&many, join, &path), 61_440);
+    // One for each 8,192 rows, and a shorter last one of each task that writes.
+    let groups = footer(&File::open(&path).unwrap()).unwrap().row_groups;
+    assert!(groups.len() <= 16, "{} row groups", groups.len());
+    let wrong = "SELECT COUNT(*) AS n, COUNT(r) AS found, SUM(k) AS total, \
+                 SUM(CASE WHEN r <> s THEN 1 ELSE 0 END) AS wrong FROM t";
+    let expected =
+        "SELECT COUNT(*) AS n, SUM(CASE WHEN k % 8 = 1 AND s IS NOT NULL THEN 1 ELSE 0 END) \
+                    AS found, SUM(k) AS total, 0 AS wrong FROM t WHERE k % 5 = 0";
+    assert_eq!(read_back(&path, wrong), read_back(&many, expected));
+}
+
 fn chunks_of<'a>(plan: &'a Plan, name: &str) -> Vec<&'a Chunk> {
     let named = |chunk: &&Chunk| plan.leaves[chunk.leaf as usize].name == name;
     plan.chunks.iter().filter(named).collect()

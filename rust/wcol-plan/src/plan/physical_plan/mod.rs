@@ -209,6 +209,8 @@ pub struct Scan {
 /// One modelled ranged GET of an object: its bytes, and the row groups whose chunks it serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetch {
+    /// Its object's place among the table's.
+    pub source: u16,
     pub length: u64,
     pub row_groups: Vec<u32>,
 }

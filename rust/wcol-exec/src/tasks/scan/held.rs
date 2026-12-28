@@ -281,7 +281,7 @@ impl HeldScan {
         Ok(Self {
             table,
             names: input.columns.iter().map(name).collect::<WcolResult<_>>()?,
-            claims: Claims::open(&program.source.claim_units, 0..input.parts.len() as u32)?,
+            claims: Claims::open(&program.source.claim_units, input.parts.len())?,
             batch_rows,
             lent: None,
             room: input.columns.iter().map(|_| Room::default()).collect(),

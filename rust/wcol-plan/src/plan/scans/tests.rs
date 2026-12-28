@@ -98,7 +98,7 @@ fn row_groups(groups: &[IngestGroup]) -> Vec<u32> {
 }
 
 #[test]
-fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
+fn each_scan_lists_all_the_row_groups_it_may_claim() {
     let plan = grouped_plan(2);
     let own: Vec<&[IngestGroup]> = plan.scans.values().map(|scan| &scan.groups[..]).collect();
     assert_eq!(own.len(), 2, "one scan per node");
@@ -108,26 +108,22 @@ fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
             assert_eq!((chunk.codec, chunk.length), (1, 64));
         }
     }
-    let scans = node_scans(&plan.scans, &|_, _, _| 0).unwrap();
+    let scans = node_scans(&plan.scans, &|_, _, _| 0, Sharing::Object).unwrap();
     assert_eq!(scans.len(), 2);
     let units = vec![
         ClaimUnit {
             id: 0,
-            row_groups: vec![0],
+            members: vec![0],
         },
         ClaimUnit {
             id: 1,
-            row_groups: vec![1],
+            members: vec![1],
         },
     ];
-    for (scan, others) in scans.iter().zip(own.iter().rev()) {
+    for scan in &scans {
         assert_eq!(scan.claim_units, units);
-        assert_eq!(scan.groups[1..], others[..]);
+        assert_eq!(scan.groups, own.concat());
     }
-    assert_eq!(
-        (row_groups(&scans[0].groups), row_groups(&scans[1].groups)),
-        (vec![0, 1], vec![1, 0])
-    );
 }
 
 /// A scan of object `source`'s row groups `groups`, one chunk each, fetched as `fetches` join them.
@@ -156,6 +152,7 @@ fn scan_of(source: u16, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Sca
         fetches: fetches
             .iter()
             .map(|row_groups| Fetch {
+                source,
                 length: 10,
                 row_groups: row_groups.to_vec(),
             })
@@ -163,24 +160,94 @@ fn scan_of(source: u16, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Sca
     }
 }
 
-/// Only scans of one object alone share its units: one that reads a file's end and the next's
-/// start scans its own row groups.
-#[test]
-fn a_scan_of_several_objects_claims_nothing() {
-    let mut across = scan_of(0, 4..5, &[]);
-    across.groups.extend(scan_of(1, 0..2, &[]).groups);
-    let planned = BTreeMap::from([
+/// Three scans of two files, the last of which reads the end of one and the start of the next.
+fn of_two_files() -> BTreeMap<NodeId, Scan> {
+    let mut across = scan_of(0, 4..5, &[&[4]]);
+    let next = scan_of(1, 0..2, &[&[0, 1]]);
+    across.groups.extend(next.groups);
+    across.fetches.extend(next.fetches);
+    BTreeMap::from([
         (NodeId(0), scan_of(0, 0..2, &[])),
         (NodeId(1), scan_of(0, 2..4, &[])),
-        (NodeId(2), across.clone()),
-    ]);
-    let scans = node_scans(&planned, &|_, _, _| 1).unwrap();
-    assert_eq!(scans[2].groups, across.groups);
+        (NodeId(2), across),
+    ])
+}
+
+/// Where only the scans of one object alone share its units, one that reads a file's end and the
+/// next's start scans its own row groups.
+#[test]
+fn a_scan_of_several_objects_claims_nothing_unless_its_tables_scans_share() {
+    let planned = of_two_files();
+    let scans = node_scans(&planned, &|_, _, _| 1, Sharing::Object).unwrap();
+    assert_eq!(scans[2].groups, planned[&NodeId(2)].groups);
     assert!(scans[2].claim_units.is_empty() && scans[2].own_units.is_empty());
     for scan in &scans[..2] {
         let ids: Vec<u32> = scan.claim_units.iter().map(|unit| unit.id).collect();
         assert_eq!((ids, scan.own_units.len()), (vec![0, 1, 2, 3], 2));
     }
+}
+
+/// Row groups of one number in two files are two members, and the fetch of one file's joins none
+/// of the other's.
+#[test]
+fn a_tables_scans_share_the_units_of_all_its_files() {
+    let scans = node_scans(&of_two_files(), &|_, _, _| 1, Sharing::Table).unwrap();
+    let at = |scan: &NodeScan| -> Vec<(u16, u32)> {
+        let groups = scan.groups.iter();
+        groups
+            .map(|group| (group.source, group.row_group))
+            .collect()
+    };
+    let listed = [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (1, 0), (1, 1)];
+    let units: [(u32, &[u32]); 6] = [
+        (0, &[0]),
+        (1, &[1]),
+        (2, &[2]),
+        (3, &[3]),
+        (4, &[4]),
+        (5, &[5, 6]),
+    ];
+    for scan in &scans {
+        assert_eq!(at(scan), listed);
+        let claimed: Vec<(u32, &[u32])> = (scan.claim_units.iter())
+            .map(|unit| (unit.id, &unit.members[..]))
+            .collect();
+        assert_eq!(claimed, units);
+    }
+    // The dearest unit first, two row groups; then by id, back and forth.
+    let queues: Vec<&[u32]> = scans.iter().map(|scan| &scan.own_units[..]).collect();
+    assert_eq!(queues, [&[5, 4][..], &[0, 3], &[1, 2]]);
+    // What a scan is planned to read itself stays what its node's fetches are.
+    let fetches: Vec<u32> = scans.iter().map(|scan| scan.request_count).collect();
+    assert_eq!(fetches, [0, 0, 2]);
+}
+
+/// One scan has none to share with.
+#[test]
+fn a_scan_alone_claims_nothing() {
+    let planned = BTreeMap::from([(NodeId(0), scan_of(0, 0..2, &[]))]);
+    for sharing in [Sharing::Table, Sharing::Object] {
+        let scans = node_scans(&planned, &|_, _, _| 1, sharing).unwrap();
+        assert!(scans[0].claim_units.is_empty() && scans[0].own_units.is_empty());
+    }
+}
+
+#[test]
+fn a_tables_scans_share_its_units_while_their_lists_are_small() {
+    let mut native = PhysicalPlannerConfig {
+        cross_slot: CrossSlot::Thread,
+        ..PhysicalPlannerConfig::default()
+    };
+    assert_eq!(sharing(&native, 192, SHARED_LIST_BYTES), Sharing::Table);
+    assert_eq!(sharing(&native, 2, SHARED_LIST_BYTES + 1), Sharing::Object);
+    // Of all the scans' lists, where the graph runs within a budget.
+    native.within(1 << 30);
+    let part = native.memory.unwrap().scans / SHARED_LISTS_PART;
+    assert_eq!(sharing(&native, 100, part / 100), Sharing::Table);
+    assert_eq!(sharing(&native, 100, part / 100 + 1), Sharing::Object);
+    // A claim on Workers is a request.
+    let workers = PhysicalPlannerConfig::default();
+    assert_eq!(sharing(&workers, 2, 1), Sharing::Object);
 }
 
 /// The lengths are a footer's, so a sum past `u64` is the job's data, not the planner's bug.
@@ -190,14 +257,19 @@ fn fetches_whose_bytes_overflow_are_bad_input() {
     for fetch in &mut scan.fetches {
         fetch.length = u64::MAX;
     }
-    let err = node_scans(&BTreeMap::from([(NodeId(3), scan)]), &|_, _, _| 1).unwrap_err();
+    let err = node_scans(
+        &BTreeMap::from([(NodeId(3), scan)]),
+        &|_, _, _| 1,
+        Sharing::Object,
+    )
+    .unwrap_err();
     assert_eq!(err.class(), ErrorClass::BadInput);
     assert_eq!(err.as_str(), "node 3: fetched bytes overflow");
 }
 
 #[test]
 fn a_table_of_no_row_groups_scans_nothing_on_the_first_slot() {
-    let scans = node_scans(&BTreeMap::new(), &|_, _, _| 0).unwrap();
+    let scans = node_scans(&BTreeMap::new(), &|_, _, _| 0, Sharing::Table).unwrap();
     let [scan] = &scans[..] else {
         panic!("{scans:?}");
     };
@@ -217,11 +289,11 @@ fn scans_of_one_object_share_a_unit_catalog_and_are_dealt_their_own_by_cost() {
     // By cost: 3 (9), 0 (5), {1, 2} (4), 4 (1), 5 (1). Dealt 0, 1, 1, 0, 0: each scan
     // starts on a heavy unit, though scan 0 planned all three.
     let cost = |_: u16, row_group: u32, _: u32| [5, 2, 2, 9, 1, 1][row_group as usize];
-    let scans = node_scans(&planned, &cost).unwrap();
+    let scans = node_scans(&planned, &cost, Sharing::Object).unwrap();
     let units = |scan: &NodeScan| -> Vec<Vec<u32>> {
         scan.claim_units
             .iter()
-            .map(|unit| unit.row_groups.clone())
+            .map(|unit| unit.members.clone())
             .collect()
     };
     let catalog = vec![vec![0], vec![1, 2], vec![3], vec![4], vec![5]];
@@ -231,9 +303,10 @@ fn scans_of_one_object_share_a_unit_catalog_and_are_dealt_their_own_by_cost() {
     );
     assert_eq!(scans[0].own_units, vec![3, 4, 5]);
     assert_eq!(scans[1].own_units, vec![0, 1]);
-    // Each scan can decode every unit it may claim, its own first.
-    assert_eq!(row_groups(&scans[0].groups), [0, 1, 2, 3, 4, 5]);
-    assert_eq!(row_groups(&scans[1].groups), [4, 5, 0, 1, 2, 3]);
+    // Each scan can decode every unit it may claim, by the same places.
+    for scan in &scans {
+        assert_eq!(row_groups(&scan.groups), [0, 1, 2, 3, 4, 5]);
+    }
 }
 
 const SIZED: ScannerSettings = ScannerSettings {
@@ -496,9 +569,9 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
             deleted: Default::default(),
         })
         .collect();
-    let unit = |id, row_groups: &[u32]| ClaimUnit {
+    let unit = |id, members: &[u32]| ClaimUnit {
         id,
-        row_groups: row_groups.to_vec(),
+        members: members.to_vec(),
     };
     ScanProgram {
         batch_rows: 1024,
@@ -601,7 +674,7 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     assert_eq!(units, [0, 1, 3]);
 }
 
-/// A scan that claims nothing, as one of several files, reads its row groups themselves in that
+/// A scan that claims nothing, as one alone, reads its row groups themselves in that
 /// order.
 #[test]
 fn a_top_k_scan_without_claims_reads_its_best_row_groups_first() {

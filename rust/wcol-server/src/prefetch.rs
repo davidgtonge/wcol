@@ -32,15 +32,11 @@ fn planned<'a>(task: &'a ExecutionTask, scan: &'a ScanProgram) -> Vec<&'a Ingest
         return groups.iter().collect();
     };
     let of_unit: BTreeMap<u32, &[u32]> = (scan.source.claim_units.iter())
-        .map(|unit| (unit.id, &unit.row_groups[..]))
-        .collect();
-    let by_number: BTreeMap<u32, &IngestGroup> = groups
-        .iter()
-        .map(|group| (group.row_group, group))
+        .map(|unit| (unit.id, &unit.members[..]))
         .collect();
     (work.own_units.iter())
         .flat_map(|unit| of_unit.get(unit).copied().unwrap_or_default())
-        .filter_map(|number| by_number.get(number).copied())
+        .filter_map(|&place| groups.get(place as usize))
         .collect()
 }
 

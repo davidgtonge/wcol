@@ -29,6 +29,7 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
 ) -> Option<Expr<'a>> {
     use Function::*;
     Some(match (function?, args) {
+        (TryCast, [Expr::Null]) => Expr::Null,
         // A cast that never fails, whatever it is of, is its own TRY_CAST.
         (TryCast, [cast @ Expr::Cast { to, .. }]) if cast_to(to.kind).is_none() => cast.clone(),
         (Extract, [Expr::Str(field), time]) => Expr::Call {

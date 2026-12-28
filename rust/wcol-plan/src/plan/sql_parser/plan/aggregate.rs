@@ -192,6 +192,11 @@ pub(super) fn group_operand(
         None => {}
     }
     let (op, left, right) = match expr {
+        // NULL where 0 is 0.
+        Expr::Null => {
+            let zero = Operand::Int(0);
+            return Ok(groups.apply(ValueOp::NullIf, zero, zero, Held::Int));
+        }
         Expr::Binary {
             op: BinOp::Neg,
             right,

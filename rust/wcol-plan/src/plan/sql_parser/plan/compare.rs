@@ -21,6 +21,10 @@ impl Columns<'_, '_> {
         right: &Expr<'_>,
     ) -> Result<Vec<Predicate>, PlanError> {
         let (left, right) = (&self.once(left)?, &self.once(right)?);
+        // NULL, a subquery's answer without a row, compares as NULL: so does its negation.
+        if let (Expr::Null, other) | (other, Expr::Null) = (left, right) {
+            return Ok(no_row(self.resolve(other)?).into());
+        }
         let (operand, value, op) = match (fold::is_constant(left), fold::is_constant(right)) {
             // `literal op operand` is the comparison mirrored.
             (false, true) => (left, right, op),

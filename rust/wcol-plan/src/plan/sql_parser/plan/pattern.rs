@@ -32,7 +32,7 @@ pub(super) fn like(
 /// runs one. Nor does it test a column printing its own way, whose stored integer or bytes
 /// are not the text it prints.
 fn text_column(expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
-    let column = cols.resolve(expr)?;
+    let column = cols.text(expr)?;
     if !cols.print(column).is_stored() {
         return Err(PlanError::Unsupported(TYPED));
     }

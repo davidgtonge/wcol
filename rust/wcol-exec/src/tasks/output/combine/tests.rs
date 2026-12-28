@@ -1116,7 +1116,7 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
             for (table_bytes, fills) in [(4 << 20, false), (least as u64 + 4096, keyed)] {
                 let at = format!(
                     "{group_by:?}, {shape}, sketched {sketched}, {table_bytes} bytes, all rows {}",
-                    selection.all_selected()
+                    selection.words().is_none()
                 );
                 let mut output = CombineOutput::open(&job(table_bytes), &catalog, SLOT, n).unwrap();
                 let (frames, takes) = run(&mut output, &batch, selection, 2);

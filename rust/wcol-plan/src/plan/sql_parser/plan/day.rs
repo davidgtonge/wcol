@@ -43,6 +43,7 @@ impl Columns<'_, '_> {
         let column = self.resolve(time)?;
         match self.print(column) {
             Print::Date => Ok(column),
+            _ if self.is_null(column) => Ok(column),
             Print::Timestamp { unit, utc: false } => self.add(ColumnExpr::Day { column, unit }),
             _ => Err(PlanError::Unsupported(
                 "a cast to DATE but of 'YYYY-MM-DD', a DATE or a TIMESTAMP without a time zone",
@@ -148,6 +149,7 @@ impl Columns<'_, '_> {
         let (ticks, utc) = match self.print(column) {
             Print::Date => (Ticks::Days, false),
             Print::Timestamp { unit, utc } => (Ticks::Of(unit), utc),
+            _ if self.is_null(column) => return Ok(column),
             _ => return Err(interval::ALONE),
         };
         if utc && calendar {
@@ -238,6 +240,8 @@ impl Columns<'_, '_> {
         match self.print(column) {
             Print::Date => Ok(Ticks::Days),
             Print::Timestamp { unit, .. } => Ok(Ticks::Of(unit)),
+            // Of NULL, a field is NULL in any.
+            _ if self.is_null(column) => Ok(Ticks::Days),
             _ => Err(PlanError::Unsupported(
                 "a date field of other than a date or time",
             )),
@@ -262,6 +266,7 @@ impl Columns<'_, '_> {
             Print::Date => Ticks::Days,
             // An instant's is written in UTC, as its fields are read.
             Print::Timestamp { unit, .. } => Ticks::Of(unit),
+            _ if self.is_null(column) => Ticks::Days,
             _ => {
                 return Err(PlanError::Unsupported(
                     "STRFTIME of other than a DATE or TIMESTAMP",

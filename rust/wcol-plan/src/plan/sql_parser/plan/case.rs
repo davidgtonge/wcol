@@ -34,6 +34,9 @@ impl Columns<'_, '_> {
         let (places, values): (Vec<_>, Vec<_>) = (thens.chain(otherwise).enumerate())
             .filter(|(_, value)| given(value))
             .unzip();
+        if values.is_empty() {
+            return Ok(ColumnExpr::null(Type::Int));
+        }
         // And each value of those its branch takes. A literal, which casts nothing, may be resolved
         // out of turn.
         let mut before = 0;
@@ -63,7 +66,7 @@ impl Columns<'_, '_> {
         })
     }
 
-    /// The type every one of `values` is, or is cast to.
+    /// The type every one of `values` is, or is cast to: of none but NULLs, any.
     pub(super) fn common_type(&self, values: &[u32]) -> Result<Type, PlanError> {
         let print = values.first().map(|&value| self.print(value));
         let one_print = values.iter().all(|&value| Some(self.print(value)) == print);
@@ -72,10 +75,11 @@ impl Columns<'_, '_> {
         };
         let stored = |&value: &u32| self.kind(value) == Some(ColumnKind::Number);
         match print {
+            None => Ok(Type::Int),
             Some(Print::Plain) if all(&[Type::Int]) => Ok(Type::Int),
             Some(Print::Plain) if all(&[Type::Text]) => Ok(Type::Text),
             Some(Print::Plain) if all(&[Type::Int, Type::Float]) => Ok(Type::Float),
-            Some(Print::Plain) | None => Err(PlanError::Unsupported("CASE of values of two types")),
+            Some(Print::Plain) => Err(PlanError::Unsupported("CASE of values of two types")),
             Some(_) if one_print && values.iter().all(stored) => Ok(Type::Int),
             Some(_) => Err(PlanError::Unsupported(
                 "CASE of a BOOLEAN, DATE, TIME, TIMESTAMP, DECIMAL or UUID beside another type",

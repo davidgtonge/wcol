@@ -126,7 +126,6 @@ pub struct ScanTask {
     output: Output,
     phase: Phase,
     timings: Timings,
-    residual_rows: u64,
     /// Room for a lent batch's column views, built in it for each batch the scan lends and
     /// each forwarding write: allocated once, the floor counting it ([`views_bytes`]).
     views: Vec<WcolColumn<'static>>,
@@ -287,7 +286,6 @@ impl ScanTask {
             output,
             phase: Phase::Scanning,
             timings: Timings::default(),
-            residual_rows: 0,
             views: Vec::new(),
             computing,
         })
@@ -323,7 +321,6 @@ impl ScanTask {
                     output,
                     phase,
                     timings,
-                    residual_rows,
                     views: room,
                     computing,
                 } = self;
@@ -365,9 +362,6 @@ impl ScanTask {
                             length,
                         }),
                         Next::Rows(batch, fused) => {
-                            if filter.is_some() {
-                                *residual_rows += batch.row_count as u64;
-                            }
                             let filters = [filter.as_mut(), late.as_mut()];
                             take(&batch, fused, filters, computing, timings, output)?;
                             Ok(Action::Progress)
@@ -485,11 +479,9 @@ impl ScanTask {
         written.map_err(ScanTaskError::scan)
     }
 
-    /// Encoding-level kernel coverage, including residual batch-filter rows.
+    /// Encoding-level kernel coverage.
     pub fn counters(&self) -> wcol_parquet::Counters {
-        let mut counters = self.source.counters();
-        counters.residual_rows += self.residual_rows;
-        counters
+        self.source.counters()
     }
 
     /// What the scan reserved, by part, and the most of the dictionary copy it has held: the

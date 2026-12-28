@@ -10,12 +10,16 @@ use crate::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD, WCS_VERSION};
 /// The longest frame, header included.
 pub const WCS_MAX_FRAME: usize = WCS_HEADER_BYTES + WCS_MAX_PAYLOAD;
 
-/// What a frame header says: the frame's type, its partition and its payload's length.
+/// What a frame header says: the frame's type, its partition, its payload's length and its place
+/// in its stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub frame_type: u8,
     pub partition: u32,
     pub payload: usize,
+    /// How many frames of its stream come before it, in a stream of row frames, whose reader
+    /// checks it; 0 in an aggregate's.
+    pub sequence: u32,
 }
 
 impl Header {
@@ -51,6 +55,7 @@ pub fn read_header(header: &[u8; WCS_HEADER_BYTES]) -> Result<Header, HeaderErro
         frame_type: header[5],
         partition: word(12),
         payload,
+        sequence: word(24),
     })
 }
 

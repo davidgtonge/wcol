@@ -73,13 +73,21 @@ impl OwnedColumn {
         Self::new(column, present, OwnedData::DictId { ids, dict })
     }
 
-    /// Row `r` is `bytes[offsets[r]..offsets[r + 1]]`.
+    /// Row `r` is `bytes[offsets[r]..offsets[r + 1]]`: the first offset is 0 and the last the
+    /// bytes' length, or no batch takes it.
     pub fn utf8(column: u32, offsets: Vec<u32>, bytes: Vec<u8>, present: Vec<u8>) -> Self {
         Self::new(column, present, OwnedData::Utf8 { offsets, bytes })
     }
 
-    /// Its rows, if it has a value and a presence for each.
+    /// Its rows, if it has a value and a presence for each, and a text's are all of its bytes, as
+    /// [`Self::append`] takes them to be.
     pub(super) fn rows(&self) -> Option<usize> {
+        if let OwnedData::Utf8 { offsets, bytes } = &self.data {
+            let ends = (offsets.first()?, *offsets.last()? as usize);
+            if ends != (&0, bytes.len()) {
+                return None;
+            }
+        }
         self.view().rows()
     }
 
@@ -226,11 +234,13 @@ impl OwnedColumn {
 
     /// The most a plain copy of its first `rows` rows takes, as a sort or a join makes one:
     /// eight bytes a value and one a null; a string's offset and its bytes, a dictionary
-    /// string's entry included.
+    /// string's entry included. The most a `usize` holds if that is more.
     pub(super) fn plain_bytes(&self, rows: usize) -> usize {
         match self.text_bytes() {
             None => rows * (size_of::<i64>() + 1),
-            Some(text) => rows * (size_of::<u32>() + 1) + size_of::<u32>() + text as usize,
+            Some(text) => usize::try_from(text)
+                .unwrap_or(usize::MAX)
+                .saturating_add(rows * (size_of::<u32>() + 1) + size_of::<u32>()),
         }
     }
 

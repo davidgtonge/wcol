@@ -84,7 +84,7 @@ fn time_scan(
         assert_eq!(built, expected, "new allocates bytes_for");
         let ((time, scanned), held) = peak_of(|| {
             let start = Instant::now();
-            let scanned = support::scan(bytes, &mut scanner, footer.row_groups.len(), |batch| {
+            let scanned = support::scan(bytes, &mut scanner, footer.row_groups().len(), |batch| {
                 black_box(batch.rows);
             });
             (start.elapsed(), scanned.unwrap())
@@ -146,7 +146,7 @@ fn main() {
         path.display(),
         footer.rows(),
         footer.leaves().len(),
-        footer.row_groups.len(),
+        footer.row_groups().len(),
         support::BATCH_ROWS,
         READ_BYTES >> 20,
     );

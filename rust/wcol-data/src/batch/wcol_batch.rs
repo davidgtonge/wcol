@@ -87,11 +87,12 @@ pub(crate) fn pack_utf8(
     lengths: Option<&[u32]>,
     bytes: &[u8],
     rows: usize,
-) -> (Vec<u32>, Vec<u8>) {
+) -> WcolResult<(Vec<u32>, Vec<u8>)> {
     let len = match lengths {
-        None => (offsets[rows] - offsets[0]) as usize,
-        Some(lengths) => lengths[..rows].iter().map(|&len| len as usize).sum(),
+        None => u64::from(offsets[rows] - offsets[0]),
+        Some(lengths) => lengths[..rows].iter().map(|&len| u64::from(len)).sum(),
     };
+    let len = text_end(len, "a batch of text past 4 GiB")? as usize;
     let mut packed_off = Vec::with_capacity(rows + 1);
     let mut packed = Vec::with_capacity(len);
     packed_off.push(0);
@@ -99,7 +100,7 @@ pub(crate) fn pack_utf8(
         packed.extend_from_slice(utf8_span(offsets, lengths, bytes, row));
         packed_off.push(packed.len() as u32);
     }
-    (packed_off, packed)
+    Ok((packed_off, packed))
 }
 
 impl<'a> WcolColumn<'a> {
@@ -202,22 +203,25 @@ impl<'a> WcolColumn<'a> {
     }
 
     /// The bytes of `rows`' texts ([`Self::text`]) in all, a row counted each time it is there:
-    /// from their lengths alone, as it runs for every batch of rows a join copies.
-    pub fn text_len(&self, rows: &[usize]) -> usize {
+    /// from their lengths alone, as it runs for every batch of rows a join copies. A `u64`, as
+    /// [`text_end`] says.
+    pub fn text_len(&self, rows: &[usize]) -> u64 {
         match *self {
             Self::Utf8 {
                 offsets,
                 lengths: None,
                 ..
             } => (rows.iter())
-                .map(|&row| (offsets[row + 1] - offsets[row]) as usize)
+                .map(|&row| u64::from(offsets[row + 1] - offsets[row]))
                 .sum(),
             Self::Utf8 {
                 lengths: Some(lengths),
                 ..
-            } => rows.iter().map(|&row| lengths[row] as usize).sum(),
+            } => rows.iter().map(|&row| u64::from(lengths[row])).sum(),
             Self::DictId { dictionary, .. } => match dictionary.as_entries() {
-                Entries::Bytes(..) => (rows.iter()).map(|&row| self.inlined_text(row).len()).sum(),
+                Entries::Bytes(..) => (rows.iter())
+                    .map(|&row| self.inlined_text(row).len() as u64)
+                    .sum(),
                 _ => 0,
             },
             Self::I64 { .. } | Self::F64 { .. } => 0,

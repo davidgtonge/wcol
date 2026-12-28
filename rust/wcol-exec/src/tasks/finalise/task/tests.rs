@@ -1622,6 +1622,30 @@ fn a_window_whose_partition_does_not_fit_is_refused() {
     assert_eq!(refused(&[by_user, by_url], 7000, 2 << 20), 0);
 }
 
+/// Gathering a window's rows may hold them all twice, so those that part spill where there is no
+/// room for their copy. Rows that do not part, of one partition or in one order, would fail
+/// instead, so they ask for no more than the task allocates.
+#[test]
+fn a_window_with_no_room_for_its_rows_copy_spills_them_if_they_part() {
+    let rank = WindowFunction::Rank {
+        rank: Rank::RowNumber,
+        at_most: None,
+    };
+    let ran = |partition: &[u32], users, room| {
+        let windows = [window_over(20, rank, partition)];
+        let (ran, host) = windowed(&windows, (60_000, users), RunParts::Any, room);
+        ran.map(|_| host.commits)
+    };
+    // The least room for the rows of a window that no spill parts.
+    let room = (1..)
+        .map(|step| step * (512 << 10))
+        .find(|&room| ran(&[], 7000, room).is_ok())
+        .unwrap();
+    assert_eq!(ran(&[], 7000, room).unwrap(), 0);
+    assert!(ran(&[USER], 7000, room).unwrap() > 0);
+    assert!(ran(&[USER], 1, room).is_ok());
+}
+
 /// Sorted rows go to the sink a slot's worth at a time, each written before the next, and only
 /// as many as a limit takes.
 #[test]

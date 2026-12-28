@@ -18,7 +18,7 @@ use super::scan_memory::ScanMemory;
 use crate::program::types::READ_TICKETS;
 use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{describe, scan_config, source_offset, Dictionaries};
-use crate::transport::spill::Grant;
+use crate::transport::spill::{Grant, GrowPlan};
 use wcol_data::error::WcolResult;
 use wcol_data::{WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
@@ -314,9 +314,9 @@ impl ParquetScan {
         }
     }
 
-    /// The growth the scanner's pages or dictionaries wait on the host for, encoded
+    /// The growth the scanner's pages or dictionaries wait on the host for
     /// ([`crate::transport::spill`]).
-    pub fn growth(&self) -> Option<&[u8]> {
+    pub fn growth(&self) -> Option<GrowPlan> {
         self.room.asking()
     }
 

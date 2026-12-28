@@ -884,9 +884,9 @@ row on the subsets, the worst spiller) is the case to measure first.
   - `wcol-aggregate` computes both from the table and what ran out (`growth`): extra is what
     the table and its group order hold at the new size beyond the old, and temporary is the
     largest old buffer the doubling moves.
-  - It travels as one more reducer host op, `SPILL_OP_GROW` (`transport/spill.rs`), beside a
-    spill run's put, commit and read: no new channel, accessor or Wasm export. Its payload is
-    the two sizes. The host completes it ok, granted, or not, refused, which reaches the
+  - It is one more reducer host op, `HostOp::Grow` (`transport/spill.rs`), beside a spill
+    run's put, commit and read: no new channel, accessor or Wasm export. It holds the two
+    sizes. The host completes it ok, granted, or not, refused, which reaches the
     reducer as `Event::Refused`. Permanent and temporary bytes stay separate throughout.
     A top-k scan and a rows finaliser send the same op, with no temporary bytes, for the rows
     they keep (`spill::Room`), and the host grants it as it grants a reducer's.

@@ -30,7 +30,7 @@ use crate::kernels::sort::GatheredRows;
 use crate::transport::runs::{Next, Spill};
 #[cfg(feature = "native")]
 use crate::transport::spill::RunBlock;
-use crate::transport::spill::{HostAnswer, RunOutcome, RunParts, SPILL_OP_RUN_READ};
+use crate::transport::spill::{HostAnswer, HostOp, RunOutcome, RunParts};
 
 /// The parts a spill makes: a digit of the hash each.
 const PARTS: usize = 1 << DIGIT_BITS;
@@ -54,11 +54,6 @@ pub(crate) const FLOOR_BYTES: usize = BLOCKS + (64 << 10);
 pub(crate) const RUN_BYTES: usize = PARTS * BLOCK_BYTES;
 /// The bytes of rows encoded at a time, and of a block decoded at a time.
 const STEP_BYTES: usize = 64 << 10;
-
-/// The session of a rows task's runs, which no reducer has
-/// ([`reducer_spill_session`](crate::transport::spill::reducer_spill_session)). A host that
-/// keeps a job's runs together has one such task a job.
-const SESSION: u64 = 0;
 
 pub(crate) struct RowSpill {
     /// Each side's columns whose hash picks a row's part.
@@ -345,7 +340,7 @@ impl RowSpill {
         Self {
             keys,
             side: 0,
-            host: Spill::new(SESSION, parts),
+            host: Spill::new(parts),
             runs: 0,
             state: State::default(),
             parts: Vec::new(),
@@ -468,7 +463,7 @@ impl RowSpill {
 
     /// Where the waiting read's bytes go, if one waits.
     pub(crate) fn read_into(&mut self) -> Option<&mut [u8]> {
-        if self.host.op_code() != SPILL_OP_RUN_READ {
+        if !matches!(self.host.op(), Some(HostOp::Read(_))) {
             return None;
         }
         self.state.reading().map(|reading| &mut reading.block[..])

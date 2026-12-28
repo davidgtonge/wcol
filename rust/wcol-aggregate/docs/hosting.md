@@ -40,7 +40,8 @@ Checked in `wcol-engine`, `wcol-plan` and the TypeScript host:
 - **Inputs**: a scan with a partial aggregate sends PWCL partials (`PartitionInput::Partials`);
   one without sends raw row batches (`PartitionInput::Rows`). The engine's reducer takes both.
   COUNT(DISTINCT) partials carry the counted value as an extra key part.
-- **Spill**: the engine asks the host for one operation at a time through the pool:
+- **Spill**: the engine asks the host for one operation at a time through the pool, a `HostOp`
+  that the Wasm hosts are told as a code and bytes (`wcol-exec/src/ffi/pool/op.rs`):
   `SPILL_OP_RUN_PUT` (a run part: object key, 1-based part number, `last`, bytes, record count),
   `SPILL_OP_RUN_COMMIT`, `SPILL_OP_RUN_READ` (key, run length, offset, length, filled into a
   slot the pool hands out). The TypeScript driver (`spill-r2-pool-driver.ts`) uploads parts in

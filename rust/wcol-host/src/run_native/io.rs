@@ -106,12 +106,8 @@ pub(super) enum Completion {
         buf: Box<[u8]>,
         len: usize,
     },
-    /// The task's put, read or commit is done, `waited` after it was submitted, and the block a put
-    /// or read is of is given back.
-    Spilled {
-        block: Option<RunBlock>,
-        waited: Duration,
-    },
+    /// The task's put or read is done, `waited` after it was submitted, and its block is given back.
+    Spilled { block: RunBlock, waited: Duration },
     /// The pool's answer to the task's growth.
     Grown(Grant),
     /// The I/O operation failed, or the pool did, a bug, on the task's growth.
@@ -135,7 +131,7 @@ pub(super) fn run_io(sources: &[Source], io: Io) -> Completion {
         Io::Read(job) => read(sources, job),
         Io::Spill { io, submitted } => match io.run() {
             Ok(block) => Completion::Spilled {
-                block: Some(block),
+                block,
                 waited: submitted.elapsed(),
             },
             Err(why) => Completion::Failed(why),

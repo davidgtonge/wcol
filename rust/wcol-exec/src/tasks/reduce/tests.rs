@@ -27,9 +27,7 @@ use crate::testutil::{
 };
 use crate::transport::port_budget::Slots;
 #[cfg(feature = "native")]
-use crate::transport::spill::{
-    decode_run_put_open, decode_run_read_open, HostAnswer, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
-};
+use crate::transport::spill::{HostAnswer, HostOp};
 use crate::transport::spill::{RunParts, RUN_PART_BYTES};
 
 #[derive(Clone, Copy)]
@@ -296,14 +294,14 @@ fn assert_slots_are_packed(host: &SpillHost) {
 
 /// Every run's parts are numbered from 1, equal and full but the last.
 fn assert_parts_are_r2_shaped(host: &SpillHost) {
-    let mut part_of: HashMap<&str, u32> = HashMap::new();
+    let mut part_of: HashMap<testutil::JobRun, u32> = HashMap::new();
     for (key, part, last, len) in &host.puts {
-        let expected = part_of.entry(key).or_insert(0);
+        let expected = part_of.entry(*key).or_insert(0);
         *expected += 1;
-        assert_eq!(part, expected, "{key}");
+        assert_eq!(part, expected, "{key:?}");
         assert!(
             *last || *len == RUN_PART_BYTES,
-            "{key} part {part} of {len} bytes"
+            "{key:?} part {part} of {len} bytes"
         );
         assert!(*len > 0);
     }
@@ -339,25 +337,28 @@ fn a_spill_ops_block_moves_out_of_the_session_and_back() {
     let serve = |s: &mut StreamPoolSession| in_place.serve(s);
     let (expected, _) =
         testutil::run_pool_in(RunParts::Any, &program(SPILLED), &inputs, serve).unwrap();
-    let mut runs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut runs: HashMap<testutil::JobRun, Vec<u8>> = HashMap::new();
     let mut commits = 0;
     let serve = |s: &mut StreamPoolSession| {
-        let (op, plan) = (s.spill_op(), s.spill_append_bytes().to_vec());
-        if op == SPILL_OP_RUN_COMMIT {
+        let (op, session) = (s.host_op().unwrap(), s.spill_session());
+        if op == HostOp::Commit {
             assert!(s.spill_run_lend().is_err(), "a commit has no block");
             commits += 1;
             return s.complete_spill(HostAnswer::run(true)).unwrap();
         }
         let mut block = s.spill_run_lend().unwrap();
         assert!(s.spill_run_lend().is_err(), "the block is out");
-        if op == SPILL_OP_RUN_PUT {
-            let put = decode_run_put_open(&plan).unwrap();
-            assert_eq!(block.len() as u64, put.byte_length);
-            runs.entry(put.object_key).or_default().extend(&*block);
-        } else {
-            let read = decode_run_read_open(&plan).unwrap();
-            let at = read.offset as usize;
-            block.copy_from_slice(&runs[&read.object_key][at..at + read.length as usize]);
+        match op {
+            HostOp::Put(put) => {
+                assert_eq!(block.len() as u64, put.byte_length);
+                let run = runs.entry((session, put.run)).or_default();
+                run.extend(&*block);
+            }
+            HostOp::Read(read) => {
+                let from = &runs[&(session, read.run)][read.offset as usize..];
+                block.copy_from_slice(&from[..read.length as usize]);
+            }
+            HostOp::Commit | HostOp::Grow(_) => panic!("{op:?} has no block"),
         }
         s.spill_run_done(block.clone()).unwrap();
         assert!(s.spill_run_done(block).is_err(), "it is back");
@@ -396,7 +397,7 @@ fn workers_ffi_opens_reducers_whose_runs_go_in_r2_parts() {
     let len = program.len() as u32;
     // SAFETY: `program` outlives the call.
     let handle = unsafe { crate::ffi::pool::wcs_sp_open_graph(program.as_ptr(), len, 4, 1, 1) };
-    let session = handle.expect("the pool opens").0;
+    let session = handle.expect("the pool opens").session;
     let mut host = SpillHost::default();
     let (got, _) = testutil::drive_pool(session, &inputs, |s| host.serve(s)).unwrap();
     assert!(host.commits > 1);
@@ -423,9 +424,7 @@ fn a_spilling_v2_reducer_sends_every_group() {
     assert!(host.reads > runs.len());
     // Each run is committed once, so the host's count of commits is the task's runs.
     assert_eq!(host.commits, runs.len());
-    assert!(runs
-        .iter()
-        .all(|key| key.starts_with("wcol-spill/0000000000000003/")));
+    assert!(runs.iter().all(|key| key.0 == 3));
     assert_parts_are_r2_shaped(&host);
 }
 

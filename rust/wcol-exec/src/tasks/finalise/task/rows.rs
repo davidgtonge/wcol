@@ -7,7 +7,7 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, RowFrameForward};
 use super::FinaliseError;
 use crate::tasks::finalise::tail::Tail;
 use crate::tasks::row_spill::{Holding, Needs, RowSpill, Step};
-use crate::transport::spill::{Grant, HostAnswer, Room};
+use crate::transport::spill::{Grant, GrowPlan, HostAnswer, Room};
 
 /// A row finaliser: each producer's stream, the scope its rows leave in, and the room for what
 /// it holds past a slot's rows, which its host grants as they arrive: it reads no more, and
@@ -65,8 +65,8 @@ pub(super) enum RowPort {
 }
 
 impl Rows {
-    /// The growth it waits on its host for, encoded: room for the rows its tail holds.
-    pub(crate) fn growth(&self) -> Option<&[u8]> {
+    /// The growth it waits on its host for: room for the rows its tail holds.
+    pub(crate) fn growth(&self) -> Option<GrowPlan> {
         self.room.asking()
     }
 

@@ -26,7 +26,7 @@ use crate::tasks::output::{
 };
 use crate::tasks::reduce::Unsupported;
 use crate::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
-use crate::transport::spill::Grant;
+use crate::transport::spill::{Grant, GrowPlan};
 use wcol_parquet::{Fusion, Listed};
 
 use fusion::{bound_column, bound_slot, rows_named, split_fusion};
@@ -409,10 +409,10 @@ impl ScanTask {
         matches!(self.phase, Phase::Finished)
     }
 
-    /// The growth the task waits on its host for, encoded ([`crate::transport::spill`]): room
+    /// The growth the task waits on its host for ([`crate::transport::spill`]): room
     /// for a page or a dictionary past the scanner's, for the rows its top-k keeps, or for a
     /// batch's text. Until it is answered the task does nothing.
-    pub fn growth(&self) -> Option<&[u8]> {
+    pub fn growth(&self) -> Option<GrowPlan> {
         self.source.growth().or_else(|| self.output.growing())
     }
 

@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "wcol",
+  "wcol-adbc",
   "wcol-arrow",
   "wcol-host",
   "wcol-data",

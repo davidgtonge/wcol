@@ -1096,7 +1096,9 @@ fn other_text_functions_are_refused() {
         "octet_length(URL)",
         "ltrim(URL, Title)",
         "split_part(URL, Title, 1)",
-        "regexp_extract(URL, '.', 0)",
+        "regexp_extract(URL, Title)",
+        "regexp_extract(URL, '.', ['a'])",
+        "regexp_extract_all(URL, '.')",
         "concat_ws(Title, URL, 'a')",
     ] {
         for sql in [

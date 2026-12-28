@@ -331,8 +331,8 @@ impl<'a> Scope<'_, 'a> {
         let first = || args.first().map_or(Ok(None), |value| self.of(value));
         Ok(Some(match function {
             Some(
-                Lower | Upper | Trim | Ltrim | Rtrim | Replace | RegexpReplace | Substring | Right
-                | SplitPart | Strftime,
+                Lower | Upper | Trim | Ltrim | Rtrim | Replace | RegexpExtract | RegexpReplace
+                | Substring | Right | SplitPart | Strftime,
             ) => Text,
             Some(
                 Length | ByteLength | DateDiff | DateSub | Extract | Field(_) | RowNumber | Rank

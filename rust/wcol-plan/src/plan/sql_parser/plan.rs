@@ -52,6 +52,8 @@ pub(super) use exact::{exact_number, timestamp, Exact};
 pub(super) use interval::{moved, unit as interval_unit, Interval, DAY as MICROS_PER_DAY};
 pub(super) use literal::expr_to_literal;
 pub(super) use output::{output_name, unfiltered};
+#[cfg(feature = "trino")]
+pub(super) use pattern::whole_text;
 #[cfg(feature = "iceberg")]
 pub use read_filters::read_filters;
 pub(super) use scaled::literal as decimal_literal;

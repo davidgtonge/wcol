@@ -248,6 +248,7 @@
 {"id":"A22e","rows":[[7,"paid",7.125]]}
 {"id":"A22f","rows":[[null,null,null]]}
 {"id":"A22g","ordered":true,"rows":[[null,8.125,null,null],["open",5.4375,"open",4],["paid",6.625,"paid",4],["void",5.75,"void",4]]}
+{"id":"A22h","ordered":true,"rows":[[0,"even customer","0","group 0",null,20,380],[1,"odd customer","1","group 1","x",20,400]]}
 {"id":"A23","rows":[["9223369186199968220"]]}
 {"id":"A24","rows":[["4611687214012840539"]]}
 {"id":"A25","estimates":[0,1],"rows":[[34565,60650]]}
@@ -348,6 +349,7 @@
 {"id":"A35g","ordered":true,"rows":[[null,8.125,2,0],["open",5.4375,2,0],["paid",6.625,4,0],["void",5.75,4,0]]}
 {"id":"A35h","ordered":true,"rows":[[0,3,12],[1,3,12],[2,4,12],[3,2,12],[4,2,12],[5,3,12]]}
 {"id":"A35i","error":"Binder Error: No function matches the given name and argument types 'bool_or(INTEGER)'. You might need to add explicit type casts."}
+{"id":"A35j","rows":[[null,null,null,40]]}
 {"id":"A36","rows":[[244165,500000]]}
 {"id":"A37","rows":[[800970646,801470646,845470646]]}
 {"id":"A38","rows":[[226,202]]}

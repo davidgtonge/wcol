@@ -109,7 +109,7 @@ The few most counted groups of one text column, as `SELECT url, COUNT(*) AS c â€
 
 Refused:
 
-- Every other aggregate, such as `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
+- Every other aggregate, such as `ARG_MAX` and `STRING_AGG`.
 - `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `STDDEV(DISTINCT x)`, `MEDIAN(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
 - `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
 - A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.

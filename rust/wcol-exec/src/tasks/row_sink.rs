@@ -353,16 +353,14 @@ fn push_parts(ports: &mut [PartPort], parts: Vec<OwnedWcolBatch>) -> WcolResult<
     Ok(())
 }
 
-/// `batch`'s selected rows split over `partitions` by their keys' hashes: one batch each.
+/// `batch`'s rows split over `partitions` by their keys' hashes: one batch each.
 fn split_by_hash(
     hashes: &mut RowHashes,
     partitions: usize,
     batch: &OwnedWcolBatch,
 ) -> WcolResult<Vec<OwnedWcolBatch>> {
-    let mask = batch.effective_selection_mask();
     // Each list has room for just its rows, as the floor counts them (`split_bytes`).
-    let mut rows: Vec<u32> = Vec::with_capacity(batch.row_count());
-    rows.extend((0..batch.row_count() as u32).filter(|&row| mask.is_selected(row as usize)));
+    let rows: Vec<u32> = (0..batch.row_count() as u32).collect();
     if rows.is_empty() {
         return split_rows(batch, vec![Vec::new(); partitions]);
     }

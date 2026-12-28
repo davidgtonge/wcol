@@ -73,8 +73,7 @@ impl JsonRows {
                     .ok_or_else(|| format!("rows have no column {}", result.column).into())
             })
             .collect::<WcolResult<Vec<_>>>()?;
-        let mask = batch.effective_selection_mask();
-        for row in (from..view.row_count).filter(|&row| mask.is_selected(row)) {
+        for row in from..view.row_count {
             if self.left == 0 {
                 self.truncated = true;
                 return Ok(view.row_count);

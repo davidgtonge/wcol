@@ -384,30 +384,22 @@ impl JoinTask {
     /// Queue `rows` to probe the table, or hold them plain, so rows of every producer's
     /// dictionaries share one batch, and ask for the room they need.
     fn take_rows(&mut self, mut rows: OwnedWcolBatch) -> WcolResult<()> {
-        let mask = rows.effective_selection_mask();
-        let selected: Vec<usize> = (0..rows.row_count())
-            .filter(|&row| mask.is_selected(row))
-            .collect();
-        let mut views = Vec::new();
-        let mut kept = OwnedWcolBatch::empty();
         match &mut self.stage {
             Stage::Probing(probing) => {
                 let key: Vec<u32> = self.key.iter().map(|pair| pair.probe).collect();
                 rows.expand_dicts(&key)?;
-                if selected.len() < rows.row_count() {
-                    kept.refill_from(&rows.view_with(&mut views), &selected)?;
-                    rows = kept;
-                }
                 probing.probes.push_back(rows);
             }
             Stage::Ended | Stage::Finished => return Err("a join's rows past its end".into()),
-            Stage::Holding(_) if selected.is_empty() => {}
+            Stage::Holding(_) if rows.row_count() == 0 => {}
             Stage::Holding(held) => {
-                kept.refill_resolved(&rows.view_with(&mut views), &selected)?;
+                let all: Vec<usize> = (0..rows.row_count()).collect();
+                let (mut views, mut kept) = (Vec::new(), OwnedWcolBatch::empty());
+                kept.refill_resolved(&rows.view_with(&mut views), &all)?;
                 // Its place in the list, whose room may be twice its length.
                 held.bytes += 2 * size_of::<OwnedWcolBatch>()
                     + kept.gather_bytes(|_| true)
-                    + selected.len() * SORT_ROW_BYTES;
+                    + kept.row_count() * SORT_ROW_BYTES;
                 held.rows.push(kept);
                 self.ask_to_hold();
             }

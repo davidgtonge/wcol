@@ -2,7 +2,7 @@ use super::dictionary::{DictEntries, Entries};
 use super::values::{gather, FloatVec, IntVec};
 use super::wcol_batch::{pack_utf8, text_end, utf8_span, WcolBatch, WcolColumn, MISALIGNED};
 use crate::error::{WcolError, WcolResult};
-use crate::mask::{for_each_set, SelectionMask};
+use crate::mask::for_each_set;
 
 mod column;
 
@@ -27,8 +27,6 @@ pub struct OwnedWcolBatch {
     /// The scope of its columns' dictionaries, all of them.
     dict_scope: u32,
     columns: Vec<OwnedColumn>,
-    /// Set by filter; aggregate reads via [`Self::effective_selection_mask`].
-    selection: Option<SelectionMask>,
 }
 
 impl OwnedWcolBatch {
@@ -56,7 +54,7 @@ impl OwnedWcolBatch {
         })
     }
 
-    /// Its columns, for a reader that takes their vectors. Its selection must keep every row.
+    /// Its columns, for a reader that takes their vectors.
     pub fn into_columns(self) -> Vec<OwnedColumn> {
         self.columns
     }
@@ -64,26 +62,6 @@ impl OwnedWcolBatch {
     pub fn clear(&mut self) {
         self.row_count = 0;
         self.columns.clear();
-        self.selection = None;
-    }
-
-    pub fn set_selection_mask(&mut self, mask: SelectionMask) {
-        debug_assert_eq!(mask.rows(), self.row_count);
-        if mask.all_selected() {
-            self.selection = None;
-        } else {
-            self.selection = Some(mask);
-        }
-    }
-
-    pub fn selection_mask(&self) -> Option<&SelectionMask> {
-        self.selection.as_ref()
-    }
-
-    pub fn effective_selection_mask(&self) -> SelectionMask {
-        self.selection
-            .clone()
-            .unwrap_or_else(|| SelectionMask::all(self.row_count))
     }
 
     pub fn row_count(&self) -> usize {
@@ -140,14 +118,11 @@ impl OwnedWcolBatch {
         Ok(())
     }
 
-    /// `other`'s columns after this batch's: the same rows, side by side, neither masked.
+    /// `other`'s columns after this batch's: the same rows, side by side.
     /// `other` holds no dictionary ids, so its columns need none of this batch's scope.
     pub fn append_columns(&mut self, other: Self) -> WcolResult<()> {
         if other.row_count != self.row_count {
             return Err("appended columns of another row count".into());
-        }
-        if self.selection.is_some() || other.selection.is_some() {
-            return Err("appended columns of a masked batch".into());
         }
         let dictionary = |col: &OwnedColumn| matches!(col.data, OwnedData::DictId { .. });
         if other.columns.iter().any(dictionary) {
@@ -160,9 +135,6 @@ impl OwnedWcolBatch {
     /// One more row, NULL in every column: a value of zero (an empty string, id 0), not
     /// present.
     pub fn push_null_row(&mut self) -> WcolResult<()> {
-        if self.selection.is_some() {
-            return Err("a NULL row pushed to a masked batch".into());
-        }
         for col in &mut self.columns {
             match &mut col.data {
                 OwnedData::I64(IntVec::I64(v)) => v.push(0),
@@ -185,7 +157,7 @@ impl OwnedWcolBatch {
 
 impl OwnedWcolBatch {
     /// The rows of `view` that `selected` selects, mask words of its rows, or all of them
-    /// without, copied into a batch with no mask. Shared dictionaries are shared, lent ones
+    /// without, copied into a batch of their own. Shared dictionaries are shared, lent ones
     /// copied.
     pub fn from_view(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<Self> {
         let Some(words) = selected else {
@@ -251,7 +223,6 @@ impl OwnedWcolBatch {
             return Err("gather row out of range".into());
         }
         self.row_count = 0;
-        self.selection = None;
         self.dict_scope = src.dict_scope;
         self.columns.truncate(src.columns.len());
         self.columns
@@ -278,7 +249,7 @@ impl OwnedWcolBatch {
     }
 
     /// The rows of `batches`, in order, in one batch: each column's room is reserved once for
-    /// all of them. Every batch has the first's columns, and no mask.
+    /// all of them. Every batch has the first's columns.
     pub fn concat(batches: &[&OwnedWcolBatch]) -> WcolResult<Self> {
         let Some(first) = batches.first() else {
             return Ok(Self::empty());
@@ -319,9 +290,6 @@ impl OwnedWcolBatch {
     /// Append `from`'s rows, whole columns at a time, to a batch of the same columns that holds
     /// no dictionary: theirs arrive as their entries' values.
     pub fn append(&mut self, from: &Self) -> WcolResult<()> {
-        if self.selection.is_some() || from.selection.is_some() {
-            return Err("append of a masked batch".into());
-        }
         if self.columns.len() != from.columns.len() {
             return Err("append of other columns".into());
         }
@@ -347,13 +315,12 @@ impl OwnedWcolBatch {
     /// whoever shares it: what holding it keeps alive, at most.
     pub fn heap_bytes(&self) -> usize {
         let columns = self.columns.iter().map(|col| col.heap_bytes(|_| true));
-        self.heap_bytes_besides_columns() + columns.sum::<usize>()
+        self.list_bytes() + columns.sum::<usize>()
     }
 
-    /// Its list of columns and its selection mask.
-    fn heap_bytes_besides_columns(&self) -> usize {
-        let mask = self.selection.as_ref().and_then(SelectionMask::words);
-        self.columns.capacity() * size_of::<OwnedColumn>() + mask.map_or(0, size_of_val)
+    /// What its list of columns takes.
+    fn list_bytes(&self) -> usize {
+        self.columns.capacity() * size_of::<OwnedColumn>()
     }
 
     /// The most refilling a batch with row `row` of `view` ([`Self::refill_resolved`]) adds
@@ -371,7 +338,7 @@ impl OwnedWcolBatch {
     /// besides. `new` says which dictionaries are not counted yet, as batches held together may
     /// share them.
     pub fn gather_bytes(&self, mut new: impl FnMut(&DictEntries) -> bool) -> usize {
-        let (mut held, mut widest) = (self.heap_bytes_besides_columns(), 0);
+        let (mut held, mut widest) = (self.list_bytes(), 0);
         for col in &self.columns {
             let plain = col.plain_bytes(self.row_count);
             held += col.heap_bytes(&mut new).max(plain);

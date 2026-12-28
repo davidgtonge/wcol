@@ -1,4 +1,6 @@
-//! The rows of a batch that its selection keeps, walked without listing them.
+//! The rows of a batch that a selection keeps, walked without listing them.
+
+use wcol_data::SelectionMask;
 
 /// The next `left` rows a batch's selection keeps, from row `next` on, ascending. Copied to
 /// read the same rows again, once for each column.
@@ -11,22 +13,12 @@ pub(super) struct Selected<'a> {
 }
 
 impl<'a> Selected<'a> {
-    /// Every row `mask` keeps of a batch of `rows` rows. A mask of more rows than the batch
-    /// keeps none past it, and one of fewer none past its own: counted here, once, so the
-    /// walk never reads a bit it was not told of.
-    pub(super) fn of(mask: Option<&'a [u32]>, rows: usize) -> Self {
-        let kept = |mask: &[u32]| {
-            let whole = mask.iter().take(rows / 32);
-            let last = mask
-                .get(rows / 32)
-                .map_or(0, |word| word & !(u32::MAX << (rows % 32)));
-            whole.map(|word| word.count_ones()).sum::<u32>() as usize + last.count_ones() as usize
-        };
-        let left = mask.map_or(rows, kept);
+    /// The rows `mask` keeps of its own.
+    pub(super) fn of(mask: &'a SelectionMask) -> Self {
         Self {
-            mask,
+            mask: mask.words(),
             next: 0,
-            left,
+            left: mask.selected_count() as usize,
         }
     }
 
@@ -68,15 +60,17 @@ impl ExactSizeIterator for Selected<'_> {}
 
 #[cfg(test)]
 mod tests {
-    use super::Selected;
+    use super::*;
 
     /// Rows come in order, across words that keep none, and a copy reads them again; the
     /// first few stop there, and the rest go on from where they were left.
     #[test]
     fn kept_rows_are_walked_in_order_and_again() {
-        let mask = [0b1001, 0, 0, 1 << 31 | 1 << 4, 1];
+        let mut mask = SelectionMask::with_rows(129);
+        assert_eq!(Selected::of(&mask).next(), None);
         let kept = [0, 3, 100, 127, 128];
-        let rows = Selected::of(Some(&mask), 129);
+        kept.iter().for_each(|&row| mask.set_selected(row, true));
+        let rows = Selected::of(&mask);
         assert_eq!(rows.len(), 5);
         assert_eq!(rows.collect::<Vec<_>>(), kept);
         assert_eq!(rows.collect::<Vec<_>>(), kept);
@@ -85,33 +79,14 @@ mod tests {
         let mut rest = rows;
         assert_eq!(rest.nth(2), Some(100));
         assert_eq!(rest.collect::<Vec<_>>(), kept[3..]);
-        assert_eq!(Selected::of(Some(&[0, 0]), 40).next(), None);
-    }
-
-    /// A mask is its batch's size by a check that release builds leave out
-    /// (`OwnedWcolBatch::set_selection_mask`): bits past the batch's rows select nothing,
-    /// in its last word or in words after it, and a mask of fewer words selects none past them.
-    #[test]
-    fn a_mask_selects_no_row_past_its_batch() {
-        let mask = [1 << 31 | 1, 0b110, 1];
-        assert_eq!(Selected::of(Some(&mask), 31).collect::<Vec<_>>(), [0]);
-        assert_eq!(Selected::of(Some(&mask), 32).collect::<Vec<_>>(), [0, 31]);
-        assert_eq!(
-            Selected::of(Some(&mask), 34).collect::<Vec<_>>(),
-            [0, 31, 33]
-        );
-        assert_eq!(
-            Selected::of(Some(&mask), 200).collect::<Vec<_>>(),
-            [0, 31, 33, 34, 64]
-        );
-        assert_eq!(Selected::of(Some(&mask), 0).len(), 0);
     }
 
     #[test]
-    fn every_row_is_kept_without_a_mask() {
-        let rows = Selected::of(None, 4);
+    fn a_full_mask_keeps_every_row() {
+        let all = SelectionMask::all(4);
+        let rows = Selected::of(&all);
         assert_eq!(rows.collect::<Vec<_>>(), [0, 1, 2, 3]);
         assert_eq!(rows.first(2).collect::<Vec<_>>(), [0, 1]);
-        assert_eq!(Selected::of(None, 0).len(), 0);
+        assert_eq!(Selected::of(&SelectionMask::all(0)).len(), 0);
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::ErrorClass;
 use crate::{DictEntries, DictRef, Entry, FloatValues, IntValues};
 use std::sync::Arc;
 
@@ -49,11 +50,8 @@ fn a_column_held_twice_is_copied_twice() {
         values: crate::IntValues::I32(&[5, 6, 7]),
         present: &[1, 0, 1],
     };
-    let view = WcolBatch {
-        row_count: 3,
-        dict_scope: 0,
-        columns: &[column, column],
-    };
+    let columns = [column, column];
+    let view = WcolBatch::new(3, 0, &columns).unwrap();
     let mut views = Vec::new();
     let rows = OwnedWcolBatch::from_view(&view, Some(&[0b110])).unwrap();
     let rows = OwnedWcolBatch::concat(&[&rows, &rows]).unwrap();
@@ -97,11 +95,7 @@ fn copies_and_expansions_keep_the_physical_width() {
             present: &present,
         },
     ];
-    let view = WcolBatch {
-        row_count: 3,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let view = WcolBatch::new(3, 0, &columns).unwrap();
     for (selected, rows) in [(None, 0..3), (Some(&[0b110][..]), 1..3)] {
         let out = OwnedWcolBatch::from_view(&view, selected).unwrap();
         let mut buf = Vec::new();
@@ -227,11 +221,7 @@ fn a_copy_holds_exactly_the_text_counted_before_it() {
             dictionary: DictRef::Shared(&dictionary),
         },
     ];
-    let view = WcolBatch {
-        row_count: 4,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let view = WcolBatch::new(4, 0, &columns).unwrap();
     let strings = |batch: &OwnedWcolBatch, at: usize| match &batch.columns[at].data {
         OwnedData::Utf8 { bytes, .. } => (bytes.len(), bytes.capacity()),
         _ => panic!("a string column"),
@@ -504,11 +494,8 @@ fn text_counted_past_4_gib_does_not_wrap() {
         present: &present,
         dictionary: DictRef::Shared(&dictionary),
     };
-    let view = WcolBatch {
-        row_count: 4097,
-        dict_scope: 0,
-        columns: &[column, column],
-    };
+    let columns = [column, column];
+    let view = WcolBatch::new(4097, 0, &columns).unwrap();
     let counted = |text: u64| usize::try_from(text).unwrap_or(usize::MAX);
     let all = view.text_bytes(None);
     assert_eq!(all, counted((2 * 4097) << 20));
@@ -517,47 +504,81 @@ fn text_counted_past_4_gib_does_not_wrap() {
     assert_eq!(selected, counted((2 * 4096) << 20));
 }
 
-/// A batch is made of columns that each hold a value and a presence for each of its rows, or
-/// not at all: no rows of columns that have some, and no more or fewer of either.
+/// A batch, owned or lent, is made of columns that each hold a value and a presence for each of
+/// its rows, or not at all: one that has fewer or more of either is a bug, not a batch.
 #[test]
 fn a_batch_of_rows_its_columns_do_not_hold_is_refused() {
-    // A column of `values` rows and `present` presences.
-    type Column = fn(usize, Vec<u8>) -> OwnedColumn;
-    let kinds: [Column; 4] = [
-        |values, present| OwnedColumn::i64(0, vec![0; values], present),
-        |values, present| OwnedColumn::f64(0, vec![0.0; values], present),
-        |values, present| OwnedColumn::utf8(0, vec![0; values + 1], Vec::new(), present),
-        |values, present| {
-            OwnedColumn::dict_id(0, vec![0; values], present, DictEntries::int64(&[5]))
-        },
+    fn check(made: WcolResult<usize>, rows: usize, aligned: bool, what: &str) {
+        let expected = if aligned {
+            Ok(rows)
+        } else {
+            Err(ErrorClass::Bug)
+        };
+        assert_eq!(made.map_err(|error| error.class()), expected, "{what}");
+    }
+    let lent = |rows, columns: &[WcolColumn<'_>]| {
+        WcolBatch::new(rows, 0, columns).map(|batch| batch.row_count)
+    };
+    // The values and the presences of a column, a batch's rows, and whether they agree.
+    let cases = [
+        (0, 0, 0, true),
+        (2, 2, 2, true),
+        (1, 2, 2, false),
+        (3, 2, 2, false),
+        (2, 1, 2, false),
+        (2, 3, 2, false),
+        (2, 0, 2, false),
+        (2, 2, 0, false),
+        (2, 2, 1, false),
+        (2, 2, 3, false),
     ];
-    for column in kinds {
-        for (values, present, rows, aligned) in [
-            (2, 2, 2, true),
-            (0, 0, 0, true),
-            (2, 2, 0, false),
-            (2, 0, 2, false),
-            (2, 1, 2, false),
-            (1, 2, 2, false),
-            (2, 2, 1, false),
-        ] {
-            let second = vec![OwnedColumn::i64(1, vec![0; rows], vec![1; rows])];
-            let columns = [second, vec![column(values, vec![1; present])]].concat();
-            let made = OwnedWcolBatch::of_columns(columns).map(|batch| batch.row_count());
-            assert_eq!(
-                made.ok(),
-                aligned.then_some(rows),
-                "{values} {present} {rows}"
-            );
+    type Column = fn(usize, Vec<u8>) -> OwnedColumn;
+    let kinds: [(&str, Column); 4] = [
+        ("integers", |values, present| {
+            OwnedColumn::i64(0, vec![0; values], present)
+        }),
+        ("floats", |values, present| {
+            OwnedColumn::f64(0, vec![0.0; values], present)
+        }),
+        ("packed text", |values, present| {
+            OwnedColumn::utf8(0, vec![0; values + 1], Vec::new(), present)
+        }),
+        ("dictionary ids", |values, present| {
+            OwnedColumn::dict_id(0, vec![0; values], present, DictEntries::int64(&[5]))
+        }),
+    ];
+    for (values, present, rows, aligned) in cases {
+        for (kind, column) in kinds {
+            let what = format!("{kind}: {values} values, {present} presences, {rows} rows");
+            let column = column(values, vec![1; present]);
+            check(lent(rows, &[column.view()]), rows, aligned, &what);
+            let first = OwnedColumn::i64(1, vec![0; rows], vec![1; rows]);
+            for made in [
+                OwnedWcolBatch::of_rows(rows, vec![column.clone()]),
+                OwnedWcolBatch::of_columns(vec![first, column]),
+            ] {
+                check(made.map(|batch| batch.row_count()), rows, aligned, &what);
+            }
+        }
+        // Text lent by its starts and lengths: a column of `values` starts has as many lengths.
+        for lengths in [values, values + 1] {
+            let what = format!("{values} starts, {lengths} lengths, {present} presences");
+            let text = WcolColumn::Utf8 {
+                column: 0,
+                offsets: &vec![0; values],
+                lengths: Some(&vec![0; lengths]),
+                bytes: &[],
+                present: &vec![1; present],
+            };
+            let aligned = aligned && lengths == values;
+            check(lent(rows, &[text]), rows, aligned, &what);
         }
     }
     let no_offsets = OwnedColumn::utf8(0, Vec::new(), Vec::new(), Vec::new());
-    assert!(OwnedWcolBatch::of_columns(vec![no_offsets]).is_err());
-    let said = |rows| OwnedWcolBatch::of_rows(rows, vec![OwnedColumn::i64(0, vec![7], vec![1])]);
-    assert_eq!(
-        [0, 1, 2].map(|rows| said(rows).is_ok()),
-        [false, true, false]
-    );
-    let no_column = OwnedWcolBatch::of_rows(3, Vec::new()).unwrap();
-    assert_eq!(no_column.row_count(), 3);
+    check(lent(0, &[no_offsets.view()]), 0, false, "text of no offset");
+    for rows in [0, 3] {
+        check(lent(rows, &[]), rows, true, "no column");
+        let owned = OwnedWcolBatch::of_rows(rows, Vec::new()).unwrap();
+        assert_eq!(owned.row_count(), rows);
+    }
 }

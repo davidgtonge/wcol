@@ -513,10 +513,10 @@ fn tried<T: Copy>(
     f: impl Fn(T) -> Option<i64>,
 ) -> Option<usize> {
     let read = values.iter().zip(valued);
-    for ((out, null), (&x, &valued)) in out.iter_mut().zip(present).zip(read) {
+    for ((out, present), (&x, &valued)) in out.iter_mut().zip(present).zip(read) {
         let value = f(x);
         *out = value.unwrap_or(0);
-        *null = valued & u8::from(value.is_some());
+        *present = valued & u8::from(value.is_some());
     }
     None
 }

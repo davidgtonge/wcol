@@ -79,12 +79,12 @@ impl ReadNumber {
             }
             _ => return Err(format!("computed column {id} needs text").into()),
         };
-        for (row, (null, &valued)) in present[..batch.row_count]
+        for (row, (present, &valued)) in present[..batch.row_count]
             .iter_mut()
             .zip(valued)
             .enumerate()
         {
-            *null = 0;
+            *present = 0;
             if valued == 0 || !selected.is_none_or(|words| is_set(words, row)) {
                 continue;
             }
@@ -100,7 +100,7 @@ impl ReadNumber {
                     return Err(self.failure(ty, text_of(input, row).unwrap_or(&[])))
                 }
             }
-            *null = 1;
+            *present = 1;
         }
         Ok(())
     }

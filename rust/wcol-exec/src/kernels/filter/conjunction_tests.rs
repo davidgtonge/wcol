@@ -211,11 +211,7 @@ fn number_filters_keep_the_same_rows_at_every_width() {
                 values,
                 present: &present,
             }];
-            let batch = WcolBatch {
-                row_count: bools.len(),
-                dict_scope: 0,
-                columns: &columns,
-            };
+            let batch = WcolBatch::new(bools.len(), 0, &columns).unwrap();
             assert_eq!(
                 select(&mut filter, &batch, None).unwrap(),
                 kept,
@@ -303,11 +299,7 @@ fn an_or_takes_two_masks_within_its_floor() {
         values: IntValues::I64(&values),
         present: &present,
     }];
-    let batch = WcolBatch {
-        row_count: ROWS,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(ROWS, 0, &columns).unwrap();
     for branches in [2, 3, 5] {
         let or: Vec<_> = (0..branches)
             .map(|value| vec![number(CmpOp::Eq, value)])

@@ -499,11 +499,7 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
         values: IntValues::I64(&values),
         present: &present,
     });
-    let batch = WcolBatch {
-        row_count: values.len(),
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(values.len(), 0, &columns).unwrap();
     output.take(&batch, None).unwrap();
     let room = (output.views.as_ptr(), output.views.capacity());
     assert!(room.1 >= 2, "the first batch built two views there");
@@ -529,11 +525,7 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
         values: IntValues::I64(&values),
         present: &present,
     });
-    let batch = WcolBatch {
-        row_count: values.len(),
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(values.len(), 0, &columns).unwrap();
     // Rows of values 0 to 9 pass the residual filter: the batch's last ten.
     let mut residual = SelectionMask::with_rows(values.len());
     (54..64).for_each(|row| residual.set_selected(row, true));
@@ -598,11 +590,7 @@ fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
             present: &present,
         },
     ];
-    let batch = WcolBatch {
-        row_count: 2,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(2, 0, &columns).unwrap();
     for granted in [true, false] {
         let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
         output.take(&batch, None).unwrap();
@@ -751,11 +739,7 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
             present: &present,
         },
     ];
-    let batch = WcolBatch {
-        row_count: n,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let selection = SelectionMask::all(n);
     let ordinary = |bytes| computation(vec![0], vec![agg(AggKind::CountStar, None)], 2, bytes);
     let distinct = |bytes| {
@@ -871,11 +855,7 @@ fn a_text_min_too_long_to_hold_is_refused() {
             present: &present,
         },
     ];
-    let batch = WcolBatch {
-        row_count: 1,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(1, 0, &columns).unwrap();
     let min = computation(vec![0], vec![agg(AggKind::Min, Some(1))], 1, 4 << 20);
     let mut combines = Combines::open(&[min], &catalog, SLOT, 1).unwrap();
     let error = combines.begin(&batch, None).unwrap_err();

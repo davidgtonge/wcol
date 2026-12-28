@@ -80,14 +80,7 @@ impl OwnedColumn {
 
     /// Its rows, if it has a value and a presence for each.
     pub(super) fn rows(&self) -> Option<usize> {
-        let rows = match &self.data {
-            OwnedData::I64(values) => values.view().len(),
-            OwnedData::F64(values) => values.view().len(),
-            OwnedData::DictId { ids, .. } => ids.len(),
-            // A leading 0, then each row's end.
-            OwnedData::Utf8 { offsets, .. } => offsets.len().checked_sub(1)?,
-        };
-        (self.present.len() == rows).then_some(rows)
+        self.view().rows()
     }
 
     /// A view of it, its slices borrowed.

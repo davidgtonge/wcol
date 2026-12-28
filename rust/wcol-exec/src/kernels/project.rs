@@ -30,7 +30,7 @@ impl ProjectOp {
                 .ok_or_else(|| format!("project column {id} was not decoded"))?;
             columns.push(*column);
         }
-        Ok(WcolBatch { columns, ..*view })
+        WcolBatch::new(view.row_count, view.dict_scope, columns)
     }
 
     /// Copy the output columns of `view`, every row, and `selection` with them. It is the one

@@ -49,11 +49,7 @@ fn a_rows_hash_is_its_groups() {
             present: &text_present,
         },
     ];
-    let batch = WcolBatch {
-        row_count: ints.len(),
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(ints.len(), 0, &columns).unwrap();
     let part = |r: usize, column: u32| match column {
         0 if int_present[r] != 0 => Part::Int(ints[r]),
         1 if text_present[r] != 0 => Part::Bytes(texts[r].as_bytes()),
@@ -111,11 +107,7 @@ fn a_batch_hashes_alike_after_another() {
             bytes: &bytes,
             present: &present,
         }];
-        let batch = WcolBatch {
-            row_count: texts.len(),
-            dict_scope: 0,
-            columns: &columns,
-        };
+        let batch = WcolBatch::new(texts.len(), 0, &columns).unwrap();
         let rows: Vec<u32> = (0..texts.len() as u32).collect();
         got.push(hashes.hash(&batch, &rows).unwrap().to_vec());
     }

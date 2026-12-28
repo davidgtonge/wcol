@@ -13,6 +13,7 @@ use datafusion_catalog::Session;
 use datafusion_expr::TableScan;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol::{TableFile, Threads, WcolResult};
+use wcol_data::catalog::Logical;
 use wcol_parquet::codec::Codec;
 
 use crate::filter;
@@ -217,7 +218,9 @@ pub fn same_columns(scan: &TableScan, open: &Open, limits: Limits) -> Result<(),
         return Err(Left::Column(name.to_string()));
     }
     for (name, given) in names.iter().zip(open.types_of(&names, limits)?) {
-        if !type_of(&table, name).is_some_and(|ty| is_read_as(&ty, &given)) {
+        let leaf = leaves.iter().find(|leaf| leaf.name == *name);
+        let bits = leaf.map_or(32, |leaf| signed_bits(leaf.logical));
+        if !type_of(&table, name).is_some_and(|ty| is_read_as(&ty, &given, bits)) {
             return Err(Left::Column(name.to_string()));
         }
     }
@@ -251,11 +254,21 @@ fn type_of(schema: &Schema, name: &str) -> Option<DataType> {
     Some(schema.field_with_name(name).ok()?.data_type().clone())
 }
 
+/// The bits that a file's INT32 column of `logical` has at most, as a signed number.
+fn signed_bits(logical: Logical) -> u8 {
+    match logical {
+        Logical::Integer { bits, signed: true } => bits,
+        _ => 32,
+    }
+}
+
 /// Whether a column that DataFusion reads as `ty` holds the same to WCOL, which gives it as
-/// `given`.
-fn is_read_as(ty: &DataType, given: &DataType) -> bool {
+/// `given`, and an INT32 of at most `bits`: DataFusion fails on a value that `ty` has no place for.
+fn is_read_as(ty: &DataType, given: &DataType, bits: u8) -> bool {
     match ty {
-        DataType::Int8 | DataType::Int16 | DataType::Int32 => *given == DataType::Int32,
+        DataType::Int8 => *given == DataType::Int32 && bits <= 8,
+        DataType::Int16 => *given == DataType::Int32 && bits <= 16,
+        DataType::Int32 => *given == DataType::Int32,
         ty if filter::is_text(ty) => filter::is_text(given),
         DataType::Int64
         | DataType::Float32

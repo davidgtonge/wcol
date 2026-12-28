@@ -3,7 +3,7 @@
 //! `QUALIFY ROW_NUMBER() OVER (PARTITION BY key, ... ORDER BY ...) = 1`.
 
 use super::super::lower::same_name;
-use super::super::walk::{children, size};
+use super::super::walk::{children, has_query, size};
 use super::*;
 use wcol_predicate::CmpOp;
 

@@ -31,7 +31,8 @@ pub fn samples_from_catalog(
 }
 
 /// Sort sampled key rows and pick the interior split keys of `partitions` from them, each past the
-/// one before: a key of few values has fewer, as rows with one key all go to one partition.
+/// one before and the first past the first sample: a key of few values has fewer, as rows with
+/// one key all go to one partition, and a key of one value has none.
 pub fn boundaries_from_samples(
     keys: &[SortKey],
     partitions: u32,
@@ -44,16 +45,19 @@ pub fn boundaries_from_samples(
         return Err(failed("sort-key sample is empty"));
     }
     samples.sort_by(|left, right| compare_composite(keys, left, right, |value| Some(value)));
-    let splits_needed = (partitions - 1) as usize;
-    let mut splits = Vec::with_capacity(splits_needed);
-    for index in 1..=splits_needed {
-        let rank = index * samples.len() / (partitions as usize);
-        let pick = rank.min(samples.len().saturating_sub(1));
-        splits.push(samples[pick].clone());
+    let mut last = 0;
+    let mut splits = Vec::new();
+    for at in 1..partitions as usize {
+        // Rounded up, it is past the last sample of the value before, where there are as many
+        // values as partitions.
+        let pick = (at * samples.len()).div_ceil(partitions as usize);
+        let pick = pick.min(samples.len() - 1);
+        let order = compare_composite(keys, &samples[last], &samples[pick], |value| Some(value));
+        if order != Ordering::Equal {
+            splits.push(samples[pick].clone());
+            last = pick;
+        }
     }
-    splits.dedup_by(|split, before| {
-        compare_composite(keys, before, split, |value| Some(value)) == Ordering::Equal
-    });
     Ok(splits)
 }
 
@@ -89,10 +93,10 @@ fn scalar_at_quantile(
     let unknown = LeafStats::default();
     let leaf = metadata.leaf(column).unwrap_or(&unknown);
     if let Some((min, max)) = leaf.int_range {
-        // The span of a column covering all of i64 needs u64; with t < 1 the offset stays
-        // within it, so the sample lands in min..=max.
+        // Each value has an even share of the samples, the greatest too. The span of a column
+        // covering all of i64 needs u64, which its rounding may pass.
         let span = max.abs_diff(min);
-        let offset = ((span as f64 * t) as u64).min(span);
+        let offset = (((span as f64 + 1.0) * t) as u64).min(span);
         return Ok(Some(Literal::Int(min.saturating_add_unsigned(offset))));
     }
     let text = leaf.physical.is_some_and(PhysicalType::is_bytes);
@@ -190,7 +194,7 @@ mod tests {
         ];
         let splits = boundaries_from_samples(&keys, 2, samples).unwrap();
         assert_eq!(splits.len(), 1);
-        assert_eq!(splits[0][0], Literal::Int(20));
+        assert_eq!(splits[0][0], Literal::Int(30));
     }
 
     #[test]
@@ -202,24 +206,33 @@ mod tests {
         let splits = boundaries(&keys, 3, &catalog_int(0, 100));
         assert_eq!(splits.len(), 2);
         assert_eq!(splits[0][0], Literal::Int(33));
-        assert_eq!(splits[1][0], Literal::Int(66));
+        assert_eq!(splits[1][0], Literal::Int(67));
     }
 
     /// A key of fewer values than partitions gives fewer, each split past the one before.
     #[test]
-    fn a_key_of_few_values_has_no_split_twice() {
-        let splits = |max, order| {
-            let keys = [SortKey {
+    fn a_key_of_few_values_has_a_partition_for_each() {
+        let key = |order| {
+            [SortKey {
                 target: SortTarget::Column(0),
                 order,
-            }];
-            boundaries(&keys, 8, &catalog_int(5, max)).concat()
+            }]
         };
+        let splits = |max, order| boundaries(&key(order), 8, &catalog_int(5, max)).concat();
         let ints = |values: &[i64]| values.iter().copied().map(Literal::Int).collect::<Vec<_>>();
         let (up, down) = (KeyOrder::ASCENDING, KeyOrder::DESCENDING);
-        assert_eq!(splits(5, up), ints(&[5]));
-        assert_eq!(splits(7, up), ints(&[5, 6]));
+        assert_eq!(splits(5, up), []);
+        assert_eq!(splits(6, up), ints(&[6]));
+        assert_eq!(splits(6, down), ints(&[5]));
+        assert_eq!(splits(7, up), ints(&[6, 7]));
         assert_eq!(splits(7, down), ints(&[6, 5]));
+        for partitions in 2..=64 {
+            let values = 5..=4 + i64::from(partitions);
+            let bounds = catalog_int(*values.start(), *values.end());
+            let each = |order| boundaries(&key(order), partitions, &bounds).concat();
+            assert_eq!(each(up), ints(&values.clone().skip(1).collect::<Vec<_>>()));
+            assert_eq!(each(down), ints(&values.rev().skip(1).collect::<Vec<_>>()));
+        }
     }
 
     #[test]

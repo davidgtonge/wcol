@@ -5,6 +5,12 @@ edition = "2021"
 rust-version = "1.95"
 description = "Makes DataFusion's queries over Parquet files faster, with one line: WCOL does the parts that it is faster at"
 license = "MIT"
+repository = "https://github.com/davidgtonge/wcol"
+homepage = "https://wcol.dev"
+keywords = ["datafusion", "parquet", "sql", "arrow", "performance"]
+categories = ["database-implementations"]
+# The code alone, as `../Cargo.toml` has it.
+include = ["/src/**/*.rs", "!/src/**/tests.rs", "!/src/**/tests/**", "/README.md", "/LICENSE"]
 
 # Its own workspace, toolchain and lock file: DataFusion needs a newer Rust than WCOL is built with,
 # and brings some 170 crates that nothing else here should wait for.
@@ -50,3 +56,6 @@ datafusion-physical-plan = { version = "56", default-features = false }
 [dev-dependencies]
 datafusion = { version = "56", default-features = false, features = ["sql", "datetime_expressions", "regex_expressions", "unicode_expressions", "string_expressions"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[package.metadata.docs.rs]
+all-features = true

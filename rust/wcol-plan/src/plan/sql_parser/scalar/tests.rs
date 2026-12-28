@@ -1,4 +1,6 @@
+use super::*;
 use crate::plan::sql_parser::unnest::tests::{refuses, rewrites, unnested};
+use crate::plan::sql_parser::JoinKind;
 
 /// The table's groups and a subquery's rows of each are one grouped query, a NULL key's group
 /// having none of them.
@@ -183,5 +185,53 @@ fn a_correlated_in_is_the_exists_it_is() {
     ] {
         let of = |predicate: &str| format!("SELECT id FROM t o WHERE {predicate}");
         assert_eq!(unnested(&of(listed)), unnested(&of(exists)), "{listed}");
+    }
+}
+
+/// Another value is in a group where its least or its greatest is another, both of one grouping, as
+/// are those of a second EXISTS with a filter of its own.
+#[test]
+fn an_exists_of_another_value_compares_the_least_and_the_greatest() {
+    let query = "SELECT o.x FROM u o WHERE EXISTS (SELECT 1 FROM t i WHERE i.k = o.k AND i.f <> \
+                 o.f) AND NOT EXISTS (SELECT 1 FROM t i WHERE i.k = o.k AND o.f <> i.f AND i.a = 1)";
+    let query = unnested(query).expect("rewrites");
+    let Source::Join(join) = &query.from.source else {
+        panic!("no JOIN: {query:?}");
+    };
+    assert!(matches!(join.left.source, Source::Named(Ident("u"))));
+    let Source::Nested { query: groups, .. } = &join.right.source else {
+        panic!("no groups: {query:?}");
+    };
+    let aggregates = |func: AggFn| {
+        let mut items = groups.select.iter();
+        let of = |item: &&SelectItem<'_>| matches!(&item.expr, Expr::Agg { func: own, .. } if *own == func);
+        items.by_ref().filter(of).count()
+    };
+    assert_eq!((aggregates(AggFn::Min), aggregates(AggFn::Max)), (2, 2));
+    assert_eq!(groups.group_by.len(), 1);
+}
+
+/// Text takes too much of a group's room, a nested query's or a computed value's type is not
+/// known, and rows chosen by both queries' columns are no group's: a join with the rows finds them.
+#[test]
+fn an_exists_of_another_value_that_no_group_holds_stays_a_join() {
+    let kind = |from: &str, compared: &str| {
+        let sql = format!(
+            "SELECT o.x FROM u o WHERE EXISTS (SELECT 1 FROM {from} WHERE i.k = o.k AND {compared})"
+        );
+        match unnested(&sql).expect("rewrites").from.source {
+            Source::Join(join) => join.kind,
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    assert_eq!(kind("t i", "i.f <> o.f"), JoinKind::Left);
+    for (from, compared) in [
+        ("t i", "i.s <> o.s"),
+        ("t i", "i.f + 1 <> o.f"),
+        ("t i", "i.f <> o.f AND i.a + o.a = 1"),
+        ("v i", "i.f <> o.f"),
+        ("(SELECT k, f FROM t LIMIT 9) i", "i.f <> o.f"),
+    ] {
+        assert_eq!(kind(from, compared), JoinKind::Semi, "{from}: {compared}");
     }
 }

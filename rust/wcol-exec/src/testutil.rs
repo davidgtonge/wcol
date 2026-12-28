@@ -59,22 +59,14 @@ pub(crate) fn catalog() -> Vec<CatalogColumn> {
     ]
 }
 
-pub(crate) fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
-    AggExpr {
-        kind,
-        column,
-        offset: 0,
-    }
-}
-
 pub(crate) fn aggregates() -> Vec<AggExpr> {
     vec![
-        agg(AggKind::CountStar, None),
-        agg(AggKind::Sum, Some(PRICE)),
-        agg(AggKind::Min, Some(USER)),
-        agg(AggKind::Max, Some(PRICE)),
-        agg(AggKind::Avg, Some(REGION)),
-        agg(AggKind::Count, Some(URL)),
+        AggExpr::CountStar,
+        AggExpr::of(AggKind::Sum, PRICE),
+        AggExpr::of(AggKind::Min, USER),
+        AggExpr::of(AggKind::Max, PRICE),
+        AggExpr::of(AggKind::Avg, REGION),
+        AggExpr::of(AggKind::Count, URL),
     ]
 }
 

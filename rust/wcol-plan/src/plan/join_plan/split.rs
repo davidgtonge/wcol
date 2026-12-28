@@ -343,7 +343,7 @@ fn body_reads(logical: &WcolLogicalPlan) -> Vec<u32> {
         }
         Body::Aggregate(aggregate) => {
             reads.extend(&aggregate.group_by);
-            reads.extend(aggregate.aggregates.iter().filter_map(|agg| agg.column));
+            reads.extend(aggregate.aggregates.iter().filter_map(|agg| agg.column()));
         }
     }
     reads.extend(logical.sort.iter().filter_map(|key| match key.target {

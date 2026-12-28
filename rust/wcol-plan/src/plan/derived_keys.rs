@@ -79,7 +79,7 @@ pub fn derive_keys(
         }
     }
     plan.sort = sort_by_kept(std::mem::take(&mut plan.sort), &keys, &agg.group_by);
-    let read: Vec<u32> = (agg.aggregates.iter().filter_map(|a| a.column))
+    let read: Vec<u32> = (agg.aggregates.iter().filter_map(|a| a.column()))
         .chain(plan.filter.iter().flat_map(Predicate::columns))
         .chain(kept.iter().copied())
         .collect();

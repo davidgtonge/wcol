@@ -16,14 +16,6 @@ fn column(name: &str, physical: PhysicalType) -> CatalogColumn {
     }
 }
 
-fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
-    AggExpr {
-        kind,
-        column,
-        offset: 0,
-    }
-}
-
 /// A finaliser with every kind of step, and a sink.
 fn program() -> FinaliseProgram {
     use crate::program::types::{KeyOrder, SortKey, SortTarget};
@@ -83,9 +75,9 @@ fn groups() -> Groups {
         ],
         group_by: vec![0],
         aggregates: vec![
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Count, Some(1)),
-            agg(AggKind::Sum, Some(1)),
+            AggExpr::CountStar,
+            AggExpr::of(AggKind::Count, 1),
+            AggExpr::of(AggKind::Sum, 1),
         ],
         computed: vec![
             GroupValue::AddMultiple(AddMultiple {
@@ -264,7 +256,7 @@ fn another_program_is_not_a_finaliser() {
         producer_count: 4,
         catalog: groups().catalog,
         group_by: vec![0],
-        aggregates: vec![agg(AggKind::CountStar, None)],
+        aggregates: vec![AggExpr::CountStar],
         skip: 0,
         fetch: None,
         cut: wcol_aggregate::Cut::None,

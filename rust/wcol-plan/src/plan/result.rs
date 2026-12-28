@@ -376,12 +376,12 @@ fn group_held(
         Operand::Key(at) => of_column(*aggregate.group_by.get(at as usize).ok_or_else(missing)?)?,
         Operand::Aggregate(at) => {
             let agg = aggregate.aggregates.get(at as usize).ok_or_else(missing)?;
-            match agg.kind.value() {
+            match agg.value() {
                 AggValue::Count => number(int, false),
                 AggValue::Float => number(float, true),
-                AggValue::OfColumn => {
-                    let column = of_column(agg.column.ok_or("aggregate has no column")?)?;
-                    let sums = agg.kind == AggKind::Sum && column.physical != float;
+                AggValue::OfColumn(id) => {
+                    let column = of_column(id)?;
+                    let sums = agg.kind() == Some(AggKind::Sum) && column.physical != float;
                     match sums || PhysicalType::is_integer(column.physical) {
                         true => number(int, true),
                         false => column,

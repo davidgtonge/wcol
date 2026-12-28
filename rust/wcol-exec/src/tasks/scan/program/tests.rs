@@ -63,18 +63,10 @@ fn gt(column: u32, value: i64) -> Predicate {
     }
 }
 
-fn count_star() -> AggExpr {
-    AggExpr {
-        kind: AggKind::CountStar,
-        column: None,
-        offset: 0,
-    }
-}
-
 fn count_by(column: u32, partitions: u32) -> ScanOutput {
     ScanOutput::Combine(vec![Combine {
         group_by: vec![column],
-        aggregates: vec![count_star()],
+        aggregates: vec![AggExpr::CountStar],
         partitions,
         route: Route::Key,
         table_bytes: 4 << 20,
@@ -135,39 +127,40 @@ fn a_scan_lends_its_chunks_columns_then_those_it_computes() {
 
 #[test]
 fn mixed_grouped_distinct_is_two_computations() {
-    let distinct = AggExpr {
-        kind: AggKind::CountDistinct,
-        column: Some(2),
-        offset: 0,
-    };
-    let parts = scan_computations(&[0], &[count_star(), distinct]);
+    let distinct = AggExpr::of(AggKind::CountDistinct, 2);
+    let parts = scan_computations(&[0], &[AggExpr::CountStar, distinct]);
     assert_eq!(
         parts,
-        vec![(vec![0], vec![count_star()]), (vec![0], vec![distinct])]
+        vec![
+            (vec![0], vec![AggExpr::CountStar]),
+            (vec![0], vec![distinct])
+        ]
     );
     // Ungrouped, or all distinct, it stays one.
-    assert_eq!(scan_computations(&[], &[count_star(), distinct]).len(), 1);
+    assert_eq!(
+        scan_computations(&[], &[AggExpr::CountStar, distinct]).len(),
+        1
+    );
     assert_eq!(scan_computations(&[0], &[distinct]).len(), 1);
 }
 
 #[test]
 fn distincts_of_several_columns_are_a_computation_each_after_the_rest() {
-    let distinct = |column| AggExpr {
-        kind: AggKind::CountDistinct,
-        column: Some(column),
-        offset: 0,
-    };
-    let count = AggExpr {
-        kind: AggKind::Count,
-        ..distinct(2)
-    };
+    let distinct = |column| AggExpr::of(AggKind::CountDistinct, column);
+    let count = AggExpr::of(AggKind::Count, 2);
     // Two of column 2 count it once; a COUNT of it is among the rest.
-    let aggs = [distinct(2), count_star(), distinct(5), count, distinct(2)];
+    let aggs = [
+        distinct(2),
+        AggExpr::CountStar,
+        distinct(5),
+        count,
+        distinct(2),
+    ];
     for group_by in [vec![], vec![0]] {
         assert_eq!(
             scan_computations(&group_by, &aggs),
             vec![
-                (group_by.clone(), vec![count_star(), count]),
+                (group_by.clone(), vec![AggExpr::CountStar, count]),
                 (group_by.clone(), vec![distinct(2), distinct(2)]),
                 (group_by.clone(), vec![distinct(5)]),
             ]
@@ -184,14 +177,7 @@ fn every_output_round_trips() {
     let two = ScanOutput::Combine(
         scan_computations(
             &[0],
-            &[
-                count_star(),
-                AggExpr {
-                    kind: AggKind::CountDistinct,
-                    column: Some(2),
-                    offset: 0,
-                },
-            ],
+            &[AggExpr::CountStar, AggExpr::of(AggKind::CountDistinct, 2)],
         )
         .into_iter()
         .map(|(group_by, aggregates)| Combine {

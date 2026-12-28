@@ -251,7 +251,7 @@ pub(crate) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> 
 pub(super) fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
     let sketches = aggregates
         .iter()
-        .filter(|agg| agg.kind == AggKind::ApproxDistinct)
+        .filter(|agg| agg.kind() == Some(AggKind::ApproxDistinct))
         .count() as u64;
     ESTIMATED_GROUP_BYTES + sketches * wcol_aggregate::agg::REGISTERS as u64
 }

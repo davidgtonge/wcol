@@ -96,6 +96,8 @@ pub(super) fn plan_window(
             (Some(Function::Lag), [arg, rest @ ..]) => shift(arg, -1, rest, cols)?,
             (Some(Function::Lead), [arg, rest @ ..]) => shift(arg, 1, rest, cols)?,
             (Some(Function::FirstValue), [arg]) => pick(arg, Pick::First, window, cols)?,
+            (Some(Function::FirstPresent), [arg]) => pick(arg, Pick::FirstPresent, window, cols)?,
+            (Some(Function::LastPresent), [arg]) => pick(arg, Pick::LastPresent, window, cols)?,
             (Some(Function::LastValue), [arg]) => pick(arg, Pick::Last, window, cols)?,
             _ => return Err(PlanError::Unsupported(FUNCTIONS)),
         },

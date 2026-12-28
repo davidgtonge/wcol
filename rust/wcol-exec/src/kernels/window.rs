@@ -129,9 +129,10 @@ fn window_column(
     let mut extremes = Extremes {
         places: VecDeque::with_capacity(match window.function {
             WindowFunction::Pick {
-                row: Pick::Least | Pick::Greatest,
+                row: Pick::First | Pick::Last,
                 ..
-            } => sorted.len(),
+            } => 0,
+            WindowFunction::Pick { .. } => sorted.len(),
             _ => 0,
         }),
         read: 0,
@@ -275,11 +276,22 @@ impl<'a> Reads<'a> {
                 } => {
                     let rows = frame_rows(bounds, start..end, k, peer_end);
                     if let Some(arg) = arg {
+                        let better = |descending| {
+                            // A NULL is never compared: only rows with a value are.
+                            let nulls_first = false;
+                            let order = KeyOrder {
+                                descending,
+                                nulls_first,
+                            };
+                            move |row, later| cmp_cell(arg, row, later, order).is_lt()
+                        };
                         let row = match pick {
                             Pick::First => sorted[rows].first().copied(),
                             Pick::Last => sorted[rows].last().copied(),
-                            Pick::Least => extremes.of(arg, sorted, rows, false),
-                            Pick::Greatest => extremes.of(arg, sorted, rows, true),
+                            Pick::Least => extremes.of(arg, sorted, rows, better(false)),
+                            Pick::Greatest => extremes.of(arg, sorted, rows, better(true)),
+                            Pick::FirstPresent => extremes.of(arg, sorted, rows, |_, _| true),
+                            Pick::LastPresent => extremes.of(arg, sorted, rows, |_, _| false),
                         };
                         if let Some(row) = row {
                             values.copy(at, arg, row)?;
@@ -333,9 +345,10 @@ fn frame_rows(frame: Frame, partition: Range<usize>, k: usize, peer_end: usize) 
     }
 }
 
-/// Where a partition's sliding frame may yet have its least value, or its greatest: the places
-/// in the window's order of its rows with a value, but those with one as good at a later place,
-/// which outlasts them. So each is better than the next, and the first is the best. Each row
+/// Where a partition's sliding frame may yet have its best value, which is its least, its
+/// greatest, its first or its last: the places in the window's order of its rows with a value,
+/// but those no better than one at a later place, which outlasts them. So each is better than
+/// the next, and the first is the best. Each row
 /// joins and leaves at most once, so a wide frame costs no more than a narrow one.
 struct Extremes {
     places: VecDeque<usize>,
@@ -351,25 +364,21 @@ impl Extremes {
     }
 
     /// The row with the best value of `col` in the frame at `places` of `sorted`, if any has
-    /// one. A frame starts and ends no earlier than the one before it.
+    /// one, where `better` says whether a row's is better than a later one's. A frame starts and
+    /// ends no earlier than the one before it.
     fn of(
         &mut self,
         col: &PlainCol,
         sorted: &[usize],
         places: Range<usize>,
-        greatest: bool,
+        better: impl Fn(usize, usize) -> bool,
     ) -> Option<usize> {
-        // A NULL is never compared: it is skipped below.
-        let order = KeyOrder {
-            descending: greatest,
-            nulls_first: false,
-        };
         for place in self.read.max(places.start)..places.end {
             let row = sorted[place];
             if col.present[row] == 0 {
                 continue;
             }
-            let outlasts = |&last: &usize| cmp_cell(col, sorted[last], row, order).is_ge();
+            let outlasts = |&last: &usize| !better(sorted[last], row);
             while self.places.back().is_some_and(outlasts) {
                 self.places.pop_back();
             }

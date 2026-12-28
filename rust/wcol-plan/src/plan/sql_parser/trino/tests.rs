@@ -209,6 +209,10 @@ fn a_cast_names_its_type_as_trino_does() {
 #[test]
 fn says_what_may_differ() {
     for (sql, why) in [
+        (
+            "SELECT FIRST_VALUE(id IGNORE NULLS) OVER (ORDER BY id) AS h FROM t",
+            "IGNORE NULLS inside a call",
+        ),
         ("SELECT id / 2 AS h FROM t", "a division"),
         ("SELECT price / id AS h FROM t", "a division"),
         ("SELECT SUM(id) / 0 AS h FROM t", "a division"),

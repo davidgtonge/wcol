@@ -25,7 +25,7 @@ fn run(
     input: &[u8],
     mut next: impl FnMut() -> usize,
 ) -> (Vec<(FrameKind, Vec<u8>)>, StreamStatus, u64) {
-    let mut s = stream();
+    let mut s = StreamState::default();
     let mut at = 0;
     let mut out = Vec::new();
     loop {
@@ -51,11 +51,6 @@ fn run(
             done => return (out, done, carried(&s)),
         }
     }
-}
-
-/// A stream whose carry is allocated only when a frame is cut.
-fn stream() -> StreamState {
-    StreamState::new(Box::default())
 }
 
 /// Lend `bytes` as a buffer of its own.
@@ -119,7 +114,7 @@ fn frames_are_identical_however_buffers_cut_them() {
 #[test]
 fn a_buffer_of_whole_frames_is_read_in_place() {
     let (bytes, expect) = sample();
-    let mut s = stream();
+    let mut s = StreamState::default();
     let mut got = Vec::new();
     for (frame, whole) in split(&bytes).map(Result::unwrap) {
         lend_all(&mut s, whole);
@@ -139,7 +134,7 @@ fn a_buffer_of_whole_frames_is_read_in_place() {
 
 #[test]
 fn a_buffer_stays_lent_while_a_whole_frame_in_it_is_unread() {
-    let mut s = stream();
+    let mut s = StreamState::default();
     lend_all(&mut s, &[frame(4, b"first"), frame(4, b"second")].concat());
     let first = ready(&s);
     assert!(reclaim(&mut s).is_none());
@@ -156,7 +151,7 @@ fn a_buffer_stays_lent_while_a_whole_frame_in_it_is_unread() {
 /// only ones copied.
 #[test]
 fn a_frame_cut_by_a_buffers_end_is_carried() {
-    let mut s = stream();
+    let mut s = StreamState::default();
     let (small, cut) = (frame(4, b"small"), frame(4, &[3; 100]));
     lend_all(&mut s, &[&small[..], &cut[..10]].concat());
     skip(&mut s);
@@ -176,7 +171,7 @@ fn a_frame_cut_by_a_buffers_end_is_carried() {
 /// in-process buffer and one from outside is checked whole.
 #[test]
 fn a_stream_is_of_the_least_trusted_origin_lent_to_it() {
-    let mut s = stream();
+    let mut s = StreamState::default();
     let cut = frame(4, &[3; 100]);
     lend(&mut s, cut[..10].into(), 10, Origin::Process).unwrap();
     assert_eq!(origin(&s), Origin::Process);
@@ -193,7 +188,7 @@ fn a_stream_is_of_the_least_trusted_origin_lent_to_it() {
 /// A frame longer than several buffers is completed across them.
 #[test]
 fn a_frame_spanning_buffers_is_completed_from_each() {
-    let mut s = stream();
+    let mut s = StreamState::default();
     let long = frame(4, &[5; 1000]);
     for part in long[..long.len() - 1].chunks(300) {
         lend_all(&mut s, part);
@@ -211,7 +206,7 @@ fn a_frame_spanning_buffers_is_completed_from_each() {
 
 #[test]
 fn the_host_cannot_give_bytes_while_a_buffer_is_lent_or_after_the_end() {
-    let mut s = stream();
+    let mut s = StreamState::default();
     assert_eq!(
         lend(&mut s, vec![0; 4].into(), 5, Origin::Outside),
         Err(StreamError::Overfilled)
@@ -267,7 +262,7 @@ fn invalid_streams_are_reported() {
 
 #[test]
 fn the_stream_waits_for_eof_after_its_end_frame() {
-    let mut s = stream();
+    let mut s = StreamState::default();
     lend_all(&mut s, &end_frame());
     skip(&mut s);
     assert_eq!(inspect(&s), StreamStatus::NeedBytes);
@@ -282,17 +277,17 @@ fn the_stream_waits_for_eof_after_its_end_frame() {
 
 #[test]
 fn an_absent_stream_has_ended_but_only_a_stream_without_input_can_be_absent() {
-    let mut s = stream();
+    let mut s = StreamState::default();
     absent(&mut s).unwrap();
     assert_eq!(inspect(&s), StreamStatus::Ended);
     assert_eq!(absent(&mut s), Err(StreamError::AbsentAfterInput));
 
-    let mut ended = stream();
+    let mut ended = StreamState::default();
     end(&mut ended);
     assert_eq!(absent(&mut ended), Err(StreamError::AbsentAfterInput));
 
     // Bytes already consumed still count: the stream existed, and its End is missing.
-    let mut fed = stream();
+    let mut fed = StreamState::default();
     lend_all(&mut fed, &frame(4, b"rows"));
     skip(&mut fed);
     assert_eq!(absent(&mut fed), Err(StreamError::AbsentAfterInput));

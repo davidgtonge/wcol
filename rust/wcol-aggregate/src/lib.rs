@@ -65,6 +65,7 @@ pub mod table;
 mod testutil;
 pub mod text;
 
+#[cfg(feature = "test-support")]
 use core::num::NonZeroUsize;
 use core::ops::Range;
 
@@ -80,14 +81,16 @@ use grow::{opening, ORDER_BYTES};
 pub use key::{fingerprint, Fold, Layout};
 pub use machine::step;
 pub use receive::{input_carried, input_lend, input_reclaim};
+#[cfg(feature = "test-support")]
+pub use schema::canonical_key_hash;
+pub use schema::key_hash;
 use schema::Schema;
-pub use schema::{canonical_key_hash, key_hash};
 use spill::Decoded;
 pub use spill::{SpillStats, Volume};
 pub use state::Reducer;
 use state::{
-    Common, FoldScratch, Folded, Group, Input, OutputScratch, Phase, RebuildWait, ReceiveWait,
-    Resident, Scratch, Setup, SpillScratch, SpillWait, TakeScratch,
+    Common, Dims, FoldScratch, Folded, Group, Input, OutputScratch, Phase, RebuildWait,
+    ReceiveWait, Resident, Scratch, Setup, SpillScratch, SpillWait, TakeScratch,
 };
 pub use stats::ReduceStats;
 use stream::{FrameKind, StreamError, StreamState};
@@ -248,22 +251,28 @@ fn oom<E>(_: E) -> Error {
 
 impl Reducer {
     pub fn new(config: Config) -> Result<Self, ConfigError> {
-        Self::with_slices(config, NonZeroUsize::MAX)
+        let dims = dims(&config)?;
+        Self::of_dims(config, dims)
     }
 
     /// [`Reducer::new`], decoding at most `rows` rows at a time, so that a test's small frames and
     /// blocks take several slices each, as large ones do.
-    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     pub fn with_slices(config: Config, rows: NonZeroUsize) -> Result<Self, ConfigError> {
         let mut dims = dims(&config)?;
+        dims.frame_rows = dims.frame_rows.min(rows.get());
+        Self::of_dims(config, dims)
+    }
+
+    /// A reducer of `config`, whose sizes are `dims`.
+    fn of_dims(config: Config, dims: Dims) -> Result<Self, ConfigError> {
         // Every size below is part of this checked total, so none overflows.
         let growth = growth_bytes(&config)?;
         bytes(&config, &dims, dims.most_held, growth)?;
-        dims.frame_rows = dims.frame_rows.min(rows.get());
         let (s, rw) = (&config.schema, dims.row_words);
         let mut streams = vec_with(config.inputs)?;
         for _ in 0..config.inputs {
-            streams.push(StreamState::new(Box::default()));
+            streams.push(StreamState::default());
         }
         let states = (s.columns(), Widths::Narrowest);
         let opening = opening(&config, s);

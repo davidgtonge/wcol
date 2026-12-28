@@ -26,9 +26,9 @@ pub fn map<T: Sync, R: Send>(
         done
     };
     let mut done = thread::scope(|scope| {
-        // The calling thread is one of them.
+        // The calling thread is one of them, and does the work of any that cannot start.
         let others: Vec<_> = (1..at_once.min(items.len()))
-            .map(|_| scope.spawn(work))
+            .map_while(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
             .collect();
         let mut done = work();
         for other in others {

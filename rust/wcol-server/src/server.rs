@@ -24,6 +24,7 @@
 use std::borrow::Cow;
 use std::io::Read;
 use std::net::TcpListener;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -263,7 +264,13 @@ impl Server {
     fn query(&self, sql: &str, is_gone: &(dyn Fn() -> bool + Sync)) -> Reply {
         let stop = Stop::default();
         let mut watch = Watch::new(&stop, self.settings.time, is_gone);
-        let why = match self.answer(sql, &mut watch) {
+        // What a panic leaves is dropped with its query, or whole: turns, shares and locks.
+        let answered = catch_unwind(AssertUnwindSafe(|| self.answer(sql, &mut watch)));
+        let answered = answered.unwrap_or_else(|_| {
+            let why = "a fault while the query ran";
+            Err(WcolError::new(ErrorClass::Bug, why).into())
+        });
+        let why = match answered {
             Ok(answered) => {
                 let mut headers = vec![("server-timing", server_timing(&answered))];
                 if let Some(beside) = &self.athena {
@@ -576,6 +583,24 @@ mod tests {
         server.heavy_texts.add(LIGHT);
         assert!(answer(&server, LIGHT).is_ok());
         assert!(!server.heavy_texts.has(LIGHT));
+    }
+
+    #[test]
+    fn a_fault_while_a_query_runs_is_told_and_leaves_its_turn() {
+        let one = Settings {
+            at_once: 1,
+            wait: Duration::ZERO,
+            ..SETTINGS
+        };
+        let server = server(one);
+        let status = |is_gone: &(dyn Fn() -> bool + Sync)| {
+            let Reply::Json(status, ..) = server.query(LIGHT, is_gone) else {
+                panic!("no JSON");
+            };
+            status
+        };
+        assert_eq!(status(&|| panic!("a fault")), 500);
+        assert_eq!(status(&|| false), 200);
     }
 
     #[test]

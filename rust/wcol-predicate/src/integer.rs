@@ -65,13 +65,15 @@ impl IntPred {
                 list,
                 negated: false,
             } => !list.iter().any(|v| in_range(min, max, v)),
-            // Each number between them is listed: a list holds each once.
+            // Each number between them is listed: a list holds each once, so one of fewer is
+            // not counted through for every page.
             IntPred::In {
                 list,
                 negated: true,
             } => {
-                let listed = list.iter().filter(|&v| in_range(min, max, v)).count();
-                listed as i128 == i128::from(max) - i128::from(min) + 1
+                let between = i128::from(max) - i128::from(min) + 1;
+                let listed = || list.iter().filter(|&v| in_range(min, max, v)).count();
+                list.len() as i128 >= between && listed() as i128 == between
             }
         }
     }
@@ -119,7 +121,7 @@ fn exact_i64_from_f64(v: f64) -> Option<i64> {
 }
 
 /// The integers that compare so with `value`; `None` for a text, which is no number, or a NaN.
-pub fn compile_compare(op: CmpOp, value: &Literal) -> Option<IntPred> {
+pub(crate) fn compile_compare(op: CmpOp, value: &Literal) -> Option<IntPred> {
     match value {
         Literal::Int(v) => Some(int_pred(op, *v)),
         Literal::Float(bits) => number_pred(op, f64::from_bits(*bits)),
@@ -196,7 +198,7 @@ fn number_pred(op: CmpOp, v: f64) -> Option<IntPred> {
 
 /// The integers `values` lists, or, `negated`, all others; `None` where one is a text. A number
 /// that is no integer equals none.
-pub fn compile_in(values: &[Literal], negated: bool) -> Option<IntPred> {
+pub(crate) fn compile_in(values: &[Literal], negated: bool) -> Option<IntPred> {
     let mut list = Vec::with_capacity(values.len());
     for value in values {
         match value {
@@ -209,7 +211,7 @@ pub fn compile_in(values: &[Literal], negated: bool) -> Option<IntPred> {
 }
 
 /// Intersection of two predicates on the same column. `None` when they cannot fold into one.
-pub fn intersect(a: &IntPred, b: &IntPred) -> Option<IntPred> {
+pub(crate) fn intersect(a: &IntPred, b: &IntPred) -> Option<IntPred> {
     match (a, b) {
         (IntPred::Never, _) | (_, IntPred::Never) => Some(IntPred::Never),
         (IntPred::AnyValid, other) | (other, IntPred::AnyValid) => Some(other.clone()),
@@ -294,7 +296,12 @@ pub fn retain_ints(
 
 /// [`retain_ints`] from the mask's first row, testing only the rows selected: for a caller that
 /// knows them to be few.
-pub fn retain_few_ints(mask: &mut [u32], values: IntValues<'_>, present: &[u8], pred: &IntPred) {
+pub(crate) fn retain_few_ints(
+    mask: &mut [u32],
+    values: IntValues<'_>,
+    present: &[u8],
+    pred: &IntPred,
+) {
     match values {
         IntValues::I64(v) => retain_any(mask, 0, v, present, pred),
         IntValues::I32(v) => retain_any(mask, 0, v, present, pred),
@@ -404,6 +411,24 @@ mod tests {
         assert!(!number_pred(CmpOp::Eq, 2.5).unwrap().test(2));
         assert!(number_pred(CmpOp::Lt, 1e30).unwrap().test(i64::MAX));
         assert!(number_pred(CmpOp::Eq, f64::NAN).is_none());
+    }
+
+    #[test]
+    fn compiled_int_pred_variants_cover_the_enum() {
+        let compare = |op| compile_compare(op, &Literal::Int(1)).unwrap();
+        assert!(matches!(
+            compare(CmpOp::Eq),
+            IntPred::Range { lo: 1, hi: 1 }
+        ));
+        assert!(matches!(compare(CmpOp::NotEq), IntPred::NotEq(1)));
+        let one = [Literal::Int(1)];
+        let of = |values: &[Literal], negated| compile_in(values, negated).unwrap();
+        assert!(matches!(of(&[], false), IntPred::Never));
+        assert!(matches!(
+            of(&one, false),
+            IntPred::In { negated: false, .. }
+        ));
+        assert!(matches!(of(&one, true), IntPred::In { negated: true, .. }));
     }
 
     #[test]

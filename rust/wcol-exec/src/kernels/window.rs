@@ -9,7 +9,7 @@
 //!
 //! A rank with a limit ([`Window::at_most`]) keeps the first rows of each partition. A row past
 //! it stays past it whatever rows come later, and neither counts for those before it, so the
-//! rows need not all be in to drop it ([`cut`]).
+//! rows need not all be in to drop it ([`cut`]), nor all in one place ([`first_rows`]).
 
 use super::sort::{cmp_cell, cmp_rows, order_rows, ColData, GatheredRows, PlainCol, RowSortKey};
 use crate::program::types::{Frame, KeyOrder, Pick, Rank, Window, WindowAggregate, WindowFunction};
@@ -17,7 +17,8 @@ use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::OwnedWcolBatch;
+use wcol_data::mask::for_each_set;
+use wcol_data::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
 /// The most `window`'s values take for each row, each with whether it has one: a sum's, whatever
 /// it sums, before it narrows; and the place of each row a limit keeps. Its order of the rows
@@ -86,6 +87,31 @@ pub fn cut(batches: Vec<OwnedWcolBatch>, window: &Window) -> WcolResult<OwnedWco
     add_windows(&mut rows, std::slice::from_ref(window))?;
     rows.columns.retain(|column| column.id != window.column);
     rows.into_batch()
+}
+
+/// Those `window`'s limit keeps of the rows `selected` selects of `view`, mask words of its rows,
+/// or of all of them without: the rows [`cut`] would keep, found by the window's keys before any
+/// row is copied.
+pub(crate) fn first_rows(
+    view: &WcolBatch<'_>,
+    selected: Option<&[u32]>,
+    window: &Window,
+) -> WcolResult<SelectionMask> {
+    let mut rows = Vec::with_capacity(view.row_count);
+    match selected {
+        Some(words) => for_each_set(words, |row| rows.push(row)),
+        None => rows.extend(0..view.row_count),
+    }
+    let is_key = |column: &&WcolColumn<'_>| window.inputs().any(|key| key == column.column());
+    let columns: Vec<_> = view.columns.iter().filter(is_key).copied().collect();
+    let keys = WcolBatch::new(view.row_count, view.dict_scope, &columns)?;
+    let mut ranked = GatheredRows::gather(vec![OwnedWcolBatch::from_view(&keys, selected)?], &[])?;
+    add_windows(&mut ranked, std::slice::from_ref(window))?;
+    let mut kept = SelectionMask::with_rows(view.row_count);
+    for at in ranked.order() {
+        kept.set_selected(rows[at], true);
+    }
+    Ok(kept)
 }
 
 /// `window`'s value at each row of `columns`. `sorted` is the rows as they came, which those
@@ -480,8 +506,7 @@ impl Values {
                 Self::Float(vec![0.0; rows], vec![0; rows])
             }
             (WindowFunction::Aggregate { of, .. }, None) => {
-                let kind = of.kind();
-                return Err(format!("window {kind} of a column that is not a number").into());
+                return Err(format!("window {of} of a column that is not a number").into());
             }
             (WindowFunction::Shift { .. } | WindowFunction::Pick { .. }, None) => {
                 return Err("a window takes values of a column that is not a number".into())

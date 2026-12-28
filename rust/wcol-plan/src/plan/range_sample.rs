@@ -1,6 +1,7 @@
 //! Merge bounded composite-key samples from scan nodes into range split points.
 
 use crate::plan::physical_plan::{LeafStats, ParquetMetadataCatalog, PlaceError};
+use std::cmp::Ordering;
 use wcol_data::catalog::PhysicalType;
 use wcol_exec::kernels::range::compare_composite;
 use wcol_exec::program::types::{SortKey, SortTarget};
@@ -29,7 +30,8 @@ pub fn samples_from_catalog(
     footer_composite_samples(keys, metadata, SAMPLE_SIZE)
 }
 
-/// Sort sampled key rows and pick `partitions - 1` interior split keys from them.
+/// Sort sampled key rows and pick the interior split keys of `partitions` from them, each past the
+/// one before: a key of few values has fewer, as rows with one key all go to one partition.
 pub fn boundaries_from_samples(
     keys: &[SortKey],
     partitions: u32,
@@ -49,6 +51,9 @@ pub fn boundaries_from_samples(
         let pick = rank.min(samples.len().saturating_sub(1));
         splits.push(samples[pick].clone());
     }
+    splits.dedup_by(|split, before| {
+        compare_composite(keys, before, split, |value| Some(value)) == Ordering::Equal
+    });
     Ok(splits)
 }
 
@@ -198,6 +203,23 @@ mod tests {
         assert_eq!(splits.len(), 2);
         assert_eq!(splits[0][0], Literal::Int(33));
         assert_eq!(splits[1][0], Literal::Int(66));
+    }
+
+    /// A key of fewer values than partitions gives fewer, each split past the one before.
+    #[test]
+    fn a_key_of_few_values_has_no_split_twice() {
+        let splits = |max, order| {
+            let keys = [SortKey {
+                target: SortTarget::Column(0),
+                order,
+            }];
+            boundaries(&keys, 8, &catalog_int(5, max)).concat()
+        };
+        let ints = |values: &[i64]| values.iter().copied().map(Literal::Int).collect::<Vec<_>>();
+        let (up, down) = (KeyOrder::ASCENDING, KeyOrder::DESCENDING);
+        assert_eq!(splits(5, up), ints(&[5]));
+        assert_eq!(splits(7, up), ints(&[5, 6]));
+        assert_eq!(splits(7, down), ints(&[6, 5]));
     }
 
     #[test]

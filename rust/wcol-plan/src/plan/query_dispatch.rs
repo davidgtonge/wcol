@@ -311,20 +311,23 @@ pub(crate) fn plan_inlined(
 
 /// What the SQL frontend knows of a file's columns, `leaves`: of a step's, `numbers` too, what
 /// DuckDB computes each as, for a file says of a DECIMAL held in a double only that it is one. A
-/// file's own doubles are DOUBLEs.
+/// file's own floats are FLOATs and DOUBLEs.
 pub(crate) fn leaf_columns<'a>(
     leaves: &'a [Leaf],
     numbers: &[Option<NumberKind>],
 ) -> Vec<Column<'a>> {
-    let number = |at: usize| {
+    let number = |at: usize, leaf: &Leaf| {
         let known = numbers.get(at).copied().flatten();
-        known.unwrap_or(NumberKind::Double)
+        known.unwrap_or(match leaf.physical {
+            PhysicalType::Float => NumberKind::Single,
+            _ => NumberKind::Double,
+        })
     };
     (leaves.iter().enumerate())
         .map(|(at, leaf)| Column {
             name: leaf.name.as_str(),
             kind: leaf.physical.kind(),
-            numbers: Numbers::of(leaf.physical, number(at)),
+            numbers: Numbers::of(leaf.physical, number(at, leaf)),
             print: print(leaf.logical),
             side: None,
             read: is_read(leaf),

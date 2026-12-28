@@ -68,7 +68,7 @@ enum Token {
     AnyChar,
 }
 
-pub fn compile_text_compare(op: CmpOp, text: &str) -> Option<TextPred> {
+pub(crate) fn compile_text_compare(op: CmpOp, text: &str) -> Option<TextPred> {
     let bytes = Arc::from(text.as_bytes());
     match op {
         CmpOp::Eq => Some(TextPred::Eq(bytes)),
@@ -77,7 +77,7 @@ pub fn compile_text_compare(op: CmpOp, text: &str) -> Option<TextPred> {
     }
 }
 
-pub fn compile_text_in(values: &[&str], negated: bool) -> TextPred {
+pub(crate) fn compile_text_in(values: &[&str], negated: bool) -> TextPred {
     let mut list: Vec<Arc<[u8]>> = values.iter().map(|s| Arc::from(s.as_bytes())).collect();
     list.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
     list.dedup_by(|a, b| a == b);
@@ -91,7 +91,7 @@ pub fn compile_text_in(values: &[&str], negated: bool) -> TextPred {
 
 /// Compile a `LIKE` pattern. As in DuckDB: case-sensitive, no escape character, `%` is any
 /// run of characters and `_` exactly one UTF-8 character.
-pub fn compile_like(pattern: &str, negated: bool) -> TextPred {
+pub(crate) fn compile_like(pattern: &str, negated: bool) -> TextPred {
     let segments: Vec<Segment> = pattern.split('%').map(segment_of).collect();
     let has_any_char = pattern.contains('_');
     let literal = |seg: &Segment| -> Arc<[u8]> {
@@ -166,7 +166,7 @@ pub fn test_bytes(pred: &TextPred, slice: &[u8]) -> bool {
 }
 
 /// Apply `pred` to selected rows. Matches [`TextPred`] / [`LikeMatcher`] once, outside the row loop.
-pub fn retain_slices<'a>(
+pub(crate) fn retain_slices<'a>(
     pred: &TextPred,
     mask: &mut [u32],
     mut slice_of: impl FnMut(usize) -> Option<&'a [u8]>,
@@ -386,6 +386,43 @@ mod tests {
 
     fn like(pattern: &str, text: &str) -> bool {
         test_bytes(&compile_like(pattern, false), text.as_bytes())
+    }
+
+    #[test]
+    fn compiled_text_pred_variants_cover_the_enum() {
+        assert!(matches!(
+            compile_text_compare(CmpOp::Eq, "x").unwrap(),
+            TextPred::Eq(_)
+        ));
+        assert!(matches!(
+            compile_text_compare(CmpOp::NotEq, "x").unwrap(),
+            TextPred::Ne(_)
+        ));
+        assert!(matches!(
+            compile_text_compare(CmpOp::Eq, "").unwrap(),
+            TextPred::Eq(_)
+        ));
+        assert!(matches!(compile_text_in(&[], false), TextPred::Never));
+        let small = |values: &[&str], not: bool| {
+            matches!(
+                compile_text_in(values, not),
+                TextPred::In { list: TextList::Small(_), negated } if negated == not
+            )
+        };
+        assert!(small(&["a"], false) && small(&["a"], true) && small(&[], true));
+        let many: Vec<&str> = (0..12).map(|_| "x").collect();
+        // After dedup this is one value.
+        assert!(small(&many, false));
+        let distinct: Vec<String> = (0..12).map(|i| format!("v{i}")).collect();
+        let refs: Vec<&str> = distinct.iter().map(|s| s.as_str()).collect();
+        assert!(matches!(
+            compile_text_in(&refs, true),
+            TextPred::In {
+                list: TextList::Set(_),
+                negated: true
+            }
+        ));
+        assert!(matches!(compile_like("%", false), TextPred::Like { .. }));
     }
 
     #[test]

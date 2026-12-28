@@ -28,10 +28,7 @@ use wcol_plan::plan::ResultType;
 
 /// One, so that of rows that tie, a query's two runs keep the same.
 const THREADS: usize = 1;
-const LIMITS: Limits = Limits {
-    scans: 2,
-    memory: 1 << 30,
-};
+const LIMITS: Limits = Limits::new(2, 1 << 30);
 const HITS: &str = "data/hits_subset_500k.parquet";
 const DECIMALS: &str = "tests/fixtures/features/decimals.parquet";
 const BIGINTS: &str = "tests/fixtures/limits/duckdb_limits.parquet";
@@ -44,21 +41,12 @@ fn root() -> PathBuf {
 
 /// Table `name` of `files` under the repository's root.
 fn table(name: &str, files: &[&str]) -> Table {
-    Table {
-        name: name.into(),
-        files: files.iter().map(|file| root().join(file)).collect(),
-        types: Vec::new(),
-        uncut: false,
-    }
+    Table::new(name, files.iter().map(|file| root().join(file)).collect())
 }
 
 /// `sql` over `tables`.
 fn query(tables: Vec<Table>, sql: &str) -> WcolResult<Query> {
-    Ok(Query {
-        tables: Arc::new(Tables::open(tables)?),
-        sql: sql.into(),
-        limits: LIMITS,
-    })
+    Ok(Query::new(Arc::new(Tables::open(tables)?), sql, LIMITS))
 }
 
 /// `sql` over table `hits`, one file.

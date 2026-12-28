@@ -409,9 +409,12 @@ pub enum Expr<'a> {
     /// `*` without this many of its last columns, which a rewrite added ([`super::kept_rows`]):
     /// only a SELECT item.
     StarBut(usize),
-    /// `t.*`, each column of `t`: only a SELECT item, and none after [`super::qualify`], which
-    /// spells it out.
-    StarOf(Ident<'a>),
+    /// `t.*`, each column of `t`, or `*`, each of every table, without those `EXCLUDE` names: only
+    /// a SELECT item, and none after [`super::qualify`], which spells it out.
+    StarOf {
+        table: Option<Ident<'a>>,
+        exclude: Vec<Ident<'a>>,
+    },
     Ident(Ident<'a>),
     /// `t.c`, a column named with its table, which planning lowers to `c`, but in a join, where
     /// it names a side's column.

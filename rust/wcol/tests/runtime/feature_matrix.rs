@@ -44,7 +44,12 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("text functions: regexp_extract", &["E17"]),
     (
         "date and time functions and literals",
-        &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
+        &["E29", "E30", "E31", "E32", "F59", "F60", "F61"],
+    ),
+    (
+        "a subquery's DATE or TIMESTAMP in a HAVING, or its NULL, which has no type here, beside a \
+         text",
+        &["DW11", "DW15"],
     ),
     ("hash", &["E34"]),
     (
@@ -88,8 +93,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
-        &["S15", "S16", "S17", "S20"],
+        "USING SAMPLE, * REPLACE and read_parquet",
+        &["S15", "S17", "S20"],
     ),
     ("LIST and STRUCT columns", &["P12", "P13"]),
     (
@@ -121,6 +126,15 @@ const REFUSED: &[(&str, &[&str])] = &[
     (
         "DuckDB casts text compared with a number to the column's type; WCOL compares neither",
         &["F13", "F90", "F91", "F92"],
+    ),
+    (
+        "a subquery's TIMESTAMP in nanoseconds, finer than a literal's, which is in microseconds",
+        &["DW5"],
+    ),
+    (
+        "a TIMESTAMPTZ made a TIMESTAMP, or beside one: DuckDB's answer depends on the session's \
+         time zone",
+        &["DW75", "DW76"],
     ),
     (
         "a CAST to DOUBLE of a grouped text: the finaliser computes one of numbers alone. TRY_CAST runs",

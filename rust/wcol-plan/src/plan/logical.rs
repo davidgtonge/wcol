@@ -2,7 +2,7 @@
 
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::Computed;
-use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, SortKey, Window};
+use wcol_exec::program::types::{AggExpr, GroupValue, SortKey, Window};
 use wcol_predicate::Predicate;
 
 /// What a query asks of one table: a scan, its filter, its rows' windows and projection or an
@@ -82,7 +82,7 @@ impl Having {
 impl Aggregate {
     /// Whether it has a COUNT(DISTINCT), whose partials are pairs of a group and a value.
     pub fn has_distinct(&self) -> bool {
-        (self.aggregates.iter()).any(|agg| agg.kind == AggKind::CountDistinct)
+        (self.aggregates.iter()).any(|agg| agg.distinct().is_some())
     }
 
     /// The aggregate of its reducers' output: each COUNT(DISTINCT) folded to a COUNT, so that a

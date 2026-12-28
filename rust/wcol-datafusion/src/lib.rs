@@ -119,11 +119,7 @@ impl Asked {
     }
 
     fn query(&self) -> Query {
-        Query {
-            tables: Arc::clone(&self.tables),
-            sql: self.sql.clone(),
-            limits: self.limits,
-        }
+        Query::new(Arc::clone(&self.tables), &self.sql, self.limits)
     }
 
     fn schema(&self) -> Result<SchemaRef> {

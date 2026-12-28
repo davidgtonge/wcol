@@ -32,7 +32,7 @@ use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
 
 use crate::program::aggregates::{distinct_column, hashes_text_distinct};
-use crate::program::types::check_aggregates;
+use crate::program::types::AggExpr;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{holds_null, WcolBatch, WcolColumn};
@@ -198,7 +198,6 @@ impl Inputs {
         catalog: &[CatalogColumn],
         schema: &Schema,
     ) -> Result<Self, Unsupported> {
-        check_aggregates(&combine.aggregates).map_err(Unsupported::Invalid)?;
         let distinct = distinct_column(&combine.aggregates).map_err(Unsupported::Invalid)?;
         if schema.aggs().len() != combine.aggregates.len() {
             return Err(Unsupported::Invalid(
@@ -220,10 +219,16 @@ impl Inputs {
                 .aggregates
                 .iter()
                 .zip(schema.aggs())
-                .map(|(agg, &kind)| AggInput {
-                    agg: kind,
-                    column: agg.column,
-                    offset: agg.offset,
+                .map(|(agg, &kind)| {
+                    let (column, offset) = match *agg {
+                        AggExpr::CountStar => (None, 0),
+                        AggExpr::Of { column, offset, .. } => (Some(column), offset),
+                    };
+                    AggInput {
+                        agg: kind,
+                        column,
+                        offset,
+                    }
                 })
                 .collect(),
         })

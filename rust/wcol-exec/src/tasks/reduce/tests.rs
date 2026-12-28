@@ -15,12 +15,12 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version, changed};
 use crate::program::stream_program::plan_operator;
-use crate::program::types::AggKind;
+use crate::program::types::{AggExpr, AggKind};
 use crate::stream_pool::{PoolPorts, StreamPoolSession, STEP_FAILED};
 use crate::tasks::reduce::program::{decode_hash_reducer_program, HashReducerProgram, SpillTarget};
 use crate::testutil::{
-    self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
-    SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
+    self, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query, SpillHost,
+    GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
 };
 use crate::transport::port_budget::Slots;
 #[cfg(feature = "native")]
@@ -673,14 +673,14 @@ fn a_failure_says_what_its_reader_can_use() {
 
 #[test]
 fn a_count_distinct_is_every_groups_resident_spilled_and_ranked() {
-    let users = || vec![agg(AggKind::CountDistinct, Some(USER))];
-    let urls = || vec![agg(AggKind::CountDistinct, Some(URL))];
+    let users = || vec![AggExpr::of(AggKind::CountDistinct, USER)];
+    let urls = || vec![AggExpr::of(AggKind::CountDistinct, URL)];
     let q9 = || {
         vec![
-            agg(AggKind::Sum, Some(PRICE)),
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Avg, Some(REGION)),
-            agg(AggKind::CountDistinct, Some(USER)),
+            AggExpr::of(AggKind::Sum, PRICE),
+            AggExpr::CountStar,
+            AggExpr::of(AggKind::Avg, REGION),
+            AggExpr::of(AggKind::CountDistinct, USER),
         ]
     };
     let query = |group_by, aggregates| Query {
@@ -719,19 +719,19 @@ fn a_count_distinct_is_every_groups_resident_spilled_and_ranked() {
 
 #[test]
 fn approx_distinct_is_every_groups_resident_and_spilled() {
-    let a2 = || vec![agg(AggKind::ApproxDistinct, Some(USER))];
+    let a2 = || vec![AggExpr::of(AggKind::ApproxDistinct, USER)];
     let a3 = || {
         vec![
-            agg(AggKind::Sum, Some(PRICE)),
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Avg, Some(REGION)),
-            agg(AggKind::ApproxDistinct, Some(USER)),
+            AggExpr::of(AggKind::Sum, PRICE),
+            AggExpr::CountStar,
+            AggExpr::of(AggKind::Avg, REGION),
+            AggExpr::of(AggKind::ApproxDistinct, USER),
         ]
     };
     let a4 = || {
         vec![
-            agg(AggKind::ApproxDistinct, Some(USER)),
-            agg(AggKind::ApproxDistinct, Some(PRICE)),
+            AggExpr::of(AggKind::ApproxDistinct, USER),
+            AggExpr::of(AggKind::ApproxDistinct, PRICE),
         ]
     };
     let query = |group_by, aggregates| Query {

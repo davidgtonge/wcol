@@ -1,14 +1,16 @@
 //! The order a query's INNER JOINs run in, where it joins three or more tables: each join is a
 //! step that writes its rows for the next, so the smallest go first. Rows are estimated from the
 //! tables' footers alone. What every branch of an OR has is first taken out of it, for the equality
-//! of two tables there to join them. A pure rewrite of the syntax tree, after [`super::qualify`] has named
-//! each column's table and before [`super::nest_join`] makes each inner join a step.
+//! of two tables there to join them, and what its branches ask of one table is asked of that table
+//! too, for its scan to drop rows before any join. A pure rewrite of the syntax tree, after
+//! [`super::qualify`] has named each column's table and before [`super::nest_join`] makes each
+//! inner join a step.
 
 use super::fuse::{conjunction, conjuncts};
 use super::inline::grouped;
 use super::lower::same_name;
-use super::nest_join::{reads_only, tables};
-use super::walk::{exprs_mut, ons_mut, visit_mut};
+use super::nest_join::{reads_only, tables, tables_of};
+use super::walk::{children, exprs_mut, ons_mut, visit_mut};
 use super::{Expr, Ident, Join, JoinKind, Joined, SetOpKind, Source, TableShape, Written};
 use wcol_predicate::CmpOp;
 
@@ -52,14 +54,21 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> f64 {
         });
     }
     order_nested(query, &known);
-    if matches!(query.from.source, Source::Join(_)) {
+    let is_joined = matches!(query.from.source, Source::Join(_));
+    if is_joined {
         let ons = ons_mut(&mut query.from.source);
         ons.into_iter().chain(&mut query.where_).for_each(factor);
+    }
+    // Before an OR is asked of each table, as what it then asks keeps no fewer rows than it does.
+    let filter = query.where_.clone().map_or_else(Vec::new, conjuncts);
+    if is_joined {
+        let joined = tables_of(&query.from.source, None);
+        let ons = ons_mut(&mut query.from.source);
+        (ons.into_iter().chain(&mut query.where_)).for_each(|on| ask_each_table(on, &joined));
     }
     let several = leaves(&query.from.source) > 2;
     let reordered = several.then(|| reorder(query, &known)).flatten();
     let rows = reordered.unwrap_or_else(|| {
-        let filter = query.where_.clone().map_or_else(Vec::new, conjuncts);
         rows_of(&mut query.from.source, &known) * filter.iter().map(keeps).product::<f64>()
     });
     let rows = match (grouped(query), query.group_by.is_empty()) {
@@ -92,12 +101,6 @@ fn order_nested<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) {
 /// `(k AND a) OR (k AND b)` as `k AND (a OR b)`: an equality of two tables among them joins them,
 /// and a test of one table is that table's.
 fn factor(predicate: &mut Expr<'_>) {
-    fn branches<'a>(expr: &Expr<'a>) -> Vec<Vec<Expr<'a>>> {
-        match expr {
-            Expr::Or(left, right) => [branches(left), branches(right)].concat(),
-            expr => vec![conjuncts(expr.clone())],
-        }
-    }
     let mut branches = branches(predicate);
     let ([first, others @ ..], true) = (&branches[..], matches!(predicate, Expr::Or(..))) else {
         return;
@@ -117,6 +120,63 @@ fn factor(predicate: &mut Expr<'_>) {
     });
     if let Some(factored) = conjunction(shared.into_iter().chain(either).collect()) {
         *predicate = factored;
+    }
+}
+
+/// The conjuncts of each branch of `expr`, an OR, or of `expr` alone.
+fn branches<'a>(expr: &Expr<'a>) -> Vec<Vec<Expr<'a>>> {
+    match expr {
+        Expr::Or(left, right) => [branches(left), branches(right)].concat(),
+        expr => vec![conjuncts(expr.clone())],
+    }
+}
+
+/// `predicate`, each of its ORs with what it asks of each of `tables` alone after it ([`asked_of`]):
+/// `(a.x AND b.y) OR (a.z AND b.w)` also `(a.x OR a.z) AND (b.y OR b.w)`. The OR stays, as those
+/// two hold of more rows.
+fn ask_each_table<'a>(predicate: &mut Expr<'a>, tables: &[Ident<'a>]) {
+    let asked = conjuncts(predicate.clone()).into_iter().flat_map(|one| {
+        let own = (tables.iter())
+            .filter_map(|table| asked_of(*table, &one))
+            .collect::<Vec<_>>();
+        [one].into_iter().chain(own)
+    });
+    if let Some(asked) = conjunction(asked.collect()) {
+        *predicate = asked;
+    }
+}
+
+/// What `either`, an OR, asks of `table` alone: the OR of the plain tests ([`is_plain`]) each of
+/// its branches has of it. `None` where a branch has none, whose rows may then be any, or `either`
+/// reads no other table.
+fn asked_of<'a>(table: Ident<'a>, either: &Expr<'a>) -> Option<Expr<'a>> {
+    if !matches!(either, Expr::Or(..)) || reads_only(either, &[table]) {
+        return None;
+    }
+    let own = |one: &Expr<'a>| {
+        let of_table = reads_only(one, &[table]) && !reads_only(one, &[]);
+        of_table && is_plain(one)
+    };
+    let asked: Option<Vec<_>> = (branches(either).into_iter())
+        .map(|branch| conjunction(branch.into_iter().filter(own).collect()))
+        .collect();
+    (asked?.into_iter()).reduce(|left, right| Expr::Or(Box::new(left), Box::new(right)))
+}
+
+/// Whether `test` computes nothing of the columns it compares: it can't fail on a row, which it
+/// is now asked of before a join that may drop that row, and a scan can run it.
+fn is_plain(test: &Expr<'_>) -> bool {
+    match test {
+        Expr::Qualified { .. } | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) => true,
+        Expr::Compare { .. }
+        | Expr::Like { .. }
+        | Expr::Between { .. }
+        | Expr::In { .. }
+        | Expr::IsNull { .. }
+        | Expr::Not(_)
+        | Expr::And(..)
+        | Expr::Or(..) => children(test).into_iter().all(is_plain),
+        _ => false,
     }
 }
 
@@ -183,13 +243,12 @@ struct Link<'a> {
     on: Expr<'a>,
 }
 
-/// `query`'s INNER JOINs, three or more leaves, as one after another: first the two leaves whose
-/// join has the fewest rows, then each time the leaf that leaves the fewest. Each equality of two
-/// leaves is in the ON of the join that first has both, every other predicate in the WHERE. An
-/// outer join comes first, as it is a step wherever it is, and a join of leaves before it would be
-/// one more. A leaf that nothing equates with those before it comes last, unless every join has an
-/// ON as written, which may equate it with several: `None` then, and `query` as it was. The rows it
-/// is estimated to have.
+/// `query`'s INNER JOINs, three or more leaves, as one after another, in the order whose joins make
+/// the fewest rows ([`sequence`]). Each equality of two leaves is in the ON of the join that first
+/// has both, every other predicate in the WHERE. An outer join comes first, as it is a step wherever
+/// it is, and a join of leaves before it would be one more. A leaf that nothing equates with those
+/// before it comes last, unless every join has an ON as written, which may equate it with several:
+/// `None` then, and `query` as it was. The rows it is estimated to have.
 fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f64> {
     let on_each = on_each(&query.from.source);
     let mut predicates = query.where_.clone().map_or_else(Vec::new, conjuncts);
@@ -223,15 +282,47 @@ fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f
     Some(rows)
 }
 
-/// The places of `leaves` in the order that should make the fewest rows, by `links`: from a side
-/// that is a JOIN already, else the pair that makes the fewest, each next leaf the one that makes
-/// the fewest with those before it. With it, the rows it makes; `None` where a leaf is linked to
-/// none of those before it and `on_each` asks that each is.
+/// The places of `leaves` in the order whose joins should make the fewest rows in all, by `links`:
+/// of the orders from each leaf ([`sequence_from`]), or from a side that is a JOIN already. The
+/// smallest join of two is no guide by itself: TPC-H's nations and suppliers make the fewest rows,
+/// and leave no way on but every row of lineitem. A leaf without a link is first only where none has
+/// one, as every row of the next would be joined to it. With it, the rows it makes; `None` where a
+/// leaf is linked to none of those before it and `on_each` asks that each is. Of orders that make as
+/// many, it is the one from the leaf written first.
 fn sequence(
     leaves: &[Leaf<'_, '_>],
     links: &[Link<'_>],
     on_each: bool,
 ) -> Option<(Vec<usize>, f64)> {
+    let outer = |leaf: &Leaf<'_, '_>| matches!(leaf.joined.source, Source::Join(_));
+    let outer = leaves.iter().position(outer);
+    let is_first = |&at: &usize| match outer {
+        Some(outer) => at == outer,
+        None => links.is_empty() || links.iter().any(|link| link.leaves.contains(&at)),
+    };
+    (0..leaves.len())
+        .filter(is_first)
+        .filter_map(|first| sequence_from(first, leaves, links, on_each))
+        .min_by(|a, b| a.made.total_cmp(&b.made))
+        .map(|best| (best.places, best.rows))
+}
+
+/// An order of joins: its leaves' places, the rows its last join makes, and those all of its joins
+/// do.
+struct Sequence {
+    places: Vec<usize>,
+    rows: f64,
+    made: f64,
+}
+
+/// The order of `leaves` from `first`, each next one that which makes the fewest rows with those
+/// before it, as [`sequence`] has it.
+fn sequence_from(
+    first: usize,
+    leaves: &[Leaf<'_, '_>],
+    links: &[Link<'_>],
+    on_each: bool,
+) -> Option<Sequence> {
     // The rows of a join of `rows` rows of the leaves `before` with leaf `at`: `None` where
     // nothing equates the two.
     let joined_rows = |rows: f64, before: &[usize], at: usize| -> Option<f64> {
@@ -248,29 +339,26 @@ fn sequence(
         let values = values?.min(other).min(leaves[at].rows).max(1.0);
         Some((rows * leaves[at].kept / values).max(1.0))
     };
-    let pairs = links.iter().map(|link| {
-        let [a, b] = link.leaves;
-        (a, joined_rows(leaves[a].kept, &[a], b).unwrap_or(f64::MAX))
-    });
-    let fewest = pairs.min_by(|a, b| a.1.total_cmp(&b.1));
-    let outer = |leaf: &Leaf<'_, '_>| matches!(leaf.joined.source, Source::Join(_));
-    let first = (leaves.iter().position(outer))
-        .or(fewest.map(|(at, _)| at))
-        .unwrap_or(0);
-    let (mut sequence, mut rows) = (vec![first], leaves[first].kept);
-    while sequence.len() < leaves.len() {
-        let left = || (0..leaves.len()).filter(|at| !sequence.contains(at));
-        let linked = left().filter_map(|at| Some((at, joined_rows(rows, &sequence, at)?)));
+    let mut found = Sequence {
+        places: vec![first],
+        rows: leaves[first].kept,
+        made: 0.0,
+    };
+    while found.places.len() < leaves.len() {
+        let left = || (0..leaves.len()).filter(|at| !found.places.contains(at));
+        let linked =
+            left().filter_map(|at| Some((at, joined_rows(found.rows, &found.places, at)?)));
         let next = linked.min_by(|a, b| a.1.total_cmp(&b.1));
         if next.is_none() && on_each {
             return None;
         }
-        let next = next.or_else(|| left().next().map(|at| (at, rows * leaves[at].kept)));
+        let next = next.or_else(|| left().next().map(|at| (at, found.rows * leaves[at].kept)));
         let Some((at, joined)) = next else { break };
-        sequence.push(at);
-        rows = joined;
+        found.places.push(at);
+        found.rows = joined;
+        found.made += joined;
     }
-    Some((sequence, rows))
+    Some(found)
 }
 
 /// `leaves` joined in the order of `sequence`, each link the ON of the first JOIN that has both

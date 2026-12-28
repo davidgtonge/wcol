@@ -1,3 +1,5 @@
+//! For WCOL's own crates, and hidden from the docs: programs ask a [`query`](crate::query).
+//!
 //! The `wcol` command: one SQL query over Parquet or CSV files on the native host. What it takes,
 //! what it prints and how it exits are in `docs/command.md`. The binary and the npm package's
 //! `wcol` both call [`run`].
@@ -40,19 +42,13 @@ fn answer(
     let started = Instant::now();
     let (tables, asked) = open(args.tables.clone())?;
     let scans = || tables.scans(takes.on.workers(), takes.budget);
-    let limits = Limits {
-        scans: args.settings.nodes.map_or_else(scans, NonZeroU32::get),
-        memory: takes.budget,
-    };
+    let scans = args.settings.nodes.map_or_else(scans, NonZeroU32::get);
+    let limits = Limits::new(scans, takes.budget);
     let executor = match takes.on {
         On::Own => Executor::Single(Order::Tiers),
         On::Workers(workers) => Executor::Threads(tables.threads(workers.get())),
     };
-    let query = Query {
-        tables: Arc::new(tables),
-        sql: args.sql.clone(),
-        limits,
-    };
+    let query = Query::new(Arc::new(tables), &args.sql, limits);
     let (tasks, wrote) = match &args.output {
         None => {
             let ran = query.json(args.settings.row_cap, executor)?;

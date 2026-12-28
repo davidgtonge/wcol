@@ -19,6 +19,23 @@ COPY (SELECT * FROM (VALUES
  (1, DATE '2020-01-02', TIMESTAMP '2020-01-02 03:04:05.123456', 12.34::DECIMAL(10,2), 18446744073709551615::UBIGINT, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID, TIME '01:02:03', 4000000000::UINTEGER),
  (2, DATE '1969-12-31', TIMESTAMP '1999-12-31 23:59:59', -0.5::DECIMAL(10,2), 1::UBIGINT, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID, TIME '23:00:00', 1::UINTEGER)
 ) t(id, dt, ts, dec, ub, uu, tm, ui)) TO 'types.parquet' (FORMAT parquet);
+-- Dates and times of every unit: from the first a DATE holds, the infinite, two in a year BC,
+-- fractions whose last digits are zeros, and NULLs.
+COPY (SELECT id::INTEGER AS id, name, d::DATE AS d, ts::TIMESTAMP AS ts, tz::TIMESTAMPTZ AS tz,
+  ms::TIMESTAMP_MS AS ms, ns::TIMESTAMP_NS AS ns FROM (VALUES
+  (1, 'first', '5877642-06-25 (BC)', '290309-12-22 (BC) 00:00:00', '290309-12-22 (BC) 00:00:00+00', '0044-03-15 (BC) 12:00:00.25', '1677-09-22 00:00:00'),
+  (2, 'least', '-infinity', '-infinity', '-infinity', '0001-01-01 00:00:00', '1969-12-31 23:59:59.999999999'),
+  (3, 'ides', '0044-03-15 (BC)', '0044-03-15 (BC) 23:59:59.5', '0044-03-15 (BC) 23:59:59.5+00', '1969-12-31 23:59:59.9', '1970-01-01 00:00:00'),
+  (4, 'era', '0001-12-31 (BC)', '0001-01-01 00:00:00', '0001-01-01 00:00:00+00', '1970-01-01 00:00:00', '2026-01-02 03:04:05.12'),
+  (5, NULL, NULL, NULL, NULL, NULL, NULL),
+  (6, 'before', '1969-12-31', '1969-12-31 23:59:59.999999', '1969-12-31 23:59:59.999999+00', '1969-12-31 23:59:59.999', '1969-12-31 23:59:59.1'),
+  (7, 'day', '2026-01-02', '2026-01-02 03:04:05.12', '2026-01-02 03:04:05.12+00', '2026-01-02 03:04:05.12', '2026-01-02 03:04:05.000000001'),
+  (8, 'day', '2026-01-02', '2026-01-02 03:04:05', '2026-01-02 05:04:05+02', '2026-01-02 03:04:05', '2026-01-02 03:04:05'),
+  (9, NULL, '2026-01-03', '2026-01-03 00:00:00.000001', '2026-01-03 00:00:00.000001+00', '2026-01-03 00:00:00.001', '2026-01-03 00:00:00.0001'),
+  (10, 'far', '10000-01-01', '10000-01-01 00:00:00.1', '10000-01-01 00:00:00.1+00', '9999-12-31 23:59:59.999', '2262-04-11 23:47:16.854775806'),
+  (11, 'last', '5881580-07-10', '294247-01-10 04:00:54.775806', '294247-01-10 04:00:54.775806+00', '294247-01-10 04:00:54.775', NULL),
+  (12, 'greatest', 'infinity', 'infinity', 'infinity', NULL, NULL))
+  t(id, name, d, ts, tz, ms, ns)) TO 'times.parquet' (FORMAT parquet);
 COPY (SELECT * FROM (VALUES
  (1, [1,2,3], {'a': 1, 'b': 'x'}, MAP {'k': 1}),
  (2, [], {'a': 2, 'b': NULL}, MAP {}),
@@ -84,3 +101,16 @@ COPY (
       (2, 0.1), (2, 'nan'), (2, 1e10), (2, NULL), (3, 1.5), (3, 'inf'), (3, 'inf'), (3, -2.25),
       (4, '-inf'), (4, 'inf'), (4, NULL), (5, 'nan'), (5, 'nan'), (6, NULL)) u(g, v))
 ) TO 'tests/fixtures/features/floats.parquet' (FORMAT parquet);
+
+-- Orders as a data warehouse's models read them: times without a zone, with one, in milliseconds
+-- and in nanoseconds, a BOOLEAN and a text, each some NULL; by DuckDB 2.0.1.
+COPY (SELECT i::INTEGER AS id, (i * 7 % 6)::BIGINT AS customer,
+             (ARRAY['paid', 'open', 'void', NULL])[i * 5 % 7 % 4 + 1] AS status,
+             DATE '2026-01-01' + (i * 11 % 40)::INTEGER AS day,
+             TIMESTAMP '2026-01-01 10:00:00.000001' + INTERVAL (i * 13 % 40 * 100003) SECOND AS created_at,
+             CASE WHEN i % 9 <> 4 THEN TIMESTAMPTZ '2026-02-01 00:30:00.5+00' - INTERVAL (i * 17 % 40 * 1801) SECOND END AS seen_at,
+             (TIMESTAMP '1969-12-31 23:59:59.75' + INTERVAL (i * 250) MILLISECOND)::TIMESTAMP_MS AS sent_ms,
+             (TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (i) DAY)::TIMESTAMP_NS AS sent_ns,
+             CASE WHEN i % 7 <> 3 THEN i * 5 % 3 = 0 END AS gift,
+             (i * 37 % 101) / 8.0::DOUBLE AS amount
+      FROM range(40) t(i)) TO 'tests/fixtures/features/orders.parquet' (FORMAT parquet);

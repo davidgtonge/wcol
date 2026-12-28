@@ -169,8 +169,8 @@ fn rows_go_on_in_the_order_they_came() {
 /// A limit keeps the rows a rank numbers up to it: ROW_NUMBER as many as it says, of rows tied
 /// on the order those that came first; RANK every row tied with the last; DENSE_RANK every row
 /// of as many values. NULLs are tied, and last, in a partition of their own too. Cut as the
-/// rows come, a batch or several at a time, they are the rows kept of them all at once, ranked
-/// alike.
+/// rows come, a batch or several at a time, or each batch by itself before any is copied, they
+/// are the rows kept of them all at once, ranked alike.
 #[test]
 fn a_limit_keeps_the_first_rows_of_each_partition() {
     // Partition 1: 7 three times, 5 twice, NULL twice; partition 2: NULL twice; NULL's: 1.
@@ -304,6 +304,11 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
                 held = vec![cut(held, &limited).unwrap()];
             }
             assert_eq!(kept(&held, &limited), expected, "{limited:?} by {step}");
+            let firsts: Vec<_> = (0..10)
+                .step_by(step)
+                .map(|at| firsts(&rows(at..(at + step).min(10)), None, &limited))
+                .collect();
+            assert_eq!(kept(&firsts, &limited), expected, "{limited:?} each {step}");
         }
     }
 }
@@ -312,6 +317,38 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
 fn add(rows: &mut OwnedWcolBatch, column: OwnedColumn) {
     rows.append_columns(OwnedWcolBatch::of_columns(vec![column]).unwrap())
         .unwrap();
+}
+
+/// The rows of `batch` [`first_rows`] keeps, copied.
+fn firsts(batch: &OwnedWcolBatch, selected: Option<&[u32]>, window: &Window) -> OwnedWcolBatch {
+    let mut buf = Vec::new();
+    let view = batch.view_with(&mut buf);
+    let first = first_rows(&view, selected, window).unwrap();
+    OwnedWcolBatch::from_view(&view, first.words()).unwrap()
+}
+
+/// A rank of a batch's rows is of those its selection keeps, in partitions of text too: a row it
+/// drops takes no other's place, and stays dropped.
+#[test]
+fn the_first_rows_are_of_those_selected() {
+    let mut rows = batch(&[&[Some(4), Some(1), Some(3), Some(2), Some(9)]]);
+    let text = b"abaabb".to_vec();
+    add(
+        &mut rows,
+        OwnedColumn::utf8(1, vec![0, 1, 2, 3, 4, 6], text, vec![1; 5]),
+    );
+    let limited = window(first(Rank::RowNumber, 1), &[1], &[key(0, false)]);
+    // "a" has 4, 3 and 2, "b" 1 and "bb" 9.
+    let all = firsts(&rows, None, &limited);
+    assert_eq!(cells(&all, 0), strings(&["1", "2", "9"]));
+    let mut selected = SelectionMask::with_rows(5);
+    for row in [0, 2, 4] {
+        selected.set_selected(row, true);
+    }
+    let some = firsts(&rows, selected.words(), &limited);
+    assert_eq!(cells(&some, 0), strings(&["3", "9"]));
+    let none = SelectionMask::with_rows(5);
+    assert_eq!(firsts(&rows, none.words(), &limited).row_count(), 0);
 }
 
 /// A rank beside a limited one, of its partition and order, ranks the rows it keeps as it does

@@ -15,17 +15,10 @@ use wcol::query::{Limits, Query, Table, Tables};
 use wcol::Threads;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let table = Table {
-        name: "hits".into(),
-        files: vec!["hits.parquet".into()],
-        types: Vec::new(),
-        uncut: false,
-    };
-    let query = Query {
-        tables: Arc::new(Tables::open(vec![table])?),
-        sql: "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL".into(),
-        limits: Limits { scans: 8, memory: 4 << 30 },
-    };
+    let table = Table::new("hits", vec!["hits.parquet".into()]);
+    let tables = Arc::new(Tables::open(vec![table])?);
+    let by_url = "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL";
+    let query = Query::new(tables, by_url, Limits::new(8, 4 << 30));
     let stop = Arc::new(AtomicBool::new(false));
     // Arrow's C stream, which every version of every Arrow library reads.
     let _answer = query.arrow_stream(Threads::new(8), stop)?;

@@ -28,23 +28,11 @@ fn root() -> PathBuf {
 }
 
 fn query(tables: Arc<Tables>, sql: &str) -> Query {
-    Query {
-        tables,
-        sql: sql.into(),
-        limits: Limits {
-            scans: 1,
-            memory: 1 << 30,
-        },
-    }
+    Query::new(tables, sql, Limits::new(1, 1 << 30))
 }
 
 fn files(name: &str, paths: Vec<PathBuf>) -> Table {
-    Table {
-        name: name.into(),
-        files: paths,
-        types: Vec::new(),
-        uncut: false,
-    }
+    Table::new(name, paths)
 }
 
 /// `sql`'s answer over `tables`, its rows in the order of their text.
@@ -415,14 +403,7 @@ fn scans_share_a_large_table_and_join_it_to_a_file() {
     let hits = files("hits", vec![root().join(HITS)]);
     let tables = Arc::new(with(Tables::open(vec![hits]).unwrap(), "t", batches).unwrap());
     let run = |sql: &str| {
-        let query = Query {
-            tables: Arc::clone(&tables),
-            sql: sql.into(),
-            limits: Limits {
-                scans: 4,
-                memory: 1 << 30,
-            },
-        };
+        let query = Query::new(Arc::clone(&tables), sql, Limits::new(4, 1 << 30));
         let run = query.json(0, Executor::Threads(Threads::new(4))).unwrap();
         let answer: Value = serde_json::from_str(&run.json).unwrap();
         answer["rows"].to_string()

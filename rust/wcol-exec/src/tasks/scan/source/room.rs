@@ -1,6 +1,6 @@
 //! The scanner's room for pages and dictionaries, which grows as the host grants it.
 
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_parquet::{Budgets, Error, NeedRoom, Shortage, TooLarge};
 
 use crate::transport::spill::{Grant, GrowPlan, Room};
@@ -91,6 +91,19 @@ impl ScannerRoom {
         self.held.ask_to_move(self.charge(wanted), moved);
         self.wanted = Some((wanted, need));
         true
+    }
+}
+
+/// The scan's error for a page or dictionary that `lacks` room and that [`ScannerRoom::ask`] does
+/// not ask for: the footer's bounds hold every one of the sizes it gives, so the file contradicts
+/// itself, and no more memory would mend it.
+pub(super) fn past_footer(lacks: WcolError) -> WcolError {
+    let message =
+        format!("{lacks}: more than the file's footer says its pages and dictionaries take");
+    let error = WcolError::new(ErrorClass::BadInput, message);
+    match lacks.source() {
+        Some(source) => error.of_source(source),
+        None => error,
     }
 }
 

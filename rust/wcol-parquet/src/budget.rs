@@ -10,6 +10,7 @@ use crate::column::{ChunkReader, Dictionaries, IdRoom, Output};
 use crate::encoding::{self, Encoding, Physical};
 use crate::footer::{self, Footer, Unsupported};
 use crate::schedule::{Buffer, Chunk};
+use crate::window::Data;
 use crate::{codec, fusion, Config, Error, Setting};
 
 /// What [`Scanner::new`] allocates for `config`, exactly: the scan's whole memory.
@@ -79,7 +80,7 @@ pub fn reservation(footer: &Footer, config: &Config) -> Result<Reservation, Erro
         ]),
         reads: sum(&[
             bytes::<Buffer>(config.window),
-            bytes::<Box<[u8]>>(config.window),
+            bytes::<Data>(config.window),
             config.window.saturating_mul(config.read_bytes),
         ]),
         header: config.header_bytes,
@@ -373,6 +374,9 @@ pub(crate) fn check(footer: &Footer, config: &Config) -> Result<(), Error> {
             queued_row_groups: 0,
             ..
         } => return fail(Setting::QueuedRowGroups),
+        &Config { string_bytes, .. } if u32::try_from(string_bytes).is_err() => {
+            return fail(Setting::StringBytes)
+        }
         _ => {}
     }
     Ok(())

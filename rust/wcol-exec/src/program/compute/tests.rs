@@ -12,6 +12,17 @@ fn expressions_round_trip() {
         ColumnExpr::Constant(Value::Float((-0.5f64).to_bits())),
         ColumnExpr::CharLength { text: 3 },
         ColumnExpr::Fingerprint { text: 3 },
+        ColumnExpr::Printed {
+            column: 3,
+            print: PrintedTime::Date,
+        },
+        ColumnExpr::Printed {
+            column: 300,
+            print: PrintedTime::Timestamp {
+                unit: TimeUnit::Nanos,
+                utc: true,
+            },
+        },
         ColumnExpr::FingerprintHigh { low: 4 },
         ColumnExpr::DatePart {
             column: 3,

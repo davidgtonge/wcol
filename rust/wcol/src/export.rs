@@ -34,6 +34,7 @@ use wcol_host::file_at::{storage_failed, write_next};
 /// batches' room from the start (`parquet_sink_bytes`), so they decide how little memory a wide
 /// export runs in. One thread exports ClickBench's 105 columns from Parquet within 320 MiB, most
 /// of it the reader's.
+#[doc(hidden)]
 pub const BATCH_ROWS: u32 = 8192;
 
 /// Where an export goes: a name that nothing has yet.
@@ -82,6 +83,7 @@ const ROW_GROUP_ROWS: u32 = 122_880;
 /// The job that exports `sql` over `tables` to `target`, in row groups of at most `row_group_rows`,
 /// or as large as DuckDB's: as [`json_job`](crate::native_job::json_job) asks for one that answers
 /// in JSON.
+#[doc(hidden)]
 pub fn parquet_job(
     tables: &[NativeTable<'_>],
     sql: &str,
@@ -411,6 +413,7 @@ impl Whole {
 ///
 /// [`Query::export`]: crate::query::Query::export
 #[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub fn run_export(
     on: &Runner,
     request: &PlanRequest,

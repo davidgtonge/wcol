@@ -124,7 +124,7 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
     natively (`read_lend`, `read_give_back`), written in place on Workers (`read_room`,
     `read_landed`). A claim's answer and a page copy's read go in with
     `complete_read_at(ticket, Vec<u8>)`. Claims are reads at `CLAIM_TICKETS`.
-  - **Spill:** `spill_op` and its buffers, then `complete_spill`.
+  - **Spill:** `host_op`, what the task waits on its host for, then `complete_spill`.
 - **The Workers loop** (`src/runtime/host/stream-pool.ts`, `run`):
   - up to `STEPS_PER_RUN` (64) steps of `wcs_sp_step(handle, 100)`;
   - a read the session offers is taken, started, and stepping goes on;
@@ -536,7 +536,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     in a folder for each `partitionBy` value (`export/split.rs`). It has no manifest: once it has
     its name, every file in it is whole. A sorted export has a range worker, and so a file, for
     each thread, as far as its rows and the workers' sinks fit the budget, the sinks in a quarter
-    of it (`range_sort::shared_partitions`).
+    of it (`range_sort::shared_partitions`). A key of few values has fewer: a value's rows are all
+    one worker's.
   - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
     other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
     one footer places every row group, by the plan of a bucket export's concat
@@ -553,8 +554,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     Its scans take turns where they do not fit together, and wait for room for a large page or
     long text, which a small budget may still refuse
     (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.
-- **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
-  same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
+- **Spill:** reducer v2's three spill ops (`HostOp::Put`, `Commit` and `Read`) go to files. The
+  R2 pool driver is told the same ones, as codes, so v2 sees no difference. A file takes parts of any
   size, so the host opens each session with `RunParts::Any` (`wiring::Sizes`, which its floor
   is counted from too): each of the reducer's writes is a part, and there is no 5 MiB part
   buffer, which R2's equal parts need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers pass). Tested
@@ -1109,8 +1110,8 @@ finished scans have released.
   sums are the exception: they depend on the order they add in (one-host.md decision 6).
 - **Built:** `run_native(exec, sources, executor)` takes `Executor::Single(Order::Tiers)`,
   `Executor::Single(Order::Seeded(seed))` (reads and spill complete after a seeded delay of up
-  to `MAX_IO_DELAY` steps), or `Executor::Threads(Threads { workers, io, io_places,
-  io_jitter })`.
+  to `MAX_IO_DELAY` steps), or `Executor::Threads(threads)`, whose `Threads` has
+  `workers`, `io`, `io_places` and `io_jitter`.
 - **Tested:** `executors()` (`wcol/tests/common/jobs.rs`) is tier order, 20 seeds, and the
   threaded executor at 1, 2, 4 and 8 workers, with read jitter, and with a one-place
   submission queue. Row, aggregate, hash, export and failure jobs run on all of them

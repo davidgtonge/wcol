@@ -358,8 +358,9 @@ fn next_rows(scan: &mut ParquetScan, file: &[u8]) -> WcolResult<Option<usize>> {
 }
 
 /// A page past its room waits for the host's answer, however often the scan is stepped: with the
-/// room, its rows come. Refused it, and past the footer's bound, where there is none to ask for,
-/// the scan ends, and says what it lacked.
+/// room, its rows come. Refused it, the scan ends, and says what it lacked. So it does past the
+/// footer's bound, where there is none to ask for: that is the file's fault, whose page is larger
+/// than its footer says.
 #[test]
 fn a_scan_with_no_room_for_a_page_ends_and_does_not_ask_for_ever() {
     let file = one_page_file();
@@ -381,8 +382,12 @@ fn a_scan_with_no_room_for_a_page_ends_and_does_not_ask_for_ever() {
     let mut past_bound = short_of_room(&file, 400);
     for _ in 0..2 {
         let error = next_rows(&mut past_bound, &file).unwrap_err();
-        assert_eq!(error.class(), ErrorClass::Refused);
-        assert_eq!(error.as_str(), lacks);
+        assert_eq!(error.class(), ErrorClass::BadInput);
+        assert_eq!(error.source(), Some(0));
+        assert_eq!(
+            error.as_str(),
+            format!("{lacks}: more than the file's footer says its pages and dictionaries take")
+        );
     }
     assert!(past_bound.growth().is_none(), "there is none to ask for");
 }

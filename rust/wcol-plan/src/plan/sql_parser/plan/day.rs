@@ -122,7 +122,7 @@ impl Columns<'_, '_> {
     }
 
     /// DATE or TIMESTAMP column `id` as a TIMESTAMP that counts `unit`, no coarser than its own.
-    fn in_unit(&mut self, id: u32, unit: TimeUnit) -> Result<u32, PlanError> {
+    pub(super) fn in_unit(&mut self, id: u32, unit: TimeUnit) -> Result<u32, PlanError> {
         let ticks = match self.print(id) {
             Print::Timestamp { unit: own, .. } if own == unit => return Ok(id),
             Print::Timestamp { unit, .. } => Ticks::Of(unit),
@@ -193,23 +193,26 @@ impl Columns<'_, '_> {
     }
 
     /// DuckDB's `DATE_TRUNC('field', time)` of a DATE or TIMESTAMP, or the start of the minute of
-    /// an integer of seconds ([`Self::counts_seconds`]).
-    pub(super) fn date_trunc(
-        &mut self,
-        field: &str,
-        time: &Expr<'_>,
-    ) -> Result<ColumnExpr, PlanError> {
+    /// an integer of seconds ([`Self::counts_seconds`]). A DATE's is a TIMESTAMP in microseconds.
+    pub(super) fn date_trunc(&mut self, field: &str, time: &Expr<'_>) -> Result<u32, PlanError> {
         let field = self::field(&field.to_ascii_lowercase()).ok_or(FIELD)?;
         let column = self.resolve(time)?;
+        if self.is_null(column) {
+            return Ok(column);
+        }
         let ticks = match field == DateField::Minute && self.counts_seconds(column) {
             true => Ticks::Of(TimeUnit::Seconds),
             false => self.ticks(column)?,
         };
-        Ok(ColumnExpr::DateTrunc {
+        let start = self.add(ColumnExpr::DateTrunc {
             column,
             field,
             ticks,
-        })
+        })?;
+        match ticks {
+            Ticks::Days => self.in_unit(start, TimeUnit::Micros),
+            Ticks::Of(_) => Ok(start),
+        }
     }
 
     /// Whether `column` is a plain integer, whose minute is of the seconds it counts since the

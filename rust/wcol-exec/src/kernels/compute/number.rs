@@ -653,11 +653,13 @@ fn date_trunc(
         Ticks::Days => finite(one, out, present, kept, [ticks, MICROS], |x| {
             x.checked_mul(scale)
         }),
+        // An integer may be seconds, and is then no TIMESTAMP that could be infinite.
+        Ticks::Of(TimeUnit::Seconds) => checked(one, out, present, kept, |x, _| start(x)),
         Ticks::Of(_) => finite(one, out, present, kept, [ticks, MICROS], start),
     }
 }
 
-/// A TIMESTAMP's ticks, of which any but seconds has the same infinities.
+/// A TIMESTAMP's ticks, all of which have the same infinities.
 const MICROS: Ticks = Ticks::Of(TimeUnit::Micros);
 
 /// [`checked`] of `f` of each finite date or time, counting `from`; an infinite one is that of
@@ -687,10 +689,9 @@ fn null_infinite(present: &mut [u8], values: &[i64], ticks: Ticks) {
 }
 
 /// Whether one of `values`, counting `ticks`, is infinite: every one is tested, which a loop does
-/// several at a time. But for seconds: integers are read as those, and no TIMESTAMP column is.
+/// several at a time.
 fn holds_infinite(ticks: Ticks, values: &[i64]) -> bool {
-    ticks != Ticks::Of(TimeUnit::Seconds)
-        && (values.iter()).fold(false, |any, &value| any | ticks.is_infinite(value))
+    (values.iter()).fold(false, |any, &value| any | ticks.is_infinite(value))
 }
 
 const NANOS_A_DAY: i64 = 86_400_000_000_000;

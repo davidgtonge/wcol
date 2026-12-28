@@ -412,7 +412,10 @@ impl Number {
         failure.map_or(Ok(()), |row| {
             Err(WcolError::new(
                 ErrorClass::BadInput,
-                format!("computed column {id} overflows its type at row {row}"),
+                format!(
+                    "computed column {id} overflows its type, or the 64 bits WCOL holds it in, \
+                     at row {row}"
+                ),
             ))
         })
     }

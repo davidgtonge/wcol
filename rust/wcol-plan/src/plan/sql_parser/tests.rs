@@ -708,6 +708,37 @@ fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
     }
 }
 
+/// `OVER name` is the window that its query's own WINDOW clause names, as if written out.
+#[test]
+fn a_named_window_is_the_one_written() {
+    let parsed = |sql: &str| format!("{:?}", parse_query(sql).unwrap());
+    let over = "(PARTITION BY g ORDER BY x DESC)";
+    let sql = |a: &str, b: &str, clause: &str| {
+        format!(
+            "SELECT SUM(x) OVER {a} AS s, COUNT(*) OVER {b} AS c FROM t WHERE x > 1 {clause}
+             QUALIFY RANK() OVER {a} < 3 ORDER BY x"
+        )
+    };
+    let clause = format!("WINDOW w AS {over}, \"V\" AS (ROWS 1 PRECEDING)");
+    assert_eq!(
+        parsed(&sql("w", "v", &clause)),
+        parsed(&sql(over, "(ROWS 1 PRECEDING)", ""))
+    );
+    // A nested query has its own, and a name is still a column's.
+    parsed("SELECT RANK() OVER w FROM (SELECT x, COUNT(*) OVER w AS c FROM t WINDOW w AS (PARTITION BY y)) WINDOW w AS (ORDER BY c)");
+    parsed("SELECT window, x FROM t ORDER BY window");
+    for sql in [
+        "SELECT RANK() OVER w FROM t",
+        "SELECT RANK() OVER w FROM (SELECT x FROM t WINDOW w AS (ORDER BY x))",
+        "SELECT RANK() OVER w FROM t WINDOW w AS (ORDER BY x), w AS (ORDER BY y)",
+        "SELECT RANK() OVER w FROM t WINDOW w AS (ORDER BY (SELECT 1))",
+        "SELECT x FROM t WINDOW w AS (ORDER BY x) ORDER BY RANK() OVER w",
+        "SELECT RANK() OVER w FROM t UNION SELECT 1 WINDOW w AS (ORDER BY x)",
+    ] {
+        assert!(parse_query(sql).is_err(), "{sql}");
+    }
+}
+
 /// `IS NOT DISTINCT FROM` parses as its own comparison; `IS DISTINCT FROM` does not parse.
 #[test]
 fn is_not_distinct_from_parses() {

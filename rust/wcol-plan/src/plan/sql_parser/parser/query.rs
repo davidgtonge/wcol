@@ -7,6 +7,13 @@ impl<'a> Parser<'a> {
     /// `[WITH ...] select [op select ...] [ORDER BY ...] [LIMIT ...]`: a query, INTERSECT binding
     /// tighter than UNION and EXCEPT, and its ORDER BY and LIMIT the whole set operation's.
     pub(super) fn parse_select(&mut self) -> PResult<Written<'a>> {
+        let outer = std::mem::take(&mut self.windows);
+        let query = self.parse_own_select()?;
+        self.windows = outer;
+        Ok(query)
+    }
+
+    fn parse_own_select(&mut self) -> PResult<Written<'a>> {
         let with = self.parse_with()?;
         let mut query = self.parse_intersection()?;
         while let Some(op) = self.parse_set_op(&[SetOpKind::Union, SetOpKind::Except])? {
@@ -137,10 +144,78 @@ impl<'a> Parser<'a> {
         Ok(Written::plain(vec![Expr::Star], source))
     }
 
-    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [QUALIFY ...]`, its
-    /// source a name, a nested query or a join of them; one row without FROM.
+    /// The windows that the WINDOW clause of the query being read names, which is after the
+    /// functions over them.
+    fn windows_ahead(&self) -> PResult<Vec<(Ident<'a>, Over<'a>)>> {
+        let mut ahead = self.clone();
+        let mut open = 0usize;
+        loop {
+            match ahead.cur.kind {
+                TokKind::Eof => return Ok(Vec::new()),
+                TokKind::LParen => open += 1,
+                TokKind::RParen if open == 0 => return Ok(Vec::new()),
+                TokKind::RParen => open -= 1,
+                _ if open > 0 => {}
+                _ if ["union", "intersect", "except"]
+                    .iter()
+                    .any(|op| ahead.cur_is(op)) =>
+                {
+                    return Ok(Vec::new())
+                }
+                _ if ahead.names_window() => return ahead.parse_windows(),
+                _ => {}
+            }
+            // What does not lex is for the clause it is in to say.
+            if ahead.bump().is_err() {
+                return Ok(Vec::new());
+            }
+        }
+    }
+
+    /// Whether a WINDOW clause is next, and no column of that name.
+    fn names_window(&self) -> bool {
+        let mut ahead = self.clone();
+        let mut names = || {
+            Ok::<_, ParseError>(
+                ahead.eat_ident_word("window")? && {
+                    ahead.parse_ident()?;
+                    ahead.eat(TokKind::KwAs)? && ahead.cur.kind == TokKind::LParen
+                },
+            )
+        };
+        names().unwrap_or(false)
+    }
+
+    /// `WINDOW name AS (...) [, name AS (...)]`, or nothing.
+    fn parse_windows(&mut self) -> PResult<Vec<(Ident<'a>, Over<'a>)>> {
+        let mut windows: Vec<(Ident<'a>, Over<'a>)> = Vec::new();
+        let nested = self.subqueries;
+        if !self.eat_ident_word("window")? {
+            return Ok(windows);
+        }
+        loop {
+            let at = self.cur.start;
+            let name = self.parse_ident()?;
+            if windows.iter().any(|(other, _)| same_name(*other, name)) {
+                return Err(ParseError::unsupported("a window named twice", at));
+            }
+            self.expect(TokKind::KwAs)?;
+            windows.push((name, self.parse_window()?));
+            // Each window of that name would hold a copy, of one number.
+            if self.subqueries != nested {
+                return Err(ParseError::unsupported("a subquery in a WINDOW clause", at));
+            }
+            if !self.eat(TokKind::Comma)? {
+                return Ok(windows);
+            }
+        }
+    }
+
+    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [WINDOW ...]
+    /// [QUALIFY ...]`, its source a name, a nested query or a join of them; one row without FROM.
     fn parse_select_core(&mut self) -> PResult<Written<'a>> {
         self.expect(TokKind::KwSelect)?;
+        self.windows = self.windows_ahead()?;
         let distinct = self.eat_distinct()?;
         let select = self.parse_select_list()?;
         let (source, alias) = match self.eat(TokKind::KwFrom)? {
@@ -171,10 +246,13 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.parse_windows()?;
         let qualify = match self.eat_ident_word("QUALIFY")? {
             true => Some(self.parse_value()?),
             false => None,
         };
+        // As in DuckDB, an ORDER BY does not have them.
+        self.windows.clear();
         let mut distinct = distinct;
         if let Some(at) = grouped_all {
             let all = by_all::keys(&select).map_err(|msg| ParseError::unsupported(msg, at))?;

@@ -33,10 +33,19 @@ struct Compared {
     at: usize,
     best: Took,
     wcol: Took,
-    /// Whether all gave the same rows.
-    is_same: bool,
+    rows: Rows,
     /// Why WCOL did no part of it, or `None` if it did one.
     left: Option<String>,
+}
+
+/// How the rows of the answers compare.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    Same,
+    /// DataFusion's differ without and with pushdown, so its answer is not the only right one.
+    DataFusionsDiffer,
+    /// DataFusion's agree, and WCOL's differ from them.
+    WcolsDiffer,
 }
 
 /// Milliseconds of one run, or the medians of several.
@@ -77,8 +86,7 @@ async fn main() -> Result<(), Failed> {
             continue;
         }
         let failed = |why: Failed| format!("Q{at}: {why}");
-        let ([plain, pushed, wcol], is_same) =
-            medians(&contexts, sql, runs).await.map_err(failed)?;
+        let ([plain, pushed, wcol], rows) = medians(&contexts, sql, runs).await.map_err(failed)?;
         let left = left(&contexts[2], sql).await.map_err(failed)?;
         let best = if pushed.wall < plain.wall {
             pushed
@@ -100,7 +108,7 @@ async fn main() -> Result<(), Failed> {
             at,
             best,
             wcol,
-            is_same,
+            rows,
             left,
         });
     }
@@ -133,15 +141,15 @@ async fn alone(tables: &[(&str, &str)], pushdown: bool) -> Result<SessionContext
 }
 
 /// Of `runs` runs in each context, after one not counted, and of ten times as many where that one
-/// took less than [`SHORT`]; and whether that one gave the same rows in each. The contexts take
+/// took less than [`SHORT`]; and how the rows of that one compare. The contexts take
 /// turns, each going first as often, so that a busy moment of the machine is not one context's
 /// alone.
-async fn medians<const N: usize>(
-    contexts: &[SessionContext; N],
+async fn medians(
+    contexts: &[SessionContext; 3],
     sql: &str,
     runs: usize,
-) -> Result<([Took; N], bool), Failed> {
-    let (mut answers, mut first) = ([const { Vec::new() }; N], 0f64);
+) -> Result<([Took; 3], Rows), Failed> {
+    let (mut answers, mut first) = ([const { Vec::new() }; 3], 0f64);
     for (context, answer) in contexts.iter().zip(&mut answers) {
         let (took, batches) = run(context, sql).await?;
         (*answer, first) = (rows(&batches)?, first.max(took.wall));
@@ -152,11 +160,16 @@ async fn medians<const N: usize>(
         let counts = answers.map(|one| one.len());
         return Err(format!("the answers have {counts:?} rows").into());
     }
-    let is_same = answers.iter().all(|one| *one == answers[0]);
-    let mut took = [const { Vec::new() }; N];
+    let [plain, pushed, wcol] = &answers;
+    let rows = match (plain == pushed, plain == wcol) {
+        (true, true) => Rows::Same,
+        (true, false) => Rows::WcolsDiffer,
+        (false, _) => Rows::DataFusionsDiffer,
+    };
+    let mut took = [const { Vec::new() }; 3];
     for round in 0..runs.max(1) {
-        for turn in 0..N {
-            let at = (round + turn) % N;
+        for turn in 0..contexts.len() {
+            let at = (round + turn) % contexts.len();
             took[at].push(run(&contexts[at], sql).await?.0);
         }
     }
@@ -165,7 +178,7 @@ async fn medians<const N: usize>(
         planning: median(took.iter().map(|one| one.planning)),
         cpu: median(took.iter().map(|one| one.cpu)),
     });
-    Ok((took, is_same))
+    Ok((took, rows))
 }
 
 /// How long `sql` took, planning included, and its answer.
@@ -231,15 +244,21 @@ fn summary(compared: &[Compared]) -> String {
         sum(|one| one.wcol.planning),
         sum(|one| one.best.planning),
     );
-    let differ = compared.iter().filter(|one| !one.is_same);
-    let differ: Vec<String> = differ.map(|one| format!("Q{}", one.at)).collect();
-    said += &match differ.is_empty() {
-        true => "\nAll give the same rows.\n".into(),
-        false => format!(
-            "\nNot all the same rows, as ties and the last digits of an average allow: {}.\n",
-            differ.join(", ")
-        ),
+    let having = |rows: Rows| {
+        let those = compared.iter().filter(|one| one.rows == rows);
+        let those: Vec<String> = those.map(|one| format!("Q{}", one.at)).collect();
+        match those.is_empty() {
+            true => "none".into(),
+            false => those.join(", "),
+        }
     };
+    said += &format!(
+        "\nNot all the same rows, which may be ties or the last digits of an average:\n\n\
+         - WCOL's differ from DataFusion's, whose own agree without and with pushdown: {}.\n\
+         - DataFusion's own differ: {}.\n",
+        having(Rows::WcolsDiffer),
+        having(Rows::DataFusionsDiffer)
+    );
     let left: Vec<_> = (compared.iter())
         .filter_map(|one| Some((one.at, one.left.as_ref()?)))
         .collect();

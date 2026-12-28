@@ -415,7 +415,11 @@ fn cast(to: CastKind) -> Result<ResultType, PlanError> {
         CastKind::Text => Text,
         CastKind::Date => ResultType::Date,
         CastKind::Boolean => Boolean,
-        CastKind::Timestamp { .. } | CastKind::Interval | CastKind::Other => {
+        CastKind::Timestamp { utc } => ResultType::Timestamp {
+            unit: TimeUnit::Micros,
+            utc,
+        },
+        CastKind::Interval | CastKind::Other => {
             return Err(PlanError::Unsupported(
                 "the type of a cast WCOL does not make",
             ))

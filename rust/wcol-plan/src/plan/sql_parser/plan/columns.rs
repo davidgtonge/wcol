@@ -18,8 +18,9 @@ use wcol_predicate::Literal;
 #[derive(Clone)]
 pub(super) struct Columns<'q, 'a> {
     pub(super) table: &'q [Column<'a>],
-    /// Each with the scale of the DECIMAL that its arithmetic gives, if it is one.
-    pub(super) computed: Vec<(Computed, Option<u8>)>,
+    /// Each with how it prints where its expression does not say: the DECIMAL that arithmetic
+    /// gives, or the TIMESTAMP a literal is.
+    pub(super) computed: Vec<(Computed, Option<Print>)>,
     /// The rows that what is resolved now is read of, each within those before it.
     pub(super) rows: Vec<Rows>,
 }
@@ -53,6 +54,9 @@ impl<'q, 'a> Columns<'q, 'a> {
     /// The column `expr` is: a table column, or the column computing it, added if new.
     pub(super) fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
         if let Some(constant) = self.number_literal(expr)? {
+            return Ok(constant);
+        }
+        if let Some(constant) = self.time_literal(expr)? {
             return Ok(constant);
         }
         match expr {
@@ -128,9 +132,10 @@ impl<'q, 'a> Columns<'q, 'a> {
     fn number_literal(&mut self, expr: &Expr<'_>) -> Result<Option<u32>, PlanError> {
         if let Expr::Number(number @ Number::Scaled { units, scale }) = expr {
             let column = match (number.scaled(), scale) {
-                (Some((units, scale)), _) => {
-                    self.add_scaled(ColumnExpr::Constant(Value::Int(units)), Some(scale))
-                }
+                (Some((units, scale)), _) => self.add_printed(
+                    ColumnExpr::Constant(Value::Int(units)),
+                    Some(Print::Decimal { scale }),
+                ),
                 // Its digits, as the finaliser writes them: a result column, but no number, which
                 // [`Self::beside`] makes it.
                 (None, 0) => self.add(ColumnExpr::Constant(Value::Text(units.to_string()))),
@@ -183,6 +188,9 @@ impl<'q, 'a> Columns<'q, 'a> {
         if to == CastKind::Date {
             return self.day(cast, value);
         }
+        if let CastKind::Timestamp { utc } = to {
+            return self.timestamp(value, utc);
+        }
         if to == CastKind::Interval {
             return Err(interval::refusal(cast));
         }
@@ -219,27 +227,27 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// The column computing `expr`, added if new.
     pub(super) fn add(&mut self, expr: ColumnExpr) -> Result<u32, PlanError> {
-        self.add_scaled(expr, None)
+        self.add_printed(expr, None)
     }
 
-    /// [`Self::add`], of integers in units of 10^-`scale` if of any.
-    pub(super) fn add_scaled(
+    /// [`Self::add`], of a column that prints as `print` where its expression does not say so.
+    pub(super) fn add_printed(
         &mut self,
         expr: ColumnExpr,
-        scale: Option<u8>,
+        print: Option<Print>,
     ) -> Result<u32, PlanError> {
-        let same = |(column, has): &&(Computed, _)| column.expr == expr && *has == scale;
+        let same = |(column, has): &&(Computed, _)| column.expr == expr && *has == print;
         if let Some((found, _)) = self.computed.iter().find(same) {
             return Ok(found.id);
         }
         let id = u32::try_from(self.table.len() + 1 + self.computed.len())
             .map_err(|_| PlanError::Unsupported("too many columns"))?;
-        self.computed.push((Computed { id, expr }, scale));
+        self.computed.push((Computed { id, expr }, print));
         Ok(id)
     }
 
-    /// What computes column `id`, and the scale it was added with.
-    fn added(&self, id: u32) -> Option<&(Computed, Option<u8>)> {
+    /// What computes column `id`, and how it was added to print.
+    fn added(&self, id: u32) -> Option<&(Computed, Option<Print>)> {
         self.computed.iter().find(|(column, _)| column.id == id)
     }
 
@@ -310,8 +318,8 @@ impl<'q, 'a> Columns<'q, 'a> {
         if let Some(column) = self.table.get(id as usize) {
             return column.print;
         }
-        if let Some(&(_, Some(scale))) = self.added(id) {
-            return Print::Decimal { scale };
+        if let Some(&(_, Some(print))) = self.added(id) {
+            return print;
         }
         match self.expr(id) {
             Some(&ColumnExpr::DateTrunc { column, .. }) => match self.print(column) {

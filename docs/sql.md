@@ -63,7 +63,7 @@ Refused:
 - `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
 - A subquery of a `TIME` or `UUID` column, or of a `TIMESTAMP` in nanoseconds.
-- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`, and its `TIMESTAMP` in `CASE` or `COALESCE`.
+- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`, and one that is NULL beside a text: `COALESCE((SELECT MAX(ts) …), '1900-01-01')`. Write `TIMESTAMP '1900-01-01'`.
 - `NOT IN` of more than 4 MiB of values (about 65,000 numbers) with a NULL among them.
 - `GROUP BY` or `HAVING` of an alias beside several subqueries that depend on the outer row. Write the expression out.
 
@@ -169,7 +169,8 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - A text in quotes is read as the type of the column next to it: `'2020-01-02'` for a `DATE`, `'12:30:00.5'` for a `TIME`, and `'2020-01-02 12:30:00.5'` or `'2020-01-02T12:30:00.5'` for a `TIMESTAMP`. Any other form is an error.
 - For a `TIMESTAMP` in UTC, the text may end in an offset (`Z`, `+01` or `-05:30`). Without one, it means UTC.
 - `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a `DATE`. A time in the text is left out.
-- `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a `DATE`, or with a `TIMESTAMP` that is not in UTC. `TIMESTAMPTZ '…'`, or `TIMESTAMP WITH TIME ZONE '…'`, compares with one in UTC. None of them can be a column of the answer.
+- `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a `DATE`, or with a `TIMESTAMP` that is not in UTC. `TIMESTAMPTZ '…'`, or `TIMESTAMP WITH TIME ZONE '…'`, compares with one in UTC. Each can be a column of the answer too, and a value of `CASE`, `COALESCE`, `GREATEST` or `LAG`: `COALESCE(MAX(ts), TIMESTAMP '1900-01-01')`. There, as in a comparison, a text beside a `DATE` or `TIMESTAMP` is read as one: `COALESCE(ts, '1900-01-01')`.
+- A `DATE` beside a `TIMESTAMP` in a `CASE` or `COALESCE`, or cast to one, is its midnight. One in UTC goes with neither, as in DuckDB that depends on the session's time zone.
 - A `DATE` or `TIMESTAMP` moved by an [`INTERVAL`](#computing) compares as the `TIMESTAMP` it is: `d < DATE '2013-07-20' + INTERVAL 1 MONTH`.
 - Digits past a microsecond are dropped, as in DuckDB, except next to a column of nanoseconds.
 - A column of plain whole numbers next to `'2020-01-02'` is read as days since 1970.

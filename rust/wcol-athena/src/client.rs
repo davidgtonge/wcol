@@ -9,7 +9,7 @@ use serde_json::{json, Number, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 use wcol_remote::aws::Api;
-use wcol_remote::s3::Config;
+use wcol_remote::config::Config;
 use wcol_remote::sign::hex;
 
 use wcol_request::room::Share;
@@ -74,44 +74,60 @@ impl Athena {
         // Heard to its end: one whose name is not known cannot be stopped, and is paid for.
         let started = (self.api).ask("StartQueryExecution", &start, &Until::Never)?;
         let id = text(&started, "QueryExecutionId")?;
-        let finished = self.finish(id, row_cap, share, until);
-        if until.is_over() {
-            // Else it is paid for to its end.
-            let theirs = json!({ "QueryExecutionId": id });
-            let _ = self.forward("StopQueryExecution", &theirs);
-        }
+        let finished = match self.ended(id, until) {
+            Ok(ended) => self.answer(id, &ended, row_cap, share, until),
+            Err(why) => {
+                self.stop(id);
+                Err(why)
+            }
+        };
         finished.map_err(|why| why.context(format!("Athena's query {id}")))
     }
 
-    fn finish(
-        &self,
-        id: &str,
-        row_cap: u32,
-        share: &mut Share,
-        until: &Until,
-    ) -> WcolResult<Delegated> {
+    /// Have query `id` stop, which is paid for to its end otherwise. It is asked again where Athena is
+    /// busy, whoever wanted the query, for a minute at most if Athena says nothing.
+    pub(crate) fn stop(&self, id: &str) {
+        let theirs = json!({ "QueryExecutionId": id });
+        if let Err(why) = (self.api).ask("StopQueryExecution", &theirs, &Until::Never) {
+            eprintln!("Athena's query {id} may run on, and be paid for: {why}");
+        }
+    }
+
+    /// Query `id` as Athena describes it once it has ended. After an error it may still run.
+    fn ended(&self, id: &str, until: &Until) -> WcolResult<Value> {
+        let theirs = json!({ "QueryExecutionId": id });
         let mut pause = FIRST_POLL;
-        let ended = loop {
-            let asked = self.api.ask(
-                "GetQueryExecution",
-                &json!({ "QueryExecutionId": id }),
-                until,
-            )?;
-            if ended(&asked["QueryExecution"]["Status"])? {
-                break asked;
+        loop {
+            let mut asked = self.api.ask("GetQueryExecution", &theirs, until)?;
+            let query = asked["QueryExecution"].take();
+            match text(&query["Status"], "State")? {
+                "QUEUED" | "RUNNING" => {}
+                "SUCCEEDED" | "FAILED" | "CANCELLED" => return Ok(query),
+                other => return Err(WcolError::new(ErrorClass::Bug, format!("a state {other}"))),
             }
             thread::sleep(pause);
             if until.is_over() {
                 return Err("it is no longer wanted".into());
             }
             pause = (pause * 3 / 2).min(LAST_POLL);
-        };
-        let query = &ended["QueryExecution"];
-        let statistics = &query["Statistics"];
+        }
+    }
+
+    /// The answer of `query`, which [`ended`](Self::ended) as this and is named `id`.
+    fn answer(
+        &self,
+        id: &str,
+        query: &Value,
+        row_cap: u32,
+        share: &mut Share,
+        until: &Until,
+    ) -> WcolResult<Delegated> {
+        succeeded(&query["Status"])?;
+        let scanned = &query["Statistics"]["DataScannedInBytes"];
         Ok(Delegated {
             json: self.rows(id, query["StatementType"] == "DML", row_cap, share, until)?,
             id: id.into(),
-            scanned: statistics["DataScannedInBytes"].as_u64().unwrap_or(0),
+            scanned: scanned.as_u64().unwrap_or(0),
         })
     }
 
@@ -168,22 +184,17 @@ pub(crate) fn unheard(why: &WcolError) -> (u16, Value) {
     (500, why)
 }
 
-/// Whether a query of `status` has its rows; an error if it never will.
-fn ended(status: &Value) -> WcolResult<bool> {
-    let failed = |class| {
-        let why = status["StateChangeReason"]
-            .as_str()
-            .unwrap_or("no reason given");
-        Err(WcolError::new(class, format!("it failed: {why}")))
+/// An error if a query that ended with `status` has no rows.
+fn succeeded(status: &Value) -> WcolResult<()> {
+    let class = match text(status, "State")? {
+        "SUCCEEDED" => return Ok(()),
+        "CANCELLED" => ErrorClass::Refused,
+        _ if status["AthenaError"]["Retryable"] == true => ErrorClass::Retryable,
+        _ => ErrorClass::BadInput,
     };
-    match text(status, "State")? {
-        "QUEUED" | "RUNNING" => Ok(false),
-        "SUCCEEDED" => Ok(true),
-        "FAILED" if status["AthenaError"]["Retryable"] == true => failed(ErrorClass::Retryable),
-        "FAILED" => failed(ErrorClass::BadInput),
-        "CANCELLED" => failed(ErrorClass::Refused),
-        other => Err(WcolError::new(ErrorClass::Bug, format!("a state {other}"))),
-    }
+    let why = status["StateChangeReason"].as_str();
+    let why = why.unwrap_or("no reason given");
+    Err(WcolError::new(class, format!("it failed: {why}")))
 }
 
 fn text<'v>(value: &'v Value, key: &str) -> WcolResult<&'v str> {

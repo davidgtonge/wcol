@@ -1,9 +1,7 @@
 //! A query over tables of files, here and elsewhere: its plan and its run.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol::native_job::{
@@ -22,7 +20,7 @@ use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
 use crate::footers::DataFile;
 use crate::prefetch;
-use crate::remote::{CachedFile, Remote, PREFETCHES, REQUESTS};
+use crate::remote::{CachedFile, Remote, REQUESTS};
 use crate::tables::{Table, Version};
 
 /// What runs queries: over files on this machine, and over others where it has what reads them.
@@ -392,25 +390,11 @@ impl Planned<'_> {
             .filter_map(|request| Some((file(request.source)?, request.blocks)))
             .filter(|(file, blocks)| !file.has(blocks.clone()))
             .collect();
-        let (next, done) = (AtomicUsize::new(0), AtomicBool::new(false));
-        let prefetch = || {
-            while !done.load(Ordering::Relaxed) && !on.stop.load(Ordering::Relaxed) {
-                let Some((file, blocks)) = requests.get(next.fetch_add(1, Ordering::Relaxed))
-                else {
-                    break;
-                };
-                // A scan that needs these blocks asks for them itself, and says why it failed.
-                let _ = file.fill(blocks.clone());
-            }
+        let fetch = |(file, blocks): &(&CachedFile, Range<u64>), until: &Until| {
+            // A scan that needs these blocks asks for them itself, and says why it failed.
+            let _ = file.fill(blocks.clone(), until);
         };
-        thread::scope(|scope| {
-            for _ in 0..PREFETCHES.min(requests.len()) {
-                scope.spawn(prefetch);
-            }
-            let ran = on.run_graph(exec, tables);
-            done.store(true, Ordering::Relaxed);
-            ran
-        })
+        prefetch::beside(&requests, fetch, || on.run_graph(exec, tables))
     }
 }
 

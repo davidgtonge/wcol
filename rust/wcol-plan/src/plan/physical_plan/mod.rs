@@ -207,6 +207,8 @@ pub struct Scan {
 /// One modelled ranged GET of an object: its bytes, and the row groups whose chunks it serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetch {
+    /// Its object's place among the table's.
+    pub source: u16,
     pub length: u64,
     pub row_groups: Vec<u32>,
 }
@@ -304,7 +306,7 @@ fn place_units(
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.weight));
     // An object gets a node of its own while there are enough: the scans of one object balance
-    // at run time, which those of several do not.
+    // at run time, which those of several do only where all of a table's share (`Sharing`).
     let objects = object_count(&units).min(config.max_nodes as usize);
     let nodes = (planned_node_slots(planned_bytes, config) as usize).max(objects);
     place(&mut units, nodes);

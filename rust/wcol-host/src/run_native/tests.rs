@@ -1,7 +1,7 @@
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
-use wcol_exec::program::types::{Window, WindowFunction};
+use wcol_exec::program::types::{Rank, Window, WindowFunction};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
 use wcol_exec::tasks::finalise::{
     encode_finalise_program, FinaliseInput, FinaliseProgram, RowsInput,
@@ -273,10 +273,12 @@ pub(super) fn holding(id: u32, step: CoordinatorStep) -> Task<Vec<u8>> {
 pub(super) fn numbering() -> CoordinatorStep {
     CoordinatorStep::Window(vec![Window {
         column: 1,
-        function: WindowFunction::RowNumber,
+        function: WindowFunction::Rank {
+            rank: Rank::RowNumber,
+            at_most: None,
+        },
         partition: vec![0],
         order: Vec::new(),
-        at_most: None,
     }])
 }
 

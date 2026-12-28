@@ -27,7 +27,7 @@ use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scann
 use wcol_aggregate::combine::Route;
 use wcol_parquet::footer::PageRanges;
 
-pub(super) const SCAN_WIRE_VERSION: u8 = 14;
+pub(super) const SCAN_WIRE_VERSION: u8 = 15;
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
     let mut body = vec![SCAN_WIRE_VERSION];
@@ -79,7 +79,7 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
     push_var(out, source.claim_units.len() as u64);
     for unit in &source.claim_units {
         push_var(out, u64::from(unit.id));
-        push_var_ids(out, &unit.row_groups);
+        push_var_ids(out, &unit.members);
     }
     match &source.input {
         ScanInput::Parquet(parquet) => {
@@ -103,7 +103,7 @@ fn decode_source(cur: &mut Cursor<'_>) -> Result<ScanSource, Malformed> {
     let claim_units = cur.var_list(|cur| {
         Ok(ClaimUnit {
             id: cur.var_u32()?,
-            row_groups: cur.var_list(Cursor::var_u32)?,
+            members: cur.var_list(Cursor::var_u32)?,
         })
     })?;
     let input = match cur.u8()? {

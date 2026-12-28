@@ -11,6 +11,7 @@ use url::{Host, Url};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 
+use crate::answer::{between, element};
 use crate::client::is_passing;
 use crate::s3::encoded;
 use crate::service::{Attempts, Services};
@@ -301,7 +302,7 @@ fn said(
         true => ErrorClass::Retryable,
         false => ErrorClass::Refused,
     };
-    let code = between(&text, "Code").unwrap_or_default();
+    let code = element(&text, "Code").unwrap_or_default();
     Err(failed(class, format!("its server said {status} {code}")))
 }
 
@@ -318,15 +319,10 @@ fn xml_keys(text: &str, whose: &str) -> WcolResult<Keys> {
         } else {
             name
         };
+        // A key has nothing that is escaped.
         between(text, name).map(str::to_owned)
     };
     keys(given, whose)
-}
-
-/// The text of the first element `name` of `xml`. A key's has nothing that is escaped.
-fn between<'t>(xml: &'t str, name: &str) -> Option<&'t str> {
-    let (_, rest) = xml.split_once(&format!("<{name}>"))?;
-    Some(rest.split_once(&format!("</{name}>"))?.0)
 }
 
 fn keys(given: impl Fn(&str) -> Option<String>, whose: &str) -> WcolResult<Keys> {

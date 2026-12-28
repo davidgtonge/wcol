@@ -1,5 +1,5 @@
 use super::*;
-use wcol_exec::program::types::{KeyOrder, WindowFunction};
+use wcol_exec::program::types::{KeyOrder, Rank, WindowFunction};
 use wcol_exec::tasks::reduce::program::SpillTarget;
 
 #[test]
@@ -327,13 +327,15 @@ fn native_range_workers_are_one_a_thread_where_the_budget_has_room() {
 fn row_number(column: u32, partition: Vec<u32>) -> Window {
     Window {
         column,
-        function: WindowFunction::RowNumber,
+        function: WindowFunction::Rank {
+            rank: Rank::RowNumber,
+            at_most: None,
+        },
         partition,
         order: vec![SortKey {
             target: SortTarget::Column(2),
             order: KeyOrder::ASCENDING,
         }],
-        at_most: None,
     }
 }
 

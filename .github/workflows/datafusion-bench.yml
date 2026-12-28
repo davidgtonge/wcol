@@ -1,8 +1,9 @@
 name: DataFusion bench
 
-# ClickBench on 10 million rows of hits, in DataFusion alone and accelerated by WCOL
-# (docs/ci.md). By hand, and on pull requests labelled `datafusion-bench`. It fails if a query does,
-# or its answers have different numbers of rows, never on speed.
+# ClickBench on 10 million rows of hits, and on 30 million the queries that WCOL is given only from
+# that many, and TPC-H at scale 1, in DataFusion alone and accelerated by WCOL (docs/ci.md). By
+# hand, and on pull requests labelled `datafusion-bench`. It fails if a query does, or its answers
+# have different numbers of rows, never on speed.
 on:
   workflow_dispatch:
     inputs:
@@ -63,21 +64,40 @@ jobs:
           cp target/release/wcol-datafusion-bench "$RUNNER_TEMP/mimalloc"
           cargo build --locked --release --no-default-features
           cp target/release/wcol-datafusion-bench "$RUNNER_TEMP/system"
-      - name: 10 million rows of hits
+      - name: 10 and 30 million rows of hits
         run: |
           curl -fsSL --retry 5 -o "$RUNNER_TEMP/duckdb.tar.gz" "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/${{ matrix.duckdb }}"
           echo "${{ matrix.duckdb-sha256 }}  $RUNNER_TEMP/duckdb.tar.gz" | sha256sum -c
           tar -xzf "$RUNNER_TEMP/duckdb.tar.gz" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP" && ./duckdb < "$GITHUB_WORKSPACE/rust/wcol-datafusion/bench/hits.sql"
+          cd "$RUNNER_TEMP"
+          ./duckdb < "$GITHUB_WORKSPACE/rust/wcol-datafusion/bench/hits.sql"
+          ./duckdb < "$GITHUB_WORKSPACE/rust/wcol-datafusion/bench/hits_30m.sql"
       - name: ClickBench
         # With `pipefail`, which the default lacks: a query that fails has to fail the job.
         shell: bash
         env:
           RUNS: ${{ inputs.runs || 7 }}
+          # Those of the kinds that `least_rows` gives WCOL from 30 million rows.
+          LARGE: 2,3,7,8,9,10,11,13,22,29
         run: |
           lscpu | grep 'Model name' | tee "$RUNNER_TEMP/table.md"
+          queries=clickbench/wcol/queries.sql
           for allocator in mimalloc system; do
-            printf '\n%s\n\n' "Allocator: $allocator"
-            "$RUNNER_TEMP/$allocator" "$RUNNER_TEMP/hits_10m.parquet" clickbench/wcol/queries.sql "$RUNS"
+            printf '\n%s\n\n' "10 million rows, allocator: $allocator"
+            "$RUNNER_TEMP/$allocator" hits="$RUNNER_TEMP/hits_10m.parquet" "$queries" "$RUNS"
+            printf '\n%s\n\n' "30 million rows, allocator: $allocator"
+            "$RUNNER_TEMP/$allocator" hits="$RUNNER_TEMP/hits_30m.parquet" "$queries" "$RUNS" "$LARGE"
           done | tee -a "$RUNNER_TEMP/table.md"
           cat "$RUNNER_TEMP/table.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: TPC-H at scale 1
+        shell: bash
+        env:
+          RUNS: ${{ inputs.runs || 7 }}
+        run: |
+          mkdir "$RUNNER_TEMP/tpch"
+          cd "$RUNNER_TEMP/tpch"
+          ../duckdb < "$GITHUB_WORKSPACE/rust/wcol-datafusion/bench/tpch.sql"
+          tables=$(printf '%s,' *.parquet | sed -E 's/([a-z]+)\.parquet/\1=&/g; s/,$//')
+          printf '\n%s\n\n' "TPC-H at scale 1, allocator: mimalloc" | tee table.md
+          ../mimalloc "$tables" tpch_queries.sql "$RUNS" | tee -a table.md
+          cat table.md >> "$GITHUB_STEP_SUMMARY"

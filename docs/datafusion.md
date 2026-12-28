@@ -46,7 +46,7 @@ with the system's allocator:
 
 | Kind that WCOL does | ClickBench's | EPYC, mimalloc | EPYC, system | Neoverse, mimalloc | Neoverse, system |
 | --- | --- | --- | --- | --- | --- |
-| The first groups, with `COUNT`, `MIN`, `MAX` or no aggregate | Q12, Q14 to Q18, Q21, Q33 to Q42 | 1.0 to 9.4 | 0.9 to 7.0 | 1.1 to 9.4 | 1.0 to 5.6 |
+| The first groups, with `COUNT`, `MIN`, `MAX` or, but by one key of 16 bits or fewer, no aggregate | Q12, Q14 to Q18, Q21, Q33 to Q42 | 1.0 to 9.4 | 0.9 to 7.0 | 1.1 to 9.4 | 1.0 to 5.6 |
 | The first groups, with `SUM` or `AVG` of a text's `length` too | Q27, Q28 | 1.6 to 1.7 | 1.6 to 1.7 | 1.2 to 1.7 | 1.2 to 1.6 |
 | The first rows by an order, with a filter | Q23 to Q26 | 1.3 to 3.2 | 1.2 to 3.1 | 1.5 to 3.3 | 1.6 to 3.3 |
 | `COUNT(DISTINCT)` of a whole table or what a filter keeps | Q4, Q5 | 1.3 | 1.1 to 1.4 | 1.2 to 1.5 | 1.0 to 1.4 |
@@ -70,10 +70,21 @@ either allocator:
 | Kind that WCOL does not do | ClickBench's | 10M rows | 100M rows |
 | --- | --- | --- | --- |
 | The first groups, with any other `SUM` or `AVG` | Q30 to Q32 | 0.8 to 1.4 | 0.6 to 1.4 |
+| The first groups by one key of 16 bits or fewer, with a `SUM`, `AVG` or `COUNT(DISTINCT)`, or with no aggregate | none | not measured | not measured |
 | `COUNT`, `MIN` or `MAX` of a whole table | Q0, Q6 | 0.6 to 0.8 | 0.5 to 0.8 |
 | `SUM` or `AVG` of what a filter keeps | none | not measured | not measured |
 | The first rows by an order of a whole table | none | not measured | not measured |
 | Groups without a `LIMIT` or an order | none | not measured | not measured |
+
+**Over many files WCOL wins less.** All of these are for a table of one file. Over the same 10
+million rows in 98 files, WCOL was 1.16 times faster over ClickBench by geometric mean on a Xeon
+6975P-C and 1.22 times on a Neoverse-N2, where it was 1.37 and 1.47 times over one: DataFusion gains
+more from files than WCOL does. The largest losses on the Xeon were on Q42, Q41 and Q39, at 0.79 to
+0.84 times. Over 4 files it was 1.39 times faster on an EPYC 7763 and 1.54 on a Neoverse-V3. A scan
+that has read its files takes others', but not in a table of so many row groups that the list of
+them would take over 1 MiB a scan, nor with under 64 MiB for each scan: a scan whose files hold none
+of the first rows by a time then reads many to find that out, and Q24 and Q26 took about three times
+as long as DataFusion.
 
 - **The least gained is on Q14:** 1.03 times faster on the EPYC with mimalloc, and 0.92 with the
   system's allocator. The short queries, Q36 to Q42, take up to 2.1 times the CPU time of DataFusion
@@ -108,13 +119,16 @@ either allocator:
   WCOL.
 - **Tables that stay:** a table with partition columns, encrypted files, files not on this machine's
   disk, or files whose columns differ from each other's. So does a column whose name has capitals
-  where the file's does not, or the other way round. So do columns of unsigned integers, decimals,
+  where the file's does not, or the other way round. So does an integer declared narrower than its
+  file says that it is. So do columns of unsigned integers, decimals,
   lists, bytes, and timestamps but those of microseconds without a time zone.
 - **Files compressed as WCOL was not built to read stay too.** It reads Snappy always, ZSTD with
   `wcol`'s feature `zstd`, and gzip with `gzip`. DataFusion reads both, so without the features
   these files are just no faster.
 - **It is decided as a query is planned.** `EXPLAIN` shows WCOL's part as `WcolExec`, with its SQL,
   and `EXPLAIN VERBOSE` says why there is none.
+- **Text that is not UTF-8,** which Parquet does not allow, fails in DataFusion. WCOL does not look
+  for it where it only counts, groups or matches, and does so by the bytes.
 - **What WCOL refuses as it runs, DataFusion does.** No plan can tell how long a text is, or how
   much memory is left. WCOL refuses a query if the keys of a group are together longer than 64 KiB,
   if a row of the first rows by an order is, with what it is ordered by, if a `MIN` or `MAX` of text
@@ -152,19 +166,29 @@ makes the file, of 10 million rows, which it downloads:
 ```text
 cd rust/wcol-datafusion/bench
 duckdb < hits.sql
-RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits_10m.parquet ../../../clickbench/wcol/queries.sql
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits=hits_10m.parquet ../../../clickbench/wcol/queries.sql
 ```
 
 - **A time is the median** of 5 runs, planning included, that the three take in turns, and of 50 for
   a query under 20 ms. A number after the files is another count than 5, and a list such as
   `0,10,11` after that is of some queries.
+- **For 30 million rows** run `duckdb < hits_30m.sql` after that, which adds to the first file.
 - **WCOL has half of the machine's memory** at most, and DataFusion no limit.
 - **Each keeps the file's metadata** from one query to the next: WCOL in the
   accelerator, DataFusion in its cache.
 - **"Times faster" is against the better of DataFusion's two,** query by query. Below 1, DataFusion
-  alone is faster.
+  alone is faster. The accelerated session is one without filters pushed down. Accelerating one with
+  them pushed down works as well: WCOL takes the same queries, and what it leaves runs as in that
+  session.
 - **CPU time is beside it,** as a query may be faster only for keeping more threads busy.
-- **It checks the number of rows of each answer,** not the rows: the tests of the crate do that.
+- **Planning is timed by itself too,** until there is a plan to run.
+- **It fails if two answers have different numbers of rows,** and lists the queries whose rows are
+  not all the same, those where only WCOL's differ by themselves. These may be ties or the last
+  digits of an average, which it does not check.
+- **It lists the queries that WCOL leaves whole,** with the reason, and they count in the means.
+- **For TPC-H at scale 1** run `duckdb < tpch.sql`, and give all eight tables, as
+  `lineitem=lineitem.parquet,orders=orders.parquet` and so on, and `tpch_queries.sql`. WCOL leaves
+  all 22 queries to DataFusion: 18 read a join, and Q1, Q6, Q15 and Q20 compute with decimals.
 
 ## A WCOL query as a table
 

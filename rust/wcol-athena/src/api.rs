@@ -216,12 +216,12 @@ fn outcome(
 /// stopped there too.
 fn ended(beside: &Beside, id: &str, stop: &Stop, outcome: Outcome) {
     let theirs = match &outcome {
-        Outcome::Delegated(theirs) => Some(json!({ "QueryExecutionId": theirs })),
+        Outcome::Delegated(theirs) => Some(theirs.clone()),
         _ => None,
     };
     if !beside.executions.end(id, stop, outcome) {
         if let Some(theirs) = theirs {
-            let _ = beside.athena.forward("StopQueryExecution", &theirs);
+            beside.athena.stop(&theirs);
         }
     }
 }

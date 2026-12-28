@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use server::Reply;
@@ -241,6 +242,55 @@ fn a_file_is_another_when_one_of_its_stamps_changes() {
     }
 }
 
+/// What was asked for ahead of its scans is for rows that nobody wants. One worker has four scans, of
+/// twenty files each, which read a few of theirs ahead themselves. The last five of each are silent,
+/// and the first answers once one of those was asked for.
+#[test]
+fn a_query_that_has_its_rows_waits_for_no_others() {
+    const SILENT: Duration = Duration::from_secs(20);
+    let bytes = std::fs::read(warehouse::fixtures().join(FILES[0])).unwrap();
+    let (runs, asked) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let at = {
+        let (runs, asked) = (Arc::clone(&runs), Arc::clone(&asked));
+        server::serve("127.0.0.1:0", move |request| {
+            let file = request.path.trim_matches(|c: char| !c.is_ascii_digit());
+            let place = file.parse::<u32>().unwrap() % 20;
+            if runs.load(Ordering::Relaxed) && place >= 15 {
+                asked.store(true, Ordering::Relaxed);
+                std::thread::sleep(SILENT);
+            }
+            while runs.load(Ordering::Relaxed) && place == 0 && !asked.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            Reply::bytes(request, &bytes, "\"v1\"")
+        })
+    };
+    let at = at.unwrap();
+    let urls = (0..80).map(|file| format!("http://{at}/{file}.parquet"));
+    let table = Table::Files(query::Table {
+        name: "t".into(),
+        files: urls.map(Into::into).collect(),
+        types: Vec::new(),
+        uncut: false,
+    });
+    let engine = warehouse::remote(None);
+    let version = engine.read(&table, None, &Until::Never).unwrap();
+    runs.store(true, Ordering::Relaxed);
+    let began = Instant::now();
+    let sql = "SELECT id FROM t WHERE id % 2 < 2 LIMIT 1";
+    let limits = Limits {
+        workers: 1,
+        ..LIMITS
+    };
+    let versions = [version];
+    let planned = (engine.plan(&versions, sql.into(), limits, &Until::Never)).unwrap();
+    planned.run(limits.workers).unwrap().unwrap();
+    assert!(began.elapsed() < SILENT / 2, "{:?}", began.elapsed());
+}
+
 /// Without what reads files elsewhere, none is asked for.
 #[test]
 fn an_engine_of_files_here_reads_no_url() {
@@ -295,21 +345,48 @@ impl Few {
         }
     }
 
-    /// So many connections that ask nothing, once it had the time to take them.
+    /// So many connections that ask nothing.
     fn hold(&self, connections: usize) -> Vec<std::net::TcpStream> {
         let open = |_| std::net::TcpStream::connect(&self.address).unwrap();
-        let held = (0..connections).map(open).collect();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        (0..connections).map(open).collect()
+    }
+
+    /// As [`Self::hold`], of more than it has files for, once it says so.
+    fn fill(&mut self) -> Vec<std::net::TcpStream> {
+        let held = self.hold(60);
+        let refused = self
+            .says
+            .by_ref()
+            .map_while(Result::ok)
+            .any(|line| is_refusal(&line));
+        assert!(refused, "it ended");
         held
     }
 
-    /// The status and the text of its answer to `sql`, on a connection that `agent` keeps.
-    fn ask(&self, agent: &ureq::Agent, sql: &str) -> (u16, String) {
-        let answer = agent.post(&format!("http://{}/query", self.address));
-        let answer = answer.send(sql).unwrap();
-        let status = answer.status().as_u16();
-        (status, answer.into_body().read_to_string().unwrap())
+    /// Have it answer `sql` with `status` and a text that has `says`, on a connection that `agent`
+    /// keeps. It is asked again until it does, as it takes the server a while to see that connections
+    /// were closed. So an answer before that one must leave nothing that keeps it from coming.
+    fn ask(&self, agent: &ureq::Agent, sql: &str, (status, says): (u16, &str)) {
+        let began = std::time::Instant::now();
+        loop {
+            let asked = agent.post(&format!("http://{}/query", self.address));
+            let given = asked.send(sql).and_then(|answer| {
+                let status = answer.status().as_u16();
+                Ok((status, answer.into_body().read_to_string()?))
+            });
+            match given {
+                Ok((given, answer)) if given == status && answer.contains(says) => return,
+                given => assert!(began.elapsed().as_secs() < 20, "{given:?}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
+}
+
+/// What it says of a connection that it could not accept.
+#[cfg(unix)]
+fn is_refusal(line: &str) -> bool {
+    line.starts_with("accepting a connection")
 }
 
 #[cfg(unix)]
@@ -335,8 +412,7 @@ fn the_command_makes_room_for_its_connections() {
     let served = Few::start(&ids("soft"), "ulimit -S -n 40");
     assert!(served.warned.is_empty(), "{:?}", served.warned);
     let _held = served.hold(100);
-    let (_, answer) = served.ask(&agent(), "SELECT id FROM ids");
-    assert!(answer.contains("[[7]]"), "{answer}");
+    served.ask(&agent(), "SELECT id FROM ids", (200, "[[7]]"));
 
     let served = Few::start(&ids("hard"), "ulimit -n 40");
     let few = "this process may open 40 files, and its connections may need 256:";
@@ -348,16 +424,14 @@ fn the_command_makes_room_for_its_connections() {
 #[cfg(unix)]
 #[test]
 fn a_client_waits_while_no_file_is_left() {
-    let served = Few::start(&ids("no-file-left"), "ulimit -n 40");
-    drop(served.hold(60));
-    let (_, answer) = served.ask(&agent(), "SELECT id FROM ids");
-    assert!(answer.contains("[[7]]"), "{answer}");
+    let mut served = Few::start(&ids("no-file-left"), "ulimit -n 40");
+    drop(served.fill());
+    served.ask(&agent(), "SELECT id FROM ids", (200, "[[7]]"));
 
     drop(served.process);
     let said = served.says.map_while(Result::ok);
-    let refused = said.filter(|line| line.starts_with("accepting a connection"));
-    let refused = refused.count();
-    assert!((1..10).contains(&refused), "{refused} lines");
+    let more = said.filter(|line| is_refusal(line)).count();
+    assert!(more < 9, "{more} more lines");
 }
 
 /// A query with no file left for a connection of its own fails as one that may be asked again.
@@ -365,25 +439,35 @@ fn a_client_waits_while_no_file_is_left() {
 #[test]
 fn a_query_may_be_asked_again_when_no_file_is_left_for_its_reads() {
     let bytes = std::fs::read(warehouse::fixtures().join(FILES[0])).unwrap();
-    // Each request needs a connection of its own.
-    let site = server::serve("127.0.0.1:0", move |request| Reply {
-        close: true,
-        ..Reply::bytes(request, &bytes, "\"v1\"")
-    });
+    let is_full = Arc::new(AtomicBool::new(false));
+    let site = {
+        let is_full = Arc::clone(&is_full);
+        server::serve("127.0.0.1:0", move |request| {
+            // A query that finds a file after all gets nothing that would be kept for the next.
+            let answer = match is_full.load(Ordering::Relaxed) {
+                true => Reply::status(503),
+                false => Reply::bytes(request, &bytes, "\"v1\""),
+            };
+            // Each request needs a connection of its own. Were it not told, the server might keep one
+            // that is closed, and have its file for the next.
+            Reply {
+                close: true,
+                ..answer.with("connection", "close")
+            }
+        })
+    };
     let source = format!("http://{}/ids.parquet", site.unwrap());
-    let served = Few::start(&source, "ulimit -n 40");
+    let mut served = Few::start(&source, "ulimit -n 40");
     // This one's connection is open before the others are.
     let agent = agent();
-    assert_eq!(served.ask(&agent, "SELECT").0, 400);
+    served.ask(&agent, "SELECT", (400, ""));
 
-    let held = served.hold(60);
-    let (status, why) = served.ask(&agent, "SELECT * FROM ids");
-    assert_eq!(status, 503, "{why}");
-    assert!(why.contains("Too many open files"), "{why}");
+    is_full.store(true, Ordering::Relaxed);
+    let held = served.fill();
+    served.ask(&agent, "SELECT * FROM ids", (503, "Too many open files"));
     drop(held);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let (status, answer) = served.ask(&agent, "SELECT * FROM ids");
-    assert_eq!(status, 200, "{answer}");
+    is_full.store(false, Ordering::Relaxed);
+    served.ask(&agent, "SELECT * FROM ids", (200, ""));
 }
 
 struct Running(std::process::Child);

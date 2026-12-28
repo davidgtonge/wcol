@@ -17,10 +17,10 @@ fn answered(claims: &mut Claims, id: u32) -> Vec<usize> {
 fn a_claim_is_answered_once_and_none_follows_the_last() {
     let unit = |id| ClaimUnit {
         id,
-        row_groups: vec![id],
+        members: vec![id - 3],
     };
-    let mut claims = Claims::open(&[unit(3), unit(7)], [3, 7].into_iter()).unwrap();
-    assert_eq!(answered(&mut claims, 7), [1]);
+    let mut claims = Claims::open(&[unit(3), unit(7)], 5).unwrap();
+    assert_eq!(answered(&mut claims, 7), [4]);
     assert_eq!(claims.more, More::Claimable);
     assert!(claims
         .answer(CLAIM_TICKETS.start, &3u32.to_le_bytes())
@@ -30,27 +30,30 @@ fn a_claim_is_answered_once_and_none_follows_the_last() {
 }
 
 #[test]
-fn a_claiming_scan_knows_its_units_by_footer_index() {
+fn a_claiming_scan_knows_its_units_by_their_places_in_its_list() {
     let units = [
         ClaimUnit {
-            id: 7,
-            row_groups: vec![7, 9],
+            id: 1,
+            members: vec![1, 2],
         },
         ClaimUnit {
-            id: 3,
-            row_groups: vec![3],
+            id: 0,
+            members: vec![0],
         },
     ];
-    let claims = Claims::open(&units, [3, 7, 9].into_iter()).unwrap();
-    assert_eq!(claims.units, HashMap::from([(3, vec![0]), (7, vec![1, 2])]));
+    let claims = Claims::open(&units, 3).unwrap();
+    assert_eq!(claims.units, HashMap::from([(0, vec![0]), (1, vec![1, 2])]));
     assert_eq!((claims.more, claims.ready.len()), (More::Claimable, 0));
-    let unplanned = Claims::open(&units, [3, 7].into_iter()).err().unwrap();
-    assert!(unplanned.as_str().contains("member 9"), "{unplanned}");
+    let unplanned = Claims::open(&units, 2).err().unwrap();
+    assert!(
+        unplanned.as_str().contains("member 2 of the 2"),
+        "{unplanned}"
+    );
 }
 
 #[test]
 fn a_scan_of_no_units_has_every_member_at_hand_and_takes_no_answer() {
-    let mut claims = Claims::open(&[], [3, 7].into_iter()).unwrap();
+    let mut claims = Claims::open(&[], 2).unwrap();
     assert_eq!(
         (claims.more, &claims.ready),
         (More::Nothing, &[0, 1].into())

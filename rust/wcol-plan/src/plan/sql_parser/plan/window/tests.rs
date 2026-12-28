@@ -107,10 +107,12 @@ fn a_row_query_gains_a_column_for_each_window() {
         made[0],
         types::Window {
             column: 5,
-            function: WindowFunction::RowNumber,
+            function: WindowFunction::Rank {
+                rank: Rank::RowNumber,
+                at_most: None,
+            },
             partition: vec![2],
             order: vec![key(1, true)],
-            at_most: None,
         }
     );
     let functions: Vec<_> = made[1..].iter().map(|w| w.function).collect();
@@ -118,16 +120,14 @@ fn a_row_query_gains_a_column_for_each_window() {
         functions,
         vec![
             WindowFunction::Aggregate {
-                kind: AggKind::Sum,
-                column: Some(1),
+                of: WindowAggregate::Sum(1),
                 frame: Frame::Rows {
                     start: None,
                     end: Some(0)
                 }
             },
             WindowFunction::Aggregate {
-                kind: AggKind::CountStar,
-                column: None,
+                of: WindowAggregate::CountStar,
                 frame: Frame::PARTITION
             },
         ]

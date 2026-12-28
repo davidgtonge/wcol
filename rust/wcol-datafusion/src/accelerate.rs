@@ -94,11 +94,11 @@ fn least_rows(kind: Kind) -> Option<usize> {
 }
 
 /// The parts of `plan` that WCOL can do, of the kinds that have `least_rows`, each with its place among
-/// the plan's nodes from the top, or why there is none.
+/// the plan's nodes from the top, and why it does no other.
 fn parts(
     plan: &LogicalPlan,
     least_rows: fn(Kind) -> Option<usize>,
-) -> Result<std::result::Result<Vec<(usize, Part)>, Left>> {
+) -> Result<(Vec<(usize, Part)>, Left)> {
     let (mut at, mut parts, mut left) = (0, Vec::new(), None);
     plan.apply(|node| {
         match select::part(node) {
@@ -110,10 +110,8 @@ fn parts(
         at += 1;
         Ok(TreeNodeRecursion::Continue)
     })?;
-    Ok(match parts.is_empty() {
-        true => Err(left.unwrap_or(Left::Over("no groups, and no first rows by an order"))),
-        false => Ok(parts),
-    })
+    let left = left.unwrap_or(Left::Over("no groups, and no first rows by an order"));
+    Ok((parts, left))
 }
 
 /// A query that WCOL has planned, and the columns of its answer.
@@ -136,10 +134,7 @@ impl Accelerator {
         plan: &LogicalPlan,
         session: &dyn Session,
     ) -> Result<std::result::Result<LogicalPlan, Left>> {
-        let parts = match parts(plan, self.least_rows)? {
-            Ok(parts) => parts,
-            Err(why) => return Ok(Err(why)),
-        };
+        let (parts, no_other) = parts(plan, self.least_rows)?;
         let mut left = None;
         for (place, part) in parts {
             let answer = match self.answered(part, session).await? {
@@ -161,7 +156,7 @@ impl Accelerator {
             })?;
             return Ok(Ok(divided.data));
         }
-        Ok(Err(left.unwrap_or(Left::Over("nothing"))))
+        Ok(Err(left.unwrap_or(no_other)))
     }
 
     /// `part` planned by WCOL and by DataFusion, at the same time: a short query would feel one after
@@ -199,7 +194,9 @@ impl Accelerator {
         }
         let memory = match runtime.memory_pool.memory_limit() {
             MemoryLimit::Finite(bytes) => bytes as u64 / 2,
-            MemoryLimit::Infinite | MemoryLimit::Unknown => part_of_memory(2).map_err(refused)?,
+            MemoryLimit::Infinite | MemoryLimit::Unknown => {
+                part_of_memory(2).map_err(Left::Unplanned)?
+            }
         };
         if memory < LEAST_MEMORY {
             return Err(Left::Session("the session's memory pool is too small"));
@@ -214,7 +211,7 @@ impl Accelerator {
         let files = Arc::clone(&self.files);
         // It reads files that are not open yet.
         Ok(SpawnedTask::spawn_blocking(move || {
-            let open = files.open(paths).map_err(refused)?;
+            let open = files.open(paths).map_err(Left::Unplanned)?;
             let tables = Arc::clone(&open.tables);
             files::decoded(&tables)?;
             let limits = Limits {
@@ -230,14 +227,10 @@ impl Accelerator {
                 threads: tables.threads(workers),
                 tables,
             };
-            let planned = asked.query().planned().map_err(refused)?;
+            let planned = asked.query().planned().map_err(Left::Unplanned)?;
             Ok((asked, Arc::new(planned), Arc::new(schema)))
         }))
     }
-}
-
-fn refused(why: wcol::WcolError) -> Left {
-    Left::Refused(why.as_str().into())
 }
 
 #[async_trait]
@@ -303,10 +296,12 @@ impl TableProvider for Answer {
         _: &[Expr],
         _: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let planned = Some(Arc::clone(&self.planned));
+        let asked_for = For::Part {
+            planned: Arc::clone(&self.planned),
+            instead: Arc::clone(&self.instead),
+        };
         let schema = Arc::clone(&self.schema);
-        let instead = Arc::clone(&self.instead);
-        let whole = WcolExec::new(self.asked.clone(), planned, For::Part { instead }, schema);
+        let whole = WcolExec::new(self.asked.clone(), asked_for, schema);
         match projection {
             None => Ok(Arc::new(whole)),
             Some(_) => internal_err!("a part of WCOL's is read whole"),

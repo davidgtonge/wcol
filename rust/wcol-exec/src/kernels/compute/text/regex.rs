@@ -7,7 +7,8 @@ use regex_automata::nfa::thompson::{self, WhichCaptures, NFA};
 use regex_automata::util::primitives::NonMaxUsize;
 use regex_automata::util::syntax;
 use regex_automata::{Input, PatternID};
-use regex_syntax::hir::{Dot, ErrorKind, Hir, HirKind, Look, Repetition};
+use regex_syntax::ast::{parse::Parser, Ast};
+use regex_syntax::hir::{Dot, Hir, HirKind, Look, Repetition};
 
 use super::plan::{plan_bytes, Plan};
 use wcol_data::error::WcolError;
@@ -41,10 +42,10 @@ pub(crate) const REGEX_BYTES: usize = 2 * PATTERN_BYTES
 /// by it, so a task that meets one was sent a plan that should not exist: the planner's bug.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegexError {
-    /// Not a regular expression, which DuckDB refuses too ([`parses`]).
+    /// Not a regular expression ([`parses`]).
     NotARegex { pattern: Box<str> },
-    /// A regular expression this build does not run as RE2 does, and why in its compiler's
-    /// words: it uses a class the build leaves out, or is past [`PATTERN_BYTES`].
+    /// A regular expression that is not run, as it would not be as RE2 runs it ([`re2::unlike`]), or
+    /// is past [`PATTERN_BYTES`], and why.
     NotRun { pattern: Box<str>, why: Box<str> },
     /// A pattern with more groups than a rewrite can name ([`MAX_GROUPS`]).
     TooManyGroups,
@@ -108,11 +109,9 @@ impl Regex {
     }
 
     /// `pattern` compiled with the groups `captures` names. A pattern `regex-automata` cannot
-    /// compile is an error, as is one past [`PATTERN_BYTES`]. `\w`, `\d` and `\s` are ASCII's,
-    /// as in RE2 ([`ascii_classes`]); built without Unicode's classes, the compiler refuses
-    /// `\b`, and `\p`, which is a regular expression, is refused as a class this build leaves
-    /// out, not as one that does not parse. `.` matches a codepoint and `(?i)` folds Unicode's simple
-    /// case, as in RE2. The caches are made here; their stacks and the backtracker's visited
+    /// compile is an error, as is one past [`PATTERN_BYTES`]. `\w`, `\d`, `\s` and `\b` are
+    /// ASCII's, as in RE2, and what RE2 reads otherwise is refused ([`re2::unlike`]). `.` matches a
+    /// codepoint and `(?i)` folds Unicode's simple case, as in RE2. The caches are made here; their stacks and the backtracker's visited
     /// set grow, doubling, to what the longest value searched needs, within [`REGEX_BYTES`].
     fn compiled(pattern: &str, captures: WhichCaptures) -> Result<Self, RegexError> {
         let error = |err: &dyn std::fmt::Display| RegexError::NotRun {
@@ -122,15 +121,9 @@ impl Regex {
         let unparsed = || RegexError::NotARegex {
             pattern: pattern.into(),
         };
-        if !parses(pattern) {
-            return Err(unparsed());
-        }
-        let hir = syntax::parse(&ascii_classes(pattern)).map_err(|err| match err {
-            regex_syntax::Error::Translate(err) if lacks_unicode(err.kind()) => {
-                error(&"Unicode classes are not built in")
-            }
-            _ => unparsed(),
-        })?;
+        let ast = parsed(pattern).ok_or_else(unparsed)?;
+        re2::unlike(pattern, &ast).map_err(|why| error(&why))?;
+        let hir = syntax::parse(&re2::as_ascii(pattern)).map_err(|_| unparsed())?;
         let config = (thompson::Config::new())
             .nfa_size_limit(Some(PATTERN_BYTES))
             .which_captures(captures);
@@ -228,47 +221,15 @@ fn before_dot_star_end(hir: &Hir) -> Option<Hir> {
     (*dot_star == any && *end == Hir::look(Look::End)).then(|| Hir::concat(head.to_vec()))
 }
 
-/// `pattern`, which [`parses`], with `\d`, `\w`, `\s` and their negations written as the ASCII
-/// sets RE2 reads them as, in a bracketed class too, which may hold another. Only a pattern that
-/// parses may be rewritten: in `[!-\d]`, no range, the set's `[` would end one.
-fn ascii_classes(pattern: &str) -> String {
-    let mut out = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('d') => out.push_str("[0-9]"),
-            Some('D') => out.push_str("[^0-9]"),
-            Some('w') => out.push_str("[0-9A-Za-z_]"),
-            Some('W') => out.push_str("[^0-9A-Za-z_]"),
-            Some('s') => out.push_str(r"[\t\n\f\r ]"),
-            Some('S') => out.push_str(r"[^\t\n\f\r ]"),
-            escaped => out.extend(['\\'].into_iter().chain(escaped)),
-        }
-    }
-    out
-}
-
-/// Whether a pattern that parses was not translated for a Unicode class, as `\pL` and
-/// `\p{Greek}`: `regex-syntax` is built without their tables.
-fn lacks_unicode(kind: &ErrorKind) -> bool {
-    matches!(
-        kind,
-        ErrorKind::UnicodePropertyNotFound
-            | ErrorKind::UnicodePropertyValueNotFound
-            | ErrorKind::UnicodePerlClassNotFound
-    )
-}
-
-/// Whether `pattern` is a regular expression: one that is not, DuckDB refuses too, where one
-/// [`Regex::new`] refuses may use a class this build leaves out, as `\b` and `\pL`.
+/// Whether `pattern` is a regular expression, which one that [`Regex::new`] refuses may be, as
+/// `\B` and `\pL` are. DuckDB refuses one that is not too, but for some of RE2's own: `\Q..\E`,
+/// `\C`, octal numbers, and a `{` or a `[` that it reads as text.
 pub fn parses(pattern: &str) -> bool {
-    regex_syntax::ast::parse::Parser::new()
-        .parse(pattern)
-        .is_ok()
+    parsed(pattern).is_some()
+}
+
+fn parsed(pattern: &str) -> Option<Ast> {
+    Parser::new().parse(pattern).ok()
 }
 
 /// `REGEXP_REPLACE(text, pattern, replacement)`: matches replaced, as RE2 rewrites them.
@@ -416,5 +377,6 @@ fn rewrite(replacement: &str, groups: usize) -> Result<Vec<Part>, RegexError> {
     Ok(parts)
 }
 
+mod re2;
 #[cfg(test)]
 pub(super) mod tests;

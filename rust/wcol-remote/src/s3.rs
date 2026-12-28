@@ -1,66 +1,15 @@
 //! Objects in S3, or storage that speaks its protocol.
 
 use std::fmt;
-use std::time::SystemTime;
 
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::client::{Client, Method, Patience, Refusal, Store};
-use crate::identity::Identity;
-use crate::sign::{amz_time, authorization, body_hash, Asked};
+use crate::config::Config;
 use wcol_data::stop::Until;
 
 pub use crate::client::{Headers, Usage};
-pub use crate::sign::Credentials;
-
-/// Where a service of AWS is, S3 or another, and who asks. Without an identity requests are not
-/// signed, as public buckets allow. [`Config::of_process`] finds what the AWS tools would.
-pub struct Config {
-    /// `https://s3.eu-west-1.amazonaws.com`, or another store's; a bucket is the first part of
-    /// the path.
-    pub endpoint: String,
-    /// As a signature names it: `s3`.
-    pub service: &'static str,
-    pub region: String,
-    pub identity: Option<Identity>,
-}
-
-impl Config {
-    /// `headers` and those that sign a request of them, a `method` of `path` with `body`: lowercase
-    /// names, the host's among them.
-    pub fn signed(
-        &self,
-        method: &str,
-        path: &str,
-        body: &[u8],
-        mut headers: Headers,
-    ) -> WcolResult<Headers> {
-        let Some(identity) = &self.identity else {
-            return Ok(headers);
-        };
-        let credentials = identity.credentials()?;
-        let time = amz_time(SystemTime::now());
-        let body = body_hash(body);
-        let token = credentials.session_token.clone();
-        headers.push(("x-amz-content-sha256", body.clone()));
-        headers.push(("x-amz-date", time.clone()));
-        headers.extend(token.map(|token| ("x-amz-security-token", token)));
-        headers.sort_by_key(|(name, _)| *name);
-        let signed: Vec<(&str, &str)> = (headers.iter())
-            .map(|(name, value)| (*name, value.as_str()))
-            .collect();
-        let asked = Asked {
-            method,
-            path,
-            body: &body,
-        };
-        let scope = (self.service, self.region.as_str());
-        let signed = authorization(&credentials, scope, &time, &asked, &signed);
-        headers.push(("authorization", signed));
-        Ok(headers)
-    }
-}
 
 /// An object, as `s3://bucket/key` names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,12 +18,15 @@ pub struct Object {
     pub key: String,
 }
 
-pub type S3 = Client<Config>;
+/// An S3, as the store that a client asks. A bucket is the first part of a path.
+pub struct Buckets(pub Config);
+
+pub type S3 = Client<Buckets>;
 
 impl S3 {
     /// Asks each host for at most `at_once` things at a time, and keeps as many connections open.
     pub fn new(config: Config, at_once: usize) -> Self {
-        Self::with(config, at_once, Patience::default())
+        Self::with(Buckets(config), at_once, Patience::default())
     }
 
     /// Have `object` hold `bytes`, as `headers` say, such as how it is encrypted: lowercase names.
@@ -130,13 +82,13 @@ impl fmt::Display for Object {
     }
 }
 
-impl Store for Config {
+impl Store for Buckets {
     type File = Object;
     /// A redirect names another host than the one that was signed for.
     const REDIRECTS: usize = 0;
 
     fn url(&self, object: &Object) -> WcolResult<Url> {
-        let endpoint = self.endpoint.trim_end_matches('/');
+        let endpoint = self.0.endpoint.trim_end_matches('/');
         let (bucket, key) = (encoded(&object.bucket), encoded(&object.key));
         Url::parse(&format!("{endpoint}/{bucket}/{key}")).map_err(|err| {
             let why = format!("the S3 endpoint {endpoint} is not a URL: {err}");
@@ -149,12 +101,12 @@ impl Store for Config {
             Method::Get => ("GET", &[][..]),
             Method::Put(bytes) => ("PUT", bytes),
         };
-        self.signed(method, url.path(), body, headers)
+        self.0.signed(method, url.path(), body, headers)
     }
 
     fn advice(&self, refusal: &Refusal) -> Option<String> {
-        let asked = &self.region;
-        match (&refusal.region, refusal.status, &self.identity) {
+        let asked = &self.0.region;
+        match (&refusal.region, refusal.status, &self.0.identity) {
             (Some(region), ..) if region != asked => Some(format!(
                 "its bucket is in {region}, not {asked}: set AWS_REGION={region}"
             )),
@@ -187,7 +139,8 @@ pub fn encoded(text: &str) -> String {
 mod tests {
     use wcol_data::error::ErrorClass;
 
-    use super::{encoded, Config, Object, Store};
+    use super::{encoded, Buckets, Object, Store};
+    use crate::config::Config;
 
     #[test]
     fn an_object_is_a_bucket_and_a_key() {
@@ -218,15 +171,15 @@ mod tests {
     /// The path that is signed is the one that is asked for.
     #[test]
     fn a_key_is_asked_for_as_it_is_signed() {
-        let config = Config {
+        let s3 = Buckets(Config {
             endpoint: "http://127.0.0.1:9000/store/".into(),
             service: "s3",
             region: "auto".into(),
             identity: None,
-        };
+        });
         let path = |key: &str| {
             let object = Object::parse(&format!("s3://lake/{key}")).unwrap();
-            config.url(&object).unwrap().path().to_owned()
+            s3.url(&object).unwrap().path().to_owned()
         };
         for key in ["a//b", "50%/x?y#z", "é/~a'(1)*\\.parquet"] {
             assert_eq!(path(key), format!("/store/lake/{}", encoded(key)), "{key}");

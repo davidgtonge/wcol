@@ -13,10 +13,6 @@ use wcol_parquet::arena::TooLarge;
 use wcol_parquet::column::Shortage;
 use wcol_parquet::footer::PageRanges;
 
-fn at(source: u16, row_group: u32) -> RowGroupAt {
-    RowGroupAt { source, row_group }
-}
-
 #[test]
 fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {
     assert_eq!(answer(4, 6, More::Claimable), Answer::Give(4));
@@ -25,12 +21,6 @@ fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {
     assert_eq!(answer(4, 0, More::Claimable), Answer::Claim);
     assert_eq!(answer(4, 0, More::Claiming(1)), Answer::Hold);
     assert_eq!(answer(4, 0, More::Nothing), Answer::NoMore);
-}
-
-#[test]
-fn units_are_of_one_object() {
-    assert!(of_one_object(&[at(1, 3), at(1, 7)]));
-    assert!(!of_one_object(&[at(0, 3), at(0, 7), at(1, 9)]));
 }
 
 #[test]

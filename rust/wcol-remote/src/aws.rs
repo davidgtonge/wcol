@@ -8,7 +8,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 
 use crate::client::{host, is_passing};
-use crate::s3::Config;
+use crate::config::Config;
 use crate::service::{Attempts, Services};
 
 const TIMEOUT: Duration = Duration::from_secs(15);

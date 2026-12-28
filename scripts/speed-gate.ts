@@ -23,6 +23,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { functionsFrom } from "./cachegrind.ts";
 import { catalogQueries } from "./clickbench-catalog.ts";
 import { assert, ROOT } from "./harness.ts";
 
@@ -180,13 +181,29 @@ const COUNTED_ENV = {
 /** Where each query's cachegrind output is kept, `<query>.out`: `cg_annotate` reads one, and two
  * runs' differ by function where their counts differ. CI uploads them beside `MEASURED`. */
 const CACHEGRIND_OUT = path.join(ROOT, "data/speed-gate-cachegrind");
+const cachegrindOut = (c: Case) => path.join(CACHEGRIND_OUT, `${c.name.replaceAll(" ", "-")}.out`);
+
+/** The share of a case's instructions from which the log lists a function. One that moved by 1%
+ * of the case ran more than this in one of the two runs at least, so it is in that run's log. */
+const LISTED_SHARE = 0.005;
+/** How much of a function's name the log shows. */
+const NAME_WIDTH = 120;
+
+/** Log where `c`'s instructions went, by function, in a group that the log's reader opens. The
+ * counts are plain digits, for a script to compare two logs. */
+function logFunctions(c: Case) {
+  console.log(`::group::${c.name} by function, each from ${LISTED_SHARE * 100}% of its instructions`);
+  for (const { name, instructions } of functionsFrom(fs.readFileSync(cachegrindOut(c), "utf8"), LISTED_SHARE)) {
+    console.log(`${String(instructions).padStart(12)}  ${name.slice(0, NAME_WIDTH)}`);
+  }
+  console.log("::endgroup::");
+}
 
 /** The instructions `native_bench` executes for `c`: the footer read, the plan and one run, which
  * clears every zeroed allocation. mimalloc clears one only if its memory was used before, which
  * hangs on how the smallest allocations lie: that alone moved Q37 from 25 to 53 million. */
 function instructions(bench: string, c: Case): number {
-  const out = path.join(CACHEGRIND_OUT, `${c.name.replaceAll(" ", "-")}.out`);
-  const under = { wrap: [...CACHEGRIND, `--cachegrind-out-file=${out}`], env: COUNTED_ENV };
+  const under = { wrap: [...CACHEGRIND, `--cachegrind-out-file=${cachegrindOut(c)}`], env: COUNTED_ENV };
   const { reports, stderr } = runBench(bench, [c], ["--instructions"], under);
   reports.forEach(answered);
   const refs = /I\s+refs:\s+([\d,]+)/.exec(stderr)?.[1];
@@ -230,6 +247,7 @@ if (flags.has("--instructions")) {
     const at = performance.now();
     measured[c.name] = { ...measured[c.name], instructions: instructions(bench, c) };
     console.log(`${c.name}: ${measured[c.name]?.instructions?.toLocaleString("en")} instructions (${((performance.now() - at) / 1000).toFixed(1)} s under cachegrind)`);
+    logFunctions(c);
   }
 }
 

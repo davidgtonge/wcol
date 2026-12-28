@@ -182,16 +182,28 @@ pub(crate) fn computed_catalog_column(
 
 /// The graph of a query already planned, over `table`, the one it names; its physical plan; and its
 /// result columns: each output name and the row-frame column of the graph's root that holds it.
-/// A LIMIT's ties are broken by the result columns ([`break_ties_at_limit`]), and keys the
-/// other keys decide are computed after aggregation ([`derive_keys`]). A late read
-/// (`late_rows`) picks its rows by the query's own keys, then by row id: tied rows go by file
-/// position there, as the pick reads no printed column.
 pub(crate) fn plan_logical_job(
-    (mut logical, output): PlannedQuery,
+    planned: PlannedQuery,
     table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+    let (plan, columns) = place_logical_job(planned, table, config)?;
+    let exec = plan_graph(&plan, table, batch_rows, config, &columns)?;
+    Ok((exec, plan, columns))
+}
+
+/// [`plan_logical_job`] up to its graph, which takes longest to build: its physical plan and its
+/// result columns.
+/// A LIMIT's ties are broken by the result columns ([`break_ties_at_limit`]), and keys the
+/// other keys decide are computed after aggregation ([`derive_keys`]). A late read
+/// (`late_rows`) picks its rows by the query's own keys, then by row id: tied rows go by file
+/// position there, as the pick reads no printed column.
+pub(crate) fn place_logical_job(
+    (mut logical, output): PlannedQuery,
+    table: &Table<'_>,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<(WcolPhysicalPlan, Vec<ResultColumn>)> {
     // The footer counts the rows of a client's one group, and does nothing else without a column.
     // Any other plan has a scan, whose scanner reads one.
     let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
@@ -205,8 +217,7 @@ pub(crate) fn plan_logical_job(
     let (logical, output) = derive_keys(logical, output, &table.metadata);
     let plan = lower(&logical, table, config)?;
     let columns = result_columns(&plan, &output)?;
-    let exec = plan_graph(&plan, table, batch_rows, config, &columns)?;
-    Ok((exec, plan, columns))
+    Ok((plan, columns))
 }
 
 /// `logical` placed over `table`.

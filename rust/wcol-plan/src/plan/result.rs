@@ -16,7 +16,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{
-    AggKind, AggValue, Apply, GroupValue, Operand, Window, WindowFunction,
+    AggKind, AggValue, Apply, GroupValue, Operand, Window, WindowAggregate, WindowFunction,
 };
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{
@@ -254,7 +254,7 @@ fn window_held(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<ExportC
     Ok(match window.function {
         _ if sums_integers(window, catalog)? => number(PhysicalType::Int64, true),
         WindowFunction::Aggregate {
-            kind: AggKind::Sum | AggKind::Avg,
+            of: WindowAggregate::Sum(_) | WindowAggregate::Avg(_),
             ..
         } => number(PhysicalType::Double, true),
         WindowFunction::PercentRank | WindowFunction::CumeDist => {
@@ -269,8 +269,7 @@ fn window_held(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<ExportC
 /// planner's mistake, not a float.
 fn sums_integers(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<bool> {
     let WindowFunction::Aggregate {
-        kind: AggKind::Sum,
-        column: Some(column),
+        of: WindowAggregate::Sum(column),
         ..
     } = window.function
     else {

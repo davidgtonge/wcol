@@ -181,7 +181,7 @@ impl TableProvider for WcolTable {
             true => self.asked.clone(),
             false => self.asked.part(&columns(&schema), &filters, limit),
         };
-        let scan = WcolExec::new(asked, None, For::Itself, schema);
+        let scan = WcolExec::new(asked, For::Itself, schema);
         Ok(Arc::new(scan))
     }
 }

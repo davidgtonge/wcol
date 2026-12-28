@@ -73,12 +73,37 @@ fn a_replacement_rewrites_every_match_as_re2_does() {
     }
 }
 
-/// RE2 reads `\b` as ASCII's, where `regex-automata` with Unicode's classes would read it as
-/// Unicode: built without them, it refuses it.
+/// `\b` is ASCII's, as in RE2: DuckDB's answers with option `g`, checked by running it. What RE2
+/// reads otherwise, or finds within a codepoint, is refused.
 #[test]
-fn word_boundaries_are_refused_rather_than_read_as_unicode() {
-    for pattern in [r"\b", r"a\B"] {
-        assert!(Replace::new(pattern, "").is_err(), "accepted {pattern}");
+fn word_boundaries_are_ascii() {
+    for (pattern, value, want) in [
+        (r"\bab", "éab", "é|"),
+        (r"\b", "éab x_é", "é|ab| |x_|é"),
+        (r"\bab", "xab", "xab"),
+        (r"\bab\b", "(ab)", "(|)"),
+        (r"ab\b", "ab_c ab", "ab_c |"),
+        (r"a\b", "aé", "|é"),
+        (r"(\b)+ab", "éab", "é|"),
+        (r"\b", "", ""),
+    ] {
+        let mut replace = Replace::new(pattern, "|").unwrap();
+        let mut out = Vec::new();
+        replace.replace_all(value.as_bytes(), &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), want, "{pattern} {value}");
+        // The PikeVM, which searches a long value, finds what the backtracker does.
+        let long = format!("{}{value}", "é ".repeat(8 * VISITED_BYTES));
+        let mut out = Vec::new();
+        replace.replace_all(long.as_bytes(), &mut out);
+        let found = String::from_utf8(out).unwrap().contains('|');
+        assert_eq!(found, want.contains('|'), "{pattern} in a long value");
+    }
+    for pattern in [r"a\B", r"\<a", r"a\>", r"\b{start}a"] {
+        let refused = Regex::new(pattern).err().unwrap();
+        assert!(
+            matches!(refused, RegexError::NotRun { .. }),
+            "{pattern}: {refused}"
+        );
     }
     assert_eq!(replaced_text("[[:word:]]", "X", "éa"), "éX");
     assert_eq!(replaced_text(r"\w", "X", "éa"), "éX");
@@ -139,23 +164,23 @@ fn a_regex_finds_a_match_in_short_and_long_values() {
         );
     }
     assert!(Regex::new("[а-я]+").unwrap().is_match("фильм".as_bytes()));
-    assert!(Regex::new(r"\b").is_err() && parses(r"\b") && parses(r"\pL"));
+    assert!(Regex::new(r"\B").is_err() && parses(r"\B") && parses(r"\pL"));
     assert!(!parses("google(") && !parses("a{2,1}") && !parses("*"));
 }
 
-/// A Unicode class is a regular expression, which this build leaves out, and its refusal says
-/// so; only a pattern that is none is said not to parse.
+/// A Unicode class is a regular expression, which is not run, and its refusal says so; only a
+/// pattern that is none is said not to parse.
 #[test]
-fn a_unicode_class_is_refused_as_left_out_not_as_unparsed() {
+fn a_unicode_class_is_refused_as_not_run_not_as_unparsed() {
     let why = |pattern: &str| Regex::new(pattern).err().unwrap();
     for pattern in [r"\pL+x", r"\PL", r"\p{Greek}", r"[\p{Lu}a]", r"\p{Nope}"] {
-        let left_out = RegexError::NotRun {
+        let not_run = RegexError::NotRun {
             pattern: pattern.into(),
-            why: "Unicode classes are not built in".into(),
+            why: "Unicode classes are not run".into(),
         };
-        assert_eq!(why(pattern), left_out);
-        let said = format!("regular expression {pattern:?}: Unicode classes are not built in");
-        assert_eq!(left_out.to_string(), said);
+        assert_eq!(why(pattern), not_run);
+        let said = format!("regular expression {pattern:?}: Unicode classes are not run");
+        assert_eq!(not_run.to_string(), said);
     }
     let unparsed = RegexError::NotARegex {
         pattern: "a(".into(),
@@ -335,4 +360,84 @@ fn a_pattern_past_its_bounds_is_refused() {
     assert!(Replace::new(&groups, "\\1").is_err());
     assert!(Replace::new(&"(a)".repeat(MAX_GROUPS - 1), "\\9").is_ok());
     assert!(Replace::new("a{1000}b{1000}", "").is_err());
+}
+
+/// What `regex-syntax` parses, and RE2 reads otherwise or not at all, is refused, and what looks
+/// like it but is the same in both runs: each as DuckDB 2.0.1 has it, as it has some 60,000
+/// patterns made of these parts (2026-12-28).
+#[test]
+fn a_pattern_is_read_as_re2_reads_it_or_refused() {
+    for pattern in [
+        // Sets: to RE2, `&&`, `--`, `~~` and `[` are characters of a class.
+        "[a&&b]",
+        "[&&]",
+        "[a-c--b]",
+        "[a~~b]",
+        "[a[b]]",
+        "[a[^b]]",
+        "[[.a.]]",
+        "[[:foo:]]",
+        // Ranges, from what comes first in its class.
+        "[--a]",
+        "[^--a]",
+        "[]-a]",
+        "[^]-a]",
+        // Braces that are text.
+        "a{ 1}",
+        "a{1 }",
+        "a{1, 2}",
+        // Errors.
+        "(?x)a b",
+        "(?u)a",
+        "(?-u:a)",
+        "(?R)a",
+        "(?<n>a)",
+        "(?P<a.b>a)",
+        r"\u0061",
+        r"\u{61}",
+        r"\U00000061",
+        r"\U{61}",
+        r"[\u0061]",
+        "a**",
+        "a+?+",
+        "a{2}{2}",
+        "(?:a**)",
+        "b|a**",
+    ] {
+        let refused = Regex::new(pattern).err();
+        let is_not_run = matches!(refused, Some(RegexError::NotRun { .. }));
+        assert!(is_not_run, "{pattern}: {refused:?}");
+    }
+    // RE2 reads these, and the parser does not: should it come to, it may be otherwise.
+    for pattern in ["a{,2}", "[a--b", "a{", "[[a]", r"\Qa\E", r"\C", r"\07"] {
+        assert!(Regex::new(pattern).is_err(), "{pattern}");
+    }
+    for (pattern, value, want) in [
+        ("[a&b]", "a&b-c", "|||-c"),
+        ("[a-]", "a-b", "||b"),
+        ("[-a]", "a-b", "||b"),
+        ("[]-]", "a]-", "a||"),
+        ("[]a]", "a]-", "||-"),
+        (r"[a\-c]", "abc-", "|b||"),
+        ("[[:alpha:]]", "a1:", "|1:"),
+        ("[^[:digit:]]", "a1:", "|1|"),
+        ("[[:^alpha:]_]", "a1_", "a||"),
+        (r"[\w-]", "a-.", "||."),
+        (r"\&\~\#\ \/", "&~# /", "|"),
+        (r"\x61\x{62}", "ab", "|"),
+        ("(?i)A(?-i)B", "aBab", "|ab"),
+        ("(?U)a+", "aa", "||"),
+        ("(?P<n_1>a)", "a", "|"),
+        ("(?:a*)*b", "aab", "|"),
+        ("a{2,}", "aaa", "|"),
+    ] {
+        let mut out = Vec::new();
+        let mut replace = Replace::new(pattern, "|").unwrap();
+        replace.replace_all(value.as_bytes(), &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            want,
+            "{pattern} in {value}"
+        );
+    }
 }

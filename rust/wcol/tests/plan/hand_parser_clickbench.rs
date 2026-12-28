@@ -123,11 +123,11 @@ fn a_refused_pattern_says_why_it_is_refused() {
         }
     };
     let cases = [
-        // A word boundary, and a pattern past the size the scan compiles.
-        matches(r"a\bc", None),
+        // No word boundary, and a pattern past the size the scan compiles.
+        matches(r"a\Bc", None),
         matches("a{1000}b{1000}", None),
-        matches(r"\pL+x", Some("Unicode classes are not built in")),
-        replace(r"\bx", "b", None),
+        matches(r"\pL+x", Some("Unicode classes are not run")),
+        replace(r"\Bx", "b", None),
         replace(
             &"(a)".repeat(10),
             "b",

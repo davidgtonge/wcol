@@ -1328,7 +1328,6 @@ dependencies = [
 name = "wcol-coordinator-wasm"
 version = "0.1.0"
 dependencies = [
- "dlmalloc",
  "wcol-exec",
  "wcol-plan",
 ]
@@ -1342,6 +1341,7 @@ name = "wcol-exec"
 version = "0.1.0"
 dependencies = [
  "compact-parquet-thrift",
+ "dlmalloc",
  "memchr",
  "regex-automata",
  "regex-syntax",
@@ -1396,7 +1396,6 @@ dependencies = [
 name = "wcol-node-wasm"
 version = "0.1.0"
 dependencies = [
- "dlmalloc",
  "wcol-exec",
 ]
 

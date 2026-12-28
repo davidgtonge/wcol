@@ -106,8 +106,7 @@ pub(crate) struct Dims {
     pub(crate) most_held: usize,
     /// The longest key.
     pub(crate) max_key: usize,
-    /// Most rows per decoded slice: what a States frame of the schema holds
-    /// ([`Reducer::with_slices`]).
+    /// Most rows per decoded slice: what a States frame of the schema holds, or fewer in a test.
     pub(crate) frame_rows: usize,
     /// An output frame's payload bytes at most.
     pub(crate) payload: usize,

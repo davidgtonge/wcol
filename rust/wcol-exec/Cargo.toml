@@ -25,6 +25,10 @@ regex-syntax = { version = "0.8.11", default-features = false }
 # A regex's byte plan finds the end of a run of all bytes but one.
 memchr = "2"
 
+[dev-dependencies]
+# The tests hash keys as a scan does, and ask a combiner where they go (`test-support`).
+wcol-aggregate = { path = "../wcol-aggregate", features = ["test-support"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The Wasm modules' allocator (`ffi/allocator.rs`).
 dlmalloc = { version = "0.2", features = ["global"] }

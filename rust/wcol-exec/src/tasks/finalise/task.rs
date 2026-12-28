@@ -319,7 +319,7 @@ impl FinaliseTask {
                         order.keeping(groups.keep),
                     )
                     .map_err(FinaliseError::tail)?,
-                    stream: StreamState::new(Box::default()),
+                    stream: StreamState::default(),
                 }))
             }
             FinaliseInput::Rows(rows) => {

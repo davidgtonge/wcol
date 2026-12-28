@@ -9,7 +9,8 @@ use std::borrow::Cow;
 use super::lower::same_name;
 use super::plan::{decimal_literal, expr_to_literal, expression, output_name, result_scale};
 use super::{
-    AggFn, BinOp, CastKind, Expr, Function, Ident, JoinKind, PlanError, QuantileOf, Source, Written,
+    AggFn, BinOp, CastKind, Expr, Function, Ident, JoinKind, PlanError, QuantileOf, Source,
+    TruthsOf, Written,
 };
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::result_columns::Print;
@@ -244,6 +245,8 @@ impl<'a> Scope<'_, 'a> {
                 AggFn::Sum => return Ok(self.of(arg)?.map(sum)),
                 AggFn::Avg | AggFn::Spread(_) => Float64,
                 AggFn::Min | AggFn::Max => return self.of(arg),
+                AggFn::Truths(truths) if truths.of == TruthsOf::Count => IntegerSum,
+                AggFn::Truths(_) => Boolean,
                 AggFn::Quantile(quantile) => match (quantile.of, self.of(arg)?) {
                     (QuantileOf::Discrete, of) => return Ok(of),
                     (QuantileOf::Continuous, Some(of @ (Decimal { .. } | Float32))) => of,

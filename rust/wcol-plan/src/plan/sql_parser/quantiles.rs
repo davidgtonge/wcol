@@ -14,7 +14,7 @@ use super::union::named;
 use super::walk::{children, children_mut, exprs, nested_mut};
 use super::{
     AggFn, BinOp, Expr, Fraction, Function, Ident, Names, Number, NumberKind, OrderItem, PlanError,
-    Quantile, QuantileOf, Query, SelectItem, Window, Written,
+    Quantile, QuantileOf, Query, SelectItem, TruthsOf, Window, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -188,12 +188,15 @@ impl<'a> Counted<'_, 'a> {
                 let count = self.over_parts(AggFn::Sum, Expr::aggregate(func, arg.clone()))?;
                 Expr::coalesce([count, Expr::Int(0)])
             }
-            AggFn::Sum => self.sum(arg)?,
-            AggFn::Min | AggFn::Max => self.over_parts(func, Expr::aggregate(func, arg.clone()))?,
+            AggFn::Sum => self.sum(func, arg)?,
+            AggFn::Truths(truths) if truths.of == TruthsOf::Count => self.sum(func, arg)?,
+            AggFn::Truths(_) | AggFn::Min | AggFn::Max => {
+                self.over_parts(func, Expr::aggregate(func, arg.clone()))?
+            }
             AggFn::Avg => {
                 let count =
                     self.over_parts(AggFn::Sum, Expr::aggregate(AggFn::Count, arg.clone()))?;
-                Expr::binary(BinOp::Div, self.sum(arg)?, count)
+                Expr::binary(BinOp::Div, self.sum(AggFn::Sum, arg)?, count)
             }
             // Its running mean of the rows is no sum of the counted groups'.
             AggFn::Spread(_) => {
@@ -220,12 +223,12 @@ impl<'a> Counted<'_, 'a> {
         Ok(Expr::aggregate(func, Expr::Ident(column)))
     }
 
-    /// `SUM(arg)`, from the counted groups' sums. One of integers may pass the 64 bits a column
+    /// `func(arg)`, a sum, from the counted groups' sums. One of integers may pass the 64 bits a column
     /// holds, so it is two columns: the 2^32s in it ([`Function::High`]), none in a float's, and
     /// the rest.
-    fn sum(&mut self, arg: &Expr<'a>) -> Result<Expr<'a>, PlanError> {
+    fn sum(&mut self, func: AggFn, arg: &Expr<'a>) -> Result<Expr<'a>, PlanError> {
         let times = |high| Expr::binary(BinOp::Mul, high, Expr::Int(1 << 32));
-        let sum = Expr::aggregate(AggFn::Sum, arg.clone());
+        let sum = Expr::aggregate(func, arg.clone());
         let high = Expr::high(sum.clone());
         let low = Expr::binary(BinOp::Sub, sum, times(high.clone()));
         let high = self.over_parts(AggFn::Sum, high)?;

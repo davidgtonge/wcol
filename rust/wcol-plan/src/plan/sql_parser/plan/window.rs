@@ -23,9 +23,40 @@ use wcol_predicate::Literal;
 use NumberKind::{Decimal, Integer, Near, Nearest};
 
 const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), \
-     PERCENT_RANK(), CUME_DIST(), NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX";
+     PERCENT_RANK(), CUME_DIST(), NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN, MAX, \
+     BOOL_OR, BOOL_AND and COUNT_IF";
 
 const BUCKETS: &str = "an NTILE of other than a whole number of at least 1";
+
+/// COUNT, SUM or AVG of `arg`, as `func` is, over the frame of `window`.
+fn aggregate(
+    func: AggFn,
+    arg: &Expr<'_>,
+    window: &Window<'_>,
+    cols: &mut Columns<'_, '_>,
+) -> Result<WindowFunction, PlanError> {
+    let column = match arg {
+        Expr::Star => None,
+        arg => Some(cols.resolve(arg)?),
+    };
+    let number = column
+        .is_some_and(|id| cols.kind(id) == Some(ColumnKind::Number) && cols.print(id).is_stored());
+    let of = match (func, column) {
+        (AggFn::Count, None) => WindowAggregate::CountStar,
+        (AggFn::Count, Some(column)) => WindowAggregate::Count(column),
+        (AggFn::Sum, Some(column)) if number => WindowAggregate::Sum(column),
+        (AggFn::Avg, Some(column)) if number => WindowAggregate::Avg(column),
+        (AggFn::Sum | AggFn::Avg, _) => {
+            reads_numbers(func, arg, cols)?;
+            return Err(PlanError::Unsupported(
+                "a window SUM or AVG of a column that is not a plain number",
+            ));
+        }
+        _ => return Err(PlanError::Unsupported(FUNCTIONS)),
+    };
+    let frame = frame(window.frame, !window.order.is_empty())?;
+    Ok(WindowFunction::Aggregate { of, frame })
+}
 
 /// `window`, in a row query of `cols`, as a column its rows gain: the caller numbers it, after
 /// every column the query computes.
@@ -69,43 +100,14 @@ pub(super) fn plan_window(
             _ => return Err(PlanError::Unsupported(FUNCTIONS)),
         },
         Expr::Agg {
-            func: AggFn::Min,
-            distinct: false,
-            arg,
-        } => pick(arg, Pick::Least, window, cols)?,
-        Expr::Agg {
-            func: AggFn::Max,
-            distinct: false,
-            arg,
-        } => pick(arg, Pick::Greatest, window, cols)?,
-        Expr::Agg {
             func,
             distinct: false,
             arg,
-        } => {
-            let column = match arg.as_ref() {
-                Expr::Star => None,
-                arg => Some(cols.resolve(arg)?),
-            };
-            let number = column.is_some_and(|id| {
-                cols.kind(id) == Some(ColumnKind::Number) && cols.print(id).is_stored()
-            });
-            let of = match (func, column) {
-                (AggFn::Count, None) => WindowAggregate::CountStar,
-                (AggFn::Count, Some(column)) => WindowAggregate::Count(column),
-                (AggFn::Sum, Some(column)) if number => WindowAggregate::Sum(column),
-                (AggFn::Avg, Some(column)) if number => WindowAggregate::Avg(column),
-                (AggFn::Sum | AggFn::Avg, _) => {
-                    reads_numbers(*func, arg, cols)?;
-                    return Err(PlanError::Unsupported(
-                        "a window SUM or AVG of a column that is not a plain number",
-                    ));
-                }
-                _ => return Err(PlanError::Unsupported(FUNCTIONS)),
-            };
-            let frame = frame(window.frame, !window.order.is_empty())?;
-            WindowFunction::Aggregate { of, frame }
-        }
+        } => match cols.of_numbers(*func, arg)? {
+            AggFn::Min => pick(arg, Pick::Least, window, cols)?,
+            AggFn::Max => pick(arg, Pick::Greatest, window, cols)?,
+            func => aggregate(func, arg, window, cols)?,
+        },
         _ => return Err(PlanError::Unsupported(FUNCTIONS)),
     };
     let partition = window.partition.iter().map(|key| cols.resolve(key));

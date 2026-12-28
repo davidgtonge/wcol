@@ -687,6 +687,7 @@ pub enum AggFn {
     ApproxDistinct,
     Spread(Spread),
     Quantile(Quantile),
+    Truths(Truths),
 }
 
 impl AggFn {
@@ -704,6 +705,45 @@ impl AggFn {
             .find(|(own, _)| own.eq_ignore_ascii_case(name))
             .map(|(_, func)| func)
             .or_else(|| Spread::named(name).map(Self::Spread))
+            .or_else(|| Truths::named(name).map(Self::Truths))
+    }
+}
+
+/// An aggregate of conditions alone, each NULL left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Truths {
+    /// The query's name for it, in lower case, as DuckDB names its column.
+    pub name: &'static str,
+    pub of: TruthsOf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruthsOf {
+    Any,
+    All,
+    Count,
+}
+
+impl Truths {
+    fn named(name: &str) -> Option<Self> {
+        const ALL: [(&str, TruthsOf); 4] = [
+            ("bool_or", TruthsOf::Any),
+            ("bool_and", TruthsOf::All),
+            ("count_if", TruthsOf::Count),
+            ("countif", TruthsOf::Count),
+        ];
+        (ALL.into_iter())
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .map(|(name, of)| Self { name, of })
+    }
+
+    /// The aggregate it is of a truth's 1s and 0s. A count of no row is NULL, as DuckDB's is.
+    pub(super) fn of_numbers(self) -> AggFn {
+        match self.of {
+            TruthsOf::Any => AggFn::Max,
+            TruthsOf::All => AggFn::Min,
+            TruthsOf::Count => AggFn::Sum,
+        }
     }
 }
 

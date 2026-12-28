@@ -11,7 +11,9 @@
 //! it stays past it whatever rows come later, and neither counts for those before it, so the
 //! rows need not all be in to drop it ([`cut`]), nor all in one place ([`first_rows`]).
 
-use super::sort::{cmp_cell, cmp_rows, order_rows, ColData, GatheredRows, PlainCol, RowSortKey};
+use super::sort::{
+    cmp_cell, cmp_rows, order_rows, ColData, GatheredRows, PlainCol, RowSortKey, OWN_DEFAULT,
+};
 use crate::program::types::{Frame, KeyOrder, Pick, Rank, Window, WindowAggregate, WindowFunction};
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
@@ -21,10 +23,11 @@ use wcol_data::mask::for_each_set;
 use wcol_data::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
 /// The most `window`'s values take for each row, each with whether it has one: a sum's, whatever
-/// it sums, before it narrows; and the place of each row a limit keeps. Its order of the rows
-/// takes a sort's room ([`SORT_ROW_BYTES`](super::sort::SORT_ROW_BYTES)), which a sliding float
-/// sum ([`Sum::leaving`]), a sliding least value ([`Extremes`]) and integers as they narrow then
-/// have.
+/// it sums, before it narrows; and the place of each row a limit keeps. A window of texts holds
+/// the 4 bytes of a row's number there and no text, however long: the texts stay once in the
+/// column it reads ([`ColData::Picked`]). Its order of the rows takes a sort's room
+/// ([`SORT_ROW_BYTES`](super::sort::SORT_ROW_BYTES)), which a sliding float sum
+/// ([`Sum::leaving`]), a sliding least value ([`Extremes`]) and integers as they narrow then have.
 pub fn window_row_bytes(window: &Window) -> usize {
     let kept = window.at_most().map_or(0, |_| size_of::<usize>());
     let value = match window.function {
@@ -141,14 +144,13 @@ fn window_column(
     sorted: &[usize],
     function: WindowFunction,
 ) -> WcolResult<Values> {
-    let mut values = Values::of(function, reads.arg, sorted.len())?;
+    let mut values = Values::of(function, reads, sorted.len())?;
     // Room for every row at once, where the sort's was: it never grows past it.
     let mut extremes = Extremes {
         places: VecDeque::with_capacity(match function {
-            WindowFunction::Pick {
-                row: Pick::Least | Pick::Greatest,
-                ..
-            } => sorted.len(),
+            WindowFunction::Pick { row, .. } if !matches!(row, Pick::First | Pick::Last) => {
+                sorted.len()
+            }
             _ => 0,
         }),
         read: 0,
@@ -173,9 +175,10 @@ struct Reads<'a> {
     columns: &'a [PlainCol],
     partition: Vec<(usize, RowSortKey)>,
     order: Vec<(usize, RowSortKey)>,
-    arg: Option<&'a PlainCol>,
-    /// What a shift gives a row with none to read.
-    default: Option<&'a PlainCol>,
+    /// The place of the column its values are of.
+    arg: Option<usize>,
+    /// That of what a shift gives a row with none to read.
+    default: Option<usize>,
 }
 
 impl<'a> Reads<'a> {
@@ -197,8 +200,8 @@ impl<'a> Reads<'a> {
             .map(|order| key(RowSortKey::of(order)?))
             .collect::<WcolResult<Vec<_>>>()?;
         let read = |column: Option<u32>| match column {
-            Some(column) => Ok(Some(&columns[slot(column)?])),
-            None => WcolResult::Ok(None),
+            Some(column) => slot(column).map(Some),
+            None => Ok(None),
         };
         let (arg, default) = match window.function {
             WindowFunction::Aggregate { of, .. } => (read(of.column())?, None),
@@ -234,7 +237,8 @@ impl<'a> Reads<'a> {
         extremes: &mut Extremes,
         values: &mut Values,
     ) -> WcolResult<()> {
-        let (arg, default) = (self.arg, self.default);
+        let column = |place: usize| &self.columns[place];
+        let (arg, default) = (self.arg.map(column), self.default.map(column));
         // The current row's peers are `peer_start..peer_end`, the `peers`th of them; the frame
         // holds the rows `taken`.
         let (mut peer_start, mut peer_end, mut peers) = (start, start, 0);
@@ -286,11 +290,22 @@ impl<'a> Reads<'a> {
                 } => {
                     let rows = frame_rows(bounds, start..end, k, peer_end);
                     if let Some(arg) = arg {
+                        let better = |descending| {
+                            // A NULL is never compared: only rows with a value are.
+                            let nulls_first = false;
+                            let order = KeyOrder {
+                                descending,
+                                nulls_first,
+                            };
+                            move |row, later| cmp_cell(self.columns, arg, row, later, order).is_lt()
+                        };
                         let row = match pick {
                             Pick::First => sorted[rows].first().copied(),
                             Pick::Last => sorted[rows].last().copied(),
-                            Pick::Least => extremes.of(arg, sorted, rows, false),
-                            Pick::Greatest => extremes.of(arg, sorted, rows, true),
+                            Pick::Least => extremes.of(arg, sorted, rows, better(false)),
+                            Pick::Greatest => extremes.of(arg, sorted, rows, better(true)),
+                            Pick::FirstPresent => extremes.of(arg, sorted, rows, |_, _| true),
+                            Pick::LastPresent => extremes.of(arg, sorted, rows, |_, _| false),
                         };
                         if let Some(row) = row {
                             values.copy(at, arg, row)?;
@@ -302,9 +317,10 @@ impl<'a> Reads<'a> {
                         .checked_add(by)
                         .and_then(|to| usize::try_from(to).ok())
                         .filter(|to| (start..end).contains(to));
-                    let (from, row) = to.map_or((default, at), |to| (arg, sorted[to]));
-                    if let Some(from) = from {
-                        values.copy(at, from, row)?;
+                    match (to, arg, default) {
+                        (Some(to), Some(arg), _) => values.copy(at, arg, sorted[to])?,
+                        (None, _, Some(default)) => values.copy_default(at, default)?,
+                        _ => {}
                     }
                 }
             }
@@ -344,10 +360,11 @@ fn frame_rows(frame: Frame, partition: Range<usize>, k: usize, peer_end: usize) 
     }
 }
 
-/// Where a partition's sliding frame may yet have its least value, or its greatest: the places
-/// in the window's order of its rows with a value, but those with one as good at a later place,
-/// which outlasts them. So each is better than the next, and the first is the best. Each row
-/// joins and leaves at most once, so a wide frame costs no more than a narrow one.
+/// Where a partition's sliding frame may yet have its best value, which is its least, its
+/// greatest, its first or its last: the places in the window's order of its rows with a value,
+/// but those no better than one at a later place, which outlasts them. So each is better than
+/// the next, and the first is the best. Each row joins and leaves at most once, so a wide frame
+/// costs no more than a narrow one.
 struct Extremes {
     places: VecDeque<usize>,
     /// The place after the last it has read.
@@ -362,25 +379,21 @@ impl Extremes {
     }
 
     /// The row with the best value of `col` in the frame at `places` of `sorted`, if any has
-    /// one. A frame starts and ends no earlier than the one before it.
+    /// one, where `better` says whether a row's is better than a later one's. A frame starts and
+    /// ends no earlier than the one before it.
     fn of(
         &mut self,
         col: &PlainCol,
         sorted: &[usize],
         places: Range<usize>,
-        greatest: bool,
+        better: impl Fn(usize, usize) -> bool,
     ) -> Option<usize> {
-        // A NULL is never compared: it is skipped below.
-        let order = KeyOrder {
-            descending: greatest,
-            nulls_first: false,
-        };
         for place in self.read.max(places.start)..places.end {
             let row = sorted[place];
             if col.present[row] == 0 {
                 continue;
             }
-            let outlasts = |&last: &usize| cmp_cell(col, sorted[last], row, order).is_ge();
+            let outlasts = |&last: &usize| !better(sorted[last], row);
             while self.places.back().is_some_and(outlasts) {
                 self.places.pop_back();
             }
@@ -423,7 +436,7 @@ impl Sum {
             ColData::Wide(values) => self.int += values[row],
             ColData::F64(values) => self.float += values[row],
             // Only COUNT takes text ([`Values::of`]).
-            ColData::Bytes { .. } => {}
+            ColData::Bytes { .. } | ColData::Picked { .. } => {}
         }
     }
 
@@ -466,11 +479,17 @@ impl Sum {
 
 /// A window's column as it fills: counts and ranks, an integer sum, which may outgrow `i64`,
 /// or a float sum or an average, each with whether a row's frame had a value; or another
-/// row's number, with whether it has one.
+/// row's number, or the row whose text it has ([`ColData::Picked`]), with whether it has one.
 enum Values {
     Int(Vec<i64>),
     Wide(Vec<i128>, Vec<u8>),
     Float(Vec<f64>, Vec<u8>),
+    Text {
+        of: usize,
+        default: Option<usize>,
+        rows: Vec<u32>,
+        present: Vec<u8>,
+    },
 }
 
 /// A value for which [`Values::of`] made no room. It has no size, so that a check of each row costs
@@ -486,10 +505,10 @@ impl From<NoRoom> for WcolError {
 }
 
 impl Values {
-    /// Room for `function`'s value at `rows` rows, `arg` the column it aggregates.
-    fn of(function: WindowFunction, arg: Option<&PlainCol>, rows: usize) -> WcolResult<Self> {
+    /// Room for `function`'s value at `rows` rows, which `reads` what it needs of them.
+    fn of(function: WindowFunction, reads: &Reads<'_>, rows: usize) -> WcolResult<Self> {
         // Whether the column is of integers, whose sum may outgrow `i64`, if it is of numbers.
-        let integers = arg.and_then(|arg| match arg.data {
+        let integers = reads.arg.and_then(|arg| match reads.columns[arg].data {
             ColData::I64(_) | ColData::Wide(_) => Some(true),
             ColData::F64(_) => Some(false),
             _ => None,
@@ -520,7 +539,16 @@ impl Values {
                 return Err(format!("window {of} of a column that is not a number").into());
             }
             (WindowFunction::Shift { .. } | WindowFunction::Pick { .. }, None) => {
-                return Err("a window takes values of a column that is not a number".into())
+                // A row past the last that a `u32` says would be read as another.
+                if rows >= OWN_DEFAULT as usize {
+                    return Err("a window of texts over more than 4 billion rows".into());
+                }
+                Self::Text {
+                    of: reads.arg.ok_or("a window that takes values of no column")?,
+                    default: reads.default,
+                    rows: vec![0; rows],
+                    present: vec![0; rows],
+                }
             }
         })
     }
@@ -552,7 +580,9 @@ impl Values {
                     (values[at], presence[at]) = (frame.int, present);
                     Ok(())
                 }
-                Self::Int(_) | Self::Float(..) => self.set_float(at, frame.float(), present),
+                Self::Int(_) | Self::Float(..) | Self::Text { .. } => {
+                    self.set_float(at, frame.float(), present)
+                }
             },
             WindowAggregate::Avg(_) => {
                 self.set_float(at, frame.float() / frame.count.max(1) as f64, present)
@@ -560,8 +590,8 @@ impl Values {
         }
     }
 
-    /// `column`'s value at `row` at `at`. The column holds what [`Self::of`]'s does: integers
-    /// or floats.
+    /// `column`'s value at `row` at `at`. The column holds what [`Self::of`]'s does: integers,
+    /// floats or texts, and is that one if they are texts.
     fn copy(&mut self, at: usize, column: &PlainCol, row: usize) -> Result<(), &'static str> {
         let present = column.present[row];
         match (self, &column.data) {
@@ -574,7 +604,22 @@ impl Values {
             (Self::Float(values, presence), ColData::F64(from)) => {
                 (values[at], presence[at]) = (from[row], present)
             }
+            (
+                Self::Text {
+                    rows, present: to, ..
+                },
+                ColData::Bytes { .. } | ColData::Picked { .. },
+            ) => (rows[at], to[at]) = (row as u32, present),
             _ => return Err("a window's default is not of its column's type"),
+        }
+        Ok(())
+    }
+
+    /// The value at `at` of `column`, the shift's default, there.
+    fn copy_default(&mut self, at: usize, column: &PlainCol) -> Result<(), &'static str> {
+        self.copy(at, column, at)?;
+        if let Self::Text { rows, .. } = self {
+            rows[at] = OWN_DEFAULT;
         }
         Ok(())
     }
@@ -594,6 +639,12 @@ impl Values {
             }
             Self::Wide(values, present) => (ColData::Wide(values), present),
             Self::Float(values, present) => (ColData::F64(values), present),
+            Self::Text {
+                of,
+                default,
+                rows,
+                present,
+            } => (ColData::Picked { of, default, rows }, present),
         };
         PlainCol { id, data, present }
     }

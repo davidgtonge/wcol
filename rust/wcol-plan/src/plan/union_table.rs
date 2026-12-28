@@ -64,9 +64,10 @@ fn union_column(
     Ok((column, *print))
 }
 
-/// Casts each NULL that `operands` select, untyped or one a query casts that is beside numbers and
-/// not the wider ([`Expr::written_null`]), to its column's type: in the first of them that selects a value there, or else a typed NULL, of `types`.
-/// Whether there is one. As for [`cast_floats`], a query of a `*` is left as it is.
+/// Casts each untyped NULL that `operands` select to the type its column has in the first of them
+/// that selects a value there, or else a typed NULL, of `types`. Beside numbers, a NULL a query
+/// casts is cast too, unless it is the wider ([`Expr::written_null`]). Whether there is any. As
+/// for [`cast_floats`], a query of a `*` is left as it is.
 pub(crate) fn type_nulls<From>(
     operands: &mut [&mut Query<'_, From>],
     types: &[Vec<CastKind>],

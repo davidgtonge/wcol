@@ -441,7 +441,8 @@ pub fn null_print(of: CastKind) -> Print {
 }
 
 /// The type of a NULL among values held as `held` that print as `print`, which
-/// [`Columns::null`] makes a column of. A DECIMAL has the most digits; WCOL computes no TIME or UUID.
+/// [`Columns::null`] makes a column of. A DECIMAL has the most digits. WCOL computes no TIME or
+/// UUID.
 pub fn null_type(print: Print, held: Type) -> CastKind {
     match (print, held) {
         (Print::Plain, Type::Int) => CastKind::Int64,

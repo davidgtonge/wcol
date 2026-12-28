@@ -2,7 +2,7 @@
 //! hash aggregate's is [`hash_graph`]'s.
 
 use super::*;
-use crate::plan::physical_plan::{Merge, Sink};
+use crate::plan::physical_plan::Merge;
 use crate::plan::refusal::Refusal;
 
 mod join;
@@ -100,23 +100,6 @@ pub(super) fn whole_streams(
         .collect()
 }
 
-/// What a root that writes to `sink` sends on.
-fn root_output(sink: &FinaliseSink) -> RootOutputKind {
-    match sink {
-        FinaliseSink::Rows => RootOutputKind::Rows,
-        FinaliseSink::Parquet { .. } => RootOutputKind::Parquet,
-        FinaliseSink::Json { .. } => RootOutputKind::Json,
-    }
-}
-
-/// What a finaliser sends on to `sink`.
-pub(super) fn sink_output(sink: Sink) -> RootOutputKind {
-    match sink {
-        Sink::Rows { .. } => RootOutputKind::Rows,
-        Sink::Parquet { .. } => RootOutputKind::Parquet,
-    }
-}
-
 /// Node partials stream into one finalizer task, which merges them and runs `tail`, the
 /// plan's sort and limit over the result rows, into row frames or a Parquet file.
 pub(crate) fn build_aggregate_graph(
@@ -159,12 +142,7 @@ pub(crate) fn build_aggregate_graph(
     let edges = edges_to_root(&tasks, &root, config);
     let root_id = root.id;
     tasks.push(root);
-    Ok(ExecutionGraph::new(
-        tasks,
-        edges,
-        root_id,
-        sink_output(merge.sink),
-    ))
+    Ok(ExecutionGraph::new(tasks, edges, root_id))
 }
 
 /// The task at the root of `producer_count` streams of row frames, `rows`, running `tail` over
@@ -198,7 +176,6 @@ pub(crate) fn build_row_graph(
     let producer_count = nodes.len() as u32;
     check_stream_pool_layout(0, 1, "row scan")?;
     check_stream_pool_layout(producer_count, 1, "row coordinator")?;
-    let root_output = root_output(&root.tail.sink);
     let coord_slot = root_slot(&nodes);
     let mut tasks = scan_tasks(nodes, ScanSlots::of(producer_count));
     let program = TaskProgram::Finaliser(root);
@@ -206,7 +183,7 @@ pub(crate) fn build_row_graph(
     let edges = edges_to_root(&tasks, &root, config);
     let root_id = root.id;
     tasks.push(root);
-    Ok(ExecutionGraph::new(tasks, edges, root_id, root_output))
+    Ok(ExecutionGraph::new(tasks, edges, root_id))
 }
 
 pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> WcolResult<ExecutionGraph> {
@@ -214,12 +191,7 @@ pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> WcolResult<Executi
         return Err("parquet export has no parts".into());
     }
     let slots = ScanSlots::of(nodes.len() as u32);
-    Ok(ExecutionGraph::new(
-        scan_tasks(nodes, slots),
-        Vec::new(),
-        0,
-        RootOutputKind::Parquet,
-    ))
+    Ok(ExecutionGraph::new(scan_tasks(nodes, slots), Vec::new(), 0))
 }
 
 /// The tasks of `programs`' scans, each on its node, then `partitions` tasks on the nodes after
@@ -273,7 +245,6 @@ pub(crate) fn build_hash_window_graph(
     let window = TailProgram::rows(window);
     let (mut tasks, mut edges) = partitioned_rows(programs, config, window, partitions, names)?;
     check_stream_pool_layout(share, 1, "window root")?;
-    let root_output = root_output(&root.sink);
     let windows = &tasks[scan_count as usize..];
     let first_root = scan_count + partitions;
     let mut writers = Vec::new();
@@ -289,7 +260,7 @@ pub(crate) fn build_hash_window_graph(
         writers.push(root);
     }
     tasks.extend(writers);
-    Ok(ExecutionGraph::new(tasks, edges, first_root, root_output))
+    Ok(ExecutionGraph::new(tasks, edges, first_root))
 }
 
 /// Range-partitioned global sort export (scan → range tasks, each running `tail`).
@@ -305,10 +276,5 @@ pub(crate) fn build_range_sort_graph(
     let root = programs.len() as u32;
     let names = ["range scan", "range worker"];
     let (tasks, edges) = partitioned_rows(programs, config, tail, partitions, names)?;
-    Ok(ExecutionGraph::new(
-        tasks,
-        edges,
-        root,
-        RootOutputKind::Parquet,
-    ))
+    Ok(ExecutionGraph::new(tasks, edges, root))
 }

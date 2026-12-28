@@ -127,17 +127,16 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
         &PhysicalPlannerConfig::default(),
     )
     .unwrap();
-    let ExecutionPlan::Graph(ExecutionGraph {
+    let ExecutionPlan::Graph(graph) = exec else {
+        panic!("expected graph");
+    };
+    assert_eq!(graph.root_output(), Ok(RootOutputKind::Rows));
+    let ExecutionGraph {
         tasks,
         edges,
         root_task_id,
-        root_output,
         ..
-    }) = exec
-    else {
-        panic!("expected graph");
-    };
-    assert_eq!(root_output, RootOutputKind::Rows);
+    } = graph;
     assert_eq!(edges.len(), tasks.len() - 1);
     assert_eq!(root_task_id, tasks.len() as u32 - 1);
     assert_eq!(tasks[root_task_id as usize].slot, SlotId::Coordinator);
@@ -1347,10 +1346,10 @@ fn a_root_writes_the_json_on_the_coordinators_slot_and_anywhere_natively() {
     write_json_at_root(&mut on_node, &columns, 5, Host::Native).unwrap();
     write_json_at_root(&mut colocated, &columns, 5, Host::Wasm).unwrap();
     for exec in [&on_node, &colocated] {
-        let ExecutionPlan::Graph(ExecutionGraph { root_output, .. }) = exec else {
+        let ExecutionPlan::Graph(graph) = exec else {
             panic!("expected a graph");
         };
-        assert_eq!(*root_output, RootOutputKind::Json);
+        assert_eq!(graph.root_output(), Ok(RootOutputKind::Json));
         assert_eq!(
             root_program(exec).tail.sink,
             FinaliseSink::Json {

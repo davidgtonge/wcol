@@ -144,7 +144,7 @@ impl<'q, 'a> Groups<'q, 'a> {
                 | Expr::Between { .. } => parts(expr),
                 Expr::Cast { to, .. } => to.kind == CastKind::Double && parts(expr),
                 Expr::Call { function, .. } => {
-                    function.is_some_and(Function::finalised) && parts(expr)
+                    is_between(expr) || function.is_some_and(Function::finalised) && parts(expr)
                 }
                 _ => false,
             }

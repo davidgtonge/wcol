@@ -197,6 +197,7 @@ mod tests {
                 numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
                 print: wcol_exec::program::result_columns::Print::Plain,
                 side: None,
+                read: true,
             })
             .collect();
         let metadata = ParquetMetadataCatalog {

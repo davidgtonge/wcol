@@ -61,9 +61,16 @@ fn an_iceberg_output_is_an_append_and_nothing_else() {
 #[test]
 fn parquet_request_binds_the_output_alias() {
     let job = parse_job_request(hits()).unwrap();
-    let fields = vec!["Day".into(), "UserID".into()];
-    assert_eq!(job.bind_partition_by(&fields).unwrap(), vec![0]);
-    let err = job.bind_partition_by(&["UserID".into()]).unwrap_err();
+    let JobRequest::Parquet {
+        files: ExportFiles::By(by),
+        ..
+    } = &job
+    else {
+        panic!("{job:?}");
+    };
+    let fields = ["Day".into(), "UserID".into()];
+    assert_eq!(bind_partition_columns(by, &fields).unwrap(), vec![0]);
+    let err = bind_partition_columns(by, &["UserID".into()]).unwrap_err();
     assert_eq!(err.class(), ErrorClass::BadInput);
     assert!(err.as_str().contains("not an output column"), "{err}");
     assert_eq!(job.idempotency_key(), Some("client-token"));
@@ -137,7 +144,27 @@ fn a_layout_it_does_not_know_is_rejected() {
             &format!(r#""bucket": "out", "layout": {layout}"#),
         )
     };
-    assert!(parse_job_request(&body(r#""single-file""#)).is_ok());
+    let files = |body: &str| match parse_job_request(body).unwrap() {
+        JobRequest::Parquet { files, .. } => files,
+        other => panic!("{other:?}"),
+    };
+    let unsplit = |body: String| body.replace(r#""partitionBy": ["Day"]"#, r#""partitionBy": []"#);
+    let day = || ExportFiles::By(vec!["Day".into()]);
+    assert_eq!(files(hits()), day());
+    assert_eq!(files(&body(r#""partitioned""#)), day());
+    assert_eq!(files(&unsplit(hits().into())), ExportFiles::Planned);
+    for (layout, asked) in [
+        (r#""single-file""#, ExportFiles::Single),
+        (r#""partitioned""#, ExportFiles::Partitioned),
+    ] {
+        assert_eq!(files(&unsplit(body(layout))), asked);
+    }
+    // One file cannot be one for each value.
+    let both = parse_job_request(&body(r#""single-file""#)).unwrap_err();
+    assert!(
+        both.contains("single-file") && both.contains("partitionBy"),
+        "{both}"
+    );
     for wrong in [r#""one-file""#, "1"] {
         let err = parse_job_request(&body(wrong)).unwrap_err();
         assert!(err.contains("output.layout"), "{err}");

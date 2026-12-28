@@ -32,8 +32,20 @@ def tuples(table):
     return list(zip(*(column.to_pylist() for column in table.columns)))
 
 
+def with_dates_as_text(table):
+    """`table`, its dates and timestamps as DuckDB writes them, which reads Arrow's own integers:
+    Python cannot hold them all."""
+    with duckdb.connect(config={"TimeZone": "UTC"}) as db:
+        for at, (field, column) in enumerate(zip(table.schema, table.columns)):
+            if pyarrow.types.is_date(field.type) or pyarrow.types.is_timestamp(field.type):
+                dates = db.from_arrow(pyarrow.table({"d": column}))
+                text = dates.project("d::VARCHAR AS d").to_arrow_table().column("d")
+                table = table.set_column(at, field.name, text)
+    return table
+
+
 def test_every_answer_is_duckdbs():
-    matrix.check(lambda answer: tuples(pyarrow.table(answer)))
+    matrix.check(lambda answer: tuples(with_dates_as_text(pyarrow.table(answer))))
 
 
 def test_every_library_reads_every_type():

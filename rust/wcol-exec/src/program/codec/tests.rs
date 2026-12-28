@@ -159,9 +159,9 @@ fn a_window_s_bytes_are_these() {
     let ntile = WindowFunction::Ntile {
         buckets: NonZeroU64::new(4).unwrap(),
     };
-    let least = WindowFunction::Pick {
+    let pick = |row| WindowFunction::Pick {
         column: 6,
-        row: Pick::Least,
+        row,
         frame: Frame::Peers,
     };
     let limited = [
@@ -191,7 +191,12 @@ fn a_window_s_bytes_are_these() {
         ),
         (shift(-1, Some(7)), "0506000000ffffffffffffffff0107000000"),
         (shift(1, None), "050600000001000000000000000000000000"),
-        (least, "06060000000302"),
+        (pick(Pick::First), "06060000000102"),
+        (pick(Pick::Last), "06060000000202"),
+        (pick(Pick::Least), "06060000000302"),
+        (pick(Pick::Greatest), "06060000000402"),
+        (pick(Pick::FirstPresent), "06060000000502"),
+        (pick(Pick::LastPresent), "06060000000602"),
     ]
     .map(|(function, wire)| (function, wire, NO_LIMIT));
     for (function, wire, limit) in limited.into_iter().chain(unlimited) {

@@ -1116,6 +1116,23 @@ fn other_text_functions_are_refused() {
     }
 }
 
+/// RE2 has no `(?x)`, by which spaces and comments are no part of a pattern: refused, not read as
+/// one that has them.
+#[test]
+fn a_pattern_with_comments_is_refused() {
+    for pattern in [
+        "(?x)(a) # the first (group)\n b",
+        "(?x) (a) b",
+        "(?ix:a (b))",
+    ] {
+        for group in [0, 1] {
+            let sql = format!("SELECT MAX(regexp_extract(URL, '{pattern}', {group})) FROM hits");
+            let refused = plan(&sql).unwrap_err();
+            assert!(matches!(refused, PlanError::UnsupportedFor(..)), "{sql}");
+        }
+    }
+}
+
 /// A number against a text column is refused as text against a number is: DuckDB casts
 /// the text to a number (`'05' = 5`), or refuses a range, and WCOL compares no text with
 /// a number. Wherever a comparison is planned: a filter's, its IN lists', or a CASE's.

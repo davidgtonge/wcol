@@ -36,6 +36,12 @@ fn reads_a_nested_query_of_one_row_as_a_with_query() {
         "WITH \"#r0\" AS (SELECT MAX(x) AS top FROM v) SELECT t.a AS a, u.b AS b, (SELECT top FROM \
          \"#r0\") AS top FROM t JOIN u ON t.k = u.k",
     );
+    // An OFFSET of none skips none.
+    rewrites(
+        "SELECT t.a, m.top FROM t CROSS JOIN (SELECT MAX(x) AS top FROM u OFFSET 0) m",
+        "WITH \"#r0\" AS (SELECT MAX(x) AS top FROM u OFFSET 0) SELECT t.a AS a, (SELECT top FROM \
+         \"#r0\") AS top FROM t",
+    );
 }
 
 /// A query that may give no row or several stays a side of the JOIN, as does one a LEFT JOIN pads.

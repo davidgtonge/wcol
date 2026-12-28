@@ -20,7 +20,8 @@ fn value(value: &str) -> Result<(Print, Vec<ColumnExpr>), PlanError> {
         column("x", Numbers::Float(NumberKind::Double), Print::Plain),
         column("f", Numbers::Float(NumberKind::Single), Print::Plain),
     ];
-    let query = parse_query(&format!("SELECT {value} AS v FROM t")).unwrap();
+    let sql = format!("SELECT {value} AS v FROM t");
+    let query = parse_query(&sql).unwrap();
     let (plan, output) = plan_query(&query, &columns)?;
     let exprs = plan.computed.into_iter().map(|column| column.expr);
     Ok((output[0].print, exprs.collect()))

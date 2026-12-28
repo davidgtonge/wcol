@@ -10,9 +10,9 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use wcol_data::error::WcolResult;
+use wcol_data::float_key::float_key;
 use wcol_data::mask::is_set;
 use wcol_data::{emptied_views, Entry, OwnedWcolBatch, WcolBatch, WcolColumn};
-use wcol_predicate::float_key::float_key;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use crate::kernels::sort::{cmp_sort_presence, RowSortKey};

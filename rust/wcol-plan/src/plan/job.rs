@@ -11,7 +11,7 @@ use serde_json::Value;
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 
-use crate::plan::output_plan::{OutputLayout, TARGET_FILE_BYTES, TARGET_ROW_GROUP_ROWS};
+use crate::plan::output_plan::{TARGET_FILE_BYTES, TARGET_ROW_GROUP_ROWS};
 use crate::plan::sql_parser::{inline, parse_statement, unnest, KMeansOptions, Names, Statement};
 
 pub use crate::plan::sql_parser::{Dialect, Sql};
@@ -88,12 +88,23 @@ pub enum JobRequest {
         sources: Vec<NamedObject>,
         sql: Option<String>,
         to: ExportTo,
-        partition_by: Vec<String>,
-        /// The files the job asks for; `None` leaves them to the planner.
-        layout: Option<OutputLayout>,
+        files: ExportFiles,
         target_file_bytes: u64,
         target_row_group_rows: u32,
     },
+}
+
+/// The files an export asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportFiles {
+    /// As many as the planner chooses.
+    Planned,
+    /// One, whatever the query.
+    Single,
+    /// One for each task that writes.
+    Partitioned,
+    /// One or more for each value of the output columns so named (`partitionBy`), of each task.
+    By(Vec<String>),
 }
 
 /// A job: what it asks for, and its hints to the planner.
@@ -176,18 +187,6 @@ impl JobRequest {
         match self {
             JobRequest::CreateModel { source, .. } => std::slice::from_ref(source),
             JobRequest::Json { sources, .. } | JobRequest::Parquet { sources, .. } => sources,
-        }
-    }
-
-    /// Output ordinals for a parquet `partitionBy`. Empty means one file per task.
-    pub(crate) fn bind_partition_by(&self, output_fields: &[String]) -> WcolResult<Vec<u32>> {
-        match self {
-            JobRequest::Parquet { partition_by, .. } => {
-                bind_partition_columns(partition_by, output_fields)
-            }
-            JobRequest::Json { .. } | JobRequest::CreateModel { .. } => {
-                Err(bad_input("partitionBy is only valid on a parquet sink"))
-            }
         }
     }
 }
@@ -396,26 +395,25 @@ fn parse_parquet(
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err(bad_input("partitionBy must be an array of column names")),
     };
-    let layout = match optional_string(output.get("layout"), "output.layout")?.as_deref() {
-        None => None,
-        Some("single-file" | "single_file") => Some(OutputLayout::SingleFile),
-        Some("partitioned") => Some(OutputLayout::Partitioned),
-        Some(_) => {
-            return Err(bad_input(
-                "output.layout must be single-file or partitioned",
-            ))
-        }
-    };
+    let layout = optional_string(output.get("layout"), "output.layout")?;
+    let files =
+        match (layout.as_deref(), partition_by.is_empty()) {
+            (None, true) => ExportFiles::Planned,
+            (Some("single-file" | "single_file"), true) => ExportFiles::Single,
+            (Some("single-file" | "single_file"), false) => return Err(bad_input(
+                "output.layout single-file writes one file, and partitionBy at least one for each \
+                 value: a job takes one of the two",
+            )),
+            (Some("partitioned"), true) => ExportFiles::Partitioned,
+            (None | Some("partitioned"), false) => ExportFiles::By(partition_by),
+            (Some(_), _) => {
+                return Err(bad_input(
+                    "output.layout must be single-file or partitioned",
+                ))
+            }
+        };
     let to = ExportTo::Prefix { bucket, prefix };
-    export_request(
-        idempotency_key,
-        sql,
-        sources,
-        output,
-        to,
-        partition_by,
-        layout,
-    )
+    export_request(idempotency_key, sql, sources, output, to, files)
 }
 
 /// `{"format": "iceberg", "iceberg": {"catalog", "namespace", "table"}, "mode": "append"}`: the
@@ -448,7 +446,14 @@ fn parse_append(
     }
     let name = parse_iceberg_name(&output["iceberg"], "output")?;
     let to = ExportTo::Append(name);
-    export_request(idempotency_key, sql, sources, output, to, Vec::new(), None)
+    export_request(
+        idempotency_key,
+        sql,
+        sources,
+        output,
+        to,
+        ExportFiles::Partitioned,
+    )
 }
 
 /// An export to `to`, of files sized as `output` asks.
@@ -458,8 +463,7 @@ fn export_request(
     sources: Vec<NamedObject>,
     output: &Value,
     to: ExportTo,
-    partition_by: Vec<String>,
-    layout: Option<OutputLayout>,
+    files: ExportFiles,
 ) -> WcolResult<JobRequest> {
     if sql.is_none() && sources.len() > 1 {
         return Err(bad_input("an export of several tables needs sql"));
@@ -479,8 +483,7 @@ fn export_request(
         sources,
         sql,
         to,
-        partition_by,
-        layout,
+        files,
         target_file_bytes,
         target_row_group_rows,
     })

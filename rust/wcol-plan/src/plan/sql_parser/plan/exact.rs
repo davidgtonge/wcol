@@ -1,5 +1,6 @@
 //! Numbers and times a query writes, kept exact.
 
+use super::fold;
 use crate::plan::sql_parser::{BinOp, Expr, Number};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::date::days_from_text;
@@ -142,6 +143,21 @@ pub(in crate::plan::sql_parser) fn exact_number(value: &Expr<'_>) -> Option<Exac
         }
         _ => None,
     }
+}
+
+/// `value` if DuckDB has it as a DECIMAL: a number written with a point, a subquery's DECIMAL, or a
+/// sum, difference or product of numbers, one of them such a one and none a DOUBLE.
+pub(super) fn decimal(value: &Expr<'_>) -> Option<Exact> {
+    fn holds_one(value: &Expr<'_>) -> bool {
+        match value {
+            Expr::Number(number) => !number.is_double(),
+            Expr::Binary { left, right, .. } => holds_one(left) || holds_one(right),
+            _ => false,
+        }
+    }
+    (holds_one(value) && !fold::is_double(value))
+        .then(|| exact_number(value))
+        .flatten()
 }
 
 /// `number` by its digits, a double's as few as tell it from the next.

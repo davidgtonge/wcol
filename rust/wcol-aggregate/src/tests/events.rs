@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::*;
 use crate::agg::State;
-use crate::schema::{put_key, Part as KeyPart, COUNT_DISTINCT};
+use crate::schema::{put_key, AggKind, Part as KeyPart};
 use crate::state::{Grown, Growth, Last, RebuildWait, ReceiveWait, Then};
 use crate::stream::MAX_FRAME;
 use crate::table::{clear, Find};
@@ -388,12 +388,15 @@ pub(super) fn end_frame() -> Box<[u8]> {
 }
 
 pub(super) fn cases() -> Vec<Case> {
-    let plain = Schema::new(1, 0, 0, vec![spec(2, Agg::SumInt)]).unwrap();
-    let distinct = [spec(COUNT_DISTINCT, Agg::Count), spec(2, Agg::SumInt)];
+    let plain = Schema::new(1, 0, 0, vec![spec(AggKind::Sum, Agg::SumInt)]).unwrap();
+    let distinct = [
+        spec(AggKind::CountDistinct, Agg::Count),
+        spec(AggKind::Sum, Agg::SumInt),
+    ];
     let pairs = Schema::new(2, 0, 0, distinct.to_vec()).unwrap();
     let sketched = [
-        spec(COUNT_DISTINCT, Agg::Count),
-        spec(schema::APPROX_DISTINCT, Agg::Sketch),
+        spec(AggKind::CountDistinct, Agg::Count),
+        spec(AggKind::ApproxDistinct, Agg::Sketch),
     ];
     let sketched = Schema::new(2, 0, 0, sketched.to_vec()).unwrap();
     // What is grouped; the groups a table holds; the blocks kept; the growths granted.

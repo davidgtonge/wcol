@@ -58,7 +58,7 @@ partitioning never changes which partition outputs a group.
   sixteenth of the pairs, what an even partition holds. The bound hardly matters: with the
   first spill parting one too, the records spilled were within 7% from 1/64 to 1/8.
 - A partition of one group's pairs alone always has it as its heaviest, so its pairs part.
-- Each partition records how a spill splits it (`Holds`) and, if by key, whether its folded group
+- Each partition records how a spill splits it (`Split`) and, if by key, whether its folded group
   ends in it or continues into a later one (`Fold`). Its children carry one folded group between
   them. The last child rebuilt that holds any segment ends it (`settle_folds`); every other
   child continues it. An empty child is never rebuilt, so it cannot end the group.

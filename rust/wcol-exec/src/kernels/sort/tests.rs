@@ -3,9 +3,9 @@ use super::*;
 use std::collections::HashSet;
 use std::sync::Arc;
 use wcol_data::error::ErrorClass;
+use wcol_data::float_key::float_key;
 use wcol_data::OwnedColumn;
 use wcol_data::{utf8_span, SelectionMask};
-use wcol_predicate::float_key::float_key;
 
 fn i64_batch(ids: &[i64], keys: &[Option<i64>]) -> OwnedWcolBatch {
     let mut columns = vec![OwnedColumn::i64(0, ids.to_vec(), vec![1; ids.len()])];

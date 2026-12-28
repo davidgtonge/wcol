@@ -20,6 +20,7 @@ fn columns() -> Vec<Column<'static>> {
             numbers: Some(Numbers::Int64),
             print: Print::Plain,
             side: None,
+            read: true,
         },
         Column {
             name: "Income",
@@ -27,6 +28,7 @@ fn columns() -> Vec<Column<'static>> {
             numbers: Some(Numbers::Int64),
             print: Print::Plain,
             side: None,
+            read: true,
         },
         Column {
             name: "URL",
@@ -34,6 +36,7 @@ fn columns() -> Vec<Column<'static>> {
             numbers: None,
             print: Print::Plain,
             side: None,
+            read: true,
         },
     ]
 }
@@ -231,6 +234,7 @@ fn a_column_is_named_in_any_case() {
         numbers: Some(Numbers::Int64),
         print: Print::Plain,
         side: None,
+        read: true,
     });
     for (sql, name) in [
         ("SELECT a FROM t", "a"),
@@ -731,6 +735,7 @@ fn a_tables_floats_compute_and_round() {
         numbers: Some(Numbers::Float(NumberKind::Double)),
         print: Print::Plain,
         side: None,
+        read: true,
     });
     let plan = |sql| parse_query(sql).map(|query| plan_query(&query, &table));
     let (planned, _) = plan("SELECT ROUND(share * 10, 1), ROUND(Income), FLOOR(share) FROM hits")
@@ -893,9 +898,116 @@ fn other_text_against_a_number_is_refused() {
         "SELECT COUNT(*) FROM hits WHERE CounterID >= '2013-07-01 00:00:00'",
         "SELECT COUNT(*) FROM hits WHERE CounterID <> 'x'",
         "SELECT COUNT(*) FROM hits WHERE CounterID IN (1, 'x')",
+        "SELECT COUNT(*) FROM hits WHERE CounterID <> 'inf'",
+        "SELECT COUNT(*) FROM hits WHERE CounterID NOT IN (1, 'NaN')",
+        "SELECT COUNT(CASE WHEN CounterID + 1 < 'inf' THEN 1 END) FROM hits",
+        "SELECT COUNT(*) FROM hits WHERE length(URL) = 'nan'",
     ] {
         assert_eq!(plan(sql).err(), Some(PlanError::TextForNumber), "{sql}");
     }
+    // Only a float is one of these.
+    let floats = plan("SELECT COUNT(*) FROM hits WHERE CAST(CounterID AS DOUBLE) < 'inf'");
+    let infinity = Literal::Text("inf".into());
+    assert_eq!(floats.unwrap().filter, [compare(4, CmpOp::Lt, infinity)]);
+}
+
+/// A number written with a point is a DECIMAL, so whole numbers are compared with it as integers,
+/// which a row group's bounds may answer: a double holds not all past 2^53. One written with an
+/// exponent is a DOUBLE.
+#[test]
+fn whole_numbers_are_compared_with_a_decimal_by_its_digits() {
+    let filter = |filter: &str| {
+        let plan = plan(&format!("SELECT COUNT(*) FROM hits WHERE {filter}")).expect(filter);
+        assert_eq!(plan.computed, [], "{filter}");
+        plan.filter
+    };
+    let int = Literal::Int;
+    for (written, op, value) in [
+        (
+            "CounterID = 9007199254740993.0",
+            CmpOp::Eq,
+            9007199254740993,
+        ),
+        (
+            "9007199254740993.0 <= CounterID",
+            CmpOp::GtEq,
+            9007199254740993,
+        ),
+        (
+            "CounterID < 9007199254740992.5",
+            CmpOp::LtEq,
+            9007199254740992,
+        ),
+        (
+            "CounterID >= 9007199254740992.5",
+            CmpOp::Gt,
+            9007199254740992,
+        ),
+        ("CounterID > -1.5", CmpOp::Gt, -2),
+        ("CounterID <= 9223372036854775807.0", CmpOp::LtEq, i64::MAX),
+        // Of every number, and of none.
+        ("CounterID <> 1.5", CmpOp::LtEq, i64::MAX),
+        ("CounterID < 9223372036854775807.5", CmpOp::LtEq, i64::MAX),
+        ("CounterID = 99999999999999999999.0", CmpOp::Gt, i64::MAX),
+        (
+            "CounterID = 9007199254740992.0 + 1",
+            CmpOp::Eq,
+            9007199254740993,
+        ),
+    ] {
+        assert_eq!(filter(written), [compare(0, op, int(value))], "{written}");
+    }
+    let listed = Predicate::In {
+        column: 0,
+        values: vec![int(9007199254740993), int(2)],
+        negated: true,
+    };
+    let list = "CounterID NOT IN (9007199254740993.0, 1.5, 2)";
+    assert_eq!(filter(list), [listed]);
+    let double = Literal::float(1.5e10);
+    assert_eq!(
+        filter("CounterID > 1.5e10"),
+        [compare(0, CmpOp::Gt, double)]
+    );
+}
+
+/// Of a group too, whose sum may be past 64 bits: a fraction is equal to no whole number.
+#[test]
+fn a_groups_whole_numbers_are_compared_with_a_decimal_by_its_digits() {
+    let computed = |having: &str| {
+        let sql = format!("SELECT CounterID, SUM(Income) FROM hits GROUP BY 1 HAVING {having}");
+        let Body::Aggregate(aggregate) = plan(&sql).expect(having).body else {
+            panic!("{having}")
+        };
+        aggregate.computed
+    };
+    let sum = Operand::Aggregate(0);
+    let value = |op, right| {
+        let left = sum;
+        vec![GroupValue::Apply(Apply { op, left, right })]
+    };
+    let compared = |op, right| value(ValueOp::Compare(op), right);
+    let digits = Operand::Int(9007199254740993);
+    for (having, want) in [
+        (
+            "SUM(Income) = 9007199254740993.0",
+            compared(CmpOp::Eq, digits),
+        ),
+        (
+            "9007199254740993.5 > SUM(Income)",
+            compared(CmpOp::LtEq, digits),
+        ),
+        (
+            "SUM(Income) >= 9007199254740993.5",
+            compared(CmpOp::Gt, digits),
+        ),
+        ("SUM(Income) = 1.5", compared(CmpOp::NotEq, sum)),
+        ("SUM(Income) <> 1.5", compared(CmpOp::Eq, sum)),
+    ] {
+        assert_eq!(computed(having), want, "{having}");
+    }
+    let null_if = "NULLIF(SUM(Income), 9007199254740993.0) = 1";
+    assert_eq!(computed(null_if)[..1], value(ValueOp::NullIf, digits));
 }
 
 /// A comparison of two constants is settled as it is planned: one that holds leaves nothing
@@ -1435,6 +1547,7 @@ fn other_aggregates_keep_their_offsets() {
             numbers: None,
             print: Print::Plain,
             side: None,
+            read: true,
         },
         columns()[1],
     ];
@@ -1565,10 +1678,4 @@ fn the_largest_having_plans_on_half_the_wasm_stack() {
     let small = std::thread::Builder::new().stack_size(512 << 10);
     let planned = small.spawn(move || plan(&sql).map(|_| ()));
     assert_eq!(planned.unwrap().join().unwrap(), Ok(()));
-}
-
-#[test]
-fn keeps_text_aggregates_for_the_executor_to_judge() {
-    let plan = plan("SELECT SUM(URL), COUNT(*) FROM hits").unwrap();
-    assert_eq!(kinds(&plan), vec![AggKind::Sum, AggKind::CountStar]);
 }

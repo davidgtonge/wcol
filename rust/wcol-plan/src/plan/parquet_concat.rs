@@ -5,8 +5,8 @@ use crate::plan::refusal::bad_input;
 use compact_parquet_thrift::encode::{ChunkStats, ValueRange};
 use std::num::NonZeroU64;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::Logical;
 use wcol_data::catalog::PhysicalType;
-use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_data::error::WcolResult;
 use wcol_exec::tasks::page_copy::program::{
     encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram,
@@ -161,7 +161,6 @@ fn catalog(leaves: &[Leaf]) -> Vec<CatalogColumn> {
         .iter()
         .map(|leaf| CatalogColumn {
             name: leaf.name.clone(),
-            kind: ColumnKind::Number,
             physical: leaf.physical,
             type_length: leaf.type_length.unwrap_or(-1),
             logical: leaf.logical,

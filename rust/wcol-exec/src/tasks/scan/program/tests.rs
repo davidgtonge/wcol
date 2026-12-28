@@ -1,7 +1,6 @@
-use super::wire::SCAN_WIRE_VERSION;
 use super::*;
 use crate::program::compute::MathFn;
-use crate::program::error::tests::assert_refuses_damage;
+use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
 use crate::program::stream_program::OP_SCAN;
 use crate::program::stream_program::{decode_catalog, plan_operator};
 use crate::program::types::{AggKind, KeyOrder, SortTarget};
@@ -247,9 +246,10 @@ fn every_output_round_trips() {
     ];
     for program in &programs {
         assert_eq!(&round_trip(program), program);
-        assert_refuses_damage("scan program", &encode_scan_program(program), |bytes| {
-            Ok(decode_scan_program(&mut plan_operator(bytes)?.1)?)
-        });
+        let bytes = encode_scan_program(program);
+        let decode = |bytes: &[u8]| Ok(decode_scan_program(&mut plan_operator(bytes)?.1)?);
+        assert_refuses_damage("scan program", &bytes, decode);
+        assert_refuses_version("scan program", &bytes, decode);
     }
 }
 
@@ -338,12 +338,8 @@ fn a_damaged_program_is_refused() {
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(decode(&trailing).is_err());
-    // The body's first byte is its version, after the catalog and the body's length.
-    let body = bytes.len() - encode_body_len(&program);
-    let mut version = bytes.clone();
-    version[body] = SCAN_WIRE_VERSION + 1;
-    assert!(decode(&version).is_err());
     // A byte past the output, inside the body's length.
+    let body = bytes.len() - encode_body_len(&program);
     let mut padded = bytes[..body - 4].to_vec();
     padded.extend_from_slice(&(encode_body_len(&program) as u32 + 1).to_le_bytes());
     padded.extend_from_slice(&bytes[body..]);
@@ -360,6 +356,8 @@ fn a_damaged_program_is_refused() {
 fn encode_body_len(program: &ScanProgram) -> usize {
     let bytes = encode_scan_program(program);
     let (_, mut cur) = plan_operator(&bytes).unwrap();
+    // Its version and its batch's rows.
+    cur.u8().unwrap();
     cur.u32().unwrap();
     decode_catalog(&mut cur).unwrap();
     cur.bytes().unwrap().len()

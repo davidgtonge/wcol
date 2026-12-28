@@ -79,8 +79,8 @@ fn split(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Map<String, 
     };
     add("plan".into(), planned);
     for graph in graphs {
-        for (op, time) in graph.kinds.iter().zip(&graph.run.run_time) {
-            add(op.to_string(), *time);
+        for (op, task) in graph.kinds.iter().zip(&graph.run.tasks) {
+            add(op.to_string(), task.run_time);
         }
         add("open".into(), graph.run.open_time);
     }
@@ -138,9 +138,10 @@ pub fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
     for graph in graphs {
         pipeline.absorb(graph.run.pipeline);
         task_kind.extend(graph.kinds.iter().map(|op| op.to_string()));
-        task_input_bytes.extend(&graph.run.task_input_bytes);
-        task_output_bytes.extend(&graph.run.task_output_bytes);
-        for stats in &graph.run.task_pipeline {
+        for task in &graph.run.tasks {
+            let stats = &task.pipeline;
+            task_input_bytes.push(task.input_bytes);
+            task_output_bytes.push(task.output_bytes);
             if stats.reduce.spill.spilled.runs > 0 {
                 let mut reducer = spill!(stats.reduce.spill);
                 reducer["task"] = json!(task_combine_bytes.len());

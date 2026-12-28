@@ -49,7 +49,6 @@ pub(crate) fn build_join_graph(
         tasks: mut joined,
         edges: after,
         root_task_id,
-        root_output,
         ..
     } = graph_over(stages)?;
     let scan_count = (scans.iter().map(Vec::len).sum::<usize>()) as u32;
@@ -101,10 +100,5 @@ pub(crate) fn build_join_graph(
         tasks.push(ExecutionTask { program, ..task });
     }
     tasks.extend(fed);
-    Ok(ExecutionGraph::new(
-        tasks,
-        edges,
-        scan_count + root_task_id,
-        root_output,
-    ))
+    Ok(ExecutionGraph::new(tasks, edges, scan_count + root_task_id))
 }

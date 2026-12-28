@@ -1,7 +1,7 @@
 //! The predicate vocabulary: a `WHERE` conjunct as the planner writes it, a task program
 //! carries it and [`compile`](crate::compile) turns it into a [`Filter`](crate::Filter).
 
-use crate::float_key::float_key;
+use wcol_data::float_key::float_key;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {

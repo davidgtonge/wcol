@@ -246,11 +246,11 @@ impl<U, T, E> Life<U, T, E> {
         }
     }
 
-    /// The finished task is freed: `end` gives what is kept of it.
-    pub(super) fn ended(&mut self, end: impl FnOnce() -> E) -> Result<(), BadTransition> {
+    /// The finished task is freed, and `end` is what is kept of it.
+    pub(super) fn ended(&mut self, end: E) -> Result<(), BadTransition> {
         match self {
             Life::Ending => {
-                *self = Life::Ended(end());
+                *self = Life::Ended(end);
                 Ok(())
             }
             Life::Unopened { .. } | Life::Parked { .. } | Life::Running { .. } | Life::Ended(_) => {

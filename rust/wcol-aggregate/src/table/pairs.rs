@@ -12,12 +12,16 @@ use crate::columns::{Merged, Widen};
 use crate::fold;
 use crate::key;
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
-use crate::schema::{group_hash, Schema, COUNT_DISTINCT};
+use crate::schema::{group_hash, AggKind, Schema};
 use crate::sketch;
 
 /// The bit of a pair's word in [`group_pairs`]'s `order` that says its value is present; the
 /// rest is its group's number.
 const PRESENT: u32 = 1 << 31;
+
+/// The most pairs a table holds, so that each one's group's number leaves [`PRESENT`] free
+/// ([`Schema::most_groups`]).
+pub(crate) const MOST_PAIRS: usize = PRESENT as usize - 1;
 
 /// A group's sum in [`held_bound`] whose first sketch is dense.
 const DENSE_FIRST: u32 = u32::MAX;
@@ -45,7 +49,7 @@ impl Grouped<'_> {
 /// again.
 pub(crate) fn group_pairs<'a>(t: &mut GroupTable, s: &Schema, order: &'a mut [u32]) -> Grouped<'a> {
     let n = t.len;
-    assert!(n < PRESENT as usize, "{n} pairs");
+    assert!(n <= MOST_PAIRS, "{n} pairs");
     if !s.output().grouped() {
         // Every pair is of the one group, which [`crate::spill::fold`] folds alone.
         let groups = usize::from(n > 0);
@@ -103,7 +107,7 @@ fn part_hash(s: &Schema, key: &[u8], at: usize) -> u64 {
 ///
 /// [`Columns::fold_widen`]: crate::columns::Columns::fold_widen
 pub(crate) fn fold_widen(t: &GroupTable, s: &Schema) -> Option<Widen> {
-    let distinct = |a: usize| s.specs()[a].kind == COUNT_DISTINCT;
+    let distinct = |a: usize| s.specs()[a].kind == AggKind::CountDistinct;
     t.states.fold_widen(t.len, distinct)
 }
 

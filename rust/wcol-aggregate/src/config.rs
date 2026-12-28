@@ -151,7 +151,7 @@ pub enum Invalid {
     /// An `emit` schema of pairs, of other key parts than the output's, storing them otherwise,
     /// or not placing each of its aggregates once, at one of the same kind and column.
     Emit,
-    /// `groups` is outside `1..u32::MAX`.
+    /// `groups` is 0, or past [`Schema::most_groups`].
     Groups,
     /// `start_groups` is outside `1..=groups`.
     StartGroups,

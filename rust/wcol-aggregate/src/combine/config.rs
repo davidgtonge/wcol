@@ -82,7 +82,8 @@ pub enum CombineError {
     /// A key longer than a frame of `frame_bytes` holds: a string value too long for the
     /// host's slot. Terminal; nothing of its batch was applied.
     KeyTooLong,
-    /// A group did not fit an empty frame's buffers.
+    /// A broken invariant, or a caller's: a batch's parts of different lengths, say. It names
+    /// which.
     Internal(&'static str),
 }
 

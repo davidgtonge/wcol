@@ -13,7 +13,7 @@ use crate::partials::{
 };
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::schema;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
 
@@ -33,13 +33,13 @@ impl Rng {
 }
 
 /// GROUP BY (int, float): COUNT(*), SUM(int), AVG(float), MIN(float), MAX(int), MAX(float).
-pub(crate) const KINDS: [(u8, u32, Agg); 6] = [
-    (0, u32::MAX, Agg::Count),
-    (2, 1, Agg::SumInt),
-    (3, 2, Agg::SumFloat),
-    (4, 2, Agg::MinFloat),
-    (5, 1, Agg::MaxInt),
-    (5, 2, Agg::MaxFloat),
+pub(crate) const KINDS: [(AggKind, u32, Agg); 6] = [
+    (AggKind::CountStar, u32::MAX, Agg::Count),
+    (AggKind::Sum, 1, Agg::SumInt),
+    (AggKind::Avg, 2, Agg::SumFloat),
+    (AggKind::Min, 2, Agg::MinFloat),
+    (AggKind::Max, 1, Agg::MaxInt),
+    (AggKind::Max, 2, Agg::MaxFloat),
 ];
 
 pub(crate) fn grouped_aggs() -> [Agg; 6] {
@@ -321,11 +321,11 @@ pub(crate) fn narrow_schema(width: u8) -> Schema {
 }
 
 /// COUNT(DISTINCT) of the last key part, beside COUNT(*), SUM(int) and MIN(float) as in Q9.
-pub(crate) const DISTINCT_KINDS: [(u8, u32, Agg); 4] = [
-    (schema::COUNT_DISTINCT, 9, Agg::Count),
-    (0, u32::MAX, Agg::Count),
-    (2, 1, Agg::SumInt),
-    (4, 2, Agg::MinFloat),
+pub(crate) const DISTINCT_KINDS: [(AggKind, u32, Agg); 4] = [
+    (AggKind::CountDistinct, 9, Agg::Count),
+    (AggKind::CountStar, u32::MAX, Agg::Count),
+    (AggKind::Sum, 1, Agg::SumInt),
+    (AggKind::Min, 2, Agg::MinFloat),
 ];
 
 /// The COUNT(DISTINCT) alone, as Q4 and Q8: the first of [`DISTINCT_KINDS`].
@@ -457,18 +457,18 @@ pub(crate) enum Approx {
 }
 
 impl Approx {
-    fn kinds(self) -> Vec<(u8, u32, Agg)> {
-        let approx = |column| (schema::APPROX_DISTINCT, column, Agg::Sketch);
+    fn kinds(self) -> Vec<(AggKind, u32, Agg)> {
+        let approx = |column| (AggKind::ApproxDistinct, column, Agg::Sketch);
         match self {
             Approx::A2 => vec![approx(9)],
             Approx::A3 => vec![
-                (2, 1, Agg::SumInt),
-                (0, u32::MAX, Agg::Count),
-                (3, 2, Agg::SumInt),
+                (AggKind::Sum, 1, Agg::SumInt),
+                (AggKind::CountStar, u32::MAX, Agg::Count),
+                (AggKind::Avg, 2, Agg::SumInt),
                 approx(9),
             ],
             Approx::A4 => vec![approx(7), approx(8)],
-            Approx::Pairs => vec![(schema::COUNT_DISTINCT, 5, Agg::Count), approx(9)],
+            Approx::Pairs => vec![(AggKind::CountDistinct, 5, Agg::Count), approx(9)],
         }
     }
 
@@ -531,7 +531,7 @@ pub(crate) fn sketch_snapshot(
             .into_iter()
             .map(|(kind, _, agg)| match (kind, agg) {
                 (_, Agg::Sketch) => sketch_stat(rng, a),
-                (schema::COUNT_DISTINCT, _) => int_stat(if counted { count } else { 0 }, 1),
+                (AggKind::CountDistinct, _) => int_stat(if counted { count } else { 0 }, 1),
                 (_, Agg::Count) => int_stat(count, 1),
                 _ => int_stat(count, v),
             })

@@ -1120,8 +1120,11 @@ exchanges as for any column. Scan wire version 3.
   not UTF-8 is not refused (the other text maps refuse it). A byte that starts no code point
   ends the automata's match of a class, where the plan, and the trailing `.*$`, take it as
   one of a class that takes every byte past ASCII. `.` and a negated class match a codepoint
-  and `(?i)` folds Unicode's simple case, as in RE2. Built without Unicode's classes, it refuses `\w`, `\d`, `\s` and `\b` (and their
-  negations), which RE2 reads as ASCII and Unicode's classes would read as Unicode: so a
+  and `(?i)` folds Unicode's simple case, as in RE2. `\w`, `\d`, `\s`, their negations and
+  `\b` are written as ASCII's before the compiler reads them, as RE2 reads them. `\B`, which RE2
+  finds within a code point too, `\b{start}`, `\<` and `\>`, which RE2 reads as text, and `\p`
+  are refused. The pattern itself tells, and not what the crates are built without: a program
+  that has `regex` too, as one with DataFusion has, builds them with Unicode's tables. So a
   pattern runs as RE2 does or is refused, never answered otherwise; `[[:word:]]`,
   `[[:digit:]]`, `[0-9]` and the like are ASCII in both. A pattern it cannot compile and a
   rewrite naming a group the pattern lacks are refused when planned, as is a pattern past

@@ -73,12 +73,37 @@ fn a_replacement_rewrites_every_match_as_re2_does() {
     }
 }
 
-/// RE2 reads `\b` as ASCII's, where `regex-automata` with Unicode's classes would read it as
-/// Unicode: built without them, it refuses it.
+/// `\b` is ASCII's, as in RE2: DuckDB's answers with option `g`, checked by running it. What RE2
+/// reads otherwise, or finds within a codepoint, is refused.
 #[test]
-fn word_boundaries_are_refused_rather_than_read_as_unicode() {
-    for pattern in [r"\b", r"a\B"] {
-        assert!(Replace::new(pattern, "").is_err(), "accepted {pattern}");
+fn word_boundaries_are_ascii() {
+    for (pattern, value, want) in [
+        (r"\bab", "éab", "é|"),
+        (r"\b", "éab x_é", "é|ab| |x_|é"),
+        (r"\bab", "xab", "xab"),
+        (r"\bab\b", "(ab)", "(|)"),
+        (r"ab\b", "ab_c ab", "ab_c |"),
+        (r"a\b", "aé", "|é"),
+        (r"(\b)+ab", "éab", "é|"),
+        (r"\b", "", ""),
+    ] {
+        let mut replace = Replace::new(pattern, "|").unwrap();
+        let mut out = Vec::new();
+        replace.replace_all(value.as_bytes(), &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), want, "{pattern} {value}");
+        // The PikeVM, which searches a long value, finds what the backtracker does.
+        let long = format!("{}{value}", "é ".repeat(8 * VISITED_BYTES));
+        let mut out = Vec::new();
+        replace.replace_all(long.as_bytes(), &mut out);
+        let found = String::from_utf8(out).unwrap().contains('|');
+        assert_eq!(found, want.contains('|'), "{pattern} in a long value");
+    }
+    for pattern in [r"a\B", r"\<a", r"a\>", r"\b{start}a", r"\b{2}a"] {
+        let refused = Regex::new(pattern).err().unwrap();
+        assert!(
+            matches!(refused, RegexError::NotRun { .. }),
+            "{pattern}: {refused}"
+        );
     }
     assert_eq!(replaced_text("[[:word:]]", "X", "éa"), "éX");
     assert_eq!(replaced_text(r"\w", "X", "éa"), "éX");
@@ -139,23 +164,23 @@ fn a_regex_finds_a_match_in_short_and_long_values() {
         );
     }
     assert!(Regex::new("[а-я]+").unwrap().is_match("фильм".as_bytes()));
-    assert!(Regex::new(r"\b").is_err() && parses(r"\b") && parses(r"\pL"));
+    assert!(Regex::new(r"\B").is_err() && parses(r"\B") && parses(r"\pL"));
     assert!(!parses("google(") && !parses("a{2,1}") && !parses("*"));
 }
 
-/// A Unicode class is a regular expression, which this build leaves out, and its refusal says
-/// so; only a pattern that is none is said not to parse.
+/// A Unicode class is a regular expression, which is not run, and its refusal says so; only a
+/// pattern that is none is said not to parse.
 #[test]
-fn a_unicode_class_is_refused_as_left_out_not_as_unparsed() {
+fn a_unicode_class_is_refused_as_not_run_not_as_unparsed() {
     let why = |pattern: &str| Regex::new(pattern).err().unwrap();
     for pattern in [r"\pL+x", r"\PL", r"\p{Greek}", r"[\p{Lu}a]", r"\p{Nope}"] {
-        let left_out = RegexError::NotRun {
+        let not_run = RegexError::NotRun {
             pattern: pattern.into(),
-            why: "Unicode classes are not built in".into(),
+            why: "Unicode classes are not run".into(),
         };
-        assert_eq!(why(pattern), left_out);
-        let said = format!("regular expression {pattern:?}: Unicode classes are not built in");
-        assert_eq!(left_out.to_string(), said);
+        assert_eq!(why(pattern), not_run);
+        let said = format!("regular expression {pattern:?}: Unicode classes are not run");
+        assert_eq!(not_run.to_string(), said);
     }
     let unparsed = RegexError::NotARegex {
         pattern: "a(".into(),

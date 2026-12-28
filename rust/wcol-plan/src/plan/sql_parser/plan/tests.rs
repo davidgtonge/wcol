@@ -867,7 +867,7 @@ fn a_text_function_becomes_a_text_column() {
         "SELECT REGEXP_REPLACE(URL, URL, 'b') AS k FROM hits GROUP BY k",
         "SELECT REGEXP_REPLACE(URL, '(', 'b') AS k FROM hits GROUP BY k",
         "SELECT REGEXP_REPLACE(URL, 'a', '\\1') AS k FROM hits GROUP BY k",
-        "SELECT REGEXP_REPLACE(URL, '\\b', 'b') AS k FROM hits GROUP BY k",
+        "SELECT REGEXP_REPLACE(URL, '\\B', 'b') AS k FROM hits GROUP BY k",
     ] {
         assert!(plan(sql).is_err(), "{sql}");
     }
@@ -1095,7 +1095,7 @@ fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
         assert!(matches!(filter(sql), Err(PlanError::Invalid(_))), "{sql}");
     }
     // A pattern the scan cannot run as RE2 does is refused with why.
-    for sql in [r"regexp_matches(URL, '\b1')", r"regexp_matches(URL, '\pL')"] {
+    for sql in [r"regexp_matches(URL, '\B1')", r"regexp_matches(URL, '\pL')"] {
         assert!(
             matches!(filter(sql), Err(PlanError::UnsupportedFor(..))),
             "{sql}"

@@ -151,8 +151,8 @@ fn a_parquet_sink_keeps_the_writers_class() {
     );
 }
 
-/// A hash split sends each selected row to the partition its key hashes to, every row of a key
-/// to one partition, and drops the rows the selection drops.
+/// A hash split sends each row to the partition its key hashes to, every row of a key to one
+/// partition.
 #[test]
 fn a_hash_split_sends_each_key_to_one_partition() {
     use wcol_data::{IntValues, WcolColumn};

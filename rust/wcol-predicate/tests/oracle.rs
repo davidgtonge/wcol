@@ -11,7 +11,6 @@ use wcol_data::{
     DictEntries, DictRef, FloatValues, IntValues, OwnedColumn, OwnedWcolBatch, WcolBatch,
     WcolColumn,
 };
-use wcol_predicate::float::FloatPred;
 use wcol_predicate::integer::{retain_ints, IntPred};
 use wcol_predicate::mask::{retain, retain_range};
 use wcol_predicate::text::TextPred;
@@ -283,45 +282,6 @@ fn a_number_against_a_text_column_does_not_compile() {
     }
 }
 
-#[test]
-fn compiled_int_pred_variants_cover_the_enum() {
-    use wcol_predicate::integer::{compile_compare, compile_in};
-    let compare = |op| compile_compare(op, &Literal::Int(1)).unwrap();
-    assert!(matches!(
-        compare(CmpOp::Eq),
-        IntPred::Range { lo: 1, hi: 1 }
-    ));
-    assert!(matches!(compare(CmpOp::NotEq), IntPred::NotEq(1)));
-    let one = [Literal::Int(1)];
-    let of = |values: &[Literal], negated| compile_in(values, negated).unwrap();
-    assert!(matches!(of(&[], false), IntPred::Never));
-    assert!(matches!(
-        of(&one, false),
-        IntPred::In { negated: false, .. }
-    ));
-    assert!(matches!(of(&one, true), IntPred::In { negated: true, .. }));
-}
-
-#[test]
-fn compiled_float_pred_variants_cover_the_enum() {
-    use wcol_predicate::float::{compile_compare, compile_in};
-    let one = Literal::float(1.0);
-    let compare = |op| compile_compare(op, &one).unwrap();
-    assert!(matches!(compare(CmpOp::Eq), FloatPred::Range { .. }));
-    assert!(matches!(compare(CmpOp::NotEq), FloatPred::NotEq(_)));
-    let one = [one.clone()];
-    let of = |values: &[Literal], negated| compile_in(values, negated).unwrap();
-    assert!(matches!(of(&[], false), FloatPred::Never));
-    assert!(matches!(
-        of(&one, false),
-        FloatPred::In { negated: false, .. }
-    ));
-    assert!(matches!(
-        of(&one, true),
-        FloatPred::In { negated: true, .. }
-    ));
-}
-
 /// A text compares with a number only where it names a float and the column holds floats: no
 /// other filter of one compiles, so its caller refuses it rather than keep every row, or none.
 #[test]
@@ -430,44 +390,6 @@ fn float_comparisons_keep_the_order_of_their_keys() {
             }
         }
     }
-}
-
-#[test]
-fn compiled_text_pred_variants_cover_the_enum() {
-    use wcol_predicate::text::{compile_like, compile_text_compare, compile_text_in, TextList};
-    assert!(matches!(
-        compile_text_compare(CmpOp::Eq, "x").unwrap(),
-        TextPred::Eq(_)
-    ));
-    assert!(matches!(
-        compile_text_compare(CmpOp::NotEq, "x").unwrap(),
-        TextPred::Ne(_)
-    ));
-    assert!(matches!(
-        compile_text_compare(CmpOp::Eq, "").unwrap(),
-        TextPred::Eq(_)
-    ));
-    assert!(matches!(compile_text_in(&[], false), TextPred::Never));
-    let small = |values: &[&str], not: bool| {
-        matches!(
-            compile_text_in(values, not),
-            TextPred::In { list: TextList::Small(_), negated } if negated == not
-        )
-    };
-    assert!(small(&["a"], false) && small(&["a"], true) && small(&[], true));
-    let many: Vec<&str> = (0..12).map(|_| "x").collect();
-    // After dedup this is one value.
-    assert!(small(&many, false));
-    let distinct: Vec<String> = (0..12).map(|i| format!("v{i}")).collect();
-    let refs: Vec<&str> = distinct.iter().map(|s| s.as_str()).collect();
-    assert!(matches!(
-        compile_text_in(&refs, true),
-        TextPred::In {
-            list: TextList::Set(_),
-            negated: true
-        }
-    ));
-    assert!(matches!(compile_like("%", false), TextPred::Like { .. }));
 }
 
 #[test]

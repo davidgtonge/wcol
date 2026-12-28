@@ -1,5 +1,7 @@
 //! Minimal WCS1 frame helpers (no LZ4). Canonical home for wire framing (I-07).
 
+use crate::wcs_frame::Header;
+
 pub const WCS_HEADER_BYTES: usize = 32;
 /// Largest WCS1 payload. Producers split logical batches so each frame fits.
 pub const WCS_MAX_PAYLOAD: usize = 64 * 1024;
@@ -31,27 +33,31 @@ pub fn encode_frame(
     }
     let total = WCS_HEADER_BYTES + payload.len();
     let out = out.get_mut(..total)?;
-    write_header(out, frame_type, sequence, 0, payload.len());
+    let header = Header {
+        frame_type,
+        partition: 0,
+        payload: payload.len(),
+    };
+    write_header(out, sequence, header);
     out[WCS_HEADER_BYTES..].copy_from_slice(payload);
     Some(total)
 }
 
-/// Write the header of a frame of `payload_len` bytes, at most [`WCS_MAX_PAYLOAD`], at the
-/// start of `out`, stamped with its sequence and partition.
-pub fn write_header(
-    out: &mut [u8],
-    frame_type: u8,
-    sequence: u32,
-    partition: u32,
-    payload_len: usize,
-) {
-    debug_assert!(payload_len <= WCS_MAX_PAYLOAD);
+/// Write `header`, a frame's of a payload of at most [`WCS_MAX_PAYLOAD`] bytes, at the start of
+/// `out`, stamped with its sequence.
+pub fn write_header(out: &mut [u8], sequence: u32, header: Header) {
+    let Header {
+        frame_type,
+        partition,
+        payload,
+    } = header;
+    debug_assert!(payload <= WCS_MAX_PAYLOAD);
     let header = &mut out[..WCS_HEADER_BYTES];
     header.fill(0);
     header[..4].copy_from_slice(&WCS_MAGIC.to_le_bytes());
     header[4] = WCS_VERSION;
     header[5] = frame_type;
-    header[8..12].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    header[8..12].copy_from_slice(&(payload as u32).to_le_bytes());
     header[12..16].copy_from_slice(&partition.to_le_bytes());
     header[24..28].copy_from_slice(&sequence.to_le_bytes());
 }

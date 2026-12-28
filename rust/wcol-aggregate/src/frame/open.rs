@@ -243,10 +243,12 @@ fn held_end(
     slot: u64,
     at: usize,
 ) -> Result<usize, DecodeError> {
-    let range = Slot::from_word(slot).range();
-    let fits = range.start == at && range.end <= sketches.len();
-    match fits && kind.is_valid(&sketches[range.clone()]) {
-        true => Ok(range.end),
+    let slot = Slot::from_word(slot);
+    let (rest, len) = (&sketches[at..], slot.capacity());
+    // Its length against what is left, not its end against the whole: a frame's length near
+    // `u32::MAX` added to its start overflows a 32-bit `usize`.
+    match slot.start() == at && len <= rest.len() && kind.is_valid(&rest[..len]) {
+        true => Ok(at + len),
         false => Err(DecodeError::Sketch),
     }
 }

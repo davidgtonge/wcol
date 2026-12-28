@@ -20,6 +20,7 @@ fn columns() -> Vec<Column<'static>> {
             numbers: Some(Numbers::Int64),
             print: Print::Plain,
             side: None,
+            read: true,
         },
         Column {
             name: "Income",
@@ -27,6 +28,7 @@ fn columns() -> Vec<Column<'static>> {
             numbers: Some(Numbers::Int64),
             print: Print::Plain,
             side: None,
+            read: true,
         },
         Column {
             name: "URL",
@@ -34,6 +36,7 @@ fn columns() -> Vec<Column<'static>> {
             numbers: None,
             print: Print::Plain,
             side: None,
+            read: true,
         },
     ]
 }
@@ -231,6 +234,7 @@ fn a_column_is_named_in_any_case() {
         numbers: Some(Numbers::Int64),
         print: Print::Plain,
         side: None,
+        read: true,
     });
     for (sql, name) in [
         ("SELECT a FROM t", "a"),
@@ -731,6 +735,7 @@ fn a_tables_floats_compute_and_round() {
         numbers: Some(Numbers::Float(NumberKind::Double)),
         print: Print::Plain,
         side: None,
+        read: true,
     });
     let plan = |sql| parse_query(sql).map(|query| plan_query(&query, &table));
     let (planned, _) = plan("SELECT ROUND(share * 10, 1), ROUND(Income), FLOOR(share) FROM hits")
@@ -1435,6 +1440,7 @@ fn other_aggregates_keep_their_offsets() {
             numbers: None,
             print: Print::Plain,
             side: None,
+            read: true,
         },
         columns()[1],
     ];
@@ -1565,10 +1571,4 @@ fn the_largest_having_plans_on_half_the_wasm_stack() {
     let small = std::thread::Builder::new().stack_size(512 << 10);
     let planned = small.spawn(move || plan(&sql).map(|_| ()));
     assert_eq!(planned.unwrap().join().unwrap(), Ok(()));
-}
-
-#[test]
-fn keeps_text_aggregates_for_the_executor_to_judge() {
-    let plan = plan("SELECT SUM(URL), COUNT(*) FROM hits").unwrap();
-    assert_eq!(kinds(&plan), vec![AggKind::Sum, AggKind::CountStar]);
 }

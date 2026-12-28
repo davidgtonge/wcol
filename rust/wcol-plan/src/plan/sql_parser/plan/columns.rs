@@ -327,6 +327,11 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
     }
 
+    /// Whether `expr` names a column of the table whose type WCOL does not read.
+    pub(super) fn unread(&self, expr: &Expr<'_>) -> bool {
+        column_id(expr, self.table).is_ok_and(|id| !self.table[id as usize].read)
+    }
+
     /// What column `id` holds, a table's or a computed one.
     pub(super) fn kind(&self, id: u32) -> Option<ColumnKind> {
         column_kind(id, self.table).or_else(|| self.expr(id).map(ColumnExpr::kind))

@@ -540,7 +540,7 @@ fn sketches_out_of_place_or_invalid_are_rejected() {
     // The sketch slot of row `r`, and where the sketches start.
     let slot_at = move |r: usize| HEADER + 8 * (r * rw + rw - 1);
     let sketches = header.tail.0;
-    let cases: [(&str, Edit); 8] = [
+    let cases: [(&str, Edit); 9] = [
         (
             "an empty state's slot",
             Box::new(move |p| p[slot_at(0)] = 1),
@@ -552,6 +552,11 @@ fn sketches_out_of_place_or_invalid_are_rejected() {
         (
             "a slot over the previous",
             Box::new(move |p| p[slot_at(2)] -= 1),
+        ),
+        (
+            // On a 32-bit target, its end wraps to before its start.
+            "a slot that ends past 2^32",
+            Box::new(move |p| p[slot_at(2) + 4..][..4].fill(0xff)),
         ),
         ("a tag", Box::new(move |p| p[sketches] = 7)),
         (

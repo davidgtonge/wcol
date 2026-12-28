@@ -12,7 +12,7 @@ use crate::plan::refusal::Refusal;
 use crate::plan::scans::{best_first, node_scans, scan_output, sharing, top_k_ranges};
 use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::NodeId;
@@ -151,6 +151,7 @@ fn scan_program(
         filter: plan.filter.clone(),
         output,
     };
+    wcol_exec::tasks::scan::task::check(&program).map_err(Refusal::ScanTask)?;
     let scan = match &program.source.input {
         ScanInput::Parquet(parquet) => size_scanner(&program, &parquet.groups, sizing),
         #[cfg(feature = "csv")]
@@ -161,15 +162,12 @@ fn scan_program(
         #[cfg(feature = "native")]
         ScanInput::Held(_) => Ok(ScannerSettings::default()),
     };
-    let scan = scan.map_err(|err| {
-        // The planner sized the scan from footers it checked: what is left is what the scanner
-        // cannot scan.
-        WcolError::from(err).context(format_args!("node {}", node.0))
-    })?;
+    // The planner sized the scan from footers it checked: what is left is what the scanner
+    // cannot scan.
+    let scan = scan.map_err(|err| err.context(format_args!("node {}", node.0)))?;
     if let Some(parquet) = program.source.input.parquet_mut() {
         parquet.scan = scan;
     }
-    wcol_exec::tasks::scan::task::check(&program).map_err(Refusal::ScanTask)?;
     Ok(program)
 }
 
@@ -180,7 +178,7 @@ fn size_scanner(
     program: &ScanProgram,
     groups: &[IngestGroup],
     sizing: Sizing<'_>,
-) -> Result<ScannerSettings, Unscannable> {
+) -> WcolResult<ScannerSettings> {
     let reads = scan_reads(sizing.config, groups);
     let size = |limit: usize| {
         // At most the window given, so it fits in a u32.
@@ -195,52 +193,65 @@ fn size_scanner(
             limit,
         )
     };
-    let limit = sizing.memory.map_or(SCAN_BYTES_LIMIT, |memory| {
-        fit_scan(memory, |limit| {
+    let limit = match sizing.memory {
+        Some(memory) => fit_scan(memory, |limit| {
             let mut sized = program.clone();
-            sized.source.input.parquet_mut()?.scan = size(limit).ok()?;
-            Some(scan_floor(&sized))
-        })
-    });
-    size(limit)
+            let (Some(parquet), Ok(scan)) = (sized.source.input.parquet_mut(), size(limit)) else {
+                return Ok(None);
+            };
+            parquet.scan = scan;
+            scan_floor(&sized).map(Some)
+        })?,
+        None => SCAN_BYTES_LIMIT,
+    };
+    Ok(size(limit)?)
 }
 
 /// The floor a host reserves for `program` ([`task_bytes`]), or `usize::MAX` if that is past
-/// counting.
-fn scan_floor(program: &ScanProgram) -> usize {
+/// counting, which is a limit of WCOL's. A program that has none is the planner's bug.
+fn scan_floor(program: &ScanProgram) -> WcolResult<usize> {
     // A host reserves a slot for each of the scan's outputs.
     let outputs = match &program.output {
         ScanOutput::Combine(combines) => combines.iter().map(|c| c.partitions as usize).sum(),
         ScanOutput::Rows(_) => 1,
     };
-    task_bytes(program, Slots::for_ports(0, outputs), outputs).unwrap_or(usize::MAX)
+    let floor = task_bytes(program, Slots::for_ports(0, outputs), outputs);
+    match floor.map_err(WcolError::from) {
+        Err(why) if why.class() == ErrorClass::Refused => Ok(usize::MAX),
+        floor => floor,
+    }
 }
 
 /// The largest scanner limit, in whole MiB up to [`SCAN_BYTES_LIMIT`], at which a scan's
 /// `floor` is within `memory`. A limit the scanner cannot scan within (`None`) counts as
 /// fitting, as a floor only grows with its limit. If none fits, the scanner keeps its own
 /// limit, and the host refuses the floors.
-fn fit_scan(memory: usize, floor: impl Fn(usize) -> Option<usize>) -> usize {
+fn fit_scan(
+    memory: usize,
+    floor: impl Fn(usize) -> WcolResult<Option<usize>>,
+) -> WcolResult<usize> {
     const MIB: usize = 1 << 20;
-    let fits = |mib: usize| floor(mib * MIB).is_none_or(|floor| floor <= memory);
+    let fits = |mib: usize| -> WcolResult<bool> {
+        Ok(floor(mib * MIB)?.is_none_or(|floor| floor <= memory))
+    };
     let most = SCAN_BYTES_LIMIT / MIB;
-    if fits(most) {
-        return SCAN_BYTES_LIMIT;
+    if fits(most)? {
+        return Ok(SCAN_BYTES_LIMIT);
     }
     // `fits(low)` (a limit of nothing scans nothing) and not `fits(high)`.
     let (mut low, mut high) = (0, most);
     while high - low > 1 {
         let mid = low + (high - low) / 2;
-        if fits(mid) {
+        if fits(mid)? {
             low = mid;
         } else {
             high = mid;
         }
     }
-    match low {
+    Ok(match low {
         0 => SCAN_BYTES_LIMIT,
         mib => mib * MIB,
-    }
+    })
 }
 
 /// The scan program of each node of `plan` over `table`, sized for the scanner. `results` are
@@ -346,31 +357,20 @@ pub(crate) fn node_programs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_aggregate::combine::Route;
+    use wcol_exec::program::types::{AggExpr, AggKind};
     use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
+    use wcol_exec::tasks::scan::program::Combine;
     use wcol_parquet::footer::PageRanges;
 
     const MIB: usize = 1 << 20;
 
-    #[test]
-    fn a_scan_keeps_the_largest_limit_whose_floor_fits() {
-        // A floor of its limit and 10 MiB besides fits 40 MiB at 30.
-        assert_eq!(fit_scan(40 * MIB, |limit| Some(limit + 10 * MIB)), 30 * MIB);
-        // Its own limit, when that fits.
-        assert_eq!(fit_scan(usize::MAX, Some), SCAN_BYTES_LIMIT);
-        // Limits the scanner cannot scan within fit: 20 MiB is the largest of twice its limit.
-        let floor = |limit: usize| (limit >= 5 * MIB).then_some(2 * limit);
-        assert_eq!(fit_scan(40 * MIB, floor), 20 * MIB);
-        // None fits: its own limit, for the host to refuse.
-        assert_eq!(fit_scan(MIB, |limit| Some(limit + MIB)), SCAN_BYTES_LIMIT);
-    }
-
-    /// A scan's window holds its reads' bytes, split into a buffer for each column it
-    /// reads and the reads ahead: on the native host two reads, on R2 eight.
-    #[test]
-    fn a_scan_splits_its_window_into_a_buffer_a_column_and_its_reads_ahead() {
+    /// A row group of one row of `columns` columns.
+    fn group(columns: u32) -> IngestGroup {
         let chunk = |column| IngestGroupChunk {
             column,
-            offset: 0,
+            // After the file's magic.
+            offset: 4,
             codec: 0,
             length: 1,
             uncompressed: std::num::NonZeroU64::new(1),
@@ -379,14 +379,80 @@ mod tests {
             dictionary_bytes: None,
             int_range: None,
         };
+        IngestGroup {
+            source: 0,
+            row_group: 0,
+            rows: 1,
+            chunks: (0..columns).map(chunk).collect(),
+            deleted: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_scan_keeps_the_largest_limit_whose_floor_fits() {
+        let fit_scan = |memory, floor: &dyn Fn(usize) -> Option<usize>| {
+            super::fit_scan(memory, |limit| Ok(floor(limit))).unwrap()
+        };
+        // A floor of its limit and 10 MiB besides fits 40 MiB at 30.
+        assert_eq!(
+            fit_scan(40 * MIB, &|limit| Some(limit + 10 * MIB)),
+            30 * MIB
+        );
+        // Its own limit, when that fits.
+        assert_eq!(fit_scan(usize::MAX, &Some), SCAN_BYTES_LIMIT);
+        // Limits the scanner cannot scan within fit: 20 MiB is the largest of twice its limit.
+        let floor = |limit: usize| (limit >= 5 * MIB).then_some(2 * limit);
+        assert_eq!(fit_scan(40 * MIB, &floor), 20 * MIB);
+        // None fits: its own limit, for the host to refuse.
+        assert_eq!(fit_scan(MIB, &|limit| Some(limit + MIB)), SCAN_BYTES_LIMIT);
+    }
+
+    /// A program that no scan runs has no floor: its error is told, not taken for a floor that
+    /// fits no memory.
+    #[test]
+    fn a_scan_without_a_floor_is_not_too_large() {
+        let sum = AggExpr {
+            kind: AggKind::Sum,
+            column: Some(9),
+            offset: 0,
+        };
+        let combine = Combine {
+            group_by: Vec::new(),
+            aggregates: vec![sum],
+            partitions: 1,
+            route: Route::Key,
+            table_bytes: COMBINER_BYTES,
+            smallest: None,
+        };
+        let (groups, catalog) = ([group(1)], vec![row_id_catalog_column()]);
+        let reads = scan_reads(&PhysicalPlannerConfig::default(), &groups);
+        let held = Dictionaries::Lent;
+        let scan = size_groups(&groups, None, &catalog, reads, 1, held, SCAN_BYTES_LIMIT);
+        let program = ScanProgram {
+            batch_rows: 1,
+            catalog,
+            source: ScanSource {
+                input: ScanInput::Parquet(RowGroups {
+                    groups: groups.into(),
+                    scan: scan.unwrap(),
+                }),
+                claim_units: Vec::new(),
+            },
+            computed: Vec::new(),
+            filter: Vec::new(),
+            output: ScanOutput::Combine(vec![combine]),
+        };
+        let why = scan_floor(&program).unwrap_err();
+        assert_eq!(why.class(), ErrorClass::Bug);
+        assert!(why.to_string().contains("NoSuchColumn(9)"), "{why}");
+    }
+
+    /// A scan's window holds its reads' bytes, split into a buffer for each column it
+    /// reads and the reads ahead: on the native host two reads, on R2 eight.
+    #[test]
+    fn a_scan_splits_its_window_into_a_buffer_a_column_and_its_reads_ahead() {
         let window = |columns: u32, read_window| {
-            let groups = [IngestGroup {
-                source: 0,
-                row_group: 0,
-                rows: 1,
-                chunks: (0..columns).map(chunk).collect(),
-                deleted: Default::default(),
-            }];
+            let groups = [group(columns)];
             let config = PhysicalPlannerConfig {
                 read_window,
                 ..PhysicalPlannerConfig::default()

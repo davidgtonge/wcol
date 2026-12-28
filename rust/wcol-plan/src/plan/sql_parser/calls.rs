@@ -17,8 +17,14 @@ fn text<'a>(text: impl Into<Cow<'a, str>>) -> Expr<'a> {
 }
 
 impl<'a> Expr<'a> {
-    pub(super) fn between(first: Self, second: Self, past: Self) -> Self {
-        made("#between", Function::Between, [first, second, past])
+    /// The quantile and the value it is of are `written` so in the query, for its refusal.
+    pub(super) fn between(written: [String; 2], first: Self, second: Self, past: Self) -> Self {
+        let [quantile, value] = written.map(text);
+        made(
+            "#between",
+            Function::Between,
+            [first, second, past, quantile, value],
+        )
     }
 
     pub(super) fn coalesce(values: impl Into<Vec<Self>>) -> Self {

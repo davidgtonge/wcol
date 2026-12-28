@@ -13,6 +13,7 @@ use crate::key::{self, Layout};
 use crate::pack::{Fixed, Packing, Segment};
 use crate::run;
 use crate::stream::MAX_PAYLOAD;
+use crate::table;
 use crate::{ConfigError, Invalid};
 
 /// What an aggregate computes. Its number is part of [`Schema::fingerprint`], which every task of
@@ -231,6 +232,15 @@ impl Schema {
     /// opens at the narrowest, and holds the most groups while they stay so.
     pub fn state_bytes(&self, widths: columns::Widths) -> usize {
         self.columns.group_bytes(widths)
+    }
+
+    /// The most groups a table of this schema holds: a table of pairs half as many, as folding
+    /// them takes a bit of each one's group's number (`table::group_pairs`).
+    pub fn most_groups(&self) -> usize {
+        match self.pairs() {
+            true => table::MOST_PAIRS,
+            false => table::MOST_GROUPS,
+        }
     }
 
     /// The columns a table of this schema holds its states in ([`crate::columns`]).

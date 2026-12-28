@@ -2,13 +2,12 @@
 //! [`super::chunk`], and a footer the scanner reads as it reads any file's.
 
 use compact_parquet_thrift::{SliceSink, WireType, Writer};
-use wcol_parquet::codec::Codec;
-use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer;
 use wcol_parquet::footer::Footer;
 use wcol_parquet::internals::page;
 use wcol_parquet::internals::page::ColumnType;
 use wcol_parquet::internals::string_share;
+use wcol_parquet::{Codec, Physical};
 
 use super::{Chunk, Pages, Rng, Value};
 

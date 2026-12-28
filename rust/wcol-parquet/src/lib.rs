@@ -17,7 +17,7 @@ mod arena;
 mod budget;
 mod bytes;
 pub mod clock;
-pub mod codec;
+mod codec;
 mod column;
 mod counters;
 mod delta;
@@ -26,7 +26,7 @@ mod delta;
 // instructions a row (Q23, +0.4%).
 #[doc(hidden)]
 pub mod dispatch;
-pub mod encoding;
+mod encoding;
 pub mod footer;
 pub mod footer_plan;
 mod fusion;
@@ -57,8 +57,10 @@ pub use budget::{
     Reservation, HEADER_BYTES,
 };
 pub use clock::SourceNs;
+pub use codec::Codec;
 pub use column::{ColumnError, Problem, Shortage};
 pub use counters::Counters;
+pub use encoding::{Encoding, Physical};
 pub use footer_plan::{
     leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds, leaf_null_free,
     plan_footer, Leaf, Plan,

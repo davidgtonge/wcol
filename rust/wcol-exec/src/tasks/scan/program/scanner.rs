@@ -4,11 +4,10 @@
 
 use std::fmt;
 
-use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
 use wcol_parquet::{
-    bytes_for, fit_reads, footer_budgets, Budgets, ColumnError, Config, Error, Problem, ReadWindow,
-    HEADER_BYTES,
+    bytes_for, fit_reads, footer_budgets, Budgets, ColumnError, Config, Encoding, Error, Physical,
+    Problem, ReadWindow, HEADER_BYTES,
 };
 
 use crate::program::codec::push_var;

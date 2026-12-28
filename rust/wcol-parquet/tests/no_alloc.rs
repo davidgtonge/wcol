@@ -21,14 +21,15 @@ use std::path::PathBuf;
 
 use support::{file, Rng};
 use wcol_data::{Entries, WcolColumn};
-use wcol_parquet::codec::{Codec, Decompressor};
-use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer;
 use wcol_parquet::footer::Footer;
 use wcol_parquet::internals::arena::Arena;
+use wcol_parquet::internals::codec::Decompressor;
 use wcol_parquet::internals::page;
 use wcol_parquet::internals::page::{ColumnType, DataPage, Kind, Out};
-use wcol_parquet::{bytes_for, Action, Config, Event, Fusion, Op, Scanner};
+use wcol_parquet::{
+    bytes_for, Action, Codec, Config, Encoding, Event, Fusion, Op, Physical, Scanner,
+};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 struct Counting;

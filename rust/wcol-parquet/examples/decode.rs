@@ -17,10 +17,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use wcol_data::catalog::PhysicalType;
 
-use wcol_parquet::codec::{Codec, Decompressor};
-use wcol_parquet::encoding::{Encoding, Physical};
+use wcol_parquet::internals::codec::Decompressor;
 use wcol_parquet::internals::page;
 use wcol_parquet::internals::page::{ColumnType, DataPage, Kind, Out};
+use wcol_parquet::{Codec, Encoding, Physical};
 
 const ROWS: usize = 32_768;
 const RUNS: usize = 3;

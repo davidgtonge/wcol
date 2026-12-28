@@ -257,7 +257,7 @@ fn declared(leaf: &Leaf) -> String {
 mod tests {
     use wcol_data::catalog::Logical;
     use wcol_data::error::ErrorClass;
-    use wcol_parquet::encoding::Physical;
+    use wcol_parquet::Physical;
 
     use super::*;
 

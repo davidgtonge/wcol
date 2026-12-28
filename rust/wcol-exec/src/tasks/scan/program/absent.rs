@@ -4,8 +4,8 @@
 //! The page depends only on its row group's rows, so its address does too: the pages of `rows`
 //! rows are at `rows << PAGE_BITS` of a source no file has.
 
-use wcol_parquet::encoding::Encoding;
 use wcol_parquet::footer::Chunk;
+use wcol_parquet::Encoding;
 
 use super::scanner::OFFSET_BITS;
 use crate::program::codec::push_var;

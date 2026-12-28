@@ -67,10 +67,9 @@ fn dictionaries_are_copied_at_their_width() {
 /// only fixed-length arrays, whose copy adds their ends, are charged twice over.
 #[test]
 fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
-    use wcol_parquet::codec::Codec;
-    use wcol_parquet::encoding::{Encoding, Physical};
     use wcol_parquet::footer;
     use wcol_parquet::footer::Footer;
+    use wcol_parquet::{Codec, Encoding, Physical};
     let footer_of = |physical| {
         let column = footer::Leaf::flat("c", physical, false);
         let chunk = footer::Chunk {

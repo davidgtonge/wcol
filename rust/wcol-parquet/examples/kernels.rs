@@ -8,10 +8,11 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use wcol_parquet::encoding;
-use wcol_parquet::encoding::{Ids, Physical, RleBools};
 use wcol_parquet::internals::delta::{DeltaBytes, DeltaInts, DeltaLengthBytes};
+use wcol_parquet::internals::encoding;
+use wcol_parquet::internals::encoding::{Ids, RleBools};
 use wcol_parquet::internals::levels::Hybrid;
+use wcol_parquet::Physical;
 
 const N: usize = 1 << 20;
 const SLICE: usize = 4096;

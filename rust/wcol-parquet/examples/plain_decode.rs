@@ -14,11 +14,11 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use wcol_parquet::codec::Decompressor;
-use wcol_parquet::encoding;
-use wcol_parquet::encoding::Physical;
+use wcol_parquet::internals::codec::Decompressor;
+use wcol_parquet::internals::encoding;
 use wcol_parquet::internals::page;
 use wcol_parquet::internals::page::Kind;
+use wcol_parquet::Physical;
 
 fn main() {
     let path = std::env::args()

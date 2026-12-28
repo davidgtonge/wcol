@@ -1,9 +1,8 @@
 use super::fixtures::{catalog, two_row_groups};
 use super::*;
 use std::num::NonZeroU64;
-use wcol_parquet::codec::Codec;
-use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer::{PageRanges, Unsupported};
+use wcol_parquet::{Codec, Physical};
 
 /// LZ4_RAW: a codec no build decodes.
 const LZ4_RAW: i32 = 7;

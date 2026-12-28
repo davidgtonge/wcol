@@ -17,11 +17,17 @@ pub mod internals {
     pub mod arena {
         pub use crate::arena::*;
     }
+    pub mod codec {
+        pub use crate::codec::*;
+    }
     pub mod column {
         pub use crate::column::*;
     }
     pub mod delta {
         pub use crate::delta::*;
+    }
+    pub mod encoding {
+        pub use crate::encoding::*;
     }
     pub mod fusion {
         pub use crate::fusion::*;

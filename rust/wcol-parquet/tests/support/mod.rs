@@ -31,9 +31,8 @@ use std::thread;
 use std::time::Duration;
 
 use compact_parquet_thrift::{SliceSink, Writer};
-use wcol_parquet::codec::Codec;
-use wcol_parquet::encoding::Physical;
 use wcol_parquet::internals::page::ColumnType;
+use wcol_parquet::{Codec, Physical};
 
 pub struct Rng(pub u64);
 

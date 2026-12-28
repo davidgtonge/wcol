@@ -24,7 +24,7 @@ impl Columns<'_, '_> {
             value: Literal::Int(1),
         }] = collect_filters(&condition, self)?[..]
         {
-            if self.print(column) == Print::Boolean {
+            if self.print(column) == Print::Boolean && !holds_distinct(&condition) {
                 return Ok(column);
             }
         }
@@ -158,6 +158,12 @@ fn holds_condition(expr: &Expr<'_>) -> bool {
         Expr::Call { function, .. } if function.is_some_and(Function::matches) => true,
         _ => children(expr).into_iter().any(holds_condition),
     }
+}
+
+/// Whether `condition` has an IS DISTINCT FROM, false or true where what it compares is NULL.
+fn holds_distinct(condition: &Expr<'_>) -> bool {
+    matches!(condition, Expr::Distinct { .. })
+        || children(condition).into_iter().any(holds_distinct)
 }
 
 #[cfg(test)]

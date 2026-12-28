@@ -5,7 +5,7 @@ use wcol_parquet::arena::TooLarge;
 use wcol_parquet::column::Shortage;
 use wcol_parquet::{Budgets, Error, NeedRoom};
 
-use crate::transport::spill::{Grant, Room};
+use crate::transport::spill::{Grant, GrowPlan, Room};
 
 /// The room the columns' pages and a row group's dictionaries take, which grows as the host
 /// grants it, up to the footer's bounds. A scan reserves what they likely need (`size_scan`),
@@ -56,8 +56,8 @@ impl ScannerRoom {
             .saturating_add(self.ids)
     }
 
-    /// The growth the host has yet to answer, encoded.
-    pub(super) fn asking(&self) -> Option<&[u8]> {
+    /// The growth the host has yet to answer.
+    pub(super) fn asking(&self) -> Option<GrowPlan> {
         self.held.asking()
     }
 

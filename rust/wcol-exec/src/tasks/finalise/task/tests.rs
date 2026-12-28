@@ -1381,7 +1381,6 @@ fn a_row_finalisers_floor_is_its_slots_and_one_slot_s_rows_decoded() {
 #[test]
 fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() {
     use super::{FinaliseError, RowPort, Rows};
-    use crate::transport::spill::decode_grow;
     let bytes = row_batches(|b, r| (b * 300 + r) as i64);
     let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
     for granted in [true, false] {
@@ -1396,7 +1395,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
         let (first, rest) = bytes.split_at(bytes.len() / 2);
         rows.feed(0, first, &mut tail).unwrap();
         let held = tail.held();
-        let plan = decode_grow(rows.growth().expect("held rows ask for room")).unwrap();
+        let plan = rows.growth().expect("held rows ask for room");
         assert!(plan.extra_bytes >= held as u64, "{plan:?} for {held}");
         let mut ingress = RowBatchWcsIngress::new();
         ingress.feed(first).unwrap();

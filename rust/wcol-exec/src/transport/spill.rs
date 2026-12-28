@@ -127,8 +127,8 @@ const ROOM_STEP: u64 = 64 << 10;
 pub(crate) struct Room {
     /// What the task may keep: its floor's part, and each growth granted.
     bytes: u64,
-    /// The growth asked for and its encoded plan, until the host answers.
-    asking: Option<(u64, Vec<u8>)>,
+    /// The growth asked for, until the host answers.
+    asking: Option<GrowPlan>,
 }
 
 impl Room {
@@ -167,26 +167,26 @@ impl Room {
             .saturating_sub(self.bytes)
             .max(ROOM_STEP)
             .next_multiple_of(ROOM_STEP);
-        let plan = GrowPlan {
+        self.asking = Some(GrowPlan {
             extra_bytes: extra,
             temporary_bytes: moved as u64,
             or_spill_rows,
-        };
-        self.asking = Some((extra, encode_grow(plan)));
+        });
     }
 
-    /// The growth the host has yet to answer, encoded ([`decode_grow`]).
-    pub(crate) fn asking(&self) -> Option<&[u8]> {
-        self.asking.as_ref().map(|(_, plan)| plan.as_slice())
+    /// The growth the host has yet to answer.
+    pub(crate) fn asking(&self) -> Option<GrowPlan> {
+        self.asking
     }
 
     /// The host granted the growth asked for, or refused it: an error, for a task whose rows
     /// have nowhere to go.
     pub(crate) fn answer(&mut self, grant: Grant) -> WcolResult<()> {
-        let (extra, _) = self
+        let extra = self
             .asking
             .take()
-            .ok_or("a growth answered with none asked for")?;
+            .ok_or("a growth answered with none asked for")?
+            .extra_bytes;
         if grant == Grant::Refused {
             return Err(WcolError::new(
                 ErrorClass::Refused,
@@ -198,33 +198,6 @@ impl Room {
         }
         self.bytes = self.bytes.saturating_add(extra);
         Ok(())
-    }
-}
-
-pub fn encode_grow(plan: GrowPlan) -> Vec<u8> {
-    [plan.extra_bytes, plan.temporary_bytes]
-        .iter()
-        .flat_map(|n| n.to_le_bytes())
-        .chain([u8::from(plan.or_spill_rows)])
-        .collect()
-}
-
-pub fn decode_grow(payload: &[u8]) -> WcolResult<GrowPlan> {
-    let word = |at: usize| {
-        payload
-            .get(at..at + 8)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(u64::from_le_bytes)
-    };
-    match (word(0), word(8), payload.get(16..)) {
-        (Some(extra_bytes), Some(temporary_bytes), Some(&[or_spill_rows @ (0 | 1)])) => {
-            Ok(GrowPlan {
-                extra_bytes,
-                temporary_bytes,
-                or_spill_rows: or_spill_rows == 1,
-            })
-        }
-        _ => Err(format!("a growth plan of {} bytes, not 17", payload.len()).into()),
     }
 }
 

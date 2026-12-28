@@ -1,6 +1,6 @@
 //! A task's spill runs as the host's R2 run operations ([`HostOp`]), one at a time, and
-//! its growths as the host's grants: a reducer's, and the runs of the rows
-//! a finaliser or a join spills.
+//! its growths as the host's grants: a reducer's, and the runs of the rows a finaliser or a join
+//! spills.
 //!
 //! A task writes a run in pieces, and the host says how it takes a run's parts ([`RunParts`]).
 //! R2 takes a run as one put, or as multipart parts that are all equal and at least

@@ -518,7 +518,6 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
 /// filter's mask of it, and refused, it fails.
 #[test]
 fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
-    use crate::transport::spill::decode_grow;
     let ScanOutput::Rows(rows) = top_k(3) else {
         unreachable!("a top-k is a rows output")
     };
@@ -542,7 +541,7 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
         let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
         output.room = Room::new(0);
         output.take(&batch, residual).unwrap();
-        let plan = decode_grow(output.growing().expect("the first row asks")).unwrap();
+        let plan = output.growing().expect("the first row asks");
         assert!(plan.extra_bytes > 0);
         assert!(output.holding());
         if !granted {
@@ -575,7 +574,6 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
 /// it copies the batch, and refused, it fails. A batch that fits the room is copied at once.
 #[test]
 fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
-    use crate::transport::spill::decode_grow;
     let ScanOutput::Rows(rows) = rows(RowSend::Coordinator) else {
         unreachable!("a rows output")
     };
@@ -606,7 +604,7 @@ fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
     for granted in [true, false] {
         let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
         output.take(&batch, None).unwrap();
-        let plan = decode_grow(output.growing().expect("its text asks")).unwrap();
+        let plan = output.growing().expect("its text asks");
         assert!(plan.extra_bytes >= 12, "{plan:?}");
         assert!(output.holding());
         assert_eq!(output.sink.pending_port(), None, "nothing is copied yet");

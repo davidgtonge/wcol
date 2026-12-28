@@ -35,7 +35,7 @@ use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
 use crate::tasks::row_spill::{self, RowSpill};
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{Grant, Room, RunParts};
+use crate::transport::spill::{Grant, GrowPlan, Room, RunParts};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FinaliseError {
@@ -381,9 +381,9 @@ impl Merge {
         send_rest(&mut self.values, tail)
     }
 
-    /// The growth it waits on its host for, encoded: room for the groups its values hold. No
+    /// The growth it waits on its host for: room for the groups its values hold. No
     /// reducer op is out then, as the reducer waits for its frame to be taken.
-    pub(crate) fn growth(&self) -> Option<&[u8]> {
+    pub(crate) fn growth(&self) -> Option<GrowPlan> {
         self.room.asking()
     }
 

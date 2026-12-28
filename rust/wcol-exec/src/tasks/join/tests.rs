@@ -8,7 +8,7 @@ use crate::tasks::output::Written;
 use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
 use crate::testutil::{drive_pool_growing, SLOT_BYTES};
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{decode_grow, HostAnswer, HostOp, Run, RunParts};
+use crate::transport::spill::{HostAnswer, HostOp, Run, RunParts};
 use std::collections::HashMap;
 use std::sync::Arc;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
@@ -222,7 +222,6 @@ fn run_within(
             JoinAction::Host => {
                 let answer = match task.growth() {
                     Some(plan) => {
-                        let plan = decode_grow(plan).unwrap();
                         let ok = plan.bytes() <= room;
                         room -= if ok { plan.extra_bytes } else { 0 };
                         HostAnswer::growth(ok)

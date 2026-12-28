@@ -62,7 +62,7 @@ pub use column::{ColumnError, Problem, Shortage};
 pub use counters::Counters;
 pub use encoding::{Encoding, Physical};
 pub use footer_plan::{
-    leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds, leaf_null_free,
+    leaf_dictionary_bytes, leaf_distinct_upper, leaf_extremes, leaf_int_ranges, leaf_null_free,
     plan_footer, Leaf, Plan,
 };
 pub use fusion::{plan_fusion, ColumnRole, Fusion, FusionPlan, Listed};

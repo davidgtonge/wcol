@@ -134,7 +134,7 @@ fn decided(
                 _ => return None,
             };
             let column = uncast(column);
-            let proven = ranged.leaf(id).and_then(|leaf| leaf.min_i64);
+            let proven = ranged.leaf(id).and_then(|leaf| leaf.int_range);
             let derived = matches!(
                 expr(column),
                 Some(ColumnExpr::Constant(_) | ColumnExpr::Arith { .. })
@@ -203,8 +203,7 @@ mod tests {
             leaves: (columns.iter())
                 .zip([ip, None])
                 .map(|(column, range)| LeafStats {
-                    min_i64: range.map(|r| r.0),
-                    max_i64: range.map(|r| r.1),
+                    int_range: range,
                     ..LeafStats::of(column.2)
                 })
                 .collect(),

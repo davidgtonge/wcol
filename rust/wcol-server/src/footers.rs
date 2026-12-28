@@ -7,7 +7,7 @@ use wcol::remote::{open_parquet, Ranges};
 use wcol_cache::Kept;
 use wcol_data::error::WcolResult;
 use wcol_data::stop::Until;
-use wcol_parquet::Plan;
+use wcol_parquet::footer_plan::{Bounds, Extremes, Plan};
 use wcol_remote::concurrent;
 use wcol_remote::s3::{Buckets, Object, S3};
 
@@ -55,19 +55,21 @@ impl Footers {
 }
 
 /// The heap a parsed footer holds, near enough to bound what is kept by: its column chunks, row
-/// groups, leaves and each leaf's statistic bounds.
+/// groups, leaves and each leaf's extremes.
 fn plan_bytes(plan: &Plan) -> u64 {
-    let bounds = |bounds: &[Option<Vec<u8>>]| -> usize {
-        let bytes: usize = bounds.iter().flatten().map(Vec::len).sum();
-        size_of_val(bounds) + bytes
-    };
+    let extremes = plan.extremes.iter().map(|extremes| match extremes {
+        Extremes::Bytes(Bounds { min, max }) => {
+            [min, max].into_iter().flatten().map(Vec::len).sum()
+        }
+        Extremes::Unknown | Extremes::Float(_) => 0,
+    });
     let names: usize = plan.leaves.iter().map(|leaf| leaf.name.len()).sum();
     let bytes = size_of_val(plan.chunks.as_slice())
         + size_of_val(plan.row_groups.as_slice())
         + size_of_val(plan.leaves.as_slice())
         + size_of_val(plan.field_ids.as_slice())
         + names
-        + bounds(&plan.min_bytes)
-        + bounds(&plan.max_bytes);
+        + size_of_val(plan.extremes.as_slice())
+        + extremes.sum::<usize>();
     bytes as u64
 }

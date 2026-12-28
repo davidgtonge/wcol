@@ -11,7 +11,7 @@ use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_iceberg::{Column, ColumnType};
 use wcol_parquet::footer::{self, Leaf};
-use wcol_parquet::footer_plan::{Chunk, Plan};
+use wcol_parquet::footer_plan::{Chunk, Extremes, Plan};
 
 /// `files`' footers, each with the leaves of a table of `columns`, in order: its own chunks
 /// where it has the column, by field id, and [`footer::Chunk::ABSENT`] where it was written
@@ -79,8 +79,7 @@ pub fn without_rows(columns: &[Column]) -> Plan {
         row_groups: Vec::new(),
         deleted: Vec::new(),
         chunks: Vec::new(),
-        min_bytes: Vec::new(),
-        max_bytes: Vec::new(),
+        extremes: Vec::new(),
     }
 }
 
@@ -256,7 +255,8 @@ fn file_as_table(
         .zip(leaves)
         .map(|(column, leaf)| places.get(&column.id).copied().filter(|_| leaf.is_flat()))
         .collect();
-    let bounds = |of: &[Option<Vec<u8>>]| from.iter().map(|&at| of[at?].clone()).collect();
+    let extremes =
+        |&at: &Option<usize>| at.map_or(Extremes::Unknown, |at| file.extremes[at].clone());
     // A footer has a chunk of each leaf in each row group, in order.
     let chunks = (0u32..)
         .zip(&file.row_groups)
@@ -278,8 +278,7 @@ fn file_as_table(
         row_groups: file.row_groups.clone(),
         deleted: file.deleted.clone(),
         chunks,
-        min_bytes: bounds(&file.min_bytes),
-        max_bytes: bounds(&file.max_bytes),
+        extremes: from.iter().map(extremes).collect(),
     }
 }
 
@@ -290,8 +289,7 @@ fn absent(leaf: u32, row_group: u32, rows: u64) -> Chunk {
         row_group,
         pages: footer::Chunk::ABSENT,
         has_page_index: false,
-        min_i64: None,
-        max_i64: None,
+        int_range: None,
         distinct_count: Some(0),
         null_count: Some(rows),
     }

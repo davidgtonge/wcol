@@ -231,8 +231,7 @@ fn sorted_export(
     let meta = ParquetMetadataCatalog {
         leaves: vec![
             LeafStats {
-                min_i64: bounds.map(|(min, _)| min),
-                max_i64: bounds.map(|(_, max)| max),
+                int_range: bounds,
                 ..LeafStats::of(physical)
             },
             LeafStats::of(PhysicalType::ByteArray),

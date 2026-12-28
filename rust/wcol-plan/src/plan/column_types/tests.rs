@@ -1,7 +1,7 @@
 use super::*;
 use wcol_data::catalog::TimeUnit;
 use wcol_parquet::footer;
-use wcol_parquet::footer_plan::Chunk;
+use wcol_parquet::footer_plan::{int_range, Chunk};
 use wcol_parquet::Physical;
 
 fn leaf(physical: Physical, logical: Logical) -> Leaf {
@@ -227,13 +227,12 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
     let chunks = chunks
         .iter()
         .zip(0..)
-        .map(|(&(min_i64, max_i64, null_count), row_group)| Chunk {
+        .map(|(&(min, max, null_count), row_group)| Chunk {
             leaf: 0,
             row_group,
             pages,
             has_page_index: false,
-            min_i64,
-            max_i64,
+            int_range: int_range(min, max),
             distinct_count: None,
             null_count,
         })
@@ -248,8 +247,7 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
         field_ids: Vec::new(),
         row_groups: vec![10; chunks.len()],
         chunks,
-        min_bytes: Vec::new(),
-        max_bytes: Vec::new(),
+        extremes: Vec::new(),
         deleted: Vec::new(),
     }
 }

@@ -50,7 +50,7 @@ pub fn chunk_stats(footers: &[Plan]) -> impl Iterator<Item = ChunkStats> + '_ {
     footers.iter().flat_map(|plan| {
         copied_chunks(plan).map(|chunk| ChunkStats {
             null_count: chunk.null_count.and_then(|nulls| i64::try_from(nulls).ok()),
-            range: (chunk.min_i64.zip(chunk.max_i64)).and_then(|(min, max)| {
+            range: chunk.int_range.and_then(|(min, max)| {
                 value_range(plan.leaves[chunk.leaf as usize].physical, min, max)
             }),
         })

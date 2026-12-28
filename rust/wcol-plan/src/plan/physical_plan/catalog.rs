@@ -8,6 +8,7 @@ use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
 use wcol_parquet::footer::PageRanges;
+use wcol_parquet::footer_plan::Extremes;
 
 /// One column chunk from cached footer metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub struct ChunkMeta {
     pub dictionary_bytes: Option<u64>,
     /// Whether its page headers' ranges are believed ([`wcol_parquet::footer::Chunk::page_ranges`]).
     pub page_ranges: PageRanges,
-    /// Footer integer `(min, max)` of the chunk's non-null values (see [`int_range`]).
+    /// [`wcol_parquet::footer_plan::Chunk::int_range`].
     pub int_range: Option<(i64, i64)>,
 }
 
@@ -35,15 +36,6 @@ impl ChunkMeta {
     /// As [`wcol_parquet::footer::Chunk::weight`].
     pub fn weight(&self) -> u64 {
         self.uncompressed.map_or(self.length, NonZeroU64::get)
-    }
-}
-
-/// A chunk's integer bounds, read as signed, as the scanner widens INT32 and INT64: `None`
-/// when the footer lacks one, or gives a max below the min.
-pub(crate) fn int_range(min: Option<i64>, max: Option<i64>) -> Option<(i64, i64)> {
-    match (min, max) {
-        (Some(min), Some(max)) if min <= max => Some((min, max)),
-        _ => None,
     }
 }
 
@@ -79,7 +71,7 @@ impl ParquetObject {
 
 /// What the footers say of one column's values over a whole table. Each is `None` where they
 /// do not say, or the planner should not trust what they say.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct LeafStats {
     /// Its Parquet physical type; `None` for a column between the leaves and a computed one.
     pub physical: Option<PhysicalType>,
@@ -89,14 +81,10 @@ pub struct LeafStats {
     /// column's would take ([`ParquetMetadataCatalog::computed_dictionary_bytes`]). See
     /// [`few_valued_key`].
     pub dictionary_bytes: Option<u64>,
-    /// Its least integer, as proof: no row's is less.
-    pub min_i64: Option<i64>,
-    /// Its greatest integer, as its least.
-    pub max_i64: Option<i64>,
-    /// Its lexicographic least value.
-    pub min_bytes: Option<Vec<u8>>,
-    /// Its lexicographic greatest value.
-    pub max_bytes: Option<Vec<u8>>,
+    /// Its least and greatest integer, as proof: no row's is outside them.
+    pub int_range: Option<IntRange>,
+    /// Of a number that is no integer, or a text.
+    pub extremes: Extremes,
 }
 
 impl LeafStats {
@@ -107,15 +95,10 @@ impl LeafStats {
             ..Self::default()
         }
     }
-
-    /// Its integer bounds, where the footers give both.
-    fn int_range(&self) -> Option<IntRange> {
-        self.min_i64.zip(self.max_i64)
-    }
 }
 
 /// What planning reads of one table's files, or of a join's two.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ParquetMetadataCatalog {
     /// Its Parquet objects, in job-source order: a CSV file, a table in memory and a join's
     /// rows have none.
@@ -138,7 +121,7 @@ fn min_known(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// An integer column's least and greatest values.
-type IntRange = (i64, i64);
+pub(crate) type IntRange = (i64, i64);
 
 /// The integers a scan computes a value in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,8 +253,7 @@ impl ParquetMetadataCatalog {
             let leaf = &mut out.leaves[at];
             leaf.physical = Some(physical);
             leaf.distinct_upper = distinct;
-            leaf.min_i64 = range.map(|(min, _)| min);
-            leaf.max_i64 = range.map(|(_, max)| max);
+            leaf.int_range = range;
             leaf.dictionary_bytes = dictionary;
         }
         Cow::Owned(out)
@@ -311,7 +293,7 @@ impl ParquetMetadataCatalog {
         computed: &[Computed],
     ) -> (PhysicalType, Option<u64>, Option<IntRange>) {
         let distinct = |id: u32| self.leaf(id)?.distinct_upper;
-        let range = |id: u32| self.leaf(id)?.int_range();
+        let range = |id: u32| self.leaf(id)?.int_range;
         let (distinct, range) = match *expr {
             ColumnExpr::Case {
                 ref branches,
@@ -430,7 +412,7 @@ impl ParquetMetadataCatalog {
     pub(crate) fn from_footers(objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
         use wcol_parquet::footer_plan::Chunk;
         use wcol_parquet::{
-            leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds,
+            leaf_dictionary_bytes, leaf_distinct_upper, leaf_extremes, leaf_int_ranges,
         };
         let leaves = objects
             .first()
@@ -440,8 +422,8 @@ impl ParquetMetadataCatalog {
             .flat_map(|(_, footer)| &footer.chunks)
             .collect();
         let plans: Vec<&wcol_parquet::Plan> = objects.iter().map(|(_, footer)| *footer).collect();
-        let ints = leaf_int_bounds(leaves.len(), &plans);
-        let mut bytes = leaf_byte_bounds(leaves.len(), &plans);
+        let int_ranges = leaf_int_ranges(leaves.len(), &plans);
+        let mut extremes = leaf_extremes(leaves.len(), &plans);
         let distinct_upper = leaf_distinct_upper(leaves, &chunks);
         let dictionary_bytes = leaf_dictionary_bytes(leaves, &chunks);
         // Each of these is as long as `leaves`. By index, which a plan of a hundred columns
@@ -451,10 +433,8 @@ impl ParquetMetadataCatalog {
                 physical: Some(leaf.physical),
                 distinct_upper: distinct_upper[at],
                 dictionary_bytes: dictionary_bytes[at],
-                min_i64: ints[at].min,
-                max_i64: ints[at].max,
-                min_bytes: bytes[at].min.take(),
-                max_bytes: bytes[at].max.take(),
+                int_range: int_ranges[at],
+                extremes: std::mem::take(&mut extremes[at]),
             })
             .collect();
         Self {
@@ -477,7 +457,7 @@ impl ParquetMetadataCatalog {
                             encodings: chunk.pages.encodings,
                             dictionary_bytes: chunk.pages.dictionary,
                             page_ranges: chunk.pages.page_ranges,
-                            int_range: int_range(chunk.min_i64, chunk.max_i64),
+                            int_range: chunk.int_range,
                         })
                         .collect(),
                     deleted: footer.deleted.clone(),
@@ -500,13 +480,11 @@ mod tests {
         let catalog = ParquetMetadataCatalog {
             leaves: vec![
                 LeafStats {
-                    min_i64: Some(0),
-                    max_i64: Some(i64::from(i32::MAX)),
+                    int_range: Some((0, i64::from(i32::MAX))),
                     ..LeafStats::of(PhysicalType::Int32)
                 },
                 LeafStats {
-                    min_i64: Some(i64::MIN),
-                    max_i64: Some(119),
+                    int_range: Some((i64::MIN, 119)),
                     ..LeafStats::of(PhysicalType::Int64)
                 },
             ],

@@ -117,13 +117,17 @@ fn pad_partials(programs: &mut [NodeProgram], aggregates: &[AggExpr]) -> WcolRes
         let ScanOutput::Combine(combines) = &mut program.output else {
             return Err("a hash graph's scans combine".into());
         };
-        let padded = |agg: &AggExpr| match agg.kind {
-            AggKind::CountDistinct => AggExpr {
+        let padded = |agg: &AggExpr| match *agg {
+            AggExpr::Of {
+                kind: AggKind::CountDistinct,
+                offset,
+                ..
+            } => AggExpr::Of {
                 kind: AggKind::Count,
-                column: Some(null.id),
-                ..*agg
+                column: null.id,
+                offset,
             },
-            _ => *agg,
+            other => other,
         };
         combines[0].aggregates = aggregates.iter().map(padded).collect();
         let entry = computed_catalog_column(&null, &program.catalog)?;
@@ -161,13 +165,12 @@ pub(crate) fn build_hash_graph(
     let aggregate = &merge.aggregate;
     // The computations each scan combines, one output port per partition each.
     let families = scan_computations(&aggregate.group_by, &aggregate.aggregates);
-    let distinct = |agg: &AggExpr| agg.kind == AggKind::CountDistinct;
     let layout = HashLayout::of(HashShape {
         scans,
         families: families.len() as u32,
         partitions,
         keys,
-        ordinary: !families[0].1.iter().any(distinct),
+        ordinary: !families[0].1.iter().any(|agg| agg.distinct().is_some()),
         cross_slot: config.cross_slot,
     });
     check_stream_pool_layout(0, layout.scan_ports(), "hash scan")?;
@@ -408,9 +411,9 @@ pub(super) fn rank_count_aggregate(keys: HashKeys, merge: &Merge) -> Option<(u32
     let aggregates = &merge.aggregate.aggregates;
     let agg = aggregates.get(index as usize)?;
     let rankable = if merge.aggregate.has_distinct() {
-        groups_whole && agg.kind == AggKind::CountDistinct
+        groups_whole && agg.distinct().is_some()
     } else {
-        matches!(agg.kind, AggKind::Count | AggKind::CountStar)
+        agg.is_count()
     };
     rankable.then_some((index, ties))
 }

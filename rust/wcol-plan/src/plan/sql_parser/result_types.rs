@@ -269,7 +269,7 @@ impl<'a> Scope<'_, 'a> {
             Expr::Call { function, args, .. } => return self.call(*function, args),
             Expr::Star
             | Expr::StarBut(_)
-            | Expr::StarOf(_)
+            | Expr::StarOf { .. }
             | Expr::Resolved { .. }
             | Expr::ColumnOr { .. } => {
                 return Err(PlanError::Unsupported(

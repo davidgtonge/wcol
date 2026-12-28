@@ -105,7 +105,7 @@ fn distributed_aggregate_coalesces_inside_each_node() {
         panic!("{plan:?}");
     };
     assert_eq!(merge.aggregate.group_by, vec![0]);
-    assert_eq!(merge.aggregate.aggregates[0].kind, AggKind::Avg);
+    assert_eq!(merge.aggregate.aggregates[0].kind(), Some(AggKind::Avg));
     assert_eq!(plan.filter, logical.filter);
     assert_eq!(plan.scans.len(), 2);
     assert!(plan
@@ -289,11 +289,7 @@ fn gap_and_request_cap_bound_fetches() {
 
 #[test]
 fn metadata_count_star_without_columns_is_footer_only() {
-    let count = AggExpr {
-        kind: AggKind::CountStar,
-        column: None,
-        offset: 0,
-    };
+    let count = AggExpr::CountStar;
     let meta = catalog(vec![chunk(0, 0, 0, 64), chunk(0, 1, 10_000, 64)]);
     // The one row a limit keeps or drops is still the footer's: a scan of no column has no
     // rows to count.
@@ -323,11 +319,7 @@ fn metadata_count_star_without_columns_is_footer_only() {
 fn min_max_need_bounds_on_every_chunk() {
     let aggregates = [AggKind::Min, AggKind::Max]
         .into_iter()
-        .map(|kind| AggExpr {
-            kind,
-            column: Some(0),
-            offset: 0,
-        })
+        .map(|kind| AggExpr::of(kind, 0))
         .collect();
     let min_max = grouped(vec![0], Vec::new(), aggregates);
     let plan_with = |ranges: [Option<(i64, i64)>; 2]| {

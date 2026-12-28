@@ -54,14 +54,6 @@ fn gt(column: u32, value: i64) -> Predicate {
     }
 }
 
-fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
-    AggExpr {
-        kind,
-        column,
-        offset: 0,
-    }
-}
-
 /// `COUNT(*)` of the rows with column 0 above 3, by column 1, over `nodes`.
 fn grouped_plan(nodes: u32) -> ScanPlan {
     let logical = WcolLogicalPlan {
@@ -71,7 +63,7 @@ fn grouped_plan(nodes: u32) -> ScanPlan {
         filter: vec![gt(0, 3)],
         body: Body::Aggregate(Aggregate {
             group_by: vec![1],
-            aggregates: vec![agg(AggKind::CountStar, None)],
+            aggregates: vec![AggExpr::CountStar],
             computed: Vec::new(),
             having: Having::Every,
         }),
@@ -396,7 +388,7 @@ fn a_gather_scan_keeps_one_combine() {
         output(&plan.shape),
         ScanOutput::Combine(vec![Combine {
             group_by: vec![1],
-            aggregates: vec![agg(AggKind::CountStar, None)],
+            aggregates: vec![AggExpr::CountStar],
             partitions: 1,
             route: Route::Key,
             table_bytes: 4096,
@@ -410,10 +402,7 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
     // Partitioned on (group, value), Q9's shape: the ordinary states go by their group and the
     // pairs by the whole pair, so one large group's values spread over the reducers. Partitioned
     // on the group alone, Q13's: a pair goes with its group, which is then whole on one reducer.
-    let aggregates = vec![
-        agg(AggKind::CountStar, None),
-        agg(AggKind::CountDistinct, Some(0)),
-    ];
+    let aggregates = vec![AggExpr::CountStar, AggExpr::of(AggKind::CountDistinct, 0)];
     for (keys, route) in [
         (HashKeys::GroupsAndValue(0), Route::Key),
         (HashKeys::Groups, Route::Group),
@@ -437,7 +426,7 @@ fn a_hashed_aggregate_splits_its_computations_and_their_table() {
 
 #[test]
 fn an_ungrouped_distinct_routes_by_its_value() {
-    let aggregates = vec![agg(AggKind::CountDistinct, Some(0))];
+    let aggregates = vec![AggExpr::of(AggKind::CountDistinct, 0)];
     let ScanOutput::Combine(combines) =
         output(&hashed(HashKeys::GroupsAndValue(0), vec![], aggregates))
     else {

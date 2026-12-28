@@ -521,7 +521,7 @@ fn scanned(plan: &WcolLogicalPlan, on: &JoinOn, columns: usize) -> Vec<u32> {
     match &plan.body {
         Body::Aggregate(agg) => {
             scanned.extend(&agg.group_by);
-            scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
+            scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column()));
         }
         Body::Rows { project, windows } => {
             scanned.extend(project.iter().flatten());

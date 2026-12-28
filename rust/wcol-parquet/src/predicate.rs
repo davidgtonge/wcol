@@ -17,7 +17,7 @@ pub fn and_dict_ids(mask: &mut Selection, start: usize, ids: &[u32], accept: &[b
 #[inline]
 pub fn and_dict_run(mask: &mut Selection, start: usize, count: u32, pass: bool) {
     if !pass {
-        mask::retain_run(&mut mask.words, start, count, false);
+        mask::clear_range(&mut mask.words, start, start.saturating_add(count as usize));
     }
 }
 

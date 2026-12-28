@@ -166,3 +166,78 @@ fn what_each_branch_of_an_or_has_is_taken_out() {
         assert_eq!(query, parse_query(&expected).unwrap(), "{sql}");
     }
 }
+
+/// An OR of two tables asks each for what every one of its branches does, and stays. One of which a
+/// branch asks nothing may have any rows, and so may one read only beside another or a subquery.
+#[test]
+fn an_or_asks_each_table_what_every_branch_does() {
+    let both = "(t.a = 1 AND u.b = 2) OR (u.b = 3 AND t.a = 4 AND t.c > u.d)";
+    let asked = format!("({both}) AND (t.a = 1 OR t.a = 4) AND (u.b = 2 OR u.b = 3)");
+    for (predicate, expected) in [
+        (both, &asked[..]),
+        (
+            "(t.a = 1 AND u.b = 2) OR t.a = 3",
+            "((t.a = 1 AND u.b = 2) OR t.a = 3) AND (t.a = 1 OR t.a = 3)",
+        ),
+        ("t.a = 1 OR u.b = 2", "t.a = 1 OR u.b = 2"),
+        ("t.a = 1 OR t.c = 2", "t.a = 1 OR t.c = 2"),
+        ("t.a = u.b OR t.a > u.d", "t.a = u.b OR t.a > u.d"),
+        (
+            "(1 = 1 AND u.b = 2) OR (t.a = 3 AND u.b > t.c)",
+            "(1 = 1 AND u.b = 2) OR (t.a = 3 AND u.b > t.c)",
+        ),
+        // What might fail on a row is not asked of rows a join might have dropped.
+        (
+            "(6 / t.a = 1 AND u.b > t.c) OR (CAST(t.e AS BIGINT) = 3 AND u.b < t.c)",
+            "(6 / t.a = 1 AND u.b > t.c) OR (CAST(t.e AS BIGINT) = 3 AND u.b < t.c)",
+        ),
+        (
+            "(t.a IN (SELECT x FROM v) AND u.b > t.c) OR (t.a = 3 AND u.b < t.c)",
+            "(t.a IN (SELECT x FROM v) AND u.b > t.c) OR (t.a = 3 AND u.b < t.c)",
+        ),
+    ] {
+        let [sql, expected] =
+            [predicate, expected].map(|predicate| format!("SELECT x FROM t WHERE {predicate}"));
+        let mut query = parse_query(&sql).unwrap();
+        let where_ = query.where_.as_mut().unwrap();
+        ask_each_table(where_, &[Ident("t"), Ident("u")]);
+        assert_eq!(query, parse_query(&expected).unwrap(), "{sql}");
+    }
+}
+
+/// TPC-H's query 7: two nations, of which each branch of an OR names one of each, have each a
+/// filter of their own.
+#[test]
+fn an_or_of_two_joined_tables_filters_both() {
+    let names = Names::default();
+    let sql = "SELECT COUNT(*) FROM supplier, lineitem, orders, customer, nation n1, nation n2 \
+               WHERE sk = ls AND ok = lo AND ck = oc AND sn = n1.nk AND cn = n2.nk \
+               AND ((n1.nr = 1 AND n2.nr = 2) OR (n1.nr = 2 AND n2.nr = 1))";
+    let query = arranged(sql, &names);
+    let (order, on) = sequence(&query.from.source);
+    assert!(on, "{order:?}");
+    let predicates = conjuncts(query.where_.unwrap());
+    let own = |table| (predicates.iter()).filter(move |p| reads_only(p, &[Ident(table)]));
+    assert_eq!(predicates.len(), 3);
+    assert_eq!((own("n1").count(), own("n2").count()), (1, 1));
+}
+
+/// What an OR asks of each table is not counted beside it: the join has the rows it had.
+#[test]
+fn what_an_or_asks_of_each_table_leaves_the_estimate() {
+    let rows = |either: &str| {
+        let sql = format!("SELECT ok FROM lineitem, orders WHERE lo = ok AND ({either})");
+        let tables = tables();
+        let known: Vec<_> = (tables.iter())
+            .map(|table| Known {
+                name: Ident(table.name),
+                rows: table.rows as f64,
+                shape: Some(table),
+            })
+            .collect();
+        order(&mut parse_query(&sql).unwrap(), &known)
+    };
+    let asked = "(lineitem.ls = 1 AND orders.od = 2) OR (lineitem.ls = 3 AND orders.od = 4)";
+    let not_asked = "(lineitem.ls = 1 AND orders.od = 2) OR lineitem.lp = orders.oc";
+    assert_eq!(rows(asked), rows(not_asked));
+}

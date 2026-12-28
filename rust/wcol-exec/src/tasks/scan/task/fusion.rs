@@ -176,11 +176,7 @@ fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
             let mut ids = Vec::new();
             for combine in combines {
                 ids.extend_from_slice(&combine.group_by);
-                for agg in &combine.aggregates {
-                    if let Some(column) = agg.column {
-                        ids.push(column);
-                    }
-                }
+                ids.extend(combine.aggregates.iter().filter_map(|agg| agg.column()));
             }
             ids
         }

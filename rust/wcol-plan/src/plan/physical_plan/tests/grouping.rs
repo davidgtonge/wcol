@@ -266,11 +266,7 @@ fn four_reducers() -> PhysicalPlannerConfig {
 }
 
 fn distinct(column: u32) -> AggExpr {
-    AggExpr {
-        kind: AggKind::CountDistinct,
-        column: Some(column),
-        offset: 0,
-    }
+    AggExpr::of(AggKind::CountDistinct, column)
 }
 
 #[test]

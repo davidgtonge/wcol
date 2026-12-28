@@ -18,7 +18,7 @@ use crate::tasks::reduce::{frames, schema};
 use crate::tasks::row_sink::SINK_BYTES;
 use crate::testutil::wcs_frames;
 use crate::testutil::{
-    agg, assert_golden, catalog, drive_pool_growing, drive_pool_watched, open_pool, run_pool, scan,
+    assert_golden, catalog, drive_pool_growing, drive_pool_watched, open_pool, run_pool, scan,
     scans, stream_of, Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE,
     REGION, SLOT_BYTES, URL, USER,
 };
@@ -165,7 +165,7 @@ fn rows_without_group_by_equal_their_golden() {
 
 #[test]
 fn a_float_key_orders_as_its_golden() {
-    let q = query(&[PRICE], || vec![agg(AggKind::CountStar, None)]);
+    let q = query(&[PRICE], || vec![AggExpr::CountStar]);
     assert_rows("finalise_float_key", q, &scans(q, 2, 5000));
 }
 
@@ -173,11 +173,11 @@ fn a_float_key_orders_as_its_golden() {
 fn count_distinct_pairs_fold_as_their_goldens() {
     let grouped = query(&[REGION], || {
         vec![
-            agg(AggKind::CountDistinct, Some(USER)),
-            agg(AggKind::CountStar, None),
+            AggExpr::of(AggKind::CountDistinct, USER),
+            AggExpr::CountStar,
         ]
     });
-    let ungrouped = query(&[], || vec![agg(AggKind::CountDistinct, Some(USER))]);
+    let ungrouped = query(&[], || vec![AggExpr::of(AggKind::CountDistinct, USER)]);
     for (name, q) in [("grouped", grouped), ("ungrouped", ungrouped)] {
         assert_rows(&format!("finalise_distinct_{name}"), q, &scans(q, 2, 5000));
     }
@@ -187,8 +187,8 @@ fn count_distinct_pairs_fold_as_their_goldens() {
 fn approx_distinct_estimates_as_its_golden() {
     let q = query(&[REGION], || {
         vec![
-            agg(AggKind::ApproxDistinct, Some(USER)),
-            agg(AggKind::Count, Some(PRICE)),
+            AggExpr::of(AggKind::ApproxDistinct, USER),
+            AggExpr::of(AggKind::Count, PRICE),
         ]
     });
     assert_rows("finalise_approx_distinct", q, &scans(q, 3, 5000));
@@ -247,11 +247,11 @@ fn batches_of(q: Query, users: fn(usize) -> Option<i64>) -> Vec<Vec<u8>> {
 fn edge_query(group_by: &'static [u32]) -> Query {
     query(group_by, || {
         vec![
-            agg(AggKind::Sum, Some(USER)),
-            agg(AggKind::Min, Some(PRICE)),
-            agg(AggKind::Sum, Some(PRICE)),
-            agg(AggKind::Avg, Some(PRICE)),
-            agg(AggKind::Max, Some(USER)),
+            AggExpr::of(AggKind::Sum, USER),
+            AggExpr::of(AggKind::Min, PRICE),
+            AggExpr::of(AggKind::Sum, PRICE),
+            AggExpr::of(AggKind::Avg, PRICE),
+            AggExpr::of(AggKind::Max, USER),
         ]
     })
 }
@@ -778,10 +778,7 @@ fn assert_tail_rows(tail: TailProgram, inputs: &[Vec<u8>]) -> Vec<u8> {
 /// GROUP BY REGION, COUNT(*) and SUM(PRICE), and the Parquet file of all three.
 fn parquet_query() -> (Query, FinaliseSink) {
     let q = query(&[REGION], || {
-        vec![
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Sum, Some(PRICE)),
-        ]
+        vec![AggExpr::CountStar, AggExpr::of(AggKind::Sum, PRICE)]
     });
     let column = |name: &str, physical| ExportColumn {
         name: name.into(),
@@ -827,10 +824,7 @@ fn parquet_bytes_equal_their_goldens_with_rows_and_without() {
 fn a_streamed_shard_export_equals_its_golden() {
     // One reducer's final groups: each USER once, a batch of 300 per frame.
     let q = query(&[USER], || {
-        vec![
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Sum, Some(REGION)),
-        ]
+        vec![AggExpr::CountStar, AggExpr::of(AggKind::Sum, REGION)]
     });
     let column = |name: &str| ExportColumn {
         name: name.into(),
@@ -880,7 +874,7 @@ fn a_streamed_finaliser_that_sorts_or_limits_is_refused() {
 /// GROUP BY (USER, REGION) over scans far apart, near-unique groups, and a merging finaliser
 /// whose target is a small part of them.
 fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
-    let q = query(&[USER, REGION], || vec![agg(AggKind::CountStar, None)]);
+    let q = query(&[USER, REGION], || vec![AggExpr::CountStar]);
     let p = FinaliseProgram {
         input: FinaliseInput::Merge(MergeInput {
             groups: groups(q),
@@ -1011,9 +1005,9 @@ fn sorted_rows(bytes: &[u8]) -> Vec<Vec<Option<i64>>> {
 fn a_stream_far_larger_than_any_table_keeps_every_group() {
     let q = query(&[USER], || {
         vec![
-            agg(AggKind::CountStar, None),
-            agg(AggKind::Min, Some(USER)),
-            agg(AggKind::Sum, Some(REGION)),
+            AggExpr::CountStar,
+            AggExpr::of(AggKind::Min, USER),
+            AggExpr::of(AggKind::Sum, REGION),
         ]
     });
     // Every group once, as a reducer's output holds it.
@@ -1044,7 +1038,7 @@ fn a_stream_far_larger_than_any_table_keeps_every_group() {
 /// them, some with the NULL key among them, or none.
 #[test]
 fn a_stream_keeps_the_groups_a_merge_does() {
-    let q = query(&[USER], || vec![agg(AggKind::Sum, Some(REGION))]);
+    let q = query(&[USER], || vec![AggExpr::of(AggKind::Sum, REGION)]);
     // Each USER once, and its REGION: 0, 1, 2, 0, ... by row.
     let user = |r: usize| (r != 2).then_some(r as i64);
     let input = vec![stream_of(q, std::iter::once(batch(BATCH_ROWS, user)))];
@@ -1092,7 +1086,9 @@ fn a_stream_of_no_groups_is_the_end_alone() {
 
 #[test]
 fn a_stream_of_count_distinct_pairs_is_refused() {
-    let q = query(&[REGION], || vec![agg(AggKind::CountDistinct, Some(USER))]);
+    let q = query(&[REGION], || {
+        vec![AggExpr::of(AggKind::CountDistinct, USER)]
+    });
     let error = v2_rows_of(&stream_program(q), &[Vec::new()], no_spill).unwrap_err();
     assert!(error.as_str().contains("StreamOfPairs"), "{error}");
 }
@@ -1101,7 +1097,9 @@ fn a_stream_of_count_distinct_pairs_is_refused() {
 fn a_finalisers_floor_is_its_input_and_its_slots() {
     for q in [
         GROUPS,
-        query(&[REGION], || vec![agg(AggKind::ApproxDistinct, Some(USER))]),
+        query(&[REGION], || {
+            vec![AggExpr::of(AggKind::ApproxDistinct, USER)]
+        }),
     ] {
         let slots = Slots::for_ports(INPUTS, 1);
         let p = program(q);
@@ -1326,7 +1324,7 @@ fn a_producer_that_sends_nothing_has_ended_and_one_cut_off_fails() {
 
 #[test]
 fn a_streamed_finaliser_whose_producer_is_cut_off_may_be_retried() {
-    let q = query(&[USER], || vec![agg(AggKind::CountStar, None)]);
+    let q = query(&[USER], || vec![AggExpr::CountStar]);
     let whole = stream_of(q, std::iter::once(batch(300, |r| Some(r as i64))));
     for cut in [whole.len() - 1, whole.len() - HEADER_BYTES] {
         let error = v2_rows_of(&stream_program(q), &[whole[..cut].to_vec()], no_spill).unwrap_err();
@@ -1338,7 +1336,7 @@ fn a_streamed_finaliser_whose_producer_is_cut_off_may_be_retried() {
 /// task: skipped, their rows would be missing from an answer that looks whole.
 #[test]
 fn a_finaliser_refuses_frames_it_does_not_read() {
-    let q = query(&[USER], || vec![agg(AggKind::CountStar, None)]);
+    let q = query(&[USER], || vec![AggExpr::CountStar]);
     let partials = stream_of(q, std::iter::once(batch(300, |r| Some(r as i64))));
     let rows = row_batches(|b, r| (b * 300 + r) as i64);
     for (reads, sent) in [

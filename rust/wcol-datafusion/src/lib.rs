@@ -1,8 +1,4 @@
-//! WCOL beside DataFusion (`docs/datafusion.md`): the parts of DataFusion's queries that WCOL does
-//! faster ([`accelerated`]), the answer of a WCOL query as a table of DataFusion's ([`WcolTable`]),
-//! and what a DataFusion query gives as a table of WCOL's
-//! ([`arrow_table`]). Batches change hands as Arrow, without a copy.
-
+#![doc = include_str!("../README.md")]
 #![warn(clippy::unwrap_used)]
 
 mod accelerate;
@@ -30,6 +26,9 @@ use wcol::Threads;
 use wcol_data::error::WcolError;
 
 pub use accelerate::{accelerated, Accelerator};
+/// WCOL itself, whose types [`WcolTable::new`] takes and [`arrow_table`] gives.
+pub use wcol;
+
 use exec::{For, WcolExec};
 
 /// The answer of a WCOL query as a table. It is worked out anew by each scan, which asks WCOL for

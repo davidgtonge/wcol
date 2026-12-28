@@ -246,7 +246,9 @@ pub fn row_sketch_bytes(schema: &Schema, row: &[u64], sketches: &[u8]) -> usize 
 mod encode;
 mod open;
 
-pub(crate) use encode::{close_raw, put_keyed, put_raw_keys, raw_parts, raw_room, RawRows};
+pub(crate) use encode::{
+    close_raw, put_keyed, put_raw_keys, raw_parts, raw_room, RawRows, RawSizes,
+};
 pub use encode::{encode, fitting, Rows};
 pub use open::{decode_rows, has_sketches, open, Origin, RowsOut};
 

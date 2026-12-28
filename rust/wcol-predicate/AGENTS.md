@@ -17,4 +17,3 @@ Kernels must be pure computational functions operating on borrowed input and cal
 From `rust/`:
 
 - `cargo test -p wcol-predicate`
-- `cargo bench -p wcol-predicate --bench predicates`

@@ -1,7 +1,9 @@
 //! Compiled float predicates, in DuckDB's order of DOUBLE: -0.0 equals 0.0, and a NaN equals
 //! any other and is above all numbers.
 
-use crate::float_key::{float_key, float_text_literal};
+use wcol_data::float_key::float_key;
+
+use crate::float_key::float_text_literal;
 use crate::integer::in_range;
 use crate::list::List;
 use crate::spec::{CmpOp, Literal};
@@ -42,6 +44,7 @@ impl FloatPred {
     }
 }
 
+/// The number `value` is; `None` for a text that names none.
 fn literal_f64(value: &Literal) -> Option<f64> {
     match value {
         Literal::Int(v) => Some(*v as f64),
@@ -50,23 +53,22 @@ fn literal_f64(value: &Literal) -> Option<f64> {
     }
 }
 
-pub fn compile_compare(op: CmpOp, value: &Literal) -> FloatPred {
+/// The floats that compare so with `value`; `None` where it is a text that names none.
+pub fn compile_compare(op: CmpOp, value: &Literal) -> Option<FloatPred> {
     const LEAST: f64 = f64::NEG_INFINITY;
     const MOST: f64 = f64::INFINITY;
-    let Some(v) = literal_f64(value) else {
-        return FloatPred::Never;
-    };
+    let v = literal_f64(value)?;
     let range = |lo, hi, nan| FloatPred::Range { lo, hi, nan };
     let only_nan = range(MOST, LEAST, true);
     if v.is_nan() {
-        return match op {
+        return Some(match op {
             CmpOp::Eq | CmpOp::GtEq => only_nan,
             CmpOp::NotEq | CmpOp::Lt => range(LEAST, MOST, false),
             CmpOp::LtEq => range(LEAST, MOST, true),
             CmpOp::Gt => FloatPred::Never,
-        };
+        });
     }
-    match op {
+    Some(match op {
         CmpOp::Eq => range(v, v, false),
         CmpOp::NotEq => FloatPred::NotEq(v),
         CmpOp::Lt if v == LEAST => FloatPred::Never,
@@ -75,14 +77,17 @@ pub fn compile_compare(op: CmpOp, value: &Literal) -> FloatPred {
         CmpOp::Gt if v == MOST => only_nan,
         CmpOp::Gt => range(v.next_up(), MOST, true),
         CmpOp::GtEq => range(v, MOST, true),
-    }
+    })
 }
 
-pub fn compile_in(values: &[Literal], negated: bool) -> FloatPred {
-    let list = List::of(values.iter().filter_map(literal_f64).map(float_key));
-    if !negated && list.is_empty() {
+/// The floats `values` lists, or, `negated`, all others; `None` where one is a text that names
+/// none.
+pub fn compile_in(values: &[Literal], negated: bool) -> Option<FloatPred> {
+    let keys = values.iter().map(|value| literal_f64(value).map(float_key));
+    let list = List::of(keys.collect::<Option<Vec<_>>>()?);
+    Some(if !negated && list.is_empty() {
         FloatPred::Never
     } else {
         FloatPred::In { list, negated }
-    }
+    })
 }

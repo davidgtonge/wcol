@@ -45,6 +45,10 @@ COPY (SELECT *, ResolutionWidth / 7.0 AS ratio FROM slice) TO 'codec_v2.parquet'
 COPY (SELECT UserID, DATE '2013-06-20' + CAST((WatchID // 7) % 45 AS INTEGER) AS EventDate, IsMobile
   FROM read_parquet('../../../data/hits_subset_500k.parquet') WHERE WatchID % 20 = 0
   ORDER BY EventDate, UserID) TO 'days.parquet' (FORMAT parquet);
+-- BIGINTs about 2^53, where doubles stop holding each, and at both ends, a row group of 2048 for
+-- each of the five places, so that one row group's bounds are next to another's (F471-F477).
+COPY (SELECT CASE WHEN i % 5 = 4 THEN NULL ELSE (ARRAY[-9223372036854775808, -9007199254740993, 9007199254740991, 9007199254740993, 9223372036854775806])[i // 2048 + 1] + i % 2 END::BIGINT AS b
+  FROM range(5 * 2048) t(i)) TO 'bigints.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048);
 -- Tables of their own schemas, for queries of several (the MT cases): people, and their visits in
 -- two files, some of no person and one of nobody known; both have an `id` and a `day`.
 COPY (SELECT i::BIGINT AS id, 'person ' || i AS name, ['Oslo', 'Rome', NULL, 'Lima'][i % 4 + 1] AS city,

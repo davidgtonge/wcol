@@ -1,5 +1,7 @@
+use super::egress::{Sent, SentDictionaries};
 use super::*;
 use crate::wcs::{DATA_BATCH_PREFIX, FRAME_DATA_BATCH};
+use std::collections::HashMap;
 
 #[test]
 fn large_batch_splits_on_row_boundaries_and_round_trips() {
@@ -129,39 +131,74 @@ fn a_dictionary_goes_as_frames_each_written_into_its_slot() {
     assert!(!egress.has_pending_output());
 }
 
-#[test]
-fn oversized_dictionary_entry_fails_before_a_frame_is_queued() {
-    let huge = vec![b'x'; WCS_MAX_PAYLOAD];
-    let dict = dict_bytes(&[&huge]);
-    let batch =
-        OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(1, vec![0], vec![1], dict)]).unwrap();
-    let mut egress = RowBatchWcsEgress::new();
-    let err = egress.push_batch(batch.clone()).unwrap_err();
-    assert!(err.as_str().contains("dictionary_entry_too_large"), "{err}");
-    assert!(err.as_str().contains("index=0"), "{err}");
-    // An entry no frame holds is WCOL's limit on valid data.
-    assert_eq!(err.class(), crate::error::ErrorClass::Refused);
-    assert!(!egress.has_pending_output());
+/// The text no frame holds, as an entry of a dictionary.
+fn too_long() -> Vec<u8> {
+    vec![b'x'; WCS_MAX_PAYLOAD]
 }
 
+/// A dictionary with an entry no frame holds goes as its rows' values, from where the entry
+/// comes: rows without it arrive, in frames that name no dictionary, or the one sent before.
 #[test]
-fn later_oversized_dictionary_entry_keeps_failing() {
-    let huge = vec![b'y'; WCS_MAX_PAYLOAD];
-    let dict = dict_bytes(&[b"ok", &huge]);
-    let batch =
-        OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(1, vec![0, 0], vec![1, 1], dict)])
-            .unwrap();
+fn a_dictionary_no_frames_hold_goes_as_its_rows_values() {
+    let long = too_long();
+    let ids = |ids: &[u32], entries: &[&[u8]]| {
+        let present = vec![1; ids.len()];
+        let column = OwnedColumn::dict_id(1, ids.to_vec(), present, dict_bytes(entries));
+        OwnedWcolBatch::of_columns(vec![column]).unwrap()
+    };
+    let batches = [
+        ids(&[0, 1], &[b"a", b"b"]),
+        ids(&[1, 3, 1, 0], &[b"a", b"b", &long, b"d"]),
+        ids(&[3, 0], &[b"a", b"b", &long, b"d"]),
+    ];
     let mut egress = RowBatchWcsEgress::new();
-    egress.push_batch(batch.clone()).unwrap();
-    let err = egress.drain_to_vec().unwrap_err();
-    assert!(err.as_str().contains("dictionary_entry_too_large"), "{err}");
-    assert!(err.as_str().contains("index=1"), "{err}");
-    let again = egress.poll_write(&mut [0u8; 16]).unwrap_err();
-    assert!(
-        again.as_str().contains("dictionary_entry_too_large"),
-        "{again}"
-    );
-    assert!(egress.has_pending_output());
+    for (batch, sent) in
+        batches
+            .iter()
+            .zip([Sent::Entries(2), Sent::NoMoreEntries, Sent::NoMoreEntries])
+    {
+        egress.push_batch(batch.clone()).unwrap();
+        let sent = SentDictionaries::Whole(HashMap::from([(1, sent)]));
+        assert_eq!(egress.dictionaries, sent);
+    }
+    egress.push_end().unwrap();
+    let back = decode_partition(&egress.drain_to_vec().unwrap());
+    assert_eq!(back.len(), batches.len());
+    for (batch, back) in batches.iter().zip(&back) {
+        assert_eq!(cells(batch), cells(back));
+    }
+    // Another scope's dictionary is asked for itself.
+    let mut egress = RowBatchWcsEgress::new();
+    egress.push_batch(batches[1].clone()).unwrap();
+    let mut other = batches[0].clone();
+    other.set_scope(9);
+    egress.push_batch(other).unwrap();
+    let sent = SentDictionaries::Whole(HashMap::from([(1, Sent::Entries(2))]));
+    assert_eq!(egress.dictionaries, sent);
+}
+
+/// A row that has the text no frame holds is refused, however its stream sends dictionaries: it
+/// is WCOL's limit on valid data.
+#[test]
+fn a_row_of_a_text_no_frame_holds_is_refused() {
+    let dict = dict_bytes(&[b"ok", &too_long()]);
+    let column = OwnedColumn::dict_id(1, vec![1, 0], vec![1, 1], dict);
+    let batch = OwnedWcolBatch::of_columns(vec![column]).unwrap();
+    for (mut egress, said) in [
+        (
+            RowBatchWcsEgress::new(),
+            "a row takes 65580 bytes, more than the 65523 WCOL can send in one frame",
+        ),
+        (
+            partition_egress(0),
+            "a value of column 1 takes 65557 bytes, more than the 65536 WCOL can send in one frame",
+        ),
+    ] {
+        let refused = egress.push_batch(batch.clone()).unwrap_err();
+        assert_eq!(refused.class(), crate::error::ErrorClass::Refused);
+        assert_eq!(refused.as_str(), said);
+        assert!(!matches!(egress.poll_write(&mut [0; 64]), Ok(1..)));
+    }
 }
 
 /// 100 streams each keep their dictionary. No egress holds an encoded frame: each is written

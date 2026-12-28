@@ -83,6 +83,39 @@ fn a_flag_of_another_byte_is_refused() {
     refuses("frame bound's flag", frame, 1, decode_frame);
 }
 
+/// The bytes of an aggregate of each kind: another build may read them.
+#[test]
+fn an_aggregate_s_bytes_are_these() {
+    let of = |kind, offset| AggExpr {
+        kind,
+        column: Some(0x0405),
+        offset,
+    };
+    let count_star = AggExpr {
+        kind: AggKind::CountStar,
+        column: None,
+        offset: 0,
+    };
+    let aggregates = [
+        (count_star, vec![1, 0, 0]),
+        (of(AggKind::Count, 0), vec![2, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::Sum, 3), vec![3, 1, 5, 4, 0, 0, 3]),
+        (of(AggKind::Avg, 0), vec![4, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::Min, -1), vec![5, 1, 5, 4, 0, 0, 255]),
+        (of(AggKind::Max, 0), vec![6, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::CountDistinct, 0), vec![7, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::ApproxDistinct, 0), vec![8, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::VarPop, 0), vec![9, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::VarSamp, 0), vec![10, 1, 5, 4, 0, 0, 0]),
+    ];
+    for (aggregate, wire) in aggregates {
+        let mut out = Vec::new();
+        encode_agg(&aggregate, &mut out);
+        assert_eq!(out, wire, "{aggregate:?}");
+        assert_eq!(decode_agg(&mut Cursor::new(&wire)), Ok(aggregate));
+    }
+}
+
 /// A window of `function` in hex: column 9, partitioned by column 2, ordered by column 1
 /// descending; `limit` its last bytes.
 fn window_wire(function: &str, limit: &str) -> Vec<u8> {

@@ -169,7 +169,10 @@ impl<'a> Parser<'a> {
             self.parse_over(call)
         } else if self.eat(TokKind::Dot)? {
             if self.eat(TokKind::Star)? {
-                return Ok(Expr::StarOf(id));
+                return Ok(Expr::StarOf {
+                    table: Some(id),
+                    exclude: Vec::new(),
+                });
             }
             let (mut within, mut table) = (Vec::new(), (start, id));
             let mut column = self.parse_part()?;

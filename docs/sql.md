@@ -15,7 +15,7 @@ Runs:
 - `USING (k)` in place of `ON a.k = b.k`, of one column or several. The query may then name `k` alone.
 - Tables separated by commas, `FROM a, b WHERE a.k = b.k`. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
 - `CROSS JOIN` with a query of one row, or with an equality of the two sides in `WHERE`.
-- `SELECT *`, every column of every table in the order you write them, a `USING` column once, and `SELECT t.*`, those of one of them, beside other items too.
+- `SELECT *`, every column of every table in the order you write them, a `USING` column once, and `SELECT t.*`, those of one of them, beside other items too. `* EXCLUDE (a, b)` and `t.* EXCLUDE a` leave the named columns out.
 
 In a join, a column needs no table's name if only one table has it. If two have it, name the table. In a subquery, a column that its own tables lack is the outer query's.
 
@@ -144,7 +144,7 @@ Refused:
 - `CASE x WHEN` where `x` holds a subquery.
 - A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
 - `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
-- `IS DISTINCT FROM`, `* EXCLUDE`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
+- `IS DISTINCT FROM`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
 
 ## Column types
 

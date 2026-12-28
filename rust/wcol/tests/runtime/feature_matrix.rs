@@ -88,8 +88,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
-        &["S15", "S16", "S17", "S20"],
+        "USING SAMPLE, * REPLACE and read_parquet",
+        &["S15", "S17", "S20"],
     ),
     ("LIST and STRUCT columns", &["P12", "P13"]),
     (

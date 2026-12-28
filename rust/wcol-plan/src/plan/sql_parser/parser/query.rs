@@ -1,5 +1,6 @@
 //! Queries: set operations, a SELECT and its clauses, FROM and its joins, WITH.
 
+use super::super::lower::same_name;
 use super::*;
 
 impl<'a> Parser<'a> {
@@ -497,10 +498,40 @@ impl<'a> Parser<'a> {
         Ok(names)
     }
 
+    /// `star`, and after a `*` the `EXCLUDE column` or `EXCLUDE (column, ...)` that may follow it.
+    fn parse_exclude(&mut self, star: Expr<'a>) -> PResult<Expr<'a>> {
+        let table = match star {
+            Expr::Star => None,
+            Expr::StarOf { table, .. } => table,
+            _ => return Ok(star),
+        };
+        if !self.eat_ident_word("EXCLUDE")? {
+            return Ok(star);
+        }
+        let listed = self.eat(TokKind::LParen)?;
+        let mut exclude: Vec<Ident<'a>> = Vec::new();
+        loop {
+            let at = self.cur.start;
+            let column = self.parse_ident()?;
+            if exclude.iter().any(|other| same_name(*other, column)) {
+                return Err(ParseError::unsupported("a column twice in EXCLUDE", at));
+            }
+            exclude.push(column);
+            if !listed || !self.eat(TokKind::Comma)? {
+                break;
+            }
+        }
+        if listed {
+            self.expect(TokKind::RParen)?;
+        }
+        Ok(Expr::StarOf { table, exclude })
+    }
+
     pub(super) fn parse_select_list(&mut self) -> PResult<Vec<SelectItem<'a>>> {
         let mut items = Vec::new();
         loop {
             let expr = self.parse_expr_bp(0)?;
+            let expr = self.parse_exclude(expr)?;
             let alias = if self.eat(TokKind::KwAs)? {
                 Some(self.parse_alias()?)
             } else if self.alias_follows() {
@@ -508,9 +539,9 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            if alias.is_some() && matches!(expr, Expr::Star | Expr::StarOf(_)) {
+            if alias.is_some() && matches!(expr, Expr::Star | Expr::StarOf { .. }) {
                 return Err(ParseError::unsupported(
-                    "a name, EXCLUDE or REPLACE after a *",
+                    "a name or REPLACE after a *",
                     self.cur.start,
                 ));
             }

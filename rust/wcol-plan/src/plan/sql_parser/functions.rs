@@ -89,6 +89,22 @@ impl Function {
         matches!(self, Between | Coalesce | High | NullIf | Round)
     }
 
+    /// Whether it tests a text by a pattern, and so is a condition.
+    pub(super) fn matches(self) -> bool {
+        use Function::*;
+        matches!(
+            self,
+            Contains
+                | EndsWith
+                | Glob
+                | ILike
+                | LikeEscape
+                | RegexpFullMatch
+                | RegexpMatches
+                | StartsWith
+        )
+    }
+
     /// The one `name` is of, in any case.
     pub(super) fn named(name: &str) -> Option<Self> {
         let name = name.to_ascii_lowercase();

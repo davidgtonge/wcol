@@ -125,7 +125,7 @@ fn a_step_types_what_its_file_leaves_plain() {
     };
     for (physical, printed) in columns {
         let typed = typed(physical, printed);
-        assert_eq!(print(typed.logical), printed);
+        assert_eq!(print(typed.logical, typed.physical), printed);
         assert_eq!(unread(&typed, || true), None, "{}", typed.logical);
     }
     // An average of a DECIMAL is a DOUBLE of its integers, which no Parquet type names.
@@ -179,7 +179,7 @@ fn each_type_read_prints_as_it_means() {
         (L::Uuid, Print::Uuid),
     ];
     for (logical, want) in cases {
-        assert_eq!(print(logical), want, "{logical}");
+        assert_eq!(print(logical, PhysicalType::Int64), want, "{logical}");
     }
 }
 

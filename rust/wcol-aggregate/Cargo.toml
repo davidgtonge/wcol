@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Aggregation: the group table, aggregates and sketches, the combiner, partial frames, spill and merge"
-publish = false
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true

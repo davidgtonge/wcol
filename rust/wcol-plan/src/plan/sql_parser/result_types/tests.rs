@@ -60,6 +60,21 @@ fn a_column_keeps_its_type_and_a_star_gives_them_all() {
 }
 
 #[test]
+fn a_condition_is_a_boolean() {
+    for value in [
+        "small > 1",
+        "small IS NULL",
+        "NOT flag",
+        "contains(strftime(day, '%Y'), '2')",
+        "strftime(day, '%Y') ILIKE 'x'",
+        "CAST(small AS BOOLEAN)",
+        "TRUE",
+    ] {
+        assert_eq!(of(value), Boolean, "{value}");
+    }
+}
+
+#[test]
 fn a_written_time_is_a_text() {
     assert_eq!(of("strftime(day, '%Y')"), Text);
 }

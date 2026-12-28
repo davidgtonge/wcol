@@ -36,6 +36,15 @@ pub enum Print {
     Timestamp { unit: TimeUnit, utc: bool },
     /// 16 bytes, as lower-case hex digits in groups of 8, 4, 4, 4 and 12.
     Uuid,
+    /// A truth, 1 or 0, as that number.
+    Boolean,
+}
+
+impl Print {
+    /// Whether what prints is the number or text stored, a truth its 1 or 0.
+    pub fn is_stored(self) -> bool {
+        matches!(self, Self::Plain | Self::Boolean)
+    }
 }
 
 /// A print as two bytes: a tag, then a decimal's scale or a time's digits of a second.
@@ -49,6 +58,7 @@ fn push_print(out: &mut Vec<u8>, print: Print) {
         Print::Timestamp { unit, utc: true } => [5, unit.digits()],
         Print::Uuid => [6, 0],
         Print::Time { unit, utc: true } => [7, unit.digits()],
+        Print::Boolean => [8, 0],
     });
 }
 
@@ -69,6 +79,7 @@ fn read_print(cur: &mut Cursor<'_>) -> Result<Print, Malformed> {
             utc: tag == 5,
         },
         (6, 0) => Print::Uuid,
+        (8, 0) => Print::Boolean,
         _ => return unknown("way to print a value", tag),
     })
 }
@@ -134,6 +145,7 @@ mod tests {
                 utc: true,
             },
             Print::Uuid,
+            Print::Boolean,
         ];
         let columns: Vec<_> = (0..)
             .zip(prints)

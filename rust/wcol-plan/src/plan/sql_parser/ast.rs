@@ -580,6 +580,11 @@ impl<'a> Expr<'a> {
         }
     }
 
+    /// TRUE or FALSE: its number cast, which `fold` reads.
+    pub(super) fn truth(truth: bool) -> Self {
+        Self::cast(Self::Int(truth.into()), "BOOLEAN")
+    }
+
     pub(super) fn is_null(expr: Self) -> Self {
         Self::IsNull {
             left: Box::new(expr),

@@ -25,6 +25,15 @@ members = [
 ]
 resolver = "2"
 
+# What the crates on crates.io have in common (`scripts/crates.ts`): those that do not say
+# `publish = false`. A package is the code alone, without its tests, whose files are not in it.
+[workspace.package]
+repository = "https://github.com/davidgtonge/wcol"
+homepage = "https://wcol.dev"
+# As `rust-toolchain.toml` has it: no older one is tried.
+rust-version = "1.94"
+include = ["/src/**/*.rs", "!/src/**/tests.rs", "!/src/**/tests/**", "!/src/**/*_tests.rs", "!/src/testutil.rs", "/README.md", "/LICENSE"]
+
 # Every crate takes these (`[lints] workspace = true`). CI denies warnings. Which crates may hold
 # `unsafe` is said at each crate's root, and so is `clippy::unwrap_used`: this table would ask it
 # of tests and examples too (`tests/architecture.test.ts` checks that no root forgets it).

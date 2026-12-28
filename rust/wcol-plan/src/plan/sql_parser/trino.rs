@@ -577,10 +577,10 @@ fn read_cast(expr: &mut Expr<'_>, to: &str) -> Check {
             *expr = Expr::binary(BinOp::Concat, taken(expr), Expr::Str("".into()));
             Ok(())
         }
-        ("date", _) => Ok(()),
+        ("date" | "boolean", _) => Ok(()),
         ("timestamp", Expr::Str(text)) if fraction_digits(text) <= 3 => Ok(()),
         ("timestamp", _) => Err("a cast to TIMESTAMP, there of milliseconds"),
-        _ => Err("a cast but to INTEGER, BIGINT, DOUBLE, VARCHAR, DATE or TIMESTAMP"),
+        _ => Err("a cast but to INTEGER, BIGINT, DOUBLE, BOOLEAN, VARCHAR, DATE or TIMESTAMP"),
     }
 }
 

@@ -199,19 +199,8 @@ impl PrintedTime {
         }
     }
 
-    /// `time` onto the end of `out`. The greatest its type holds, and that negated, are DuckDB's
-    /// infinities.
+    /// `time` onto the end of `out`.
     fn write(self, time: i64, out: &mut Vec<u8>) {
-        let greatest = match self {
-            Self::Date => i64::from(i32::MAX),
-            Self::Timestamp { .. } => i64::MAX,
-        };
-        if time == greatest {
-            return out.extend_from_slice(b"infinity");
-        }
-        if time == -greatest {
-            return out.extend_from_slice(b"-infinity");
-        }
         match self {
             Self::Date => write_date(&mut Ascii(out), time),
             Self::Timestamp { unit, utc } => write_timestamp(&mut Ascii(out), time, unit, utc),

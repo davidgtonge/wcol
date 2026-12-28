@@ -135,15 +135,16 @@ fn below_sign_bit(objects: &[(&str, &Plan)], column: u32) -> bool {
     })
 }
 
-/// How a column of `logical` prints, and so reads a literal compared with it, once
-/// [`check_read`] honours it.
-pub(crate) fn print(logical: Logical) -> Print {
+/// How a column of `logical`, stored as `physical`, prints, and so reads a literal compared with
+/// it, once [`check_read`] honours it.
+pub(crate) fn print(logical: Logical, physical: PhysicalType) -> Print {
     match logical {
         Logical::Decimal { scale, .. } => Print::Decimal { scale },
         Logical::Date => Print::Date,
         Logical::Time { unit, utc } => Print::Time { unit, utc },
         Logical::Timestamp { unit, utc } => Print::Timestamp { unit, utc },
         Logical::Uuid => Print::Uuid,
+        _ if physical == PhysicalType::Boolean => Print::Boolean,
         _ => Print::Plain,
     }
 }
@@ -207,7 +208,7 @@ pub(crate) fn alike(leaf: &Leaf) -> Alike {
 /// a DECIMAL of as many digits as its integer always holds.
 pub(crate) fn logical(print: Print, physical: PhysicalType) -> Logical {
     match print {
-        Print::Plain => Logical::None,
+        Print::Plain | Print::Boolean => Logical::None,
         Print::Decimal { scale } => Logical::Decimal {
             precision: if physical == PhysicalType::Int32 {
                 9

@@ -1219,8 +1219,8 @@ fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
     for sql in [
         "URL GLOB 'a?b'",
         "regexp_matches(URL, 'a', URL)",
-        "strpos(URL, 'a')",
-        "NOT length(URL)",
+        "'a'",
+        "NOT 'a'",
     ] {
         assert!(
             matches!(filter(sql), Err(PlanError::Unsupported(_))),

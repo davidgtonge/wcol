@@ -39,7 +39,7 @@ fn a_row_export_types_a_column_as_it_prints() {
         ),
         (
             (PhysicalType::Int64, Logical::None),
-            print(millis),
+            print(millis, PhysicalType::Int64),
             (PhysicalType::Int64, millis),
         ),
         (
@@ -55,7 +55,7 @@ fn a_row_export_types_a_column_as_it_prints() {
         ),
         (
             (PhysicalType::Int64, millis),
-            print(millis),
+            print(millis, PhysicalType::Int64),
             (PhysicalType::Int64, millis),
         ),
         (
@@ -65,7 +65,7 @@ fn a_row_export_types_a_column_as_it_prints() {
         ),
         (
             (PhysicalType::Int32, decimal),
-            print(decimal),
+            print(decimal, PhysicalType::Int32),
             (PhysicalType::Int32, decimal),
         ),
     ];

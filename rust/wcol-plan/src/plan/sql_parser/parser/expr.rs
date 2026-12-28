@@ -1,5 +1,6 @@
 //! Expressions: operators by precedence, literals, aggregates, windows, CASE and calls.
 
+use super::super::lower::same_name;
 use super::super::plan::{decimal_literal, interval_unit};
 use super::super::walk::size;
 use super::*;
@@ -374,7 +375,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `function`, or the window `function OVER ([PARTITION BY ...] [ORDER BY ...] [frame])`.
+    /// `function`, or the window `function OVER (...)`, or `OVER name` of the WINDOW clause.
     fn parse_over(&mut self, function: Expr<'a>) -> PResult<Expr<'a>> {
         let mut after = self.lx.clone();
         let mut goes_on = |word| after.next().is_ok_and(|next| next.is(word));
@@ -391,6 +392,37 @@ impl<'a> Parser<'a> {
             return Ok(function);
         }
         self.grow()?;
+        let over = match self.is_name() {
+            true => self.named_window()?,
+            false => self.parse_window()?,
+        };
+        Ok(Expr::Window(Box::new(Window {
+            frame: over.frame,
+            ..Window::new(function, over.partition, over.order)
+        })))
+    }
+
+    /// A copy of the window whose name the token is, whose nodes count as if written out.
+    fn named_window(&mut self) -> PResult<Over<'a>> {
+        let at = self.cur.start;
+        let name = self.parse_ident()?;
+        let named = (self.windows.iter()).find(|(own, _)| same_name(*own, name));
+        let Some((_, over)) = named.cloned() else {
+            return Err(ParseError::unsupported(
+                "a window that the query's WINDOW clause does not name",
+                at,
+            ));
+        };
+        let keys = over.order.iter().map(|item| &item.expr);
+        let nodes: usize = over.partition.iter().chain(keys).map(size).sum();
+        for _ in 0..nodes {
+            self.grow()?;
+        }
+        Ok(over)
+    }
+
+    /// `([PARTITION BY ...] [ORDER BY ...] [frame])`.
+    pub(super) fn parse_window(&mut self) -> PResult<Over<'a>> {
         self.expect(TokKind::LParen)?;
         let partition = match self.eat_ident_word("PARTITION")? {
             true => {
@@ -427,10 +459,11 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect(TokKind::RParen)?;
-        Ok(Expr::Window(Box::new(Window {
+        Ok(Over {
+            partition,
+            order,
             frame,
-            ..Window::new(function, partition, order)
-        })))
+        })
     }
 
     /// `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` or

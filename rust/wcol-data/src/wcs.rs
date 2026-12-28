@@ -22,6 +22,9 @@ pub(crate) const DATA_BATCH_PREFIX: usize = 13;
 /// The kind of a `DATA_BATCH` that holds a projection body, the only one.
 pub(crate) const BATCH_KIND_PROJECTION: u8 = 2;
 
+/// Write a frame of `payload` at the start of `out`, and return its length: `None` where no frame
+/// holds the payload, or `out` the frame.
+#[cfg(any(test, feature = "test-support"))]
 pub fn encode_frame(
     frame_type: u8,
     sequence: u32,

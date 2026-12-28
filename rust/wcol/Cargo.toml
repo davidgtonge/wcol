@@ -38,6 +38,8 @@ wcol-remote = { path = "../wcol-remote", optional = true }
 [dev-dependencies]
 # `open_plan`, by which tests read a file's footer plan.
 wcol-parquet = { path = "../wcol-parquet", default-features = false, features = ["test-support"] }
+# Dictionaries of numbers, for the typed sink (`test-support`).
+wcol-data = { path = "../wcol-data", features = ["test-support"] }
 # The scan-split example reads its combiner stats.
 wcol-aggregate = { path = "../wcol-aggregate" }
 serde = { version = "1", features = ["derive"] }

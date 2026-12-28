@@ -131,6 +131,7 @@ impl SelectionMask {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_selected(&self, row: usize) -> bool {
         row < self.rows && self.words().is_none_or(|words| is_set(words, row))
     }

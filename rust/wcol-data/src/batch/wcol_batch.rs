@@ -168,8 +168,9 @@ impl<'a> WcolColumn<'a> {
         }))
     }
 
-    /// Row `row`'s text: a string's bytes, or its byte dictionary entry's. Empty for a NULL, a
-    /// number, or an id past its dictionary's entries.
+    /// Row `row`'s text: a string's bytes, or its byte dictionary entry's. Empty for a number, a
+    /// NULL's id, or an id past its dictionary's entries. A NULL string's is whatever bytes the
+    /// column holds for it: whoever must tell it from a text reads [`Self::present`].
     pub fn text(&self, row: usize) -> &'a [u8] {
         self.inlined_text(row)
     }

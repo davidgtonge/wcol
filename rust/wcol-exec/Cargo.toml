@@ -32,6 +32,8 @@ memchr = "2"
 [dev-dependencies]
 # The tests hash keys as a scan does, and ask a combiner where they go (`test-support`).
 wcol-aggregate = { path = "../wcol-aggregate", features = ["test-support"] }
+# They make frames and dictionaries, and read a mask's rows (`test-support`).
+wcol-data = { path = "../wcol-data", features = ["test-support"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The Wasm modules' allocator (`ffi/allocator.rs`).

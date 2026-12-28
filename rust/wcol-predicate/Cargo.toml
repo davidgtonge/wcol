@@ -16,3 +16,7 @@ workspace = true
 wcol-data = { path = "../wcol-data" }
 rustc-hash = "2.0"
 memchr = "2"
+
+[dev-dependencies]
+# The oracle makes dictionaries of numbers (`test-support`).
+wcol-data = { path = "../wcol-data", features = ["test-support"] }

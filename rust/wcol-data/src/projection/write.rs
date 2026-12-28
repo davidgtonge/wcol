@@ -178,18 +178,20 @@ fn check_rows(batch: WcolBatch<'_>, rows: &Range<usize>) -> WcolResult<()> {
     Ok(())
 }
 
-/// Rows `rows` of `column`, as a column of its own. A lent utf8 column is copied before it is
-/// projected, so its offsets are packed.
+/// Why a lent utf8 column cannot be projected: its offsets are not packed.
+const LENT: &str = "a lent utf8 column is copied before it is projected";
+
+/// Rows `rows` of `column`, as a column of its own. They are rows of its batch, so it has a
+/// value and a presence for each ([`WcolBatch`]).
 fn rows_of<'a>(column: &WcolColumn<'a>, rows: Range<usize>) -> WcolResult<WcolColumn<'a>> {
-    let short = || WcolError::from("projection columns differ in length");
-    let present = column.present().get(rows.clone()).ok_or_else(short)?;
+    let present = &column.present()[rows.clone()];
     Ok(match *column {
-        WcolColumn::I64 { column, values, .. } if rows.end <= values.len() => WcolColumn::I64 {
+        WcolColumn::I64 { column, values, .. } => WcolColumn::I64 {
             column,
             values: values.slice(rows),
             present,
         },
-        WcolColumn::F64 { column, values, .. } if rows.end <= values.len() => WcolColumn::F64 {
+        WcolColumn::F64 { column, values, .. } => WcolColumn::F64 {
             column,
             values: values.slice(rows),
             present,
@@ -201,7 +203,7 @@ fn rows_of<'a>(column: &WcolColumn<'a>, rows: Range<usize>) -> WcolResult<WcolCo
             ..
         } => WcolColumn::DictId {
             column,
-            ids: ids.get(rows).ok_or_else(short)?,
+            ids: &ids[rows],
             present,
             dictionary,
         },
@@ -213,19 +215,14 @@ fn rows_of<'a>(column: &WcolColumn<'a>, rows: Range<usize>) -> WcolResult<WcolCo
             ..
         } => WcolColumn::Utf8 {
             column,
-            offsets: offsets.get(rows.start..rows.end + 1).ok_or_else(short)?,
+            offsets: &offsets[rows.start..=rows.end],
             lengths: None,
             bytes,
             present,
         },
         WcolColumn::Utf8 {
             lengths: Some(_), ..
-        } => {
-            return Err(WcolError::from(
-                "a lent utf8 column is copied before it is projected",
-            ))
-        }
-        WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => return Err(short()),
+        } => return Err(LENT.into()),
     })
 }
 
@@ -254,14 +251,17 @@ struct ColumnSize {
 
 impl ColumnSize {
     /// `column`'s size before any row: the least width its values take.
-    fn of(column: &WcolColumn<'_>) -> Self {
+    fn of(column: &WcolColumn<'_>) -> WcolResult<Self> {
         let width = match column {
             WcolColumn::I64 { .. } | WcolColumn::DictId { .. } => 1,
             WcolColumn::F64 { .. } => 8,
             // A string's offset.
-            WcolColumn::Utf8 { .. } => 4,
+            WcolColumn::Utf8 { lengths: None, .. } => 4,
+            WcolColumn::Utf8 {
+                lengths: Some(_), ..
+            } => return Err(LENT.into()),
         };
-        Self { width, null: false }
+        Ok(Self { width, null: false })
     }
 
     /// The size once rows `rows` of `column` join, and their string bytes. Strings are checked
@@ -288,24 +288,6 @@ impl ColumnSize {
 pub struct FrameSizes {
     fit: Vec<ColumnSize>,
     ahead: Vec<ColumnSize>,
-}
-
-/// The rows `column` holds for a body, or why it cannot be projected ([`rows_of`]'s rules).
-fn rows_held(column: &WcolColumn<'_>) -> WcolResult<usize> {
-    let values = match *column {
-        WcolColumn::I64 { values, .. } => values.len(),
-        WcolColumn::F64 { values, .. } => values.len(),
-        WcolColumn::DictId { ids, .. } => ids.len(),
-        WcolColumn::Utf8 {
-            lengths: Some(_), ..
-        } => {
-            return Err(WcolError::from(
-                "a lent utf8 column is copied before it is projected",
-            ))
-        }
-        WcolColumn::Utf8 { offsets, .. } => offsets.len().saturating_sub(1),
-    };
-    Ok(values.min(column.present().len()))
 }
 
 /// The length of a body of `rows` rows whose columns are `sizes`, past its `fixed` bytes and
@@ -339,14 +321,11 @@ pub fn max_rows_for_body_budget(
     let FrameSizes { fit, ahead } = room;
     fit.clear();
     for column in view.columns {
-        if rows_held(column)? < view.row_count {
-            return Err(WcolError::from("projection columns differ in length"));
-        }
         if let WcolColumn::Utf8 { .. } = column {
             // The strings' length and their first offset.
             fixed += 8;
         }
-        fit.push(ColumnSize::of(column));
+        fit.push(ColumnSize::of(column)?);
     }
     let (mut at, mut strings, mut step) = (row_start, 0, SIZING_STEP);
     let mut fits = (0, 0);

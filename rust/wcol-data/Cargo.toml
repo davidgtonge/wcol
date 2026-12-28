@@ -12,4 +12,9 @@ include.workspace = true
 [lints]
 workspace = true
 
+[features]
+# What only tests and examples call: a whole frame made at once, dictionaries of numbers, and whether
+# a mask selects a row. Never in a shipped build.
+test-support = []
+
 [dependencies]

@@ -383,9 +383,10 @@ impl<'a> Scope<'_, 'a> {
                 _ => return Err(PlanError::Invalid("MOD of other than two numbers")),
             },
             Some(Coalesce | Greatest | Least) => return self.common(args),
-            Some(TryCast | ToDateTime | NullIf | Lag | Lead | FirstValue | LastValue) => {
-                return first()
-            }
+            Some(
+                TryCast | ToDateTime | NullIf | Lag | Lead | FirstPresent | FirstValue
+                | LastPresent | LastValue,
+            ) => return first(),
             Some(
                 Contains | EndsWith | Glob | ILike | LikeEscape | RegexpFullMatch | RegexpMatches
                 | StartsWith,

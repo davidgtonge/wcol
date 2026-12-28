@@ -357,11 +357,17 @@ pub struct Window {
     pub partition: Vec<u32>,
     /// Each key a column of the rows.
     pub order: Vec<SortKey>,
-    /// A rank's: the rows it ranks past this do not go on, and no window beside it reads them.
-    pub at_most: Option<u64>,
 }
 
 impl Window {
+    /// The limit of a rank that has one: the rows it ranks past this do not go on.
+    pub fn at_most(&self) -> Option<u64> {
+        match self.function {
+            WindowFunction::Rank { at_most, .. } => at_most,
+            _ => None,
+        }
+    }
+
     /// The columns it reads: its partition's, its order's and its argument's.
     pub fn inputs(&self) -> impl Iterator<Item = u32> + '_ {
         let ordered = self.order.iter().filter_map(|key| match key.target {
@@ -369,14 +375,12 @@ impl Window {
             SortTarget::Aggregate(_) => None,
         });
         let (argument, default) = match self.function {
-            WindowFunction::Aggregate { column, .. } => (column, None),
+            WindowFunction::Aggregate { of, .. } => (of.column(), None),
             WindowFunction::Shift {
                 column, default, ..
             } => (Some(column), default),
             WindowFunction::Pick { column, .. } => (Some(column), None),
-            WindowFunction::RowNumber
-            | WindowFunction::Rank
-            | WindowFunction::DenseRank
+            WindowFunction::Rank { .. }
             | WindowFunction::PercentRank
             | WindowFunction::CumeDist
             | WindowFunction::Ntile { .. } => (None, None),
@@ -392,25 +396,18 @@ impl Window {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowFunction {
-    RowNumber,
-    Rank,
-    DenseRank,
+    /// Each row's `rank`. The rows ranked past `at_most` do not go on, and no window beside it
+    /// reads them.
+    Rank { rank: Rank, at_most: Option<u64> },
     /// `(rank - 1) / (rows - 1)` of the row's partition, 0 where it has one row.
     PercentRank,
     /// How much of the row's partition is at or before its last peer.
     CumeDist,
     /// `NTILE(buckets)`: the row's place among `buckets` runs of its partition, in order, whose
     /// sizes differ by at most one row, the larger first.
-    Ntile {
-        buckets: NonZeroU64,
-    },
-    /// `COUNT(*)`, without a column, or `COUNT`, `SUM` or `AVG` of `column`, over each row's
-    /// frame.
-    Aggregate {
-        kind: AggKind,
-        column: Option<u32>,
-        frame: Frame,
-    },
+    Ntile { buckets: NonZeroU64 },
+    /// An aggregate over each row's frame.
+    Aggregate { of: WindowAggregate, frame: Frame },
     /// `column`'s value at the row `by` places on in its partition, in the window's order:
     /// LAG's `by` is negative, LEAD's positive. Past the partition, column `default`'s at the
     /// row itself, NULL without one.
@@ -425,6 +422,54 @@ pub enum WindowFunction {
         row: Pick,
         frame: Frame,
     },
+}
+
+/// How a window numbers the rows of a partition from 1: each on its own, or peers alike, with a
+/// gap after them or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rank {
+    RowNumber,
+    Rank,
+    DenseRank,
+}
+
+/// An aggregate a window has, with the column it is of. MIN and MAX take a row's value
+/// ([`Pick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowAggregate {
+    CountStar,
+    Count(u32),
+    Sum(u32),
+    Avg(u32),
+}
+
+impl WindowAggregate {
+    /// `kind` of `column`, if a window has it.
+    pub(crate) fn new(kind: AggKind, column: Option<u32>) -> Option<Self> {
+        match (kind, column) {
+            (AggKind::CountStar, None) => Some(Self::CountStar),
+            (AggKind::Count, Some(column)) => Some(Self::Count(column)),
+            (AggKind::Sum, Some(column)) => Some(Self::Sum(column)),
+            (AggKind::Avg, Some(column)) => Some(Self::Avg(column)),
+            _ => None,
+        }
+    }
+
+    pub fn kind(self) -> AggKind {
+        match self {
+            Self::CountStar => AggKind::CountStar,
+            Self::Count(_) => AggKind::Count,
+            Self::Sum(_) => AggKind::Sum,
+            Self::Avg(_) => AggKind::Avg,
+        }
+    }
+
+    pub fn column(self) -> Option<u32> {
+        match self {
+            Self::CountStar => None,
+            Self::Count(column) | Self::Sum(column) | Self::Avg(column) => Some(column),
+        }
+    }
 }
 
 /// The row of a frame a window takes its value from: its first or last, or one with the least
@@ -470,12 +515,13 @@ impl Frame {
     };
 }
 
-/// Scan work one scan claims at run time: row groups whose fetches serve no other unit.
-/// A claimed unit is decoded by exactly that scan; the others skip it.
+/// Scan work one scan claims at run time: members of what it reads (row groups, splits or parts),
+/// each by its place in the scan's list, whose fetches serve no other unit. A claimed unit is
+/// decoded by exactly that scan; the others skip it. So scans that share units list them alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimUnit {
     pub id: u32,
-    pub row_groups: Vec<u32>,
+    pub members: Vec<u32>,
 }
 
 /// The host read source that hands out units of scan work: each read returns the next

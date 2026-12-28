@@ -12,7 +12,7 @@
 //! rows need not all be in to drop it ([`cut`]).
 
 use super::sort::{cmp_cell, cmp_rows, order_rows, ColData, GatheredRows, PlainCol, RowSortKey};
-use crate::program::types::{AggKind, Frame, KeyOrder, Pick, Window, WindowFunction};
+use crate::program::types::{Frame, KeyOrder, Pick, Rank, Window, WindowAggregate, WindowFunction};
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -25,16 +25,14 @@ use wcol_data::OwnedWcolBatch;
 /// sum ([`Sum::leaving`]), a sliding least value ([`Extremes`]) and integers as they narrow then
 /// have.
 pub fn window_row_bytes(window: &Window) -> usize {
-    let kept = window.at_most.map_or(0, |_| size_of::<usize>());
+    let kept = window.at_most().map_or(0, |_| size_of::<usize>());
     let value = match window.function {
-        WindowFunction::RowNumber
-        | WindowFunction::Rank
-        | WindowFunction::DenseRank
+        WindowFunction::Rank { .. }
         | WindowFunction::PercentRank
         | WindowFunction::CumeDist
         | WindowFunction::Ntile { .. }
         | WindowFunction::Aggregate {
-            kind: AggKind::CountStar | AggKind::Count,
+            of: WindowAggregate::CountStar | WindowAggregate::Count(_),
             ..
         } => size_of::<i64>(),
         WindowFunction::Aggregate { .. }
@@ -65,9 +63,9 @@ pub(crate) fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> WcolRe
     for window in windows {
         let mut sorted = rows.order();
         let values = window_column(&rows.columns, &mut sorted, window)?;
-        if let Some(most) = window.at_most {
+        if let Some(most) = window.at_most() {
             let Values::Int(ranks) = &values else {
-                return Err("a limit on a window that is not a rank".into());
+                return Err("a rank whose values are not integers".into());
             };
             sorted.retain(|&row| ranks[row] as u64 <= most);
             kept = Some(sorted);
@@ -166,14 +164,12 @@ impl<'a> Reads<'a> {
             None => WcolResult::Ok(None),
         };
         let (arg, default) = match window.function {
-            WindowFunction::Aggregate { column, .. } => (read(column)?, None),
+            WindowFunction::Aggregate { of, .. } => (read(of.column())?, None),
             WindowFunction::Shift {
                 column, default, ..
             } => (read(Some(column))?, read(default)?),
             WindowFunction::Pick { column, .. } => (read(Some(column))?, None),
-            WindowFunction::RowNumber
-            | WindowFunction::Rank
-            | WindowFunction::DenseRank
+            WindowFunction::Rank { .. }
             | WindowFunction::PercentRank
             | WindowFunction::CumeDist
             | WindowFunction::Ntile { .. } => (None, None),
@@ -217,9 +213,14 @@ impl<'a> Reads<'a> {
             }
             let at = sorted[k];
             match function {
-                WindowFunction::RowNumber => values.set_int(at, k - start + 1)?,
-                WindowFunction::Rank => values.set_int(at, peer_start - start + 1)?,
-                WindowFunction::DenseRank => values.set_int(at, peers)?,
+                WindowFunction::Rank { rank, .. } => values.set_int(
+                    at,
+                    match rank {
+                        Rank::RowNumber => k - start + 1,
+                        Rank::Rank => peer_start - start + 1,
+                        Rank::DenseRank => peers,
+                    },
+                )?,
                 WindowFunction::Ntile { buckets } => {
                     values.set_int(at, bucket(k - start, end - start, buckets))?
                 }
@@ -230,11 +231,7 @@ impl<'a> Reads<'a> {
                 WindowFunction::CumeDist => {
                     values.set_float(at, (peer_end - start) as f64 / (end - start) as f64, 1)?
                 }
-                WindowFunction::Aggregate {
-                    kind,
-                    frame: bounds,
-                    ..
-                } => {
+                WindowFunction::Aggregate { of, frame: bounds } => {
                     let rows = frame_rows(bounds, start..end, k, peer_end);
                     for &row in &sorted[taken.end..rows.end] {
                         frame.add(arg, row);
@@ -243,7 +240,7 @@ impl<'a> Reads<'a> {
                         frame.remove_first(arg, &sorted[from..rows.end]);
                     }
                     taken = rows;
-                    values.set_aggregate(at, kind, &frame)?;
+                    values.set_aggregate(at, of, &frame)?;
                 }
                 WindowFunction::Pick {
                     row: pick,
@@ -454,44 +451,41 @@ impl From<NoRoom> for WcolError {
 impl Values {
     /// Room for `function`'s value at `rows` rows, `arg` the column it aggregates.
     fn of(function: WindowFunction, arg: Option<&PlainCol>, rows: usize) -> WcolResult<Self> {
-        let data = arg.map(|arg| &arg.data);
-        let kind = match function {
-            WindowFunction::Shift { .. } | WindowFunction::Pick { .. } => {
-                return match data {
-                    Some(ColData::I64(_) | ColData::Wide(_)) => {
-                        Ok(Self::Wide(vec![0; rows], vec![0; rows]))
-                    }
-                    Some(ColData::F64(_)) => Ok(Self::Float(vec![0.0; rows], vec![0; rows])),
-                    _ => Err("a window takes values of a column that is not a number".into()),
-                }
-            }
-            WindowFunction::Aggregate { kind, column, .. } => {
-                if (kind == AggKind::CountStar) != column.is_none() {
-                    return Err(format!("window {kind} with the wrong column").into());
-                }
-                kind
-            }
-            WindowFunction::RowNumber
-            | WindowFunction::Rank
-            | WindowFunction::DenseRank
-            | WindowFunction::Ntile { .. } => AggKind::CountStar,
-            WindowFunction::PercentRank | WindowFunction::CumeDist => {
-                return Ok(Self::Float(vec![0.0; rows], vec![0; rows]))
-            }
-        };
-        Ok(match (kind, data) {
-            (AggKind::CountStar | AggKind::Count, _) => Self::Int(vec![0; rows]),
-            (AggKind::Sum, Some(ColData::I64(_) | ColData::Wide(_))) => {
-                Self::Wide(vec![0; rows], vec![0; rows])
-            }
-            (AggKind::Sum, Some(ColData::F64(_)))
-            | (AggKind::Avg, Some(ColData::I64(_) | ColData::Wide(_) | ColData::F64(_))) => {
+        // Whether the column is of integers, whose sum may outgrow `i64`, if it is of numbers.
+        let integers = arg.and_then(|arg| match arg.data {
+            ColData::I64(_) | ColData::Wide(_) => Some(true),
+            ColData::F64(_) => Some(false),
+            _ => None,
+        });
+        Ok(match (function, integers) {
+            (
+                WindowFunction::Rank { .. }
+                | WindowFunction::Ntile { .. }
+                | WindowFunction::Aggregate {
+                    of: WindowAggregate::CountStar | WindowAggregate::Count(_),
+                    ..
+                },
+                _,
+            ) => Self::Int(vec![0; rows]),
+            (
+                WindowFunction::Shift { .. }
+                | WindowFunction::Pick { .. }
+                | WindowFunction::Aggregate {
+                    of: WindowAggregate::Sum(_),
+                    ..
+                },
+                Some(true),
+            ) => Self::Wide(vec![0; rows], vec![0; rows]),
+            (WindowFunction::PercentRank | WindowFunction::CumeDist, _) | (_, Some(_)) => {
                 Self::Float(vec![0.0; rows], vec![0; rows])
             }
-            (AggKind::Sum | AggKind::Avg, _) => {
-                return Err(format!("window {kind} of a column that is not a number").into())
+            (WindowFunction::Aggregate { of, .. }, None) => {
+                let kind = of.kind();
+                return Err(format!("window {kind} of a column that is not a number").into());
             }
-            (kind, _) => return Err(format!("{kind} is not a window function").into()),
+            (WindowFunction::Shift { .. } | WindowFunction::Pick { .. }, None) => {
+                return Err("a window takes values of a column that is not a number".into())
+            }
         })
     }
 
@@ -511,26 +505,22 @@ impl Values {
         Ok(())
     }
 
-    /// `kind` of `frame`'s rows at `at`.
-    fn set_aggregate(&mut self, at: usize, kind: AggKind, frame: &Sum) -> Result<(), NoRoom> {
+    /// `of` over `frame`'s rows at `at`.
+    fn set_aggregate(&mut self, at: usize, of: WindowAggregate, frame: &Sum) -> Result<(), NoRoom> {
         let present = u8::from(frame.count > 0);
-        match kind {
-            AggKind::CountStar => self.set_int(at, frame.rows),
-            AggKind::Count => self.set_int(at, frame.count),
-            AggKind::Sum => match self {
+        match of {
+            WindowAggregate::CountStar => self.set_int(at, frame.rows),
+            WindowAggregate::Count(_) => self.set_int(at, frame.count),
+            WindowAggregate::Sum(_) => match self {
                 Self::Wide(values, presence) => {
                     (values[at], presence[at]) = (frame.int, present);
                     Ok(())
                 }
                 Self::Int(_) | Self::Float(..) => self.set_float(at, frame.float(), present),
             },
-            AggKind::Avg => self.set_float(at, frame.float() / frame.count.max(1) as f64, present),
-            AggKind::Min
-            | AggKind::Max
-            | AggKind::CountDistinct
-            | AggKind::ApproxDistinct
-            | AggKind::VarPop
-            | AggKind::VarSamp => Err(NoRoom),
+            WindowAggregate::Avg(_) => {
+                self.set_float(at, frame.float() / frame.count.max(1) as f64, present)
+            }
         }
     }
 

@@ -30,14 +30,14 @@ mod linux {
         // In a thread of its own, as one may lower its priority and not raise it again; those it
         // starts have its priority and its cores.
         thread::scope(|scope| {
-            let ran = scope.spawn(|| {
+            let ran = thread::Builder::new().spawn_scoped(scope, || {
                 keep_to(&later_half(&cores(&allowed()?)))?;
                 // SAFETY: it reads no memory of ours. 0 is the calling thread, not the process.
                 if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICEST) } != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(work())
-            });
+            })?;
             ran.join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })

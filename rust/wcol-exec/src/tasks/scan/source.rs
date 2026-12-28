@@ -17,9 +17,7 @@ use super::scan_memory::ScanMemory;
 
 use crate::program::types::READ_TICKETS;
 use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
-use crate::tasks::scan::program::scanner::{
-    describe, scan_config, source_offset, Dictionaries, RowGroupAt,
-};
+use crate::tasks::scan::program::scanner::{describe, scan_config, source_offset, Dictionaries};
 use crate::transport::spill::Grant;
 use wcol_data::error::WcolResult;
 use wcol_data::{WcolBatch, WcolColumn};
@@ -137,11 +135,7 @@ impl ParquetScan {
         let batch_rows = program.batch_rows as usize;
         let footer = program.footer()?;
         let config = scan_config(scan, footer.columns.len(), batch_rows);
-        if !source.claim_units.is_empty() && !of_one_object(&footer.row_groups) {
-            return Err("a scan of several objects claims units".into());
-        }
-        let row_groups = footer.row_groups.iter().map(|at| at.row_group);
-        let claims = Claims::open(&source.claim_units, row_groups)?;
+        let claims = Claims::open(&source.claim_units, footer.row_groups.len())?;
         let row_ids = footer.row_id.map(|column| RowIds {
             column,
             ids: vec![0; batch_rows],
@@ -440,11 +434,6 @@ impl ParquetScan {
     pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<()> {
         self.claims.answer(ticket, bytes)
     }
-}
-
-/// Whether `row_groups` are in one object, so that the numbers claim units name them by differ.
-fn of_one_object(row_groups: &[RowGroupAt]) -> bool {
-    (row_groups.windows(2)).all(|two| two[0].source == two[1].source)
 }
 
 mod lending;

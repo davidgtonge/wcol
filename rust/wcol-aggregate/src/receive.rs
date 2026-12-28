@@ -3,7 +3,7 @@
 
 use crate::schema::{self, Schema};
 use crate::spill::Decoded;
-use crate::state::{At, Input, PendingFrame, Receiving, Setup, TakeScratch};
+use crate::state::{Input, PendingFrame, Setup, TakeScratch};
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus};
 use crate::table::{upsert, Batch, Consumed, GroupTable, Short};
 use crate::{bypass, frame, pack, Error, ReduceStats, Reducer};
@@ -55,31 +55,36 @@ pub fn input_carried(r: &Reducer) -> u64 {
 
 /// Why receiving stopped taking the streams' rows.
 pub(crate) enum Received {
-    /// The table has no room for the next.
-    Short(Short),
+    /// The table has no room for the frame's next.
+    Short(PendingFrame, Short),
     /// Every open stream needs bytes.
     Starved,
     /// Every stream has ended.
     Ended,
 }
 
-/// Take the streams' rows: decode the pending frame's next slice, apply the decoded rows, release
-/// it once every row is applied, and take the next frame, until the table stops.
+/// Take the streams' rows: decode the `pending` frame's next slice, apply the decoded rows,
+/// release it once every row is applied, and take the next frame, until the table stops.
 pub(crate) fn receive(
     setup: &Setup,
     input: &mut Input,
-    from: &mut Receiving,
+    (mut pending, intake): (Option<PendingFrame>, &mut bypass::Intake),
     table: &mut GroupTable,
     decoded: &mut Decoded,
     scratch: &mut TakeScratch,
     stats: &mut ReduceStats,
 ) -> Result<Received, Error> {
     loop {
-        let At::Applying(f) = &mut from.at else {
-            match take_frame(setup, input, from, decoded, stats)? {
-                None => continue,
-                Some(Received::Ended) => {}
-                Some(stopped) => return Ok(stopped),
+        let Some(f) = &pending else {
+            match find_frame(setup, input, stats)? {
+                Found::Rows(found) => {
+                    decoded.begin(found.header.rows)?;
+                    pending = Some(found);
+                    continue;
+                }
+                Found::End => continue,
+                Found::Starved => return Ok(Received::Starved),
+                Found::Ended => {}
             }
             if !setup.config.schema.grouped() && table.is_empty() {
                 add_null_row(&setup.config.schema, table, scratch)?;
@@ -96,54 +101,59 @@ pub(crate) fn receive(
             let passed = input.passed_rows.ok_or(SENT_EARLY)?;
             let passed = passed.checked_add(f.header.passed_rows);
             input.passed_rows = Some(passed.ok_or(Error::PassedRowsOverflow)?);
-            from.at = At::Between;
+            pending = None;
             continue;
         };
         let payload = stream::payload(stream, f.frame);
         let batch = waiting.batch(f.header.keys(payload), f.header.sketches(payload));
         let ids = &mut scratch.ids;
-        let (applied, short) = apply_slice(batch, &mut from.intake, table, ids, stats)?;
+        let (applied, short) = apply_slice(batch, intake, table, ids, stats)?;
         waiting.applied(applied);
         if let Some(short) = short {
-            return Ok(Received::Short(short));
+            return Ok(Received::Short(*f, short));
         }
     }
 }
 
-/// Look for a frame, from the stream after the last one's, and take it, or pass it if it is an
-/// End frame: why there is none, if so.
-fn take_frame(
-    setup: &Setup,
-    input: &mut Input,
-    from: &mut Receiving,
-    decoded: &mut Decoded,
-    stats: &mut ReduceStats,
-) -> Result<Option<Received>, Error> {
-    let mut found = Received::Ended;
+/// What the streams have next.
+enum Found {
+    /// A frame of rows, checked.
+    Rows(PendingFrame),
+    /// A stream's End frame, passed.
+    End,
+    /// No frame: every open stream needs bytes.
+    Starved,
+    /// No frame: every stream has ended.
+    Ended,
+}
+
+/// Look for a frame, from the stream after the last one's.
+fn find_frame(setup: &Setup, input: &mut Input, stats: &mut ReduceStats) -> Result<Found, Error> {
+    let mut found = Found::Ended;
     let n = input.streams.len();
     for stream in (input.next..n).chain(0..input.next) {
         let s = &mut input.streams[stream];
         match stream::inspect(s) {
             StreamStatus::FrameReady(frame) => {
                 input.next = (stream + 1) % n;
-                match frame.kind {
-                    FrameKind::End => stream::consume(s, frame),
-                    FrameKind::Partial => {
-                        let opened = open_frame(setup, s, stream, frame, stats)?;
-                        decoded.begin(opened.header.rows)?;
-                        from.at = At::Applying(opened);
+                return match frame.kind {
+                    FrameKind::End => {
+                        stream::consume(s, frame);
+                        Ok(Found::End)
                     }
-                    kind => return Err(Error::UnexpectedFrame { stream, kind }),
-                }
-                return Ok(None);
+                    FrameKind::Partial => {
+                        open_frame(setup, s, stream, frame, stats).map(Found::Rows)
+                    }
+                    kind => Err(Error::UnexpectedFrame { stream, kind }),
+                };
             }
-            StreamStatus::NeedBytes => found = Received::Starved,
+            StreamStatus::NeedBytes => found = Found::Starved,
             StreamStatus::Ended => {}
             StreamStatus::Invalid(StreamError::OutOfMemory) => return Err(Error::OutOfMemory),
             StreamStatus::Invalid(error) => return Err(Error::Stream { stream, error }),
         }
     }
-    Ok(Some(found))
+    Ok(found)
 }
 
 /// Check `frame`, ready at the cursor of stream `stream`, `s`, whole.

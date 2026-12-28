@@ -26,10 +26,14 @@ pub struct Athena {
     pub answers: Mutex<BTreeMap<String, Says>>,
     /// The queries started, whose numbers name them.
     pub started: Mutex<Vec<String>>,
+    /// The operations asked of it.
+    pub asked: Mutex<Vec<String>>,
     /// Which query each token started.
     tokens: Mutex<BTreeMap<String, usize>>,
     /// Requests yet to be told to come back.
     pub busy: Mutex<u32>,
+    /// Operations yet to be told to come back, each as often as it is here.
+    pub busy_with: Mutex<Vec<&'static str>>,
     /// How long it takes to say that a query is started.
     pub slow: Mutex<Duration>,
     /// Queries started whose client is not told so.
@@ -50,6 +54,15 @@ fn took(count: &Mutex<u32>) -> bool {
     let left = *count > 0;
     *count -= u32::from(left);
     left
+}
+
+impl Athena {
+    /// Whether it is too busy for this request, which is `action`.
+    fn is_busy(&self, action: &str) -> bool {
+        let mut with = self.busy_with.lock().unwrap();
+        let this = with.iter().position(|busy| *busy == action);
+        this.map(|at| with.remove(at)).is_some() || took(&self.busy)
+    }
 }
 
 pub fn serve(athena: Arc<Athena>) -> SocketAddr {
@@ -115,7 +128,8 @@ fn connection(athena: &Athena, mut to: TcpStream) -> io::Result<()> {
             )?;
             continue;
         }
-        let (status, answer) = match took(&athena.busy) {
+        athena.asked.lock().unwrap().push(action.to_owned());
+        let (status, answer) = match athena.is_busy(action) {
             true => (
                 400,
                 json!({ "__type": "com.amazonaws.athena#TooManyRequestsException" }),
@@ -191,16 +205,18 @@ fn answer(athena: &Athena, action: &str, request: &Value) -> (u16, Value) {
         json!({ "__type": "InvalidRequestException", "Message": why })
     };
     if action == "BatchGetQueryExecution" {
-        return (
-            200,
-            json!({
-                "QueryExecutions": [],
-                "UnprocessedQueryExecutionIds": (request["QueryExecutionIds"].as_array().unwrap())
-                    .iter()
-                    .map(|id| json!({ "QueryExecutionId": id }))
-                    .collect::<Vec<_>>(),
-            }),
-        );
+        drop(started);
+        let ids = request["QueryExecutionIds"].as_array().unwrap();
+        let (mut known, mut unknown) = (Vec::new(), Vec::new());
+        for id in ids {
+            let id = json!({ "QueryExecutionId": id });
+            match answer(athena, "GetQueryExecution", &id) {
+                (200, mut said) => known.push(said["QueryExecution"].take()),
+                _ => unknown.push(id),
+            }
+        }
+        let said = json!({ "QueryExecutions": known, "UnprocessedQueryExecutionIds": unknown });
+        return (200, said);
     }
     let id = &request["QueryExecutionId"];
     let Some(id) = id
@@ -230,6 +246,9 @@ fn answer(athena: &Athena, action: &str, request: &Value) -> (u16, Value) {
                 "Status": status,
                 "Statistics": { "DataScannedInBytes": 1000 },
             } })
+        }
+        ("GetQueryRuntimeStatistics", _) => {
+            json!({ "QueryRuntimeStatistics": { "Rows": { "OutputRows": 1 } } })
         }
         ("GetQueryResults", Some(Says::Rows(columns, rows))) => {
             let header = columns

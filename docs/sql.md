@@ -143,7 +143,7 @@ Refused:
 - Casts of a float to a text, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
 - `CASE x WHEN` where `x` holds a subquery.
 - A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
-- `\b` and `\p` in a regular expression; `LIKE` of a column's pattern.
+- `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
 - `IS DISTINCT FROM`, `* EXCLUDE`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
 
 ## Column types

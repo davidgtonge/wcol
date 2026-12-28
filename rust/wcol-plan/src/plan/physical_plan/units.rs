@@ -309,7 +309,7 @@ pub(super) fn object_shares(
     let per_node = totals.iter().zip(&shares);
     let largest = per_node.map(|(&total, &share)| total.div_ceil(share as u64));
     // Under three quarters, as objects of about one size keep their nodes: scans of one object take
-    // units from each other as they run, and those of several cannot.
+    // units from each other as they run, and those of several only where all of a table's share.
     let split = u128::from(smallest_cap(weights, nodes)) * 4;
     (split >= u128::from(largest.max().unwrap_or(0)) * 3).then_some(shares)
 }

@@ -136,7 +136,7 @@ impl CsvScan {
             source: input.source,
             dialect: input.dialect,
             splits: input.splits.clone(),
-            claims: Claims::open(&program.source.claim_units, 0..input.splits.len() as u32)?,
+            claims: Claims::open(&program.source.claim_units, input.splits.len())?,
             reading: None,
             windows: VecDeque::with_capacity(WINDOWS),
             free: (0..WINDOWS)

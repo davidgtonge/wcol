@@ -25,7 +25,7 @@ use wcol_aggregate::{Config, ConfigError, Limit};
 use wcol_data::error::{WcolError, WcolResult};
 
 use super::coordinator::FinaliseSink;
-use super::tail::{split_keys, Sees, Tail};
+use super::tail::{split_keys, Tail};
 use super::values;
 use super::values::{FinalValues, GroupOrder, ValuesError};
 use super::{FinaliseInput, FinaliseProgram, Groups, MergeInput};
@@ -43,8 +43,8 @@ pub enum FinaliseError {
     Unsupported(Unsupported),
     /// A streaming finaliser of COUNT(DISTINCT) pairs, which only a merge folds.
     StreamOfPairs,
-    /// A streaming finaliser that sorts, limits or joins rows by id: it sees a frame's groups
-    /// at a time.
+    /// A streaming finaliser with a sort, a window or a limit: it sees a frame's groups at a
+    /// time.
     StreamSortsOrLimits,
     /// A streaming finaliser's producer's stream that is not whole WCS1 frames.
     Stream(StreamError),
@@ -144,10 +144,10 @@ pub fn task_bytes(
                 .and_then(|bytes| bytes.checked_add(merge_sink_bytes(&program.tail.sink, values)?))
                 .ok_or(too_large)
         }
-        FinaliseInput::Stream(_) | FinaliseInput::Rows => {
-            let held = match program.input {
-                FinaliseInput::Rows => rows_held_bytes(slots)
-                    .and_then(|bytes| bytes.checked_add(spill_floor(&split_keys(steps)))),
+        FinaliseInput::Stream(_) | FinaliseInput::Rows(_) => {
+            let held = match &program.input {
+                FinaliseInput::Rows(rows) => rows_held_bytes(slots)
+                    .and_then(|bytes| bytes.checked_add(spill_floor(&split_keys(rows, steps)))),
                 _ => Some(0),
             };
             slots
@@ -176,9 +176,11 @@ fn rows_held_bytes(slots: Slots) -> Option<usize> {
 /// What a finaliser of `program` needs past its floor for a run of the rows it may spill, or
 /// nothing if it spills none.
 pub fn run_bytes(program: &FinaliseProgram) -> usize {
-    match program.input {
-        FinaliseInput::Rows if !split_keys(&program.tail.steps).is_empty() => row_spill::RUN_BYTES,
-        FinaliseInput::Rows | FinaliseInput::Stream(_) | FinaliseInput::Merge(_) => 0,
+    match &program.input {
+        FinaliseInput::Rows(rows) if !split_keys(rows, &program.tail.steps).is_empty() => {
+            row_spill::RUN_BYTES
+        }
+        FinaliseInput::Rows(_) | FinaliseInput::Stream(_) | FinaliseInput::Merge(_) => 0,
     }
 }
 
@@ -280,14 +282,11 @@ impl FinaliseTask {
         let (steps, sink) = (&program.tail.steps, &program.tail.sink);
         let (order, steps) = match program.input {
             FinaliseInput::Merge(_) => GroupOrder::split(steps).map_err(FinaliseError::tail)?,
-            FinaliseInput::Stream(_) => GroupOrder::of_stream(steps),
-            FinaliseInput::Rows => (GroupOrder::KEYS, steps.iter().collect()),
+            FinaliseInput::Stream(_) | FinaliseInput::Rows(_) => {
+                (GroupOrder::KEYS, steps.iter().collect())
+            }
         };
-        let sees = match program.input {
-            FinaliseInput::Stream(_) => Sees::Frames,
-            FinaliseInput::Merge(_) | FinaliseInput::Rows => Sees::Whole,
-        };
-        let mut tail = Tail::open(&steps, sink, sees, slot_bytes)?;
+        let mut tail = Tail::open(&program.input, &steps, sink, slot_bytes)?;
         let input = match &program.input {
             FinaliseInput::Merge(merge) => {
                 if merge.spill_target == SpillTarget::HostShare {
@@ -299,8 +298,8 @@ impl FinaliseTask {
                 let room = values::sort_room(&schema, computed.len(), &order).ok_or(
                     FinaliseError::Unsupported(Unsupported::Config(ConfigError::TooLarge)),
                 )?;
-                let values =
-                    FinalValues::new(schema, computed, order).map_err(FinaliseError::tail)?;
+                let values = FinalValues::new(schema, computed, order.keeping(merge.groups.keep))
+                    .map_err(FinaliseError::tail)?;
                 let reduce = ReduceTask::new(config, merge.partition, parts)?;
                 Input::Merge(Box::new(Merge {
                     reduce,
@@ -314,13 +313,17 @@ impl FinaliseTask {
                     return Err(FinaliseError::StreamOfPairs.into());
                 }
                 Input::Stream(Box::new(Stream {
-                    values: FinalValues::new(schema, groups.computed.clone(), order)
-                        .map_err(FinaliseError::tail)?,
+                    values: FinalValues::new(
+                        schema,
+                        groups.computed.clone(),
+                        order.keeping(groups.keep),
+                    )
+                    .map_err(FinaliseError::tail)?,
                     stream: StreamState::new(Box::default()),
                 }))
             }
-            FinaliseInput::Rows => {
-                let keys = split_keys(&program.tail.steps);
+            FinaliseInput::Rows(rows) => {
+                let keys = split_keys(rows, &program.tail.steps);
                 Input::Rows(Box::new(Rows {
                     ports: (0..input_ports).map(|_| RowPort::Waiting).collect(),
                     room: Room::new(spill_floor(&keys)),

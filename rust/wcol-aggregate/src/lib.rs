@@ -86,7 +86,7 @@ use spill::Decoded;
 pub use spill::{SpillStats, Volume};
 pub use state::Reducer;
 use state::{
-    At, Common, FoldScratch, Folded, Group, Input, OutputScratch, Phase, RebuildWait, Receiving,
+    Common, FoldScratch, Folded, Group, Input, OutputScratch, Phase, RebuildWait, ReceiveWait,
     Resident, Scratch, Setup, SpillScratch, SpillWait, TakeScratch,
 };
 pub use stats::ReduceStats;
@@ -315,10 +315,10 @@ impl Reducer {
         };
         Ok(Self {
             common,
-            phase: Phase::Receiving(Receiving {
-                at: At::Between,
+            phase: Phase::Receiving {
                 intake: bypass::Intake::FIRST,
-            }),
+                wait: ReceiveWait::Input,
+            },
             op: Op(1),
         })
     }
@@ -384,7 +384,7 @@ impl Reducer {
                 ..
             } => Some((&mut spills.writing.bytes, 0..*len)),
             Phase::Rebuilding {
-                wait: Some(RebuildWait::Read(read)),
+                wait: RebuildWait::Read(read),
                 ..
             } => Some((&mut spills.reading.bytes, read.keep..read.keep + read.len)),
             _ => None,

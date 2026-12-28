@@ -4,15 +4,14 @@
 //! coordinator's slot, client JSON.
 //!
 //! Batches go through the steps as they are pushed: a limit counts its rows across them. A sort,
-//! a window and a late read's join, which puts its column groups' rows back together by row id,
-//! need every row at once ([`WholeStep`]). A plan has them first, so the rows are gathered
-//! once, when the last has come, and leave a slot's worth at a time ([`Tail::end`]); a rank with
-//! a limit drops those past it as they come ([`Tail::cut`]). A window needs only its partitions'
-//! rows together, so its rows may come and leave a part at a time ([`split_keys`],
-//! [`Tail::send`]). A merge's final values take its
-//! leading sort and limit ([`GroupOrder`](super::values::GroupOrder)) and push their rows in one
-//! batch; rows come a slot's batches at a time. A stream holds no more than a frame, so its tail
-//! may only project.
+//! a window and a late read's join, which puts its column groups' rows back together by row id
+//! ([`RowsInput::ReadBack`]), need every row at once ([`WholeStep`]). They come first, so the
+//! rows are gathered once, when the last has come, and leave a slot's worth at a time
+//! ([`Tail::end`]); a rank with a limit drops those past it as they come ([`Tail::cut`]). A
+//! window needs only its partitions' rows together, so its rows may come and leave a part at a
+//! time ([`split_keys`], [`Tail::send`]). A merge's final values take its leading sort and limit
+//! ([`GroupOrder`](super::values::GroupOrder)) and push their rows in one batch; rows come a
+//! slot's batches at a time. A stream holds no more than a frame, so its tail may only project.
 
 use std::collections::HashSet;
 
@@ -21,6 +20,7 @@ use crate::kernels::sort::{GatheredRows, RowSortKey, BY_ID_ROW_BYTES, SORT_ROW_B
 use crate::kernels::window::{add_windows, cut, shared_partition, window_row_bytes};
 use crate::program::types::Window;
 use crate::tasks::finalise::coordinator::{export_sink_columns, CoordinatorStep, FinaliseSink};
+use crate::tasks::finalise::{FinaliseInput, RowsInput};
 use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 
@@ -31,7 +31,7 @@ pub(crate) struct Tail {
     /// The steps over every row at once, before `steps`.
     whole: Vec<WholeStep>,
     steps: Vec<Step>,
-    /// The columns the plan says are integer sums ([`CoordinatorStep::IntegerSums`]).
+    /// The columns the plan says are integer sums ([`RowsInput::Sent`]).
     sums: Vec<u32>,
     pub(crate) sink: RowSink,
     rows: Rows,
@@ -60,7 +60,7 @@ enum WholeStep {
     Sort(Vec<RowSortKey>),
     /// Each row with a column for each window.
     Window(Vec<Window>),
-    /// The rows `ids` names, in that order: the first step.
+    /// The rows `ids` names, in that order: the first step, of rows read back.
     RowsById {
         row_id: u32,
         ids: Vec<i64>,
@@ -90,20 +90,17 @@ fn whole_row_bytes(steps: &[WholeStep]) -> usize {
     steps.iter().map(order).max().unwrap_or(0) + steps.iter().map(values).sum::<usize>()
 }
 
-/// The columns that may part the rows a tail of `steps` holds: those alike on them are all its
-/// whole steps need together. None where one orders every row, puts each in its place, or
-/// there is none.
-pub(crate) fn split_keys(steps: &[CoordinatorStep]) -> Vec<u32> {
-    let mut whole = steps.iter().filter(|step| {
-        matches!(
-            step,
-            CoordinatorStep::Sort(_)
-                | CoordinatorStep::Window(_)
-                | CoordinatorStep::RowsById { .. }
-        )
-    });
-    match (whole.next(), whole.next()) {
-        (Some(CoordinatorStep::Window(windows)), None) => shared_partition(windows),
+/// The columns that may part what a tail of `steps` holds of `rows`: those alike on them are all
+/// its whole steps need together. None where one orders every row, a late read puts each in its
+/// place, or there is none.
+pub(crate) fn split_keys(rows: &RowsInput, steps: &[CoordinatorStep]) -> Vec<u32> {
+    let mut whole = steps
+        .iter()
+        .filter(|step| matches!(step, CoordinatorStep::Sort(_) | CoordinatorStep::Window(_)));
+    match (rows, whole.next(), whole.next()) {
+        (RowsInput::Sent { .. }, Some(CoordinatorStep::Window(windows)), None) => {
+            shared_partition(windows)
+        }
         _ => Vec::new(),
     }
 }
@@ -113,23 +110,14 @@ pub(crate) fn split_keys(steps: &[CoordinatorStep]) -> Vec<u32> {
 /// its cuts together handle a third more rows than its last one does.
 const CUT_AFTER: usize = 3;
 
-/// How much of its input a tail may see at once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Sees {
-    /// All of it, should a step hold it.
-    Whole,
-    /// A frame's rows: it refuses a sort or a join, which would hold its whole input, and a
-    /// limit, which a shard export never takes.
-    Frames,
-}
-
 impl Tail {
-    /// The tail of `steps` into `sink`, its row frames each at most a `slot_bytes` slot, which
-    /// `sees` so much of its input.
+    /// The tail of `steps` over the rows of `input` into `sink`, its row frames each at most a
+    /// `slot_bytes` slot. Of a stream it sees a frame's rows at a time: it refuses a sort or a
+    /// window, which would hold its whole input, and a limit, which a shard export never takes.
     pub(crate) fn open(
+        input: &FinaliseInput,
         steps: &[&CoordinatorStep],
         sink: &FinaliseSink,
-        sees: Sees,
         slot_bytes: usize,
     ) -> Result<Self, FinaliseError> {
         let mut tail = Self {
@@ -142,6 +130,31 @@ impl Tail {
             counted: HashSet::new(),
             batch_bytes: slot_bytes,
         };
+        match input {
+            FinaliseInput::Rows(RowsInput::Sent { sums }) => tail.sums.clone_from(sums),
+            FinaliseInput::Rows(RowsInput::ReadBack {
+                row_id,
+                ids,
+                beside,
+            }) => {
+                tail.whole.push(WholeStep::RowsById {
+                    row_id: *row_id,
+                    ids: ids.clone(),
+                });
+                // The column group its plan came with is held, and counted, as the rows read
+                // back are.
+                if !beside.is_empty() {
+                    let mut frames = RowBatchWcsIngress::new();
+                    let fed = frames.feed(beside).and_then(|()| frames.finish_feed());
+                    fed.map_err(FinaliseError::tail)?;
+                    for batch in frames.take_batches() {
+                        tail.push(batch)?;
+                    }
+                }
+            }
+            FinaliseInput::Merge(_) | FinaliseInput::Stream(_) => {}
+        }
+        let streams = matches!(input, FinaliseInput::Stream(_));
         for step in steps {
             match step {
                 CoordinatorStep::Project(columns) => tail.steps.push(Step::Project(
@@ -150,19 +163,16 @@ impl Tail {
                 CoordinatorStep::Sort(_)
                 | CoordinatorStep::Window(_)
                 | CoordinatorStep::Limit { .. }
-                | CoordinatorStep::RowsById { .. }
-                    if sees == Sees::Frames =>
+                    if streams =>
                 {
                     return Err(FinaliseError::StreamSortsOrLimits);
                 }
                 // A projection keeps its columns' ids and the rows' order, so it may run after
                 // them, as a merge's does; a limit may not.
-                CoordinatorStep::Sort(_)
-                | CoordinatorStep::Window(_)
-                | CoordinatorStep::RowsById { .. }
+                CoordinatorStep::Sort(_) | CoordinatorStep::Window(_)
                     if tail.steps.iter().any(|s| matches!(s, Step::Limit { .. })) =>
                 {
-                    return Err(FinaliseError::tail("a sort, window or join after a limit"));
+                    return Err(FinaliseError::tail("a sort or window after a limit"));
                 }
                 CoordinatorStep::Sort(keys) => {
                     let keys = keys.iter().map(RowSortKey::of).collect::<Result<_, _>>();
@@ -172,39 +182,10 @@ impl Tail {
                 CoordinatorStep::Window(windows) => {
                     tail.whole.push(WholeStep::Window(windows.clone()));
                 }
-                CoordinatorStep::RowsById { .. } if !tail.whole.is_empty() => {
-                    return Err(FinaliseError::tail("a join after a sort or window"));
-                }
-                CoordinatorStep::RowsById {
-                    row_id,
-                    ids,
-                    beside,
-                } => {
-                    tail.whole.push(WholeStep::RowsById {
-                        row_id: *row_id,
-                        ids: ids.clone(),
-                    });
-                    // The column group its plan came with is held, and counted, as the rows
-                    // read back are.
-                    if !beside.is_empty() {
-                        let mut frames = RowBatchWcsIngress::new();
-                        let fed = frames.feed(beside).and_then(|()| frames.finish_feed());
-                        fed.map_err(FinaliseError::tail)?;
-                        for batch in frames.take_batches() {
-                            tail.push(batch)?;
-                        }
-                    }
-                }
                 CoordinatorStep::Limit { skip, fetch } => tail.steps.push(Step::Limit {
                     skip: *skip,
                     fetch: *fetch,
                 }),
-                CoordinatorStep::IntegerSums(columns) => tail.sums.extend(columns),
-                CoordinatorStep::Keep(_) => {
-                    return Err(FinaliseError::tail(
-                        "only final values keep groups, before any other step",
-                    ));
-                }
             }
         }
         Ok(tail)
@@ -270,7 +251,7 @@ impl Tail {
         else {
             return Ok(());
         };
-        let Some(window) = windows.iter().find(|window| window.at_most.is_some()) else {
+        let Some(window) = windows.iter().find(|window| window.at_most().is_some()) else {
             return Ok(());
         };
         // The last cut's rows are the first batch.

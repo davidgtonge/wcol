@@ -8,10 +8,10 @@ use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
 use crate::stream_pool::{StreamPoolSession, STEP_PROGRESS, STEP_SPILL_EXEC};
-use crate::tasks::finalise::tail::{Sees, Tail};
+use crate::tasks::finalise::tail::Tail;
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{
-    encode_finalise_program, FinaliseInput, FinaliseProgram, Groups, MergeInput,
+    encode_finalise_program, FinaliseInput, FinaliseProgram, Groups, MergeInput, RowsInput,
 };
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{frames, schema};
@@ -29,8 +29,8 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::types::{
-    AggExpr, AggKind, Apply, GroupValue, KeyOrder, Operand, SortKey, SortTarget, ValueOp, Window,
-    WindowFunction,
+    AggExpr, AggKind, Apply, GroupValue, KeyOrder, Operand, Rank, SortKey, SortTarget, ValueOp,
+    Window, WindowAggregate, WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{
     CoordinatorStep, ExportColumn, ExportFormat, FinaliseSink, TailProgram,
@@ -48,9 +48,18 @@ const R2: RunParts = RunParts::Equal(RUN_PART_BYTES);
 /// The planner's group target, a reducer's and a merging finaliser's.
 const TARGET: u64 = 16 << 20;
 
-/// The tail of `steps` over a whole input, into row frames.
+/// The tail of `steps` over rows, into row frames.
 fn open_tail(steps: &[&CoordinatorStep]) -> Result<Tail, super::FinaliseError> {
-    Tail::open(steps, &FinaliseSink::Rows, Sees::Whole, SLOT_BYTES as usize)
+    open_rows_tail(steps, SLOT_BYTES as usize)
+}
+
+/// [`open_tail`], its frames each at most `slot_bytes`.
+fn open_rows_tail(
+    steps: &[&CoordinatorStep],
+    slot_bytes: usize,
+) -> Result<Tail, super::FinaliseError> {
+    let rows = FinaliseInput::Rows(RowsInput::PLAIN);
+    Tail::open(&rows, steps, &FinaliseSink::Rows, slot_bytes)
 }
 
 /// Write what `tail`'s sink holds to `out`.
@@ -83,6 +92,7 @@ fn groups(query: Query) -> Groups {
         group_by: query.group_by.to_vec(),
         aggregates: (query.aggregates)(),
         computed: Vec::new(),
+        keep: None,
     }
 }
 
@@ -426,12 +436,14 @@ fn assert_steps_as_over_every_group(
     sums: &[u32],
 ) {
     let every = v2_rows_of(&in_key_order(query), inputs, no_spill).unwrap();
-    let over_rows = [
-        vec![CoordinatorStep::IntegerSums(sums.to_vec())],
-        steps.clone(),
-    ]
-    .concat();
-    let expected = cells(&row_tail(over_rows, &[every]));
+    let rows = RowsInput::Sent {
+        sums: sums.to_vec(),
+    };
+    let expected = cells(&row_output(
+        rows,
+        TailProgram::rows(steps.clone()),
+        &[every],
+    ));
     let p = FinaliseProgram {
         tail: TailProgram::rows(steps.clone()),
         ..program(query)
@@ -646,7 +658,7 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
     assert!(frames.len() > 2, "several frames");
     let mut values = FinalValues::new(schema.clone(), Vec::new(), GroupOrder::KEYS).unwrap();
     let mut room = Room::new(0);
-    let mut tail = Tail::open(&[], &FinaliseSink::Rows, Sees::Whole, 4096).unwrap();
+    let mut tail = open_rows_tail(&[], 4096).unwrap();
     let mut out = Vec::new();
     for frame in &frames {
         assert!(Merge::offer(&mut values, &mut room, &mut tail, frame.groups()).unwrap());
@@ -1058,10 +1070,8 @@ fn a_stream_keeps_the_groups_a_merge_does() {
                 left: Operand::Aggregate(0),
                 right: Operand::Int(least),
             })];
-            p.tail = TailProgram::rows(vec![
-                CoordinatorStep::Keep(2),
-                CoordinatorStep::Project(vec![0, 1]),
-            ]);
+            groups.keep = Some(0);
+            p.tail = TailProgram::rows(vec![CoordinatorStep::Project(vec![0, 1])]);
             let rows = v2_rows_of(&p, &input, no_spill).unwrap();
             assert_eq!(sorted_rows(&rows), expected, "{:?}, {least}", p.input);
         }
@@ -1134,20 +1144,32 @@ fn row_batches(user: fn(usize, usize) -> i64) -> Vec<u8> {
 fn rows_program(producers: usize, tail: TailProgram) -> FinaliseProgram {
     FinaliseProgram {
         producer_count: producers as u32,
-        input: FinaliseInput::Rows,
+        input: FinaliseInput::Rows(RowsInput::PLAIN),
         tail,
     }
 }
 
 /// The row finaliser's output over `inputs`, then `steps`.
 fn row_tail(steps: Vec<CoordinatorStep>, inputs: &[Vec<u8>]) -> Vec<u8> {
-    row_output(TailProgram::rows(steps), inputs)
+    row_output(RowsInput::PLAIN, TailProgram::rows(steps), inputs)
 }
 
-/// The row finaliser's output over `inputs`, then `tail`.
-fn row_output(tail: TailProgram, inputs: &[Vec<u8>]) -> Vec<u8> {
-    let program = encode_finalise_program(&rows_program(inputs.len(), tail));
-    run_pool(&program, inputs, no_spill).unwrap().0
+/// The row finaliser's output over `inputs`, whose rows are `rows`, then `tail`.
+fn row_output(rows: RowsInput, tail: TailProgram, inputs: &[Vec<u8>]) -> Vec<u8> {
+    try_row_output(rows, tail, inputs).unwrap()
+}
+
+/// [`row_output`], or its error.
+fn try_row_output(
+    rows: RowsInput,
+    tail: TailProgram,
+    inputs: &[Vec<u8>],
+) -> Result<Vec<u8>, WcolError> {
+    let program = FinaliseProgram {
+        input: FinaliseInput::Rows(rows),
+        ..rows_program(inputs.len(), tail)
+    };
+    run_pool(&encode_finalise_program(&program), inputs, no_spill).map(|(rows, _)| rows)
 }
 
 /// `users` in order, after `skip` and `fetch`, each as the row (REGION, USER) with its REGION
@@ -1278,7 +1300,7 @@ fn row_parquet_bytes_equal_their_golden() {
         steps: vec![CoordinatorStep::Project(vec![REGION, USER])],
         sink: parquet,
     };
-    let bytes = row_output(tail, &input);
+    let bytes = row_output(RowsInput::PLAIN, tail, &input);
     assert_eq!(&bytes[..4], b"PAR1");
     assert_golden("finalise_row_parquet", &bytes);
 }
@@ -1448,10 +1470,12 @@ fn a_limited_rank_asks_room_for_the_rows_it_keeps() {
     let run = |at_most| {
         let window = Window {
             column: 9,
-            function: WindowFunction::RowNumber,
+            function: WindowFunction::Rank {
+                rank: Rank::RowNumber,
+                at_most,
+            },
             partition: vec![REGION],
             order: vec![sort(USER, true)],
-            at_most,
         };
         let steps = vec![CoordinatorStep::Window(vec![window])];
         let program =
@@ -1536,7 +1560,6 @@ fn window_over(column: u32, function: WindowFunction, partition: &[u32]) -> Wind
         function,
         partition: partition.to_vec(),
         order: vec![sort(PRICE, true)],
-        at_most: None,
     }
 }
 
@@ -1546,25 +1569,20 @@ fn window_over(column: u32, function: WindowFunction, partition: &[u32]) -> Wind
 /// of any.
 #[test]
 fn a_window_refused_room_spills_its_rows_by_partition() {
-    let rank = window_over(20, WindowFunction::RowNumber, &[USER]);
-    let first = Window {
-        at_most: Some(2),
-        ..rank.clone()
-    };
+    let rank = |rank, at_most| WindowFunction::Rank { rank, at_most };
     let sum = WindowFunction::Aggregate {
-        kind: AggKind::Sum,
-        column: Some(USER),
+        of: WindowAggregate::Sum(USER),
         frame: crate::program::types::Frame::Peers,
     };
     let cases = [
-        vec![rank.clone()],
-        vec![first],
+        vec![window_over(20, rank(Rank::RowNumber, None), &[USER])],
+        vec![window_over(20, rank(Rank::RowNumber, Some(2)), &[USER])],
         // They share USER alone.
         vec![
             window_over(20, sum, &[URL, USER]),
-            window_over(21, WindowFunction::Rank, &[USER]),
+            window_over(21, rank(Rank::Rank, None), &[USER]),
         ],
-        vec![window_over(20, WindowFunction::DenseRank, &[URL])],
+        vec![window_over(20, rank(Rank::DenseRank, None), &[URL])],
     ];
     let input = (60_000, 7000);
     for windows in cases {
@@ -1582,7 +1600,7 @@ fn a_window_refused_room_spills_its_rows_by_partition() {
         // A part of its rows is more than this has room for, so most are written twice, unless
         // a rank's limit cuts them first.
         let twice = spill(192 << 10, RunParts::Any);
-        let cut = windows[0].at_most.is_some();
+        let cut = windows[0].at_most().is_some();
         assert!(cut || 2 * twice > 3 * once, "{twice} and {once} bytes");
     }
 }
@@ -1591,7 +1609,11 @@ fn a_window_refused_room_spills_its_rows_by_partition() {
 /// one whose windows share no partition does.
 #[test]
 fn a_window_whose_partition_does_not_fit_is_refused() {
-    let ranked = |partition: &[u32]| [window_over(20, WindowFunction::RowNumber, partition)];
+    let rank = WindowFunction::Rank {
+        rank: Rank::RowNumber,
+        at_most: None,
+    };
+    let ranked = |partition: &[u32]| [window_over(20, rank, partition)];
     let refused = |windows: &[Window], users, room| {
         let (ran, host) = windowed(windows, (60_000, users), RunParts::Any, room);
         let error = ran.unwrap_err();
@@ -1617,13 +1639,7 @@ fn sorted_rows_leave_a_slot_at_a_time() {
     };
     let sends = |fetch| {
         let steps = steps(fetch);
-        let mut tail = Tail::open(
-            &steps.iter().collect::<Vec<_>>(),
-            &FinaliseSink::Rows,
-            Sees::Whole,
-            4096,
-        )
-        .unwrap();
+        let mut tail = open_rows_tail(&steps.iter().collect::<Vec<_>>(), 4096).unwrap();
         let mut ingress = RowBatchWcsIngress::new();
         ingress.feed(&input).unwrap();
         for batch in ingress.take_batches() {
@@ -1642,7 +1658,7 @@ fn sorted_rows_leave_a_slot_at_a_time() {
     assert_eq!(ten, 1);
 }
 
-/// A limit's rows go on in batches, which a sort, window or join after it would have to gather
+/// A limit's rows go on in batches, which a sort or window after it would have to gather
 /// again: no plan has one.
 #[test]
 fn a_sort_after_a_limit_is_refused() {
@@ -1682,25 +1698,21 @@ fn a_late_reads_column_groups_join_in_the_picks_order() {
             group_batch(USER, &[3, 2, 1], |id| -id),
         ]),
     ];
-    let join = |ids: Vec<i64>| CoordinatorStep::RowsById {
+    let join = |ids: Vec<i64>| RowsInput::ReadBack {
         row_id: ROW_ID,
         ids,
         beside: Vec::new(),
     };
     let picked = vec![4, 1, 6, 2, 5, 3];
-    let steps = vec![
-        join(picked.clone()),
-        CoordinatorStep::Project(vec![REGION, USER]),
-    ];
+    let project = TailProgram::rows(vec![CoordinatorStep::Project(vec![REGION, USER])]);
     let want: Vec<_> = picked
         .iter()
         .map(|&id| vec![Some(id * 10), Some(-id)])
         .collect();
-    assert_eq!(rows_in_order(&row_tail(steps, &inputs)), want);
+    let rows = row_output(join(picked), project, &inputs);
+    assert_eq!(rows_in_order(&rows), want);
     // A picked row a group did not read back fails the task.
-    let unread = TailProgram::rows(vec![join(vec![4, 9])]);
-    let program = encode_finalise_program(&rows_program(inputs.len(), unread));
-    let error = run_pool(&program, &inputs, no_spill).unwrap_err();
+    let error = try_row_output(join(vec![4, 9]), TailProgram::default(), &inputs).unwrap_err();
     assert!(
         error.as_str().contains("row 9 was not read back"),
         "{error}"
@@ -1713,30 +1725,30 @@ fn a_late_reads_column_groups_join_in_the_picks_order() {
 fn a_late_reads_join_takes_the_column_group_its_plan_holds() {
     let inputs = vec![row_stream([group_batch(REGION, &[1, 2, 3], |id| id * 10)])];
     let picked = vec![3, 1, 2];
-    let steps = vec![
-        CoordinatorStep::RowsById {
-            row_id: ROW_ID,
-            ids: picked.clone(),
-            beside: row_stream([group_batch(USER, &[2, 3, 1], |id| -id)]),
-        },
-        CoordinatorStep::Project(vec![REGION, USER]),
-    ];
+    let join = RowsInput::ReadBack {
+        row_id: ROW_ID,
+        ids: picked.clone(),
+        beside: row_stream([group_batch(USER, &[2, 3, 1], |id| -id)]),
+    };
+    let project = TailProgram::rows(vec![CoordinatorStep::Project(vec![REGION, USER])]);
     let want: Vec<_> = picked
         .iter()
         .map(|&id| vec![Some(id * 10), Some(-id)])
         .collect();
-    assert_eq!(rows_in_order(&row_tail(steps, &inputs)), want);
+    let rows = row_output(join, project, &inputs);
+    assert_eq!(rows_in_order(&rows), want);
 }
 
 #[test]
 fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
     // A late read that picked no rows: its join names none.
-    let join = || CoordinatorStep::RowsById {
+    let join = || RowsInput::ReadBack {
         row_id: ROW_ID,
         ids: Vec::new(),
         beside: Vec::new(),
     };
-    assert_eq!(row_tail(vec![join()], &[]), row_stream([]));
+    let empty = row_output(join(), TailProgram::default(), &[]);
+    assert_eq!(empty, row_stream([]));
     let parquet = FinaliseSink::Parquet {
         format: ExportFormat::plain(128),
         columns: vec![ExportColumn {
@@ -1749,10 +1761,10 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
         }],
     };
     let tail = TailProgram {
-        steps: vec![join(), CoordinatorStep::Project(vec![USER])],
+        steps: vec![CoordinatorStep::Project(vec![USER])],
         sink: parquet,
     };
-    let bytes = row_output(tail, &[]);
+    let bytes = row_output(join(), tail, &[]);
     assert_eq!(&bytes[..4], b"PAR1");
     assert_eq!(&bytes[bytes.len() - 4..], b"PAR1");
 }

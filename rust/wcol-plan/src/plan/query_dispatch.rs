@@ -20,8 +20,8 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::refusal::UNSUPPORTED;
 use crate::plan::result::{
-    export_tail, finalize_steps, result_columns, row_frames, row_sink, row_steps,
-    window_root_steps, window_task_steps,
+    export_tail, finalize_steps, result_columns, row_frames, row_sink, row_steps, window_root_rows,
+    window_task_steps,
 };
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::from_trino;
@@ -39,6 +39,7 @@ use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
+use wcol_exec::tasks::finalise::RowsInput;
 use wcol_exec::tasks::reduce::aggregate_error;
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_parquet::footer_plan::Leaf;
@@ -181,16 +182,28 @@ pub(crate) fn computed_catalog_column(
 
 /// The graph of a query already planned, over `table`, the one it names; its physical plan; and its
 /// result columns: each output name and the row-frame column of the graph's root that holds it.
-/// A LIMIT's ties are broken by the result columns ([`break_ties_at_limit`]), and keys the
-/// other keys decide are computed after aggregation ([`derive_keys`]). A late read
-/// (`late_rows`) picks its rows by the query's own keys, then by row id: tied rows go by file
-/// position there, as the pick reads no printed column.
 pub(crate) fn plan_logical_job(
-    (mut logical, output): PlannedQuery,
+    planned: PlannedQuery,
     table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+    let (plan, columns) = place_logical_job(planned, table, config)?;
+    let exec = plan_graph(&plan, table, batch_rows, config, &columns)?;
+    Ok((exec, plan, columns))
+}
+
+/// [`plan_logical_job`] up to its graph, which takes longest to build: its physical plan and its
+/// result columns.
+/// A LIMIT's ties are broken by the result columns ([`break_ties_at_limit`]), and keys the
+/// other keys decide are computed after aggregation ([`derive_keys`]). A late read
+/// (`late_rows`) picks its rows by the query's own keys, then by row id: tied rows go by file
+/// position there, as the pick reads no printed column.
+pub(crate) fn place_logical_job(
+    (mut logical, output): PlannedQuery,
+    table: &Table<'_>,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<(WcolPhysicalPlan, Vec<ResultColumn>)> {
     // The footer counts the rows of a client's one group, and does nothing else without a column.
     // Any other plan has a scan, whose scanner reads one.
     let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
@@ -204,8 +217,7 @@ pub(crate) fn plan_logical_job(
     let (logical, output) = derive_keys(logical, output, &table.metadata);
     let plan = lower(&logical, table, config.max_nodes, config)?;
     let columns = result_columns(&plan, &output)?;
-    let exec = plan_graph(&plan, table, batch_rows, config, &columns)?;
-    Ok((exec, plan, columns))
+    Ok((plan, columns))
 }
 
 /// `logical` placed on slots `0..nodes` over `table`.
@@ -406,7 +418,7 @@ pub(crate) fn shape_graph(
                 steps: fetched(*sink, steps),
                 sink: row_sink(*sink, catalog(&programs), windows, columns)?,
             };
-            let root = row_root_program(programs.len() as u32, tail);
+            let root = row_root_program(programs.len() as u32, RowsInput::PLAIN, tail);
             build_row_graph(programs, root, config)
         }
         // Each window task computes the windows of the partitions it holds, then a root orders,
@@ -423,13 +435,14 @@ pub(crate) fn shape_graph(
             let window = window_task_steps(windows, sort, *limit, project.as_deref());
             let project = root_project(*sink, project, columns);
             let project = project.as_deref();
-            let steps = window_root_steps(windows, catalog(&programs), sort, *limit, project)?;
+            let rows = window_root_rows(windows, catalog(&programs))?;
+            let steps = row_steps(&[], sort, *limit, project);
             let root = TailProgram {
                 steps: fetched(*sink, steps),
                 sink: row_sink(*sink, catalog(&programs), windows, columns)?,
             };
             let tasks = (partitioning.partitions, *writers);
-            build_hash_window_graph(programs, config, window, root, tasks)
+            build_hash_window_graph(programs, config, window, (rows, root), tasks)
         }
         Shape::Gather(merge) => {
             let tail = merge_tail(merge, columns, catalog(&programs))?;

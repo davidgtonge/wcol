@@ -12,7 +12,7 @@ use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, FinaliseSink, TailProgram};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::finalise::{
-    encode_finalise_program, FinaliseInput, FinaliseProgram, Groups, MergeInput,
+    encode_finalise_program, FinaliseInput, FinaliseProgram, Groups, MergeInput, RowsInput,
 };
 use wcol_exec::tasks::join::{encode_join_program, JoinProgram};
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
@@ -152,8 +152,8 @@ pub struct TaskWork {
     pub own_units: Vec<u32>,
 }
 
-/// The scans that may take each other's units: those reading one object, `source` among the
-/// job's, of one `set` of scans planned together, which number their units alike. A table's
+/// The scans that may take each other's units, of one `set` of scans planned together, which number
+/// their units alike: `source` is the first object among the job's that they read. A table's
 /// scans are set 0; each side of a join and each column group of a late read is a set of its
 /// own, as two of them may read one object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -316,7 +316,8 @@ pub fn write_rows_at_producers(exec: &mut ExecutionPlan) {
     let root = graph.root_task_id;
     let idle = graph.tasks.iter().any(|task| match &task.program {
         TaskProgram::Finaliser(program) if task.id == root => {
-            program.input == FinaliseInput::Rows && program.tail == TailProgram::default()
+            matches!(program.input, FinaliseInput::Rows(RowsInput::Sent { .. }))
+                && program.tail == TailProgram::default()
         }
         _ => false,
     });

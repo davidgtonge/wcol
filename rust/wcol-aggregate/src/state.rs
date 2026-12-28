@@ -146,23 +146,6 @@ pub(crate) enum Source {
     },
 }
 
-/// Where taking the streams' rows is.
-pub(crate) struct Receiving {
-    pub(crate) at: At,
-    /// How the table's filling takes rows: by key, or appended once fillings combine almost
-    /// nothing ([`bypass`]).
-    pub(crate) intake: bypass::Intake,
-}
-
-pub(crate) enum At {
-    /// No frame is pending: every open stream needs bytes, once a step has looked.
-    Between,
-    /// Applying the frame's rows, which no step returns in the middle of.
-    Applying(PendingFrame),
-    /// The table grows for the frame's next row.
-    Growing(PendingFrame, Growth),
-}
-
 /// The frame whose rows [`Common::decoded`] takes.
 #[derive(Clone, Copy)]
 pub(crate) struct PendingFrame {
@@ -173,18 +156,23 @@ pub(crate) struct PendingFrame {
 }
 
 /// What the reducer is doing, with all that only that phase knows, and what it waits for the host
-/// to do: the operation [`Reducer::op`], or input. [`machine`] has the moves between them.
+/// to do: the operation [`Reducer::op`], or input. [`machine`] has the moves between them, and
+/// what a step does before it waits again ([`machine::Next`]), which no phase is.
 ///
 /// [`machine`]: crate::machine
 pub(crate) enum Phase {
     /// Taking the streams' rows into the table.
-    Receiving(Receiving),
-    /// Taking a partition's rows, spilled before, into the table. It waits whenever a step
-    /// returns.
+    Receiving {
+        /// How the table's filling takes rows: by key, or appended once fillings combine almost
+        /// nothing ([`bypass`]).
+        intake: bypass::Intake,
+        wait: ReceiveWait,
+    },
+    /// Taking a partition's rows, spilled before, into the table.
     Rebuilding {
         of: spill::Rebuild,
         parts: spill::Parts,
-        wait: Option<RebuildWait>,
+        wait: RebuildWait,
     },
     /// Writing the resident groups to a run, then going on as `then`.
     Spilling {
@@ -218,6 +206,14 @@ pub(crate) enum Last {
     /// An empty partial, to carry the passed rows ([`Input::passed_rows`]): no frame has.
     PassedRows,
     End,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReceiveWait {
+    /// No frame is pending, and every open stream needs bytes.
+    Input,
+    /// For the frame's next row.
+    Grow(PendingFrame, Growth),
 }
 
 #[derive(Clone, Copy)]

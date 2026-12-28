@@ -41,7 +41,7 @@ use crate::plan::physical_plan::{
     ReadWindow, Sink, WcolPhysicalPlan,
 };
 #[cfg(feature = "native")]
-use crate::plan::query_dispatch::parse_arranged;
+use crate::plan::query_dispatch::{parse_arranged, place_logical_job};
 use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery, Table,
 };
@@ -200,7 +200,8 @@ pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
 }
 
 /// The columns that [`plan_rows`] of `host`'s JSON job ends with, by planning alone: as one graph,
-/// though it may run as two. `None` where a subquery runs before the rest can be planned.
+/// though it may run as two. `None` where a subquery runs before the rest can be planned. What only
+/// building that graph refuses is not refused here ([`Planned::columns`]).
 #[cfg(feature = "native")]
 pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>>> {
     let job = &host.job;
@@ -214,7 +215,7 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
     match next_graph(sql, &mut sources, &[], batch_rows, &config, None)? {
         Next::Subquery(..) => Ok(None),
         Next::OneRow(_, columns) => Ok(Some(columns)),
-        Next::Query(planned) => Ok(Some(planned.place(batch_rows, &config)?.2)),
+        Next::Query(planned) => Ok(Some(planned.columns(batch_rows, &config)?)),
         Next::Pick(..) | Next::Groups(..) | Next::ReadBack(..) => {
             Err("a query planned as one graph runs as two".into())
         }
@@ -340,6 +341,23 @@ impl Planned<'_> {
                 let (exec, plan, columns) = join.place(batch_rows, config)?;
                 Ok((exec, plan, columns.results))
             }
+        }
+    }
+
+    /// The result columns of [`Self::place`], without its graph, but for a join, whose columns are
+    /// known only once its graph is built.
+    #[cfg(feature = "native")]
+    fn columns(
+        &self,
+        batch_rows: u32,
+        config: &PhysicalPlannerConfig,
+    ) -> WcolResult<Vec<ResultColumn>> {
+        match self {
+            Self::Table(planned, read, _) => {
+                let planned = PlannedQuery::clone(planned);
+                Ok(place_logical_job(planned, read, config)?.1)
+            }
+            Self::Join(_) => Ok(self.place(batch_rows, config)?.2),
         }
     }
 

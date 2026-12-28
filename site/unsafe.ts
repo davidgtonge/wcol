@@ -23,6 +23,11 @@ const USES: readonly Use[] = [
     ],
   },
   {
+    what: "WebAssembly's memory allocator",
+    why: "Rust only takes an allocator that is unsafe. This one passes each call on to dlmalloc",
+    files: ["wcol-exec/src/ffi/allocator.rs"],
+  },
+  {
     what: "Calls to mimalloc",
     why: "It is written in C. Most of these only count memory, in the benchmark build",
     files: ["wcol-host/src/alloc_track.rs"],

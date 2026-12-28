@@ -15,7 +15,9 @@ use std::num::NonZeroU64;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
 use wcol_exec::program::result_columns::Print;
-use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortTarget, WindowFunction};
+use wcol_exec::program::types::{
+    self, Frame, Pick, Rank, SortTarget, WindowAggregate, WindowFunction,
+};
 use wcol_predicate::Literal;
 
 use NumberKind::{Decimal, Integer, Near, Nearest};
@@ -43,12 +45,16 @@ pub(super) fn plan_window(
             ));
         }
     }
+    let ranked = |rank| WindowFunction::Rank {
+        rank,
+        at_most: window.at_most,
+    };
     let function = match &window.function {
         // A rank, a LAG or a LEAD takes no frame, as SQL ignores one.
         Expr::Call { function, args, .. } => match (*function, &args[..]) {
-            (Some(Function::RowNumber), []) => WindowFunction::RowNumber,
-            (Some(Function::Rank), []) => WindowFunction::Rank,
-            (Some(Function::DenseRank), []) => WindowFunction::DenseRank,
+            (Some(Function::RowNumber), []) => ranked(Rank::RowNumber),
+            (Some(Function::Rank), []) => ranked(Rank::Rank),
+            (Some(Function::DenseRank), []) => ranked(Rank::DenseRank),
             (Some(Function::PercentRank), []) => WindowFunction::PercentRank,
             (Some(Function::CumeDist), []) => WindowFunction::CumeDist,
             (Some(Function::Ntile), [buckets]) => WindowFunction::Ntile {
@@ -84,11 +90,11 @@ pub(super) fn plan_window(
             let number = column.is_some_and(|id| {
                 cols.kind(id) == Some(ColumnKind::Number) && cols.print(id) == Print::Plain
             });
-            let kind = match (func, column) {
-                (AggFn::Count, None) => AggKind::CountStar,
-                (AggFn::Count, Some(_)) => AggKind::Count,
-                (AggFn::Sum, _) if number => AggKind::Sum,
-                (AggFn::Avg, _) if number => AggKind::Avg,
+            let of = match (func, column) {
+                (AggFn::Count, None) => WindowAggregate::CountStar,
+                (AggFn::Count, Some(column)) => WindowAggregate::Count(column),
+                (AggFn::Sum, Some(column)) if number => WindowAggregate::Sum(column),
+                (AggFn::Avg, Some(column)) if number => WindowAggregate::Avg(column),
                 (AggFn::Sum | AggFn::Avg, _) => {
                     return Err(PlanError::Unsupported(
                         "a window SUM or AVG of a column that is not a plain number",
@@ -97,11 +103,7 @@ pub(super) fn plan_window(
                 _ => return Err(PlanError::Unsupported(FUNCTIONS)),
             };
             let frame = frame(window.frame, !window.order.is_empty())?;
-            WindowFunction::Aggregate {
-                kind,
-                column,
-                frame,
-            }
+            WindowFunction::Aggregate { of, frame }
         }
         _ => return Err(PlanError::Unsupported(FUNCTIONS)),
     };
@@ -118,7 +120,6 @@ pub(super) fn plan_window(
         function,
         partition,
         order: order.collect::<Result<_, PlanError>>()?,
-        at_most: window.at_most,
     })
 }
 

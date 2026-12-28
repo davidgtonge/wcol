@@ -24,6 +24,7 @@
 use std::borrow::Cow;
 use std::io::Read;
 use std::net::TcpListener;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,6 +41,7 @@ use wcol_request::stop::{Stop, Watch, Why};
 use crate::background;
 use crate::callers::Callers;
 use crate::engine::{Answer, Engine, Limits};
+use crate::heavy_texts::HeavyTexts;
 use crate::rest::Rest;
 use crate::tables::Table;
 use crate::versions::Versions;
@@ -65,6 +67,8 @@ pub struct Settings {
     pub at_once: usize,
     /// Each one's.
     pub limits: Limits,
+    /// How long each may work, `None` for as long as it takes.
+    pub time: Option<Duration>,
     /// Bytes scanned past which a query is a heavy one, of which half as many run at once.
     pub heavy: u64,
     /// How long a query waits for its turn.
@@ -102,6 +106,8 @@ pub struct Server {
     turns: Turns,
     /// The heavy queries' own, each taken before one of `turns`.
     heavy: Turns,
+    /// The queries that wait for a heavy turn before they are planned.
+    heavy_texts: HeavyTexts,
     rest: Rest,
     room: Arc<Room>,
     settings: Settings,
@@ -178,7 +184,7 @@ impl Server {
                 };
                 let times = Times {
                     hold: settings.hold,
-                    work: settings.limits.time,
+                    work: settings.time,
                     room: settings.wait,
                 };
                 let beside = Beside::new(*athena, s3, Arc::clone(&room), times)?;
@@ -193,6 +199,7 @@ impl Server {
             connected,
             turns: Turns::new(settings.at_once),
             heavy: Turns::new(settings.at_once.div_ceil(2)),
+            heavy_texts: HeavyTexts::default(),
             rest: Rest::default(),
             room,
             settings,
@@ -256,8 +263,14 @@ impl Server {
 
     fn query(&self, sql: &str, is_gone: &(dyn Fn() -> bool + Sync)) -> Reply {
         let stop = Stop::default();
-        let mut watch = Watch::new(&stop, self.settings.limits.time, is_gone);
-        let why = match self.answer(sql, &mut watch) {
+        let mut watch = Watch::new(&stop, self.settings.time, is_gone);
+        // What a panic leaves is dropped with its query, or whole: turns, shares and locks.
+        let answered = catch_unwind(AssertUnwindSafe(|| self.answer(sql, &mut watch)));
+        let answered = answered.unwrap_or_else(|_| {
+            let why = "a fault while the query ran";
+            Err(WcolError::new(ErrorClass::Bug, why).into())
+        });
+        let why = match answered {
             Ok(answered) => {
                 let mut headers = vec![("server-timing", server_timing(&answered))];
                 if let Some(beside) = &self.athena {
@@ -296,6 +309,10 @@ impl Server {
     /// The answer to `sql`, unless `watch` stops it.
     fn answer(&self, sql: &str, watch: &mut Watch<'_>) -> Result<Answered, Failed> {
         let mut waited = Duration::ZERO;
+        let expected = match self.heavy_texts.has(sql) {
+            true => Some(self.turn(&self.heavy, &mut waited, watch)?),
+            false => None,
+        };
         let turn = self.turn(&self.turns, &mut waited, watch)?;
         let alone = match &self.athena {
             Some(beside) => beside.alone(sql)?,
@@ -312,13 +329,21 @@ impl Server {
             self.engine.plan(&versions, sql, limits, until)
         })?;
         if planned.scanned() <= self.settings.heavy {
+            self.heavy_texts.remove(sql);
+            drop(expected);
             let answer = watch.over(|_| planned.run(limits.workers))??;
             return self.with_room(answer, waited);
         }
-        // Never hold a turn while waiting for a heavy one's: others could run in it.
-        drop(turn);
-        let _heavy = self.turn(&self.heavy, &mut waited, watch)?;
-        let _turn = self.turn(&self.turns, &mut waited, watch)?;
+        self.heavy_texts.add(sql);
+        let _turns = match expected {
+            Some(heavy) => (heavy, turn),
+            None => {
+                // Never hold a turn while waiting for a heavy one's: others could run in it.
+                drop(turn);
+                let heavy = self.turn(&self.heavy, &mut waited, watch)?;
+                (heavy, self.turn(&self.turns, &mut waited, watch)?)
+            }
+        };
         let _running = self.rest.begin();
         let answer = watch.over(|_| {
             let ran = background::run(|| planned.run(background::workers(limits.workers)));
@@ -488,8 +513,8 @@ mod tests {
             row_cap: 0,
             answer: 1 << 20,
             ahead: 0,
-            time: None,
         },
+        time: None,
         // Any that reads a column.
         heavy: 0,
         wait: Duration::from_secs(3600),
@@ -498,8 +523,11 @@ mod tests {
         stale: Duration::from_secs(3600),
     };
 
-    #[test]
-    fn memory_goes_back_after_a_heavy_query_that_was_answered_or_failed_and_no_light_one() {
+    const LIGHT: &str = "SELECT COUNT(*) FROM t";
+    const HEAVY: &str = "SELECT SUM(e) FROM t WHERE n <> 7";
+
+    /// Of one table, `t`.
+    fn server(settings: Settings) -> Server {
         let file = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/ranges/duckdb_ranges.parquet"
@@ -510,20 +538,81 @@ mod tests {
             types: Vec::new(),
             uncut: false,
         });
-        let server = Server::new(Engine { remote: None }, Mode::Alone(vec![table]), SETTINGS);
-        let server = server.unwrap();
+        Server::new(Engine { remote: None }, Mode::Alone(vec![table]), settings).unwrap()
+    }
+
+    fn answer(server: &Server, sql: &str) -> Result<Answered, Failed> {
+        let stop = Stop::default();
+        server.answer(sql, &mut Watch::new(&stop, None, &|| false))
+    }
+
+    /// While both turns and the only heavy one are taken: it stands in no light query's way.
+    #[test]
+    fn a_query_that_was_heavy_waits_for_its_heavy_turn_before_any_other() {
+        let server = server(SETTINGS);
+        assert!(answer(&server, HEAVY).is_ok());
+        let taken = [&server.turns, &server.turns, &server.heavy];
+        let taken = taken.map(|turns| turns.wait_for(Duration::ZERO).unwrap());
+        thread::scope(|scope| {
+            let again = scope.spawn(|| answer(&server, HEAVY).is_ok());
+            while server.heavy.waiting() + server.turns.waiting() == 0 {
+                thread::yield_now();
+            }
+            assert_eq!((server.heavy.waiting(), server.turns.waiting()), (1, 0));
+            drop(taken);
+            assert!(again.join().unwrap());
+        });
+    }
+
+    /// Which is what a crowd does, and goes to Athena where there is one.
+    #[test]
+    fn a_query_that_was_heavy_is_turned_away_when_no_heavy_turn_comes() {
+        let server = server(Settings {
+            wait: Duration::ZERO,
+            ..SETTINGS
+        });
+        assert!(answer(&server, HEAVY).is_ok());
+        let _taken = server.heavy.wait_for(Duration::ZERO).unwrap();
+        assert!(matches!(answer(&server, HEAVY), Err(Failed::Crowded)));
+        assert!(answer(&server, LIGHT).is_ok());
+    }
+
+    #[test]
+    fn a_query_that_turns_out_light_is_no_longer_taken_for_a_heavy_one() {
+        let server = server(SETTINGS);
+        server.heavy_texts.add(LIGHT);
+        assert!(answer(&server, LIGHT).is_ok());
+        assert!(!server.heavy_texts.has(LIGHT));
+    }
+
+    #[test]
+    fn a_fault_while_a_query_runs_is_told_and_leaves_its_turn() {
+        let one = Settings {
+            at_once: 1,
+            wait: Duration::ZERO,
+            ..SETTINGS
+        };
+        let server = server(one);
+        let status = |is_gone: &(dyn Fn() -> bool + Sync)| {
+            let Reply::Json(status, ..) = server.query(LIGHT, is_gone) else {
+                panic!("no JSON");
+            };
+            status
+        };
+        assert_eq!(status(&|| panic!("a fault")), 500);
+        assert_eq!(status(&|| false), 200);
+    }
+
+    #[test]
+    fn memory_goes_back_after_a_heavy_query_that_was_answered_or_failed_and_no_light_one() {
+        let server = server(SETTINGS);
         let gives_back = |sql: &str, is_answered: bool| {
-            let stop = Stop::default();
-            let answered = server.answer(sql, &mut Watch::new(&stop, None, &|| false));
-            assert_eq!(answered.is_ok(), is_answered, "{sql}");
+            assert_eq!(answer(&server, sql).is_ok(), is_answered, "{sql}");
             let later = Instant::now() + Duration::from_secs(60);
             [server.rest.is_over(later), server.rest.is_over(later)]
         };
-        assert_eq!(gives_back("SELECT COUNT(*) FROM t", true), [false, false]);
-        assert_eq!(
-            gives_back("SELECT SUM(e) FROM t WHERE n <> 7", true),
-            [true, false]
-        );
+        assert_eq!(gives_back(LIGHT, true), [false, false]);
+        assert_eq!(gives_back(HEAVY, true), [true, false]);
         assert_eq!(
             gives_back("SELECT CAST(s AS INTEGER) FROM t", false),
             [true, false]

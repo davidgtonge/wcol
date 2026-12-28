@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::*;
 use crate::agg::State;
 use crate::schema::{put_key, Part as KeyPart, COUNT_DISTINCT};
-use crate::state::{At, Grown, Growth, Last, RebuildWait, Then};
+use crate::state::{Grown, Growth, Last, RebuildWait, ReceiveWait, Then};
 use crate::stream::MAX_FRAME;
 use crate::table::{clear, Find};
 use crate::testutil::{write_at, Groups};
@@ -70,15 +70,13 @@ fn rest(r: &Reducer) -> Rest {
         Grown::Widen(_) => Wait::Width,
     };
     match &r.phase {
-        Phase::Receiving(from) => Rest::Receiving(match &from.at {
-            At::Between => Wait::Input,
-            At::Growing(_, growth) => of(growth),
-            At::Applying(_) => panic!("stopped between two rows"),
+        Phase::Receiving { wait, .. } => Rest::Receiving(match wait {
+            ReceiveWait::Input => Wait::Input,
+            ReceiveWait::Grow(_, growth) => of(growth),
         }),
         Phase::Rebuilding { wait, .. } => Rest::Rebuilding(match wait {
-            Some(RebuildWait::Read(_)) => Wait::Read,
-            Some(RebuildWait::Grow(growth)) => of(growth),
-            None => panic!("stopped between two rows"),
+            RebuildWait::Read(_) => Wait::Read,
+            RebuildWait::Grow(growth) => of(growth),
         }),
         Phase::Spilling { then, wait, .. } => {
             let wait = match wait {

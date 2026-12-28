@@ -26,8 +26,8 @@ pub const PREFETCHES: usize = 32;
 /// as all of theirs might not fit in what is kept.
 const WARM_FILES: usize = 1000;
 /// The requests of all queries in flight at once, to each host: what one alone may use, and room
-/// beside it. S3 has a host for each bucket. Over all hosts, their threads bound them: those of the
-/// queries that run, and of the tables that are looked at.
+/// beside it. The buckets of an S3 endpoint share its host, and so these. Over all hosts, their
+/// threads bound them: those of the queries that run, and of the tables that are looked at.
 pub const STORE_REQUESTS: usize = 256;
 
 pub struct Remote {
@@ -116,9 +116,9 @@ pub struct CachedFile<'a> {
 }
 
 impl CachedFile<'_> {
-    fn fetch(&self, bytes: Range<u64>) -> WcolResult<Vec<u8>> {
+    fn fetch(&self, bytes: Range<u64>, until: &Until) -> WcolResult<Vec<u8>> {
         let mut fetched = vec![0; (bytes.end - bytes.start) as usize];
-        (self.file).read_until(&mut fetched, bytes.start, self.until)?;
+        (self.file).read_until(&mut fetched, bytes.start, until)?;
         Ok(fetched)
     }
 
@@ -127,9 +127,9 @@ impl CachedFile<'_> {
         self.blocks.has(&self.id, blocks)
     }
 
-    /// Have `blocks` of it in the cache.
-    pub fn fill(&self, blocks: Range<u64>) -> WcolResult<()> {
-        let fetch = |bytes| self.fetch(bytes);
+    /// Have `blocks` of it in the cache, which are wanted `until` then.
+    pub fn fill(&self, blocks: Range<u64>, until: &Until) -> WcolResult<()> {
+        let fetch = |bytes| self.fetch(bytes, until);
         self.blocks.fill(&self.id, blocks, self.query, fetch)
     }
 }
@@ -142,7 +142,7 @@ impl std::fmt::Debug for CachedFile<'_> {
 
 impl RangeRead for CachedFile<'_> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
-        let fetch = |bytes| self.fetch(bytes);
+        let fetch = |bytes| self.fetch(bytes, self.until);
         (self.blocks).read(&self.id, offset, buf, self.query, self.until, fetch)
     }
 }

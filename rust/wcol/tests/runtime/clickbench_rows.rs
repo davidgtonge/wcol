@@ -18,7 +18,9 @@ use wcol_data::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 use wcol_data::{utf8_span, DictEntries, Entry, OwnedColumn, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
 use wcol_exec::program::types::{SortKey, SortTarget};
-use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+use wcol_exec::tasks::finalise::{
+    encode_finalise_program, FinaliseInput, FinaliseProgram, RowsInput,
+};
 use wcol_exec::tasks::scan::program::ScanOutput;
 use wcol_host::run_native::Order;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -409,7 +411,7 @@ fn dict_stream(text: &[u8]) -> Vec<u8> {
 fn conflicting_dictionary_scopes_stay_with_their_producer() {
     let program = encode_finalise_program(&FinaliseProgram {
         producer_count: 2,
-        input: FinaliseInput::Rows,
+        input: FinaliseInput::Rows(RowsInput::PLAIN),
         tail: Default::default(),
     });
     let left = dict_stream(b"left");

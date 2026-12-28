@@ -5,10 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow_array::types::Int64Type;
-use arrow_array::{
-    cast::AsArray, ArrayRef, Date32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
-    StringArray, StringViewArray, TimestampMicrosecondArray,
-};
+use arrow_array::{cast::AsArray, ArrayRef, Int32Array, RecordBatch, StringArray, StringViewArray};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
 use datafusion_catalog::TableProvider;
@@ -19,6 +16,10 @@ use wcol::query::{Limits, Table, Tables};
 use wcol::Threads;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_datafusion::{arrow_table, WcolTable};
+
+use common::{answer, rows};
+
+mod common;
 
 const LIMITS: Limits = Limits {
     scans: 2,
@@ -38,59 +39,6 @@ fn hits() -> Arc<Tables> {
         uncut: false,
     };
     Arc::new(Tables::open(vec![hits]).unwrap())
-}
-
-/// 1,000 rows of each type, every seventh value of a column NULL.
-fn rows() -> RecordBatch {
-    let every = |step: i64| (0..1_000).map(move |row| (row % 7 != step).then_some(row));
-    let texts = ["it's", "a%b", "", "né", "A", "a", "\"q\""];
-    let text = every(1).map(|row| row.map(|row| texts[row as usize % texts.len()]));
-    let int: Int32Array = every(2)
-        .map(|row| row.map(|row| row as i32 % 50 - 25))
-        .collect();
-    let wide: Int32Array = every(4)
-        .map(|row| row.map(|row| [i32::MIN, i32::MAX, 0][row as usize % 3]))
-        .collect();
-    let long: Int64Array = every(3).map(|row| row.map(|row| row << 40)).collect();
-    let day: Date32Array = every(4)
-        .map(|row| row.map(|row| row as i32 * 40 - 9_000))
-        .collect();
-    let real: Float64Array = every(5)
-        .map(|row| row.map(|row| row as f64 / 8.0))
-        .collect();
-    // Some 40 hours apart, from 1836.
-    let at: TimestampMicrosecondArray = every(6)
-        .map(|row| row.map(|row| (row - 500) * 144_123_456_789 * 59))
-        .collect();
-    RecordBatch::try_from_iter_with_nullable([
-        ("n", Arc::new(int) as ArrayRef, true),
-        ("wide", Arc::new(wide), true),
-        ("Long", Arc::new(long), true),
-        ("s", Arc::new(text.collect::<StringArray>()), true),
-        ("day", Arc::new(day), true),
-        ("x", Arc::new(real), true),
-        ("at", Arc::new(at), true),
-    ])
-    .unwrap()
-}
-
-/// `sql`'s rows as text, sorted.
-async fn answer(context: &SessionContext, sql: &str) -> Vec<String> {
-    let batches = context.sql(sql).await.unwrap().collect().await.unwrap();
-    let mut rows = Vec::new();
-    for batch in &batches {
-        for row in 0..batch.num_rows() {
-            let row = batch.columns().iter().map(|column| {
-                let one = column.slice(row, 1);
-                datafusion_common::ScalarValue::try_from_array(&one, 0)
-                    .unwrap()
-                    .to_string()
-            });
-            rows.push(row.collect::<Vec<_>>().join("|"));
-        }
-    }
-    rows.sort();
-    rows
 }
 
 /// [`rows`] as the table `t` of DataFusion's own, and of WCOL's.
@@ -376,5 +324,28 @@ async fn a_filter_of_any_size_is_answered() {
             "{}",
             &filter[..40.min(filter.len())]
         );
+    }
+}
+
+/// WCOL reads a pattern as RE2 does beside DataFusion too, whose `regex` has the Unicode tables
+/// that WCOL is built without: one build has one of each crate, with the features of both.
+#[tokio::test]
+async fn a_pattern_means_what_it_does_without_datafusion() {
+    let context = SessionContext::new();
+    let texts: ArrayRef = Arc::new(StringArray::from(vec!["éab"]));
+    let given = context.read_batch(RecordBatch::try_from_iter([("s", texts)]).unwrap());
+    let given = arrow_table(given.unwrap().execute_stream().await.unwrap());
+    let tables = Tables::open(Vec::new()).unwrap();
+    let tables = Arc::new(tables.with_arrow("mine", given.await.unwrap()).unwrap());
+    let replaced = |pattern: &str| {
+        let sql = format!("SELECT REGEXP_REPLACE(s, '{pattern}', 'X') AS r FROM mine");
+        wcol_table(&tables, &sql)
+    };
+    context
+        .register_table("t", Arc::new(replaced(r"\bab").unwrap()))
+        .unwrap();
+    assert_eq!(answer(&context, "SELECT r FROM t").await, ["éX"]);
+    for refused in [r"\pL", r"\Ba", r"\<ab"] {
+        assert!(replaced(refused).is_err(), "{refused}");
     }
 }

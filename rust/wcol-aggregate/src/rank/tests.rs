@@ -1,14 +1,14 @@
 use super::*;
 use crate::agg::Agg;
 use crate::pack::CANONICAL;
-use crate::schema::{put_key, AggSpec, Part, Proofs};
+use crate::schema::{put_key, AggKind, AggSpec, Part, Proofs};
 use crate::testutil::{open, upsert, Groups, Rng};
 use core::cmp::Reverse;
 
 /// (int, string, float, int) keys, the string a string part: the parts a tie order reads.
 fn schema() -> Schema {
     let count = AggSpec {
-        kind: 0,
+        kind: AggKind::CountStar,
         column: u32::MAX,
         agg: Agg::Count,
     };
@@ -147,7 +147,7 @@ fn assert_leads(ties: Ties, a: &[u8], b: &[u8], order: Ordering) {
 #[test]
 fn packed_keys_order_ties_as_their_parts_do() {
     let count = AggSpec {
-        kind: 0,
+        kind: AggKind::CountStar,
         column: u32::MAX,
         agg: Agg::Count,
     };

@@ -2,7 +2,7 @@ use super::*;
 use crate::columns::{Columns, Layout, Widths};
 use crate::frame::{self, DecodeError, RawRows};
 use crate::pack::Packing;
-use crate::schema::{Proofs, Schema};
+use crate::schema::{AggKind, Proofs, Schema};
 use crate::testutil::{runs_of, spec, NO_GROUP};
 
 type Edit = Box<dyn Fn(&mut Vec<u8>)>;
@@ -273,9 +273,9 @@ fn malformed_inputs_are_refused() {
 /// INT32 columns.
 fn q32() -> Schema {
     let specs = vec![
-        spec(0, Agg::Count),
-        spec(2, Agg::SumInt),
-        spec(3, Agg::SumInt),
+        spec(AggKind::CountStar, Agg::Count),
+        spec(AggKind::Sum, Agg::SumInt),
+        spec(AggKind::Avg, Agg::SumInt),
     ];
     let proofs = Proofs {
         key_widths: vec![8, 4],

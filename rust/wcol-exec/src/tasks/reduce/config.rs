@@ -12,7 +12,7 @@ use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::table::{self, TableSize};
 use wcol_aggregate::{Config, ConfigError, Emit, Limit, Reducer, Widths};
 
-use crate::program::aggregates::{distinct_column, hashes_text_distinct, kind_tag};
+use crate::program::aggregates::{distinct_column, hashes_text_distinct, partial_kind};
 use crate::program::types::AggExpr;
 use crate::program::types::{check_aggregates, AggKind};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
@@ -402,7 +402,7 @@ pub fn schema(
                 AggKind::VarPop | AggKind::VarSamp => Ok(Agg::Codeviation),
             }?;
             Ok(AggSpec {
-                kind: kind_tag(agg.kind),
+                kind: partial_kind(agg.kind),
                 // Frames do not say which column a COUNT counts, and no reader compares it: a
                 // scan pads its partials to another reducer's distinct count with a COUNT of an
                 // always-NULL column, and both are a number of rows of the group.
@@ -473,7 +473,7 @@ fn table_size(
         0 => 1,
         _ => MIN_STRING_GROUPS,
     };
-    let (mut lo, mut hi) = (least, u32::MAX as usize - 1);
+    let (mut lo, mut hi) = (least, schema.most_groups());
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if fits(mid) {

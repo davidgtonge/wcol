@@ -227,8 +227,7 @@ fn a_count_distinct_counts_its_column_as_the_last_key_part_hashed_when_the_scans
     assert_eq!(text.output().max_key_bytes(), 12, "the region alone");
     assert_eq!(
         text.specs()[0].kind,
-        wcol_aggregate::schema::COUNT_DISTINCT,
-        "COUNT(DISTINCT)'s kind tag"
+        wcol_aggregate::schema::AggKind::CountDistinct,
     );
 }
 
@@ -267,6 +266,22 @@ fn the_table_is_the_largest_that_fits_its_part_of_the_shared_target_and_blocks_t
         assert!(c.key_bytes >= s.max_key_bytes() && c.sketch_bytes >= s.max_sketch_bytes());
         assert_eq!(c.sketch_bytes > 0, s.sketches() > 0);
         assert!(Reducer::new(c).is_ok());
+    }
+}
+
+/// The most a host's share can be asks for as many groups as a table holds, fewer of a
+/// COUNT(DISTINCT)'s pairs, and the reducer takes that config.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn an_unsized_table_plans_no_more_groups_than_the_reducer_holds() {
+    for (kind, most) in [
+        (Kind::CountDistinct, i32::MAX as usize),
+        (Kind::Sum, u32::MAX as usize - 1),
+    ] {
+        let mut program = program(&[REGION], vec![agg(kind, Some(USER))]);
+        program.spill.0 = SpillTarget::HostShare;
+        let config = config(&program, 1, MAX_FRAME).unwrap();
+        assert_eq!(config.groups, most, "{kind:?}");
     }
 }
 

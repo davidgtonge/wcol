@@ -300,7 +300,8 @@ fn ignore_nulls_is_of_first_value_and_last_value() {
         "first_value(a IGNORE) OVER (ORDER BY b)",
         "first_value(a IGNORE NULLS)",
     ] {
-        assert!(plan(&format!("SELECT {over} FROM x")).is_err(), "{over}");
+        let sql = format!("SELECT {over} FROM x");
+        assert!(parse_query(&sql).is_err() || plan(&sql).is_err(), "{over}");
     }
     let after = parse_query("SELECT first_value(a) IGNORE NULLS OVER (ORDER BY b) FROM x");
     assert!(after.unwrap_err().msg.contains("write it inside them"));

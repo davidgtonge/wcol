@@ -514,7 +514,7 @@ fn text_past_4_gib_is_refused() {
     let mut column = plain_col(0, Resolved::Bytes);
     push_bytes(&mut column, &vec![b'a'; 1 << 20], 1).unwrap();
     let order = vec![0; 4097];
-    let refused = ordered(&column, &order).err().unwrap();
+    let refused = ordered(&[], &column, &order).err().unwrap();
     assert_eq!(refused.class(), ErrorClass::Refused);
     // A column of another type than its rows' is still a broken invariant.
     let mut numbers = plain_col(0, Resolved::I64);

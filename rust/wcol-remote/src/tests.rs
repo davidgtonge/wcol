@@ -497,9 +497,23 @@ fn what_lasts_is_asked_once_and_says_what_failed() {
     assert!(why.contains("AWS_ACCESS_KEY_ID"), "{why}");
     assert!(why.contains("does not use SSO"), "{why}");
 
-    // TLS to a server that speaks none.
+    let web = web();
+    let plain = Address::parse(&without_tls()).unwrap();
+    let service = Services::new(Duration::from_secs(30), 0);
+    for refused in [
+        failure(web.last(&plain, 2, &Until::Never)),
+        failure(service.ask("GET", &without_tls(), &[], "", &Until::Never)),
+    ] {
+        assert_eq!(refused.0, ErrorClass::BadInput, "{}", refused.1);
+        assert!(refused.1.contains("no secure connection"), "{}", refused.1);
+    }
+    assert_eq!(web.usage().requests, 1);
+}
+
+/// An `https` URL of a server that speaks no TLS, and answers once.
+fn without_tls() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let plain = Address::parse(&format!("https://{}/a", listener.local_addr().unwrap())).unwrap();
+    let url = format!("https://{}/a", listener.local_addr().unwrap());
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -508,11 +522,7 @@ fn what_lasts_is_asked_once_and_says_what_failed() {
         // Closed with what the client sent unread, Windows would reset the connection first.
         let _ = stream.read_to_end(&mut Vec::new());
     });
-    let web = web();
-    let (class, why) = failure(web.last(&plain, 2, &Until::Never));
-    assert_eq!(class, ErrorClass::BadInput);
-    assert!(why.contains("no secure connection"), "{why}");
-    assert_eq!(web.usage().requests, 1);
+    url
 }
 
 #[test]

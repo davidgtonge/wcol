@@ -206,19 +206,27 @@ pub(crate) fn changed() -> Failed {
     Failed::Lasting(ErrorClass::Retryable, why.into())
 }
 
+/// Why no answer's head came, if rustls refused the server: its certificate, or as it speaks no TLS.
+/// It would be refused again.
+pub(crate) fn insecure(err: &ureq::Error) -> Option<WcolError> {
+    let why: &dyn fmt::Display = match err {
+        ureq::Error::Rustls(err) => err,
+        ureq::Error::Io(err) if err.kind() == io::ErrorKind::InvalidData => err,
+        _ => return None,
+    };
+    let why = format!("no secure connection to its server: {why}");
+    Some(WcolError::new(ErrorClass::BadInput, why))
+}
+
 /// Why no answer came. What ureq says of itself may name the URL, whose query may be a signature.
 pub(crate) fn unanswered(err: ureq::Error, patience: &Patience) -> Failed {
-    use io::ErrorKind::{ConnectionRefused, HostUnreachable, InvalidData, NetworkUnreachable};
+    use io::ErrorKind::{ConnectionRefused, HostUnreachable, NetworkUnreachable};
     let unreachable = |why: String| Failed::Passing(format!("no connection to its server{why}"));
-    // What rustls refuses: a certificate, or an answer that is not TLS.
-    let insecure = |why: &dyn fmt::Display| {
-        let why = format!("no secure connection to its server: {why}");
-        Failed::Lasting(ErrorClass::BadInput, why)
-    };
+    if let Some(why) = insecure(&err) {
+        return why.into();
+    }
     match err {
-        ureq::Error::Rustls(err) => insecure(&err),
         ureq::Error::Io(err) => match err.kind() {
-            InvalidData => insecure(&err),
             ConnectionRefused | HostUnreachable | NetworkUnreachable => {
                 unreachable(format!(": {err}"))
             }

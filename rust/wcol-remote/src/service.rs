@@ -12,6 +12,7 @@ use ureq::Agent;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 
+use crate::answer::insecure;
 use crate::client::tls;
 use crate::ticks::{wanted, Ticks};
 
@@ -68,18 +69,20 @@ impl Services {
         });
         let request = (request.body(body))
             .map_err(|_| WcolError::new(ErrorClass::BadInput, "it cannot be asked for"))?;
-        let answer = wanted(until, || {
-            let mut response = self.0.run(request)?;
+        let unheard =
+            |err: &ureq::Error| WcolError::new(ErrorClass::Retryable, format!("no answer: {err}"));
+        wanted(until, || {
+            let mut response = (self.0.run(request))
+                .map_err(|err| insecure(&err).unwrap_or_else(|| unheard(&err)))?;
             let answer = response.body_mut().with_config().limit(ANSWER_BYTES);
-            let text = answer.read_to_string()?;
+            let text = answer.read_to_string().map_err(|err| match err {
+                ureq::Error::BodyExceedsLimit(_) => {
+                    let why = format!("its answer is over the limit of {} MiB", ANSWER_BYTES >> 20);
+                    WcolError::new(ErrorClass::Refused, why)
+                }
+                err => unheard(&err),
+            })?;
             Ok((response.status().as_u16(), text))
-        });
-        answer.map_err(|err| match err {
-            ureq::Error::BodyExceedsLimit(_) => {
-                let why = format!("its answer is over the limit of {} MiB", ANSWER_BYTES >> 20);
-                WcolError::new(ErrorClass::Refused, why)
-            }
-            err => WcolError::new(ErrorClass::Retryable, format!("no answer: {err}")),
         })
     }
 }

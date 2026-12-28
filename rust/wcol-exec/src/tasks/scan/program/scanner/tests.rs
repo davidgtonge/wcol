@@ -1,9 +1,8 @@
 use super::fixtures::{catalog, two_row_groups};
 use super::*;
 use std::num::NonZeroU64;
-use wcol_parquet::codec::Codec;
-use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer::{PageRanges, Unsupported};
+use wcol_parquet::{Codec, Physical};
 
 /// LZ4_RAW: a codec no build decodes.
 const LZ4_RAW: i32 = 7;
@@ -485,8 +484,7 @@ fn a_scan_that_scanner_v2_cannot_run_is_an_error() {
 /// file's; and its settings are the task's, so a bug.
 #[test]
 fn a_scanner_s_error_says_what_is_wrong_and_where() {
-    use wcol_parquet::column::{ColumnError, Problem};
-    use wcol_parquet::{Malformed, Setting};
+    use wcol_parquet::{ColumnError, Malformed, Problem, Setting};
     let names = ["EventTime".to_string(), "URL".to_string()];
     let row_groups = [40, 41].map(|row_group| RowGroupAt {
         source: 3,

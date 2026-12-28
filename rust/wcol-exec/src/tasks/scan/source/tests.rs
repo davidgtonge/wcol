@@ -9,9 +9,8 @@ use crate::tasks::scan::program::{ScanInput, ScanOutput, ScanSource};
 use std::num::NonZeroU64;
 use wcol_data::error::ErrorClass;
 use wcol_data::{DictEntries, Entries};
-use wcol_parquet::arena::TooLarge;
-use wcol_parquet::column::Shortage;
 use wcol_parquet::footer::PageRanges;
+use wcol_parquet::TooLarge;
 
 #[test]
 fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {
@@ -68,10 +67,9 @@ fn dictionaries_are_copied_at_their_width() {
 /// only fixed-length arrays, whose copy adds their ends, are charged twice over.
 #[test]
 fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
-    use wcol_parquet::codec::Codec;
-    use wcol_parquet::encoding::{Encoding, Physical};
     use wcol_parquet::footer;
     use wcol_parquet::footer::Footer;
+    use wcol_parquet::{Codec, Encoding, Physical};
     let footer_of = |physical| {
         let column = footer::Leaf::flat("c", physical, false);
         let chunk = footer::Chunk {

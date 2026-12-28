@@ -1,9 +1,7 @@
 //! The scanner's room for pages and dictionaries, which grows as the host grants it.
 
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_parquet::arena::TooLarge;
-use wcol_parquet::column::Shortage;
-use wcol_parquet::{Budgets, Error, NeedRoom};
+use wcol_parquet::{Budgets, Error, NeedRoom, Shortage, TooLarge};
 
 use crate::transport::spill::{Grant, Room};
 
@@ -49,9 +47,7 @@ impl ScannerRoom {
     /// What `room` takes: the scanner's pages, dictionaries and ids, and the copy's growth.
     fn charge(&self, room: Budgets) -> usize {
         room.page_bytes
-            .saturating_add(wcol_parquet::column::Dictionaries::bytes_for(
-                room.dictionary_bytes,
-            ))
+            .saturating_add(room.dictionary_room())
             .saturating_add(room.dictionary_bytes.saturating_mul(self.copy))
             .saturating_add(self.ids)
     }

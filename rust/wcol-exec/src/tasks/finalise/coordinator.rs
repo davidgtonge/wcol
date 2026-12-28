@@ -11,7 +11,7 @@ use crate::program::result_columns::{push_result_columns, read_result_columns, R
 use crate::program::stream_program::{decode_logical, encode_logical};
 use crate::program::types::{SortKey, Window};
 use wcol_data::catalog::{Logical, PhysicalType};
-use wcol_parquet::codec::Codec;
+use wcol_parquet::Codec;
 
 /// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]

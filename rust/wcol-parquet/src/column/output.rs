@@ -138,11 +138,6 @@ impl Output {
         self.rows
     }
 
-    /// Whether each row is present (1) or NULL (0).
-    pub fn present(&self) -> &[u8] {
-        &self.present[..self.rows]
-    }
-
     /// Its first `rows` rows, as catalog column `column`: their values, given `strings`, the
     /// column's string region, or their dictionary ids, given `dictionary`, the column's.
     ///

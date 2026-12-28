@@ -11,8 +11,7 @@ use temp::TempPath;
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_data::{DictEntries, OwnedColumn, OwnedWcolBatch, WcolColumn};
-use wcol_parquet::codec::Codec;
-use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+use wcol_parquet::{open_plan, Codec, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> WcolResult<Vec<u8>> {
     let mut file = Vec::new();

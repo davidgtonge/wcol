@@ -1,5 +1,5 @@
 use super::*;
-use wcol_parquet::encoding::Physical;
+use wcol_parquet::Physical;
 
 fn column(id: i32, name: &str, column_type: ColumnType) -> Column {
     Column {

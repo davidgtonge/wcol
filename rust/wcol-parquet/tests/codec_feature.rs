@@ -5,9 +5,11 @@
 
 use std::path::PathBuf;
 
-use wcol_parquet::codec::{Codec, ZSTD_STREAM_BYTES};
 use wcol_parquet::footer::{self, Footer, Unsupported};
-use wcol_parquet::{footer_budgets, reservation, Config, Error, Fusion, Scanner, HEADER_BYTES};
+use wcol_parquet::internals::codec::ZSTD_STREAM_BYTES;
+use wcol_parquet::{
+    footer_budgets, reservation, Codec, Config, Error, Fusion, Scanner, HEADER_BYTES,
+};
 
 fn read_footer(name: &str) -> Footer {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

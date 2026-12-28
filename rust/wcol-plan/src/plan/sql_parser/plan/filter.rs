@@ -4,6 +4,7 @@ use super::guard::Rows;
 use super::literal::{column_literal, ColumnLiteral};
 use super::pattern::{like, matching};
 use super::{Columns, PlanError};
+use crate::plan::sql_parser::fold::is_constant;
 use crate::plan::sql_parser::lower::between;
 use crate::plan::sql_parser::{Expr, Function};
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -68,6 +69,14 @@ pub(super) fn collect_filter(
             collect_filter(&between(cols.once(left)?, low, high, *negated), cols, out)?
         }
         Expr::Compare { op, left, right } => out.extend(cols.comparison(*op, left, right)?),
+        Expr::Distinct {
+            left,
+            right,
+            negated,
+        } => {
+            let (left, right) = (cols.once(left)?, cols.once(right)?);
+            collect_filter(&distinct(left, right, *negated), cols, out)?
+        }
         Expr::In {
             left,
             values,
@@ -136,6 +145,46 @@ pub(super) fn collect_filter(
         _ => return Err(PlanError::Unsupported("predicate")),
     }
     Ok(())
+}
+
+/// What holds where `left IS DISTINCT FROM right` does, or its opposite if `negated`: a comparison,
+/// and where NULLs settle it, those of the sides that may be one.
+fn distinct<'a>(left: Expr<'a>, right: Expr<'a>, negated: bool) -> Expr<'a> {
+    let null = |expr: &Expr<'a>, negated: bool| Expr::IsNull {
+        left: Box::new(expr.clone()),
+        negated,
+    };
+    let (column, other) = match (&left, &right) {
+        (one, other) | (other, one) if one.is_null_literal() => return null(other, !negated),
+        (left, right) if is_constant(left) => (right, None),
+        (left, right) => (left, Some(right).filter(|right| !is_constant(right))),
+    };
+    let op = match negated {
+        true => CmpOp::Eq,
+        false => CmpOp::NotEq,
+    };
+    let settled = match (other, negated) {
+        (None, true) => None,
+        (None, false) => Some(null(column, false)),
+        (Some(other), true) => Some(both(null(column, false), null(other, false))),
+        (Some(other), false) => Some(either(
+            both(null(column, false), null(other, true)),
+            both(null(column, true), null(other, false)),
+        )),
+    };
+    let compared = Expr::compare(op, left.clone(), right.clone());
+    match settled {
+        Some(settled) => either(compared, settled),
+        None => compared,
+    }
+}
+
+fn both<'a>(left: Expr<'a>, right: Expr<'a>) -> Expr<'a> {
+    Expr::And(Box::new(left), Box::new(right))
+}
+
+fn either<'a>(left: Expr<'a>, right: Expr<'a>) -> Expr<'a> {
+    Expr::Or(Box::new(left), Box::new(right))
 }
 
 /// The two predicates of `column` no row passes together: it is NULL, and it is not. Each

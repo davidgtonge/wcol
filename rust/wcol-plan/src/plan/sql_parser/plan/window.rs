@@ -291,8 +291,12 @@ pub(super) fn window_name(window: &Window<'_>) -> String {
     }
     if !window.order.is_empty() {
         let keys = window.order.iter().map(|item| {
-            let desc = if item.desc { " DESC" } else { "" };
-            let nulls = if item.nulls_first { " NULLS FIRST" } else { "" };
+            let desc = if item.order.descending { " DESC" } else { "" };
+            let nulls = if item.order.nulls_first {
+                " NULLS FIRST"
+            } else {
+                ""
+            };
             format!("{}{desc}{nulls}", output_name(&item.expr))
         });
         clauses.push(format!("ORDER BY {}", keys.collect::<Vec<_>>().join(", ")));

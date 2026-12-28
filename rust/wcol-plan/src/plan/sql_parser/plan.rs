@@ -516,10 +516,7 @@ fn order_columns(
 fn sort_key(target: SortTarget, item: &OrderItem<'_>) -> SortKey {
     SortKey {
         target,
-        order: KeyOrder {
-            descending: item.desc,
-            nulls_first: item.nulls_first,
-        },
+        order: item.order,
     }
 }
 
@@ -630,7 +627,11 @@ fn on_key(conjunct: &Expr<'_>, cols: &Columns<'_, '_>) -> Option<OnKey> {
             left,
             right,
         } => (left, right, false),
-        Expr::NotDistinct { left, right } => (left, right, true),
+        Expr::Distinct {
+            left,
+            right,
+            negated: true,
+        } => (left, right, true),
         _ => return None,
     };
     let column = |expr: &Expr<'_>| {

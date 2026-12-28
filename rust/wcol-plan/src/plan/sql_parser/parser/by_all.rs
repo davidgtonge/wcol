@@ -7,6 +7,7 @@ use super::super::inline::has_window;
 use super::super::unnest::{nests, reads};
 use super::super::walk::children;
 use super::{Expr, OrderItem, SelectItem, Source, Written};
+use wcol_exec::program::types::KeyOrder;
 
 pub(super) struct All<'a> {
     pub keys: Vec<Expr<'a>>,
@@ -50,8 +51,7 @@ pub(super) fn keys<'a>(select: &[SelectItem<'a>]) -> Result<All<'a>, &'static st
 /// Each item `query` selects, by its place; a set operation's are its first operand's.
 pub(super) fn order<'a>(
     query: &Written<'_>,
-    desc: bool,
-    nulls_first: bool,
+    order: KeyOrder,
 ) -> Result<Vec<OrderItem<'a>>, &'static str> {
     let mut first = query;
     while let Source::SetOp(op) = &first.from.source {
@@ -61,8 +61,7 @@ pub(super) fn order<'a>(
         Expr::Star | Expr::StarOf { .. } => Err("ORDER BY ALL of a *: name its columns"),
         _ => Ok(OrderItem {
             expr: Expr::Int(at),
-            desc,
-            nulls_first,
+            order,
         }),
     };
     (1i64..).zip(&first.select).map(place).collect()

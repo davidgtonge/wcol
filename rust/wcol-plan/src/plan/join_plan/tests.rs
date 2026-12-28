@@ -436,13 +436,6 @@ fn each_equality_of_each_side_is_a_key_part() {
             assert_eq!(keys, &[4, 5, 1]);
         }
     }
-    // NULL-safe only as a key of a column of each side.
-    for sql in [
-        "SELECT a.id FROM hits a JOIN hits b ON a.n = b.n AND a.s IS NOT DISTINCT FROM a.g",
-        "SELECT a.id FROM hits a JOIN hits b ON a.n = b.n WHERE a.s IS NOT DISTINCT FROM b.s",
-    ] {
-        assert!(plan(sql, tiny(), CrossSlot::Thread).is_err(), "{sql}");
-    }
 }
 
 /// An INNER or a FULL JOIN builds the side that sends fewer bytes, the left of equals; the

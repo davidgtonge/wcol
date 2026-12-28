@@ -11,19 +11,20 @@ use super::inline::grouped;
 use super::lower::same_name;
 use super::nest_join::{nest_join, reads_only};
 use super::scalar::{Lookup, FIRST_GROUPS};
-use super::unnest::{column_of, derived, nests, reads, resolve, source_name, Ctes};
+use super::unnest::{column_of, derived, nests, reads, resolve, Ctes};
 use super::walk::{children, exprs, nested, nested_mut, visit_all, visit_mut};
 use super::{
-    Expr, Ident, Join, JoinKind, Joined, Names, PlanError, SelectItem, Source, Subquery, Written,
+    Expr, Ident, Join, JoinKind, Joined, Names, PlanError, SelectItem, Source, Stem, Subquery,
+    Written,
 };
 use wcol_predicate::CmpOp;
 
 /// What a join names the rows of a subquery it reads.
-const BESIDE: Ident<'static> = Ident("#s");
+const BESIDE: Ident<'static> = Stem::Subquery.name();
 /// What it names what a query without a name reads.
-const READ: Ident<'static> = Ident("#o");
+const READ: Ident<'static> = Stem::Outer.name();
 /// What it names the one column of a set.
-const VALUE: Ident<'static> = Ident("#v");
+const VALUE: Ident<'static> = Stem::Value.name();
 
 /// `query`, which names what it reads `outer`, LEFT JOINed to the rows `lookups` read, grouped by
 /// the keys they are correlated on, so that each of its rows has one row there or none: to one
@@ -234,7 +235,7 @@ fn nest_tested<'a>(query: &mut Written<'a>, id: usize) -> Option<()> {
     let pads = join.kind.pads();
     let sides = [&join.left, &join.right].into_iter().zip(pads);
     let (at, name) = sides.enumerate().find_map(|(at, (side, padded))| {
-        let name = side.alias.or(source_name(&side.source))?;
+        let name = side.name()?;
         (!padded && reads_only(&tested, &[name])).then_some((at, name))
     })?;
     let select = columns_read(query, name)?;
@@ -351,7 +352,7 @@ fn join_set(query: &mut Written<'_>, id: usize) -> Option<()> {
     if matches!(query.from.source, Source::Join(_) | Source::SetOp(_)) {
         return None;
     }
-    let outer = query.alias.or(source_name(&query.from.source));
+    let outer = query.name();
     if !grouped(&rows) && rows.limit.is_none() && rows.offset.is_none() {
         (rows.distinct, rows.order_by) = (true, Vec::new());
     }
@@ -496,7 +497,7 @@ fn beside_column<'a>(
 ) -> Expr<'a> {
     let named = selected.iter().find(|item| item.expr == *expr);
     let column = named.and_then(|item| item.alias).unwrap_or_else(|| {
-        let name = names.made_up(format!("#k{}", selected.len()));
+        let name = names.made_up(Stem::Key, selected.len());
         selected.push(SelectItem {
             expr: expr.clone(),
             alias: Some(name),
@@ -543,7 +544,7 @@ fn next_name<'a>(query: &Written<'a>, names: &'a Names) -> Ident<'a> {
     }
     match joins {
         0 => BESIDE,
-        joins => names.made_up(format!("#s{joins}")),
+        joins => names.made_up(Stem::Subquery, joins),
     }
 }
 
@@ -555,7 +556,7 @@ fn joined_name<'a>(source: &Source<'a>) -> Option<Ident<'a>> {
             Source::Join(_) => joined_name(&join.left.source),
             _ => join.left.alias.filter(|_| join.right.alias == Some(BESIDE)),
         },
-        source => source_name(source),
+        source => source.name(),
     }
 }
 

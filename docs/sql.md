@@ -2,7 +2,7 @@
 
 What WCOL runs and what it refuses. For a gentler start, read [Queries](queries.md) first.
 
-WCOL runs DuckDB's SQL and gives the answer that DuckDB 2.0.1 gives, but for four [differences](queries.md#differences-from-duckdb). It refuses what it cannot run or cannot prove right, with a message that says why. What no list here names is refused too. Text that no SQL is, which DuckDB's parser refuses too, is not refused but invalid (`invalid sql: …`, the [`bad_input` class](job-api.md#errors)): a string, a quoted name or a `/*` comment that never ends, an empty quoted name `""`, a backslash outside a string, and a `CASE` with no `WHEN`.
+WCOL runs DuckDB's SQL and gives the answer that DuckDB 2.0.1 gives, but for a few [differences](queries.md#differences-from-duckdb). It refuses what it cannot run or cannot prove right, with a message that says why. What no list here names is refused too. Text that no SQL is, which DuckDB's parser refuses too, is not refused but invalid (`invalid sql: …`, the [`bad_input` class](job-api.md#errors)): a string, a quoted name or a `/*` comment that never ends, an empty quoted name `""`, a backslash outside a string, and a `CASE` with no `WHEN`.
 
 ## `FROM` and joins
 
@@ -137,7 +137,7 @@ Runs:
 - `REGEXP_EXTRACT(x, pattern, group, options)` is what a group of the first match holds, by its number, or the whole match without one. It is `''` where nothing matches. A list of names for the groups is not supported.
 - `TRIM`, `LTRIM` and `RTRIM`, of spaces or of the characters named: `TRIM(x, '/.')` or `TRIM(LEADING '/' FROM x)`.
 - `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, `DATE_DIFF` and `DATE_SUB` ([Column types](#column-types)).
-- In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
+- In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `IS TRUE`, `IS DISTINCT FROM`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
 
 Refused:
 
@@ -148,7 +148,7 @@ Refused:
 - Casts of a float, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast, casts of a text to `BOOLEAN`, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
 - `CASE x WHEN` where `x` holds a subquery.
 - `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
-- `IS DISTINCT FROM`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT_ALL` and `HASH`.
+- `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT_ALL` and `HASH`.
 
 ## Column types
 

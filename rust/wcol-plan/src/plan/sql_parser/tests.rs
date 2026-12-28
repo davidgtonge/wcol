@@ -712,8 +712,8 @@ fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
 #[test]
 fn is_distinct_from_parses() {
     let where_ = |sql: &str| {
-        let query = parse_query(&format!("SELECT x FROM t WHERE {sql}")).unwrap();
-        format!("{:?}", query.where_.unwrap())
+        let query = format!("SELECT x FROM t WHERE {sql}");
+        format!("{:?}", parse_query(&query).unwrap().where_.unwrap())
     };
     let distinct = "a IS DISTINCT FROM b + 1";
     let query = format!("SELECT x FROM t WHERE {distinct}");

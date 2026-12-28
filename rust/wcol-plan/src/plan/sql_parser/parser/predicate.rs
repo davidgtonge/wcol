@@ -48,8 +48,8 @@ impl<'a> Parser<'a> {
                 negated: false,
             });
         }
-        // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | [NOT] BETWEEN | IS [NOT] NULL | IS [NOT] TRUE |
-        // IS [NOT] DISTINCT FROM <expr> | <cmp> <expr>
+        // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | [NOT] BETWEEN | IS [NOT] NULL |
+        // IS [NOT] TRUE | IS [NOT] DISTINCT FROM <expr> | <cmp> <expr>
         let left = self.parse_expr_bp(0)?;
 
         if self.eat(TokKind::KwIs)? {

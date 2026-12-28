@@ -1,28 +1,31 @@
 //! A query's result columns, and their names.
 
 use super::columns::find_column;
-use super::{window, Column, Columns, OutputItem, OutputSource};
+use super::scaled::Groups;
+use super::{window, Column, Columns, NumberKind, OutputItem, OutputSource};
 use crate::plan::sql_parser::{
     AggFn, BinOp, Expr, Fraction, Function, Ident, Quantile, QuantileAs, QuantileOf, SelectItem,
 };
 use std::ops::Range;
+use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types;
 
-/// An aggregate query's result columns, each the key or value `sources` gives a SELECT item
-/// and how it prints, named as `written` names it.
+/// An aggregate query's result columns, each the key or value of `groups` that `sources` gives a
+/// SELECT item, named as `written` names it.
 pub(super) fn group_items(
     select: &[SelectItem<'_>],
     written: &[SelectItem<'_>],
-    sources: Vec<(OutputSource, Print)>,
+    sources: &[OutputSource],
+    groups: &Groups,
     cols: &Columns<'_, '_>,
 ) -> Vec<OutputItem> {
     (select.iter().zip(written).zip(sources))
-        .map(|((item, written), (source, print))| OutputItem {
+        .map(|((item, written), &source)| OutputItem {
             name: item_name(written, cols.table),
             source,
-            print,
-            number: cols.number_kind(&item.expr),
+            print: groups.print(source, cols),
+            number: number(&item.expr, groups.column(source), cols),
         })
         .collect()
 }
@@ -45,20 +48,28 @@ pub(super) fn row_items(
                     name: column.name.to_string(),
                     source: OutputSource::Column(id),
                     print: column.print,
-                    number: cols.held_as(id),
+                    number: (column.kind != ColumnKind::Text).then(|| cols.held_as(id)),
                 }
             }));
             continue;
         }
         let id = picked.start;
+        let column = window::column(id, windows);
         out.push(OutputItem {
             name: item_name(written, cols.table),
             source: OutputSource::Column(id),
-            print: window::print(id, windows, cols),
-            number: cols.number_kind(&item.expr),
+            print: column.map_or(Print::Plain, |id| cols.print(id)),
+            number: number(&item.expr, column, cols),
         });
     }
     out
+}
+
+/// What DuckDB computes `expr` as, whose values are of the type of `column`'s, if of a column's:
+/// `None` of a text. A number a query writes is one, though a column may hold its digits.
+fn number(expr: &Expr<'_>, column: Option<u32>, cols: &Columns<'_, '_>) -> Option<NumberKind> {
+    let text = column.is_some_and(|id| cols.kind(id) == Some(ColumnKind::Text));
+    (matches!(expr, Expr::Number(_)) || !text).then(|| cols.number_kind(expr))
 }
 
 /// The name of the result column `item`: its alias, or its expression's name.
@@ -134,7 +145,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
             let op = match op {
                 BinOp::Pair => return format!("{}, {}", output_name(left), output_name(right)),
                 BinOp::Add => "+",
-                BinOp::Sub => "-",
+                BinOp::Sub | BinOp::Neg => "-",
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
                 BinOp::Rem => "%",

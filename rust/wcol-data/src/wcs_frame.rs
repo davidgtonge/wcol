@@ -64,15 +64,6 @@ pub struct Carry {
 }
 
 impl Carry {
-    /// A carry in `storage`, cleared: one already a longest frame long never allocates.
-    pub fn with_storage(mut storage: Vec<u8>) -> Self {
-        storage.clear();
-        Self {
-            bytes: storage,
-            copied: 0,
-        }
-    }
-
     /// The frame carried: its start, or all of it once complete.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes

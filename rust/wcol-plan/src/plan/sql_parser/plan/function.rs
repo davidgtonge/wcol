@@ -297,12 +297,12 @@ impl Columns<'_, '_> {
         })
     }
 
-    /// `value`, or its opposite where it is below 0.
+    /// `value`, or its opposite where it is not above 0: a DOUBLE's zero has a sign.
     fn absolute(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
         let value = self.operand(value)?;
-        let below = compare(value, CmpOp::Lt, Literal::Int(0));
+        let not_above = compare(value, CmpOp::LtEq, Literal::Int(0));
         let branch = Branch {
-            when: vec![below],
+            when: vec![not_above],
             then: self.opposite(value)?,
         };
         self.add(ColumnExpr::Case {

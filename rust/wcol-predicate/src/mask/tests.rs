@@ -40,26 +40,24 @@ fn retain_range_matches_retain_row() {
 }
 
 #[test]
-fn retain_run_clears_word_ranges() {
+fn clear_range_clears_word_ranges() {
     let mut mask = full_mask(4096);
-    retain_run(&mut mask, 0, 4096, false);
+    clear_range(&mut mask, 0, 4096);
     assert!(is_zero(&mask));
 
     let mut mask = full_mask(80);
-    retain_run(&mut mask, 5, 40, false);
+    clear_range(&mut mask, 5, 45);
     let mut seen = Vec::new();
     for_each_set(&mask, |row| seen.push(row));
     let expected: Vec<usize> = (0..5).chain(45..80).collect();
     assert_eq!(seen, expected);
 
     let mut mask = full_mask(32);
-    retain_run(&mut mask, 0, 32, false);
+    clear_range(&mut mask, 0, 32);
     assert_eq!(mask, vec![0]);
 
     let mut mask = full_mask(16);
-    retain_run(&mut mask, 4, 0, false);
-    assert_eq!(count(&mask), 16);
-    retain_run(&mut mask, 4, 8, true);
+    clear_range(&mut mask, 4, 4);
     assert_eq!(count(&mask), 16);
 }
 
@@ -100,18 +98,18 @@ fn rows_past_the_mask_panic_rather_than_pass_unfiltered() {
 #[test]
 fn clear_range_past_mask_clears_last_word() {
     let mut mask = full_mask(64);
-    retain_run(&mut mask, 10, 1000, false);
+    clear_range(&mut mask, 10, 1010);
     let mut seen = Vec::new();
     for_each_set(&mask, |row| seen.push(row));
     assert_eq!(seen, (0..10).collect::<Vec<_>>());
     assert_eq!(mask[1], 0);
 
     let mut mask = full_mask(40);
-    retain_run(&mut mask, 0, 100, false);
+    clear_range(&mut mask, 0, 100);
     assert!(is_zero(&mask));
 
     let mut mask = full_mask(40);
-    retain_run(&mut mask, 35, 200, false);
+    clear_range(&mut mask, 35, 235);
     let mut seen = Vec::new();
     for_each_set(&mask, |row| seen.push(row));
     assert_eq!(seen, (0..35).collect::<Vec<_>>());

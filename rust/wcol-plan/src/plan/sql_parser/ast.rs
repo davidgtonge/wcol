@@ -1,5 +1,6 @@
 //! Syntax tree of the hand-written SQL subset.
 
+use super::lexer::number;
 use super::Function;
 use super::NumberKind;
 use std::borrow::Cow;
@@ -368,7 +369,7 @@ impl<'a> CastType<'a> {
 pub enum Number<'a> {
     /// With a point or an exponent, as written: beside a DECIMAL its digits, else a double.
     Written(&'a str),
-    /// A subquery's DECIMAL, `units` of 10^-`scale`.
+    /// A subquery's DECIMAL, `units` of 10^-`scale`, or its integer SUM past 64 bits.
     Scaled { units: i128, scale: u8 },
     /// A subquery's finite double, and what DuckDB computes it as.
     Double(f64, NumberKind),
@@ -378,7 +379,7 @@ impl Number<'_> {
     /// The double nearest it.
     pub(super) fn double(self) -> Option<f64> {
         match self {
-            Self::Written(text) => text.parse().ok(),
+            Self::Written(text) => number(text).ok(),
             Self::Scaled { units, scale } => format!("{units}e-{scale}").parse().ok(),
             Self::Double(value, _) => Some(value),
         }
@@ -408,9 +409,12 @@ pub enum Expr<'a> {
     /// `*` without this many of its last columns, which a rewrite added ([`super::kept_rows`]):
     /// only a SELECT item.
     StarBut(usize),
-    /// `t.*`, each column of `t`: only a SELECT item, and none after [`super::qualify`], which
-    /// spells it out.
-    StarOf(Ident<'a>),
+    /// `t.*`, each column of `t`, or `*`, each of every table, without those `EXCLUDE` names: only
+    /// a SELECT item, and none after [`super::qualify`], which spells it out.
+    StarOf {
+        table: Option<Ident<'a>>,
+        exclude: Vec<Ident<'a>>,
+    },
     Ident(Ident<'a>),
     /// `t.c`, a column named with its table, which planning lowers to `c`, but in a join, where
     /// it names a side's column.
@@ -787,6 +791,9 @@ pub enum QuantileAs {
 pub enum BinOp {
     Add,
     Sub,
+    /// `-right`, whose left is 0: `0 - right`, but that of a DOUBLE's zero, the one of the other
+    /// sign.
+    Neg,
     Mul,
     Div,
     Rem,

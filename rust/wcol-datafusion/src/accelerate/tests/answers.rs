@@ -652,11 +652,18 @@ async fn files_are_read_however_compressed() {
     let folder = Folder::new("compressed");
     let sql = "SELECT text, i32, COUNT(*), MAX(id) FROM t GROUP BY text, i32 LIMIT 100000";
     let not_read = Some("compressed as this build of WCOL does not read");
+    let without = |is_built: bool| not_read.filter(|_| !is_built);
     for (by, why) in [
         (Compression::UNCOMPRESSED, None),
         (Compression::SNAPPY, None),
-        (Compression::ZSTD(Default::default()), not_read),
-        (Compression::GZIP(Default::default()), not_read),
+        (
+            Compression::ZSTD(Default::default()),
+            without(cfg!(feature = "zstd")),
+        ),
+        (
+            Compression::GZIP(Default::default()),
+            without(cfg!(feature = "gzip")),
+        ),
         (Compression::BROTLI(Default::default()), not_read),
         (Compression::LZ4_RAW, not_read),
     ] {

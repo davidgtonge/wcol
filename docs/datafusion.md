@@ -10,11 +10,11 @@ names may still change.
 
 ```toml
 [dependencies]
-wcol = { git = "https://github.com/davidgtonge/wcol", rev = "...", default-features = false, features = ["zstd"] }
 wcol-datafusion = { git = "https://github.com/davidgtonge/wcol", rev = "..." }
 ```
 
-To a program that has DataFusion already it adds WCOL's own crates and three small ones.
+To a program that has DataFusion already it adds WCOL's own crates and three small ones. WCOL itself
+is in it, as `wcol_datafusion::wcol`.
 
 ## DataFusion's own tables, made faster
 
@@ -123,8 +123,8 @@ as long as DataFusion.
   file says that it is. So do columns of unsigned integers, decimals,
   lists, bytes, and timestamps but those of microseconds without a time zone.
 - **Files compressed as WCOL was not built to read stay too.** It reads Snappy always, ZSTD with
-  `wcol`'s feature `zstd`, and gzip with `gzip`. DataFusion reads both, so without the features
-  these files are just no faster.
+  the feature `zstd`, which is on by default, and gzip with `gzip`. DataFusion reads both, so without
+  the features these files are just no faster.
 - **It is decided as a query is planned.** `EXPLAIN` shows WCOL's part as `WcolExec`, with its SQL,
   and `EXPLAIN VERBOSE` says why there is none.
 - **Text that is not UTF-8,** which Parquet does not allow, fails in DataFusion. WCOL does not look
@@ -197,8 +197,8 @@ use std::sync::Arc;
 
 use datafusion::error::Result;
 use datafusion::prelude::{DataFrame, SessionContext};
-use wcol::query::{Limits, Tables};
-use wcol::Threads;
+use wcol_datafusion::wcol::query::{Limits, Tables};
+use wcol_datafusion::wcol::Threads;
 use wcol_datafusion::WcolTable;
 
 /// The URLs of one region, of `tables`' table `hits`.
@@ -247,8 +247,8 @@ theirs. Two columns may not have the same name.
 use std::error::Error;
 
 use datafusion::prelude::SessionContext;
-use wcol::query::Tables;
 use wcol_datafusion::arrow_table;
+use wcol_datafusion::wcol::query::Tables;
 
 /// `tables`, and DataFusion's table `orders`.
 async fn with_orders(context: &SessionContext, tables: Tables) -> Result<Tables, Box<dyn Error>> {

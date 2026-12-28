@@ -6,11 +6,13 @@ use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::output::{output_name, unfiltered};
 use super::scaled::{literal, Groups, Held};
-use super::{Column, Columns, NotNumbers, Numbers, PlanError, TYPED};
+use super::{Column, Columns, NotNumbers, NumberKind, Numbers, PlanError, TYPED};
 use crate::plan::logical::Having;
 use crate::plan::sql_parser::unnest::reads;
 use crate::plan::sql_parser::walk::{children, visit_mut};
-use crate::plan::sql_parser::{AggFn, BinOp, CastKind, Expr, Function, Ident, Over, SpreadOf};
+use crate::plan::sql_parser::{
+    AggFn, BinOp, CastKind, Expr, Function, Ident, Number, Over, SpreadOf,
+};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::result_columns::Print;
@@ -100,7 +102,7 @@ fn count_bound(
         ));
     };
     let aggregate = aggregate_of(*func, arg, *distinct, cols)?;
-    if !matches!(aggregate.kind, AggKind::Count | AggKind::CountStar) {
+    if !aggregate.is_count() {
         return Err(PlanError::Unsupported(
             "HAVING over an aggregate other than COUNT",
         ));
@@ -157,7 +159,7 @@ pub(super) fn group_operand(
         let operand = aggregate_operand(*func, arg, *distinct, cols, groups);
         // Asked only of one that failed or reads a text, as asking copies the columns.
         let of_text = |added: &AggExpr| {
-            let kind = added.column.and_then(|id| cols.kind(id));
+            let kind = added.column().and_then(|id| cols.kind(id));
             kind == Some(ColumnKind::Text)
         };
         if operand.is_err() || groups.agg.aggregates[planned..].iter().any(of_text) {
@@ -174,6 +176,9 @@ pub(super) fn group_operand(
         if let Some((units, scale)) = number.scaled() {
             return Ok(groups.add(GroupValue::Constant(units), Held::Decimal(scale)));
         }
+        if let &Number::Scaled { units, scale: 0 } = number {
+            return Ok(groups.integer(units));
+        }
     }
     match expr_to_literal(expr) {
         Some(Literal::Int(value)) => return Ok(Operand::Int(value)),
@@ -186,10 +191,17 @@ pub(super) fn group_operand(
         None => {}
     }
     let (op, left, right) = match expr {
+        Expr::Binary {
+            op: BinOp::Neg,
+            right,
+            ..
+        } if cols.number_kind(right) == NumberKind::Double => {
+            return groups.compute(ValueOp::Mul, right, &Expr::Int(-1), cols);
+        }
         Expr::Binary { op, left, right } => {
             let op = match op {
                 BinOp::Add => ValueOp::Add,
-                BinOp::Sub => ValueOp::Sub,
+                BinOp::Sub | BinOp::Neg => ValueOp::Sub,
                 BinOp::Mul => ValueOp::Mul,
                 BinOp::Div => ValueOp::Div,
                 BinOp::Rem => return Err(PlanError::Unsupported("% over aggregates")),
@@ -309,7 +321,7 @@ fn aggregate_operand(
     let aggregate = aggregate_of(func, arg, distinct, cols)?;
     let operand = Operand::Aggregate(add_new(&mut groups.agg.aggregates, aggregate));
     // The average of a DECIMAL's units is a double, and so is that of its values.
-    match (func, aggregate.column.and_then(|id| cols.scale(id))) {
+    match (func, aggregate.column().and_then(|id| cols.scale(id))) {
         (AggFn::Avg, Some(scale @ 1..)) => groups.float(operand, Held::Decimal(scale)),
         _ => Ok(operand),
     }
@@ -365,14 +377,11 @@ fn variance(
 
 /// The variance of `column`, or the covariance of its pairs, as an aggregate of `groups`.
 fn variance_of(column: u32, over: Over, groups: &mut Groups) -> Operand {
-    let aggregate = AggExpr {
-        kind: match over {
-            Over::Population => AggKind::VarPop,
-            Over::Sample => AggKind::VarSamp,
-        },
-        column: Some(column),
-        offset: 0,
+    let kind = match over {
+        Over::Population => AggKind::VarPop,
+        Over::Sample => AggKind::VarSamp,
     };
+    let aggregate = AggExpr::of(kind, column);
     Operand::Aggregate(add_new(&mut groups.agg.aggregates, aggregate))
 }
 
@@ -466,7 +475,7 @@ fn between(
         Ok(Held::Int | Held::Float) => None,
         Err(_) => {
             let column = match operands[0] {
-                Operand::Aggregate(at) => groups.agg.aggregates[at as usize].column,
+                Operand::Aggregate(at) => groups.agg.aggregates[at as usize].column(),
                 _ => None,
             };
             return Err(PlanError::NotNumbers(Box::new(NotNumbers {
@@ -527,11 +536,7 @@ fn aggregate_of(
     cols: &mut Columns<'_, '_>,
 ) -> Result<AggExpr, PlanError> {
     if matches!((func, arg), (AggFn::Count, Expr::Star)) {
-        return Ok(AggExpr {
-            column: None,
-            kind: AggKind::CountStar,
-            offset: 0,
-        });
+        return Ok(AggExpr::CountStar);
     }
     let (column, offset) =
         agg_arg(arg, cols)?.ok_or(PlanError::Unsupported("aggregate argument is not a column"))?;
@@ -545,12 +550,12 @@ fn aggregate_of(
         (Print::Plain, _) => {}
         (Print::Decimal { .. }, _) | (_, AggKind::Min | AggKind::Max) => {}
         (_, AggKind::Sum | AggKind::Avg) => return Err(PlanError::Unsupported(TYPED)),
-        (_, AggKind::Count | AggKind::CountDistinct | AggKind::CountStar) => {}
+        (_, AggKind::Count | AggKind::CountDistinct) => {}
         (_, AggKind::ApproxDistinct | AggKind::VarPop | AggKind::VarSamp) => {}
     }
-    Ok(AggExpr {
-        column: Some(column),
+    Ok(AggExpr::Of {
         kind,
+        column,
         offset,
     })
 }
@@ -594,11 +599,7 @@ fn sum_plus(func: AggFn, arg: &Expr<'_>, columns: &[Column<'_>]) -> Option<(u32,
 
 /// `SUM(x)` and `COUNT(x)` of column `x`.
 fn sum_and_count(column: u32) -> [AggExpr; 2] {
-    [AggKind::Sum, AggKind::Count].map(|kind| AggExpr {
-        kind,
-        column: Some(column),
-        offset: 0,
-    })
+    [AggKind::Sum, AggKind::Count].map(|kind| AggExpr::of(kind, column))
 }
 
 /// The column an aggregate reads, and the small integer it adds to each value (`MIN(x + 1)`,

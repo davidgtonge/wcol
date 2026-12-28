@@ -84,3 +84,16 @@ COPY (
       (2, 0.1), (2, 'nan'), (2, 1e10), (2, NULL), (3, 1.5), (3, 'inf'), (3, 'inf'), (3, -2.25),
       (4, '-inf'), (4, 'inf'), (4, NULL), (5, 'nan'), (5, 'nan'), (6, NULL)) u(g, v))
 ) TO 'tests/fixtures/features/floats.parquet' (FORMAT parquet);
+
+-- Orders as a data warehouse's models read them: times without a zone, with one, in milliseconds
+-- and in nanoseconds, a BOOLEAN and a text, each some NULL; by DuckDB 2.0.1.
+COPY (SELECT i::INTEGER AS id, (i * 7 % 6)::BIGINT AS customer,
+             (ARRAY['paid', 'open', 'void', NULL])[i * 5 % 7 % 4 + 1] AS status,
+             DATE '2026-01-01' + (i * 11 % 40)::INTEGER AS day,
+             TIMESTAMP '2026-01-01 10:00:00.000001' + INTERVAL (i * 13 % 40 * 100003) SECOND AS created_at,
+             CASE WHEN i % 9 <> 4 THEN TIMESTAMPTZ '2026-02-01 00:30:00.5+00' - INTERVAL (i * 17 % 40 * 1801) SECOND END AS seen_at,
+             (TIMESTAMP '1969-12-31 23:59:59.75' + INTERVAL (i * 250) MILLISECOND)::TIMESTAMP_MS AS sent_ms,
+             (TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (i) DAY)::TIMESTAMP_NS AS sent_ns,
+             CASE WHEN i % 7 <> 3 THEN i * 5 % 3 = 0 END AS gift,
+             (i * 37 % 101) / 8.0::DOUBLE AS amount
+      FROM range(40) t(i)) TO 'tests/fixtures/features/orders.parquet' (FORMAT parquet);

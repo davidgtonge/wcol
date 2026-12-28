@@ -106,8 +106,8 @@ pub struct OutputItem {
     pub name: String,
     pub source: OutputSource,
     pub print: Print,
-    /// What DuckDB computes it as, where it is a number.
-    pub number: NumberKind,
+    /// What DuckDB computes it as: `None` of a text.
+    pub number: Option<NumberKind>,
 }
 
 /// Where one result column comes from.
@@ -410,9 +410,9 @@ fn plan_groups(
         let source = source(operand).ok_or(PlanError::Unsupported(
             "selected column is neither a key nor an aggregate",
         ))?;
-        sources.push((source, groups.print(source, cols)));
+        sources.push(source);
     }
-    let output = group_items(&query.select, written, sources, cols);
+    let output = group_items(&query.select, written, &sources, &groups, cols);
     Ok((Body::Aggregate(groups.agg), sort, output))
 }
 
@@ -521,7 +521,7 @@ fn scanned(plan: &WcolLogicalPlan, on: &JoinOn, columns: usize) -> Vec<u32> {
     match &plan.body {
         Body::Aggregate(agg) => {
             scanned.extend(&agg.group_by);
-            scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
+            scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column()));
         }
         Body::Rows { project, windows } => {
             scanned.extend(project.iter().flatten());

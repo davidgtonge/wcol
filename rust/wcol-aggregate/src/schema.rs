@@ -548,10 +548,10 @@ fn keys(kinds: &[KeyKind], specs: &[AggSpec]) -> Result<Keys, ConfigError> {
 
 mod row_key;
 
-pub use row_key::{
-    canonical_key_hash, key_hash, key_len, null_key, put_key, read_key, KeyError, Part,
-};
+#[cfg(feature = "test-support")]
+pub use row_key::canonical_key_hash;
 pub(crate) use row_key::{group_hash, is_canonical_key, packed_key_check};
+pub use row_key::{key_hash, key_len, null_key, put_key, read_key, KeyError, Part};
 
 #[cfg(test)]
 mod tests;

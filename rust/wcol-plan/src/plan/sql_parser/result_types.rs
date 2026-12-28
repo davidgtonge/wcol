@@ -269,7 +269,7 @@ impl<'a> Scope<'_, 'a> {
             Expr::Call { function, args, .. } => return self.call(*function, args),
             Expr::Star
             | Expr::StarBut(_)
-            | Expr::StarOf(_)
+            | Expr::StarOf { .. }
             | Expr::Resolved { .. }
             | Expr::ColumnOr { .. } => {
                 return Err(PlanError::Unsupported(
@@ -453,9 +453,9 @@ fn computed(op: BinOp, mut sides: [(&Expr<'_>, Typed); 2]) -> Result<Typed, Plan
             let precision = precision.max(COMPUTED_DIGITS);
             Some(Decimal { precision, scale })
         }
-        (BinOp::Add | BinOp::Sub, Some(Boolean | Int32)) => Some(Int53),
+        (BinOp::Add | BinOp::Sub | BinOp::Neg, Some(Boolean | Int32)) => Some(Int53),
         (BinOp::Mul, Some(Boolean | Int32 | Int53)) => Some(Int64),
-        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Rem, both) => both,
+        (BinOp::Add | BinOp::Sub | BinOp::Neg | BinOp::Mul | BinOp::Rem, both) => both,
     })
 }
 

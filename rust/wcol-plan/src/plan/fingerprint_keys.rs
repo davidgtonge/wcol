@@ -105,8 +105,7 @@ pub(crate) fn top_counts(logical: &WcolLogicalPlan) -> Option<(u64, u64, u32)> {
     let Body::Aggregate(agg) = &logical.body else {
         return None;
     };
-    let counts = (agg.aggregates.iter())
-        .all(|aggregate| matches!(aggregate.kind, AggKind::CountStar | AggKind::Count));
+    let counts = (agg.aggregates.iter()).all(|aggregate| aggregate.is_count());
     let computed = |key: u32| logical.computed.iter().any(|column| column.id == key);
     let mut read = agg.group_by.iter().filter(|&&key| !computed(key));
     let (Some(&key), None) = (read.next(), read.next()) else {
@@ -208,11 +207,7 @@ fn by_fingerprint(
     });
     agg.group_by = vec![low, high];
     agg.computed.clear();
-    agg.aggregates.push(AggExpr {
-        kind: AggKind::Min,
-        column: Some(row_id),
-        offset: 0,
-    });
+    agg.aggregates.push(AggExpr::of(AggKind::Min, row_id));
     plan.columns.push(row_id);
     let sort = std::mem::take(&mut plan.sort);
     let by_print = [low, high].map(|part| SortKey {
@@ -230,7 +225,7 @@ fn by_fingerprint(
             name: format!("__picked{index}"),
             source: OutputSource::Aggregate(index),
             print: Print::Plain,
-            number: NumberKind::Integer,
+            number: Some(NumberKind::Integer),
         })
         .collect();
     Some(FingerprintQuery {
@@ -470,10 +465,9 @@ mod tests {
         assert_eq!(exprs, vec![(3, low), (4, high)]);
         let agg = plan.aggregate().unwrap();
         assert_eq!(agg.group_by, vec![3, 4]);
-        let kinds: Vec<_> = agg.aggregates.iter().map(|a| (a.kind, a.column)).collect();
         assert_eq!(
-            kinds,
-            vec![(AggKind::CountStar, None), (AggKind::Min, Some(2))]
+            agg.aggregates,
+            [AggExpr::CountStar, AggExpr::of(AggKind::Min, 2)]
         );
         assert!(agg.computed.is_empty());
         let targets: Vec<_> = plan

@@ -15,7 +15,7 @@ Runs:
 - `USING (k)` in place of `ON a.k = b.k`, of one column or several. The query may then name `k` alone.
 - Tables separated by commas, `FROM a, b WHERE a.k = b.k`. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
 - `CROSS JOIN` with a query of one row, or with an equality of the two sides in `WHERE`.
-- `SELECT *`, every column of every table in the order you write them, a `USING` column once, and `SELECT t.*`, those of one of them, beside other items too.
+- `SELECT *`, every column of every table in the order you write them, a `USING` column once, and `SELECT t.*`, those of one of them, beside other items too. `* EXCLUDE (a, b)` and `t.* EXCLUDE a` leave the named columns out.
 
 In a join, a column needs no table's name if only one table has it. If two have it, name the table. In a subquery, a column that its own tables lack is the outer query's.
 
@@ -52,7 +52,7 @@ Refused:
 
 Runs:
 
-- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`. A value of no rows is NULL, and one of several is an error.
+- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is NULL, and one of several is an error.
 - A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
 - `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
 
@@ -62,7 +62,8 @@ Refused:
 - `EXISTS`, or an `IN` that depends on the outer row, inside an `OR`; `EXISTS` in `SELECT`.
 - `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
-- A subquery of a `TIME`, `TIMESTAMP` or `UUID` column.
+- A subquery of a `TIME` or `UUID` column, or of a `TIMESTAMP` in nanoseconds.
+- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`, and its `TIMESTAMP` in `CASE` or `COALESCE`.
 - `NOT IN` of more than 4 MiB of values (about 65,000 numbers) with a NULL among them.
 - `GROUP BY` or `HAVING` of an alias beside several subqueries that depend on the outer row. Write the expression out.
 
@@ -144,7 +145,7 @@ Refused:
 - `CASE x WHEN` where `x` holds a subquery.
 - A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
 - `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
-- `IS DISTINCT FROM`, `* EXCLUDE`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
+- `IS DISTINCT FROM`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
 
 ## Column types
 
@@ -182,6 +183,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - `SUM` and `AVG` take numbers and `DECIMAL`. The `AVG` of a `DECIMAL` is a float.
 - Arithmetic of a `DECIMAL` is exact. `+`, `-` and `%` keep as many digits after the point as the side with more, and `*` as many as both together. Next to a float, or divided, it becomes a float. `ABS`, `SIGN`, `GREATEST`, `LEAST`, `CASE`, `COALESCE` and `NULLIF` take one too. The `DECIMAL` a subquery gives, as `(SELECT MAX(price) FROM t)`, is exact as well.
 - A `DECIMAL` computed for a row has at most 18 digits after its point and must fit in 64 bits, or the query fails. DuckDB has 38 digits and 128 bits. A `SUM` may be larger.
+- An integer `SUM` past 64 bits that a subquery gives is exact as a result column and in a comparison. In arithmetic, `CASE`, `COALESCE`, `GREATEST` or `LEAST` of a row it is the float nearest it.
 - `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE`, `SECOND` or `MILLISECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
 - `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'millisecond'`, is a `TIMESTAMP`.
 - `DATE_DIFF` counts the boundaries crossed, and `DATE_SUB` the whole units, from `'year'` to `'millisecond'`: from 23:00 to 01:00 is a day by the first and none by the second. Between two `TIMESTAMP`s in UTC with microseconds `DATE_SUB` is exact, and DuckDB's may differ.

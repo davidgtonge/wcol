@@ -6,12 +6,13 @@
 use std::borrow::Cow;
 
 use super::lower::{lower, same_name, Nested, Read};
-use super::plan::has_aggregate;
+use super::plan::{has_aggregate, MICROS_PER_DAY};
 use super::walk::{children, exprs, nested};
 use super::{
     Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, SelectItem, SetOp, Source,
     Subquery, Written,
 };
+use wcol_data::date::civil_from_days;
 
 /// What a nested query gave, by its id, once the steps before it ran.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,11 +35,18 @@ pub enum Value {
         units: i128,
         scale: u8,
     },
+    /// An integer SUM past 64 bits.
+    Sum(i128),
     /// A finite double, and what DuckDB computes it as.
     Float(f64, NumberKind),
     Text(String),
     /// A day, as `YYYY-MM-DD`.
     Date(String),
+    /// A TIMESTAMP, or a TIMESTAMPTZ if `utc`: microseconds from 1970-01-01, UTC.
+    Timestamp {
+        micros: i64,
+        utc: bool,
+    },
     Null,
 }
 
@@ -57,12 +65,26 @@ impl Value {
         match self {
             Self::Int(value) => Expr::Int(*value),
             &Self::Decimal { units, scale } => Expr::Number(Number::Scaled { units, scale }),
+            &Self::Sum(units) => Expr::Number(Number::Scaled { units, scale: 0 }),
             &Self::Float(value, kind) => Expr::Number(Number::Double(value, kind)),
             Self::Text(text) => Expr::Str(Cow::Borrowed(text)),
             Self::Date(day) => Expr::cast(Expr::Str(Cow::Borrowed(day)), "date"),
+            &Self::Timestamp { micros, utc } => {
+                let ty = if utc { "timestamptz" } else { "timestamp" };
+                Expr::cast(Expr::Str(Cow::Owned(time_text(micros))), ty)
+            }
             Self::Null => Expr::Null,
         }
     }
+}
+
+/// `micros` from 1970-01-01, of the years 1 to 9999, as `YYYY-MM-DD HH:MM:SS.ffffff`.
+fn time_text(micros: i64) -> String {
+    let (year, month, day) = civil_from_days(micros.div_euclid(MICROS_PER_DAY));
+    let of_day = micros.rem_euclid(MICROS_PER_DAY);
+    let (seconds, fraction) = (of_day / 1_000_000, of_day % 1_000_000);
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{seconds:02}.{fraction:06}")
 }
 
 /// `query` as a query of one table, each query it reads merged into it ([`lower`]), and its

@@ -3,7 +3,7 @@ use wcol_aggregate::{canonical_key_hash, frame, pack, schema, table};
 use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_data::error::ErrorClass;
 use wcol_data::{encode_frame, FRAME_END};
-use wcol_exec::program::types::{AggExpr, AggKind};
+use wcol_exec::program::types::AggExpr;
 use wcol_exec::tasks::reduce::encode_program;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::transport::port_budget::Slots;
@@ -22,21 +22,13 @@ fn region() -> CatalogColumn {
     }
 }
 
-fn count_star() -> AggExpr {
-    AggExpr {
-        kind: AggKind::CountStar,
-        column: None,
-        offset: 0,
-    }
-}
-
 /// A reducer of COUNT(*) by [`region`], reading `inputs` scans.
 fn program(inputs: u32) -> Vec<u8> {
     encode_program(&HashReducerProgram {
         producer_count: inputs,
         catalog: vec![region()],
         group_by: vec![0],
-        aggregates: vec![count_star()],
+        aggregates: vec![AggExpr::CountStar],
         skip: 0,
         fetch: None,
         cut: wcol_aggregate::Cut::None,
@@ -58,7 +50,8 @@ fn ended() -> Vec<u8> {
 /// A scan edge that carried `groups` groups of one row each, and its end.
 fn scanned(groups: i64) -> Vec<u8> {
     const FRAME_GROUPS: usize = 1_000;
-    let schema = wcol_exec::tasks::reduce::schema(&[0], &[count_star()], &[region()]).unwrap();
+    let schema =
+        wcol_exec::tasks::reduce::schema(&[0], &[AggExpr::CountStar], &[region()]).unwrap();
     let packing = schema.packing();
     let mut key = vec![0; schema.max_key_bytes()];
     let mut out = vec![0; wcol_aggregate::stream::MAX_FRAME];

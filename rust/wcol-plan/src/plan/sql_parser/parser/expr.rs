@@ -52,8 +52,8 @@ impl<'a> Parser<'a> {
                 self.grow()?;
                 // The lowest integer's digits are past an i64 without their sign, so they are
                 // read with it; any others past one are below it.
-                if self.cur.kind == TokKind::Int && self.cur.lex.parse::<i64>().is_err() {
-                    if self.cur.lex.parse::<u64>() != Ok(i64::MIN.unsigned_abs()) {
+                if self.cur.kind == TokKind::Int && number::<i64>(self.cur.lex).is_err() {
+                    if number::<u64>(self.cur.lex) != Ok(i64::MIN.unsigned_abs()) {
                         return Err(ParseError::unsupported(
                             "an integer below -9223372036854775808",
                             minus,
@@ -63,7 +63,7 @@ impl<'a> Parser<'a> {
                     return Ok(Expr::Int(i64::MIN));
                 }
                 let e = self.parse_expr_bp(2)?; // binding power so -1+2 is (-1)+2
-                Ok(Expr::binary(BinOp::Sub, Expr::Int(0), e))
+                Ok(Expr::binary(BinOp::Neg, Expr::Int(0), e))
             }
             TokKind::Star => {
                 self.bump()?;
@@ -90,7 +90,7 @@ impl<'a> Parser<'a> {
                 let t = self.cur;
                 self.bump()?;
                 // Digits alone, which only fail to parse past an i64.
-                let v = t.lex.parse::<i64>().map_err(|_| {
+                let v = number::<i64>(t.lex).map_err(|_| {
                     ParseError::unsupported("an integer above 9223372036854775807", t.start)
                 })?;
                 Ok(Expr::Int(v))
@@ -169,7 +169,10 @@ impl<'a> Parser<'a> {
             self.parse_over(call)
         } else if self.eat(TokKind::Dot)? {
             if self.eat(TokKind::Star)? {
-                return Ok(Expr::StarOf(id));
+                return Ok(Expr::StarOf {
+                    table: Some(id),
+                    exclude: Vec::new(),
+                });
             }
             let (mut within, mut table) = (Vec::new(), (start, id));
             let mut column = self.parse_part()?;
@@ -205,7 +208,7 @@ impl<'a> Parser<'a> {
         self.bump()?;
         let mut text = match count.kind {
             TokKind::Str => string_value(count.lex),
-            _ => count.lex.into(),
+            _ => count.lex.replace('_', "").into(),
         };
         // `INTERVAL '1' "day"` is of no unit, and named day.
         if self.cur.kind == TokKind::Ident && interval_unit(self.cur.lex).is_some() {

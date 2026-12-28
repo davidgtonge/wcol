@@ -385,29 +385,50 @@ impl Groups {
         self.add(GroupValue::Apply(Apply { op, left, right }), held)
     }
 
-    /// How result column `source` prints: as the column it is, or the column a SUM, MIN or MAX
-    /// aggregates, or the DECIMAL computed; any other value, or a count, plain.
-    pub fn print(&self, source: OutputSource, cols: &Columns<'_, '_>) -> Print {
-        let column = match source {
+    /// The column that result column `source` is, or that a SUM, MIN or MAX aggregates.
+    pub fn column(&self, source: OutputSource) -> Option<u32> {
+        match source {
             OutputSource::Column(id) => Some(id),
             OutputSource::Key(at) => self.agg.group_by.get(at as usize).copied(),
-            OutputSource::Aggregate(at) => match self.agg.aggregates.get(at as usize) {
-                Some(of) if of.kind.value() == AggValue::OfColumn => of.column,
-                Some(_) => None,
-                None => match self.held.get(at as usize - self.agg.aggregates.len()) {
-                    Some(&Held::Decimal(scale)) => return Print::Decimal { scale },
-                    _ => None,
-                },
+            OutputSource::Aggregate(at) => match self.agg.aggregates.get(at as usize)?.value() {
+                AggValue::OfColumn(id) => Some(id),
+                AggValue::Count | AggValue::Float => None,
             },
+        }
+    }
+
+    /// How result column `source` prints: as its [`Self::column`], or the DECIMAL computed; any
+    /// other value, or a count, plain.
+    pub fn print(&self, source: OutputSource, cols: &Columns<'_, '_>) -> Print {
+        let computed = match source {
+            OutputSource::Aggregate(at) => (at as usize)
+                .checked_sub(self.agg.aggregates.len())
+                .and_then(|at| self.held.get(at)),
+            _ => None,
         };
-        column.map_or(Print::Plain, |id| cols.print(id))
+        match computed {
+            Some(&Held::Decimal(scale)) => Print::Decimal { scale },
+            _ => (self.column(source)).map_or(Print::Plain, |id| cols.print(id)),
+        }
+    }
+
+    /// The integer `value`: past 64 bits, computed of two within them, as 128 hold it.
+    pub fn integer(&mut self, value: i128) -> Operand {
+        const HIGH: i64 = 1 << 62;
+        if let Ok(value) = i64::try_from(value) {
+            return self.add(GroupValue::Constant(value), Held::Int);
+        }
+        let high = self.integer(value.div_euclid(HIGH.into()));
+        let high = self.apply(ValueOp::Mul, high, Operand::Int(HIGH), Held::Int);
+        let low = self.integer(value.rem_euclid(HIGH.into()));
+        self.apply(ValueOp::Add, high, low, Held::Int)
     }
 
     /// How `operand` is held. A date's or time's integer is not the value it prints, and a text
     /// is no number: either is refused.
     pub fn held(&self, operand: Operand, cols: &Columns<'_, '_>) -> Result<Held, PlanError> {
         let column = |id: Option<u32>| {
-            // Only COUNT(*) has no column, and a key is one of the keys.
+            // A key is one of the keys.
             let id = id.ok_or(PlanError::Bug("a group's operand has no column"))?;
             match (cols.kind(id), cols.print(id), cols.ty(id)) {
                 (_, Print::Decimal { scale }, _) => Ok(Held::Decimal(scale)),
@@ -424,14 +445,11 @@ impl Groups {
             Operand::Float(_) => Ok(Held::Float),
             Operand::Key(at) => column(self.agg.group_by.get(at as usize).copied()),
             Operand::Computed(at) => Ok(self.held[at as usize]),
-            Operand::Aggregate(at) => {
-                let aggregate = self.agg.aggregates[at as usize];
-                match aggregate.kind.value() {
-                    AggValue::OfColumn => column(aggregate.column),
-                    AggValue::Float => Ok(Held::Float),
-                    AggValue::Count => Ok(Held::Int),
-                }
-            }
+            Operand::Aggregate(at) => match self.agg.aggregates[at as usize].value() {
+                AggValue::OfColumn(id) => column(Some(id)),
+                AggValue::Float => Ok(Held::Float),
+                AggValue::Count => Ok(Held::Int),
+            },
         }
     }
 

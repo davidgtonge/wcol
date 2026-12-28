@@ -242,6 +242,29 @@ fn a_star_of_one_table_stays_one() {
     }
 }
 
+/// The columns that are left, however few tables are read; one a USING joins is there but once.
+#[test]
+fn a_star_leaves_out_what_exclude_names() {
+    for (star, columns) in [
+        ("* EXCLUDE (x) FROM a", "ak, both FROM a"),
+        ("t.* EXCLUDE BOTH, x FROM a t", "ak, x, x FROM a t"),
+        (
+            "* EXCLUDE (both, z) FROM a JOIN b ON ak = bk JOIN c ON ak = ck",
+            "a.ak, a.x, b.bk, b.y, c.ck FROM a JOIN b ON a.ak = b.bk JOIN c ON a.ak = c.ck",
+        ),
+        (
+            "* EXCLUDE (both) FROM a JOIN b USING (both)",
+            "a.ak, a.x, b.bk, b.y FROM a JOIN b ON a.both = b.both",
+        ),
+        (
+            "* EXCLUDE (n) FROM (SELECT x, 1 AS n FROM a) d",
+            "x FROM (SELECT x, 1 AS n FROM a) d",
+        ),
+    ] {
+        qualifies(&format!("SELECT {star}"), &format!("SELECT {columns}"));
+    }
+}
+
 /// A nested query's columns are named for its reader as DuckDB names them: an expression by its
 /// text, and one of a name before it by a number too.
 #[test]
@@ -283,6 +306,12 @@ fn a_star_that_names_no_one_column_each_is_refused() {
         (
             "SELECT * FROM c, (SELECT x AS y, *, x AS y FROM a) d",
             "two columns of one name",
+        ),
+        ("SELECT * EXCLUDE (ak, y) FROM a", "unknown column \"y\""),
+        ("SELECT * EXCLUDE (ck, z) FROM c", "leaves no column"),
+        (
+            "SELECT * EXCLUDE (y) FROM (SELECT x AS y, *, x AS y FROM a) d",
+            "does not know apart",
         ),
     ] {
         let mut query = parse_query(sql).unwrap();

@@ -245,7 +245,9 @@ fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedC
             let values = values.view().iter().zip(&column.present).map(scaled);
             OwnedData::I64(IntVec::I64(values.collect::<WcolResult<_>>()?))
         }
-        (OwnedData::F64(_), ResultType::Decimal { .. }) if has_value(&column.present) => {
+        (OwnedData::F64(_), ResultType::Decimal { .. } | ResultType::IntegerSum)
+            if has_value(&column.present) =>
+        {
             return Err(past())
         }
         _ => {
@@ -256,8 +258,8 @@ fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedC
     Ok(OwnedColumn { data, ..column })
 }
 
-/// Why a DECIMAL that JSON prints as the double nearest it is no typed value.
-const PAST: &str = "a DECIMAL past 64 bits as a typed value: write CAST(x AS DOUBLE)";
+/// Why a number that JSON prints as the double nearest it is no typed value.
+const PAST: &str = "a number past 64 bits as a typed value: write CAST(x AS DOUBLE)";
 
 /// Whether a presence vector marks a row that is not NULL.
 fn has_value(present: &[u8]) -> bool {

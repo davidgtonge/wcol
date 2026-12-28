@@ -9,7 +9,7 @@ use crate::plan::physical_plan::{
     MAX_REQUEST_BYTES, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
-use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
+use crate::plan::scans::{best_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
@@ -311,7 +311,7 @@ pub(crate) fn node_programs(
             let mut program =
                 scan_program(plan, node, source, &computed, &catalog, sizing, results)?;
             top_k_ranges(&mut program, &table.metadata.objects);
-            best_units_first(&mut own_units, &program);
+            best_first(&mut own_units, &mut program);
             // Planned over its table's objects alone, it reads them where they stand in the job.
             program.source.shift(table.first_source)?;
             // Units are of one object, whose scans share them.

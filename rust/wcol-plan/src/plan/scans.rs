@@ -236,49 +236,50 @@ pub fn top_k_ranges(program: &mut ScanProgram, objects: &[ParquetObject]) {
     }
 }
 
-/// A top-k scan's `units` in the order they may hold its best rows, by its first key's footer
-/// bounds ([`top_k_ranges`]): the least key any of a unit's row groups may hold first, or the
-/// greatest descending; a unit with a row group of no bounds last, and ties in their order.
-/// Its bound then tightens on its first units and passes over those after them unread. Other
-/// scans' units keep their order.
-pub fn best_units_first(units: &mut [u32], program: &ScanProgram) {
+/// Puts first what a top-k scan reads that may hold its best rows, by its first key's footer
+/// bounds ([`top_k_ranges`]): the least key any of its row groups may hold, or the greatest
+/// descending; without bounds last, and ties in their order. Its bound then tightens on what it
+/// reads first and passes over the rest unread. That is `units`, its queue, where it claims, and
+/// else its row groups, as those of several files. Another scan's stay as they are.
+pub fn best_first(units: &mut [u32], program: &mut ScanProgram) {
     let Some((column, descending)) = first_key(program) else {
         return;
     };
-    let ranges: BTreeMap<u32, Option<(i64, i64)>> = program
-        .source
-        .input
-        .row_groups()
-        .iter()
-        .map(|group| {
-            let chunk = group.chunks.iter().find(|chunk| chunk.column == column);
-            (group.row_group, chunk.and_then(|chunk| chunk.int_range))
-        })
+    let source = &mut program.source;
+    if source.claim_units.is_empty() {
+        if let Some(parquet) = source.input.parquet_mut() {
+            (parquet.groups).sort_by_cached_key(|group| rank(best_key(group, column, descending)));
+        }
+        return;
+    }
+    let groups = source.input.row_groups().iter();
+    let keys: BTreeMap<u32, Option<i128>> = groups
+        .map(|group| (group.row_group, best_key(group, column, descending)))
         .collect();
-    // A unit's best key, as a key that sorts best first: negated descending, in i128 so that
-    // no key overflows.
-    let best: BTreeMap<u32, Option<i128>> = program
-        .source
-        .claim_units
-        .iter()
+    let best: BTreeMap<u32, Option<i128>> = (source.claim_units.iter())
         .map(|unit| {
-            let keys = unit.row_groups.iter().map(|group| {
-                let (min, max) = ranges.get(group).copied().flatten()?;
-                Some(match descending {
-                    true => -i128::from(max),
-                    false => i128::from(min),
-                })
-            });
-            let least = keys
-                .collect::<Option<Vec<i128>>>()
-                .and_then(|keys| keys.into_iter().min());
-            (unit.id, least)
+            let keys = (unit.row_groups.iter()).map(|group| keys.get(group).copied().flatten());
+            let keys = keys.collect::<Option<Vec<i128>>>();
+            (unit.id, keys.and_then(|keys| keys.into_iter().min()))
         })
         .collect();
-    units.sort_by_key(|id| {
-        let key = best.get(id).copied().flatten();
-        (key.is_none(), key)
-    });
+    units.sort_by_key(|id| rank(best.get(id).copied().flatten()));
+}
+
+/// The best key `group` may hold by its footer bounds of `column`, as one that sorts best first:
+/// negated `descending`, in i128 so that no key overflows.
+fn best_key(group: &IngestGroup, column: u32, descending: bool) -> Option<i128> {
+    let chunk = group.chunks.iter().find(|chunk| chunk.column == column)?;
+    let (min, max) = chunk.int_range?;
+    Some(match descending {
+        true => -i128::from(max),
+        false => i128::from(min),
+    })
+}
+
+/// The order of a best key, none last.
+fn rank(key: Option<i128>) -> (bool, Option<i128>) {
+    (key.is_none(), key)
 }
 
 /// The column of a top-k scan's first key, and whether it descends; `None` where the key

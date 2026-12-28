@@ -14,7 +14,7 @@ use wcol_data::{Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 mod plain;
 pub(crate) use plain::{
     cmp_cell, cmp_rows, cmp_sort_presence, order_rows, ordered, ordered_decimals, plain_col,
-    push_bytes, push_resolved_null, ColData, PlainCol, Resolved,
+    push_bytes, push_resolved_null, ColData, PlainCol, Resolved, OWN_DEFAULT,
 };
 
 /// The bytes the planner gives one range-sort partition to sort in memory
@@ -134,7 +134,8 @@ impl GatheredRows {
             // Every group holds the row id: it goes once, with the first.
             for col in read {
                 if index == 0 || col.id != row_id {
-                    columns.push(col.ordered(&order)?);
+                    // Rows gathered hold their own texts.
+                    columns.push(col.ordered(&[], &order)?);
                 }
             }
         }
@@ -169,7 +170,7 @@ impl GatheredRows {
             let col = (self.columns.iter())
                 .find(|col| col.id == *id)
                 .ok_or_else(|| format!("hashed column {id} was not decoded"))?;
-            col.fold(&mut folds);
+            col.fold(&self.columns, &mut folds);
         }
         Ok(folds.into_iter().map(Fold::finish).collect())
     }
@@ -213,15 +214,10 @@ impl GatheredRows {
             return Ok(None);
         }
         let fixed: usize = self.columns.iter().map(PlainCol::row_bytes).sum();
-        let texts: Vec<&[u32]> = (self.columns.iter())
-            .filter_map(|col| match &col.data {
-                ColData::Bytes { offsets, .. } => Some(&offsets[..]),
-                _ => None,
-            })
-            .collect();
+        let texts: Vec<_> = self.columns.iter().filter(|col| col.is_text()).collect();
         let text = |row: usize| -> usize {
             (texts.iter())
-                .map(|offsets| (offsets[row + 1] - offsets[row]) as usize)
+                .map(|col| col.text(&self.columns, row).len())
                 .sum()
         };
         let mut next = Vec::new();
@@ -238,7 +234,7 @@ impl GatheredRows {
         let columns = self.columns.iter().map(|col| match &col.data {
             // Some value outgrew `i64`, so every batch of the column is text.
             ColData::Wide(values) => ordered_decimals(col, values, &next),
-            _ => ordered(col, &next),
+            _ => ordered(&self.columns, col, &next),
         });
         let out = OwnedWcolBatch::of_rows(next.len(), columns.collect::<Result<_, _>>()?)?;
         self.left += next.len();
@@ -247,10 +243,16 @@ impl GatheredRows {
 
     /// The rows, none of which has left, as one batch: a column is copied at a time, and let go
     /// once it is.
-    pub(crate) fn into_batch(self) -> WcolResult<OwnedWcolBatch> {
+    pub(crate) fn into_batch(mut self) -> WcolResult<OwnedWcolBatch> {
         let order = self.order.unwrap_or_else(|| (0..self.rows).collect());
-        let columns = self.columns.into_iter().map(|col| ordered(&col, &order));
-        OwnedWcolBatch::of_rows(order.len(), columns.collect::<Result<_, _>>()?)
+        // From the last, as one may have the texts of those before it.
+        let mut columns = Vec::with_capacity(self.columns.len());
+        while let Some(last) = self.columns.last() {
+            columns.push(ordered(&self.columns, last, &order)?);
+            self.columns.pop();
+        }
+        columns.reverse();
+        OwnedWcolBatch::of_rows(order.len(), columns)
     }
 }
 

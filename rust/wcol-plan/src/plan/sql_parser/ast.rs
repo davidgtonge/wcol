@@ -4,7 +4,7 @@ use super::lexer::number;
 use super::Function;
 use super::NumberKind;
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use wcol_exec::program::types::KeyOrder;
 
 /// A SELECT over `From`: what the query the planner plans reads ([`Reads`]), or a [`Scope`] in
 /// a query as written, which [`super::inline`] makes a query of one table or of an INNER JOIN.
@@ -83,6 +83,16 @@ impl<'a> Written<'a> {
             limit: None,
         }
     }
+
+    /// What it names the rows it reads: none for a join, or a nested query without an alias.
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        self.alias.or(self.from.source.name())
+    }
+
+    /// Whether its OFFSET or `LIMIT 0` may leave it no row where it would have one.
+    pub(super) fn may_skip_all(&self) -> bool {
+        self.offset.is_some_and(|rows| rows > 0) || self.limit == Some(0)
+    }
 }
 
 /// What a written query reads: its FROM, after the queries its WITH names, which its FROM and
@@ -125,6 +135,16 @@ pub enum Source<'a> {
     OneRow,
 }
 
+impl<'a> Source<'a> {
+    /// What it is named without an alias: a table's or WITH query's name.
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        match self {
+            Self::Named(name) => Some(*name),
+            _ => None,
+        }
+    }
+}
+
 /// A join of two sources, each named by its alias, else by its table's or query's name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Join<'a> {
@@ -144,6 +164,12 @@ pub struct Join<'a> {
 pub struct Joined<'a> {
     pub source: Source<'a>,
     pub alias: Option<Ident<'a>>,
+}
+
+impl<'a> Joined<'a> {
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        self.alias.or(self.source.name())
+    }
 }
 
 /// Which rows a join keeps: `Inner` the pairs of a match, `Left` those and every left row of
@@ -236,77 +262,12 @@ impl<'a> SelectItem<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderItem<'a> {
     pub expr: Expr<'a>,
-    pub desc: bool,
-    /// `NULLS FIRST`: NULLs sort last without it, `DESC` too.
-    pub nulls_first: bool,
+    /// NULLs sort last without `NULLS FIRST`, `DESC` too.
+    pub order: KeyOrder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ident<'a>(pub &'a str);
-
-/// Names the rewrites make up (`#g0`, `#w0`, `#0`), kept beside the SQL so that a syntax tree
-/// borrows them as it borrows the SQL: a list of cells, as a name handed out must stay put
-/// while the next is added.
-#[derive(Default)]
-pub struct Names {
-    name: OnceCell<Box<str>>,
-    rest: OnceCell<Box<Names>>,
-}
-
-impl Names {
-    /// `names`, kept so too, as one: a table may have thousands.
-    pub(super) fn add_all(&self, names: &[Ident<'_>]) -> impl Iterator<Item = Ident<'_>> {
-        let mut rest = self.add(names.iter().map(|name| name.0).collect()).0;
-        let lengths: Vec<_> = names.iter().map(|name| name.0.len()).collect();
-        lengths.into_iter().map(move |length| {
-            let (name, after) = rest.split_at(length);
-            rest = after;
-            Ident(name)
-        })
-    }
-
-    /// `name`, kept as long as these names are.
-    pub(super) fn add(&self, name: String) -> Ident<'_> {
-        if self.name.get().is_some() {
-            return self.rest.get_or_init(Box::default).add(name);
-        }
-        Ident(self.name.get_or_init(|| name.into()))
-    }
-
-    /// [`Self::add`] of a `name` the rewrites make up, which a query may not write
-    /// ([`is_made_up`]).
-    pub(super) fn made_up(&self, name: String) -> Ident<'_> {
-        debug_assert!(is_made_up(&name), "{name} is not one of MADE_UP");
-        self.add(name)
-    }
-
-    /// A name no other here is: `stem` and how many names there are. No name [`Self::add`]ed is
-    /// such a stem and a number, so a table or column named so is told from any other.
-    pub(super) fn fresh(&self, stem: &str) -> Ident<'_> {
-        self.made_up(format!("{stem}{}", self.len()))
-    }
-
-    fn len(&self) -> usize {
-        let rest = self.rest.get().map_or(0, |rest| rest.len());
-        usize::from(self.name.get().is_some()) + rest
-    }
-}
-
-/// What the names the rewrites make up begin with, past their `#`: most then have a number, or
-/// two with a point between them.
-const MADE_UP: [&str; 18] = [
-    "", "a", "all", "between", "g", "high", "j", "k", "o", "q", "r", "s", "side", "t", "u", "upto",
-    "v", "w",
-];
-
-/// Whether `name`, in either case, is one that the rewrites make up. Any other of `#`, such as
-/// `# of rows`, is a query's to write.
-pub(super) fn is_made_up(name: &str) -> bool {
-    name.strip_prefix('#').is_some_and(|name| {
-        let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        !name.is_empty() && MADE_UP.iter().any(|own| own.eq_ignore_ascii_case(stem))
-    })
-}
 
 /// The type a CAST names.
 #[derive(Debug, Clone, Copy)]
@@ -429,7 +390,8 @@ pub enum Expr<'a> {
     /// only a SELECT item.
     StarBut(usize),
     /// `t.*`, each column of `t`, or `*`, each of every table, without those `EXCLUDE` names: only
-    /// a SELECT item, and none after [`super::qualify`], which spells it out.
+    /// a SELECT item, and none after [`super::qualify`], which spells it out. A `*` without EXCLUDE
+    /// is read as [`Expr::Star`].
     StarOf {
         table: Option<Ident<'a>>,
         exclude: Vec<Ident<'a>>,
@@ -450,7 +412,8 @@ pub enum Expr<'a> {
     Agg {
         func: AggFn,
         distinct: bool,
-        arg: Box<Expr<'a>>, // Star or Ident (strict)
+        /// `*`, or any expression.
+        arg: Box<Expr<'a>>,
     },
 
     // Minimal arithmetic (optional, but cheap)
@@ -468,7 +431,8 @@ pub enum Expr<'a> {
     },
     Like {
         left: Box<Expr<'a>>,
-        pattern: Box<Expr<'a>>, // must be Str
+        /// A text, or what gives one once its subqueries and calls are.
+        pattern: Box<Expr<'a>>,
         negated: bool,
     },
     And(Box<Expr<'a>>, Box<Expr<'a>>),
@@ -491,11 +455,12 @@ pub enum Expr<'a> {
         negated: bool,
     },
 
-    /// `left IS NOT DISTINCT FROM right`: equal, or both NULL. Only a JOIN's key, of a
-    /// column of each side, is planned.
-    NotDistinct {
+    /// `left IS DISTINCT FROM right`: unlike, a NULL like another alone, or `IS NOT DISTINCT FROM`
+    /// when negated. It is never NULL.
+    Distinct {
         left: Box<Expr<'a>>,
         right: Box<Expr<'a>>,
+        negated: bool,
     },
 
     /// `left [NOT] BETWEEN low AND high`, which lowering makes comparisons where it is a
@@ -638,6 +603,14 @@ impl<'a> Expr<'a> {
     /// TRUE or FALSE: its number cast, which `fold` reads.
     pub(super) fn truth(truth: bool) -> Self {
         Self::cast(Self::Int(truth.into()), "BOOLEAN")
+    }
+
+    pub(super) fn distinct(left: Self, right: Self, negated: bool) -> Self {
+        Self::Distinct {
+            left: Box::new(left),
+            right: Box::new(right),
+            negated,
+        }
     }
 
     pub(super) fn is_null(expr: Self) -> Self {

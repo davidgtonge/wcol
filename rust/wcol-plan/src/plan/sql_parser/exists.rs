@@ -7,7 +7,7 @@ use super::inline::grouped;
 use super::lower::same_name;
 use super::unnest::{
     branch_read, branch_through, column_of, covers, derived, nests, output_expr, reads, resolve,
-    source_name, Ctes,
+    Ctes,
 };
 use super::{
     AggFn, Expr, Ident, PlanError, Query, SelectItem, Source, Subquery, TableShape, Written,
@@ -32,7 +32,7 @@ pub(super) fn semi_join<'a>(
     ctes: &Ctes<'a>,
     tables: &[TableShape<'_>],
 ) -> Result<(), PlanError> {
-    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+    let Some(outer) = query.name() else {
         return Ok(());
     };
     let conjuncts = query.where_.clone().map_or_else(Vec::new, conjuncts);
@@ -273,7 +273,7 @@ pub(super) fn outer_column<'a>(
     outer: Ident<'a>,
     expr: &Expr<'a>,
 ) -> Option<Ident<'a>> {
-    let own = inner.alias.or(source_name(&inner.from.source));
+    let own = inner.name();
     match *expr {
         Expr::Qualified { table, column }
             if same_name(table, outer) && !own.is_some_and(|own| same_name(own, table)) =>
@@ -292,7 +292,7 @@ fn exists_on<'a>(inner: &Written<'a>, outer: Ident<'a>) -> Result<Correlated<'a>
             "an EXISTS of a query that groups or aggregates",
         ));
     }
-    if inner.offset.is_some_and(|rows| rows > 0) || inner.limit == Some(0) {
+    if inner.may_skip_all() {
         return Err(PlanError::Unsupported("an EXISTS with OFFSET or LIMIT 0"));
     }
     Ok(correlate(inner, outer))
@@ -310,7 +310,7 @@ fn exists_branch<'a>(
         return None;
     }
     if inner.where_.is_none() && resolve(&inner.from.source, ctes).is_some() {
-        let name = inner.alias.or(source_name(&inner.from.source))?;
+        let name = inner.name()?;
         let branch = branch_read(&inner.from.source, ctes)?;
         let keys = exprs
             .iter()
@@ -331,7 +331,7 @@ fn exists_branch<'a>(
 /// keys its rows have: where it and `query` read one table, only those `query`'s rows have too,
 /// fused ([`reduced`]). NOT EXISTS keeps a NULL key, which NOT IN would not.
 pub(super) fn exists_to_in<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
-    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+    let Some(outer) = query.name() else {
         return Ok(());
     };
     let all = query.where_.clone().map_or_else(Vec::new, conjuncts);

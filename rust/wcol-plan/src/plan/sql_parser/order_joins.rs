@@ -446,7 +446,11 @@ fn link(predicate: &Expr<'_>, leaves: &[Leaf<'_, '_>]) -> Option<([usize; 2], f6
         left,
         right,
     }
-    | Expr::NotDistinct { left, right }) = predicate
+    | Expr::Distinct {
+        left,
+        right,
+        negated: true,
+    }) = predicate
     else {
         return None;
     };

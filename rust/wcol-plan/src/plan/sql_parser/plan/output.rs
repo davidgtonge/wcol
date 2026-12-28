@@ -166,11 +166,15 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
             args,
         } => {
             let args: Vec<String> = args.iter().map(output_name).collect();
+            let nulls = match function {
+                Some(Function::FirstPresent | Function::LastPresent) => " IGNORE NULLS",
+                _ => "",
+            };
             let name = match function {
                 Some(Function::Grouping) => "GROUPING".to_string(),
                 _ => name.0.to_ascii_lowercase(),
             };
-            format!("{name}({})", args.join(", "))
+            format!("{name}({}{nulls})", args.join(", "))
         }
         _ => "?column?".to_string(),
     }

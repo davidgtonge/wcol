@@ -11,7 +11,7 @@ use super::unnest::{derived, keep_names};
 use super::walk::visit_mut;
 use super::{
     AggFn, Cte, Expr, Function, Names, OrderItem, PlanError, SelectItem, SetOp, SetOpKind, Source,
-    Subquery, Written,
+    Stem, Subquery, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -35,7 +35,7 @@ pub(super) fn grouping_sets<'a>(
     let mut groups = query.clone();
     (groups.distinct, groups.offset, groups.limit) = (false, None, None);
     groups.order_by.clear();
-    let column = |at: usize| names.made_up(format!("#r{at}"));
+    let column = |at: usize| names.made_up(Stem::Row, at);
     for (at, item) in groups.select.iter_mut().enumerate() {
         item.alias = Some(column(at));
     }
@@ -94,7 +94,7 @@ fn share_source<'a>(query: &mut Written<'a>, groups: &mut Written<'a>, names: &'
     if !matches!(groups.from.source, Source::Nested { .. }) {
         return;
     }
-    let name = names.fresh("#t");
+    let name = names.fresh(Stem::Table);
     let source = std::mem::replace(&mut groups.from.source, Source::Named(name));
     if let Source::Nested {
         id,

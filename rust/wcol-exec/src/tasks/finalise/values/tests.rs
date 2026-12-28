@@ -252,6 +252,7 @@ fn capacity_bytes(column: &PlainCol) -> usize {
             ColData::Bytes { offsets, bytes } => {
                 offsets.capacity() * size_of::<u32>() + bytes.capacity()
             }
+            ColData::Picked { rows, .. } => rows.capacity() * size_of::<u32>(),
         }
 }
 

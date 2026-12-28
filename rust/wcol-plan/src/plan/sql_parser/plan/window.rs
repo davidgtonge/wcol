@@ -96,6 +96,8 @@ pub(super) fn plan_window(
             (Some(Function::Lag), [arg, rest @ ..]) => shift(arg, -1, rest, cols)?,
             (Some(Function::Lead), [arg, rest @ ..]) => shift(arg, 1, rest, cols)?,
             (Some(Function::FirstValue), [arg]) => pick(arg, Pick::First, window, cols)?,
+            (Some(Function::FirstPresent), [arg]) => pick(arg, Pick::FirstPresent, window, cols)?,
+            (Some(Function::LastPresent), [arg]) => pick(arg, Pick::LastPresent, window, cols)?,
             (Some(Function::LastValue), [arg]) => pick(arg, Pick::Last, window, cols)?,
             _ => return Err(PlanError::Unsupported(FUNCTIONS)),
         },
@@ -134,7 +136,7 @@ fn shift(
     rest: &[Expr<'_>],
     cols: &mut Columns<'_, '_>,
 ) -> Result<WindowFunction, PlanError> {
-    let column = number(arg, cols)?;
+    let column = cols.resolve(arg)?;
     let (rows, default) = match rest {
         [] => (Some(1), None),
         [rows] => (whole(rows), None),
@@ -169,21 +171,10 @@ fn pick(
     cols: &mut Columns<'_, '_>,
 ) -> Result<WindowFunction, PlanError> {
     Ok(WindowFunction::Pick {
-        column: number(arg, cols)?,
+        column: cols.resolve(arg)?,
         row,
         frame: frame(window.frame, !window.order.is_empty())?,
     })
-}
-
-/// The column `arg` is, one of numbers: a date's or time's are of its units.
-fn number(arg: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
-    let column = cols.resolve(arg)?;
-    match cols.kind(column) {
-        Some(ColumnKind::Number) => Ok(column),
-        _ => Err(PlanError::Unsupported(
-            "a window LAG, LEAD, FIRST_VALUE, LAST_VALUE, MIN or MAX of text",
-        )),
-    }
 }
 
 /// The whole number `expr` is written as.
@@ -291,8 +282,12 @@ pub(super) fn window_name(window: &Window<'_>) -> String {
     }
     if !window.order.is_empty() {
         let keys = window.order.iter().map(|item| {
-            let desc = if item.desc { " DESC" } else { "" };
-            let nulls = if item.nulls_first { " NULLS FIRST" } else { "" };
+            let desc = if item.order.descending { " DESC" } else { "" };
+            let nulls = if item.order.nulls_first {
+                " NULLS FIRST"
+            } else {
+                ""
+            };
             format!("{}{desc}{nulls}", output_name(&item.expr))
         });
         clauses.push(format!("ORDER BY {}", keys.collect::<Vec<_>>().join(", ")));

@@ -14,8 +14,9 @@ use super::union::named;
 use super::walk::{children, children_mut, exprs, nested_mut};
 use super::{
     AggFn, BinOp, Expr, Fraction, Function, Ident, Names, Number, NumberKind, OrderItem, PlanError,
-    Quantile, QuantileOf, Query, SelectItem, TruthsOf, Window, Written,
+    Quantile, QuantileOf, Query, SelectItem, Stem, TruthsOf, Window, Written,
 };
+use wcol_exec::program::types::KeyOrder;
 use wcol_predicate::CmpOp;
 
 const UNGROUPED: PlanError =
@@ -298,8 +299,8 @@ impl<'a> Counted<'_, 'a> {
         if let Some(had) = self.values.iter().find(|had| had.value == value) {
             return Ok(*had);
         }
-        let name = |of: &str| self.names.made_up(format!("#{of}{}", self.values.len()));
-        let (upto, all) = (name("upto"), name("all"));
+        let name = |stem| self.names.made_up(stem, self.values.len());
+        let (upto, all) = (name(Stem::UpTo), name(Stem::All));
         let count = Expr::aggregate(AggFn::Count, arg.clone());
         let count = self.groups.column(&count).ok_or(UNGROUPED)?;
         let value = Value {
@@ -318,8 +319,7 @@ impl<'a> Value<'a> {
     fn running(self, keys: &[Expr<'a>]) -> [SelectItem<'a>; 2] {
         let by_value = OrderItem {
             expr: Expr::Ident(self.value),
-            desc: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         };
         [(vec![by_value], self.upto), (Vec::new(), self.all)].map(|(order, name)| SelectItem {
             expr: Expr::Window(Box::new(Window::new(

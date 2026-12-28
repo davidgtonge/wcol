@@ -215,7 +215,9 @@ impl Columns<'_, '_> {
             Some(DenseRank | Ntile | Rank | RowNumber) => Integer,
             Some(CumeDist | PercentRank) => Double,
             // LAG's and LEAD's count of rows is an integer, which any value's kind is at least.
-            Some(FirstValue | Lag | LastValue | Lead) => self.greatest_kind(args),
+            Some(FirstPresent | FirstValue | Lag | LastPresent | LastValue | Lead) => {
+                self.greatest_kind(args)
+            }
             None => Integer,
         }
     }

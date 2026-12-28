@@ -319,7 +319,7 @@ impl<'c, 'a> Names<'c, 'a> {
                 }
             },
             Expr::Compare { .. }
-            | Expr::NotDistinct { .. }
+            | Expr::Distinct { .. }
             | Expr::Between { .. }
             | Expr::In { .. } => return self.read_compared(children_mut(expr)),
             Expr::InQuery { left, query, .. } => {
@@ -341,6 +341,11 @@ impl<'c, 'a> Names<'c, 'a> {
             } => {
                 return self.read_compared(args.iter_mut().collect());
             }
+            // Trino has it after the call, where DuckDB does not.
+            Expr::Call {
+                function: Some(Function::FirstPresent | Function::LastPresent),
+                ..
+            } => return Err("IGNORE NULLS inside a call"),
             // No query as written has one.
             Expr::StarBut(_) | Expr::ColumnOr { .. } | Expr::Resolved { .. } => {
                 return Err("a rewritten query")

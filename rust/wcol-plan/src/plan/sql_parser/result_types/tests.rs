@@ -155,6 +155,7 @@ fn a_window_is_typed_as_its_function() {
         ("LAG(flag) OVER (ORDER BY big)", Boolean),
         ("LEAD(at, 2) OVER (ORDER BY big)", AT),
         ("FIRST_VALUE(price) OVER (ORDER BY big)", PRICE),
+        ("LAST_VALUE(price IGNORE NULLS) OVER (ORDER BY big)", PRICE),
         ("AVG(small) OVER ()", Float64),
     ] {
         assert_eq!(of(value), ty, "{value}");

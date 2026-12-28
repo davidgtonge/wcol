@@ -12,6 +12,9 @@ use arrow_array::{
     UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_schema::{DataType, Field, Schema};
+use datafusion::datasource::listing::{
+    ListingTable, ListingTableConfig, ListingTableConfigExt, ListingTableUrl,
+};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
@@ -25,7 +28,7 @@ use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_common::ScalarValue;
 use futures::StreamExt;
 
-use super::{beside, least_rows};
+use super::{beside, least_rows, Kind};
 
 /// `context` with a WCOL that is given all that it is faster at, of tables of any size.
 fn accelerated(context: SessionContext) -> SessionContext {
@@ -566,6 +569,40 @@ async fn a_table_of_very_many_files_is_left() {
     folder.file("another.parquet", &few);
     let [_, beside] = both(&folder.0).await;
     assert_left(&beside, sql, Some("more than 100 files")).await;
+}
+
+/// A file that two of a table's paths name is read once and counted once, also when its rows are
+/// known from an earlier query, and one with nothing in it is no file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_named_twice_is_one_file() {
+    let folder = Folder::new("twice");
+    let twice = folder.file("twice.parquet", &rows(9));
+    folder.file("once.parquet", &rows(5));
+    std::fs::File::create(folder.0.join("nothing.parquet")).unwrap();
+    let context = |least_rows: fn(Kind) -> Option<usize>| {
+        let paths = [&folder.0, &twice].map(|path| ListingTableUrl::parse(path.to_str().unwrap()));
+        let paths = paths.map(Result::unwrap).to_vec();
+        async move {
+            let context = SessionContext::new();
+            let config = ListingTableConfig::new_with_multi_paths(paths);
+            let config = config.infer(&context.state()).await.unwrap();
+            let kept = context
+                .runtime_env()
+                .cache_manager
+                .get_file_statistic_cache();
+            let table = ListingTable::try_new(config).unwrap().with_cache(kept);
+            context.register_table("t", Arc::new(table)).unwrap();
+            beside(context, least_rows)
+        }
+    };
+    let sql = "SELECT text, COUNT(*) FROM t GROUP BY text LIMIT 100000";
+    let (alone, asked) = (context(|_| None).await, context(|_| Some(14)).await);
+    let small = context(|_| Some(15)).await;
+    for _ in 0..2 {
+        assert_left(&asked, sql, None).await;
+        assert_eq!(sorted(&asked, sql).await, sorted(&alone, sql).await);
+        assert_left(&small, sql, Some("a table of 14 rows")).await;
+    }
 }
 
 /// A table's names are its files' to the letter, though upper and lower case are the same to WCOL.

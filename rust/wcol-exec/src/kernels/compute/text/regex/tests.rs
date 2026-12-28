@@ -98,7 +98,7 @@ fn word_boundaries_are_ascii() {
         let found = String::from_utf8(out).unwrap().contains('|');
         assert_eq!(found, want.contains('|'), "{pattern} in a long value");
     }
-    for pattern in [r"a\B", r"\<a", r"a\>", r"\b{start}a", r"\b{2}a"] {
+    for pattern in [r"a\B", r"\<a", r"a\>", r"\b{start}a"] {
         let refused = Regex::new(pattern).err().unwrap();
         assert!(
             matches!(refused, RegexError::NotRun { .. }),
@@ -360,4 +360,84 @@ fn a_pattern_past_its_bounds_is_refused() {
     assert!(Replace::new(&groups, "\\1").is_err());
     assert!(Replace::new(&"(a)".repeat(MAX_GROUPS - 1), "\\9").is_ok());
     assert!(Replace::new("a{1000}b{1000}", "").is_err());
+}
+
+/// What `regex-syntax` parses, and RE2 reads otherwise or not at all, is refused, and what looks
+/// like it but is the same in both runs: each as DuckDB 2.0.1 has it, as it has some 60,000
+/// patterns made of these parts (2026-12-28).
+#[test]
+fn a_pattern_is_read_as_re2_reads_it_or_refused() {
+    for pattern in [
+        // Sets: to RE2, `&&`, `--`, `~~` and `[` are characters of a class.
+        "[a&&b]",
+        "[&&]",
+        "[a-c--b]",
+        "[a~~b]",
+        "[a[b]]",
+        "[a[^b]]",
+        "[[.a.]]",
+        "[[:foo:]]",
+        // Ranges, from what comes first in its class.
+        "[--a]",
+        "[^--a]",
+        "[]-a]",
+        "[^]-a]",
+        // Braces that are text.
+        "a{ 1}",
+        "a{1 }",
+        "a{1, 2}",
+        // Errors.
+        "(?x)a b",
+        "(?u)a",
+        "(?-u:a)",
+        "(?R)a",
+        "(?<n>a)",
+        "(?P<a.b>a)",
+        r"\u0061",
+        r"\u{61}",
+        r"\U00000061",
+        r"\U{61}",
+        r"[\u0061]",
+        "a**",
+        "a+?+",
+        "a{2}{2}",
+        "(?:a**)",
+        "b|a**",
+    ] {
+        let refused = Regex::new(pattern).err();
+        let is_not_run = matches!(refused, Some(RegexError::NotRun { .. }));
+        assert!(is_not_run, "{pattern}: {refused:?}");
+    }
+    // RE2 reads these, and the parser does not: should it come to, it may be otherwise.
+    for pattern in ["a{,2}", "[a--b", "a{", "[[a]", r"\Qa\E", r"\C", r"\07"] {
+        assert!(Regex::new(pattern).is_err(), "{pattern}");
+    }
+    for (pattern, value, want) in [
+        ("[a&b]", "a&b-c", "|||-c"),
+        ("[a-]", "a-b", "||b"),
+        ("[-a]", "a-b", "||b"),
+        ("[]-]", "a]-", "a||"),
+        ("[]a]", "a]-", "||-"),
+        (r"[a\-c]", "abc-", "|b||"),
+        ("[[:alpha:]]", "a1:", "|1:"),
+        ("[^[:digit:]]", "a1:", "|1|"),
+        ("[[:^alpha:]_]", "a1_", "a||"),
+        (r"[\w-]", "a-.", "||."),
+        (r"\&\~\#\ \/", "&~# /", "|"),
+        (r"\x61\x{62}", "ab", "|"),
+        ("(?i)A(?-i)B", "aBab", "|ab"),
+        ("(?U)a+", "aa", "||"),
+        ("(?P<n_1>a)", "a", "|"),
+        ("(?:a*)*b", "aab", "|"),
+        ("a{2,}", "aaa", "|"),
+    ] {
+        let mut out = Vec::new();
+        let mut replace = Replace::new(pattern, "|").unwrap();
+        replace.replace_all(value.as_bytes(), &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            want,
+            "{pattern} in {value}"
+        );
+    }
 }

@@ -151,9 +151,9 @@ fn parquet_encode_writes_an_empty_file_when_no_rows_match() {
         },
     )
     .unwrap();
-    let mut batch = batch_i64(&[1, 2, 3]);
-    batch.set_selection_mask(SelectionMask::with_rows(3));
-    let file = encode_file(&mut enc, vec![batch]).unwrap();
+    enc.push_selected(&batch_i64(&[1, 2, 3]), &SelectionMask::with_rows(3))
+        .unwrap();
+    let file = encode_file(&mut enc, vec![]).unwrap();
     assert!(file.starts_with(b"PAR1"));
     assert!(file.ends_with(b"PAR1"));
     assert!(footer_row_groups(&file).is_empty());
@@ -170,13 +170,11 @@ fn parquet_encode_honours_selection_mask() {
         },
     )
     .unwrap();
-    let mut masked = batch_i64(&[1, 2, 3, 4]);
     let mut mask = SelectionMask::with_rows(4);
     mask.set_selected(0, true);
     mask.set_selected(2, true);
-    masked.set_selection_mask(mask);
-
-    let file = encode_file(&mut enc, vec![masked]).unwrap();
+    enc.push_selected(&batch_i64(&[1, 2, 3, 4]), &mask).unwrap();
+    let file = encode_file(&mut enc, vec![]).unwrap();
     assert_eq!(sum_i64_values(&file), 1 + 3);
     assert_eq!(footer_row_groups(&file), vec![2]);
 }

@@ -4,7 +4,7 @@ use crate::program::types::{
     WindowAggregate::{self, *},
 };
 use std::num::NonZeroU64;
-use wcol_data::{OwnedColumn, OwnedWcolBatch, SelectionMask, WcolColumn};
+use wcol_data::{OwnedColumn, OwnedWcolBatch, WcolColumn};
 
 /// A batch of integer columns `0..`, each a list of values, `None` a NULL.
 fn batch(columns: &[&[Option<i64>]]) -> OwnedWcolBatch {
@@ -457,24 +457,8 @@ fn partitions_of_one_row_and_rows_over_batches() {
 }
 
 #[test]
-fn rows_a_selection_drops_are_in_no_partition() {
-    let mut rows = batch(&[&[Some(1), Some(1), Some(1)], &[Some(1), Some(2), Some(3)]]);
-    let mut mask = SelectionMask::with_rows(3);
-    mask.set_selected(0, true);
-    mask.set_selected(2, true);
-    rows.set_selection_mask(mask);
-    let (keys, numbers) = run(
-        &[rows],
-        window(ranked(Rank::RowNumber), &[0], &[key(1, false)]),
-    );
-    assert_eq!(keys, strings(&["1", "1"]));
-    assert_eq!(numbers, strings(&["1", "2"]));
-}
-
-#[test]
-fn no_selected_row_gives_no_row() {
-    let mut rows = batch(&[&[Some(1), Some(2)]]);
-    rows.set_selection_mask(SelectionMask::with_rows(2));
+fn a_batch_of_no_rows_gives_no_row() {
+    let rows = batch(&[&[]]);
     let out = window_rows(&[rows], &[window(ranked(Rank::Rank), &[0], &[])]).unwrap();
     assert_eq!(out.row_count(), 0);
 }

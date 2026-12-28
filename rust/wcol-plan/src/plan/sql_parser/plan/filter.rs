@@ -155,7 +155,7 @@ fn distinct<'a>(left: Expr<'a>, right: Expr<'a>, negated: bool) -> Expr<'a> {
         negated,
     };
     let (column, other) = match (&left, &right) {
-        (Expr::Null, other) | (other, Expr::Null) => return null(other, !negated),
+        (one, other) | (other, one) if one.is_null_literal() => return null(other, !negated),
         (left, right) if is_constant(left) => (right, None),
         (left, right) => (left, Some(right).filter(|right| !is_constant(right))),
     };

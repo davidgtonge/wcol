@@ -1,14 +1,16 @@
 //! The order a query's INNER JOINs run in, where it joins three or more tables: each join is a
 //! step that writes its rows for the next, so the smallest go first. Rows are estimated from the
 //! tables' footers alone. What every branch of an OR has is first taken out of it, for the equality
-//! of two tables there to join them. A pure rewrite of the syntax tree, after [`super::qualify`] has named
-//! each column's table and before [`super::nest_join`] makes each inner join a step.
+//! of two tables there to join them, and what its branches ask of one table is asked of that table
+//! too, for its scan to drop rows before any join. A pure rewrite of the syntax tree, after
+//! [`super::qualify`] has named each column's table and before [`super::nest_join`] makes each
+//! inner join a step.
 
 use super::fuse::{conjunction, conjuncts};
 use super::inline::grouped;
 use super::lower::same_name;
-use super::nest_join::{reads_only, tables};
-use super::walk::{exprs_mut, ons_mut, visit_mut};
+use super::nest_join::{reads_only, tables, tables_of};
+use super::walk::{children, exprs_mut, ons_mut, visit_mut};
 use super::{Expr, Ident, Join, JoinKind, Joined, SetOpKind, Source, TableShape, Written};
 use wcol_predicate::CmpOp;
 
@@ -52,14 +54,21 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> f64 {
         });
     }
     order_nested(query, &known);
-    if matches!(query.from.source, Source::Join(_)) {
+    let is_joined = matches!(query.from.source, Source::Join(_));
+    if is_joined {
         let ons = ons_mut(&mut query.from.source);
         ons.into_iter().chain(&mut query.where_).for_each(factor);
+    }
+    // Before an OR is asked of each table, as what it then asks keeps no fewer rows than it does.
+    let filter = query.where_.clone().map_or_else(Vec::new, conjuncts);
+    if is_joined {
+        let joined = tables_of(&query.from.source, None);
+        let ons = ons_mut(&mut query.from.source);
+        (ons.into_iter().chain(&mut query.where_)).for_each(|on| ask_each_table(on, &joined));
     }
     let several = leaves(&query.from.source) > 2;
     let reordered = several.then(|| reorder(query, &known)).flatten();
     let rows = reordered.unwrap_or_else(|| {
-        let filter = query.where_.clone().map_or_else(Vec::new, conjuncts);
         rows_of(&mut query.from.source, &known) * filter.iter().map(keeps).product::<f64>()
     });
     let rows = match (grouped(query), query.group_by.is_empty()) {
@@ -92,12 +101,6 @@ fn order_nested<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) {
 /// `(k AND a) OR (k AND b)` as `k AND (a OR b)`: an equality of two tables among them joins them,
 /// and a test of one table is that table's.
 fn factor(predicate: &mut Expr<'_>) {
-    fn branches<'a>(expr: &Expr<'a>) -> Vec<Vec<Expr<'a>>> {
-        match expr {
-            Expr::Or(left, right) => [branches(left), branches(right)].concat(),
-            expr => vec![conjuncts(expr.clone())],
-        }
-    }
     let mut branches = branches(predicate);
     let ([first, others @ ..], true) = (&branches[..], matches!(predicate, Expr::Or(..))) else {
         return;
@@ -117,6 +120,63 @@ fn factor(predicate: &mut Expr<'_>) {
     });
     if let Some(factored) = conjunction(shared.into_iter().chain(either).collect()) {
         *predicate = factored;
+    }
+}
+
+/// The conjuncts of each branch of `expr`, an OR, or of `expr` alone.
+fn branches<'a>(expr: &Expr<'a>) -> Vec<Vec<Expr<'a>>> {
+    match expr {
+        Expr::Or(left, right) => [branches(left), branches(right)].concat(),
+        expr => vec![conjuncts(expr.clone())],
+    }
+}
+
+/// `predicate`, each of its ORs with what it asks of each of `tables` alone after it ([`asked_of`]):
+/// `(a.x AND b.y) OR (a.z AND b.w)` also `(a.x OR a.z) AND (b.y OR b.w)`. The OR stays, as those
+/// two hold of more rows.
+fn ask_each_table<'a>(predicate: &mut Expr<'a>, tables: &[Ident<'a>]) {
+    let asked = conjuncts(predicate.clone()).into_iter().flat_map(|one| {
+        let own = (tables.iter())
+            .filter_map(|table| asked_of(*table, &one))
+            .collect::<Vec<_>>();
+        [one].into_iter().chain(own)
+    });
+    if let Some(asked) = conjunction(asked.collect()) {
+        *predicate = asked;
+    }
+}
+
+/// What `either`, an OR, asks of `table` alone: the OR of the plain tests ([`is_plain`]) each of
+/// its branches has of it. `None` where a branch has none, whose rows may then be any, or `either`
+/// reads no other table.
+fn asked_of<'a>(table: Ident<'a>, either: &Expr<'a>) -> Option<Expr<'a>> {
+    if !matches!(either, Expr::Or(..)) || reads_only(either, &[table]) {
+        return None;
+    }
+    let own = |one: &Expr<'a>| {
+        let of_table = reads_only(one, &[table]) && !reads_only(one, &[]);
+        of_table && is_plain(one)
+    };
+    let asked: Option<Vec<_>> = (branches(either).into_iter())
+        .map(|branch| conjunction(branch.into_iter().filter(own).collect()))
+        .collect();
+    (asked?.into_iter()).reduce(|left, right| Expr::Or(Box::new(left), Box::new(right)))
+}
+
+/// Whether `test` computes nothing of the columns it compares: it can't fail on a row, which it
+/// is now asked of before a join that may drop that row, and a scan can run it.
+fn is_plain(test: &Expr<'_>) -> bool {
+    match test {
+        Expr::Qualified { .. } | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) => true,
+        Expr::Compare { .. }
+        | Expr::Like { .. }
+        | Expr::Between { .. }
+        | Expr::In { .. }
+        | Expr::IsNull { .. }
+        | Expr::Not(_)
+        | Expr::And(..)
+        | Expr::Or(..) => children(test).into_iter().all(is_plain),
+        _ => false,
     }
 }
 

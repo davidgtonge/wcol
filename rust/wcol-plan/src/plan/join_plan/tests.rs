@@ -460,3 +460,31 @@ fn a_join_builds_its_smaller_side_where_its_kind_lets_it() {
         assert_eq!(Roles::of(kind, [10, 5]), roles(1, 0));
     }
 }
+
+/// A WHERE's OR of one side's columns runs in its scan, but of the side a LEFT JOIN fills with
+/// NULLs over the joined rows: there a row it drops would leave its left row paired with none.
+#[test]
+fn an_or_of_one_side_runs_in_its_scan_but_where_the_join_fills_it() {
+    let filters = |kind: &str, side: &str| {
+        let sql = format!(
+            "SELECT COUNT(*) FROM hits a {kind} JOIN hits b ON a.n = b.n \
+             WHERE (({side}.g = 'a' AND {side}.n > 2) OR {side}.n = 5)"
+        );
+        let exec = plan(&sql, tiny(), CrossSlot::Thread).unwrap();
+        let ExecutionPlan::Graph(ExecutionGraph { tasks, .. }) = &exec else {
+            panic!("a join plans a graph");
+        };
+        let scans: usize = (tasks.iter())
+            .filter_map(|task| match &task.program {
+                TaskProgram::Scan(scan) => Some(scan.filter.len()),
+                _ => None,
+            })
+            .sum();
+        (scans, joins(&exec)[0].1.filter.len())
+    };
+    assert_eq!(filters("INNER", "a"), (1, 0));
+    assert_eq!(filters("INNER", "b"), (1, 0));
+    assert_eq!(filters("LEFT", "a"), (1, 0));
+    assert_eq!(filters("LEFT", "b"), (0, 1));
+    assert_eq!(filters("FULL", "a"), (0, 1));
+}

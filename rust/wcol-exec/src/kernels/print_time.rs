@@ -7,18 +7,14 @@ use wcol_data::date::civil_from_days;
 
 use crate::program::compute::Ticks;
 
-/// `time` if it is one of DuckDB's infinities: the `greatest` its type holds, or that negated.
-fn infinite(time: i64, greatest: i64) -> Option<&'static str> {
-    match time {
-        _ if time == greatest => Some("infinity"),
-        _ if time == -greatest => Some("-infinity"),
-        _ => None,
-    }
+/// What DuckDB prints for `time`, counting `ticks`, if it is infinite.
+fn infinite(time: i64, ticks: Ticks) -> Option<&'static str> {
+    (ticks.is_infinite(time)).then_some(if time < 0 { "-infinity" } else { "infinity" })
 }
 
 /// The DATE `days` after 1970-01-01.
 pub(crate) fn write_date(out: &mut impl Write, days: i64) {
-    let _ = match infinite(days, i32::MAX.into()) {
+    let _ = match infinite(days, Ticks::Days) {
         Some(text) => out.write_str(text),
         None => write_day(out, days),
     };
@@ -55,7 +51,7 @@ pub(crate) fn write_time_of_day(out: &mut impl Write, value: i64, unit: TimeUnit
 /// The day, a space and the time of day of `value`, counting `unit`s from 1970-01-01; an instant
 /// (`utc`) with `+00` after it.
 pub(crate) fn write_timestamp(out: &mut impl Write, value: i64, unit: TimeUnit, utc: bool) {
-    if let Some(text) = infinite(value, i64::MAX) {
+    if let Some(text) = infinite(value, Ticks::Of(unit)) {
         let _ = out.write_str(text);
         return;
     }

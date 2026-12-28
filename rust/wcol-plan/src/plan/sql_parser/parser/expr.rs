@@ -376,6 +376,13 @@ impl<'a> Parser<'a> {
 
     /// `function`, or the window `function OVER ([PARTITION BY ...] [ORDER BY ...] [frame])`.
     fn parse_over(&mut self, function: Expr<'a>) -> PResult<Expr<'a>> {
+        if self.cur_is("ignore") || self.cur_is("respect") {
+            return Err(ParseError::unsupported(
+                "IGNORE NULLS or RESPECT NULLS after a function's parentheses: write it inside \
+                 them, as in LAST_VALUE(x IGNORE NULLS) OVER (ORDER BY y)",
+                self.cur.start,
+            ));
+        }
         if !self.eat_ident_word("OVER")? {
             return Ok(function);
         }

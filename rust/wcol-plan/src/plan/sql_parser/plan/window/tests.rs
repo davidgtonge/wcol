@@ -297,12 +297,13 @@ fn ignore_nulls_is_of_first_value_and_last_value() {
         "lead(a, 2 IGNORE NULLS) OVER (ORDER BY b)",
         "max(a IGNORE NULLS) OVER (ORDER BY b)",
         "abs(a RESPECT NULLS)",
-        "first_value(a) IGNORE NULLS OVER (ORDER BY b)",
         "first_value(a IGNORE) OVER (ORDER BY b)",
         "first_value(a IGNORE NULLS)",
     ] {
         assert!(plan(&format!("SELECT {over} FROM x")).is_err(), "{over}");
     }
+    let after = parse_query("SELECT first_value(a) IGNORE NULLS OVER (ORDER BY b) FROM x");
+    assert!(after.unwrap_err().msg.contains("write it inside them"));
     let (_, output) = plan(
         "SELECT last_value(a IGNORE NULLS) OVER (ORDER BY b), lag(a RESPECT NULLS) OVER () FROM x",
     )

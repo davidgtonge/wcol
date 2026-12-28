@@ -130,7 +130,7 @@ impl PartitionedParquetEncode {
         })
     }
 
-    /// Append the batch's selected rows to their partitions' files, opening and closing
+    /// Append the batch's rows to their partitions' files, opening and closing
     /// files as needed. Their frames wait for [`Self::take_output`].
     pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
         if batch.row_count() == 0 {
@@ -138,25 +138,20 @@ impl PartitionedParquetEncode {
         }
         let partitions = self.partitions(batch)?;
         let mut col_view = Vec::new();
-        let mut file_rows = self
-            .project
-            .project(&batch.view_with(&mut col_view), batch.selection_mask())?;
+        let file_rows = self.project.project(&batch.view_with(&mut col_view))?;
         for (path, mask) in partitions {
-            let selected = mask.selected_count();
-            file_rows.set_selection_mask(mask);
             let at = self.file_for(path)?;
             let file = &mut self.open[at];
-            file.encode.push_rows(&file_rows)?;
-            file.rows += selected;
+            file.encode.push_selected(&file_rows, &mask)?;
+            file.rows += mask.selected_count();
             data_frame(&mut self.frames, file);
         }
         self.release_held()
     }
 
-    /// The batch's selected rows by partition, in the order their first rows come: each one's
+    /// The batch's rows by partition, in the order their first rows come: each one's
     /// path, formatted once, and which rows are its.
     fn partitions(&self, batch: &OwnedWcolBatch) -> WcolResult<Vec<(String, SelectionMask)>> {
-        let selected = batch.effective_selection_mask();
         let mut col_view = Vec::new();
         let view = batch.view_with(&mut col_view);
         let columns = self
@@ -172,7 +167,7 @@ impl PartitionedParquetEncode {
         let mut partitions = Vec::new();
         let mut at_key: HashMap<Vec<PartitionValue<'_>>, usize> = HashMap::new();
         let mut key = Vec::with_capacity(columns.len());
-        for row in (0..view.row_count).filter(|&row| selected.is_selected(row)) {
+        for row in 0..view.row_count {
             key.clear();
             for col in &columns {
                 key.push(cell(col, row)?);
@@ -348,7 +343,7 @@ mod tests {
     }
 
     /// Rows go to a partition by all its values, NULL one of them, in the order the partitions'
-    /// first rows come; rows the batch does not select go to none.
+    /// first rows come.
     #[test]
     fn rows_are_grouped_by_every_partition_value() {
         use wcol_data::catalog::{Logical, PhysicalType};
@@ -368,24 +363,21 @@ mod tests {
         let config = ParquetEncodeConfig::default();
         let sink = PartitionedParquetEncode::open(columns, &[0, 1, 2], &[0, 2], config).unwrap();
         let mut columns = vec![
-            OwnedColumn::i64(0, vec![1, 0, 1, 1, 9, 0], vec![1, 0, 1, 1, 1, 0]),
-            OwnedColumn::i64(1, (0..6).collect(), vec![1; 6]),
+            OwnedColumn::i64(0, vec![1, 0, 1, 1, 0], vec![1, 0, 1, 1, 0]),
+            OwnedColumn::i64(1, (0..5).collect(), vec![1; 5]),
         ];
-        let kinds = b"abbaab".to_vec();
-        columns.push(OwnedColumn::utf8(2, (0..=6).collect(), kinds, vec![1; 6]));
-        let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();
-        let mut selected = SelectionMask::all(6);
-        selected.set_selected(4, false);
-        batch.set_selection_mask(selected);
+        let kinds = b"abbab".to_vec();
+        columns.push(OwnedColumn::utf8(2, (0..=5).collect(), kinds, vec![1; 5]));
+        let batch = OwnedWcolBatch::of_columns(columns).unwrap();
         let found = sink.partitions(&batch).unwrap();
-        let rows = |mask: &SelectionMask| (0..6).filter(|&r| mask.is_selected(r)).collect();
+        let rows = |mask: &SelectionMask| (0..5).filter(|&r| mask.is_selected(r)).collect();
         let found: Vec<(&str, Vec<usize>)> = found
             .iter()
             .map(|(path, mask)| (path.as_str(), rows(mask)))
             .collect();
         let expected = [
             ("day=1/kind=a", vec![0, 3]),
-            ("day=__HIVE_DEFAULT_PARTITION__/kind=b", vec![1, 5]),
+            ("day=__HIVE_DEFAULT_PARTITION__/kind=b", vec![1, 4]),
             ("day=1/kind=b", vec![2]),
         ];
         assert_eq!(found, expected);

@@ -13,7 +13,7 @@ use crate::oracle::{assert_same, distinct_oracle, oracle, read_output};
 use crate::partials::{canonical_hash, PartialGroup, PartialSnapshot};
 use wcol_aggregate::agg::Agg;
 use wcol_aggregate::pack::CANONICAL;
-use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, KeyKind, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{
@@ -110,7 +110,7 @@ fn growing_one_word_rows_frees_the_old_index_before_the_new_one() {
         column: u32::MAX,
         agg: Agg::Count,
     };
-    let schema = Schema::new(1, 0, 0, vec![count]).unwrap();
+    let schema = Schema::new(&[KeyKind::Int], vec![count]).unwrap();
     let packing = schema.packing();
     let (mut stream, mut frame) = (Vec::new(), vec![0; 2 * MAX_FRAME]);
     let mut key = vec![0; schema.max_key_bytes()];

@@ -2,7 +2,7 @@ use super::*;
 use crate::columns::{Columns, Layout, Widths};
 use crate::frame::{self, DecodeError, RawRows};
 use crate::pack::Packing;
-use crate::schema::{AggKind, Proofs, Schema};
+use crate::schema::{AggKind, KeyKind, Proofs, Schema};
 use crate::testutil::{runs_of, spec, NO_GROUP};
 
 type Edit = Box<dyn Fn(&mut Vec<u8>)>;
@@ -282,7 +282,7 @@ fn q32() -> Schema {
         nullable_keys: 0,
         ..Proofs::none(2, &specs)
     };
-    Schema::new(2, 0, 0, specs)
+    Schema::new(&[KeyKind::Int; 2], specs)
         .unwrap()
         .with_proofs(proofs)
         .unwrap()

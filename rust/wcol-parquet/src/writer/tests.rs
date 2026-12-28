@@ -58,11 +58,11 @@ fn presence_goes_on_from_one_batch_to_the_next() {
         values: wcol_data::IntValues::I64(&[0, 1, 2, 3, 4, 5, 6]),
         present: &[1, 0, 1, 1, 0, 1, 1],
     };
-    held.extend(&schema, &batch, Selected::of(None, 7).first(5))
+    let mut mask = SelectionMask::all(7);
+    held.extend(&schema, &batch, Selected::of(&mask).first(5))
         .unwrap();
-    // Rows 0, 1, 4, 5 and 6.
-    held.extend(&schema, &batch, Selected::of(Some(&[0b111_0011]), 7))
-        .unwrap();
+    (2..4).for_each(|row| mask.set_selected(row, false));
+    held.extend(&schema, &batch, Selected::of(&mask)).unwrap();
     assert_eq!(held.present, [0b0010_1101, 0b11]);
     assert!(
         matches!(held.values, HeldValues::Plain(Values::I64(values)) if values == [0, 2, 3, 0, 5, 6])
@@ -455,6 +455,22 @@ fn a_file_that_has_its_footer_takes_no_more_rows() {
     assert!(sink.take_pieces().is_empty());
 }
 
+/// A selection is of the batch's own rows: one of fewer or of more is the caller's fault, and
+/// none of the batch is written.
+#[test]
+fn a_selection_of_another_length_is_a_bug() {
+    let schema = vec![column("n", false, PhysicalType::Int64)];
+    let mut sink = ParquetEncode::open_typed(schema, ParquetEncodeConfig::default()).unwrap();
+    for rows in [1, 3] {
+        let error = sink
+            .push_selected(&ints(&[1, 2], &[1, 1]), &SelectionMask::all(rows))
+            .unwrap_err();
+        let text = format!("a selection of {rows} rows for a batch of 2");
+        assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, &*text));
+    }
+    assert_eq!(sink.rows, 0);
+}
+
 /// A deterministic generator for [`golden_batches`].
 struct Lcg(u64);
 
@@ -517,7 +533,7 @@ fn golden_schema() -> Vec<ParquetSinkColumn> {
 /// Sixteen batches of up to 1,500 rows: one of none, one of 30 KB texts, text short and
 /// long, ids of a dictionary that changes every fifth batch, and selections of every row,
 /// nine rows in ten, and one in 40.
-fn golden_batches(seed: u64) -> Vec<OwnedWcolBatch> {
+fn golden_batches(seed: u64) -> Vec<(OwnedWcolBatch, SelectionMask)> {
     let mut rng = Lcg(seed);
     let words: Vec<String> = (0..300)
         .map(|word| format!("entry-{}", word * 7919 % 1000))
@@ -570,17 +586,15 @@ fn golden_batches(seed: u64) -> Vec<OwnedWcolBatch> {
         ));
         let (ends, bytes) = rng.texts(rows, |_| 4);
         columns.push(OwnedColumn::utf8(9, ends, bytes, rng.present(rows, 4)));
-        let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();
+        let mut mask = SelectionMask::all(rows);
         let keeps = [1, 10, 40][at % 3];
         if rows > 0 && keeps > 1 {
-            let mut mask = wcol_data::SelectionMask::with_rows(rows);
             for row in 0..rows {
                 let kept = rng.below(keeps) != 0;
                 mask.set_selected(row, kept == (keeps == 10));
             }
-            batch.set_selection_mask(mask);
         }
-        batch
+        (OwnedWcolBatch::of_columns(columns).unwrap(), mask)
     };
     (0..16).map(batch).collect()
 }
@@ -636,8 +650,9 @@ fn the_files_written_are_the_same_byte_for_byte() {
                 };
                 let mut sink = ParquetEncode::open_typed(golden_schema(), config).unwrap();
                 let mut file = Vec::new();
-                for (at, batch) in golden_batches(max_row_group_rows as u64).iter().enumerate() {
-                    sink.push_rows(batch).unwrap();
+                let batches = golden_batches(max_row_group_rows as u64);
+                for (at, (batch, mask)) in batches.iter().enumerate() {
+                    sink.push_selected(batch, mask).unwrap();
                     // A partitioned sink's flush, and output taken as the file goes.
                     if at % 4 == 1 {
                         sink.write_held_rows().unwrap();

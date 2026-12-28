@@ -73,7 +73,7 @@ impl GatheredRows {
     /// fits `i64` after all they are `i64`.
     pub(crate) fn gather(mut batches: Vec<OwnedWcolBatch>, sums: &[u32]) -> WcolResult<Self> {
         let kinds = column_kinds(&batches, sums)?;
-        let rows = batches.iter().map(|batch| selected(batch).count()).sum();
+        let rows = batches.iter().map(OwnedWcolBatch::row_count).sum();
         // From the last column, which a batch lets go without moving its others.
         let mut columns = Vec::with_capacity(kinds.len());
         for (id, kind) in kinds.into_iter().rev() {
@@ -85,7 +85,7 @@ impl GatheredRows {
             gathered.reserve(rows, text);
             for batch in &mut batches {
                 if let Some(col) = batch.last_column() {
-                    push_rows(&mut gathered, &col, selected(batch))?;
+                    push_rows(&mut gathered, &col, 0..batch.row_count())?;
                 }
                 batch.drop_last_column();
             }
@@ -107,7 +107,7 @@ impl GatheredRows {
 
     /// The rows `ids` names, in that order, put back together: a late read's rows. Each batch
     /// holds the row-id column `row_id` and one column group's columns, and a group's rows may
-    /// span several batches. Each id must be selected in every group exactly once; other rows
+    /// span several batches. Each id must be in every group exactly once; other rows
     /// are dropped.
     pub(crate) fn by_id(
         batches: Vec<OwnedWcolBatch>,
@@ -254,16 +254,10 @@ impl GatheredRows {
     }
 }
 
-/// The rows of `batch` its selection keeps.
-fn selected(batch: &OwnedWcolBatch) -> impl Iterator<Item = usize> + '_ {
-    let mask = batch.selection_mask();
-    (0..batch.row_count()).filter(move |&row| mask.is_none_or(|mask| mask.is_selected(row)))
-}
-
-/// The text of `batch`'s last column in the rows its selection keeps.
+/// The text of `batch`'s last column.
 fn last_column_text(batch: &OwnedWcolBatch) -> usize {
     batch.last_column().map_or(0, |col| {
-        selected(batch).map(|row| col.text(row).len()).sum()
+        (0..batch.row_count()).map(|row| col.text(row).len()).sum()
     })
 }
 

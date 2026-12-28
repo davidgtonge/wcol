@@ -25,7 +25,7 @@ use partials::{
     PartialStat, INT_FLAGS,
 };
 use wcol_aggregate::agg::Agg;
-use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, KeyKind, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
 
@@ -83,13 +83,13 @@ enum Key {
 }
 
 impl Key {
-    /// Its parts, float mask and string mask.
-    fn masks(self) -> (u8, u32, u32) {
+    /// Its parts' kinds.
+    fn kinds(self) -> &'static [KeyKind] {
         match self {
-            Key::None => (0, 0, 0),
-            Key::Int => (1, 0, 0),
-            Key::IntFloat => (2, 0b10, 0),
-            Key::StringInt => (2, 0, 0b01),
+            Key::None => &[],
+            Key::Int => &[KeyKind::Int],
+            Key::IntFloat => &[KeyKind::Int, KeyKind::Float],
+            Key::StringInt => &[KeyKind::String, KeyKind::Int],
         }
     }
 
@@ -122,9 +122,10 @@ fn row_key(shape: &Shape, k: usize) -> Vec<PartialKeyPart> {
     }
 }
 
-/// Key parts, the counted value included.
-fn key_parts(shape: &Shape) -> u8 {
-    shape.key.masks().0 + u8::from(shape.count_distinct.is_some())
+/// The key parts' kinds, the counted value's last.
+fn key_kinds(shape: &Shape) -> Vec<KeyKind> {
+    let value = shape.count_distinct.map(|_| KeyKind::Int);
+    shape.key.kinds().iter().copied().chain(value).collect()
 }
 
 /// Values a heavy row inserts into a sketch: more than the sparse limit (5,461 registers).
@@ -181,7 +182,7 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> (Vec<u8>, usize) {
         }
         rows += groups.len();
         let snap = PartialSnapshot {
-            grouped: shape.key.masks().0 > 0,
+            grouped: !shape.key.kinds().is_empty(),
             order_groups_by_count: false,
             limit: u32::MAX,
             offset: 0,
@@ -192,9 +193,7 @@ fn input(shape: &Shape, schema: &Schema, rng: &mut Rng) -> (Vec<u8>, usize) {
                 .map(|&(kind, column, _)| PartialAggSpec { kind, column })
                 .collect(),
             groups: groups.into_values().collect(),
-            key_len: key_parts(shape),
-            key_float_mask: shape.key.masks().1,
-            key_string_mask: shape.key.masks().2,
+            key_kinds: key_kinds(shape),
         };
         for payload in frames_of(schema, &snap).unwrap() {
             let n = encode_frame(FRAME_PARTIAL, 0, &payload, &mut frame).unwrap();
@@ -388,8 +387,7 @@ fn main() {
             .iter()
             .map(|&(kind, column, agg)| AggSpec { kind, column, agg })
             .collect();
-        let (_, floats, strings) = shape.key.masks();
-        let schema = Schema::new(key_parts(&shape).into(), floats, strings, specs).unwrap();
+        let schema = Schema::new(&key_kinds(&shape), specs).unwrap();
         let mut rng = Rng(0x5eed);
         let (inputs, rows): (Vec<Vec<u8>>, Vec<usize>) = (0..shape.inputs)
             .map(|_| input(&shape, &schema, &mut rng))

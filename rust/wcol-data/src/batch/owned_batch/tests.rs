@@ -422,7 +422,7 @@ fn resolved_rows_keep_no_dictionary_and_concatenate_in_order() {
     );
     let plain = |col: &OwnedColumn| col.plain_bytes(all.row_count());
     let columns: usize = all.columns.iter().map(plain).sum();
-    assert_eq!(all.heap_bytes(), all.heap_bytes_besides_columns() + columns);
+    assert_eq!(all.heap_bytes(), all.list_bytes() + columns);
     // Gathered, it holds the widest column's copy besides.
     let widest = all.columns.iter().map(plain).max().unwrap();
     assert_eq!(all.gather_bytes(|_| true), all.heap_bytes() + widest);

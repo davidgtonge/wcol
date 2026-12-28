@@ -54,6 +54,14 @@ fn reads_what_means_the_same_as_it_is() {
 }
 
 #[test]
+fn reads_a_named_window_as_the_one_written() {
+    means(
+        "SELECT id, RANK() OVER w AS r FROM t WINDOW w AS (PARTITION BY url ORDER BY at)",
+        "SELECT id, RANK() OVER (PARTITION BY url ORDER BY at) AS r FROM t",
+    );
+}
+
+#[test]
 fn reads_trinos_names() {
     for (sql, expected) in [
         ("day_of_week(at)", "extract('isodow', at)"),
@@ -276,6 +284,10 @@ fn says_what_may_differ() {
         (
             "SELECT n AS n, id AS n FROM (SELECT COUNT(*) AS n FROM t) AS s",
             "an alias",
+        ),
+        (
+            "SELECT DISTINCT ON (url) id FROM t ORDER BY url, id",
+            "QUALIFY",
         ),
         ("SELECT id FROM t semi JOIN t b ON t.id = b.id", "SEMI"),
         ("SELECT id FROM t UNION SELECT id FROM t", "set operation"),

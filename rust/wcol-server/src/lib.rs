@@ -19,6 +19,7 @@ mod background;
 pub mod callers;
 pub mod engine;
 pub mod footers;
+mod heavy_texts;
 pub mod open_files;
 mod prefetch;
 pub mod remote;

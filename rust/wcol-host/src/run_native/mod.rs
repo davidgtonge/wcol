@@ -56,12 +56,12 @@ use std::sync::Arc;
 
 use wcol_data::error::WcolResult;
 use wcol_exec::tasks::scan::program::ScanInput;
-use wcol_exec::transport::spill::RunParts;
 use wcol_plan::plan::execution_graph::{
     decode_task_program, ExecutionGraph, ExecutionPlan, ExecutionTask, SlotId, TaskProgram,
 };
 
 use claims::Claims;
+use edge::{In, Out, Outs};
 pub use edge::{Item, Receiving, Ring, Sending};
 pub use error::{NativeError, Wait};
 pub use events::{outside, Event, Events, Outside};
@@ -76,13 +76,7 @@ pub use single::Order;
 use spill::Spill;
 use task::{Opening, Slot, Unopened};
 pub use threads::{Threads, IO_PLACES};
-use wiring::{slots, wire, TaskPorts, Wiring};
-
-/// Tasks sharing a group target: each task opens with its own.
-const BUDGET_SHARE: u32 = 1;
-/// A run is an extent of its task's file ([`spill`]), which takes parts of any size: each part is
-/// written from the task's own block, with no part buffer in its floor.
-const RUN_PARTS: RunParts = RunParts::Any;
+use wiring::{wire, TaskPorts};
 
 /// Which executor runs a graph (decision 2): this thread, in an order, or a pool of workers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,7 +172,13 @@ pub fn check_budget(
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let (_, pool) = reserve(tasks, &wiring, wiring.wires.len(), executor.into(), budget)?;
+    let (_, pool) = reserve(
+        tasks,
+        &wiring.tasks,
+        wiring.wires.len(),
+        executor.into(),
+        budget,
+    )?;
     Ok(pool.memory().floors + pool.memory().host)
 }
 
@@ -208,39 +208,66 @@ fn prepare<W: Write, E: Copy + Into<Executor>>(
     sources: &[Source<'_>],
     budget: u64,
     executor: E,
-    mut sink: impl FnMut(u32) -> WcolResult<W>,
+    sink: impl FnMut(u32) -> WcolResult<W>,
 ) -> Result<Prepared<W, E>, NativeError> {
     let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = exec else {
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let (programs, pool) = reserve(tasks, &wiring, wiring.wires.len(), executor.into(), budget)?;
-    let mut unopened: Vec<Unopened<W>> = tasks
-        .iter()
-        .zip(wiring.tasks)
-        .zip(wiring.slots)
-        .zip(programs)
-        .map(|(((task, ports), slots), program)| {
-            Ok(Unopened {
-                id: task.id,
-                program,
-                slots,
-                outs: Vec::new(),
-                ins: Vec::new(),
-                spill: Spill::default(),
-                sink: (ports.sink.then(|| sink(task.id)).transpose()).map_err(NativeError::Sink)?,
-                ports,
-                opening: opening(task, sources)?,
-            })
-        })
-        .collect::<Result<_, NativeError>>()?;
+    let reserved = reserve(
+        tasks,
+        &wiring.tasks,
+        wiring.wires.len(),
+        executor.into(),
+        budget,
+    )?;
+    let mut ends: Vec<Ends> = tasks.iter().map(|_| Ends::default()).collect();
     for wire in &wiring.wires {
         let (out, into) = edge::edge(wire.from, wire.output, wire.to, wire.input);
-        unopened[wire.to].ins.push(into);
-        unopened[wire.from].outs.push(out);
+        ends[wire.to].ins.push(into);
+        ends[wire.from].outs.push(out);
+    }
+    let wired = wiring.tasks.into_iter().zip(ends);
+    assemble(tasks, reserved, wired, sources, executor, sink)
+}
+
+/// The ends of its edges that a task holds.
+#[derive(Default)]
+struct Ends {
+    outs: Vec<Out>,
+    ins: Vec<In>,
+}
+
+/// `tasks`, none open yet, to run on `executor`: each with what [`reserve`] and `wired` have for
+/// it, in the graph's order, and a sink with its writer. The one place that joins the lists made
+/// of a graph's tasks, so that a task has one index in the executor's table, the pool and the edges.
+fn assemble<W: Write, E>(
+    tasks: &[ExecutionTask],
+    (programs, pool): (Vec<Vec<u8>>, Pool),
+    wired: impl Iterator<Item = (TaskPorts, Ends)>,
+    sources: &[Source<'_>],
+    executor: E,
+    mut sink: impl FnMut(u32) -> WcolResult<W>,
+) -> Result<Prepared<W, E>, NativeError> {
+    // Of its exact size, which collecting `Result`s would not give it. The executor keeps the list
+    // for the whole run, and with 8 places for Q16's 6 tasks mimalloc freed and took back more
+    // pages, for 1% more instructions on arm64.
+    let mut slots = Vec::with_capacity(tasks.len());
+    for ((task, program), (ports, ends)) in tasks.iter().zip(programs).zip(wired) {
+        let task = Unopened {
+            id: task.id,
+            program,
+            sink: (ports.sink.then(|| sink(task.id)).transpose()).map_err(NativeError::Sink)?,
+            ports,
+            outs: Outs::new(ends.outs),
+            ins: ends.ins,
+            spill: Spill::default(),
+            opening: opening(task, sources)?,
+        };
+        slots.push(Slot::Unopened { task, queued: true });
     }
     Ok(Prepared {
-        tasks: unopened.into_iter().map(Slot::Unopened).collect(),
+        tasks: slots,
         claims: Claims::new(tasks),
         pool,
         executor,
@@ -308,48 +335,20 @@ pub fn alone(
         fetched_bytes: 0,
         work: None,
     };
-    let ports = TaskPorts {
-        inputs,
-        outputs,
-        sink: false,
-        tier: 0,
-    };
-    let slots = slots(&ports);
-    let wiring = Wiring {
-        tasks: vec![ports.clone()],
-        wires: Vec::new(),
-        slots: vec![slots],
-    };
     let tasks = std::slice::from_ref(&task);
+    let ports = TaskPorts::new(inputs, outputs, 0);
     let edges = (inputs + outputs) as usize;
-    let (programs, pool) = reserve(tasks, &wiring, edges, threads.into(), budget)?;
-    let program = programs
-        .into_iter()
-        .next()
-        .ok_or_else(|| graph("no program reserved for the task".into()))?;
+    let reserved = reserve(tasks, &[ports], edges, threads.into(), budget)?;
     let (far_inputs, ins) = (0..inputs)
         .map(|port| edge::receiving(port, ring(Here::Consumer, port)))
         .unzip();
     let (outs, far_outputs) = (0..outputs)
         .map(|port| edge::sending(port, ring(Here::Producer, port)))
         .unzip();
-    let unopened = Unopened {
-        id: task.id,
-        program,
-        ports,
-        slots,
-        outs,
-        ins,
-        spill: Spill::default(),
-        sink: None,
-        opening: Opening::Program,
-    };
-    let prepared = Prepared {
-        tasks: vec![Slot::Unopened(unopened)],
-        claims: Claims::new(tasks),
-        pool,
-        executor: threads,
-    };
+    let wired = std::iter::once((ports, Ends { outs, ins }));
+    let prepared = assemble(tasks, reserved, wired, &[], threads, |_| {
+        Err("a task alone has an output edge".into())
+    })?;
     Ok(Alone {
         prepared,
         inputs: far_inputs,

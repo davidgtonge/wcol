@@ -34,8 +34,7 @@ use wcol_predicate::{Literal, Predicate};
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanSource {
     pub input: ScanInput,
-    /// Empty: scan all of `input`. Otherwise the units it may claim, which hold all of it, and
-    /// all of one object.
+    /// Empty: scan all of `input`. Otherwise the units it may claim, which hold all of it.
     pub claim_units: Vec<ClaimUnit>,
 }
 
@@ -145,16 +144,19 @@ impl ScanInput {
 
     fn heap_bytes(&self) -> usize {
         match self {
-            Self::Parquet(RowGroups { groups, .. }) => {
-                let group = |g: &IngestGroup| vec_bytes(&g.chunks) + vec_bytes(&g.deleted);
-                vec_bytes(groups) + groups.iter().map(group).sum::<usize>()
-            }
+            Self::Parquet(RowGroups { groups, .. }) => groups_bytes(groups),
             #[cfg(feature = "csv")]
             Self::Csv(csv) => vec_bytes(&csv.columns) + vec_bytes(&csv.splits),
             #[cfg(feature = "native")]
             Self::Held(held) => vec_bytes(&held.columns) + vec_bytes(&held.parts),
         }
     }
+}
+
+/// The bytes `groups` take in a decoded program.
+pub fn groups_bytes(groups: &[IngestGroup]) -> usize {
+    let group = |g: &IngestGroup| vec_bytes(&g.chunks) + vec_bytes(&g.deleted);
+    vec_bytes(groups) + groups.iter().map(group).sum::<usize>()
 }
 
 /// The columns a scan that reads `read`, ascending, and computes `computed` lends: those it
@@ -205,7 +207,7 @@ impl ScanProgram {
             .source
             .claim_units
             .iter()
-            .map(|u| vec_bytes(&u.row_groups));
+            .map(|u| vec_bytes(&u.members));
         vec_bytes(&self.catalog)
             + names.sum::<usize>()
             + self.source.input.heap_bytes()

@@ -1,6 +1,6 @@
 use super::dictionary::{DictEntries, Entries};
 use super::values::{gather, FloatVec, IntVec};
-use super::wcol_batch::{pack_utf8, text_end, utf8_span, WcolBatch, WcolColumn};
+use super::wcol_batch::{pack_utf8, text_end, utf8_span, WcolBatch, WcolColumn, MISALIGNED};
 use crate::error::{WcolError, WcolResult};
 use crate::mask::{for_each_set, SelectionMask};
 
@@ -10,7 +10,7 @@ pub use column::{OwnedColumn, OwnedData};
 
 /// The most a column's vectors take for its first row, besides a string's bytes: a vector's
 /// least room is 4 values, or 8 of a byte (`RawVec`'s `MIN_NON_ZERO_CAP`), so 32 bytes of
-/// values, 8 of nulls, and two string offsets.
+/// values, 8 of presence, and two string offsets.
 const LEAST_ROOM_BYTES: usize = 64;
 
 /// How a refill keeps a dictionary column's rows: as ids into its dictionary, or as values.
@@ -40,14 +40,14 @@ impl OwnedWcolBatch {
     /// no more.
     pub fn of_columns(columns: Vec<OwnedColumn>) -> WcolResult<Self> {
         let rows = columns.first().map_or(Some(0), OwnedColumn::rows);
-        Self::of_rows(rows.ok_or("misaligned batch columns")?, columns)
+        Self::of_rows(rows.ok_or(MISALIGNED)?, columns)
     }
 
     /// `rows` rows of `columns`, as [`Self::of_columns`] makes them: for a caller that may have
     /// rows of no column, whose count nothing else would say.
     pub fn of_rows(rows: usize, columns: Vec<OwnedColumn>) -> WcolResult<Self> {
         if !columns.iter().all(|column| column.rows() == Some(rows)) {
-            return Err(WcolError::from("misaligned batch columns"));
+            return Err(WcolError::from(MISALIGNED));
         }
         Ok(Self {
             row_count: rows,
@@ -94,14 +94,14 @@ impl OwnedWcolBatch {
         self.dict_scope
     }
 
-    /// Rewrite each dictionary-id column in place: `remap(column, ids, nulls, dictionary)`.
+    /// Rewrite each dictionary-id column in place: `remap(column, ids, present, dictionary)`.
     pub(crate) fn remap_dict_ids(
         &mut self,
         mut remap: impl FnMut(u32, &mut [u32], &[u8], &DictEntries) -> WcolResult<()>,
     ) -> WcolResult<()> {
         for col in &mut self.columns {
             if let OwnedData::DictId { ids, dict } = &mut col.data {
-                remap(col.column, ids, &col.nulls, dict)?;
+                remap(col.column, ids, &col.present, dict)?;
             }
         }
         Ok(())
@@ -176,7 +176,7 @@ impl OwnedWcolBatch {
                     offsets.push(end);
                 }
             }
-            col.nulls.push(0);
+            col.present.push(0);
         }
         self.row_count += 1;
         Ok(())
@@ -212,7 +212,7 @@ impl OwnedWcolBatch {
                 };
                 columns.push(OwnedColumn {
                     column: col.column(),
-                    nulls: col.nulls().to_vec(),
+                    present: col.present().to_vec(),
                     data,
                 });
             }
@@ -413,11 +413,11 @@ impl OwnedWcolBatch {
                     data,
                     WcolColumn::DictId {
                         ids,
-                        nulls,
+                        present,
                         dictionary,
                         ..
                     },
-                ) => gather_resolved(data, ids, nulls, dictionary.as_entries(), rows)?,
+                ) => gather_resolved(data, ids, present, dictionary.as_entries(), rows)?,
                 (
                     OwnedData::Utf8 { offsets, bytes },
                     WcolColumn::Utf8 {
@@ -442,7 +442,7 @@ impl OwnedWcolBatch {
                 }
                 _ => return Err("gather column type mismatch".into()),
             }
-            gather(&mut dest.nulls, col.nulls(), rows);
+            gather(&mut dest.present, col.present(), rows);
         }
         // Not checked again, as [`Self::of_rows`] checks: every column took a value and a presence
         // for each of `rows`, and a top-k comes here for each row it keeps, of every column.
@@ -455,6 +455,7 @@ impl OwnedWcolBatch {
     pub fn view_with<'a, 'b>(&'a self, out: &'b mut Vec<WcolColumn<'a>>) -> WcolBatch<'b> {
         out.clear();
         out.extend(self.columns.iter().map(OwnedColumn::view));
+        // Not checked: whatever made or grew these rows kept their columns aligned.
         WcolBatch {
             row_count: self.row_count,
             dict_scope: self.dict_scope,

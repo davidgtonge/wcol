@@ -32,30 +32,69 @@ fn with_ids<'a>(values: ColumnValues<'a>, ids: &'a [u32]) -> WcolResult<ColumnVa
     })
 }
 
-/// A column's pages in the row group being written, and their place, as if their chunk began the
-/// file.
+/// A column's chunk in the row group being written, but for its rows still held.
 #[derive(Default)]
-pub(super) struct Pages {
-    pub encoded: Vec<Vec<u8>>,
-    pub place: ChunkPlace,
-    /// The chunk's rows so far, while a dictionary holds them all: none are encoded yet.
-    pub dictionary: Option<Dictionary>,
+pub(super) enum Pages {
+    #[default]
+    None,
+    /// A dictionary holds all of its rows: none are encoded yet.
+    Gathering(Dictionary),
+    /// Its pages, and their place, as if the chunk began the file.
+    Encoded {
+        pages: Vec<Vec<u8>>,
+        place: ChunkPlace,
+    },
 }
 
 impl Pages {
-    /// Add `pages`, those of the chunk's next rows, which are at `place` in a chunk of their own.
-    /// Only the first may begin with a dictionary's.
-    pub fn push(&mut self, (pages, place): (Vec<u8>, ChunkPlace)) {
-        self.place = match self.encoded.is_empty() {
-            true => place,
-            false => ChunkPlace {
-                compressed_size: self.place.compressed_size + place.compressed_size,
-                uncompressed_size: self.place.uncompressed_size + place.uncompressed_size,
-                stats: both(self.place.stats, place.stats),
-                ..self.place
-            },
-        };
-        self.encoded.push(pages);
+    /// These with `more`, the pages of the chunk's next rows, and `more`'s place in a chunk of
+    /// their own. Only the first may begin with a dictionary's. An error over a dictionary that
+    /// gathers: its rows come before `more`, and `more` in its place would lose them.
+    pub fn push(&mut self, (more, at): (Vec<u8>, ChunkPlace)) -> WcolResult<()> {
+        match self {
+            Self::Encoded { pages, place } => {
+                *place = ChunkPlace {
+                    compressed_size: place.compressed_size + at.compressed_size,
+                    uncompressed_size: place.uncompressed_size + at.uncompressed_size,
+                    stats: both(place.stats, at.stats),
+                    ..*place
+                };
+                pages.push(more);
+            }
+            Self::None => {
+                *self = Self::Encoded {
+                    pages: vec![more],
+                    place: at,
+                }
+            }
+            Self::Gathering(_) => {
+                return Err(WcolError::new(
+                    ErrorClass::Bug,
+                    "parquet pages written before the rows its dictionary gathers",
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the dictionary that holds the chunk's rows, if one does, leaving no pages.
+    pub fn take_dictionary(&mut self) -> Option<Dictionary> {
+        match std::mem::take(self) {
+            Self::Gathering(dictionary) => Some(dictionary),
+            pages => {
+                *self = pages;
+                None
+            }
+        }
+    }
+
+    /// Bytes it takes: as encoded, or as its dictionary holds it.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Gathering(dictionary) => dictionary.held_bytes(),
+            Self::Encoded { place, .. } => place.compressed_size as usize,
+        }
     }
 }
 

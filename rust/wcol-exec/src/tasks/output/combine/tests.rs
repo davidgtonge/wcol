@@ -96,9 +96,9 @@ fn text_keys_are_written_as_their_canonical_keys() {
             })
             .collect::<Vec<u64>>()
     };
-    let (t, t_nulls, g, g_nulls) = (pick(4), pick(5), pick(3), pick(5));
+    let (t, t_present, g, g_present) = (pick(4), pick(5), pick(3), pick(5));
     let present = |nulls: &[u64]| nulls.iter().map(|&n| u8::from(n != 0)).collect::<Vec<u8>>();
-    let (t_nulls, g_nulls) = (present(&t_nulls), present(&g_nulls));
+    let (t_present, g_present) = (present(&t_present), present(&g_present));
     let g: Vec<i64> = g.iter().map(|&v| v as i64 - 1).collect();
     let t_ids: Vec<u32> = t.iter().map(|&i| i as u32).collect();
     let row_text = |r: usize| texts[t[r] as usize];
@@ -133,30 +133,30 @@ fn text_keys_are_written_as_their_canonical_keys() {
             offsets: &plain_offsets,
             lengths: None,
             bytes: &plain,
-            nulls: &t_nulls,
+            present: &t_present,
         },
         WcolColumn::Utf8 {
             column: 2,
             offsets: &starts,
             lengths: Some(&lengths),
             bytes: &entries,
-            nulls: &t_nulls,
+            present: &t_present,
         },
         WcolColumn::DictId {
             column: 2,
             ids: &t_ids,
-            nulls: &t_nulls,
+            present: &t_present,
             dictionary: DictRef::Shared(&dictionary),
         },
     ];
     let int = WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&g),
-        nulls: &g_nulls,
+        present: &g_present,
     };
     let part = |r: usize, column: u32| match column {
-        0 if g_nulls[r] != 0 => Part::Int(g[r]),
-        2 if t_nulls[r] != 0 => Part::Bytes(row_text(r)),
+        0 if g_present[r] != 0 => Part::Int(g[r]),
+        2 if t_present[r] != 0 => Part::Bytes(row_text(r)),
         _ => Part::Null,
     };
     let count = || vec![agg(AggKind::CountStar, None, 0)];
@@ -212,7 +212,7 @@ fn text_keyed_by_its_hash_is_written_as_the_hash() {
         offsets: &[0, 2, 2, 4],
         lengths: None,
         bytes: b"abcd",
-        nulls: &[1, 0, 1],
+        present: &[1, 0, 1],
     }];
     keyed.keep_words(None, 3);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..3), Ok(3));
@@ -240,17 +240,13 @@ fn unique_keys_switch_to_forward_from_the_scan() {
     let mut output = CombineOutput::open(&job, &catalog, SLOT, n).unwrap();
     assert!(!output.combiner.forwarding());
     let ints: Vec<i64> = (0..n as i64).collect();
-    let nulls = vec![1u8; n];
+    let present = vec![1u8; n];
     let columns = [WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&ints),
-        nulls: &nulls,
+        present: &present,
     }];
-    let batch = WcolBatch {
-        row_count: n,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let (frames, _) = run(&mut output, &batch, &SelectionMask::all(n), 2);
     let mut by_key: BTreeMap<String, u64> = BTreeMap::new();
     for (_, payload) in &frames {
@@ -277,17 +273,13 @@ fn forwarded_rows_wait_in_open_frames_until_closed() {
     })
     .unwrap();
     let ints: Vec<i64> = (0..n as i64).collect();
-    let nulls = vec![1u8; n];
+    let present = vec![1u8; n];
     let columns = [WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&ints),
-        nulls: &nulls,
+        present: &present,
     }];
-    let batch = WcolBatch {
-        row_count: n,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let mut slots = vec![vec![0; SLOT]; 2];
     for _ in 0..3 {
         output.take_words(&batch, None, n as u64).unwrap();
@@ -329,7 +321,7 @@ struct Rows {
     floats: Vec<f64>,
     offsets: Vec<u32>,
     bytes: Vec<u8>,
-    nulls: Vec<u8>,
+    present: Vec<u8>,
 }
 
 impl Rows {
@@ -344,7 +336,7 @@ impl Rows {
             floats: (0..n).map(|r| r as f64 + 0.5).collect(),
             offsets,
             bytes: words.concat().into_bytes(),
-            nulls: (0..n).map(|r| u8::from(r % 5 != 4)).collect(),
+            present: (0..n).map(|r| u8::from(r % 5 != 4)).collect(),
         }
     }
 
@@ -353,19 +345,19 @@ impl Rows {
             WcolColumn::I64 {
                 column: 0,
                 values: IntValues::I64(&self.ints),
-                nulls: &self.nulls,
+                present: &self.present,
             },
             WcolColumn::F64 {
                 column: 1,
                 values: FloatValues::F64(&self.floats),
-                nulls: &self.nulls,
+                present: &self.present,
             },
             WcolColumn::Utf8 {
                 lengths: None,
                 column: 2,
                 offsets: &self.offsets,
                 bytes: &self.bytes,
-                nulls: &self.nulls,
+                present: &self.present,
             },
         ]
     }
@@ -396,19 +388,19 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
     let ints = WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&[1, 2, 3]),
-        nulls: &present,
+        present: &present,
     };
     let floats = WcolColumn::F64 {
         column: 1,
         values: FloatValues::F64(&[0.5, 1.5, 2.5]),
-        nulls: &present,
+        present: &present,
     };
     let text = WcolColumn::Utf8 {
         lengths: None,
         column: 2,
         offsets: &[0, 1, 1, 2],
         bytes: b"ab",
-        nulls: &present,
+        present: &present,
     };
     // INT32 and DOUBLE pages, which reach the aggregates at their width.
     let int_bytes: Vec<u8> = [7i32, 9].iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -422,7 +414,7 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
     let by_id = |dictionary| WcolColumn::DictId {
         column: 0,
         ids: &[1, 0, 1],
-        nulls: &present,
+        present: &present,
         dictionary: DictRef::Shared(dictionary),
     };
     let (int_ids, float_ids, text_ids) = (
@@ -504,11 +496,7 @@ fn key(
     rows: Range<usize>,
 ) -> WcolResult<usize> {
     let mut places = Places::default();
-    let batch = WcolBatch {
-        row_count: rows.end,
-        dict_scope: 0,
-        columns: batch,
-    };
+    let batch = WcolBatch::new(batch[0].present().len(), 0, batch).unwrap();
     place(&mut places, inputs, &batch).unwrap();
     let columns = Columns {
         batch: batch.columns,
@@ -583,7 +571,7 @@ fn a_float_keys_by_its_canonical_value() {
     let column = [WcolColumn::F64 {
         column: 1,
         values: FloatValues::F64(&[0.0, -0.0, f64::NAN, f64::NAN, 1.0, 1.0]),
-        nulls: &[1; 6],
+        present: &[1; 6],
     }];
     keyed.keep_words(None, 6);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..6), Ok(6));
@@ -619,39 +607,43 @@ fn column_keys_pack_and_hash_as_their_canonical_keys() {
             })
             .collect::<Vec<u64>>()
     };
-    let (g, g_nulls, f, f_nulls, g2, g2_nulls) =
+    let (g, g_present, f, f_present, g2, g2_present) =
         (pick(5), pick(5), pick(5), pick(5), pick(4), pick(5));
     let g: Vec<i32> = g.iter().map(|&v| v as i32 * -7_000).collect();
     let present = |nulls: &[u64]| nulls.iter().map(|&n| u8::from(n != 0)).collect::<Vec<u8>>();
-    let (g_nulls, f_nulls, g2_nulls) = (present(&g_nulls), present(&f_nulls), present(&g2_nulls));
+    let (g_present, f_present, g2_present) = (
+        present(&g_present),
+        present(&f_present),
+        present(&g2_present),
+    );
     let ids = |v: &[u64]| v.iter().map(|&i| i as u32).collect::<Vec<u32>>();
     let (f_ids, g2_ids) = (ids(&f), ids(&g2));
     let plain = WcolColumn::I64 {
         column: 0,
         values: IntValues::I32(&g),
-        nulls: &g_nulls,
+        present: &g_present,
     };
     let float_dict = WcolColumn::DictId {
         column: 1,
         ids: &f_ids,
-        nulls: &f_nulls,
+        present: &f_present,
         dictionary: DictRef::Shared(&floats),
     };
     let int_dict = WcolColumn::DictId {
         column: 3,
         ids: &g2_ids,
-        nulls: &g2_nulls,
+        present: &g2_present,
         dictionary: DictRef::Shared(&ints),
     };
     let parts_of = |r: usize, columns: &[u32]| -> Vec<Part<'static>> {
         columns
             .iter()
             .map(|&c| match c {
-                0 if g_nulls[r] != 0 => Part::Int(i64::from(g[r])),
-                1 if f_nulls[r] != 0 => {
+                0 if g_present[r] != 0 => Part::Int(i64::from(g[r])),
+                1 if f_present[r] != 0 => {
                     Part::Float([0.0, -0.0, 1.5, f64::NAN, -2.0][f[r] as usize])
                 }
-                3 if g2_nulls[r] != 0 => Part::Int([10, -20, i64::MAX, i64::MIN][g2[r] as usize]),
+                3 if g2_present[r] != 0 => Part::Int([10, -20, i64::MAX, i64::MIN][g2[r] as usize]),
                 _ => Part::Null,
             })
             .collect()
@@ -700,7 +692,7 @@ fn dictionary_runs_are_keyed_by_their_ids() {
     let column = [WcolColumn::DictId {
         column: 0,
         ids: &[0, 0, 1, 1, 2, 0, 2, 2],
-        nulls: &[1, 1, 1, 0, 0, 1, 1, 1],
+        present: &[1, 1, 1, 0, 0, 1, 1, 1],
         dictionary: DictRef::Shared(&entries),
     }];
     keyed.keep_words(None, 8);
@@ -738,19 +730,19 @@ fn equal_dictionary_values_share_a_group() {
         WcolColumn::DictId {
             column: 0,
             ids: &[0, 1, 0, 0, 1, 0, 0, 1],
-            nulls: &present,
+            present: &present,
             dictionary: DictRef::Shared(&os),
         },
         WcolColumn::DictId {
             column: 3,
             ids: &[0, 1, 0, 2, 1, 0, 2, 1],
-            nulls: &present,
+            present: &present,
             dictionary: DictRef::Shared(&ua),
         },
         WcolColumn::DictId {
             column: 4,
             ids: &[0, 1, 0, 0, 1, 0, 0, 1],
-            nulls: &present,
+            present: &present,
             dictionary: DictRef::Shared(&refresh),
         },
     ];
@@ -812,14 +804,10 @@ fn a_segment_ends_when_its_key_bytes_are_full() {
         column: 2,
         offsets: &offsets,
         bytes: &words,
-        nulls: &[1; 32],
+        present: &[1; 32],
     }];
     let mut places = Places::default();
-    let batch = WcolBatch {
-        row_count: n,
-        dict_scope: 0,
-        columns: &column,
-    };
+    let batch = WcolBatch::new(n, 0, &column).unwrap();
     place(&mut places, &inputs, &batch).unwrap();
     let columns = Columns {
         batch: batch.columns,
@@ -852,7 +840,7 @@ fn a_key_past_its_proofs_is_an_error() {
     let bug = (ErrorClass::Bug, "wider than its column's type");
     let file = (ErrorClass::BadInput, "statistics count none");
     let cases = [(wide, 5, bug), (null, 5, file), (null, 6, file)];
-    for ((values, nulls), id, (class, said)) in cases {
+    for ((values, present), id, (class, said)) in cases {
         let (schema, inputs, mut keyed) = keying(vec![id], 2);
         let Packing::Fixed(fixed) = schema.packing() else {
             panic!("an integer key packs");
@@ -861,7 +849,7 @@ fn a_key_past_its_proofs_is_an_error() {
         let column = [WcolColumn::I64 {
             column: id,
             values: IntValues::I64(values),
-            nulls,
+            present,
         }];
         keyed.keep_words(None, 2);
         let err = key(&mut keyed, &schema, &inputs, &column, 0..2).unwrap_err();
@@ -881,7 +869,7 @@ fn a_key_longer_than_a_frame_holds_is_an_error() {
         column: 2,
         offsets: &[0, 1, 1 + SLOT as u32],
         bytes: &[b"a".as_slice(), &long].concat(),
-        nulls: &[1, 1],
+        present: &[1, 1],
     }];
     keyed.keep_words(None, 2);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..1), Ok(1));
@@ -1084,13 +1072,13 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
         WcolColumn::DictId {
             column: 0,
             ids: &g_ids,
-            nulls: &rows.nulls,
+            present: &rows.present,
             dictionary: DictRef::Shared(&g_entries),
         },
         WcolColumn::DictId {
             column: 1,
             ids: &f_ids,
-            nulls: &rows.nulls,
+            present: &rows.present,
             dictionary: DictRef::Shared(&f_entries),
         },
         text,
@@ -1130,11 +1118,7 @@ fn every_kept_row_updates_its_group_once_flushes_and_all() {
             panic!("{small:?}");
         };
         for (shape, columns) in [("plain", &plain), ("dictionary", &dictionary)] {
-            let batch = WcolBatch {
-                row_count: n,
-                dict_scope: 0,
-                columns,
-            };
+            let batch = WcolBatch::new(n, 0, columns).unwrap();
             for (table_bytes, fills) in [(4 << 20, false), (least as u64 + 4096, keyed)] {
                 let at = format!(
                     "{group_by:?}, {shape}, sketched {sketched}, {table_bytes} bytes, all rows {}",
@@ -1183,11 +1167,7 @@ fn a_full_sketch_arena_flushes_mid_update_and_takes_the_rest() {
     let mut rows = Rows::new(n);
     rows.ints = (0..n as i64).map(|r| r % 8).collect();
     let columns = rows.columns();
-    let batch = WcolBatch {
-        row_count: n,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let selection = every_third_dropped(n);
     let aggregates = || {
         vec![
@@ -1234,17 +1214,13 @@ fn keyless_integer_offsets_share_one_column_fold() {
     let n = 40;
     let catalog = catalog();
     let values: Vec<i64> = (0..n as i64).collect();
-    let nulls: Vec<u8> = (0..n).map(|r| u8::from(r % 5 != 4)).collect();
+    let present: Vec<u8> = (0..n).map(|r| u8::from(r % 5 != 4)).collect();
     let columns = [WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&values),
-        nulls: &nulls,
+        present: &present,
     }];
-    let batch = WcolBatch {
-        row_count: n,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let selection = every_third_dropped(n);
     let mut aggregates = vec![
         agg(AggKind::CountStar, None, 0),
@@ -1294,17 +1270,13 @@ fn all_null_keyless_sum_is_empty_and_count_star_counts_rows() {
     let n = 16;
     let catalog = catalog();
     let values = vec![7i64; n];
-    let nulls = vec![0u8; n];
+    let present = vec![0u8; n];
     let columns = [WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&values),
-        nulls: &nulls,
+        present: &present,
     }];
-    let batch = WcolBatch {
-        row_count: n,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let job = combine(
         vec![],
         vec![
@@ -1363,21 +1335,17 @@ fn merge_frames(schema: &Schema, frames: &[(u32, Vec<u8>)]) -> Vec<Stat> {
 fn take_keyless(
     aggregates: Vec<AggExpr>,
     values: &[i64],
-    nulls: &[u8],
+    present: &[u8],
     selection: &SelectionMask,
 ) -> Vec<Stat> {
     let catalog = catalog();
     let column = WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(values),
-        nulls,
+        present,
     };
     let columns = [column];
-    let batch = WcolBatch {
-        row_count: values.len(),
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(values.len(), 0, &columns).unwrap();
     let job = keyless_job(aggregates);
     let mut output = CombineOutput::open(&job, &catalog, SLOT, values.len().max(1)).unwrap();
     let (frames, _) = run(&mut output, &batch, selection, 1);
@@ -1389,7 +1357,7 @@ fn take_keyless(
 #[test]
 fn keyless_fold_keeps_i64_offset_overflow_in_i128() {
     let values = [i64::MAX, i64::MAX, i64::MIN];
-    let nulls = [1, 1, 1];
+    let present = [1, 1, 1];
     let selection = SelectionMask::all(3);
     let aggregates = vec![
         agg(AggKind::Sum, Some(0), 1),
@@ -1399,7 +1367,7 @@ fn keyless_fold_keeps_i64_offset_overflow_in_i128() {
         agg(AggKind::Min, Some(0), -128),
         agg(AggKind::Max, Some(0), 127),
     ];
-    let merged = take_keyless(aggregates, &values, &nulls, &selection);
+    let merged = take_keyless(aggregates, &values, &present, &selection);
     let n = 3i128;
     let sum = i128::from(i64::MAX) * 2 + i128::from(i64::MIN);
     assert_eq!(
@@ -1450,11 +1418,11 @@ fn empty_input_and_empty_selection_leave_sum_empty() {
     let empty = take_keyless(aggregates.clone(), &[], &[], &SelectionMask::all(0));
     assert_eq!(empty, vec![Stat::default(); 3]);
     let values = [1i64, 2, 3];
-    let nulls = [1, 1, 1];
+    let present = [1, 1, 1];
     let none = take_keyless(
         aggregates,
         &values,
-        &nulls,
+        &present,
         &SelectionMask::with_rows(values.len()),
     );
     assert_eq!(none, vec![Stat::default(); 3]);
@@ -1474,39 +1442,23 @@ fn two_keyless_partials_merge_to_the_full_fold() {
     let schema = config(&job, &catalog, SLOT).unwrap().schema;
     let left = [i64::MAX, 0];
     let right = [i64::MIN, 12];
-    let nulls = [1, 1];
+    let present = [1, 1];
     let mut output = CombineOutput::open(&job, &catalog, SLOT, 2).unwrap();
     let left_cols = [WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&left),
-        nulls: &nulls,
+        present: &present,
     }];
     output
-        .take_words(
-            &WcolBatch {
-                row_count: 2,
-                dict_scope: 0,
-                columns: &left_cols,
-            },
-            None,
-            2,
-        )
+        .take_words(&WcolBatch::new(2, 0, &left_cols).unwrap(), None, 2)
         .unwrap();
     let right_cols = [WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&right),
-        nulls: &nulls,
+        present: &present,
     }];
     output
-        .take_words(
-            &WcolBatch {
-                row_count: 2,
-                dict_scope: 0,
-                columns: &right_cols,
-            },
-            None,
-            2,
-        )
+        .take_words(&WcolBatch::new(2, 0, &right_cols).unwrap(), None, 2)
         .unwrap();
     output.end().unwrap();
     let mut frames = Vec::new();
@@ -1598,22 +1550,19 @@ fn distinct_values_are_counted_once_across_scans_flushes_and_reducers() {
     let g: Vec<i64> = (0..n as i64).map(|r| r % 7).collect();
     let v: Vec<i64> = (0..n as i64).map(|r| r % 11).collect();
     let present = vec![1u8; n];
-    let batch = WcolBatch {
-        row_count: n,
-        dict_scope: 0,
-        columns: &[
-            WcolColumn::I64 {
-                column: 0,
-                values: IntValues::I64(&g),
-                nulls: &present,
-            },
-            WcolColumn::I64 {
-                column: 3,
-                values: IntValues::I64(&v),
-                nulls: &present,
-            },
-        ],
-    };
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I64(&g),
+            present: &present,
+        },
+        WcolColumn::I64 {
+            column: 3,
+            values: IntValues::I64(&v),
+            present: &present,
+        },
+    ];
+    let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let selection = SelectionMask::all(n);
     let job = |table_bytes| {
         combine(
@@ -1683,25 +1632,21 @@ fn a_group_of_only_null_distinct_values_still_arrives_from_the_ordinary_stream()
     let catalog = catalog();
     let g = [0i64, 0, 0, 1, 1];
     let v = [10i64, 11, 10, 0, 0];
-    let g_nulls = [1u8; 5];
-    let v_nulls = [1u8, 1, 1, 0, 0];
+    let g_present = [1u8; 5];
+    let v_present = [1u8, 1, 1, 0, 0];
     let columns = [
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(&g),
-            nulls: &g_nulls,
+            present: &g_present,
         },
         WcolColumn::I64 {
             column: 3,
             values: IntValues::I64(&v),
-            nulls: &v_nulls,
+            present: &v_present,
         },
     ];
-    let batch = WcolBatch {
-        row_count: 5,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(5, 0, &columns).unwrap();
     let selection = SelectionMask::all(5);
     let ordinary = combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
     let distinct = combine(
@@ -1837,7 +1782,7 @@ fn least_keeps_the_rows_of_the_least_first_key_parts() {
     let column = WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&values),
-        nulls: &[1; 6],
+        present: &[1; 6],
     };
     // A selection of every row, as the scan gives it: bits past the batch's rows are set.
     let mut kept = [u32::MAX];
@@ -1849,7 +1794,7 @@ fn least_keeps_the_rows_of_the_least_first_key_parts() {
     let column = WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&values),
-        nulls: &[1, 0, 1, 1],
+        present: &[1, 0, 1, 1],
     };
     let mut kept = [0b1111];
     assert!(least.keep(&column, &mut kept, 4));

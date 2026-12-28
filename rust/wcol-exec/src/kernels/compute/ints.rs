@@ -24,9 +24,9 @@ pub(super) struct Ints {
 
 /// How an integer column holds the last batch's rows.
 pub(super) enum Held {
-    /// In its values and nulls.
+    /// In its values and presence.
     Plain,
-    /// As its input's ids and nulls, over `dictionary`, computed entry by entry from the input
+    /// As its input's ids and presence, over `dictionary`, computed entry by entry from the input
     /// dictionary `from`, and kept while the input's batches have it.
     Derived {
         from: DictionaryId,
@@ -48,9 +48,9 @@ impl Ints {
         id: u32,
         input: Option<WcolColumn<'_>>,
         batch: &WcolBatch<'_>,
-        nulls: &mut [u8],
+        present: &mut [u8],
     ) -> WcolResult<()> {
-        let column = Out { id, nulls };
+        let column = Out { id, present };
         let input = || input.ok_or_else(|| format!("computed column {id} has no input"));
         match self.of {
             IntOf::Nothing => Ok(()),
@@ -66,7 +66,7 @@ impl Ints {
     /// once an entry. Only the minute of an hour is such an `f`.
     fn map_int(
         &mut self,
-        Out { id, nulls }: Out<'_>,
+        Out { id, present }: Out<'_>,
         input: WcolColumn<'_>,
         batch: &WcolBatch<'_>,
         f: impl Fn(i64) -> i64,
@@ -75,7 +75,7 @@ impl Ints {
         match input {
             WcolColumn::I64 {
                 values,
-                nulls: present,
+                present: valued,
                 ..
             } => {
                 let out = &mut self.values[..rows];
@@ -92,7 +92,7 @@ impl Ints {
                             .for_each(|(o, &x)| *o = f(i64::from(x)));
                     }
                 }
-                nulls[..rows].copy_from_slice(&present[..rows]);
+                present[..rows].copy_from_slice(&valued[..rows]);
                 self.held = Held::Plain;
                 Ok(())
             }
@@ -112,7 +112,7 @@ impl Ints {
 
     fn byte_length(
         &mut self,
-        Out { id, nulls }: Out<'_>,
+        Out { id, present }: Out<'_>,
         input: WcolColumn<'_>,
         batch: &WcolBatch<'_>,
     ) -> WcolResult<()> {
@@ -121,7 +121,7 @@ impl Ints {
             WcolColumn::Utf8 {
                 offsets,
                 lengths,
-                nulls: present,
+                present: valued,
                 ..
             } => {
                 let out = &mut self.values[..rows];
@@ -136,7 +136,7 @@ impl Ints {
                         .zip(offsets.windows(2))
                         .for_each(|(o, ends)| *o = i64::from(ends[1].wrapping_sub(ends[0]))),
                 }
-                nulls[..rows].copy_from_slice(&present[..rows]);
+                present[..rows].copy_from_slice(&valued[..rows]);
                 self.held = Held::Plain;
                 Ok(())
             }
@@ -161,7 +161,7 @@ impl Ints {
     /// the scanner left unset may, counts none.
     fn char_length(
         &mut self,
-        Out { id, nulls }: Out<'_>,
+        Out { id, present }: Out<'_>,
         input: WcolColumn<'_>,
         batch: &WcolBatch<'_>,
     ) -> WcolResult<()> {
@@ -171,7 +171,7 @@ impl Ints {
                 offsets,
                 lengths,
                 bytes,
-                nulls: present,
+                present: valued,
                 ..
             } => {
                 let out = &mut self.values[..rows];
@@ -190,7 +190,7 @@ impl Ints {
                             *o = count(bytes.get(ends[0] as usize..ends[1] as usize));
                         }),
                 }
-                nulls[..rows].copy_from_slice(&present[..rows]);
+                present[..rows].copy_from_slice(&valued[..rows]);
                 self.held = Held::Plain;
                 Ok(())
             }
@@ -244,8 +244,8 @@ fn char_count(bytes: &[u8]) -> i64 {
     bytes.iter().filter(|&&byte| (byte as i8) >= -0x40).count() as i64
 }
 
-/// A column's id and the nulls its rows write.
+/// A column's id and the presence its rows write.
 struct Out<'a> {
     id: u32,
-    nulls: &'a mut [u8],
+    present: &'a mut [u8],
 }

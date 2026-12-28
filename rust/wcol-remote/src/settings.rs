@@ -9,8 +9,8 @@ use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::client::has_user;
+use crate::config::{Config, Credentials};
 use crate::identity::{is_beside, Identity, Role, Token};
-use crate::s3::{Config, Credentials};
 
 /// What a profile without keys may have instead, none of which is used: each asks another server
 /// or program for keys.
@@ -316,8 +316,8 @@ mod tests {
     use wcol_data::error::{ErrorClass, WcolResult};
 
     use super::Found;
+    use crate::config::Config;
     use crate::identity::{Role, Token};
-    use crate::s3::Config;
 
     /// What a process with `variables` finds, its home holding these two files.
     fn found(

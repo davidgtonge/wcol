@@ -31,10 +31,15 @@ fn integers(values: &[i64]) -> OwnedWcolBatch {
     .unwrap()
 }
 
-/// What a tail of `steps` sends on of `batches`: each row's `ID`, as text.
-fn sent(steps: &[CoordinatorStep], batches: Vec<OwnedWcolBatch>) -> Vec<String> {
-    let steps: Vec<&CoordinatorStep> = steps.iter().collect();
-    let mut tail = Tail::open(&steps, &FinaliseSink::Rows, Sees::Whole, 1 << 16).unwrap();
+/// What a tail that sorts by `ID` sends on of `batches`, whose columns `sums` are integer sums:
+/// each row's `ID`, as text.
+fn sorted(sums: Vec<u32>, batches: Vec<OwnedWcolBatch>) -> Vec<String> {
+    let by_id = CoordinatorStep::Sort(vec![SortKey {
+        target: SortTarget::Column(ID),
+        order: KeyOrder::ASCENDING,
+    }]);
+    let input = FinaliseInput::Rows(RowsInput::Sent { sums });
+    let mut tail = Tail::open(&input, &[&by_id], &FinaliseSink::Rows, 1 << 16).unwrap();
     for batch in batches {
         tail.push(batch).unwrap();
     }
@@ -66,19 +71,12 @@ fn sent(steps: &[CoordinatorStep], batches: Vec<OwnedWcolBatch>) -> Vec<String> 
     rows
 }
 
-fn by_id() -> CoordinatorStep {
-    CoordinatorStep::Sort(vec![SortKey {
-        target: SortTarget::Column(ID),
-        order: KeyOrder::ASCENDING,
-    }])
-}
-
 /// `ORDER BY` a VARCHAR of digits orders it as bytes, as DuckDB does, though one value is
 /// past `i64`.
 #[test]
 fn scanned_text_that_spells_integers_sorts_as_bytes() {
-    let rows = sent(
-        &[by_id()],
+    let rows = sorted(
+        Vec::new(),
         vec![texts(&["9", "10", "99999999999999999999"])],
     );
     assert_eq!(rows, ["10", "9", "99999999999999999999"]);
@@ -90,8 +88,8 @@ fn scanned_text_that_spells_integers_sorts_as_bytes() {
 fn range_parts_of_text_that_spells_integers_are_in_order_together() {
     let mut all = vec!["2", "60", "10", "99999999999999999999", "9", "123"];
     let (low, high): (Vec<&str>, Vec<&str>) = all.iter().partition(|value| **value < "5");
-    let mut rows = sent(&[by_id()], vec![texts(&low)]);
-    rows.extend(sent(&[by_id()], vec![texts(&high)]));
+    let mut rows = sorted(Vec::new(), vec![texts(&low)]);
+    rows.extend(sorted(Vec::new(), vec![texts(&high)]));
     all.sort_unstable();
     assert_eq!(rows, all);
 }
@@ -100,8 +98,7 @@ fn range_parts_of_text_that_spells_integers_are_in_order_together() {
 /// it: the plan says the column is one, and the root orders it as integers.
 #[test]
 fn integer_sums_the_plan_names_sort_as_integers() {
-    let steps = [CoordinatorStep::IntegerSums(vec![ID]), by_id()];
     let batches = vec![texts(&["99999999999999999999", "10"]), integers(&[9, -3])];
-    let rows = sent(&steps, batches);
+    let rows = sorted(vec![ID], batches);
     assert_eq!(rows, ["-3", "9", "10", "99999999999999999999"]);
 }

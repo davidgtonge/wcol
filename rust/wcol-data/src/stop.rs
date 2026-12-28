@@ -26,6 +26,13 @@ impl Switch {
     }
 }
 
+impl From<Arc<AtomicBool>> for Until {
+    /// Until `flag` is set, by whoever shares it with the engine.
+    fn from(flag: Arc<AtomicBool>) -> Self {
+        Self::Set(IsSet(flag))
+    }
+}
+
 /// How long a piece of work is wanted: its requests fail soon after that, and are not sent again.
 #[derive(Clone, Debug)]
 pub enum Until {

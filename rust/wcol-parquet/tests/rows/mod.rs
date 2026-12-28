@@ -54,7 +54,7 @@ pub fn empty(physical: Physical) -> Rows {
 
 /// Append a batch's rows of a column, dictionary ids resolved.
 pub fn append(rows: &mut Rows, column: WcolColumn) {
-    let present = column.nulls();
+    let present = column.present();
     rows.present.extend(present.iter().map(|&p| p != 0));
     match (column, &mut rows.values) {
         (WcolColumn::I64 { values, .. }, Values::Int(o)) => o.extend(values.iter()),

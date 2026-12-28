@@ -58,7 +58,11 @@ impl FileOut {
         codec: Codec,
     ) -> WcolResult<()> {
         let mut places = Vec::with_capacity(schema.len());
-        for Pages { encoded, place, .. } in pages {
+        for pages in pages {
+            // Each column has the rows of the row group, all encoded.
+            let Pages::Encoded { pages, place } = pages else {
+                return Err("a column of a row group has no pages".into());
+            };
             let start = self.len;
             self.advance(place.compressed_size)?;
             // Each is within the chunk, whose end was just checked.
@@ -68,7 +72,7 @@ impl FileOut {
                 dictionary_page_offset: place.dictionary_page_offset.map(|at| start + at),
                 ..place
             });
-            self.pending.extend(encoded);
+            self.pending.extend(pages);
         }
         let rows = i64::try_from(rows).map_err(|_| "row count overflow")?;
         self.footer.push(schema, codec.code(), rows, &places)

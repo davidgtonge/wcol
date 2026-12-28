@@ -5,6 +5,8 @@
 
 #![expect(unsafe_code, reason = "the exports read what the host's pointers name")]
 
+#[cfg(target_arch = "wasm32")]
+mod allocator;
 #[cfg(feature = "coordinator")]
 pub mod json;
 /// The coordinator's k-means rounds. The node links only the resident's exports: a node

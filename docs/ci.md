@@ -229,10 +229,11 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
 
 ## `ClickBench beside DataFusion`
 
-The 43 queries on 10 million rows of hits, in DataFusion alone and accelerated by WCOL
+The 43 queries on 10 million rows of hits, and on 30 million the ten that WCOL is given only from
+that size, in DataFusion alone and accelerated by WCOL
 ([how it measures](datafusion.md#how-fast-it-is)), with mimalloc and with the system's allocator, as
-tables in the run's summary. Compare times within a run, not between runs: the runners differ. By
-hand:
+tables in the run's summary. Then TPC-H's 22 at scale 1, with mimalloc. Speed never fails it.
+Compare times within a run, not between runs: the runners differ. By hand:
 `gh workflow run datafusion-bench.yml --ref <branch> -f runs=7`.
 
 ## `native host`

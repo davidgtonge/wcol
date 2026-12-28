@@ -122,11 +122,13 @@ fn fetch(span: Span, pieces: &[Piece]) -> Result<Fetch, PlaceError> {
     if length > MAX_REQUEST_BYTES {
         return Err(PlaceError::OverlappingChunks);
     }
+    let source = pieces[span.pieces.start].source;
     let row_groups: BTreeSet<u32> = pieces[span.pieces]
         .iter()
         .map(|piece| piece.row_group)
         .collect();
     Ok(Fetch {
+        source,
         length,
         row_groups: row_groups.into_iter().collect(),
     })

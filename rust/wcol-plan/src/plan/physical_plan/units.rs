@@ -238,7 +238,7 @@ pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlaceError> {
 /// A ranged R2 GET measured ~170ms on hits; at that latency a node is bound by how many
 /// requests it makes, not how many bytes. Weighting each request as 1 MiB keeps row groups
 /// with many tiny chunks from piling onto one node.
-pub const REQUEST_COST_BYTES: u64 = 1024 * 1024;
+pub(crate) const REQUEST_COST_BYTES: u64 = 1024 * 1024;
 
 /// Scan cost of one unit: its bytes plus its requests at [`REQUEST_COST_BYTES`] each.
 pub(super) fn unit_cost(chunks: &[IngestGroupChunk]) -> u64 {
@@ -309,7 +309,7 @@ pub(super) fn object_shares(
     let per_node = totals.iter().zip(&shares);
     let largest = per_node.map(|(&total, &share)| total.div_ceil(share as u64));
     // Under three quarters, as objects of about one size keep their nodes: scans of one object take
-    // units from each other as they run, and those of several cannot.
+    // units from each other as they run, and those of several only where all of a table's share.
     let split = u128::from(smallest_cap(weights, nodes)) * 4;
     (split >= u128::from(largest.max().unwrap_or(0)) * 3).then_some(shares)
 }

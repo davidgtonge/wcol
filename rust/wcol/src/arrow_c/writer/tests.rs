@@ -25,7 +25,7 @@ fn array(rows: usize, data: Vec<OwnedData>, types: &[ResultType]) -> WcolResult<
     };
     let column = |data| OwnedColumn {
         column: 0,
-        nulls: NULLS.to_vec(),
+        present: NULLS.to_vec(),
         data,
     };
     let columns = data.into_iter().map(column).collect();

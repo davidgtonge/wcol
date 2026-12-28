@@ -9,6 +9,8 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::aws::Api;
+use wcol_remote::client::is_passing;
+use wcol_remote::config;
 use wcol_remote::s3;
 use wcol_remote::service::Services;
 
@@ -33,7 +35,7 @@ impl Catalog {
     /// Where the current metadata of `table` is, asked `until` then.
     pub fn metadata_location(&self, table: &IcebergName, until: &Until) -> WcolResult<String> {
         match self {
-            Self::Rest(rest) => rest.metadata_location(table),
+            Self::Rest(rest) => rest.metadata_location(table, until),
             Self::Glue(glue) => glue.metadata_location(table, until),
         }
     }
@@ -45,7 +47,7 @@ pub struct Glue(Api);
 impl Glue {
     /// The Glue of `config`. An error if it has no `database`, so that a wrong role, region or name
     /// shows before a query comes.
-    pub fn with(config: s3::Config, database: &str) -> WcolResult<Self> {
+    pub fn with(config: config::Config, database: &str) -> WcolResult<Self> {
         let api = Api::new(config, "AWSGlue")?;
         api.ask("GetDatabase", &json!({ "Name": database }), &Until::Never)?;
         Ok(Self(api))
@@ -97,7 +99,7 @@ impl Rest {
         }
     }
 
-    fn prefix(&self) -> WcolResult<&str> {
+    fn prefix(&self, until: &Until) -> WcolResult<&str> {
         if let Some(prefix) = self.prefix.get() {
             return Ok(prefix);
         }
@@ -106,7 +108,7 @@ impl Rest {
             .map(|name| ("warehouse", name))
             .into_iter()
             .collect();
-        let config = self.json("config", &query, "its configuration")?;
+        let config = self.json("config", &query, "its configuration", until)?;
         let prefix = ["overrides", "defaults"]
             .iter()
             .find_map(|from| config[from]["prefix"].as_str());
@@ -114,15 +116,15 @@ impl Rest {
         Ok(self.prefix.get_or_init(|| prefix))
     }
 
-    fn metadata_location(&self, table: &IcebergName) -> WcolResult<String> {
-        let prefix = self.prefix()?;
+    fn metadata_location(&self, table: &IcebergName, until: &Until) -> WcolResult<String> {
+        let prefix = self.prefix(until)?;
         let namespace = encoded(&table.namespace.join("\u{1f}"));
         let path = format!(
             "{prefix}namespaces/{namespace}/tables/{}",
             encoded(&table.table)
         );
         let what = format!("table {}.{}", table.namespace.join("."), table.table);
-        let answer = self.json(&path, &[("snapshots", "refs")], &what)?;
+        let answer = self.json(&path, &[("snapshots", "refs")], &what, until)?;
         let location = answer["metadata-location"].as_str().map(str::to_owned);
         location.ok_or_else(|| {
             let why = format!("the Iceberg catalog gave no metadata location for {what}");
@@ -130,7 +132,13 @@ impl Rest {
         })
     }
 
-    fn json(&self, path: &str, query: &[(&str, &str)], what: &str) -> WcolResult<Value> {
+    fn json(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        what: &str,
+        until: &Until,
+    ) -> WcolResult<Value> {
         let failed = |class, why: String| {
             let why = format!("the Iceberg catalog, asked for {what}: {why}");
             WcolError::new(class, why)
@@ -141,13 +149,13 @@ impl Rest {
         let headers: Vec<_> = (token.iter())
             .map(|token| ("authorization", token.as_str()))
             .collect();
-        let answer = self.services.ask("GET", url.as_str(), &headers, "");
+        let answer = self.services.ask("GET", url.as_str(), &headers, "", until);
         let (status, text) = answer.map_err(|why| failed(why.class(), why.to_string()))?;
         if status == 200 {
             return serde_json::from_str(&text)
                 .map_err(|err| failed(ErrorClass::Retryable, err.to_string()));
         }
-        let class = match status >= 500 || status == 429 {
+        let class = match is_passing(status) {
             true => ErrorClass::Retryable,
             false => ErrorClass::BadInput,
         };

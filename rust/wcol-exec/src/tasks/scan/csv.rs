@@ -136,7 +136,7 @@ impl CsvScan {
             source: input.source,
             dialect: input.dialect,
             splits: input.splits.clone(),
-            claims: Claims::open(&program.source.claim_units, 0..input.splits.len() as u32)?,
+            claims: Claims::open(&program.source.claim_units, input.splits.len())?,
             reading: None,
             windows: VecDeque::with_capacity(WINDOWS),
             free: (0..WINDOWS)
@@ -200,32 +200,28 @@ impl CsvScan {
         let buffer = &window.landed()?.buf;
         views.reserve_exact(self.columns.len());
         for (k, column) in self.columns.iter().enumerate() {
-            let (column, nulls) = (column.id, &batch.present[k][..rows]);
+            let (column, present) = (column.id, &batch.present[k][..rows]);
             views.push(match &batch.values[k] {
                 Values::Ints(ints) => WcolColumn::I64 {
                     column,
                     values: ints.view().slice(0..rows),
-                    nulls,
+                    present,
                 },
                 Values::Floats(floats) => WcolColumn::F64 {
                     column,
                     values: floats.view().slice(0..rows),
-                    nulls,
+                    present,
                 },
                 Values::Text => WcolColumn::Utf8 {
                     column,
                     offsets: &batch.spans.starts[k][..rows],
                     lengths: Some(&batch.spans.lengths[k][..rows]),
                     bytes: &buffer[batch.base..],
-                    nulls,
+                    present,
                 },
             });
         }
-        let batch = WcolBatch {
-            row_count: rows,
-            dict_scope: window.split as u32,
-            columns: views,
-        };
+        let batch = WcolBatch::new(rows, window.split as u32, views)?;
         Ok(Some((batch, None)))
     }
 

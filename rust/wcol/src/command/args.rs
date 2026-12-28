@@ -458,7 +458,8 @@ mod tests {
         for name in ["s3://b/k.parquet", "https://a.b/c/?signature=d"] {
             let args = ["a.parquet", "SELECT 1", "--output", name].map(OsString::from);
             let why = parse_args(args.into_iter()).err().unwrap();
-            let expected = "--output: answers are written to this machine only, not to S3 or a URL";
+            let expected = "--output: answers are written to this machine only, not to S3 or a \
+                            URL: write it here, then copy it";
             assert_eq!(why, expected);
         }
     }

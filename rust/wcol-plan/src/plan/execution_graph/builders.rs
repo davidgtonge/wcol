@@ -144,6 +144,7 @@ pub(crate) fn build_aggregate_graph(
             group_by: aggregate.group_by.clone(),
             aggregates: aggregate.aggregates.clone(),
             computed: aggregate.computed.clone(),
+            keep: aggregate.having.truth(),
         })?,
         spill_target: SpillTarget::Bytes(config.hash_aggregate.table_bytes()),
         partition: 0,
@@ -166,12 +167,16 @@ pub(crate) fn build_aggregate_graph(
     ))
 }
 
-/// The task at the root of `producer_count` streams of row frames, a row query's, a late
-/// read's or a range's, running `tail` over them: the row finaliser.
-pub fn row_root_program(producer_count: u32, tail: TailProgram) -> FinaliseProgram {
+/// The task at the root of `producer_count` streams of row frames, `rows`, running `tail` over
+/// them: the row finaliser.
+pub fn row_root_program(
+    producer_count: u32,
+    rows: RowsInput,
+    tail: TailProgram,
+) -> FinaliseProgram {
     FinaliseProgram {
         producer_count,
-        input: FinaliseInput::Rows,
+        input: FinaliseInput::Rows(rows),
         tail,
     }
 }
@@ -233,7 +238,7 @@ fn partitioned_rows(
     let first_node = node_after(&programs);
     let mut tasks = scan_tasks(programs, ScanSlots::Nodes);
     // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
-    let program = TaskProgram::Finaliser(row_root_program(scan_count, tail));
+    let program = TaskProgram::Finaliser(row_root_program(scan_count, RowsInput::PLAIN, tail));
     let workers: Vec<ExecutionTask> = (0..partitions)
         .map(|partition| {
             let slot = SlotId::Node(first_node + partition);
@@ -246,14 +251,14 @@ fn partitioned_rows(
 }
 
 /// Scans send their rows by their partition keys' hash to `partitions` window tasks, each
-/// running `window` over the rows of its partitions; `roots` roots each run `root` over the rows
-/// of their share of the window tasks, both powers of two. The first shares the coordinator's slot,
-/// as an aggregate's finaliser does.
+/// running `window` over the rows of its partitions; `roots` roots each run `root` over `rows`,
+/// those of their share of the window tasks, both powers of two. The first shares the
+/// coordinator's slot, as an aggregate's finaliser does.
 pub(crate) fn build_hash_window_graph(
     programs: Vec<NodeProgram>,
     config: &PhysicalPlannerConfig,
     window: Vec<CoordinatorStep>,
-    root: TailProgram,
+    (rows, root): (RowsInput, TailProgram),
     (partitions, roots): (u32, u32),
 ) -> WcolResult<ExecutionGraph> {
     if programs.is_empty() || partitions < 2 || roots == 0 || partitions % roots != 0 {
@@ -277,7 +282,8 @@ pub(crate) fn build_hash_window_graph(
             0 => SlotId::Coordinator,
             _ => SlotId::Node(after_windows + at - 1),
         };
-        let program = TaskProgram::Finaliser(row_root_program(share, root.clone()));
+        let program = row_root_program(share, rows.clone(), root.clone());
+        let program = TaskProgram::Finaliser(program);
         let root = ExecutionTask::fed_by_edges(first_root + at, slot, program);
         edges.extend(whole_streams(windows, &root, config));
         writers.push(root);

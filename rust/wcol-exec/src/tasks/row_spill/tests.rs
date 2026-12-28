@@ -29,14 +29,14 @@ fn cells(batches: &[OwnedWcolBatch]) -> Vec<(i64, i64)> {
         let view = batch.view_with(&mut columns);
         let [WcolColumn::I64 {
             values: keys,
-            nulls,
+            present,
             ..
         }, WcolColumn::I64 { values: places, .. }] = *view.columns
         else {
             panic!("two integer columns");
         };
         cells.extend((0..view.row_count).map(|row| {
-            let key = if nulls[row] == 0 { -1 } else { keys.get(row) };
+            let key = if present[row] == 0 { -1 } else { keys.get(row) };
             (key, places.get(row))
         }));
     }
@@ -150,6 +150,42 @@ fn a_part_of_one_key_does_not_split() {
     assert_eq!(next_part(&mut spill, &mut runs).unwrap().len(), 1);
     assert!(!spill.splits());
     assert!(next_part(&mut spill, &mut runs).is_none());
+}
+
+/// The block of a put or a read moves out whole, once, and goes back once; nothing else has one.
+#[cfg(feature = "native")]
+#[test]
+fn an_operations_block_moves_out_and_back() {
+    let (mut spill, mut runs) = (
+        RowSpill::new(vec![vec![KEY]], RunParts::Any),
+        HashMap::new(),
+    );
+    assert!(spill.lend_block().is_none());
+    let out_and_back = |spill: &mut RowSpill, len: usize| {
+        let block = spill.lend_block().unwrap();
+        assert_eq!(block.len(), len);
+        assert!(spill.lend_block().is_none());
+        spill.give_back_block(block.clone()).unwrap();
+        assert!(spill.give_back_block(block).is_err());
+    };
+    spill.start(vec![rows(0..100, |place| place)]).unwrap();
+    let mut puts = 0;
+    while spill.write().unwrap() {
+        if spill.host().op_code() == SPILL_OP_RUN_PUT {
+            let written = spill.upload().to_vec();
+            out_and_back(&mut spill, written.len());
+            assert_eq!(spill.upload(), written);
+            puts += 1;
+        } else {
+            assert!(spill.lend_block().is_none());
+        }
+        serve(&mut spill, &mut runs);
+    }
+    assert!(puts > 0);
+    assert!(spill.next_part().unwrap());
+    assert!(matches!(spill.next_step().unwrap(), Step::Wait));
+    let read = decode_run_read_open(spill.host().plan()).unwrap();
+    out_and_back(&mut spill, read.length as usize);
 }
 
 /// A run the host fails to write, or to read, fails for a retry.

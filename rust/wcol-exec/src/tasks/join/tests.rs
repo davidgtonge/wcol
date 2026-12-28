@@ -159,17 +159,20 @@ fn joined_rows(bytes: &[u8]) -> Vec<Joined> {
         let view = batch.view_with(&mut views);
         let column = |id: u32| {
             let found = view.columns.iter().find(|c| c.column() == id).unwrap();
-            let WcolColumn::I64 { values, nulls, .. } = *found else {
+            let WcolColumn::I64 {
+                values, present, ..
+            } = *found
+            else {
                 panic!("column {id} is integers");
             };
-            (values, nulls)
+            (values, present)
         };
         let mut ids: Vec<u32> = view.columns.iter().map(|c| c.column()).collect();
         ids.sort_unstable();
         let columns: Vec<(IntValues<'_>, &[u8])> = ids.into_iter().map(column).collect();
         for row in 0..view.row_count {
-            let value = |(values, nulls): &(IntValues<'_>, &[u8])| {
-                (nulls.get(row) != Some(&0)).then(|| values.get(row))
+            let value = |(values, present): &(IntValues<'_>, &[u8])| {
+                (present.get(row) != Some(&0)).then(|| values.get(row))
             };
             rows.push(columns.iter().map(value).collect());
         }
@@ -255,7 +258,8 @@ fn serve_run(task: &mut JoinTask, runs: &mut HashMap<String, Vec<u8>>) {
         SPILL_OP_RUN_READ => {
             let read = decode_run_read_open(plan).unwrap();
             let from = &runs[&read.object_key][read.offset as usize..];
-            task.read_into()
+            task.spill_mut()
+                .read_into()
                 .unwrap()
                 .copy_from_slice(&from[..read.length as usize]);
         }
@@ -572,8 +576,8 @@ fn batch3(rows: &[Row3], columns: [u32; 4], texts: &[&str]) -> OwnedWcolBatch {
             bytes: Arc::from(bytes.clone()),
         };
         let ids = rows.iter().map(|r| id(part(r)) as u32).collect();
-        let nulls = rows.iter().map(|r| u8::from(part(r).is_some())).collect();
-        made.push(OwnedColumn::dict_id(columns[at], ids, nulls, dict));
+        let present = rows.iter().map(|r| u8::from(part(r).is_some())).collect();
+        made.push(OwnedColumn::dict_id(columns[at], ids, present, dict));
     }
     OwnedWcolBatch::of_columns(made).unwrap()
 }

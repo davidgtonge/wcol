@@ -16,7 +16,9 @@ def reads() -> int:
     wcol.query({"a": "a.parquet", "b": Path("b.parquet"), "c": ["c.parquet"]}, "SELECT 1")
     wcol.query({"a": {"files": "a.parquet", "types": {"x": "TIME"}}}, "SELECT 1")  # type: ignore[dict-item]
     wcol.query({"a": "a.parquet"}, "SELECT 1", 2)  # type: ignore[call-arg]
-    with wcol.connect({"a": "a.parquet"}) as db:
+    wcol.query({"a": "s3://b/a.parquet"}, "SELECT 1", s3=True)
+    wcol.query({"a": "s3://b/a.parquet"}, "SELECT 1", s3="yes")  # type: ignore[arg-type]
+    with wcol.connect({"a": "a.parquet"}, s3=False) as db:
         rows: Iterator[dict[str, Any]] = iter(db.query("SELECT 1 AS n"))
         return sum(row["n"] for row in rows)
 

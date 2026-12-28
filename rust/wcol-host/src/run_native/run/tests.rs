@@ -5,11 +5,13 @@ const BLOCKED: State = Life::Parked {
     queued: false,
 };
 
-fn all() -> [State; 7] {
+fn all() -> [State; 8] {
+    let unopened = |queued| Life::Unopened { task: (), queued };
     let parked = |queued| Life::Parked { task: (), queued };
     let running = |woken| Life::Running { woken };
     [
-        Life::Unopened(()),
+        unopened(true),
+        unopened(false),
         parked(true),
         parked(false),
         running(false),
@@ -25,6 +27,10 @@ enum Event {
     Wake,
     /// The executor takes it from the ready queue.
     Start,
+    /// The executor takes it from the ready queue, not open yet, and there is no room.
+    TurnedAway,
+    /// Memory came back, for a task that waits its turn.
+    TryAgain,
     /// The pass it runs is over, and it is blocked.
     Blocked,
     /// The pass it runs is over, and it is done.
@@ -43,14 +49,18 @@ struct Model {
     /// Work that arrived after the task's pass began, which no pass has seen.
     unseen: bool,
     starts_after_finish: u32,
-    /// The task failed, which ends the run: no task is taken again.
+    /// The task failed, which ends the run: no task is taken again, as each worker asks first
+    /// whether the run is over. Events come still, from those that run others.
     failed: bool,
 }
 
 impl Model {
     fn new() -> Self {
         Self {
-            life: Life::Unopened(()),
+            life: Life::Unopened {
+                task: (),
+                queued: true,
+            },
             queued: 1,
             unseen: false,
             starts_after_finish: 0,
@@ -77,6 +87,15 @@ impl Model {
                 next.life.start().unwrap();
                 next.unseen = false;
             }
+            Event::TurnedAway
+                if matches!(self.life, Life::Unopened { queued: true, .. }) && !self.failed =>
+            {
+                next.queued -= 1;
+                next.life.turned_away().unwrap();
+            }
+            Event::TryAgain => {
+                next.queued += u32::from(next.life.try_again() == Enqueue::Yes);
+            }
             Event::Blocked if running => match next.life.passed((), false).unwrap() {
                 // It runs again, and sees what woke it.
                 Passed::Again(()) => next.unseen = false,
@@ -94,9 +113,12 @@ impl Model {
             Event::Freed if matches!(self.life, Life::Ending) => {
                 next.life.ended(|| ()).unwrap();
             }
-            Event::Start | Event::Blocked | Event::Finished | Event::Failed(_) | Event::Freed => {
-                return None
-            }
+            Event::Start
+            | Event::TurnedAway
+            | Event::Blocked
+            | Event::Finished
+            | Event::Failed(_)
+            | Event::Freed => return None,
         }
         Some(next)
     }
@@ -104,9 +126,7 @@ impl Model {
     fn check(&self, trace: &[Event]) {
         assert!(self.queued <= 1, "queued twice: {trace:?}");
         let says_queued = match self.life {
-            // One whose open failed is never queued again.
-            Life::Unopened(()) => !self.failed,
-            Life::Parked { queued, .. } => queued,
+            Life::Unopened { queued, .. } | Life::Parked { queued, .. } => queued,
             Life::Running { .. } | Life::Ending | Life::Ended(()) => false,
         };
         assert_eq!(
@@ -135,6 +155,8 @@ fn explore(model: &Model, trace: &mut Vec<Event>, depth: usize, seen: &mut Vec<S
     let events = [
         Event::Wake,
         Event::Start,
+        Event::TurnedAway,
+        Event::TryAgain,
         Event::Blocked,
         Event::Finished,
         Event::Failed(Taken::Unopened(())),
@@ -157,52 +179,56 @@ fn no_sequence_of_events_queues_twice_loses_a_wakeup_or_runs_a_finished_task() {
     assert_eq!(seen.len(), all().len(), "states reached: {seen:?}");
 }
 
-/// What each state makes of every event, all 49 pairs: a pair the table in [`super`] leaves
+/// What each state makes of every event, all 64 pairs: a pair the table in [`super`] leaves
 /// empty is a scheduler bug, named by the state it found, which it leaves as it was.
 #[test]
 fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
     type Event = (Option<Asked>, fn(&mut State) -> Result<(), BadTransition>);
-    // A refusal gives the task back.
-    fn pass(life: &mut State, finished: bool) -> Result<(), BadTransition> {
-        let passed = life.passed((), finished);
-        passed.map(drop).map_err(|(bad, ())| bad)
-    }
-    fn fail(life: &mut State, task: Taken<(), ()>) -> Result<(), BadTransition> {
-        life.failed(task).map_err(|(bad, back)| {
-            assert_eq!(back, task);
-            bad
-        })
-    }
-    let events: [Event; 7] = [
+    let events: [Event; 8] = [
         (None, |life| {
             life.wake();
             Ok(())
         }),
         (Some(Asked::Start), |life| life.start().map(drop)),
-        (Some(Asked::Pass), |life| pass(life, false)),
-        (Some(Asked::Pass), |life| pass(life, true)),
-        (Some(Asked::Fail), |life| fail(life, Taken::Unopened(()))),
-        (Some(Asked::Fail), |life| fail(life, Taken::Open(()))),
+        (Some(Asked::TurnAway), State::turned_away),
+        (Some(Asked::Pass), |life| life.passed((), false).map(drop)),
+        (Some(Asked::Pass), |life| life.passed((), true).map(drop)),
+        (Some(Asked::Fail), |life| life.failed(Taken::Unopened(()))),
+        (Some(Asked::Fail), |life| life.failed(Taken::Open(()))),
         (Some(Asked::End), |life| life.ended(|| ())),
     ];
-    let [unopened, queued, blocked, running, woken, ending, ended] = all();
+    let [unopened, waits, queued, blocked, running, woken, ending, ended] = all();
     let no = None;
     // What each event above makes of the state, in the same order.
     let table = [
         (
             unopened,
-            [Some(unopened), Some(running), no, no, no, no, no],
+            [
+                Some(unopened),
+                Some(running),
+                Some(waits),
+                no,
+                no,
+                no,
+                no,
+                no,
+            ],
         ),
-        (queued, [Some(queued), Some(running), no, no, no, no, no]),
-        (blocked, [Some(queued), no, no, no, no, no, no]),
+        (waits, [Some(waits), no, no, no, no, no, no, no]),
+        (
+            queued,
+            [Some(queued), Some(running), no, no, no, no, no, no],
+        ),
+        (blocked, [Some(queued), no, no, no, no, no, no, no]),
         (
             running,
             [
                 Some(woken),
                 no,
+                no,
                 Some(blocked),
                 Some(ending),
-                Some(unopened),
+                Some(waits),
                 Some(blocked),
                 no,
             ],
@@ -212,15 +238,16 @@ fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
             [
                 Some(woken),
                 no,
+                no,
                 Some(running),
                 Some(ending),
-                Some(unopened),
+                Some(waits),
                 Some(blocked),
                 no,
             ],
         ),
-        (ending, [Some(ending), no, no, no, no, no, Some(ended)]),
-        (ended, [Some(ended), no, no, no, no, no, no]),
+        (ending, [Some(ending), no, no, no, no, no, no, Some(ended)]),
+        (ended, [Some(ended), no, no, no, no, no, no, no]),
     ];
     for (from, row) in table {
         for ((asked, event), next) in events.into_iter().zip(row) {
@@ -235,6 +262,20 @@ fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
             };
             assert_eq!((done, life), expected, "{from:?}: {asked:?}");
         }
+    }
+}
+
+/// Memory that comes back queues a task that waits its turn to open, and no other: one on the
+/// queue already is not put there twice.
+#[test]
+fn only_a_task_that_waits_its_turn_is_tried_again() {
+    let unopened = |queued| Life::Unopened { task: (), queued };
+    for life in all() {
+        let mut after = life;
+        let tried = after.try_again() == Enqueue::Yes;
+        let waits = life == unopened(false);
+        assert_eq!(tried, waits, "{life:?}");
+        assert_eq!(after, if waits { unopened(true) } else { life });
     }
 }
 

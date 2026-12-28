@@ -23,7 +23,7 @@ use gate::{Gate, Reader};
 use napi::{Call, Js};
 use serde::de::DeserializeOwned;
 use wcol::command;
-use wcol::package::Connection;
+use wcol::package::{Connection, Files};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::alloc_track;
 
@@ -44,7 +44,7 @@ const FUNCTIONS: &[(&str, napi::Function)] = &[
 /// `connect(tables)`: tables for `start` to query, JSON ([`Named`](wcol::package::Named), an array
 /// of each). It opens nothing yet.
 fn connect(call: &Call) -> WcolResult<Js> {
-    let connection = Arc::new(Connection::new(json(call, 0)?));
+    let connection = Arc::new(Connection::new(json(call, 0)?, Files::Here));
     Ok(Js::Held(Box::new(connection)))
 }
 

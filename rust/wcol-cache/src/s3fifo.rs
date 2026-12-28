@@ -73,6 +73,13 @@ impl<K: Copy + Eq + Hash> S3Fifo<K> {
         self.held.insert(key, Held { slot, uses, query });
     }
 
+    /// Hold `key` no longer. It looks at every key held, as it is for what seldom happens.
+    pub fn remove(&mut self, key: &K) {
+        self.held.remove(key);
+        self.small.retain(|held| held != key);
+        self.main.retain(|held| held != key);
+    }
+
     /// Let go of a block, and return its slot; `None` if none is held.
     pub fn evict(&mut self) -> Option<u32> {
         loop {

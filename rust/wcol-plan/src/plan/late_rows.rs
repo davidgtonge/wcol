@@ -10,7 +10,7 @@
 //!    columns sized to fit a node, over the row groups that hold winners.
 //!
 //! The second graph's root puts the column groups' rows back together in the first graph's
-//! order (`CoordinatorStep::RowsById`), then prints them or writes them as one Parquet file.
+//! order (`RowsInput::ReadBack`), then prints them or writes them as one Parquet file.
 
 use crate::plan::refusal::refused;
 use std::collections::BTreeSet;
@@ -33,11 +33,12 @@ use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_exec::program::NodeId;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
+use wcol_exec::tasks::finalise::RowsInput;
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 
 /// Largest `OFFSET + LIMIT` read late: the second graph filters by a list of this many ids.
-pub const LATE_MAX_ROWS: u64 = 1024;
+pub(crate) const LATE_MAX_ROWS: u64 = 1024;
 /// Rows in a read-back scan's batches under the scanner, which holds a batch of every column it
 /// reads. A read-back keeps at most [`LATE_MAX_ROWS`] rows, so a larger batch only holds more
 /// of the rows it drops.
@@ -272,7 +273,7 @@ pub(crate) fn plan_late_pick(
     let Some((query, table)) = late_query(logical, objects, start, batch_rows, config)? else {
         return Ok(None);
     };
-    let plan = lower_rows(&query.pick(), &table, config.max_nodes, config)?;
+    let plan = lower_rows(&query.pick(), &table, config)?;
     let columns = vec![ResultColumn {
         name: "__row_id".to_string(),
         column: query.row_id,
@@ -319,18 +320,17 @@ pub(crate) fn read_back_graph(
     (objects, start): (&[(&str, &Plan)], usize),
     ids: Vec<i64>,
     beside: Vec<u8>,
-    mut then: TailProgram,
+    then: TailProgram,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<ExecutionPlan> {
     let nodes = read_back_scans(query, objects, start, &ids, batch_rows, config)?;
-    let join = CoordinatorStep::RowsById {
+    let rows = RowsInput::ReadBack {
         row_id: query.row_id,
         ids,
         beside,
     };
-    then.steps.insert(0, join);
-    let root = row_root_program(nodes.len() as u32, then);
+    let root = row_root_program(nodes.len() as u32, rows, then);
     build_row_graph(nodes, root, config).map(ExecutionPlan::Graph)
 }
 
@@ -406,12 +406,11 @@ fn read_back_scans(
         )));
     }
     let share = (config.max_nodes / groups.len().max(1) as u32).max(read);
-    let holders = (winners.len() as u32).clamp(1, share);
     let mut group_config = config.clone();
-    group_config.max_nodes = holders;
+    group_config.max_nodes = (winners.len() as u32).clamp(1, share);
     let plans = groups
         .iter()
-        .map(|group| lower_rows(&query.read_back(group, ids), &table, holders, &group_config))
+        .map(|group| lower_rows(&query.read_back(group, ids), &table, &group_config))
         .collect::<WcolResult<Vec<_>>>()?;
     // Each scan is planned as if alone, so no page is refused for the scans beside its own.
     let planned = plans.iter().map(|plan| {

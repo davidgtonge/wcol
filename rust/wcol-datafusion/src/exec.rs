@@ -35,22 +35,22 @@ use crate::{failed, Asked};
 pub const LEAST_MEMORY: u64 = 64 << 20;
 
 /// What a query is run for, which says whose memory it takes and what follows if WCOL refuses it.
-#[derive(Clone, Debug)]
 pub enum For {
     /// Itself, in memory that who asked it gave it. Its refusal is an error.
     Itself,
-    /// A part of a query of DataFusion's, in the memory of its session's pool. WCOL may refuse it
-    /// only as it runs, for a text too long or too little memory: then this plan, DataFusion's own
-    /// for the same rows, runs `instead`.
-    Part { instead: Arc<dyn ExecutionPlan> },
+    /// A part of a query of DataFusion's, `planned`, in the memory of its session's pool. WCOL may
+    /// refuse it only as it runs, for a text too long or too little memory: then this plan,
+    /// DataFusion's own for the same rows, runs `instead`.
+    Part {
+        planned: Arc<Planned>,
+        instead: Arc<dyn ExecutionPlan>,
+    },
 }
 
 /// A query whose answer has the columns of `schema`, or, if that has none, only as many rows. They
 /// come in one partition and in no order.
 pub struct WcolExec {
     asked: Asked,
-    /// What is asked, if it is planned.
-    planned: Option<Arc<Planned>>,
     asked_for: For,
     metrics: ExecutionPlanMetricsSet,
     schema: SchemaRef,
@@ -58,12 +58,7 @@ pub struct WcolExec {
 }
 
 impl WcolExec {
-    pub fn new(
-        asked: Asked,
-        planned: Option<Arc<Planned>>,
-        asked_for: For,
-        schema: SchemaRef,
-    ) -> Self {
+    pub fn new(asked: Asked, asked_for: For, schema: SchemaRef) -> Self {
         let properties = PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
             Partitioning::UnknownPartitioning(1),
@@ -72,7 +67,6 @@ impl WcolExec {
         );
         Self {
             asked,
-            planned,
             asked_for,
             metrics: ExecutionPlanMetricsSet::new(),
             schema,
@@ -133,13 +127,13 @@ impl ExecutionPlan for WcolExec {
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
         let asked_for = match &self.asked_for {
             For::Itself => For::Itself,
-            For::Part { instead } => For::Part {
+            For::Part { planned, instead } => For::Part {
+                planned: Arc::clone(planned),
                 instead: reset_plan_states(Arc::clone(instead))?,
             },
         };
-        let (asked, planned) = (self.asked.clone(), self.planned.clone());
         let schema = Arc::clone(&self.schema);
-        Ok(Arc::new(Self::new(asked, planned, asked_for, schema)))
+        Ok(Arc::new(Self::new(self.asked.clone(), asked_for, schema)))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -147,11 +141,11 @@ impl ExecutionPlan for WcolExec {
     }
 
     fn execute(&self, _: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let (asked, planned) = (self.asked.clone(), self.planned.clone());
+        let asked = self.asked.clone();
         let schema = Arc::clone(&self.schema);
-        let instead = match &self.asked_for {
-            For::Itself => return Ok(answered(asked, planned, None, schema)),
-            For::Part { instead } => Arc::clone(instead),
+        let (planned, instead) = match &self.asked_for {
+            For::Itself => return Ok(answered(asked, None, None, schema)),
+            For::Part { planned, instead } => (Arc::clone(planned), Arc::clone(instead)),
         };
         let (metrics, columns) = (self.metrics.clone(), Arc::clone(&schema));
         let batches = async move {
@@ -209,16 +203,14 @@ fn answered(
 /// [`answered`] in as much of its memory as the pool of `context` gives.
 fn answered_in_pool(
     mut asked: Asked,
-    mut planned: Option<Arc<Planned>>,
+    planned: Arc<Planned>,
     context: &TaskContext,
     schema: &SchemaRef,
 ) -> Result<SendableRecordBatchStream> {
     let (held, memory) = reserved(asked.limits.memory, context)?;
-    if memory < asked.limits.memory {
-        // It is planned for more.
-        planned = None;
-        asked.limits.memory = memory;
-    }
+    let planned = (memory == asked.limits.memory).then_some(planned);
+    // With less than it was planned for, it is planned again.
+    asked.limits.memory = memory;
     Ok(answered(asked, planned, Some(held), Arc::clone(schema)))
 }
 

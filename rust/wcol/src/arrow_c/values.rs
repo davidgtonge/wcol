@@ -83,7 +83,7 @@ fn narrow(ty: ResultType) -> bool {
 }
 
 /// Integers at the width of `ty`. They come 64 bits wide, as row frames have them.
-pub(super) fn integers(values: IntVec, nulls: &[u8], ty: ResultType) -> WcolResult<Values> {
+pub(super) fn integers(values: IntVec, present: &[u8], ty: ResultType) -> WcolResult<Values> {
     let values = match values {
         // As wide as they are to be: moved, not copied.
         IntVec::I32(values) if narrow(ty) => return Ok(Values::I32(values)),
@@ -98,7 +98,7 @@ pub(super) fn integers(values: IntVec, nulls: &[u8], ty: ResultType) -> WcolResu
         }
         _ if narrow(ty) => {
             let narrow: Vec<i32> = values.iter().map(|value| *value as i32).collect();
-            let kept = narrow.iter().zip(&values).zip(nulls);
+            let kept = narrow.iter().zip(&values).zip(present);
             // Every row, with no early end, so that it runs many at a time.
             let lost = kept.fold(false, |lost, ((narrow, value), valid)| {
                 lost | ((i64::from(*narrow) != *value) & (*valid != 0))

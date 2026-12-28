@@ -23,6 +23,11 @@ const USES: readonly Use[] = [
     ],
   },
   {
+    what: "WebAssembly's memory allocator",
+    why: "Rust only takes an allocator that is unsafe. This one passes each call on to dlmalloc",
+    files: ["wcol-exec/src/ffi/allocator.rs"],
+  },
+  {
     what: "Calls to mimalloc",
     why: "It is written in C. Most of these only count memory, in the benchmark build",
     files: ["wcol-host/src/alloc_track.rs"],
@@ -77,11 +82,6 @@ const USES: readonly Use[] = [
     what: "Arrow tables and answers",
     why: "Arrow's own interface between libraries is C: addresses of a table's columns, and a function that frees them. Only the Python package uses this, and Rust programs that ask for Arrow",
     files: ["wcol/src/arrow_c.rs", "wcol/src/arrow_c/reader.rs", "wcol/src/arrow_c/table.rs", "wcol/src/arrow_c/writer.rs", "wcol-arrow/src/lib.rs"],
-  },
-  {
-    what: "Temporary files",
-    why: "Lends a block of memory to another thread while it is written or read",
-    files: ["wcol-host/src/run_native/spill.rs"],
   },
   {
     what: "Buffers that start as zeros",

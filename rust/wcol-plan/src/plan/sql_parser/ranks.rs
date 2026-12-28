@@ -80,14 +80,12 @@ fn rank<'a>(
             func: AggFn::Count,
             distinct: false,
             arg,
-        } => matches!(**arg, Expr::Star | Expr::Int(_)).then_some("rank"),
+        } => matches!(**arg, Expr::Star | Expr::Int(_)).then(Expr::rank),
         Expr::Agg {
             func: AggFn::Count,
             distinct: true,
             arg,
-        } => {
-            (order.len() == 1 && column_of(arg, inner) == Some(order[0].0)).then_some("dense_rank")
-        }
+        } => (order.len() == 1 && column_of(arg, inner) == Some(order[0].0)).then(Expr::dense_rank),
         _ => None,
     };
     let mut value = item.expr.clone();
@@ -110,7 +108,7 @@ fn rank<'a>(
 /// comparison holds of, it is the rank by the parts before it, and where the first is, or a key
 /// of the partition, 0.
 fn place<'a>(
-    function: &'static str,
+    function: Expr<'a>,
     outer: Ident<'a>,
     partition: &[Ident<'a>],
     order: &[(Ident<'a>, bool)],
@@ -131,7 +129,7 @@ fn place<'a>(
             nulls_first: false,
         };
         let window = Window::new(
-            Expr::call(function, []),
+            function.clone(),
             partition.iter().copied().map(Expr::Ident).collect(),
             order[..upto].iter().map(part).collect(),
         );

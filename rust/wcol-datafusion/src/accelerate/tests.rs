@@ -1,6 +1,8 @@
 use super::*;
 
 mod answers;
+#[path = "../../tests/common/mod.rs"]
+mod common;
 mod kinds;
 
 /// `context` with a WCOL that is given the queries that `least_rows` says.

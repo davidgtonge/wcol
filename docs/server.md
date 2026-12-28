@@ -38,7 +38,7 @@ The first query to need a part of a file fetches it, and the server keeps it in 
 
 ## The cache
 
-Blocks of files in S3 and at URLs, those of Iceberg tables included, are kept on local disk. `--cache` says how much of it, and `--cache-dir` where. The folder must exist, as making it would hide that a disk is not mounted. A fast disk is best, and not one held in memory, such as `/tmp` on some Linux systems. When it is full, blocks that several queries read stay longest (S3-FIFO). If the disk fails to take a block, queries go on without it, and `/status` counts it under `unwritten`.
+Blocks of files in S3 and at URLs, those of Iceberg tables included, are kept on local disk. `--cache` says how much of it, and `--cache-dir` where. The folder must exist, as making it would hide that a disk is not mounted. A fast disk is best, and not one held in memory, such as `/tmp` on some Linux systems. When it is full, blocks that several queries read stay longest (S3-FIFO). If the disk fails to take a block, queries go on without it, and `/status` counts it under `unwritten`. A block that the disk takes and does not give back is fetched again, counted under `unread`, and its place on the disk is not used again until the server restarts.
 
 The cache is empty after a restart, and its file goes with the process. Files on the server's own machine are read where they are. It keeps blocks of files, and no answers.
 
@@ -62,7 +62,7 @@ The catalog is asked every 5 s for each table's current version, each table by i
 
 Status 503 means to ask again: the server is full, or a table could not be read just then. `server-timing` in an answer's headers says where its time went.
 
-A query stops when its time limit passes, even while S3 says nothing, or when its client closes the connection.
+A query stops when its time limit passes, even while S3 says nothing, or when its client closes the connection. A connection to S3 that is just being opened is first waited for, which may take up to 5 s. While an answer is being [written to S3](athena.md) for Athena's API, the write that has begun, of 16 KiB, is first let end, which may take up to 15 s.
 
 What is held for clients is bounded:
 
@@ -96,7 +96,13 @@ Each can be a flag, or be set in the environment. A flag goes first.
 | `--cache` | `WCOL_CACHE` | 1 GiB | Bytes of disk for [the cache](#the-cache) |
 | `--cache-dir` | `WCOL_CACHE_DIR` | `TMPDIR`, or `/tmp` | The folder on disk for the cache |
 
-Heavy queries run in the background on half the cores, half as many at once, so that short ones stay fast beside them. If one person asks one query at a time, set `--at-once 1` and a large `--heavy`: each then has all the memory and cores.
+Heavy queries run in the background on half the cores, half as many at once, so that short ones stay fast beside them. The server learns that a query is heavy by planning it, and remembers the last 1,024 that were, by their text. One of those waits for its turn as a heavy one before it is planned again, so a crowd that repeats heavy queries, or asks them again after status 503, does not hold up the short ones.
+
+This does not help a query's first time. If many people ask heavy queries that nobody asked before, short ones may wait up to 5 s for them to be planned, and may get status 503. The plans that wait take memory beside the queries' own: about 9 MB each for 100 columns of 1,000 row groups. A smaller `--at-once` gives each query more memory, and a larger `--heavy` lets more queries count as short.
+
+What a query fetches ahead of its scans takes up to 64 MiB beside its part of the memory, which no limit counts.
+
+If one person asks one query at a time, set `--at-once 1` and a large `--heavy`: each then has all the memory and cores.
 
 A second or two after the last heavy query, the server gives the memory that queries freed back to the system. Until then it is kept for the next one.
 

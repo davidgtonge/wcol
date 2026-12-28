@@ -37,14 +37,14 @@ impl Concat {
     }
 
     /// Compute column `id` for `batch`'s rows that `selected` keeps (all without), and their
-    /// presence into `nulls`: NULL where a part is, or the row is not selected. `batch` lends
+    /// presence into `present`: NULL where a part is, or the row is not selected. `batch` lends
     /// the columns before it.
     pub fn compute(
         &mut self,
         id: u32,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
-        nulls: &mut [u8],
+        present: &mut [u8],
     ) -> WcolResult<()> {
         let rows = batch.row_count;
         let Self {
@@ -55,16 +55,16 @@ impl Concat {
             most,
         } = self;
         mark_selected(kept, selected, rows);
-        let (offsets, nulls) = (&mut offsets[..rows + 1], &mut nulls[..rows]);
+        let (offsets, present) = (&mut offsets[..rows + 1], &mut present[..rows]);
         offsets.fill(0);
-        nulls.fill(0);
-        for_each_set(kept, |row| nulls[row] = 1);
+        present.fill(0);
+        for_each_set(kept, |row| present[row] = 1);
         let part = |at: usize| read_column(batch, parts[at]);
         let needs = |what: &str| format!("|| column {id} needs {what}");
         for at in 0..parts.len() {
-            each_part(part(at)?, kept, |row, text, present| {
+            each_part(part(at)?, kept, |row, text, valued| {
                 offsets[row + 1] = offsets[row + 1].saturating_add(text.len() as u32);
-                nulls[row] &= present;
+                present[row] &= valued;
             })
             .map_err(needs)?;
         }
@@ -85,14 +85,14 @@ impl Concat {
         Ok(())
     }
 
-    /// Column `id`'s last batch of `rows` rows, whose presence is `nulls`.
-    pub fn view<'a>(&'a self, id: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
+    /// Column `id`'s last batch of `rows` rows, whose presence is `present`.
+    pub fn view<'a>(&'a self, id: u32, rows: usize, present: &'a [u8]) -> WcolColumn<'a> {
         WcolColumn::Utf8 {
             column: id,
             offsets: &self.offsets[..rows + 1],
             lengths: None,
             bytes: &self.bytes,
-            nulls,
+            present,
         }
     }
 }

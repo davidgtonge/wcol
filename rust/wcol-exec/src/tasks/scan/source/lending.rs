@@ -98,7 +98,7 @@ pub(super) fn lend<'s, 'v>(
     batch: Batch<'s>,
     lending: &'s Lending,
     views: &'v mut Vec<WcolColumn<'s>>,
-) -> WcolBatch<'v> {
+) -> WcolResult<WcolBatch<'v>> {
     let Lending {
         columns,
         copies,
@@ -116,13 +116,16 @@ pub(super) fn lend<'s, 'v>(
         views.push(match (view, copy) {
             (
                 WcolColumn::DictId {
-                    column, ids, nulls, ..
+                    column,
+                    ids,
+                    present,
+                    ..
                 },
                 Some(copy),
             ) => WcolColumn::DictId {
                 column,
                 ids,
-                nulls,
+                present,
                 dictionary: DictRef::Shared(copy),
             },
             (view, _) => view,
@@ -132,17 +135,12 @@ pub(super) fn lend<'s, 'v>(
         views.push(WcolColumn::I64 {
             column: ids.column,
             values: IntValues::I64(&ids.ids[..batch.rows]),
-            nulls: &ids.present[..batch.rows],
+            present: &ids.present[..batch.rows],
         });
     }
-    let views: &'v [WcolColumn<'s>] = views;
-    WcolBatch {
-        row_count: batch.rows,
-        // Its place in the scan's footer: files number their row groups alike, and a scope names
-        // one row group's dictionaries.
-        dict_scope: batch.row_group as u32,
-        columns: views,
-    }
+    // Its place in the scan's footer: files number their row groups alike, and a scope names one
+    // row group's dictionaries.
+    WcolBatch::new(batch.rows, batch.row_group as u32, views)
 }
 
 /// Whether planned column `k` is lent, one read for its predicates alone being empty.

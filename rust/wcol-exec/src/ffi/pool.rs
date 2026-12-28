@@ -408,7 +408,9 @@ pub static STREAM_POOL_FFI: [FfiSymbol; STREAM_POOL_FFI_LEN] = [
 mod tests {
     use super::*;
     use crate::ffi::memory::wcs_last_error_class;
-    use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
+    use crate::tasks::finalise::{
+        encode_finalise_program, FinaliseInput, FinaliseProgram, RowsInput,
+    };
     use wcol_data::error::ErrorClass;
 
     /// A pool's slots are the planner's: a host asks how much it may write, and is told the
@@ -418,7 +420,7 @@ mod tests {
         for inputs in [1, 65, 128] {
             let program = encode_finalise_program(&FinaliseProgram {
                 producer_count: inputs,
-                input: FinaliseInput::Rows,
+                input: FinaliseInput::Rows(RowsInput::PLAIN),
                 tail: Default::default(),
             });
             let len = program.len() as u32;

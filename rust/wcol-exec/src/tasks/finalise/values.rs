@@ -66,7 +66,7 @@ pub enum ValuesError {
     Aggregate(wcol_aggregate::agg::AggError),
 }
 
-/// The rows a merge's groups become: those whose truth in column `keep` is true, as HAVING
+/// The rows a merge's groups become: those whose computed value `keep` is true, as HAVING
 /// keeps them; in the plan's sort, its ties in group-key order, as the stable sort over rows in
 /// that order broke them; then those past `skip`, at most `fetch`.
 pub(crate) struct GroupOrder {
@@ -86,16 +86,15 @@ impl GroupOrder {
     };
 
     /// The order a merge's final values take from `steps`, and the steps left to its tail: the
-    /// first keep, the first sort and the first limit, with only projections before them. A
-    /// projection keeps its columns' ids and the rows' order, so it may run after them.
-    /// No sort is left to the tail: a second, or one after the limit, is the planner's bug.
+    /// first sort and the first limit, with only projections before them. A projection keeps its
+    /// columns' ids and the rows' order, so it may run after them. No sort is left to the tail:
+    /// a second, or one after the limit, is the planner's bug.
     pub(crate) fn split(steps: &[CoordinatorStep]) -> WcolResult<(Self, Vec<&CoordinatorStep>)> {
         let mut order = Self::KEYS;
         let mut rest = Vec::with_capacity(steps.len());
         for (at, step) in steps.iter().enumerate() {
             match step {
                 CoordinatorStep::Project(_) => rest.push(step),
-                CoordinatorStep::Keep(column) if order.keep.is_none() => order.keep = Some(*column),
                 CoordinatorStep::Sort(keys) if order.sort.is_empty() => {
                     if keys.is_empty() {
                         return Err("sort needs a key".into());
@@ -124,16 +123,11 @@ impl GroupOrder {
         Ok((order, rest))
     }
 
-    /// The order a stream's final values take from `steps`, their leading keep, and the steps
-    /// left to its tail. A sort or limit stays with the tail, which refuses it: one stream is a
-    /// partition of the groups.
-    pub(crate) fn of_stream(steps: &[CoordinatorStep]) -> (Self, Vec<&CoordinatorStep>) {
-        let (keep, rest) = match steps {
-            [CoordinatorStep::Keep(column), rest @ ..] => (Some(*column), rest),
-            _ => (None, steps),
-        };
-        let order = Self { keep, ..Self::KEYS };
-        (order, rest.iter().collect())
+    /// This order, of the groups that computed value `keep` is true of ([`Groups::keep`]).
+    ///
+    /// [`Groups::keep`]: crate::tasks::finalise::Groups::keep
+    pub(crate) fn keeping(self, keep: Option<u32>) -> Self {
+        Self { keep, ..self }
     }
 }
 
@@ -183,8 +177,8 @@ enum Taking {
 
 impl FinalValues {
     /// No groups yet, of frames of `schema`, the reducer's output schema, with the values
-    /// `computed` for each group, to become rows in `order`, whose keep and sort must be on its
-    /// columns, its keep a truth's.
+    /// `computed` for each group, to become rows in `order`, whose sort must be on its columns
+    /// and its keep on a truth of `computed`.
     pub(crate) fn new(
         schema: Schema,
         computed: Vec<GroupValue>,
@@ -197,7 +191,7 @@ impl FinalValues {
                 .ok_or_else(|| format!("{value:?} reads no number of its group"))?;
             kinds.push(kind);
         }
-        let keep = order.keep.map(|column| column as usize);
+        let keep = order.keep.map(|at| parts + aggregates + at as usize);
         if keep.is_some_and(|column| kinds.get(column).map(|kind| kind.0) != Some(Resolved::I64)) {
             return Err(format!("keep column {keep:?} is not a truth").into());
         }
@@ -250,52 +244,66 @@ impl FinalValues {
     /// `groups`, of the schema, read where they lie: a decoded frame's, or those of a reducer's
     /// output frame. Their keys are as the schema's tables store them.
     pub(crate) fn push_groups(&mut self, mut groups: impl Rows) -> Result<(), ValuesError> {
-        let (rw, mut canonical) = (self.schema.row_words(), [0; MAX_FIXED]);
+        let (row_words, mut canonical) = (self.schema.row_words(), [0; MAX_FIXED]);
         for row in self.landing(groups.count()) {
-            let schema = &self.schema;
-            let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
-            let key = schema.packing().unpack(groups.key(row), &mut canonical);
-            for (part, column) in read_key(schema, key).zip(keys.iter_mut()) {
-                push_part(column, part)?;
-            }
-            let (words, sketches) = groups.row(row, rw);
-            let (states, computed) = aggregates.split_at_mut(schema.aggs().len());
-            let cells = agg::spans(schema.aggs()).zip(schema.specs());
-            for (((g, span), spec), column) in cells.zip(states.iter_mut()) {
-                push_state(column, g, spec.kind, &words[span], sketches)?;
-            }
-            for (at, &value) in self.computed.iter().enumerate() {
-                let (earlier, rest) = computed.split_at_mut(at);
-                let column = &mut rest[0];
-                match value {
-                    GroupValue::AddMultiple(m) => push_computed(column, m, states)?,
-                    GroupValue::KeyPlus { key, delta } => {
-                        push_key_plus(column, &keys[key as usize], delta)?
-                    }
-                    GroupValue::Constant(value) => push_constant(column, value)?,
-                    GroupValue::Apply(apply) => {
-                        let read = |operand| match operand {
-                            Operand::Key(at) => keys.get(at as usize).and_then(last_number),
-                            Operand::Aggregate(at) => states.get(at as usize).and_then(last_number),
-                            Operand::Computed(at) => earlier.get(at as usize).and_then(last_number),
-                            Operand::Int(_) | Operand::Float(_) => None,
-                        };
-                        let value = apply.eval(read).map_err(ValuesError::Aggregate)?;
-                        push_number(column, value)?;
-                    }
-                }
-            }
-            self.rows += 1;
-            if !self.keeps_last() {
-                self.rows -= 1;
-                for column in &mut self.columns {
-                    truncate(column, self.rows);
-                }
-            }
+            self.push_key(groups.key(row), &mut canonical)?;
+            let (words, sketches) = groups.row(row, row_words);
+            self.push_states(words, sketches)?;
         }
         if let Some(n) = self.kept().filter(|_| !self.streams()) {
             if self.rows >= n.max(HELD_ROWS).saturating_mul(2) {
                 self.keep_best(n);
+            }
+        }
+        Ok(())
+    }
+
+    /// A group's `key`, as the schema's tables store it, onto its columns, by way of `canonical`.
+    fn push_key(&mut self, key: &[u8], canonical: &mut [u8; MAX_FIXED]) -> Result<(), ValuesError> {
+        let schema = &self.schema;
+        let key = schema.packing().unpack(key, canonical);
+        for (part, column) in read_key(schema, key).zip(&mut self.columns) {
+            push_part(column, part)?;
+        }
+        Ok(())
+    }
+
+    /// The states of the group whose key was just pushed onto their columns, and its computed
+    /// values onto theirs; then the group stays or goes ([`Self::keeps_last`]).
+    fn push_states(&mut self, words: &[u64], sketches: &[u8]) -> Result<(), ValuesError> {
+        let schema = &self.schema;
+        let (keys, aggregates) = self.columns.split_at_mut(schema.key_parts());
+        let (states, computed) = aggregates.split_at_mut(schema.aggs().len());
+        let cells = agg::spans(schema.aggs()).zip(schema.specs());
+        for (((g, span), spec), column) in cells.zip(states.iter_mut()) {
+            push_state(column, g, spec.kind, &words[span], sketches)?;
+        }
+        for (at, &value) in self.computed.iter().enumerate() {
+            let (earlier, rest) = computed.split_at_mut(at);
+            let column = &mut rest[0];
+            match value {
+                GroupValue::AddMultiple(m) => push_computed(column, m, states)?,
+                GroupValue::KeyPlus { key, delta } => {
+                    push_key_plus(column, &keys[key as usize], delta)?
+                }
+                GroupValue::Constant(value) => push_constant(column, value)?,
+                GroupValue::Apply(apply) => {
+                    let read = |operand| match operand {
+                        Operand::Key(at) => keys.get(at as usize).and_then(last_number),
+                        Operand::Aggregate(at) => states.get(at as usize).and_then(last_number),
+                        Operand::Computed(at) => earlier.get(at as usize).and_then(last_number),
+                        Operand::Int(_) | Operand::Float(_) => None,
+                    };
+                    let value = apply.eval(read).map_err(ValuesError::Aggregate)?;
+                    push_number(column, value)?;
+                }
+            }
+        }
+        self.rows += 1;
+        if !self.keeps_last() {
+            self.rows -= 1;
+            for column in &mut self.columns {
+                truncate(column, self.rows);
             }
         }
         Ok(())
@@ -448,7 +456,7 @@ impl FinalValues {
         let columns = self.columns.iter().zip(&self.kinds);
         for ((column, &(_, null_integer)), seen) in columns.zip(&mut self.seen) {
             if null_integer && !seen.present {
-                seen.present = column.nulls[rows.clone()].iter().any(|&v| v != 0);
+                seen.present = column.present[rows.clone()].iter().any(|&v| v != 0);
             }
             if let ColData::Wide(values) = &column.data {
                 let past = values[rows.clone()]
@@ -471,7 +479,7 @@ fn by<'a>(
 
 /// Drop the rows of `column` past its first `rows`.
 fn truncate(column: &mut PlainCol, rows: usize) {
-    column.nulls.truncate(rows);
+    column.present.truncate(rows);
     match &mut column.data {
         ColData::I64(values) => values.truncate(rows),
         ColData::F64(values) => values.truncate(rows),
@@ -491,7 +499,7 @@ fn retain(column: &mut PlainCol, kept: &[usize]) {
         }
         values.truncate(kept.len());
     }
-    retain_values(&mut column.nulls, kept);
+    retain_values(&mut column.present, kept);
     match &mut column.data {
         ColData::I64(values) => retain_values(values, kept),
         ColData::F64(values) => retain_values(values, kept),
@@ -623,7 +631,7 @@ fn vector_bytes(column: &PlainCol) -> usize {
     fn most<T>(values: &Vec<T>) -> usize {
         values.capacity().max(2 * values.len()) * size_of::<T>()
     }
-    most(&column.nulls)
+    most(&column.present)
         + match &column.data {
             ColData::I64(values) => most(values),
             ColData::F64(values) => most(values),

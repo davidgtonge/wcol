@@ -281,7 +281,7 @@ impl HeldScan {
         Ok(Self {
             table,
             names: input.columns.iter().map(name).collect::<WcolResult<_>>()?,
-            claims: Claims::open(&program.source.claim_units, 0..input.parts.len() as u32)?,
+            claims: Claims::open(&program.source.claim_units, input.parts.len())?,
             batch_rows,
             lent: None,
             room: input.columns.iter().map(|_| Room::default()).collect(),
@@ -355,11 +355,7 @@ impl HeldScan {
             let rows = first + rows.start..first + rows.end;
             views.push(room.view(id, column, rows, &self.all_valid));
         }
-        let batch = WcolBatch {
-            row_count: rows.len(),
-            dict_scope: at as u32,
-            columns: views,
-        };
+        let batch = WcolBatch::new(rows.len(), at as u32, views)?;
         Ok(Some((batch, None)))
     }
 
@@ -525,19 +521,19 @@ impl Room {
         rows: Range<usize>,
         all_valid: &'a [u8],
     ) -> WcolColumn<'a> {
-        let nulls = match self.valid.is_empty() {
+        let present = match self.valid.is_empty() {
             true => &all_valid[..rows.len()],
             false => &self.valid,
         };
         let ints = |values| WcolColumn::I64 {
             column: id,
             values,
-            nulls,
+            present,
         };
         let floats = |values| WcolColumn::F64 {
             column: id,
             values,
-            nulls,
+            present,
         };
         match column.values {
             HeldValues::Bools(_) => ints(IntValues::Bools(&self.bools)),
@@ -557,21 +553,21 @@ impl Room {
                 offsets: &offsets[rows.start..rows.end + 1],
                 lengths: None,
                 bytes,
-                nulls,
+                present,
             },
             HeldValues::Texts(texts) | HeldValues::Keyed { entries: texts, .. } => {
-                self.placed(id, texts.bytes().unwrap_or(&self.text), nulls)
+                self.placed(id, texts.bytes().unwrap_or(&self.text), present)
             }
         }
     }
 
-    fn placed<'a>(&'a self, column: u32, bytes: &'a [u8], nulls: &'a [u8]) -> WcolColumn<'a> {
+    fn placed<'a>(&'a self, column: u32, bytes: &'a [u8], present: &'a [u8]) -> WcolColumn<'a> {
         WcolColumn::Utf8 {
             column,
             offsets: &self.starts,
             lengths: Some(&self.lengths),
             bytes: &bytes[self.base..],
-            nulls,
+            present,
         }
     }
 }

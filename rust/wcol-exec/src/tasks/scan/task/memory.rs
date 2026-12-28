@@ -108,7 +108,7 @@ pub(super) fn fused_bytes(fused: &[Predicate]) -> usize {
 /// what its reader holds ([`parquet_bytes`], [`CsvScan::bytes_for`]).
 fn source_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
     let units = &program.source.claim_units;
-    let grouped: usize = units.iter().map(|unit| unit.row_groups.len()).sum();
+    let grouped: usize = units.iter().map(|unit| unit.members.len()).sum();
     let claims = units.len() * size_of::<ClaimUnit>() + grouped * size_of::<u32>();
     let read = match &program.source.input {
         ScanInput::Parquet(parquet) => parquet_bytes(program, parquet)?,
@@ -132,10 +132,17 @@ fn parquet_bytes(program: &ScanProgram, parquet: &RowGroups) -> Result<usize, Sc
     let (batch_rows, dictionaries) = (program.batch_rows as usize, program.output.dictionaries());
     let scanner =
         scan_bytes(&footer, scan, batch_rows, dictionaries).map_err(ScanTaskError::open)?;
+    let columns = footer.columns.len();
+    Ok(scanner + listed_bytes(groups, columns) + skipping_bytes(groups, columns))
+}
+
+/// What a scan of `columns` columns holds of its list of row groups, besides its decoded program:
+/// each group's chunks as planned and as its footer's.
+pub fn listed_bytes(groups: &[IngestGroup], columns: usize) -> usize {
     let chunks: usize = groups.iter().map(|group| group.chunks.len()).sum();
-    let planned = groups.len() * size_of::<IngestGroup>() + chunks * size_of::<IngestGroupChunk>();
+    let planned = size_of_val(groups) + chunks * size_of::<IngestGroupChunk>();
     // A footer row group's rows and where it is, and its chunks.
     let read = groups.len() * (size_of::<u64>() + size_of::<RowGroupAt>())
-        + groups.len() * footer.columns.len() * size_of::<Chunk>();
-    Ok(scanner + planned + read + skipping_bytes(groups, footer.columns.len()))
+        + groups.len() * columns * size_of::<Chunk>();
+    planned + read
 }

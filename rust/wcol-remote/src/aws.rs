@@ -1,6 +1,5 @@
 //! The APIs of AWS that take JSON, as Athena's and Glue's do.
 
-use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -8,16 +7,17 @@ use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::stop::Until;
 
-use crate::client::host;
-use crate::s3::Config;
-use crate::service::Services;
+use crate::client::{host, is_passing};
+use crate::config::Config;
+use crate::service::{Attempts, Services};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
-const ATTEMPTS: u32 = 4;
+const ATTEMPTS: Attempts = Attempts {
+    most: 4,
+    pause: Duration::from_millis(100),
+};
 /// Connections kept open between requests, for those that come at once.
 const IDLE: usize = 16;
-/// Before the second attempt, and twice as long before each after it.
-const RETRY: Duration = Duration::from_millis(100);
 
 /// One service's.
 pub struct Api {
@@ -50,7 +50,7 @@ impl Api {
         if status == 200 {
             return Ok(answer);
         }
-        let class = match is_passing(status, &answer) {
+        let class = match may_pass(status, &answer) {
             true => ErrorClass::Retryable,
             false => ErrorClass::BadInput,
         };
@@ -70,25 +70,16 @@ impl Api {
         request: &Value,
         until: &Until,
     ) -> WcolResult<(u16, Value)> {
-        let mut pause = RETRY;
-        for _ in 1..ATTEMPTS {
-            match self.send(action, request) {
-                Ok((status, answer)) if until.is_over() || !is_passing(status, &answer) => {
-                    return Ok((status, answer))
-                }
-                Err(why) if why.class() != ErrorClass::Retryable || until.is_over() => {
-                    return Err(why)
-                }
-                _ => {}
-            }
-            thread::sleep(pause);
-            pause *= 2;
-        }
-        self.send(action, request)
+        let may_pass = |given: &WcolResult<(u16, Value)>| match given {
+            Ok((status, answer)) => may_pass(*status, answer),
+            Err(why) => why.class() == ErrorClass::Retryable,
+        };
+        ATTEMPTS.of(until, || self.send(action, request, until), may_pass)
     }
 
-    /// `action`'s answer to `request`, and its status, an error's too. It is asked once.
-    pub fn send(&self, action: &str, request: &Value) -> WcolResult<(u16, Value)> {
+    /// `action`'s answer to `request`, and its status, an error's too. It is asked once, and waited
+    /// for `until` then.
+    pub fn send(&self, action: &str, request: &Value, until: &Until) -> WcolResult<(u16, Value)> {
         let request = request.to_string();
         let headers = vec![
             ("content-type", "application/x-amz-json-1.1".to_owned()),
@@ -99,7 +90,7 @@ impl Api {
         let headers: Vec<_> = (headers.iter())
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
-        let answer = (self.services).ask("POST", self.url.as_str(), &headers, &request);
+        let answer = (self.services).ask("POST", self.url.as_str(), &headers, &request, until);
         let (status, text) = answer.map_err(|why| why.context(action))?;
         match serde_json::from_str(&text) {
             Ok(answer) => Ok((status, answer)),
@@ -118,10 +109,10 @@ pub fn message(answer: &Value) -> Option<&str> {
 }
 
 /// Whether the same request may succeed later, where the answer was this.
-fn is_passing(status: u16, answer: &Value) -> bool {
+fn may_pass(status: u16, answer: &Value) -> bool {
     let kind = answer["__type"].as_str().unwrap_or_default();
     // `namespace#TooManyRequestsException`, of status 400 as a wrong query's is.
-    status >= 500
+    is_passing(status)
         || kind.ends_with("TooManyRequestsException")
         || kind.ends_with("ThrottlingException")
 }

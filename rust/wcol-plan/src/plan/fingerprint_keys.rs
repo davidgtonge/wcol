@@ -8,7 +8,7 @@
 //!    computes ([`ColumnExpr::Fingerprint`]), in place of the text. Each group also keeps the
 //!    least row id of its rows.
 //! 2. Scans read the text back for the `k` winners' row ids. The root puts it beside their
-//!    counts, which the first graph's rows hold (`CoordinatorStep::RowsById`'s `beside`), and
+//!    counts, which the first graph's rows hold (`RowsInput::ReadBack`'s `beside`), and
 //!    orders those few rows as the query's one graph would, by its keys and then its text.
 //!
 //! Two texts that share a fingerprint are counted as one group: the answer is exact but for

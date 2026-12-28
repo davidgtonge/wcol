@@ -9,7 +9,7 @@ use wcol_data::error::WcolResult;
 use wcol_data::stop::Until;
 use wcol_parquet::Plan;
 use wcol_remote::concurrent;
-use wcol_remote::s3::{Config, Object, S3};
+use wcol_remote::s3::{Buckets, Object, S3};
 
 use crate::remote::REQUESTS;
 
@@ -18,7 +18,7 @@ pub const FOOTER_BYTES: u64 = 256 << 20;
 
 /// A data file as it was when its footer was read.
 pub struct DataFile {
-    pub file: Ranges<Config>,
+    pub file: Ranges<Buckets>,
     /// What planning needs of it.
     pub plan: Arc<Plan>,
 }

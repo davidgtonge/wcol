@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError};
 
+use crate::aws::Api;
 use crate::client::{Patience, Usage};
+use crate::config::Config;
 use crate::identity::{Identity, Role, Token};
-use crate::s3::{Config, Object, S3};
+use crate::s3::{Buckets, Object, S3};
 use crate::service::Services;
 use crate::sign::{authorization, body_hash, Asked, Credentials};
 use crate::web::{Address, Servers, Web};
@@ -53,7 +55,7 @@ fn s3(signed: bool, reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -
         region: "eu-west-1".into(),
         identity: signed.then(|| credentials().into()),
     };
-    Arc::new(S3::with(config, 4, QUICK))
+    Arc::new(S3::with(Buckets(config), 4, QUICK))
 }
 
 fn web() -> Arc<Web> {
@@ -384,7 +386,7 @@ fn answers_that_are_all_slow_are_left_to_come() {
     assert_eq!((web.usage().repeats, asked.lock().unwrap().len()), (0, 8));
 }
 
-/// One that waits for a head, for more of a body or for a turn ends, and none is sent again.
+/// One that waits for a head, for more of a body or for a turn ends at once, and none is sent again.
 #[test]
 fn what_is_no_longer_wanted_is_waited_for_no_longer() {
     let stopped = |client: &Arc<S3>| {
@@ -425,8 +427,13 @@ fn what_is_no_longer_wanted_is_waited_for_no_longer() {
             region: "eu-west-1".into(),
             identity: None,
         };
+        // It would pause for longer than this test takes.
+        let patience = Patience {
+            backoff: Duration::from_secs(5),
+            ..Patience::default()
+        };
         // One at a time, so that the other waits for its turn.
-        stopped(&Arc::new(S3::with(config, 1, Patience::default())));
+        stopped(&Arc::new(S3::with(Buckets(config), 1, patience)));
     }
     assert_eq!(asked.load(Ordering::Relaxed), 2);
 }
@@ -490,9 +497,23 @@ fn what_lasts_is_asked_once_and_says_what_failed() {
     assert!(why.contains("AWS_ACCESS_KEY_ID"), "{why}");
     assert!(why.contains("does not use SSO"), "{why}");
 
-    // TLS to a server that speaks none.
+    let web = web();
+    let plain = Address::parse(&without_tls()).unwrap();
+    let service = Services::new(Duration::from_secs(30), 0);
+    for refused in [
+        failure(web.last(&plain, 2, &Until::Never)),
+        failure(service.ask("GET", &without_tls(), &[], "", &Until::Never)),
+    ] {
+        assert_eq!(refused.0, ErrorClass::BadInput, "{}", refused.1);
+        assert!(refused.1.contains("no secure connection"), "{}", refused.1);
+    }
+    assert_eq!(web.usage().requests, 1);
+}
+
+/// An `https` URL of a server that speaks no TLS, and answers once.
+fn without_tls() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let plain = Address::parse(&format!("https://{}/a", listener.local_addr().unwrap())).unwrap();
+    let url = format!("https://{}/a", listener.local_addr().unwrap());
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -501,11 +522,7 @@ fn what_lasts_is_asked_once_and_says_what_failed() {
         // Closed with what the client sent unread, Windows would reset the connection first.
         let _ = stream.read_to_end(&mut Vec::new());
     });
-    let web = web();
-    let (class, why) = failure(web.last(&plain, 2, &Until::Never));
-    assert_eq!(class, ErrorClass::BadInput);
-    assert!(why.contains("no secure connection"), "{why}");
-    assert_eq!(web.usage().requests, 1);
+    url
 }
 
 #[test]
@@ -884,6 +901,82 @@ fn a_roles_keys_come_from_where_it_is() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
+/// How long `ask` takes, which is no longer wanted soon after it began.
+fn left(ask: impl FnOnce(&Until) -> WcolError) -> Duration {
+    let switch = Switch::default();
+    let until = switch.until();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            switch.set();
+        });
+        let began = Instant::now();
+        let why = ask(&until);
+        assert_eq!(why.class(), ErrorClass::Retryable, "{why}");
+        began.elapsed()
+    })
+}
+
+/// Its store takes a little of it at a time, each soon enough.
+#[test]
+fn an_upload_that_is_no_longer_wanted_ends() {
+    let store = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Config {
+        endpoint: format!("http://{}", store.local_addr().unwrap()),
+        service: "s3",
+        region: "eu-west-1".into(),
+        identity: None,
+    };
+    thread::spawn(move || {
+        let (mut stream, mut some) = (store.accept().unwrap().0, [0; 64 << 10]);
+        while stream.read(&mut some).is_ok_and(|read| read > 0) {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let store = S3::with(Buckets(config), 1, QUICK);
+    let bytes = vec![0; 32 << 20];
+    let took = left(|until| store.put(&object(), &bytes, Vec::new(), until).unwrap_err());
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+/// Whether its service says nothing, or that it is busy, a question that is no longer wanted ends
+/// and is not sent again.
+#[test]
+fn a_question_that_is_no_longer_wanted_ends() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let api = |reply: fn() -> Reply| {
+        let asked = Arc::clone(&asked);
+        asked.store(0, Ordering::SeqCst);
+        let address = serve("127.0.0.1:0", move |_| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            reply()
+        });
+        let config = Config {
+            endpoint: format!("http://{}", address.unwrap()),
+            service: "glue",
+            region: "eu-west-1".into(),
+            identity: None,
+        };
+        Api::new(config, "AWSGlue").unwrap()
+    };
+    let ask = |api: Api| {
+        left(|until| {
+            let answer = api.ask("GetTable", &serde_json::json!({}), until);
+            answer.unwrap_err()
+        })
+    };
+    let took = ask(api(|| {
+        thread::sleep(Duration::from_secs(4));
+        Reply::status(200)
+    }));
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+    // It ends in the pause after the first or the second answer.
+    ask(api(|| Reply::status(503)));
+    assert!(asked.load(Ordering::SeqCst) <= 2);
+}
+
 /// It would be as large the next time.
 #[test]
 fn a_services_answer_over_the_limit_is_refused() {
@@ -892,7 +985,7 @@ fn a_services_answer_over_the_limit_is_refused() {
         ..Reply::status(200)
     });
     let url = format!("http://{}/", address.unwrap());
-    let asked = Services::new(Duration::from_secs(30), 0).ask("GET", &url, &[], "");
+    let asked = Services::new(Duration::from_secs(30), 0).ask("GET", &url, &[], "", &Until::Never);
     let (class, why) = failure(asked);
     assert_eq!(class, ErrorClass::Refused);
     assert!(why.contains("over the limit of 64 MiB"), "{why}");

@@ -351,9 +351,8 @@ impl JoinTask {
         Some(&self.spill).filter(|spill| spill.host().waits())
     }
 
-    /// Where the bytes of the run read it waits on go.
-    pub(crate) fn read_into(&mut self) -> Option<&mut [u8]> {
-        self.spill.read_into()
+    pub(crate) fn spill_mut(&mut self) -> &mut RowSpill {
+        &mut self.spill
     }
 
     /// The host has answered the growth it waited on, or run the run operation.

@@ -10,20 +10,20 @@ use wcol_predicate::float_key::float_key;
 fn i64_batch(ids: &[i64], keys: &[Option<i64>]) -> OwnedWcolBatch {
     let mut columns = vec![OwnedColumn::i64(0, ids.to_vec(), vec![1; ids.len()])];
     let mut values = Vec::new();
-    let mut nulls = Vec::new();
+    let mut present = Vec::new();
     for key in keys {
         match key {
             Some(v) => {
                 values.push(*v);
-                nulls.push(1);
+                present.push(1);
             }
             None => {
                 values.push(0);
-                nulls.push(0);
+                present.push(0);
             }
         }
     }
-    columns.push(OwnedColumn::i64(1, values, nulls));
+    columns.push(OwnedColumn::i64(1, values, present));
     OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
@@ -31,18 +31,18 @@ fn utf8_batch(ids: &[i64], keys: &[Option<&[u8]>]) -> OwnedWcolBatch {
     let mut columns = vec![OwnedColumn::i64(0, ids.to_vec(), vec![1; ids.len()])];
     let mut offsets = vec![0u32];
     let mut bytes = Vec::new();
-    let mut nulls = Vec::new();
+    let mut present = Vec::new();
     for key in keys {
         match key {
             Some(value) => {
                 bytes.extend_from_slice(value);
-                nulls.push(1);
+                present.push(1);
             }
-            None => nulls.push(0),
+            None => present.push(0),
         }
         offsets.push(bytes.len() as u32);
     }
-    columns.push(OwnedColumn::utf8(1, offsets, bytes, nulls));
+    columns.push(OwnedColumn::utf8(1, offsets, bytes, present));
     OwnedWcolBatch::of_columns(columns).unwrap()
 }
 
@@ -311,14 +311,14 @@ fn texts_of(batch: &OwnedWcolBatch, slot: usize) -> Vec<Option<Vec<u8>>> {
         offsets,
         lengths,
         bytes,
-        nulls,
+        present,
         ..
     } = &view.columns[slot]
     else {
         panic!("text");
     };
     (0..view.row_count)
-        .map(|row| (nulls[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row).to_vec()))
+        .map(|row| (present[row] != 0).then(|| utf8_span(offsets, *lengths, bytes, row).to_vec()))
         .collect()
 }
 

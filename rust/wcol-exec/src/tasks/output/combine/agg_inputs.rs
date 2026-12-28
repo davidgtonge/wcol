@@ -74,19 +74,19 @@ pub(super) fn input<'c>(
     };
     let text = || Err(format!("an aggregate of column {} reads text", column.column()).into());
     Ok(match *column {
-        WcolColumn::I64 { nulls, .. }
-        | WcolColumn::F64 { nulls, .. }
-        | WcolColumn::DictId { nulls, .. }
-        | WcolColumn::Utf8 { nulls, .. }
+        WcolColumn::I64 { present, .. }
+        | WcolColumn::F64 { present, .. }
+        | WcolColumn::DictId { present, .. }
+        | WcolColumn::Utf8 { present, .. }
             if agg == Agg::Count =>
         {
-            Input::Present(&nulls[rows])
+            Input::Present(&present[rows])
         }
         WcolColumn::Utf8 {
             offsets,
             lengths,
             bytes,
-            nulls,
+            present,
             ..
         } if agg.held() == Some(Kind::Text) || agg == Agg::Codeviation => Input::Text {
             values: TextRows {
@@ -97,18 +97,18 @@ pub(super) fn input<'c>(
                 lengths: lengths.map(|lengths| &lengths[rows.clone()]),
                 bytes,
             },
-            present: &nulls[rows],
+            present: &present[rows],
         },
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } if agg.held() == Some(Kind::Text) => match dictionary.as_entries() {
             Entries::Bytes(ends, bytes) => Input::TextDict {
                 ids: &ids[rows.clone()],
                 entries: TextEntries { ends, bytes },
-                present: &nulls[rows],
+                present: &present[rows],
             },
             _ => {
                 return Err(
@@ -119,28 +119,32 @@ pub(super) fn input<'c>(
         WcolColumn::I64 { .. } | WcolColumn::F64 { .. } if agg.held() == Some(Kind::Text) => {
             return Err(format!("an aggregate of column {} reads numbers", column.column()).into())
         }
-        WcolColumn::I64 { values, nulls, .. } => Input::Int {
+        WcolColumn::I64 {
+            values, present, ..
+        } => Input::Int {
             values: match values.slice(rows.clone()) {
                 IntValues::I64(v) => IntRows::I64(v),
                 IntValues::I32(v) => IntRows::I32(v),
                 IntValues::Bools(v) => IntRows::Bools(v),
             },
-            present: &nulls[rows],
+            present: &present[rows],
         },
-        WcolColumn::F64 { values, nulls, .. } => Input::Float {
+        WcolColumn::F64 {
+            values, present, ..
+        } => Input::Float {
             values: match values.slice(rows.clone()) {
                 FloatValues::F64(v) => FloatRows::F64(v),
                 FloatValues::F32(v) => FloatRows::F32(v),
             },
-            present: &nulls[rows],
+            present: &present[rows],
         },
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } => {
-            let (ids, present) = (&ids[rows.clone()], &nulls[rows]);
+            let (ids, present) = (&ids[rows.clone()], &present[rows]);
             match dictionary.as_entries() {
                 Entries::Bools(e) => Input::IntDict {
                     ids,

@@ -248,7 +248,7 @@ fn date_part_range(field: DateField) -> Option<IntRange> {
 
 /// The column a scan fills with each row's id: the one after the last of a table's `leaves`.
 /// `None` when the leaves are unknown.
-pub fn row_id_column(leaves: usize) -> Option<u32> {
+pub(crate) fn row_id_column(leaves: usize) -> Option<u32> {
     (leaves > 0).then_some(leaves as u32)
 }
 
@@ -417,7 +417,7 @@ impl ParquetMetadataCatalog {
 
     /// A table of `leaves` whose files say nothing of their values.
     #[cfg(any(feature = "csv", feature = "native"))]
-    pub fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
+    pub(crate) fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
         Self {
             leaves: (leaves.iter().map(|leaf| LeafStats::of(leaf.physical))).collect(),
             row_id: row_id_column(leaves.len()),
@@ -427,7 +427,7 @@ impl ParquetMetadataCatalog {
 
     /// One table backed by `objects` (same schema), in job-source order. Column statistics
     /// cover every object's chunks, so a table split into parts plans like the whole file.
-    pub fn from_footers(objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
+    pub(crate) fn from_footers(objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
         use wcol_parquet::footer_plan::Chunk;
         use wcol_parquet::{
             leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds,
@@ -439,22 +439,22 @@ impl ParquetMetadataCatalog {
             .iter()
             .flat_map(|(_, footer)| &footer.chunks)
             .collect();
-        let (min_i64, max_i64) = leaf_int_bounds(leaves, &chunks);
+        let ints = leaf_int_bounds(leaves, &chunks);
         let plans: Vec<&wcol_parquet::Plan> = objects.iter().map(|(_, footer)| *footer).collect();
-        let (mut min_bytes, mut max_bytes) = leaf_byte_bounds(leaves.len(), &plans);
+        let mut bytes = leaf_byte_bounds(leaves.len(), &plans);
         let distinct_upper = leaf_distinct_upper(leaves, &chunks);
         let dictionary_bytes = leaf_dictionary_bytes(leaves, &chunks);
         // Each of these is as long as `leaves`. By index, which a plan of a hundred columns
-        // builds in a fifth of the instructions a zip of the five vectors took.
+        // builds in a fifth of the instructions a zip of the vectors took.
         let stats = (leaves.iter().enumerate())
             .map(|(at, leaf)| LeafStats {
                 physical: Some(leaf.physical),
                 distinct_upper: distinct_upper[at],
                 dictionary_bytes: dictionary_bytes[at],
-                min_i64: min_i64[at],
-                max_i64: max_i64[at],
-                min_bytes: min_bytes[at].take(),
-                max_bytes: max_bytes[at].take(),
+                min_i64: ints[at].min,
+                max_i64: ints[at].max,
+                min_bytes: bytes[at].min.take(),
+                max_bytes: bytes[at].max.take(),
             })
             .collect();
         Self {

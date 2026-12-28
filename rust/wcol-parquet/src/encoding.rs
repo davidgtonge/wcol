@@ -150,6 +150,22 @@ pub fn plain_bools<T: From<u8>>(
     Ok(())
 }
 
+/// Give `emit` the next `n` PLAIN BYTE_ARRAY values from `input[*at..end]`, each a slice of
+/// `input`, not a copy.
+pub fn plain_byte_arrays(
+    input: &[u8],
+    at: &mut usize,
+    end: usize,
+    n: usize,
+    mut emit: impl FnMut(&[u8]),
+) -> Result<usize, Malformed> {
+    for _ in 0..n {
+        let len = le(take(input, at, end, 4)?) as usize;
+        emit(take(input, at, end, len)?);
+    }
+    Ok(n)
+}
+
 /// Append PLAIN byte-array values from `input[*at..end]`: each value to `bytes` after its first
 /// `*used` bytes, and its end there to `ends`. BYTE_ARRAY values carry a 4-byte little-endian
 /// length; FIXED_LEN_BYTE_ARRAY values are all one width. Returns how many values were

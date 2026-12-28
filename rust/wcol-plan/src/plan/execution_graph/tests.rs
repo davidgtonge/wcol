@@ -798,6 +798,28 @@ fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     assert_eq!((merge.partition, merge.having), (2, None));
 }
 
+/// However many reducers it takes: a gather, which has none, still runs.
+#[test]
+fn a_job_whose_groups_may_not_spill_is_refused_its_reducers() {
+    let sql = "SELECT a, COUNT(*) FROM flat GROUP BY a";
+    let planned = |reducers| {
+        let mut config = PhysicalPlannerConfig::default();
+        config.hash_aggregate.group_spill_enabled = false;
+        config.hash_aggregate.reducers = FixedReducers::new(reducers).ok();
+        plan_with(sql, ("flat", &flat_footer()), 8, &config).map(drop)
+    };
+    planned(1).unwrap();
+    let error = planned(2).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (
+            wcol_data::error::ErrorClass::Refused,
+            "WCOL cannot run this job: groupSpill is false, and WCOL groups on reducers only where \
+             they may spill"
+        )
+    );
+}
+
 #[test]
 fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
     let sql = "SELECT a, COUNT(*) FROM flat GROUP BY a";
@@ -981,24 +1003,18 @@ fn a_parquet_export_writes_shards_only_of_groups_having_kept() {
         _ => true,
     }));
     // Beside a COUNT(DISTINCT), one finaliser merges the groups, keeps those HAVING does by
-    // its truth, the value after the key and both aggregates, and writes them.
+    // its truth, the one value computed, and writes them.
     let (exec, _) = built(sql, 2, Some(4096));
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
-    assert_eq!(
-        exports[0].tail.steps.first(),
-        Some(&CoordinatorStep::Keep(3))
-    );
+    assert_eq!(merge_input(exports[0]).groups.keep, Some(0));
     // A HAVING no count bounds, over few groups: one finaliser merges the groups, keeps them by
-    // its truth, the value after the key and both aggregates, and writes them.
+    // its truth, the one value computed, and writes them.
     let kept = "SELECT a, COUNT(*) FROM flat GROUP BY a HAVING SUM(a) > 2";
     let (exec, _) = built(kept, 2, Some(4096));
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 1);
-    assert_eq!(
-        exports[0].tail.steps.first(),
-        Some(&CoordinatorStep::Keep(3))
-    );
+    assert_eq!(merge_input(exports[0]).groups.keep, Some(0));
 }
 
 #[test]
@@ -1026,13 +1042,15 @@ fn a_having_of_no_one_count_is_written_in_shards_of_many_groups() {
         )
     };
     let two = "COUNT(DISTINCT URLHash) > 1";
-    // Each partition's shard keeps its own of the users, by the truth after the key, the
-    // aggregates and the truths of its two sides.
+    // Each partition's shard keeps its own of the users, by the truth computed after those of
+    // its two sides.
     let (_, shards): (_, Vec<FinaliseProgram>) = planned(&by("UserID", two), 8 << 30);
     assert!(shards.len() > 1);
     for shard in shards {
-        assert!(streams(&shard));
-        assert_eq!(shard.tail.steps.first(), Some(&CoordinatorStep::Keep(5)));
+        let FinaliseInput::Stream(groups) = &shard.input else {
+            panic!("{:?}", shard.input);
+        };
+        assert_eq!(groups.keep, Some(2));
     }
     // One merge writes the users where memory holds one shard, from no fewer reducers for it;
     // the regions, whose users are spread over the partitions; and the least of the users.
@@ -1045,11 +1063,7 @@ fn a_having_of_no_one_count_is_written_in_shards_of_many_groups() {
         let (reducers, merges): (_, Vec<FinaliseProgram>) = planned(&sql, memory);
         assert!(reducers > 1, "{sql}");
         assert_eq!(merges.len(), 1, "{sql}");
-        assert!(matches!(merges[0].input, FinaliseInput::Merge(_)));
-        assert_eq!(
-            merges[0].tail.steps.first(),
-            Some(&CoordinatorStep::Keep(5))
-        );
+        assert_eq!(merge_input(&merges[0]).groups.keep, Some(2));
     }
 }
 

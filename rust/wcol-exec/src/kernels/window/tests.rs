@@ -1,5 +1,8 @@
 use super::*;
-use crate::program::types::{KeyOrder, SortKey, SortTarget};
+use crate::program::types::{
+    KeyOrder, SortKey, SortTarget,
+    WindowAggregate::{self, *},
+};
 use std::num::NonZeroU64;
 use wcol_data::{OwnedColumn, OwnedWcolBatch, SelectionMask, WcolColumn};
 
@@ -7,9 +10,9 @@ use wcol_data::{OwnedColumn, OwnedWcolBatch, SelectionMask, WcolColumn};
 fn batch(columns: &[&[Option<i64>]]) -> OwnedWcolBatch {
     let mut made = Vec::new();
     for (id, values) in columns.iter().enumerate() {
-        let nulls = values.iter().map(|v| u8::from(v.is_some())).collect();
+        let present = values.iter().map(|v| u8::from(v.is_some())).collect();
         let values = values.iter().map(|v| v.unwrap_or(0)).collect();
-        made.push(OwnedColumn::i64(id as u32, values, nulls));
+        made.push(OwnedColumn::i64(id as u32, values, present));
     }
     OwnedWcolBatch::of_columns(made).unwrap()
 }
@@ -21,10 +24,10 @@ fn cells(batch: &OwnedWcolBatch, column: u32) -> Vec<String> {
     let col = view.columns.iter().find(|c| c.column() == column).unwrap();
     (0..view.row_count)
         .map(|row| match *col {
-            WcolColumn::I64 { nulls, .. }
-            | WcolColumn::F64 { nulls, .. }
-            | WcolColumn::Utf8 { nulls, .. }
-                if nulls[row] == 0 =>
+            WcolColumn::I64 { present, .. }
+            | WcolColumn::F64 { present, .. }
+            | WcolColumn::Utf8 { present, .. }
+                if present[row] == 0 =>
             {
                 "NULL".to_string()
             }
@@ -52,16 +55,27 @@ fn window(function: WindowFunction, partition: &[u32], order: &[SortKey]) -> Win
         function,
         partition: partition.to_vec(),
         order: order.to_vec(),
+    }
+}
+
+/// `rank` of every row.
+fn ranked(rank: Rank) -> WindowFunction {
+    WindowFunction::Rank {
+        rank,
         at_most: None,
     }
 }
 
-fn aggregate(kind: AggKind, column: Option<u32>, frame: Frame) -> WindowFunction {
-    WindowFunction::Aggregate {
-        kind,
-        column,
-        frame,
+/// `rank` of the rows it ranks no further than `most`.
+fn first(rank: Rank, most: u64) -> WindowFunction {
+    WindowFunction::Rank {
+        rank,
+        at_most: Some(most),
     }
+}
+
+fn aggregate(of: WindowAggregate, frame: Frame) -> WindowFunction {
+    WindowFunction::Aggregate { of, frame }
 }
 
 /// `batches`' rows, each with a column for each of `windows`, as one batch.
@@ -91,15 +105,15 @@ fn ranks_number_peers_alike_in_each_partition_nulls_last() {
     // partition: 2, 1.
     let by = |function| run(&rows, window(function, &[0], &[key(1, true)])).1;
     assert_eq!(
-        by(WindowFunction::RowNumber),
+        by(ranked(Rank::RowNumber)),
         strings(&["3", "1", "1", "2", "2", "2", "1"])
     );
     assert_eq!(
-        by(WindowFunction::Rank),
+        by(ranked(Rank::Rank)),
         strings(&["3", "1", "1", "2", "1", "2", "1"])
     );
     assert_eq!(
-        by(WindowFunction::DenseRank),
+        by(ranked(Rank::DenseRank)),
         strings(&["2", "1", "1", "2", "1", "2", "1"])
     );
 }
@@ -147,7 +161,7 @@ fn ntile_cuts_each_partition_into_runs_the_larger_first() {
 #[test]
 fn rows_go_on_in_the_order_they_came() {
     let rows = [batch(&[P, O])];
-    let out = window_rows(&rows, &[window(WindowFunction::RowNumber, &[0], &[])]).unwrap();
+    let out = window_rows(&rows, &[window(ranked(Rank::RowNumber), &[0], &[])]).unwrap();
     assert_eq!(cells(&out, 1), cells(&rows[0], 1));
     assert_eq!(cells(&out, 0), cells(&rows[0], 0));
 }
@@ -193,15 +207,13 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
         let (ids, ranks) = (cells(&out, 2), cells(&out, 9));
         ids.into_iter().zip(ranks).collect::<Vec<_>>()
     };
-    let expected: [(_, _, &[(&str, &str)]); 7] = [
+    let expected: [(_, &[(&str, &str)]); 7] = [
         (
-            WindowFunction::RowNumber,
-            2,
+            first(Rank::RowNumber, 2),
             &[("1", "1"), ("5", "2"), ("2", "1"), ("8", "2"), ("4", "1")],
         ),
         (
-            WindowFunction::RowNumber,
-            6,
+            first(Rank::RowNumber, 6),
             &[
                 ("1", "1"),
                 ("5", "2"),
@@ -215,8 +227,7 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
             ],
         ),
         (
-            WindowFunction::Rank,
-            1,
+            first(Rank::Rank, 1),
             &[
                 ("1", "1"),
                 ("5", "1"),
@@ -228,8 +239,7 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
         ),
         // Its fourth row is tied with its fifth; no row is second or third.
         (
-            WindowFunction::Rank,
-            4,
+            first(Rank::Rank, 4),
             &[
                 ("1", "1"),
                 ("5", "1"),
@@ -242,8 +252,7 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
             ],
         ),
         (
-            WindowFunction::DenseRank,
-            1,
+            first(Rank::DenseRank, 1),
             &[
                 ("1", "1"),
                 ("5", "1"),
@@ -254,8 +263,7 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
             ],
         ),
         (
-            WindowFunction::DenseRank,
-            2,
+            first(Rank::DenseRank, 2),
             &[
                 ("1", "1"),
                 ("5", "1"),
@@ -268,8 +276,7 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
             ],
         ),
         (
-            WindowFunction::DenseRank,
-            3,
+            first(Rank::DenseRank, 3),
             &[
                 ("1", "1"),
                 ("5", "1"),
@@ -284,11 +291,8 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
             ],
         ),
     ];
-    for (function, most, expected) in expected {
-        let limited = Window {
-            at_most: Some(most),
-            ..window(function, &[0], &[key(1, true)])
-        };
+    for (function, expected) in expected {
+        let limited = window(function, &[0], &[key(1, true)]);
         let expected: Vec<_> = (expected.iter())
             .map(|(id, rank)| (id.to_string(), rank.to_string()))
             .collect();
@@ -316,7 +320,7 @@ fn add(rows: &mut OwnedWcolBatch, column: OwnedColumn) {
 #[test]
 fn a_cut_keeps_its_rows_whole_and_text_as_text() {
     let mut rows = batch(&[&[Some(1); 5]]);
-    let text = |out: &mut OwnedWcolBatch, column, values: [&str; 5], nulls| {
+    let text = |out: &mut OwnedWcolBatch, column, values: [&str; 5], present| {
         let ends = values.iter().scan(0, |end, value| {
             *end += value.len() as u32;
             Some(*end)
@@ -324,7 +328,7 @@ fn a_cut_keeps_its_rows_whole_and_text_as_text() {
         let offsets = std::iter::once(0).chain(ends).collect();
         add(
             out,
-            OwnedColumn::utf8(column, offsets, values.concat().into_bytes(), nulls),
+            OwnedColumn::utf8(column, offsets, values.concat().into_bytes(), present),
         );
     };
     let past = "99999999999999999999";
@@ -335,13 +339,10 @@ fn a_cut_keeps_its_rows_whole_and_text_as_text() {
         ["a", "bc", "", "def", "g"],
         vec![1, 1, 0, 1, 1],
     );
-    let limited = Window {
-        at_most: Some(3),
-        ..window(WindowFunction::RowNumber, &[0], &[key(1, true)])
-    };
+    let limited = window(first(Rank::RowNumber, 3), &[0], &[key(1, true)]);
     let rank = Window {
         column: 10,
-        ..window(WindowFunction::Rank, &[0], &[key(1, true)])
+        ..window(ranked(Rank::Rank), &[0], &[key(1, true)])
     };
     let rows = cut(vec![rows], &limited).unwrap();
     let mut rows = GatheredRows::gather(vec![rows], &[]).unwrap();
@@ -356,7 +357,7 @@ fn a_cut_keeps_its_rows_whole_and_text_as_text() {
 #[test]
 fn without_order_every_row_is_a_peer() {
     let rows = [batch(&[P, O])];
-    let rank = run(&rows, window(WindowFunction::Rank, &[0], &[])).1;
+    let rank = run(&rows, window(ranked(Rank::Rank), &[0], &[])).1;
     assert_eq!(rank, strings(&["1"; 7]));
 }
 
@@ -365,13 +366,8 @@ fn sums_and_counts_end_at_the_partition_the_peers_or_the_row() {
     // Values: NULL in one row of partition 1.
     let v: &[Option<i64>] = &[Some(10), Some(20), None, Some(4), Some(1), Some(2), Some(8)];
     let rows = [batch(&[P, O, v])];
-    let sum = |frame, order: &[SortKey]| {
-        run(
-            &rows,
-            window(aggregate(AggKind::Sum, Some(2), frame), &[0], order),
-        )
-        .1
-    };
+    let sum =
+        |frame, order: &[SortKey]| run(&rows, window(aggregate(Sum(2), frame), &[0], order)).1;
     assert_eq!(
         sum(Frame::PARTITION, &[]),
         strings(&["11", "22", "11", "12", "11", "22", "12"])
@@ -393,10 +389,9 @@ fn sums_and_counts_end_at_the_partition_the_peers_or_the_row() {
         ),
         strings(&["10", "20", "10", "4", "11", "22", "12"])
     );
-    let count = |kind, column| {
+    let count = |of| {
         let function = aggregate(
-            kind,
-            column,
+            of,
             Frame::Rows {
                 start: None,
                 end: Some(0),
@@ -405,11 +400,11 @@ fn sums_and_counts_end_at_the_partition_the_peers_or_the_row() {
         run(&rows, window(function, &[0], &up)).1
     };
     assert_eq!(
-        count(AggKind::CountStar, None),
+        count(CountStar),
         strings(&["1", "1", "2", "1", "3", "2", "2"])
     );
     assert_eq!(
-        count(AggKind::Count, Some(2)),
+        count(Count(2)),
         strings(&["1", "1", "1", "1", "2", "2", "2"])
     );
 }
@@ -419,10 +414,9 @@ fn a_frame_of_nulls_sums_to_null_and_averages_to_null() {
     let v: &[Option<i64>] = &[None, Some(3), None, Some(4)];
     let p: &[Option<i64>] = &[Some(1), Some(1), Some(2), Some(2)];
     let rows = [batch(&[p, v])];
-    let over = |kind| {
+    let over = |of| {
         let function = aggregate(
-            kind,
-            Some(1),
+            of,
             Frame::Rows {
                 start: None,
                 end: Some(0),
@@ -430,9 +424,9 @@ fn a_frame_of_nulls_sums_to_null_and_averages_to_null() {
         );
         run(&rows, window(function, &[0], &[])).1
     };
-    assert_eq!(over(AggKind::Sum), strings(&["NULL", "3", "NULL", "4"]));
-    assert_eq!(over(AggKind::Avg), strings(&["NULL", "3", "NULL", "4"]));
-    let avg = aggregate(AggKind::Avg, Some(1), Frame::PARTITION);
+    assert_eq!(over(Sum(1)), strings(&["NULL", "3", "NULL", "4"]));
+    assert_eq!(over(Avg(1)), strings(&["NULL", "3", "NULL", "4"]));
+    let avg = aggregate(Avg(1), Frame::PARTITION);
     assert_eq!(
         run(&rows, window(avg, &[], &[])).1,
         strings(&["3.5", "3.5", "3.5", "3.5"])
@@ -443,7 +437,7 @@ fn a_frame_of_nulls_sums_to_null_and_averages_to_null() {
 fn an_integer_sum_past_i64_is_exact_text() {
     let v: &[Option<i64>] = &[Some(i64::MAX), Some(i64::MAX)];
     let rows = [batch(&[v])];
-    let sum = aggregate(AggKind::Sum, Some(0), Frame::PARTITION);
+    let sum = aggregate(Sum(0), Frame::PARTITION);
     assert_eq!(
         run(&rows, window(sum, &[], &[])).1,
         strings(&["18446744073709551614"; 2])
@@ -456,7 +450,7 @@ fn partitions_of_one_row_and_rows_over_batches() {
     let b = batch(&[&[Some(3), Some(1)], &[Some(7), Some(4)]]);
     let (ids, numbers) = run(
         &[a, b],
-        window(WindowFunction::RowNumber, &[0], &[key(1, false)]),
+        window(ranked(Rank::RowNumber), &[0], &[key(1, false)]),
     );
     assert_eq!(ids, strings(&["1", "2", "3", "1"]));
     assert_eq!(numbers, strings(&["2", "1", "1", "1"]));
@@ -471,7 +465,7 @@ fn rows_a_selection_drops_are_in_no_partition() {
     rows.set_selection_mask(mask);
     let (keys, numbers) = run(
         &[rows],
-        window(WindowFunction::RowNumber, &[0], &[key(1, false)]),
+        window(ranked(Rank::RowNumber), &[0], &[key(1, false)]),
     );
     assert_eq!(keys, strings(&["1", "1"]));
     assert_eq!(numbers, strings(&["1", "2"]));
@@ -481,7 +475,7 @@ fn rows_a_selection_drops_are_in_no_partition() {
 fn no_selected_row_gives_no_row() {
     let mut rows = batch(&[&[Some(1), Some(2)]]);
     rows.set_selection_mask(SelectionMask::with_rows(2));
-    let out = window_rows(&[rows], &[window(WindowFunction::Rank, &[0], &[])]).unwrap();
+    let out = window_rows(&[rows], &[window(ranked(Rank::Rank), &[0], &[])]).unwrap();
     assert_eq!(out.row_count(), 0);
 }
 
@@ -494,9 +488,9 @@ fn a_sum_of_text_is_refused() {
         vec![1],
     )])
     .unwrap();
-    let sum = aggregate(AggKind::Sum, Some(0), Frame::PARTITION);
+    let sum = aggregate(Sum(0), Frame::PARTITION);
     assert!(window_rows(std::slice::from_ref(&rows), &[window(sum, &[], &[])]).is_err());
-    let count = aggregate(AggKind::Count, Some(0), Frame::PARTITION);
+    let count = aggregate(Count(0), Frame::PARTITION);
     assert_eq!(run(&[rows], window(count, &[], &[])).1, strings(&["1"]));
 }
 
@@ -626,13 +620,7 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
     for start in BOUNDS {
         for end in BOUNDS {
             let frame = Frame::Rows { start, end };
-            let over = |kind, column| {
-                run(
-                    &rows,
-                    window(aggregate(kind, column, frame), &[0], &[key(1, false)]),
-                )
-                .1
-            };
+            let over = |of| run(&rows, window(aggregate(of, frame), &[0], &[key(1, false)])).1;
             let expect = |f: &dyn Fn(i64, &[i64]) -> String| {
                 (0..n as usize)
                     .map(|row| {
@@ -650,13 +638,13 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
             // Whole numbers sum exactly as floats too, and print alike.
             for column in [2, 3] {
                 assert_eq!(
-                    over(AggKind::Sum, Some(column)),
+                    over(Sum(column)),
                     expect(&|_, values| null(values, &|sum| sum.to_string())),
                     "{label} of column {column}"
                 );
             }
             assert_eq!(
-                over(AggKind::Avg, Some(2)),
+                over(Avg(2)),
                 expect(
                     &|_, values| null(values, &|sum| (sum as f64 / values.len() as f64)
                         .to_string())
@@ -664,12 +652,12 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
                 "{label}"
             );
             assert_eq!(
-                over(AggKind::Count, Some(2)),
+                over(Count(2)),
                 expect(&|_, values| values.len().to_string()),
                 "{label}"
             );
             assert_eq!(
-                over(AggKind::CountStar, None),
+                over(CountStar),
                 expect(&|len, _| len.to_string()),
                 "{label}"
             );
@@ -769,11 +757,7 @@ fn a_float_sum_keeps_nothing_of_the_rows_that_left_its_frame() {
         start: Some(-1),
         end: Some(0),
     };
-    let sum = window(
-        aggregate(AggKind::Sum, Some(1), frame),
-        &[],
-        &[key(0, false)],
-    );
+    let sum = window(aggregate(Sum(1), frame), &[], &[key(0, false)]);
     assert_eq!(
         run(&[rows], sum).1,
         strings(&[
@@ -792,15 +776,15 @@ fn a_float_sum_keeps_nothing_of_the_rows_that_left_its_frame() {
 /// A value written to a column that has no room for it fails: it would be a zero.
 #[test]
 fn a_value_goes_only_in_a_column_of_its_type() {
-    let mut ranks = Values::of(WindowFunction::Rank, None, 1).unwrap();
+    let mut ranks = Values::of(ranked(Rank::Rank), None, 1).unwrap();
     assert!(ranks.set_int(0, 2).is_ok() && ranks.set_float(0, 0.5, 1).is_err());
     let mut shares = Values::of(WindowFunction::CumeDist, None, 1).unwrap();
     assert!(shares.set_float(0, 0.5, 1).is_ok() && shares.set_int(0, 2).is_err());
 }
 
-/// An aggregate that no window has fails in any column: it would be a count or a sum.
+/// An aggregate goes only in a column that has room for its values: it would be a count or a sum.
 #[test]
-fn an_aggregate_of_no_window_is_no_value() {
+fn an_aggregate_goes_only_in_a_column_of_its_type() {
     let columns = || {
         [
             Values::Int(vec![0]),
@@ -808,20 +792,9 @@ fn an_aggregate_of_no_window_is_no_value() {
             Values::Float(vec![0.0], vec![0]),
         ]
     };
-    let fits = |kind| columns().map(|mut to| to.set_aggregate(0, kind, &Sum::default()).is_ok());
-    for kind in [AggKind::CountStar, AggKind::Count] {
-        assert_eq!(fits(kind), [true, false, false], "{kind}");
-    }
-    assert_eq!(fits(AggKind::Sum), [false, true, true]);
-    assert_eq!(fits(AggKind::Avg), [false, false, true]);
-    for kind in [
-        AggKind::Min,
-        AggKind::Max,
-        AggKind::CountDistinct,
-        AggKind::ApproxDistinct,
-        AggKind::VarPop,
-        AggKind::VarSamp,
-    ] {
-        assert_eq!(fits(kind), [false; 3], "{kind}");
-    }
+    let fits = |of| columns().map(|mut to| to.set_aggregate(0, of, &super::Sum::default()).is_ok());
+    assert_eq!(fits(CountStar), [true, false, false]);
+    assert_eq!(fits(Count(0)), [true, false, false]);
+    assert_eq!(fits(Sum(0)), [false, true, true]);
+    assert_eq!(fits(Avg(0)), [false, false, true]);
 }

@@ -142,25 +142,29 @@ fn int_stat(physical: Option<PhysicalType>, bytes: Option<&[u8]>) -> Option<i64>
     }
 }
 
-/// Global integer min/max per leaf from footer chunk statistics, when present. These take
+/// The least and the greatest value of a leaf, each if its statistics say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bounds<T> {
+    pub min: Option<T>,
+    pub max: Option<T>,
+}
+
+/// Global integer bounds of each leaf from footer chunk statistics, when present. These take
 /// the chunks borrowed, as a table's span several footers.
-pub fn leaf_int_bounds(leaves: &[Leaf], chunks: &[&Chunk]) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
-    let count = leaves.len();
-    let mut mins = vec![None; count];
-    let mut maxs = vec![None; count];
+pub fn leaf_int_bounds(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Bounds<i64>> {
+    let mut all = vec![Bounds::default(); leaves.len()];
     for chunk in chunks {
-        let index = chunk.leaf as usize;
-        if index >= count {
+        let Some(Bounds { min, max }) = all.get_mut(chunk.leaf as usize) else {
             continue;
-        }
+        };
         if let Some(value) = chunk.min_i64 {
-            mins[index] = Some(mins[index].map_or(value, |current: i64| current.min(value)));
+            *min = Some(min.map_or(value, |current: i64| current.min(value)));
         }
         if let Some(value) = chunk.max_i64 {
-            maxs[index] = Some(maxs[index].map_or(value, |current: i64| current.max(value)));
+            *max = Some(max.map_or(value, |current: i64| current.max(value)));
         }
     }
-    (mins, maxs)
+    all
 }
 
 /// Whether each leaf's chunks all count no NULL in their statistics. These take the chunks
@@ -178,27 +182,25 @@ pub fn leaf_null_free(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<bool> {
 /// One optional byte bound per leaf.
 pub type LeafByteBounds = Vec<Option<Vec<u8>>>;
 
-/// Global lexicographic min/max of each of `leaves` leaves over a table's footers. Each bound is
-/// copied once per footer that moves it.
-pub fn leaf_byte_bounds(leaves: usize, plans: &[&Plan]) -> (LeafByteBounds, LeafByteBounds) {
-    let fold = |of: fn(&Plan) -> &LeafByteBounds, past| {
-        (0..leaves)
-            .map(|leaf| {
-                let mut bound = None;
-                for value in plans
-                    .iter()
-                    .filter_map(|plan| of(plan).get(leaf)?.as_deref())
-                {
-                    narrow(&mut bound, value, past);
-                }
-                bound
-            })
-            .collect()
+/// Global lexicographic bounds of each of `leaves` leaves over a table's footers. Each is copied
+/// once per footer that moves it.
+pub fn leaf_byte_bounds(leaves: usize, plans: &[&Plan]) -> Vec<Bounds<Vec<u8>>> {
+    let fold = |leaf: usize, of: fn(&Plan) -> &LeafByteBounds, past| {
+        let mut bound = None;
+        for value in plans
+            .iter()
+            .filter_map(|plan| of(plan).get(leaf)?.as_deref())
+        {
+            narrow(&mut bound, value, past);
+        }
+        bound
     };
-    (
-        fold(|plan| &plan.min_bytes, Ordering::Less),
-        fold(|plan| &plan.max_bytes, Ordering::Greater),
-    )
+    (0..leaves)
+        .map(|leaf| Bounds {
+            min: fold(leaf, |plan| &plan.min_bytes, Ordering::Less),
+            max: fold(leaf, |plan| &plan.max_bytes, Ordering::Greater),
+        })
+        .collect()
 }
 
 /// Largest dictionary page of each leaf, header included, or `None` when a chunk has none. A

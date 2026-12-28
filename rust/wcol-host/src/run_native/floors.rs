@@ -4,16 +4,16 @@
 //! rest, is [`memory`].
 
 use wcol_data::error::{ErrorClass, WcolError};
+use wcol_exec::stream_pool::PoolPorts;
 use wcol_exec::tasks::reduce::frame_bytes;
-use wcol_exec::tasks::reduce::program::SpillTarget;
+use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::tasks::{finalise, join, reduce, scan};
-use wcol_exec::transport::port_budget::Slots;
 use wcol_plan::plan::execution_graph::{ExecutionTask, TaskProgram};
 
 use super::io::Io;
 use super::memory::{self, Floor, Pool, ScanFloor, Turns, Unsizable};
-use super::wiring::{TaskPorts, Wiring};
-use super::{Executor, NativeError, BUDGET_SHARE, RUN_PARTS};
+use super::wiring::{Sizes, TaskPorts};
+use super::{Executor, NativeError};
 
 /// What the host holds for a task besides its program, at most: its slot, run state,
 /// completion and claim queues, spill file and share of the I/O submission queue. About
@@ -55,48 +55,122 @@ fn movers(executor: Executor) -> u64 {
 /// opening size, not its share. Each sized table's floor and growth fit its planned floor and
 /// its share ([`reduce::share_target`]), so the sized floors fit the budget, and the pool holds
 /// every table grown to its share at once, with one move a worker beside them.
+///
+/// A graph may have over a hundred reducers alike, and none of its tasks opens before this ends:
+/// what is worked out from a task's program is worked out once for those alike ([`alike`]).
 pub(super) fn reserve(
     tasks: &[ExecutionTask],
-    wiring: &Wiring,
+    ports: &[TaskPorts],
     edges: usize,
     executor: Executor,
     budget: u64,
 ) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
     let turns = turns(tasks.iter().map(|task| &task.program));
+    let alike = alike(tasks, ports);
     let floor_of = |at: usize, program: &TaskProgram| {
-        task_floor(program, &wiring.tasks[at], wiring.slots[at], turns)
-            .map_err(|error| opened(tasks, at, error))
+        task_floor(program, ports[at].sizes, turns).map_err(|error| opened(tasks, at, error))
     };
-    let mut floors = tasks
-        .iter()
-        .enumerate()
-        .map(|(at, task)| floor_of(at, &task.program))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut programs: Vec<Vec<u8>> = tasks.iter().map(|task| task.program.encode()).collect();
-    // A sized program encodes as long as its planned one: only its spill target changes.
-    let host = host_bytes(
-        programs.iter().map(Vec::capacity),
-        edges,
-        io_places(executor),
-    );
+    let planned_floors = once(&alike, |at| floor_of(at, &tasks[at].program))?;
+    // The first of those alike encoded: the others are as long.
+    let mut encoded: Vec<Option<Vec<u8>>> = (tasks.iter().zip(&alike))
+        .map(|(task, alike)| (!alike).then(|| task.program.encode()))
+        .collect();
+    let lengths = once(&alike, |at| {
+        Ok(encoded[at].as_ref().map_or(0, Vec::capacity))
+    })?;
+    let host = host_bytes(lengths.iter().copied(), edges, io_places(executor));
     let reserved = memory::Reserved {
         budget,
-        floors: planned(&floors),
+        floors: planned(&planned_floors),
         host,
     };
-    let sized = sized_tables(tasks, wiring, reserved, movers(executor))?;
-    // Only a sized table's program changes: its floor is counted, and it is encoded, again.
-    for (at, table) in sized.iter().enumerate() {
-        let Some(table) = table else {
+    let sized = sized_tables(tasks, ports, &alike, reserved, movers(executor))?;
+    // Only a sized table's program changes, so only its floor is counted, and it is encoded, again.
+    let mut floors = planned_floors;
+    let mut last: Option<TaskProgram> = None;
+    let mut programs: Vec<Vec<u8>> = Vec::with_capacity(tasks.len());
+    for (at, task) in tasks.iter().enumerate() {
+        let Some(table) = sized[at] else {
+            programs.push((encoded[at].take()).unwrap_or_else(|| task.program.encode()));
             continue;
         };
-        let program = with_target(&tasks[at].program, table.target);
-        floors[at] = floor_of(at, &program)?;
-        let encoded = program.encode();
-        debug_assert_eq!(encoded.capacity(), programs[at].capacity());
-        programs[at] = encoded;
+        let program = match last.take() {
+            Some(program) if alike[at] => {
+                floors[at] = floors[at - 1];
+                of_partition(program, &task.program)
+            }
+            _ => {
+                let program = with_target(&task.program, table.target);
+                floors[at] = floor_of(at, &program)?;
+                program
+            }
+        };
+        programs.push(program.encode());
+        last = Some(program);
     }
+    // A sized program encodes as long as its planned one: only its spill target changes.
+    debug_assert!(programs.iter().map(Vec::capacity).eq(lengths));
     Ok((programs, Pool::new(budget, host, floors)?))
+}
+
+/// Whether each task is as the one before it but for its partition, which no floor or table's
+/// size depends on: a graph's reducers alike stand together.
+fn alike(tasks: &[ExecutionTask], ports: &[TaskPorts]) -> Vec<bool> {
+    let same = |at: usize| {
+        let (last, task) = (&tasks[at - 1].program, &tasks[at].program);
+        ports[at - 1].sizes == ports[at].sizes
+            && match (last, task) {
+                (TaskProgram::Reducer(last), TaskProgram::Reducer(reducer)) => {
+                    but_partition(last) == but_partition(reducer)
+                }
+                _ => last == task,
+            }
+    };
+    (0..tasks.len()).map(|at| at > 0 && same(at)).collect()
+}
+
+/// All of `reducer` but its partition.
+fn but_partition(reducer: &HashReducerProgram) -> impl PartialEq + use<'_> {
+    let HashReducerProgram {
+        producer_count,
+        catalog,
+        group_by,
+        aggregates,
+        skip,
+        fetch,
+        cut,
+        ties,
+        having,
+        spill: (target, _partition),
+        emit_aggregates,
+    } = reducer;
+    let read = (producer_count, catalog, group_by, aggregates);
+    let kept = (skip, fetch, cut, ties, having);
+    (read, kept, target, emit_aggregates)
+}
+
+/// `program`, sized for a task alike, for the partition of `task`'s.
+fn of_partition(mut program: TaskProgram, task: &TaskProgram) -> TaskProgram {
+    if let (TaskProgram::Reducer(program), TaskProgram::Reducer(task)) = (&mut program, task) {
+        program.spill.1 = task.spill.1;
+    }
+    program
+}
+
+/// `of` each task's place, worked out once for those `alike` ([`alike`]).
+fn once<T: Clone>(
+    alike: &[bool],
+    mut of: impl FnMut(usize) -> Result<T, NativeError>,
+) -> Result<Vec<T>, NativeError> {
+    let mut all: Vec<T> = Vec::with_capacity(alike.len());
+    for (at, &alike) in alike.iter().enumerate() {
+        let value = match all.last() {
+            Some(last) if alike => last.clone(),
+            _ => of(at)?,
+        };
+        all.push(value);
+    }
+    Ok(all)
 }
 
 /// The task at `at` of `tasks` cannot open, for `error`.
@@ -123,17 +197,14 @@ fn planned(floors: &[Floor]) -> u64 {
 /// the budget leaves past what is `reserved` ([`memory::size_tables`]).
 fn sized_tables(
     tasks: &[ExecutionTask],
-    wiring: &Wiring,
+    ports: &[TaskPorts],
+    alike: &[bool],
     reserved: memory::Reserved,
     movers: u64,
 ) -> Result<Vec<Option<reduce::SharedTable>>, NativeError> {
-    let tables = tasks
-        .iter()
-        .enumerate()
-        .map(|(at, task)| {
-            table_config(&task.program, wiring.slots[at]).map_err(|error| opened(tasks, at, error))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let tables = once(alike, |at| {
+        table_config(&tasks[at].program, ports[at].sizes).map_err(|error| opened(tasks, at, error))
+    })?;
     let memory::Reserved {
         budget,
         floors,
@@ -162,7 +233,7 @@ fn only_rows(program: &TaskProgram) -> bool {
     match program {
         TaskProgram::Scan(_) => true,
         TaskProgram::Finaliser(finaliser) => {
-            matches!(finaliser.input, finalise::FinaliseInput::Rows)
+            matches!(finaliser.input, finalise::FinaliseInput::Rows(_))
         }
         TaskProgram::Reducer(_) | TaskProgram::Join(_) => false,
     }
@@ -179,20 +250,22 @@ fn scan_floor(bytes: u64, turns: Turns) -> ScanFloor {
 
 /// The config of the table `program`'s task holds, which the host sizes to a share: a
 /// reducer's, or a merging finaliser's; `None` for any other task.
-fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Config>, WcolError> {
+fn table_config(program: &TaskProgram, sizes: Sizes) -> Result<Option<reduce::Config>, WcolError> {
     match program {
-        TaskProgram::Reducer(reducer) => {
-            reduce::config(reducer, BUDGET_SHARE, frame_bytes(slots.output))
-                .map(Some)
-                .map_err(WcolError::from)
-        }
+        TaskProgram::Reducer(reducer) => reduce::config(
+            reducer,
+            sizes.budget_share,
+            frame_bytes(sizes.ports.slots.output),
+        )
+        .map(Some)
+        .map_err(WcolError::from),
         TaskProgram::Finaliser(finaliser) => match &finaliser.input {
             finalise::FinaliseInput::Merge(merge) => {
-                finalise::config(finaliser.producer_count, merge, BUDGET_SHARE)
+                finalise::config(finaliser.producer_count, merge, sizes.budget_share)
                     .map(Some)
                     .map_err(WcolError::from)
             }
-            finalise::FinaliseInput::Stream(_) | finalise::FinaliseInput::Rows => Ok(None),
+            finalise::FinaliseInput::Stream(_) | finalise::FinaliseInput::Rows(_) => Ok(None),
         },
         TaskProgram::Scan(_) | TaskProgram::Join(_) => Ok(None),
     }
@@ -201,12 +274,10 @@ fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Co
 /// `program` with its table's spill target `target`, a program [`table_config`] gives a table.
 fn with_target(program: &TaskProgram, target: u64) -> TaskProgram {
     match program {
-        TaskProgram::Reducer(reducer) => {
-            TaskProgram::Reducer(reduce::program::HashReducerProgram {
-                spill: (SpillTarget::Bytes(target), reducer.spill.1),
-                ..reducer.clone()
-            })
-        }
+        TaskProgram::Reducer(reducer) => TaskProgram::Reducer(HashReducerProgram {
+            spill: (SpillTarget::Bytes(target), reducer.spill.1),
+            ..reducer.clone()
+        }),
         TaskProgram::Finaliser(finaliser) => {
             let mut finaliser = finaliser.clone();
             if let finalise::FinaliseInput::Merge(merge) = &mut finaliser.input {
@@ -232,16 +303,12 @@ fn host_bytes(programs: impl Iterator<Item = usize>, edges: usize, places: usize
 
 /// A task's floor, the part of it in its output slots, and a scan's own part, its graph's
 /// scans taking `turns` or not.
-fn task_floor(
-    program: &TaskProgram,
-    ports: &TaskPorts,
-    slots: Slots,
-    turns: Turns,
-) -> Result<Floor, WcolError> {
-    let bytes = floor(program, ports, slots)? as u64;
+fn task_floor(program: &TaskProgram, sizes: Sizes, turns: Turns) -> Result<Floor, WcolError> {
+    let bytes = floor(program, sizes)? as u64;
+    let PoolPorts { outputs, slots, .. } = sizes.ports;
     Ok(Floor {
         bytes,
-        outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
+        outputs: u64::from(outputs).saturating_mul(slots.output as u64),
         run: match program {
             TaskProgram::Finaliser(program) => finalise::run_bytes(program) as u64,
             TaskProgram::Join(_) => join::RUN_BYTES as u64,
@@ -257,24 +324,34 @@ fn task_floor(
 /// A task's floor, its slots included, as its kind sums it: a reducer's opens its table small
 /// and asks for each growth (section 6). Each also holds its session's own structures. A task
 /// that cannot be sized fails with its kind's message and class, as it would opening.
-fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize, WcolError> {
-    let session = (ports.inputs as usize + ports.outputs as usize) * PORT_BYTES + SESSION_BYTES;
+fn floor(program: &TaskProgram, sizes: Sizes) -> Result<usize, WcolError> {
+    let Sizes {
+        ports: PoolPorts {
+            inputs,
+            outputs,
+            slots,
+        },
+        budget_share,
+        run_parts,
+    } = sizes;
+    let (inputs, outputs) = (inputs as usize, outputs as usize);
+    let session = (inputs + outputs) * PORT_BYTES + SESSION_BYTES;
     let kind = match program {
         TaskProgram::Scan(program) => {
-            scan::task::task_bytes(program, slots, ports.outputs as usize).map_err(WcolError::from)
+            scan::task::task_bytes(program, slots, outputs).map_err(WcolError::from)
         }
         TaskProgram::Reducer(program) => {
-            reduce::config(program, BUDGET_SHARE, frame_bytes(slots.output))
+            reduce::config(program, budget_share, frame_bytes(slots.output))
                 .map_err(WcolError::from)
                 .and_then(|config| {
-                    reduce::task_bytes(&config, slots, RUN_PARTS).map_err(config_error)
+                    reduce::task_bytes(&config, slots, run_parts).map_err(config_error)
                 })
         }
         TaskProgram::Finaliser(program) => {
-            finalise::task_bytes(program, BUDGET_SHARE, slots, RUN_PARTS).map_err(WcolError::from)
+            finalise::task_bytes(program, budget_share, slots, run_parts).map_err(WcolError::from)
         }
         TaskProgram::Join(program) => {
-            join::task_bytes(program, slots, ports.outputs as usize).map_err(WcolError::from)
+            join::task_bytes(program, slots, outputs).map_err(WcolError::from)
         }
     }?;
     kind.checked_add(session).ok_or(WcolError::new(
@@ -285,6 +362,10 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
 
 #[cfg(test)]
 mod tests {
+    use wcol_exec::transport::port_budget::Slots;
+    use wcol_plan::plan::execution_graph::SlotId;
+
+    use super::super::tests::scan_of_a_chunk;
     use super::*;
 
     fn finaliser(input: finalise::FinaliseInput) -> TaskProgram {
@@ -295,68 +376,19 @@ mod tests {
         })
     }
 
-    /// A scan with one chunk, which ends past the 128 TiB of a file the scanner reads.
-    fn scan_past_the_scanner() -> TaskProgram {
-        let id = wcol_data::catalog::CatalogColumn {
-            name: "id".into(),
-            kind: wcol_data::catalog::ColumnKind::Number,
-            physical: wcol_data::catalog::PhysicalType::Int64,
-            type_length: 0,
-            logical: wcol_data::catalog::Logical::None,
-            max_def: 0,
-            max_rep: 0,
-            null_free: false,
-        };
-        let chunk = scan::program::ingest::IngestGroupChunk {
-            offset: 1 << 47,
-            codec: 1,
-            length: 100,
-            uncompressed: std::num::NonZeroU64::new(100),
-            encodings: Some(1),
-            ..scan::program::ingest::IngestGroupChunk::absent(0)
-        };
-        let group = scan::program::ingest::IngestGroup {
-            source: 0,
-            row_group: 0,
-            rows: 10,
-            chunks: vec![chunk],
-            deleted: Default::default(),
-        };
-        TaskProgram::Scan(scan::program::ScanProgram {
-            batch_rows: 512,
-            catalog: vec![id],
-            source: scan::program::ScanSource {
-                input: scan::program::ScanInput::Parquet(scan::program::RowGroups {
-                    groups: vec![group],
-                    scan: Default::default(),
-                }),
-                claim_units: Vec::new(),
-            },
-            computed: Vec::new(),
-            filter: Vec::new(),
-            output: scan::program::ScanOutput::Rows(scan::program::Rows {
-                columns: vec![0],
-                keep: scan::program::Keep::All,
-                send: scan::program::RowSend::Coordinator,
-            }),
-        })
-    }
-
     /// A task whose floor cannot be summed fails the run with the class its kind gives the
     /// failure, not a bug's: a scan the scanner refuses is refused, and a host is told so.
     #[test]
     fn a_floor_that_cannot_be_summed_keeps_its_class() {
-        let ports = TaskPorts {
-            inputs: 0,
-            outputs: 1,
-            sink: false,
-            tier: 0,
+        let sizes = |output| {
+            Sizes::new(PoolPorts {
+                inputs: 0,
+                outputs: 1,
+                slots: Slots { input: 0, output },
+            })
         };
-        let slots = Slots {
-            input: 0,
-            output: 32 << 10,
-        };
-        let refused = floor(&scan_past_the_scanner(), &ports, slots).unwrap_err();
+        // One chunk that ends past the 128 TiB of a file the scanner reads.
+        let refused = floor(&scan_of_a_chunk(1 << 47), sizes(32 << 10)).unwrap_err();
         let error = NativeError::Open {
             task: 4,
             error: refused,
@@ -372,12 +404,8 @@ mod tests {
         let past_memory = config_error(reduce::ConfigError::TooLarge);
         assert_eq!(past_memory, config.into());
         assert_eq!(past_memory.class(), ErrorClass::Refused);
-        let most = Slots {
-            input: 0,
-            output: usize::MAX - SESSION_BYTES,
-        };
         let stream = finaliser(finalise::FinaliseInput::Stream(Default::default()));
-        let summed = floor(&stream, &ports, most).unwrap_err();
+        let summed = floor(&stream, sizes(usize::MAX - SESSION_BYTES)).unwrap_err();
         assert_eq!(summed.class(), ErrorClass::Refused);
         assert_eq!(summed.as_str(), "the task's floor is larger than memory");
     }
@@ -386,11 +414,52 @@ mod tests {
     /// none does.
     #[test]
     fn scans_take_turns_only_in_a_graph_of_rows_alone() {
-        let rows = finaliser(finalise::FinaliseInput::Rows);
+        let rows = finaliser(finalise::FinaliseInput::Rows(finalise::RowsInput::PLAIN));
         let groups = finaliser(finalise::FinaliseInput::Stream(Default::default()));
         assert_eq!(turns([&rows, &rows].into_iter()), Turns::Allowed);
         assert_eq!(turns([&rows, &groups].into_iter()), Turns::Never);
         assert_eq!(turns([&groups].into_iter()), Turns::Never);
+    }
+
+    /// Reducers that differ in their partition alone are alike, and are worked out once; one of
+    /// another program or other ports is not, nor is one that stands apart from its like.
+    #[test]
+    fn only_neighbours_that_differ_in_their_partition_alone_are_alike() {
+        let reducer = |partition, skip| {
+            let program = TaskProgram::Reducer(HashReducerProgram {
+                producer_count: 1,
+                catalog: Vec::new(),
+                group_by: Vec::new(),
+                aggregates: Vec::new(),
+                skip,
+                fetch: None,
+                cut: wcol_aggregate::Cut::None,
+                ties: Vec::new(),
+                having: None,
+                spill: (SpillTarget::HostShare, partition),
+                emit_aggregates: None,
+            });
+            ExecutionTask {
+                id: partition,
+                slot: SlotId::Node(partition),
+                program,
+                request_count: 0,
+                fetched_bytes: 0,
+                work: None,
+            }
+        };
+        let tasks = [(0, 0), (1, 0), (2, 0), (3, 7), (4, 7), (5, 0)]
+            .map(|(partition, skip)| reducer(partition, skip));
+        let (one, two) = (TaskPorts::new(1, 1, 0), TaskPorts::new(2, 1, 0));
+        let like = alike(&tasks, &[one, one, two, two, two, two]);
+        assert_eq!(like, [false, true, false, false, true, false]);
+        let mut worked_out = Vec::new();
+        let first = once(&like, |at| {
+            worked_out.push(at);
+            Ok(at)
+        });
+        assert_eq!(first.unwrap(), [0, 0, 2, 3, 3, 5]);
+        assert_eq!(worked_out, [0, 2, 3, 5]);
     }
 
     /// A scan may ask for a part of its floor past it, whether or not it takes turns.

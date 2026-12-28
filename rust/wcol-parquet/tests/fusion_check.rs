@@ -191,7 +191,7 @@ fn borrowed_plain_bytes_eq_matches_known_values() {
     let mut at = 0;
     let mut mask = Selection::all(values.len());
     let mut row = 0usize;
-    wcol_parquet::decode::plain::byte_arrays(&bytes, &mut at, bytes.len(), values.len(), |s| {
+    wcol_parquet::encoding::plain_byte_arrays(&bytes, &mut at, bytes.len(), values.len(), |s| {
         predicate::and_dict_run(&mut mask, row, 1, s == b"aa");
         row += 1;
     })

@@ -12,6 +12,7 @@ use serde::Deserialize;
 use wcol::package::{code, part_of_memory, Connection, PANICKED};
 use wcol::query::{Batch, Column};
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::stop::Until;
 use wcol_host::run_native::NativeError;
 
 use crate::gate::Gate;
@@ -63,7 +64,8 @@ fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback)
         Memory::Bytes(bytes) => Ok(bytes),
         Memory::Part(of) => part_of_memory(of),
     };
-    let (query, threads) = connection.query(request.sql, request.threads, memory)?;
+    let asked = connection.query(request.sql, request.threads, memory, &Until::Never);
+    let (query, threads) = asked?;
     query.rows(threads, gate.stopped(), |columns| {
         to.call(vec!["columns".into(), Js::Text(describe(&columns))]);
         Ok(move |batch: Batch| {
@@ -166,7 +168,7 @@ mod tests {
     fn integers(values: Vec<i64>) -> OwnedColumn {
         OwnedColumn {
             column: 0,
-            nulls: vec![1; values.len()],
+            present: vec![1; values.len()],
             data: OwnedData::I64(IntVec::I64(values)),
         }
     }
@@ -202,7 +204,7 @@ mod tests {
         let digits = b"170141183460469231731687303715884105727".to_vec();
         let past = OwnedColumn {
             column: 1,
-            nulls: vec![1],
+            present: vec![1],
             data: OwnedData::Utf8 {
                 offsets: vec![0, digits.len() as u32],
                 bytes: digits,

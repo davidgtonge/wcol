@@ -12,9 +12,9 @@ use wcol_exec::tasks::reduce::program::decode_hash_reducer_program;
 use wcol_exec::tasks::scan::program::decode_scan_program;
 
 /// Host wire tag: a footer-only answer, its row frames.
-pub const WIRE_TAG_FOOTER_ROWS: u8 = 0;
+pub(crate) const WIRE_TAG_FOOTER_ROWS: u8 = 0;
 /// Host wire tag: an execution graph. Earlier layouts had tags 1 to 6; none is read.
-pub const WIRE_TAG_EXECUTION_GRAPH: u8 = 7;
+pub(crate) const WIRE_TAG_EXECUTION_GRAPH: u8 = 7;
 
 /// What a host must know of a task to place and wire it, so that it never reads the program's
 /// bytes. `tests/fixtures/graph-wire.json` names each kind's byte for the TypeScript decoder.
@@ -37,12 +37,12 @@ impl TaskKind {
             TaskProgram::Join(_) => Self::Join,
             TaskProgram::Finaliser(finaliser) => match finaliser.input {
                 FinaliseInput::Stream(_) => Self::ShardExport,
-                FinaliseInput::Merge(_) | FinaliseInput::Rows => Self::Finaliser,
+                FinaliseInput::Merge(_) | FinaliseInput::Rows(_) => Self::Finaliser,
             },
         }
     }
 
-    pub fn wire_byte(self) -> u8 {
+    pub(crate) fn wire_byte(self) -> u8 {
         match self {
             Self::Scan => 0,
             Self::Reducer => 1,
@@ -60,7 +60,7 @@ fn push_len(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(&(len as u32).to_le_bytes());
 }
 
-pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec<u8>> {
+pub(crate) fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec<u8>> {
     match plan {
         ExecutionPlan::Footer(rows) => {
             let mut out = Vec::with_capacity(5 + rows.len());

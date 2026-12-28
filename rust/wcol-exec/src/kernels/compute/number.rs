@@ -240,17 +240,17 @@ impl Number {
     }
 
     /// Compute column `id` for `batch`'s rows from its columns, those `selected` keeps (all
-    /// without) checked, its presence into `nulls`.
+    /// without) checked, its presence into `present`.
     pub fn compute(
         &mut self,
         id: u32,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
-        nulls: &mut [u8],
+        present: &mut [u8],
     ) -> WcolResult<()> {
         let rows = batch.row_count;
         let first = read_column(batch, self.first)?;
-        let nulls = &mut nulls[..rows];
+        let present = &mut present[..rows];
         let kept = |row: usize| selected.is_none_or(|words| is_set(words, row));
         let needs = || WcolError::from(format!("computed column {id} needs numbers"));
         // An integer constant's width is the narrowest that holds it.
@@ -265,9 +265,9 @@ impl Number {
                     read: [a, b],
                     rows: out,
                 } = buffers;
-                let (a, present, a_width) = ints(first, rows, a).ok_or_else(needs)?;
+                let (a, a_present, a_width) = ints(first, rows, a).ok_or_else(needs)?;
                 let out = &mut out[..rows];
-                let one = (a, present, a, present);
+                let one = (a, a_present, a, a_present);
                 match *op {
                     IntOp::Arith(op, second) => {
                         let second = read_column(batch, second)?;
@@ -278,25 +278,25 @@ impl Number {
                         } else {
                             a_width
                         };
-                        let both = (a, present, b, b_present);
+                        let both = (a, a_present, b, b_present);
                         let fits = |value: Option<i64>| value.filter(|value| at.contains(value));
                         match op {
                             IntArith::Add => {
-                                checked(both, out, nulls, kept, |x, y| fits(x.checked_add(y)))
+                                checked(both, out, present, kept, |x, y| fits(x.checked_add(y)))
                             }
                             IntArith::Sub => {
-                                checked(both, out, nulls, kept, |x, y| fits(x.checked_sub(y)))
+                                checked(both, out, present, kept, |x, y| fits(x.checked_sub(y)))
                             }
                             IntArith::Mul => {
-                                checked(both, out, nulls, kept, |x, y| fits(x.checked_mul(y)))
+                                checked(both, out, present, kept, |x, y| fits(x.checked_mul(y)))
                             }
                             // By zero, NULL.
                             IntArith::Rem => {
-                                let failure = checked(both, out, nulls, kept, |x, y| match y {
+                                let failure = checked(both, out, present, kept, |x, y| match y {
                                     0 => Some(0),
                                     y => x.checked_rem(y),
                                 });
-                                (nulls.iter_mut().zip(b))
+                                (present.iter_mut().zip(b))
                                     .for_each(|(n, &y)| *n &= u8::from(y != 0));
                                 failure
                             }
@@ -305,32 +305,34 @@ impl Number {
                     IntOp::Compare(op, second) => {
                         let second = read_column(batch, second)?;
                         let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
-                        checked((a, present, b, b_present), out, nulls, kept, |x, y| {
+                        checked((a, a_present, b, b_present), out, present, kept, |x, y| {
                             Some(i64::from(op.holds(x.cmp(&y))))
                         })
                     }
                     IntOp::Since(field, [from_day, to_day], second) => {
                         let second = read_column(batch, second)?;
                         let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
-                        checked((a, present, b, b_present), out, nulls, kept, |x, y| {
+                        checked((a, a_present, b, b_present), out, present, kept, |x, y| {
                             whole_fields(field, day_and_time(x, from_day), day_and_time(y, to_day))
                         })
                     }
                     IntOp::Day(per_day) => {
-                        checked(one, out, nulls, kept, |x, _| Some(x.div_euclid(per_day)))
+                        checked(one, out, present, kept, |x, _| Some(x.div_euclid(per_day)))
                     }
-                    IntOp::Cast(fit) => checked(one, out, nulls, kept, |x, _| fit.keeps(x)),
-                    IntOp::TryCast(fit) => tried(a, present, out, nulls, |x| fit.keeps(x)),
-                    IntOp::Part(field, per_day) => date_part(one, out, nulls, kept, field, per_day),
+                    IntOp::Cast(fit) => checked(one, out, present, kept, |x, _| fit.keeps(x)),
+                    IntOp::TryCast(fit) => tried(a, a_present, out, present, |x| fit.keeps(x)),
+                    IntOp::Part(field, per_day) => {
+                        date_part(one, out, present, kept, field, per_day)
+                    }
                     IntOp::Trunc(field, per_day) => {
-                        date_trunc(one, out, nulls, kept, field, per_day)
+                        date_trunc(one, out, present, kept, field, per_day)
                     }
                     IntOp::Later {
                         scale,
                         per_day,
                         months,
                         add,
-                    } => checked(one, out, nulls, kept, |x, _| {
+                    } => checked(one, out, present, kept, |x, _| {
                         shift(x.checked_mul(scale)?, per_day, months, add)
                     }),
                 }
@@ -340,22 +342,24 @@ impl Number {
                     read: [a, b],
                     rows: out,
                 } = buffers;
-                let (a, present) = floats(first, rows, a).ok_or_else(needs)?;
+                let (a, a_present) = floats(first, rows, a).ok_or_else(needs)?;
                 let out = &mut out[..rows];
                 match *op {
                     FloatToInt::Compare(op, second) => {
                         let second = read_column(batch, second)?;
                         let (b, b_present) = floats(second, rows, b).ok_or_else(needs)?;
-                        checked((a, present, b, b_present), out, nulls, kept, |x, y| {
+                        checked((a, a_present, b, b_present), out, present, kept, |x, y| {
                             Some(i64::from(op.holds(float_order(x, y))))
                         })
                     }
                     // Past the type's range, or not a number, it fails.
                     FloatToInt::Cast(fit) => {
-                        let one = (a, present, a, present);
-                        checked(one, out, nulls, kept, |x, _| fit.rounded(x))
+                        let one = (a, a_present, a, a_present);
+                        checked(one, out, present, kept, |x, _| fit.rounded(x))
                     }
-                    FloatToInt::TryCast(fit) => tried(a, present, out, nulls, |x| fit.rounded(x)),
+                    FloatToInt::TryCast(fit) => {
+                        tried(a, a_present, out, present, |x| fit.rounded(x))
+                    }
                 }
             }
             Kernel::Floats(op, buffers) => {
@@ -363,34 +367,34 @@ impl Number {
                     read: [a, b],
                     rows: out,
                 } = buffers;
-                let (a, present) = floats(first, rows, a).ok_or_else(needs)?;
+                let (a, a_present) = floats(first, rows, a).ok_or_else(needs)?;
                 let out = &mut out[..rows];
-                let one = (a, present, a, present);
+                let one = (a, a_present, a, a_present);
                 // As IEEE 754 has it, which DuckDB follows: an infinity or NaN, by zero too.
                 match *op {
                     FloatOp::Arith(op, second) => {
                         let second = read_column(batch, second)?;
                         let (b, b_present) = floats(second, rows, b).ok_or_else(needs)?;
-                        let both = (a, present, b, b_present);
+                        let both = (a, a_present, b, b_present);
                         match op {
-                            ArithOp::Add => float_rows(both, out, nulls, |x, y| x + y),
-                            ArithOp::Sub => float_rows(both, out, nulls, |x, y| x - y),
-                            ArithOp::Mul => float_rows(both, out, nulls, |x, y| x * y),
-                            ArithOp::Div => float_rows(both, out, nulls, |x, y| x / y),
-                            ArithOp::Rem => float_rows(both, out, nulls, |x, y| x % y),
-                            ArithOp::Pow => float_rows(both, out, nulls, f64::powf),
+                            ArithOp::Add => float_rows(both, out, present, |x, y| x + y),
+                            ArithOp::Sub => float_rows(both, out, present, |x, y| x - y),
+                            ArithOp::Mul => float_rows(both, out, present, |x, y| x * y),
+                            ArithOp::Div => float_rows(both, out, present, |x, y| x / y),
+                            ArithOp::Rem => float_rows(both, out, present, |x, y| x % y),
+                            ArithOp::Pow => float_rows(both, out, present, f64::powf),
                         }
                     }
-                    FloatOp::Cast => float_rows(one, out, nulls, |x, _| x),
+                    FloatOp::Cast => float_rows(one, out, present, |x, _| x),
                     FloatOp::Math(f) => match f {
-                        MathFn::Floor => float_rows(one, out, nulls, |x, _| x.floor()),
-                        MathFn::Sqrt => float_rows(one, out, nulls, |x, _| x.sqrt()),
-                        MathFn::Ln => float_rows(one, out, nulls, |x, _| x.ln()),
-                        MathFn::Log10 => float_rows(one, out, nulls, |x, _| x.log10()),
-                        MathFn::Exp => float_rows(one, out, nulls, |x, _| x.exp()),
+                        MathFn::Floor => float_rows(one, out, present, |x, _| x.floor()),
+                        MathFn::Sqrt => float_rows(one, out, present, |x, _| x.sqrt()),
+                        MathFn::Ln => float_rows(one, out, present, |x, _| x.ln()),
+                        MathFn::Log10 => float_rows(one, out, present, |x, _| x.log10()),
+                        MathFn::Exp => float_rows(one, out, present, |x, _| x.exp()),
                     },
                     FloatOp::Round(places) => {
-                        float_rows(one, out, nulls, |x, _| round(x, f64::from(places)))
+                        float_rows(one, out, present, |x, _| round(x, f64::from(places)))
                     }
                 }
                 None
@@ -404,19 +408,19 @@ impl Number {
         })
     }
 
-    /// The last batch's `rows` rows, as column `id` whose presence is `nulls`.
-    pub fn view<'a>(&'a self, id: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
+    /// The last batch's `rows` rows, as column `id` whose presence is `present`.
+    pub fn view<'a>(&'a self, id: u32, rows: usize, present: &'a [u8]) -> WcolColumn<'a> {
         match &self.kernel {
             Kernel::Ints(_, Buffers { rows: values, .. })
             | Kernel::FloatsToInts(_, Buffers { rows: values, .. }) => WcolColumn::I64 {
                 column: id,
                 values: IntValues::I64(&values[..rows]),
-                nulls,
+                present,
             },
             Kernel::Floats(_, Buffers { rows: values, .. }) => WcolColumn::F64 {
                 column: id,
                 values: FloatValues::F64(&values[..rows]),
-                nulls,
+                present,
             },
         }
     }
@@ -475,23 +479,23 @@ fn first<T>((a, a_present, b, b_present): Both<'_, T>, rows: usize) -> Both<'_, 
 }
 
 /// Each row's `f` of its operands into `out`, 0 where `f` has none, and its presence, both
-/// operands', into `nulls`. The first row `f` has none for that is present and `kept` is the
+/// operands', into `present`. The first row `f` has none for that is present and `kept` is the
 /// failure.
 fn checked<T: Copy>(
     both: Both<'_, T>,
     out: &mut [i64],
-    nulls: &mut [u8],
+    present: &mut [u8],
     kept: impl Fn(usize) -> bool,
     f: impl Fn(T, T) -> Option<i64>,
 ) -> Option<usize> {
     let rows = out.len();
-    let ((a, a_present, b, b_present), nulls) = (first(both, rows), &mut nulls[..rows]);
+    let ((a, a_present, b, b_present), present) = (first(both, rows), &mut present[..rows]);
     let mut failure = None;
     for row in 0..rows {
-        let present = a_present[row] & b_present[row];
-        nulls[row] = present;
+        let valued = a_present[row] & b_present[row];
+        present[row] = valued;
         out[row] = f(a[row], b[row]).unwrap_or_else(|| {
-            if present != 0 && failure.is_none() && kept(row) {
+            if valued != 0 && failure.is_none() && kept(row) {
                 failure = Some(row);
             }
             0
@@ -503,27 +507,32 @@ fn checked<T: Copy>(
 /// [`checked`] of one operand for a `TRY_CAST`: a row `f` has none for is NULL, and none fails.
 fn tried<T: Copy>(
     values: &[T],
-    present: &[u8],
+    valued: &[u8],
     out: &mut [i64],
-    nulls: &mut [u8],
+    present: &mut [u8],
     f: impl Fn(T) -> Option<i64>,
 ) -> Option<usize> {
-    let read = values.iter().zip(present);
-    for ((out, null), (&x, &present)) in out.iter_mut().zip(nulls).zip(read) {
+    let read = values.iter().zip(valued);
+    for ((out, present), (&x, &valued)) in out.iter_mut().zip(present).zip(read) {
         let value = f(x);
         *out = value.unwrap_or(0);
-        *null = present & u8::from(value.is_some());
+        *present = valued & u8::from(value.is_some());
     }
     None
 }
 
-/// Each row's `f` of its operands into `out`, and its presence, both operands', into `nulls`.
-fn float_rows(both: Both<'_, f64>, out: &mut [f64], nulls: &mut [u8], f: impl Fn(f64, f64) -> f64) {
+/// Each row's `f` of its operands into `out`, and its presence, both operands', into `present`.
+fn float_rows(
+    both: Both<'_, f64>,
+    out: &mut [f64],
+    present: &mut [u8],
+    f: impl Fn(f64, f64) -> f64,
+) {
     let rows = out.len();
-    let ((a, a_present, b, b_present), nulls) = (first(both, rows), &mut nulls[..rows]);
+    let ((a, a_present, b, b_present), present) = (first(both, rows), &mut present[..rows]);
     for row in 0..rows {
         out[row] = f(a[row], b[row]);
-        nulls[row] = a_present[row] & b_present[row];
+        present[row] = a_present[row] & b_present[row];
     }
 }
 
@@ -532,7 +541,7 @@ fn float_rows(both: Both<'_, f64>, out: &mut [f64], nulls: &mut [u8], f: impl Fn
 fn date_part(
     one: Both<'_, i64>,
     out: &mut [i64],
-    nulls: &mut [u8],
+    present: &mut [u8],
     kept: impl Fn(usize) -> bool,
     field: DateField,
     per_day: i64,
@@ -540,7 +549,7 @@ fn date_part(
     let per_second = per_day / 86_400;
     let (unit, of) = match field {
         DateField::Millisecond => {
-            return checked(one, out, nulls, kept, |x, _| {
+            return checked(one, out, present, kept, |x, _| {
                 Some(day_and_time(x, per_day).1 / 1_000_000 % 60_000)
             })
         }
@@ -549,16 +558,16 @@ fn date_part(
         DateField::Second => (1, 60),
         // One loop for the fields of a day: which of them it is costs a row little.
         _ => {
-            return checked(one, out, nulls, kept, |x, _| {
+            return checked(one, out, present, kept, |x, _| {
                 Some(day_part(field, x.div_euclid(per_day)))
             })
         }
     };
     if per_second == 0 {
-        return checked(one, out, nulls, kept, |_, _| Some(0));
+        return checked(one, out, present, kept, |_, _| Some(0));
     }
     let unit = unit * per_second;
-    checked(one, out, nulls, kept, |x, _| {
+    checked(one, out, present, kept, |x, _| {
         Some(x.rem_euclid(per_day) / unit % of)
     })
 }
@@ -587,7 +596,7 @@ fn day_part(field: DateField, day: i64) -> i64 {
 fn date_trunc(
     one: Both<'_, i64>,
     out: &mut [i64],
-    nulls: &mut [u8],
+    present: &mut [u8],
     kept: impl Fn(usize) -> bool,
     field: DateField,
     per_day: i64,
@@ -601,7 +610,7 @@ fn date_trunc(
         // Coarser ticks have none within one.
         DateField::Millisecond => (per_second / 1000).max(1),
         _ => {
-            return checked(one, out, nulls, kept, |x, _| {
+            return checked(one, out, present, kept, |x, _| {
                 first_day(field, x.div_euclid(per_day))
                     .checked_mul(per_day)?
                     .checked_mul(scale)
@@ -610,9 +619,9 @@ fn date_trunc(
     };
     // A date's time fields leave the date as it is.
     if per_second == 0 {
-        return checked(one, out, nulls, kept, |x, _| x.checked_mul(scale));
+        return checked(one, out, present, kept, |x, _| x.checked_mul(scale));
     }
-    checked(one, out, nulls, kept, |x, _| {
+    checked(one, out, present, kept, |x, _| {
         x.div_euclid(step).checked_mul(step)
     })
 }
@@ -704,23 +713,23 @@ fn ints<'a>(
     buffer: &'a mut Vec<i64>,
 ) -> Option<(&'a [i64], &'a [u8], Width)> {
     buffer.clear();
-    let (nulls, width) = match column {
+    let (present, width) = match column {
         WcolColumn::I64 {
             values: IntValues::I64(values),
-            nulls,
+            present,
             ..
-        } => return Some((&values[..rows], &nulls[..rows], INT64)),
+        } => return Some((&values[..rows], &present[..rows], INT64)),
         WcolColumn::I64 {
             values: IntValues::I32(values),
-            nulls,
+            present,
             ..
         } => {
             buffer.extend(values[..rows].iter().map(|&x| i64::from(x)));
-            (nulls, INT32)
+            (present, INT32)
         }
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } => {
@@ -733,7 +742,7 @@ fn ints<'a>(
             // A NULL row's id may be any the scanner left.
             let entry = |&id: &u32| entries.int(id as usize).unwrap_or(0);
             buffer.extend(ids[..rows].iter().map(entry));
-            (nulls, width)
+            (present, width)
         }
         WcolColumn::I64 {
             values: IntValues::Bools(_),
@@ -742,7 +751,7 @@ fn ints<'a>(
         | WcolColumn::F64 { .. }
         | WcolColumn::Utf8 { .. } => return None,
     };
-    Some((buffer, &nulls[..rows], width))
+    Some((buffer, &present[..rows], width))
 }
 
 /// `column`'s first `rows` numbers as `f64`s, and its presence: borrowed where its view holds
@@ -753,28 +762,32 @@ fn floats<'a>(
     buffer: &'a mut Vec<f64>,
 ) -> Option<(&'a [f64], &'a [u8])> {
     buffer.clear();
-    let nulls = match column {
+    let present = match column {
         WcolColumn::F64 {
             values: FloatValues::F64(values),
-            nulls,
+            present,
             ..
-        } => return Some((&values[..rows], &nulls[..rows])),
-        WcolColumn::F64 { values, nulls, .. } => {
+        } => return Some((&values[..rows], &present[..rows])),
+        WcolColumn::F64 {
+            values, present, ..
+        } => {
             buffer.extend(values.iter().take(rows));
-            nulls
+            present
         }
         WcolColumn::I64 {
             values: IntValues::Bools(_),
             ..
         }
         | WcolColumn::Utf8 { .. } => return None,
-        WcolColumn::I64 { values, nulls, .. } => {
+        WcolColumn::I64 {
+            values, present, ..
+        } => {
             buffer.extend(values.iter().take(rows).map(|x| x as f64));
-            nulls
+            present
         }
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } => {
@@ -790,10 +803,10 @@ fn floats<'a>(
                     .iter()
                     .map(|&id| entry(id as usize).unwrap_or(0.0)),
             );
-            nulls
+            present
         }
     };
-    Some((buffer, &nulls[..rows]))
+    Some((buffer, &present[..rows]))
 }
 
 #[cfg(test)]

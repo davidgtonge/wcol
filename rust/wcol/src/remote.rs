@@ -1,7 +1,7 @@
 //! A query's files in S3 and at URLs (`docs/command.md`, "Files in S3 and at URLs"), read through
-//! `wcol-remote`. For the `wcol` command and server, where who runs them names the files: a program
-//! may be given names by others, and this process has credentials and reaches servers that they may
-//! not.
+//! `wcol-remote`. For the `wcol` command and server, where who runs them names the files, and for a
+//! program that asks for S3: it may be given names by others, and this process has credentials and
+//! reaches servers that they may not.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -13,7 +13,8 @@ use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::TableFile;
 use wcol_remote::client::{Client, Store, Usage};
 use wcol_remote::concurrent;
-use wcol_remote::s3::{Config, Object, S3};
+use wcol_remote::config::Config;
+use wcol_remote::s3::{Object, S3};
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
@@ -31,7 +32,8 @@ pub struct Stores {
     /// The most requests of each in flight at once.
     at_once: usize,
     s3: Mutex<Option<Arc<S3>>>,
-    web: OnceLock<Arc<Web>>,
+    /// `None` if a file at a URL is refused.
+    web: Option<OnceLock<Arc<Web>>>,
 }
 
 /// A file to open.
@@ -53,12 +55,20 @@ impl Stores {
         Self {
             at_once,
             s3: Mutex::default(),
-            web: OnceLock::new(),
+            web: Some(OnceLock::new()),
         }
     }
 
-    /// As [`Tables::open`], of tables whose files may also be in S3 or at URLs, which are waited for
-    /// `until` then.
+    /// Those of one query at a time, whose files are here or in S3 and at no URL.
+    pub fn of_s3() -> Self {
+        Self {
+            web: None,
+            ..Self::default()
+        }
+    }
+
+    /// As [`Tables::open`], of tables whose files may also be in S3 or at URLs. Those are waited for
+    /// `until` then, now and as a query reads them.
     pub fn open(&self, tables: Vec<Table>, until: &Until) -> WcolResult<Tables> {
         Tables::open_with(tables, |files| {
             let files = files.map(|file| self.named(file));
@@ -105,9 +115,15 @@ impl Stores {
                 Ok(Named::S3(self.s3()?, object))
             }
             Some(Elsewhere::Web(name)) => {
+                let web = self.web.as_ref().ok_or_else(|| {
+                    // Without its name, as a URL's query may be a signature.
+                    let why = "a file at a URL is not read, only one on this machine or in S3: \
+                               copy it to either first";
+                    WcolError::new(ErrorClass::Refused, why)
+                })?;
                 let address = Address::parse(name)?;
                 one_parquet_file(address.path(), &['*'])?;
-                let web = self.web.get_or_init(|| Arc::new(Web::new(self.at_once)));
+                let web = web.get_or_init(|| Arc::new(Web::new(self.at_once)));
                 Ok(Named::Web(Arc::clone(web), address))
             }
         }
@@ -117,7 +133,8 @@ impl Stores {
     pub fn usage(&self) -> Option<Usage> {
         let s3 = self.s3.lock().unwrap_or_else(PoisonError::into_inner);
         let s3 = s3.as_ref().map(|s3| s3.usage());
-        let web = self.web.get().map(|web| web.usage());
+        let web = self.web.as_ref().and_then(OnceLock::get);
+        let web = web.map(|web| web.usage());
         s3.into_iter().chain(web).reduce(|a, b| a + b)
     }
 }
@@ -129,7 +146,9 @@ fn one_parquet_file(path: &str, wild: &[char]) -> WcolResult<()> {
         return refused("a pattern of files in S3 or at a URL is not expanded: name each file");
     }
     if is_csv(Path::new(path)) {
-        return refused("a CSV file is read only from this machine, not from S3 or a URL");
+        return refused(
+            "a CSV file is read only from this machine, not from S3 or a URL: copy it here first",
+        );
     }
     Ok(())
 }
@@ -144,7 +163,7 @@ fn parquet<S: Store + 'static>(
     Ok(OpenFile {
         read: TableFile::Parquet(Arc::new(footer)),
         from: Place::Elsewhere {
-            name: file.0.to_string(),
+            name: file.file.to_string(),
             file: Box::new(file),
         },
     })
@@ -158,7 +177,8 @@ pub fn open_parquet<S: Store>(
 ) -> WcolResult<(Ranges<S>, Plan)> {
     let (file, tail) = RemoteFile::open(client, file, TAIL_BYTES, until)?;
     let footer = footer(&file, &tail, until)?;
-    Ok((Ranges(file), footer))
+    let until = until.clone();
+    Ok((Ranges { file, until }, footer))
 }
 
 /// The footer of `file`, which ends in `tail`.
@@ -185,34 +205,38 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8], until: &Until) -> WcolRes
 
 /// A `wcol-remote` file as a source the host reads by ranges. The trait is the host's and the
 /// file `wcol-remote`'s, so the type that joins them is here; a read through it is the file's own.
-pub struct Ranges<S: Store>(RemoteFile<S>);
+pub struct Ranges<S: Store> {
+    file: RemoteFile<S>,
+    /// What it was opened until: a read that is not told otherwise is waited for until then too.
+    until: Until,
+}
 
 impl<S: Store> std::fmt::Debug for Ranges<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.0, f)
+        std::fmt::Debug::fmt(&self.file, f)
     }
 }
 
 impl<S: Store> RangeRead for Ranges<S> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
-        self.read_until(buf, offset, &Until::Never)
+        self.read_until(buf, offset, &self.until)
     }
 }
 
 impl<S: Store> RemoteVersion for Ranges<S> {
     fn identity(&self) -> &str {
-        self.0.identity()
+        self.file.identity()
     }
 
     fn size(&self) -> u64 {
-        self.0.size()
+        self.file.size()
     }
 
     fn is_current(&self, until: &Until) -> WcolResult<bool> {
-        self.0.is_current(until)
+        self.file.is_current(until)
     }
 
     fn read_until(&self, buf: &mut [u8], offset: u64, until: &Until) -> WcolResult<()> {
-        self.0.read_exact_at(buf, offset, until)
+        self.file.read_exact_at(buf, offset, until)
     }
 }

@@ -19,6 +19,8 @@ class WcolCredentials(Credentials):
     """
 
     path: Optional[str] = None
+    # Whether a source beside that folder may be in S3. The engine finds the credentials itself.
+    sources_in_s3: bool = False
     url: str = ""
     token: str = ""
     bucket: str = ""
@@ -39,6 +41,8 @@ class WcolCredentials(Credentials):
                 raise ValueError(f"a wcol target needs path, a folder on this machine, or for Cloudflare {', '.join(missing)}")
             if missing:
                 raise ValueError(f"a wcol target needs {', '.join(missing)}")
+            if self.sources_in_s3:
+                raise ValueError("sources_in_s3 is for a target with a path: one on Cloudflare reads its own buckets")
         else:
             if not self.path:
                 raise ValueError("a wcol target's path cannot be empty: write . for the project's folder")
@@ -61,5 +65,5 @@ class WcolCredentials(Credentials):
 
     def _connection_keys(self):
         if self.path is not None:
-            return ("path", "prefix", "schema")
+            return ("path", "sources_in_s3", "prefix", "schema")
         return ("url", "bucket", "prefix", "schema", "s3_endpoint_url", "iceberg_catalog", "job_timeout_seconds")

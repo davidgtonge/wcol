@@ -71,20 +71,20 @@ fn conjunction_keeps_rows_that_survive_the_cheaper_compare() {
     )
     .unwrap()
     .unwrap();
-    let (title_off, title_bytes, title_nulls) =
+    let (title_off, title_bytes, title_present) =
         utf8(&["Google", "Google", "Other", "Google", "Google"]);
-    let (url_off, url_bytes, url_nulls) = utf8(&[
+    let (url_off, url_bytes, url_present) = utf8(&[
         "http://example.com",
         "http://www.google.com/a",
         "http://example.com",
         "http://example.com",
         "http://example.com",
     ]);
-    let (phrase_off, phrase_bytes, phrase_nulls) = utf8(&["hi", "hi", "hi", "", "hi"]);
+    let (phrase_off, phrase_bytes, phrase_present) = utf8(&["hi", "hi", "hi", "", "hi"]);
     let batch = OwnedWcolBatch::of_columns(vec![
-        OwnedColumn::utf8(0, title_off, title_bytes, title_nulls),
-        OwnedColumn::utf8(1, url_off, url_bytes, url_nulls),
-        OwnedColumn::utf8(2, phrase_off, phrase_bytes, phrase_nulls),
+        OwnedColumn::utf8(0, title_off, title_bytes, title_present),
+        OwnedColumn::utf8(1, url_off, url_bytes, url_present),
+        OwnedColumn::utf8(2, phrase_off, phrase_bytes, phrase_present),
     ])
     .unwrap();
     let mut columns = Vec::new();
@@ -107,8 +107,9 @@ fn select_keeps_already_cleared_bits() {
     )
     .unwrap()
     .unwrap();
-    let (off, bytes, nulls) = utf8(&["Google", "Other", "Google"]);
-    let batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(0, off, bytes, nulls)]).unwrap();
+    let (off, bytes, present) = utf8(&["Google", "Other", "Google"]);
+    let batch =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::utf8(0, off, bytes, present)]).unwrap();
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
     let fused = vec![0b001u32];
@@ -176,7 +177,7 @@ fn number_filters_keep_the_same_rows_at_every_width() {
     }];
     let bools = [1u8, 0, 1, 0, 1];
     let (int32, int64) = (bools.map(i32::from), bools.map(i64::from));
-    let nulls = [1u8, 1, 0, 1, 1];
+    let present = [1u8, 1, 0, 1, 1];
     let compare = |op, value| Predicate::Compare {
         column: 0,
         op,
@@ -208,13 +209,9 @@ fn number_filters_keep_the_same_rows_at_every_width() {
             let columns = [WcolColumn::I64 {
                 column: 0,
                 values,
-                nulls: &nulls,
+                present: &present,
             }];
-            let batch = WcolBatch {
-                row_count: bools.len(),
-                dict_scope: 0,
-                columns: &columns,
-            };
+            let batch = WcolBatch::new(bools.len(), 0, &columns).unwrap();
             assert_eq!(
                 select(&mut filter, &batch, None).unwrap(),
                 kept,
@@ -296,17 +293,13 @@ fn an_or_keeps_the_rows_a_branch_holds_on() {
 #[test]
 fn an_or_takes_two_masks_within_its_floor() {
     const ROWS: usize = 4096;
-    let (values, nulls): (Vec<i64>, _) = ((0..ROWS as i64).collect(), vec![1; ROWS]);
+    let (values, present): (Vec<i64>, _) = ((0..ROWS as i64).collect(), vec![1; ROWS]);
     let columns = [WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&values),
-        nulls: &nulls,
+        present: &present,
     }];
-    let batch = WcolBatch {
-        row_count: ROWS,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(ROWS, 0, &columns).unwrap();
     for branches in [2, 3, 5] {
         let or: Vec<_> = (0..branches)
             .map(|value| vec![number(CmpOp::Eq, value)])

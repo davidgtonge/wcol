@@ -19,7 +19,8 @@ use wcol_host::file_at::temp_file;
 use wcol_lake::catalog::{self, Catalog, Rest};
 use wcol_lake::Lake;
 use wcol_plan::plan::job::IcebergName;
-use wcol_remote::s3::{Config, Credentials, S3};
+use wcol_remote::config::{Config, Credentials};
+use wcol_remote::s3::S3;
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::remote::{CacheFile, Remote, STORE_REQUESTS};
 use wcol_server::tables::Table;
@@ -88,7 +89,6 @@ fn ask(engine: &Engine, sql: &str) -> Value {
         row_cap: 0,
         answer: u64::MAX,
         ahead: CACHE / 2,
-        time: None,
     };
     let answer = (engine.locate(&hits, None, &Until::Never))
         .and_then(|hits| engine.plan(&[hits], sql.into(), limits, &Until::Never))

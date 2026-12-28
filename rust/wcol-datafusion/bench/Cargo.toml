@@ -3,7 +3,7 @@ name = "wcol-datafusion-bench"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
-description = "ClickBench in DataFusion alone, and accelerated by WCOL"
+description = "ClickBench and TPC-H in DataFusion alone, and accelerated by WCOL"
 license = "MIT"
 publish = false
 

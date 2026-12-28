@@ -11,18 +11,24 @@ use arrow_array::{
     StringArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
-use arrow_schema::Schema;
+use arrow_schema::{DataType, Field, Schema};
+use datafusion::datasource::listing::{
+    ListingTable, ListingTableConfig, ListingTableConfigExt, ListingTableUrl,
+};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::basic::Compression;
+use datafusion::parquet::data_type::{ByteArray, ByteArrayType};
 use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::parquet::file::writer::SerializedFileWriter;
+use datafusion::parquet::schema::parser::parse_message_type;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_common::ScalarValue;
 use futures::StreamExt;
 
-use super::{beside, least_rows};
+use super::{beside, least_rows, Kind};
 
 /// `context` with a WCOL that is given all that it is faster at, of tables of any size.
 fn accelerated(context: SessionContext) -> SessionContext {
@@ -299,24 +305,24 @@ async fn what_is_left_says_why() {
             "faster at Whole { works_out: Counts, filtered: false }",
         ),
         (
-            "SELECT i16, COUNT(*) FROM t GROUP BY i16 LIMIT 100000",
-            "at FirstBySmallKey(Counts)",
+            "SELECT i16, SUM(i32) FROM t GROUP BY i16 LIMIT 100000",
+            "at FirstBySmallKey(Sums)",
         ),
         (
             "SELECT text, SUM(i32) FROM t GROUP BY text LIMIT 100000",
             "at FirstGroups(Sums)",
         ),
         (
-            "SELECT text, COUNT(DISTINCT i32), COUNT(*) FROM t GROUP BY text LIMIT 100000",
-            "at FirstGroups(Distinct)",
+            "SELECT text, COUNT(DISTINCT i32), COUNT(*) FROM t GROUP BY text",
+            "at Groups(Distinct)",
         ),
         (
             "SELECT text, COUNT(*) FROM t GROUP BY text",
             "at Groups(Counts)",
         ),
         (
-            "SELECT text, COUNT(DISTINCT i32) AS c FROM t GROUP BY text ORDER BY c LIMIT 3",
-            "(Distinct)",
+            "SELECT SUM(i32) FROM t WHERE i32 > 3",
+            "works_out: Sums, filtered: true",
         ),
         (
             "SELECT SUM(LENGTH(text)) FROM t WHERE i32 > 3",
@@ -415,14 +421,14 @@ async fn files_of_other_columns_are_left() {
         (
             "turned",
             all.project(&turned).unwrap(),
-            Some("WCOL refuses it"),
+            Some("(BadInput): file 2 of a table"),
         ),
         (
             "without",
             all.project(&without).unwrap(),
-            Some("WCOL refuses it"),
+            Some("(BadInput): file 2 of a table"),
         ),
-        ("narrower", narrower, Some("WCOL refuses it")),
+        ("narrower", narrower, Some("(BadInput): file 2 of a table")),
     ] {
         let folder = Folder::new(test);
         folder.file("1.parquet", &all);
@@ -444,6 +450,110 @@ async fn files_of_other_columns_are_left() {
     }
 }
 
+/// A table may be declared of other types than its files'. A narrower integer has no place for
+/// some values, which DataFusion fails on, and WCOL would count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_declared_narrower_than_its_files_is_left() {
+    let folder = Folder::new("declared");
+    let numbers: ArrayRef = Arc::new(Int32Array::from(vec![1, 70_000, 70_000]));
+    let small: ArrayRef = Arc::new(Int8Array::from(vec![1, 2, 2]));
+    let rows = RecordBatch::try_from_iter([("a", numbers), ("small", small)]).unwrap();
+    let path = folder.file("t.parquet", &rows);
+    for (a, small, a_is_left) in [
+        (DataType::Int32, DataType::Int8, false),
+        (DataType::Int16, DataType::Int16, true),
+        (DataType::Int8, DataType::Int32, true),
+    ] {
+        let declared = Schema::new(vec![
+            Field::new("a", a, false),
+            Field::new("small", small, false),
+        ]);
+        let contexts = [false, true].map(|ours| {
+            let context = SessionContext::new();
+            match ours {
+                true => accelerated(context),
+                false => context,
+            }
+        });
+        for context in &contexts {
+            let options = ParquetReadOptions::default().schema(&declared);
+            let path = path.to_str().unwrap();
+            context.register_parquet("t", path, options).await.unwrap();
+        }
+        let [alone, beside] = &contexts;
+        for (column, is_left) in [("a", a_is_left), ("small", false)] {
+            let sql = format!("SELECT COUNT(DISTINCT {column}) FROM t");
+            assert_left(beside, &sql, is_left.then_some("column")).await;
+            let (ours, theirs) = (answer(beside, &sql).await, answer(alone, &sql).await);
+            assert_eq!(ours.is_err(), theirs.is_err(), "{declared:?} {sql}");
+            assert_eq!(ours.ok(), theirs.ok(), "{declared:?} {sql}");
+        }
+    }
+}
+
+/// Text that is not UTF-8, which Parquet does not allow, fails in DataFusion. WCOL counts and
+/// matches it by its bytes: `docs/datafusion.md` says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_that_is_not_utf8_is_counted() {
+    let folder = Folder::new("not-utf8");
+    let path = folder.0.join("t.parquet");
+    let schema = parse_message_type("message t { REQUIRED BYTE_ARRAY s (UTF8); }").unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    let mut writer = SerializedFileWriter::new(file, Arc::new(schema), Default::default()).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    let texts = [&b"a"[..], b"a\xFF", b"a\xFF"].map(ByteArray::from);
+    let written = column.typed::<ByteArrayType>();
+    written.write_batch(&texts, None, None).unwrap();
+    column.close().unwrap();
+    group.close().unwrap();
+    writer.close().unwrap();
+    let [alone, beside] = both(&path).await;
+    for sql in [
+        "SELECT COUNT(DISTINCT s) FROM t",
+        "SELECT COUNT(*) FROM t WHERE s LIKE 'a_'",
+    ] {
+        assert_eq!(left(&beside, sql).await, None, "{sql}");
+        assert_eq!(answer(&beside, sql).await.unwrap()[1..], ["2"], "{sql}");
+        let failed = answer(&alone, sql).await.unwrap_err();
+        assert!(failed.contains("non UTF-8"), "{sql}: {failed}");
+    }
+    // Handed over it would be text, so there it fails.
+    let handed = "SELECT s, COUNT(*) FROM t GROUP BY s LIMIT 9";
+    assert_eq!(left(&beside, handed).await, None);
+    let failed = answer(&beside, handed).await.unwrap_err();
+    assert!(failed.contains("not UTF-8"), "{failed}");
+}
+
+/// A file of no rows, and one with NaN and both zeros, which only pass through WCOL.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_rows_and_odd_floats_are_the_same() {
+    let folder = Folder::new("odd");
+    let floats = [f64::NAN, -f64::NAN, -0.0, 0.0, f64::INFINITY];
+    let of = |count: usize| {
+        let n: ArrayRef = Arc::new(Int64Array::from_iter_values(0..count as i64));
+        let x: ArrayRef = Arc::new(Float64Array::from(floats[..count].to_vec()));
+        RecordBatch::try_from_iter([("n", n), ("x", x)]).unwrap()
+    };
+    for count in [0, floats.len()] {
+        let name = format!("{count}.parquet");
+        let [alone, beside] = both(&folder.file(&name, &of(count))).await;
+        for sql in [
+            "SELECT n, x FROM t WHERE n >= 0 ORDER BY n LIMIT 9",
+            "SELECT n, COUNT(*) FROM t GROUP BY n ORDER BY n LIMIT 9",
+            "SELECT COUNT(DISTINCT n) FROM t",
+            "SELECT COUNT(*), MIN(n) FROM t WHERE n >= 0",
+        ] {
+            assert_eq!(left(&beside, sql).await, None, "{count} {sql}");
+            assert_eq!(
+                answer(&beside, sql).await,
+                answer(&alone, sql).await,
+                "{count} {sql}"
+            );
+        }
+    }
+}
+
 /// Each file of a table is open as WCOL reads it, and the program may have only so many.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_of_very_many_files_is_left() {
@@ -459,6 +569,40 @@ async fn a_table_of_very_many_files_is_left() {
     folder.file("another.parquet", &few);
     let [_, beside] = both(&folder.0).await;
     assert_left(&beside, sql, Some("more than 100 files")).await;
+}
+
+/// A file that two of a table's paths name is read once and counted once, also when its rows are
+/// known from an earlier query, and one with nothing in it is no file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_named_twice_is_one_file() {
+    let folder = Folder::new("twice");
+    let twice = folder.file("twice.parquet", &rows(9));
+    folder.file("once.parquet", &rows(5));
+    std::fs::File::create(folder.0.join("nothing.parquet")).unwrap();
+    let context = |least_rows: fn(Kind) -> Option<usize>| {
+        let paths = [&folder.0, &twice].map(|path| ListingTableUrl::parse(path.to_str().unwrap()));
+        let paths = paths.map(Result::unwrap).to_vec();
+        async move {
+            let context = SessionContext::new();
+            let config = ListingTableConfig::new_with_multi_paths(paths);
+            let config = config.infer(&context.state()).await.unwrap();
+            let kept = context
+                .runtime_env()
+                .cache_manager
+                .get_file_statistic_cache();
+            let table = ListingTable::try_new(config).unwrap().with_cache(kept);
+            context.register_table("t", Arc::new(table)).unwrap();
+            beside(context, least_rows)
+        }
+    };
+    let sql = "SELECT text, COUNT(*) FROM t GROUP BY text LIMIT 100000";
+    let (alone, asked) = (context(|_| None).await, context(|_| Some(14)).await);
+    let small = context(|_| Some(15)).await;
+    for _ in 0..2 {
+        assert_left(&asked, sql, None).await;
+        assert_eq!(sorted(&asked, sql).await, sorted(&alone, sql).await);
+        assert_left(&small, sql, Some("a table of 14 rows")).await;
+    }
 }
 
 /// A table's names are its files' to the letter, though upper and lower case are the same to WCOL.

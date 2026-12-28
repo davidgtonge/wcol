@@ -3,13 +3,13 @@
 //! each of those about one that is new.
 
 use super::plan::date_field;
-use super::quantiles::{BETWEEN, HIGH};
 use wcol_exec::program::compute::DateField;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Function {
     Abs,
-    /// [`BETWEEN`]
+    /// What a QUANTILE_CONT ends as, of a group's two values around its place and how far
+    /// between them it is, which the finaliser computes. No query can write its name.
     Between,
     /// `STRLEN`.
     ByteLength,
@@ -35,7 +35,8 @@ pub enum Function {
     Glob,
     Greatest,
     Grouping,
-    /// [`HIGH`]
+    /// The multiple of 2^32 an integer SUM is past what 32 bits hold, over 2^32, and 0 of a
+    /// float's, which the finaliser computes. No query can write its name either.
     High,
     ILike,
     Lag,
@@ -91,7 +92,6 @@ impl Function {
         let name = name.to_ascii_lowercase();
         Some(match name.as_str() {
             "abs" => Self::Abs,
-            BETWEEN => Self::Between,
             "strlen" => Self::ByteLength,
             "ceil" | "ceiling" => Self::Ceil,
             "coalesce" => Self::Coalesce,
@@ -111,7 +111,6 @@ impl Function {
             "~~~" => Self::Glob,
             "greatest" => Self::Greatest,
             "grouping" | "grouping_id" => Self::Grouping,
-            HIGH => Self::High,
             "~~*" => Self::ILike,
             "lag" => Self::Lag,
             "last_value" => Self::LastValue,

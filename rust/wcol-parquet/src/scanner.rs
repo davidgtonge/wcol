@@ -1,6 +1,8 @@
 //! The state machine: [`Scanner::step`] takes what the host reports and says what to do next,
 //! driving the read schedule, the columns' page loads and the batch rule over buffers it owns.
 
+mod queue;
+
 use std::ops::Range;
 
 use crate::alloc::{filled, room, zeroed};
@@ -13,13 +15,14 @@ use crate::column::{
     ChunkReader, ColumnError, Dictionaries, Fill, Filling, Load, Loading, Output, Place, Problem,
 };
 use crate::footer::Footer;
+use crate::fusion::{ColumnPlan, ColumnPreds, ColumnRole, Fusion};
 use crate::schedule::{Chunk, Op, Read};
-use crate::state::{ColumnPlan, ColumnPreds, ColumnRole, Fusion};
 use crate::window::Window;
 use crate::{
-    clock, selection, state, Action, Batch, Config, Counters, Error, Event, NeedRoom, Setting,
+    clock, fusion, selection, Action, Batch, Config, Counters, Error, Event, NeedRoom, Setting,
     SourceNs,
 };
+use queue::Queue;
 use wcol_data::catalog::PhysicalType;
 use wcol_predicate::Predicate;
 
@@ -101,11 +104,9 @@ pub struct Scanner {
     footer: Footer,
     config: Config,
     supply: Supply,
-    /// Row groups given, in order; the first is being decoded.
-    row_groups: Vec<usize>,
-    /// Their planned columns' chunks, row group by row group, each in planned order. A row
-    /// group of no rows has empty chunks: none of its bytes are read.
-    chunks: Vec<Chunk>,
+    /// The row groups given, the first being decoded. One of no rows has empty chunks: none of
+    /// its bytes are read.
+    given: Queue,
     current: Decoding,
     /// The order the batch rule fills columns in ([`fill_rank`]).
     order: Vec<usize>,
@@ -118,11 +119,11 @@ pub struct Scanner {
     header: Vec<u8>,
     window: Window,
     /// Each planned column's plan, as its filters compiled.
-    plans: Vec<state::ColumnPlan>,
+    plans: Vec<fusion::ColumnPlan>,
     /// The fused predicates, and the last [`Scanner::bound`].
     specs: Vec<Predicate>,
     bound: Option<Bound>,
-    rows: state::Listed,
+    rows: fusion::Listed,
     selection: selection::Selection,
     counters: Counters,
     source_ns: clock::SourceNs,
@@ -158,8 +159,7 @@ impl Scanner {
         }
         let mut scanner = Self {
             supply: Supply::Open,
-            row_groups: room(config.queued_row_groups)?,
-            chunks: room(n.saturating_mul(config.queued_row_groups))?,
+            given: Queue::new(n, config.queued_row_groups)?,
             current: Decoding::new(n)?,
             order: room(n)?,
             outputs,
@@ -234,23 +234,15 @@ impl Scanner {
     /// Whether any column is filtered, or only some rows are kept, so that batches carry a
     /// selection.
     fn filters(&self) -> bool {
-        !matches!(self.rows, state::Listed::All)
+        !matches!(self.rows, fusion::Listed::All)
             || self.plans.iter().any(|plan| !plan.preds.is_none())
     }
 
     /// Give the scan's pages and its row group's dictionaries the room `budgets` gives them, each
     /// at least what it has, as it asks for in [`Action::NeedRoom`].
     pub fn grow(&mut self, budgets: Budgets) -> Result<(), Error> {
-        let config = &mut self.config;
-        if budgets.page_bytes > config.page_bytes {
-            self.arena.grow(budgets.page_bytes)?;
-            config.page_bytes = budgets.page_bytes;
-        }
-        if budgets.dictionary_bytes > config.dictionary_bytes {
-            self.dictionaries.grow(budgets.dictionary_bytes)?;
-            config.dictionary_bytes = budgets.dictionary_bytes;
-        }
-        Ok(())
+        self.arena.grow(budgets.page_bytes)?;
+        self.dictionaries.grow(budgets.dictionary_bytes)
     }
 
     /// Give planned column `column` room for dictionary ids, which its footer did not say that it
@@ -348,7 +340,7 @@ impl Scanner {
 
     fn batch(&self, rows: usize) -> Batch<'_> {
         Batch {
-            row_group: self.row_groups[0],
+            row_group: self.given.row_groups()[0],
             rows,
             outputs: &self.outputs,
             columns: &self.current.columns,
@@ -371,8 +363,8 @@ impl Scanner {
                 return Ok(step);
             }
             // Before decoding, so that reads go on while it decodes.
-            let room = self.config.queued_row_groups - self.row_groups.len();
-            let read_all = self.chunks.iter().all(|c| c.cursor == c.end);
+            let room = self.config.queued_row_groups - self.given.row_groups().len();
+            let read_all = self.given.chunks().iter().all(|c| c.cursor == c.end);
             if self.supply == Supply::Open && room > 0 && read_all {
                 self.supply = Supply::Asked;
                 return Ok(Step::NeedRowGroups { room });
@@ -386,7 +378,7 @@ impl Scanner {
                 Decode::Waiting => {}
             }
             // Reads of rows passed over may still be in flight: the scan ends with none.
-            let idle = self.row_groups.is_empty() && !self.window.reading();
+            let idle = self.given.row_groups().is_empty() && !self.window.reading();
             let ended = self.supply == Supply::Ended && idle;
             return Ok(if ended { Step::Done } else { Step::Wait });
         }
@@ -404,22 +396,22 @@ impl Scanner {
 
     /// Queue the row groups given, and begin the first if none is being decoded.
     fn admit(&mut self, given: &[usize]) -> Result<(), Error> {
-        let room = self.config.queued_row_groups - self.row_groups.len();
+        let room = self.config.queued_row_groups - self.given.row_groups().len();
         let known = given.iter().all(|&g| g < self.footer.row_groups.len());
         let counted = (1..=room).contains(&given.len());
         if self.supply == Supply::Ended || !counted || !known {
             return Err(Error::RowGroups);
         }
         self.supply = Supply::Open;
-        let idle = self.row_groups.is_empty();
+        let idle = self.given.row_groups().is_empty();
         for &g in given {
-            self.row_groups.push(g);
             let rows = self.footer.row_groups[g];
-            for &column in &self.config.columns {
+            let chunks = self.config.columns.iter().map(|&column| {
                 let chunk = self.footer.chunk(g, column);
                 let end = chunk.start + if rows == 0 { 0 } else { chunk.len };
-                self.chunks.push(Chunk::new(chunk.start, end));
-            }
+                Chunk::new(chunk.start, end)
+            });
+            self.given.push(g, chunks);
         }
         if idle {
             self.begin()?;
@@ -430,13 +422,11 @@ impl Scanner {
     /// Begin decoding the first row group given, passing over those of no rows, and split the
     /// string buffer for it. The outputs are empty, since batches end with row groups.
     fn begin(&mut self) -> Result<(), Error> {
-        let n = self.config.columns.len();
         self.current.clear();
-        while let Some(&g) = self.row_groups.first() {
+        while let Some(&g) = self.given.row_groups().first() {
             let rows = self.footer.row_groups[g];
             if rows == 0 {
-                self.row_groups.remove(0);
-                self.chunks.drain(..n);
+                self.given.pop();
                 continue;
             }
             self.compile_bound()?;
@@ -475,11 +465,11 @@ impl Scanner {
         let left = rows - current.done;
         let rows = left.min(self.config.batch_rows as u64) as usize;
         self.selection.reset(rows);
-        let group = self.row_groups[0];
+        let group = self.given.row_groups()[0];
         match &self.rows {
-            state::Listed::All => {}
-            state::Listed::Only(kept) => self.selection.keep_only(&kept[group], current.done),
-            state::Listed::AllBut(dropped) => {
+            fusion::Listed::All => {}
+            fusion::Listed::Only(kept) => self.selection.keep_only(&kept[group], current.done),
+            fusion::Listed::AllBut(dropped) => {
                 self.selection.drop_all(&dropped[group], current.done)
             }
         }
@@ -493,7 +483,7 @@ impl Scanner {
             output.keep_from(rows, &mut self.strings[region.clone()]);
         }
         self.current.done += rows as u64;
-        let total = self.footer.row_groups[self.row_groups[0]];
+        let total = self.footer.row_groups[self.given.row_groups()[0]];
         if self.current.done < total {
             self.fill(total);
             return Ok(());
@@ -509,21 +499,16 @@ impl Scanner {
         self.dictionaries.clear();
         // A column that passed over the row group's last rows may still hold its page.
         (0..self.config.columns.len()).for_each(|slot| self.arena.free(slot));
-        self.row_groups.remove(0);
-        self.chunks.drain(..self.config.columns.len());
+        self.given.pop();
         self.begin()
     }
 
     /// The next read to issue.
     fn read(&mut self) -> Option<Step> {
         let current = &self.current;
-        let taken = taken(
-            &current.columns,
-            &self.footer,
-            &self.row_groups,
-            &self.config,
-        );
-        let read = self.window.read(&mut self.chunks, &current.queue, taken)?;
+        let (row_groups, chunks) = self.given.parts();
+        let taken = taken(&current.columns, &self.footer, row_groups, &self.config);
+        let read = self.window.read(chunks, &current.queue, taken)?;
         self.counters.read_peak = self.counters.read_peak.max(self.window.held());
         Some(Step::Read(read))
     }
@@ -539,7 +524,7 @@ impl Scanner {
                 Some(filled) => filled,
                 // A column at its chunk's end that waits for a page has rows its pages do not
                 // hold: given nothing, it says so. No read would ever reach it.
-                None if at == self.chunks[k].end => (&[][..], at),
+                None if at == self.given.chunks()[k].end => (&[][..], at),
                 None => break,
             };
             let mut cx = Loading {
@@ -555,7 +540,7 @@ impl Scanner {
             took = true;
             let load = current.columns[k].load(input, input_at, &mut cx)?;
             // A page passed over is taken unread, and its bytes need no read.
-            let chunk = &mut self.chunks[k];
+            let chunk = &mut self.given.parts().1[k];
             chunk.cursor = chunk.cursor.max(current.columns[k].at());
             match load {
                 Load::Ready => {
@@ -643,7 +628,7 @@ fn compile(
         .collect();
     let refused = Error::Config(Setting::Fusion);
     // A predicate left unevaluated would pass every row, or none.
-    let evaluates = |spec: &Predicate| state::evaluates(spec, &physical);
+    let evaluates = |spec: &Predicate| fusion::evaluates(spec, &physical);
     let compiled = (specs.iter().all(evaluates))
         .then(|| wcol_predicate::compile(specs, &physical))
         .flatten()

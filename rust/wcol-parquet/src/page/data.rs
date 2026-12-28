@@ -2,9 +2,10 @@
 
 use super::{Data, Levels};
 use crate::bytes::take;
-use crate::decode;
 use crate::delta::{DeltaBytes, DeltaInts, DeltaLengthBytes};
-use crate::encoding::{plain, plain_bools, plain_bytes, Encoding, Ids, Physical, RleBools};
+use crate::encoding::{
+    plain, plain_bools, plain_byte_arrays, plain_bytes, Encoding, Ids, Physical, RleBools,
+};
 use crate::levels::Hybrid;
 use crate::Malformed;
 use wcol_predicate::mask::filter_word;
@@ -327,13 +328,13 @@ impl DataPage {
         let (at, end) = plain_values(&mut self.values);
         if matches!(self.definitions, Definitions::Required) {
             let mut row = 0usize;
-            decode::plain::byte_arrays(page, at, end, rows, |slice| {
+            plain_byte_arrays(page, at, end, rows, |slice| {
                 emit(row, Some(slice));
                 row += 1;
             })?;
         } else {
             let mut row = 0usize;
-            decode::plain::byte_arrays(page, at, end, n_present, |slice| {
+            plain_byte_arrays(page, at, end, n_present, |slice| {
                 while row < rows && present[row] == 0 {
                     emit(row, None);
                     row += 1;
@@ -493,7 +494,7 @@ fn skip_values(
             Physical::Int32 | Physical::Float => fixed(at, *end, 4),
             Physical::Int64 | Physical::Double => fixed(at, *end, 8),
             Physical::FixedLenByteArray(width) => fixed(at, *end, width),
-            Physical::ByteArray => decode::plain::byte_arrays(page, at, *end, n, |_| {}).map(drop),
+            Physical::ByteArray => plain_byte_arrays(page, at, *end, n, |_| {}).map(drop),
             Physical::Boolean => unreachable!("PLAIN booleans are bits"),
         },
         Values::PlainBools { bit, end } => {

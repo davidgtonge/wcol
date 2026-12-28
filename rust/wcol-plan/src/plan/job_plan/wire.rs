@@ -14,7 +14,7 @@ use wcol_exec::program::result_columns::{encode_result_columns, ResultColumn};
 use wcol_parquet::Plan;
 
 /// Execution graph wire plus its result-column trailer.
-pub fn encode_graph_with_columns(
+fn encode_graph_with_columns(
     exec: &ExecutionPlan,
     columns: &[ResultColumn],
 ) -> WcolResult<Vec<u8>> {
@@ -51,7 +51,7 @@ fn push_group_bytes(out: &mut Vec<u8>, groups: GroupBytes) {
 /// Kinds `0`, `1`, `4` and `5` end with the group state's bytes ([`GroupBytes`]), a `u8`, `0` an
 /// estimate or `1` an upper bound, then the `u64`: the host uses them to pick where reducers
 /// run, and to refuse a query that would not fit.
-pub fn encode_job_plan(plan: &JobPlan) -> WcolResult<Vec<u8>> {
+pub(super) fn encode_job_plan(plan: &JobPlan) -> WcolResult<Vec<u8>> {
     let mut out = Vec::new();
     match plan {
         JobPlan::Json(stage, graph) => {
@@ -153,7 +153,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
 
 /// Host input: `u32` step count, then each step's root row frames as bytes, in the order the
 /// steps ran ([`plan_next`]); then [`parse_plan_request`] input. Output: [`encode_job_plan`].
-pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
+pub(crate) fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let mut cur = input;
     let steps = take_byte_list(&mut cur)?;
     encode_job_plan(&plan_next(&parse_plan_request(cur)?, &steps)?)
@@ -161,7 +161,7 @@ pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
 
 /// Host input: `u32` footer count, then per footer `u64` file_size + bytes thrift footer.
 /// Page copy reads only the footers, and each file's size places its footer.
-pub fn concat_program_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
+pub(crate) fn concat_program_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let mut cur = input;
     let count = take_u32(&mut cur)? as usize;
     let mut footers = Vec::with_capacity(count.min(FOOTERS_AHEAD));

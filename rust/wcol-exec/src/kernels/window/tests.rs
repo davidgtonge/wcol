@@ -166,6 +166,35 @@ fn rows_go_on_in_the_order_they_came() {
     assert_eq!(cells(&out, 0), cells(&rows[0], 0));
 }
 
+/// Windows beside each other, with the same keys as the last or not: each as it is alone.
+#[test]
+fn windows_that_share_keys_have_the_values_each_has_alone() {
+    let rows = [batch(&[P, O])];
+    let by = [key(1, false)];
+    let running = Frame::Rows {
+        start: None,
+        end: Some(0),
+    };
+    let windows = [
+        window(ranked(Rank::RowNumber), &[0], &by),
+        window(aggregate(Sum(1), running), &[0], &by),
+        window(ranked(Rank::RowNumber), &[0], &[key(1, true)]),
+        window(ranked(Rank::Rank), &[], &by),
+        window(ranked(Rank::DenseRank), &[0], &by),
+    ];
+    let beside: Vec<Window> = (10..)
+        .zip(&windows)
+        .map(|(column, window)| Window {
+            column,
+            ..window.clone()
+        })
+        .collect();
+    let out = window_rows(&rows, &beside).unwrap();
+    for (window, beside) in windows.into_iter().zip(&beside) {
+        assert_eq!(cells(&out, beside.column), run(&rows, window).1);
+    }
+}
+
 /// A limit keeps the rows a rank numbers up to it: ROW_NUMBER as many as it says, of rows tied
 /// on the order those that came first; RANK every row tied with the last; DENSE_RANK every row
 /// of as many values. NULLs are tied, and last, in a partition of their own too. Cut as the

@@ -650,6 +650,38 @@ fn nests_a_join_of_a_join() {
     );
 }
 
+/// An IN of a query that reads no table around it goes with the JOIN whose tables it tests, NOT IN
+/// and one in it too; one of the other side's column stays.
+#[test]
+fn nests_an_in_with_the_join_it_tests() {
+    let nested_with = |within: &str, after: &str| {
+        let sql = format!(
+            "SELECT a.x FROM t a JOIN u b ON a.k = b.k JOIN v c ON c.k = b.k WHERE {within}{after}"
+        );
+        let query = unnested(&sql).expect("rewrites");
+        let Source::Join(join) = &query.from.source else {
+            panic!("{sql}: no JOIN");
+        };
+        let Source::Nested { query: inner, .. } = &join.left.source else {
+            panic!("{sql}: no nested JOIN");
+        };
+        (inner.where_.is_some(), query.where_.is_some())
+    };
+    for within in [
+        "a.x IN (SELECT y FROM w)",
+        "b.x NOT IN (SELECT y FROM w GROUP BY y HAVING COUNT(*) > 1)",
+        "a.x IN (SELECT d.y FROM w d WHERE d.z IN (SELECT e.z FROM w e))",
+    ] {
+        assert_eq!(nested_with(within, ""), (true, false), "{within}");
+        assert_eq!(
+            nested_with(within, " AND c.x = 1"),
+            (true, true),
+            "{within}"
+        );
+    }
+    assert_eq!(nested_with("c.x IN (SELECT y FROM w)", ""), (false, true));
+}
+
 /// Where both sides of a JOIN are JOINs, each is nested, the WHERE's conjuncts of its tables with it.
 #[test]
 fn nests_both_sides_of_a_join_of_two_joins() {

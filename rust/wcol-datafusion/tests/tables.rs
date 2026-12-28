@@ -378,3 +378,26 @@ async fn a_filter_of_any_size_is_answered() {
         );
     }
 }
+
+/// WCOL reads a pattern as RE2 does beside DataFusion too, whose `regex` has the Unicode tables
+/// that WCOL is built without: one build has one of each crate, with the features of both.
+#[tokio::test]
+async fn a_pattern_means_what_it_does_without_datafusion() {
+    let context = SessionContext::new();
+    let texts: ArrayRef = Arc::new(StringArray::from(vec!["éab"]));
+    let given = context.read_batch(RecordBatch::try_from_iter([("s", texts)]).unwrap());
+    let given = arrow_table(given.unwrap().execute_stream().await.unwrap());
+    let tables = Tables::open(Vec::new()).unwrap();
+    let tables = Arc::new(tables.with_arrow("mine", given.await.unwrap()).unwrap());
+    let replaced = |pattern: &str| {
+        let sql = format!("SELECT REGEXP_REPLACE(s, '{pattern}', 'X') AS r FROM mine");
+        wcol_table(&tables, &sql)
+    };
+    context
+        .register_table("t", Arc::new(replaced(r"\bab").unwrap()))
+        .unwrap();
+    assert_eq!(answer(&context, "SELECT r FROM t").await, ["éX"]);
+    for refused in [r"\pL", r"\Ba", r"\<ab"] {
+        assert!(replaced(refused).is_err(), "{refused}");
+    }
+}

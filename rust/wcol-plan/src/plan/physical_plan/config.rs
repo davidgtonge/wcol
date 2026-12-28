@@ -265,6 +265,14 @@ impl PhysicalPlannerConfig {
         });
     }
 
+    /// Run no stage of the graph but its scans in more than `tasks` tasks, unless the job fixes how
+    /// many it has.
+    pub(crate) fn at_most(&mut self, tasks: u32) {
+        let hash = &mut self.hash_aggregate;
+        hash.max_reducers = hash.max_reducers.min(tasks);
+        hash.max_shards = hash.max_shards.min(tasks);
+    }
+
     /// Size the plan to write its share of one table's files, `plans` writing it in turn: a graph
     /// that reads the table takes a scan for each file, and a JOIN may read it
     /// ([`MAX_SIDE_SCANS`]).
@@ -421,7 +429,7 @@ pub(crate) fn auto_reducer_count(
 /// How many tasks a hash join runs: enough that each holds at most
 /// [`HashAggregateConfig::table_bytes`] of the build side's `build_bytes`, and joins at most
 /// [`ROWS_PER_REDUCER`] of the probe side's `probe_rows`, as a power of two the host fans out
-/// to, at most `max_reducers`: a task's build rows past its memory fail it.
+/// to, at most `max_reducers`: a task spills what it has no memory for.
 pub(crate) fn join_task_count(
     build_bytes: u64,
     probe_rows: u64,

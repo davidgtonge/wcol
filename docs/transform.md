@@ -162,8 +162,8 @@ do sleep 1; done
 ```
 
 ```json
-{"objectKey":"_jobs/sorted/0200000000000000/1/part.parquet","bytes":25519829}
-{"objectKey":"_jobs/sorted/0300000000000000/1/part.parquet","bytes":22719273}
+{"objectKey":"_jobs/sorted/0200000000000000/1/part.parquet","bytes":25520535}
+{"objectKey":"_jobs/sorted/0300000000000000/1/part.parquet","bytes":22718567}
 ```
 
 ### Join small files

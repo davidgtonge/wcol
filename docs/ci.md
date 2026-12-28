@@ -12,6 +12,7 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `low-memory` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a query or export killed at a memory limit, a wrong answer, a refusal |
 | `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older C library |
 | `wheel` | `pypi.yml` | PRs that change the Python package or the dbt adapter, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older C library |
+| `adbc` | `adbc.yml` | PRs that change its crate or [its document](adbc.md) | x86-64 | a line of the document, or a client in Python or Rust, that fails with the library loaded |
 | `datafusion` | `datafusion.yml` | PRs that change its crate or what that is built on, a push to main that does | x86-64 | lint, a Rust test |
 | `ClickBench beside DataFusion` | `datafusion-bench.yml` | by hand, PRs labelled `datafusion-bench` | x86-64, arm64 | a query that fails, or answers of different numbers of rows; never speed |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |

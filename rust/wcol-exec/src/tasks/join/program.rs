@@ -14,7 +14,7 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType, MAX_G
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
-const JOIN_WIRE_VERSION: u8 = 6;
+const JOIN_WIRE_VERSION: u8 = 7;
 
 /// Which rows a join keeps, of the pairs of a build row and a probe row whose keys are equal
 /// and that its residual keeps: those pairs (`Inner`); those, and each probe row of none with
@@ -101,7 +101,7 @@ impl JoinProgram {
         }
         let kind = |column: u32| {
             let column = self.catalog.get(column as usize)?;
-            match (column.kind, column.logical) {
+            match (column.kind(), column.logical) {
                 (ColumnKind::Text, _) => Some((ColumnKind::Text, Logical::None)),
                 (ColumnKind::Number, _) if !joins_on(column.physical) => None,
                 // Plain integers of any width are one type: each is its stored value.
@@ -139,7 +139,7 @@ fn kind_tag(kind: JoinKind) -> u8 {
 }
 
 pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
-    let mut body = vec![JOIN_WIRE_VERSION];
+    let mut body = Vec::new();
     body.push(kind_tag(program.kind));
     push_u32(&mut body, program.build_ports);
     push_u32(&mut body, program.probe_ports);
@@ -169,7 +169,7 @@ pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
         encode_predicate(predicate, &mut body);
     }
     encode_output(&program.output, &mut body);
-    let mut out = plan_header(OP_JOIN);
+    let mut out = plan_header(OP_JOIN, JOIN_WIRE_VERSION);
     out.extend_from_slice(&program.batch_rows.to_le_bytes());
     encode_catalog(&mut out, &program.catalog);
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -183,11 +183,11 @@ pub fn decode_join_program(cur: &mut Cursor<'_>) -> Result<JoinProgram, WireErro
 }
 
 fn read_program(cur: &mut Cursor<'_>) -> Result<JoinProgram, Malformed> {
+    cur.version(JOIN_WIRE_VERSION)?;
     let batch_rows = cur.u32()?;
     let catalog = decode_catalog(cur)?;
     let mut body = Cursor::new(cur.bytes()?);
     cur.end()?;
-    body.version(JOIN_WIRE_VERSION)?;
     let kind = body.tag(&KINDS, "kind of join")?;
     let build_ports = body.u32()?;
     let probe_ports = body.u32()?;

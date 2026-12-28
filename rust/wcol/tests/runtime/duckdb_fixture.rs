@@ -503,6 +503,11 @@ fn columns_of_types_wcol_does_not_read_are_refused_as_planned() {
             "SELECT MIN(dec30), MAX(dec30) FROM t",
             "column dec30 is DECIMAL(30, 5) in FIXED_LEN_BYTE_ARRAY",
         ),
+        // By its type, and not as the text its bytes would be.
+        (
+            "SELECT SUM(CASE WHEN i > 5 THEN dec30 END) FROM t",
+            "column dec30 is DECIMAL(30, 5) in FIXED_LEN_BYTE_ARRAY",
+        ),
         (
             "SELECT iv, COUNT(*) FROM t GROUP BY iv",
             "column iv is INTERVAL in FIXED_LEN_BYTE_ARRAY",

@@ -7,6 +7,7 @@
 //! and is refused where that cannot name its columns.
 
 use super::super::{AggFn, Expr, FrameBound, FrameUnit, Function, Window, WindowFrame};
+use super::aggregate::reads_numbers;
 use super::columns::column_id;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::output::output_name;
@@ -96,9 +97,10 @@ pub(super) fn plan_window(
                 (AggFn::Sum, Some(column)) if number => WindowAggregate::Sum(column),
                 (AggFn::Avg, Some(column)) if number => WindowAggregate::Avg(column),
                 (AggFn::Sum | AggFn::Avg, _) => {
+                    reads_numbers(*func, arg, cols)?;
                     return Err(PlanError::Unsupported(
                         "a window SUM or AVG of a column that is not a plain number",
-                    ))
+                    ));
                 }
                 _ => return Err(PlanError::Unsupported(FUNCTIONS)),
             };

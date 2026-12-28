@@ -91,11 +91,11 @@ fn every_int_predicate_on_values_read_keeps_the_rows_it_passes() {
         IntPred::AnyValid,
         IntPred::Never,
         IntPred::In {
-            list: List::Small(vec![2, 5]),
+            list: List::of([2, 5]),
             negated: false,
         },
         IntPred::In {
-            list: List::Small(vec![2, 5]),
+            list: List::of([2, 5]),
             negated: true,
         },
     ];

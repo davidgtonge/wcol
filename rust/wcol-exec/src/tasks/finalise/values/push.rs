@@ -3,7 +3,7 @@
 use wcol_aggregate::agg;
 use wcol_aggregate::agg::{Agg, State};
 use wcol_aggregate::arena::Kind;
-use wcol_aggregate::schema::{Part, AVG, VAR_POP, VAR_SAMP};
+use wcol_aggregate::schema::{AggKind, Part};
 use wcol_aggregate::{sketch, text};
 
 use super::ValuesError;
@@ -195,13 +195,25 @@ pub(super) fn push_part(column: &mut PlainCol, part: Part<'_>) -> Result<(), Val
 pub(super) fn push_state(
     column: &mut PlainCol,
     g: Agg,
-    kind: u8,
+    kind: AggKind,
     words: &[u64],
     sketches: &[u8],
 ) -> Result<(), ValuesError> {
     let state = agg::read(g, words);
     let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
-    let present = u8::from(count > u64::from(kind == VAR_SAMP));
+    // The rows its value is over, and whether it is divided by them.
+    let (over, divided) = match kind {
+        AggKind::CountStar
+        | AggKind::Count
+        | AggKind::CountDistinct
+        | AggKind::ApproxDistinct
+        | AggKind::Sum
+        | AggKind::Min
+        | AggKind::Max => (count, false),
+        AggKind::Avg | AggKind::VarPop => (count, true),
+        AggKind::VarSamp => (count.saturating_sub(1), true),
+    };
+    let present = u8::from(over > 0);
     match &mut column.data {
         ColData::I64(values) => {
             values.push(match (g, count) {
@@ -224,14 +236,15 @@ pub(super) fn push_state(
             column.present.push(present);
         }
         ColData::F64(values) => {
-            values.push(match (state, kind) {
-                (State::Int { count: 0, .. } | State::Float { count: 0, .. }, _) => 0.0,
-                (State::Int { count, value }, AVG) => value as f64 / count as f64,
-                (State::Float { count, value }, AVG | VAR_POP) => value / count as f64,
-                (State::Float { count, value }, VAR_SAMP) => value / (count - 1) as f64,
-                (State::Float { value, .. }, _) => value,
-                (State::Int { value, .. }, _) => value as f64,
-                (State::Count(_), _) => 0.0,
+            let value = match state {
+                State::Int { value, .. } => value as f64,
+                State::Float { value, .. } => value,
+                State::Count(_) => 0.0,
+            };
+            values.push(match (over, divided) {
+                (0, _) => 0.0,
+                (_, true) => value / over as f64,
+                (_, false) => value,
             });
             column.present.push(present);
         }

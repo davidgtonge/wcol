@@ -22,7 +22,7 @@ use wcol_aggregate::agg::{write, Agg, State};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
 use wcol_aggregate::pack::CANONICAL;
-use wcol_aggregate::schema::{put_key, AggSpec, Part, Schema};
+use wcol_aggregate::schema::{put_key, AggKind, AggSpec, Part, Schema};
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{Cut, Limit, ReduceStats};
@@ -55,9 +55,9 @@ fn schema(key: KeyKind) -> Schema {
         agg,
     };
     let aggs = vec![
-        spec(0, Agg::Count),
-        spec(2, Agg::SumInt),
-        spec(3, Agg::SumInt),
+        spec(AggKind::CountStar, Agg::Count),
+        spec(AggKind::Sum, Agg::SumInt),
+        spec(AggKind::Avg, Agg::SumInt),
     ];
     match key {
         KeyKind::Int1 => Schema::new(1, 0, 0, aggs),

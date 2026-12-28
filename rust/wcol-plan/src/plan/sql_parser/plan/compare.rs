@@ -1,7 +1,7 @@
 //! A comparison as the scan runs it: a column against a literal, or two columns as they are
 //! stored.
 
-use super::exact::{exact_number, Scaled};
+use super::exact::{decimal, exact_number, Scaled};
 use super::filter::no_row;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::{fold, Columns, PlanError, TYPED};
@@ -26,9 +26,9 @@ impl Columns<'_, '_> {
             (false, true) => (left, right, op),
             (true, false) => (right, left, op.mirror()),
             (false, false) => match (exact_number(left), exact_number(right)) {
-                // Arithmetic of literals beside a DECIMAL is a number it is compared with.
-                (None, Some(_)) if self.is_decimal(left)? => (left, right, op),
-                (Some(_), None) if self.is_decimal(right)? => (right, left, op.mirror()),
+                // Arithmetic of literals is a number that digits are compared with.
+                (None, Some(_)) if self.by_digits(left, right)? => (left, right, op),
+                (Some(_), None) if self.by_digits(right, left)? => (right, left, op.mirror()),
                 _ => return self.truth(op, left, right),
             },
             (true, true) if fold::holds(op, left, right)? => return Ok(Vec::new()),
@@ -51,9 +51,12 @@ impl Columns<'_, '_> {
         Ok(vec![Predicate::Compare { column, op, value }])
     }
 
-    fn is_decimal(&mut self, expr: &Expr<'_>) -> Result<bool, PlanError> {
+    /// Whether `expr` compares with the number `value` by their digits: a DECIMAL with any, and a
+    /// whole number with a DECIMAL.
+    fn by_digits(&mut self, expr: &Expr<'_>, value: &Expr<'_>) -> Result<bool, PlanError> {
         let id = self.resolve(expr)?;
-        Ok(self.scale(id).is_some())
+        let whole = self.ty(id) == Some(Type::Int);
+        Ok(self.scale(id).is_some() || whole && decimal(value).is_some())
     }
 
     /// The rows for which `left op right` holds of two expressions: those where the column of its

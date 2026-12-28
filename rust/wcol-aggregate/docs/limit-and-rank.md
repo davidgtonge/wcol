@@ -55,9 +55,10 @@ Checked in `wcol-engine` and `wcol-plan`:
    flag bits are still rejected.
 2. **Config** gains the reducer spec's `skip`, `fetch` and `rank`. The output header is stamped
    from them exactly as the engine stamps it, including the empty partial `close` sends.
-3. **Ranking**: when `rank` and `fetch` are set, `keep = offset + limit` (each clamped to `u32`
-   as the engine does) and `keep > 0`, output only the top `keep` groups by
-   (count of the ranked aggregate, highest first; then canonical key, smallest first).
+3. **Ranking**: when `rank` and `fetch` are set, `keep = offset + limit` (only for a limit
+   below `u32::MAX`; the header's label clamps each to `u32`) and `keep > 0`, output only
+   the top `keep` groups by (count of the ranked aggregate, highest first; then canonical key,
+   smallest first).
 
 ### Bounded top-k in two passes
 

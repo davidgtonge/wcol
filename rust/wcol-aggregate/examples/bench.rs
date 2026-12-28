@@ -25,7 +25,7 @@ use partials::{
     PartialStat, INT_FLAGS,
 };
 use wcol_aggregate::agg::Agg;
-use wcol_aggregate::schema::{AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
 
@@ -59,7 +59,7 @@ struct Shape {
     groups_per_frame: usize,
     distinct: usize,
     key: Key,
-    aggs: Vec<(u8, u32, Agg)>,
+    aggs: Vec<(AggKind, u32, Agg)>,
     /// The reducer's resident group capacity as a fraction of `distinct`; below 1 forces spills.
     resident: f64,
     /// The reducer spec's LIMIT; a rank names the COUNT, aggregate 0.
@@ -226,17 +226,17 @@ fn output_groups(schema: &Schema, bytes: &[u8]) -> usize {
 
 fn shapes(scale: usize) -> Vec<Shape> {
     let narrow = vec![
-        (0, u32::MAX, Agg::Count),
-        (2, 1, Agg::SumInt),
-        (3, 2, Agg::SumFloat),
-        (4, 2, Agg::MinFloat),
-        (5, 1, Agg::MaxInt),
+        (AggKind::CountStar, u32::MAX, Agg::Count),
+        (AggKind::Sum, 1, Agg::SumInt),
+        (AggKind::Avg, 2, Agg::SumFloat),
+        (AggKind::Min, 2, Agg::MinFloat),
+        (AggKind::Max, 1, Agg::MaxInt),
     ];
     let wide = (0..24)
         .map(|i| match i % 3 {
-            0 => (2, i, Agg::SumInt),
-            1 => (4, i, Agg::MinInt),
-            _ => (3, i, Agg::SumFloat),
+            0 => (AggKind::Sum, i, Agg::SumInt),
+            1 => (AggKind::Min, i, Agg::MinInt),
+            _ => (AggKind::Avg, i, Agg::SumFloat),
         })
         .collect::<Vec<_>>();
     let base = |name, distinct: usize, resident| Shape {
@@ -255,7 +255,7 @@ fn shapes(scale: usize) -> Vec<Shape> {
     // 100,000 pairs (times `scale`), `per_group` values a group.
     let distinct = |name, key, per_group, resident| Shape {
         key,
-        aggs: vec![(7, 0, Agg::Count)],
+        aggs: vec![(AggKind::CountDistinct, 0, Agg::Count)],
         count_distinct: Some(per_group),
         ..base(name, 100_000, resident)
     };
@@ -265,13 +265,13 @@ fn shapes(scale: usize) -> Vec<Shape> {
         aggs,
         ..base(name, 2_000, resident)
     };
-    let sketch = |column| (6, column, Agg::Sketch);
+    let sketch = |column| (AggKind::ApproxDistinct, column, Agg::Sketch);
     let a2 = || vec![sketch(0)];
     let a3 = || {
         vec![
-            (2, 1, Agg::SumInt),
-            (0, u32::MAX, Agg::Count),
-            (3, 2, Agg::SumInt),
+            (AggKind::Sum, 1, Agg::SumInt),
+            (AggKind::CountStar, u32::MAX, Agg::Count),
+            (AggKind::Avg, 2, Agg::SumInt),
             sketch(0),
         ]
     };
@@ -332,10 +332,10 @@ fn shapes(scale: usize) -> Vec<Shape> {
         Shape {
             name: "distinct + 3 aggs (Q9), 25%",
             aggs: vec![
-                (7, 0, Agg::Count),
-                (2, 1, Agg::SumInt),
-                (0, u32::MAX, Agg::Count),
-                (3, 2, Agg::SumInt),
+                (AggKind::CountDistinct, 0, Agg::Count),
+                (AggKind::Sum, 1, Agg::SumInt),
+                (AggKind::CountStar, u32::MAX, Agg::Count),
+                (AggKind::Avg, 2, Agg::SumInt),
             ],
             ..distinct("", Key::Int, 100, 0.25)
         },

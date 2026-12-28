@@ -27,10 +27,10 @@ use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scann
 use wcol_aggregate::combine::Route;
 use wcol_parquet::footer::PageRanges;
 
-pub(super) const SCAN_WIRE_VERSION: u8 = 15;
+const SCAN_WIRE_VERSION: u8 = 16;
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
-    let mut body = vec![SCAN_WIRE_VERSION];
+    let mut body = Vec::new();
     encode_source(&program.source, &mut body);
     push_u32(&mut body, program.computed.len() as u32);
     for computed in &program.computed {
@@ -41,7 +41,7 @@ pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
         encode_predicate(predicate, &mut body);
     }
     encode_output(&program.output, &mut body);
-    let mut out = plan_header(OP_SCAN);
+    let mut out = plan_header(OP_SCAN, SCAN_WIRE_VERSION);
     out.extend_from_slice(&program.batch_rows.to_le_bytes());
     encode_catalog(&mut out, &program.catalog);
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -55,11 +55,11 @@ pub fn decode_scan_program(cur: &mut Cursor<'_>) -> Result<ScanProgram, WireErro
 }
 
 fn read_program(cur: &mut Cursor<'_>) -> Result<ScanProgram, Malformed> {
+    cur.version(SCAN_WIRE_VERSION)?;
     let batch_rows = cur.u32()?;
     let catalog = decode_catalog(cur)?;
     let mut body = Cursor::new(cur.bytes()?);
     cur.end()?;
-    body.version(SCAN_WIRE_VERSION)?;
     let source = decode_source(&mut body)?;
     let computed = body.list(decode_computed)?;
     let filter = body.list(decode_predicate)?;

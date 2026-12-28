@@ -1,5 +1,5 @@
 use wcol_data::catalog::PhysicalType::{Double, Int32, Int64};
-use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::mask::is_set;
 
 use super::*;
@@ -15,7 +15,6 @@ enum Num {
 fn catalog(physical: &[PhysicalType]) -> Vec<CatalogColumn> {
     let column = |&physical: &PhysicalType| CatalogColumn {
         name: String::new(),
-        kind: ColumnKind::Number,
         physical,
         type_length: 0,
         logical: Logical::None,

@@ -264,7 +264,7 @@ impl Kind {
     ) -> WcolResult<Self> {
         let Computed { id, expr } = column;
         let of_text =
-            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
+            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind() == ColumnKind::Text);
         Ok(match expr {
             ColumnExpr::MapText { map, .. } => Self::Text(Box::new(Text::new(map, batch_rows)?)),
             ColumnExpr::Case {
@@ -444,7 +444,7 @@ impl Computing {
         let texts = (batch_rows + 1) * size_of::<u32>() + batch_rows;
         let ids = batch_rows * (size_of::<u32>() + 1);
         let of_text =
-            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
+            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind() == ColumnKind::Text);
         let tests = |branches: &[_]| {
             (branches.iter())
                 .map(|branch: &Branch| Case::when_bytes(&branch.when, batch_rows, entries))

@@ -39,18 +39,17 @@ fn job_json(sql: &str, nodes: u32) -> String {
     if let ExecutionPlan::Footer(rows) = &exec {
         return rows_json(&columns, rows, 0).unwrap();
     }
-    let ExecutionPlan::Graph(ExecutionGraph {
+    let ExecutionPlan::Graph(graph) = &exec else {
+        panic!("expected a graph");
+    };
+    assert_eq!(graph.root_output(), Ok(RootOutputKind::Rows), "{sql}");
+    let ExecutionGraph {
         tasks,
         edges,
         root_task_id,
-        root_output,
         ..
-    }) = &exec
-    else {
-        panic!("expected a graph");
-    };
+    } = graph;
     let root_task_id = *root_task_id;
-    assert_eq!(*root_output, RootOutputKind::Rows, "{sql}");
     let producers = edges.iter().filter(|edge| edge.to == root_task_id).count();
     assert!(
         nodes == 1 || producers > 1,

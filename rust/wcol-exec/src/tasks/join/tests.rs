@@ -1,6 +1,6 @@
 use super::*;
 use crate::program::compute::{ColumnExpr, Computed};
-use crate::program::error::tests::assert_refuses_damage;
+use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
 use crate::program::stream_program::{plan_operator, OP_JOIN};
 use crate::stream_pool::{PoolPorts, StreamPoolSession};
 use crate::tasks::output::combine::{route, RowHashes};
@@ -11,7 +11,7 @@ use crate::transport::port_budget::Slots;
 use crate::transport::spill::{HostAnswer, HostOp, Run, RunParts};
 use std::collections::HashMap;
 use std::sync::Arc;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{
     DictEntries, IntValues, OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress,
@@ -26,7 +26,6 @@ const SLOT: usize = 16 << 10;
 fn catalog() -> Vec<CatalogColumn> {
     let column = |name: &str| CatalogColumn {
         name: name.into(),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
@@ -462,9 +461,9 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     let (op, mut body) = plan_operator(&bytes).unwrap();
     assert_eq!(op, OP_JOIN);
     assert_eq!(decode_join_program(&mut body).unwrap(), program);
-    assert_refuses_damage("join program", &bytes, |bytes| {
-        Ok(decode_join_program(&mut plan_operator(bytes)?.1)?)
-    });
+    let decode = |bytes: &[u8]| Ok(decode_join_program(&mut plan_operator(bytes)?.1)?);
+    assert_refuses_damage("join program", &bytes, decode);
+    assert_refuses_version("join program", &bytes, decode);
     let kinds = [
         JoinKind::Inner,
         JoinKind::Left,
@@ -479,7 +478,6 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
         assert_eq!(decode_join_program(&mut body).unwrap(), program);
     }
     let mut text = program.clone();
-    text.catalog[2].kind = ColumnKind::Text;
     text.catalog[2].physical = PhysicalType::ByteArray;
     let mut types = program.clone();
     types.catalog[2].logical = Logical::Date;
@@ -622,8 +620,7 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
     let mut catalog = catalog();
     for name in ["ps", "pt", "bs", "bt"] {
         let mut column = catalog[0].clone();
-        (column.name, column.kind, column.physical) =
-            (name.into(), ColumnKind::Text, PhysicalType::ByteArray);
+        (column.name, column.physical) = (name.into(), PhysicalType::ByteArray);
         catalog.push(column);
     }
     for null_safe in [[false; 3], [false, true, false], [true; 3]] {
@@ -783,8 +780,7 @@ fn a_long_text_joined_to_many_rows_needs_no_more_room() {
     let mut catalog = catalog();
     for name in ["ps", "pt", "bs", "bt"] {
         let mut column = catalog[0].clone();
-        (column.name, column.kind, column.physical) =
-            (name.into(), ColumnKind::Text, PhysicalType::ByteArray);
+        (column.name, column.physical) = (name.into(), PhysicalType::ByteArray);
         catalog.push(column);
     }
     let matched: &[JoinKind] = &[JoinKind::Inner, JoinKind::Left, JoinKind::Full];

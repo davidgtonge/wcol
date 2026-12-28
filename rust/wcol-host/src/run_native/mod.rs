@@ -68,7 +68,7 @@ pub use events::{outside, Event, Events, Outside};
 use floors::reserve;
 pub use io::{RangeRead, Source};
 use measure::{finish_run, Waited};
-pub use measure::{NativeRun, SinkOutput};
+pub use measure::{NativeRun, SinkOutput, TaskRun};
 pub use memory::Memory;
 use memory::Pool;
 pub use run::{Asked, BadTransition, Life, State};

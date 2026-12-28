@@ -264,29 +264,47 @@ pub(crate) struct RawRows {
     pub key_bytes: usize,
 }
 
-/// Where a Raw frame of `schema` with room for `rows` has its parts, from the start of its
-/// slot: its keys' hashes, their offsets, the keys and the inputs. A frame that holds as many
-/// rows has them there too.
-pub(crate) fn raw_parts(schema: &Schema, rows: RawRows) -> [usize; 4] {
+/// Where a Raw frame has its parts, from the start of its slot: its keys' hashes, their
+/// offsets, the keys and the inputs.
+#[derive(Clone, Copy)]
+pub(crate) struct RawParts {
+    hashes: usize,
+    offsets: usize,
+    keys: usize,
+    pub(crate) inputs: usize,
+}
+
+/// The parts of a Raw frame of `schema` with room for `rows`. A frame that holds as many rows
+/// has them there too.
+pub(crate) fn raw_parts(schema: &Schema, rows: RawRows) -> RawParts {
     let hashes = HEADER_BYTES + HEADER;
     let offsets = hashes + 8 * rows.rows;
     let keys = offsets + offsets_bytes(schema, rows.rows);
-    [hashes, offsets, keys, keys + rows.key_bytes]
+    RawParts {
+        hashes,
+        offsets,
+        keys,
+        inputs: keys + rows.key_bytes,
+    }
 }
 
-/// The room a Raw frame of `schema` opened in `payload` bytes leaves for rows whose inputs'
-/// header is `head` bytes and whose inputs take `row` bytes a row, keys `key_len` bytes on
-/// average: as many rows as fit, and the rest for keys. `None` when not one row fits.
-pub(crate) fn raw_room(
-    schema: &Schema,
-    payload: usize,
-    head: usize,
-    row: usize,
-    key_len: usize,
-) -> Option<RawRows> {
-    let free = payload.checked_sub(HEADER + offsets_bytes(schema, 0) + head)?;
-    let row = 8 + offsets_bytes(schema, 1) - offsets_bytes(schema, 0) + row;
-    let rows = (free / (row + key_len)).max(1);
+/// The bytes forwarded rows take in a Raw frame.
+#[derive(Clone, Copy)]
+pub(crate) struct RawSizes {
+    /// Their inputs' header.
+    pub head: usize,
+    /// A row's inputs.
+    pub inputs: usize,
+    /// A row's key, on average.
+    pub key: usize,
+}
+
+/// The room a Raw frame of `schema` opened in `payload` bytes leaves for rows of `sizes`: as
+/// many rows as fit, and the rest for keys. `None` when not one row fits.
+pub(crate) fn raw_room(schema: &Schema, payload: usize, sizes: RawSizes) -> Option<RawRows> {
+    let free = payload.checked_sub(HEADER + offsets_bytes(schema, 0) + sizes.head)?;
+    let row = 8 + offsets_bytes(schema, 1) - offsets_bytes(schema, 0) + sizes.inputs;
+    let rows = (free / (row + sizes.key)).max(1);
     let key_bytes = match schema.packing() {
         Packing::Fixed(fixed) => rows * fixed.key_len(),
         Packing::Canonical => free.checked_sub(rows * row)?,
@@ -321,9 +339,9 @@ pub(crate) fn put_raw_keys<'k>(
                 .count()
         }
     };
-    let [hashes, offsets, keys, _] = raw_parts(schema, room);
-    let (head, bytes) = out.split_at_mut(keys);
-    let (head, ends) = head.split_at_mut(offsets);
+    let parts = raw_parts(schema, room);
+    let (head, bytes) = out.split_at_mut(parts.keys);
+    let (head, ends) = head.split_at_mut(parts.offsets);
     let ends = match offsets_bytes(schema, 0) {
         0 => &mut [][..],
         _ => {
@@ -333,7 +351,7 @@ pub(crate) fn put_raw_keys<'k>(
             &mut ends[4 * (held.rows + 1)..][..4 * n]
         }
     };
-    let hashes = &mut head[hashes + 8 * held.rows..][..8 * n];
+    let hashes = &mut head[parts.hashes + 8 * held.rows..][..8 * n];
     let bytes = &mut bytes[..room.key_bytes];
     RawRows {
         rows: held.rows + n,
@@ -354,12 +372,15 @@ pub(crate) fn close_raw(
 ) -> usize {
     let (from, to) = (raw_parts(schema, room), raw_parts(schema, held));
     let aggs = schema.aggs().len();
-    let inputs = raw::compact(&mut out[from[3]..], aggs, room.rows, held.rows);
-    let lens = [offsets_bytes(schema, held.rows), held.key_bytes, inputs];
+    let inputs = raw::compact(&mut out[from.inputs..], aggs, room.rows, held.rows);
     // Each part moves down, after the one before it, so none is written over before it moves.
-    for ((from, to), len) in from[1..].iter().zip(&to[1..]).zip(lens) {
+    for (from, to, len) in [
+        (from.offsets, to.offsets, offsets_bytes(schema, held.rows)),
+        (from.keys, to.keys, held.key_bytes),
+        (from.inputs, to.inputs, inputs),
+    ] {
         if from != to {
-            out.copy_within(*from..from + len, *to);
+            out.copy_within(from..from + len, to);
         }
     }
     let len = raw_bytes(schema, held.rows, held.key_bytes, inputs);

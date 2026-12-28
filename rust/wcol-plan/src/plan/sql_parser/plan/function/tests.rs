@@ -16,6 +16,7 @@ fn plan(expr: &str) -> Result<WcolLogicalPlan, PlanError> {
         },
         print,
         side: None,
+        read: true,
     };
     let (number, text) = (ColumnKind::Number, ColumnKind::Text);
     let time = Print::Timestamp {

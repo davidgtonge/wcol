@@ -1,4 +1,4 @@
-use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::mask::{is_set, words_for};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -8,9 +8,8 @@ use crate::kernels::compute::{Computing, Kind, Limits};
 use crate::program::compute::{ColumnExpr, Computed, TextMap, Value};
 
 fn catalog() -> Vec<CatalogColumn> {
-    let column = |kind, physical| CatalogColumn {
+    let column = |physical| CatalogColumn {
         name: String::new(),
-        kind,
         physical,
         type_length: 0,
         logical: Logical::None,
@@ -19,10 +18,10 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column(ColumnKind::Number, PhysicalType::Int32),
-        column(ColumnKind::Number, PhysicalType::Int64),
-        column(ColumnKind::Text, PhysicalType::ByteArray),
-        column(ColumnKind::Number, PhysicalType::Double),
+        column(PhysicalType::Int32),
+        column(PhysicalType::Int64),
+        column(PhysicalType::ByteArray),
+        column(PhysicalType::Double),
     ]
 }
 

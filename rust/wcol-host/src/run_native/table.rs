@@ -176,8 +176,10 @@ impl<U, T, E> Table<U, T, E> {
         freed: Freed,
         end: impl FnOnce(u64) -> E,
     ) -> Result<(), BadTransition> {
-        let pool = &mut self.pool;
-        self.slots[at].ended(|| end(pool.ended(at, freed)))?;
+        let Some(held) = self.pool.ended(at, freed) else {
+            return Err(self.slots[at].bad(Asked::End));
+        };
+        self.slots[at].ended(end(held))?;
         self.unfinished -= 1;
         // Each end tries all that wait, and each try goes over the ready queue: the cube of the
         // scans, 2 ms for 128, and a graph has no more (`MAX_SCANS` in `wcol-plan`), as a task

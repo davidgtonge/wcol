@@ -5,7 +5,7 @@ use crate::error::{WcolError, WcolResult};
 use crate::wcs::{
     write_header, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_SOURCE_END, WCS_HEADER_BYTES,
 };
-use crate::wcs_frame::{self, Carry};
+use crate::wcs_frame::{self, Carry, Header};
 
 use super::ended_whole;
 
@@ -49,7 +49,12 @@ impl RowFrameForward {
             let start = out.len();
             let mut pass = |frame_type| {
                 out.resize(start + WCS_HEADER_BYTES, 0);
-                write_header(&mut out[start..], frame_type, 0, source, payload.len());
+                let header = Header {
+                    frame_type,
+                    partition: source,
+                    ..header
+                };
+                write_header(&mut out[start..], 0, header);
                 out.extend_from_slice(payload);
             };
             let scope_at = match header.frame_type {

@@ -13,7 +13,7 @@ use wcol_aggregate::frame::Origin;
 use wcol_aggregate::pack::{Packing, CANONICAL, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_aggregate::stream::MAX_FRAME;
-use wcol_data::catalog::{ColumnKind, PhysicalType};
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::ErrorClass;
 use wcol_data::{DictEntries, DictRef};
 
@@ -28,9 +28,8 @@ const BYTE_ARRAY: PhysicalType = PhysicalType::ByteArray;
 const SLOT: usize = 32 << 10;
 
 fn catalog() -> Vec<CatalogColumn> {
-    let column = |name: &str, kind, physical| CatalogColumn {
+    let column = |name: &str, physical| CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
@@ -39,18 +38,18 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column("g", ColumnKind::Number, INT64),
-        column("f", ColumnKind::Number, DOUBLE),
-        column("s", ColumnKind::Text, BYTE_ARRAY),
-        column("g2", ColumnKind::Number, INT64),
-        column("g3", ColumnKind::Number, INT64),
+        column("g", INT64),
+        column("f", DOUBLE),
+        column("s", BYTE_ARRAY),
+        column("g2", INT64),
+        column("g3", INT64),
         CatalogColumn {
             max_def: 0,
-            ..column("n", ColumnKind::Number, INT32)
+            ..column("n", INT32)
         },
         CatalogColumn {
             null_free: true,
-            ..column("m", ColumnKind::Number, INT32)
+            ..column("m", INT32)
         },
     ]
 }

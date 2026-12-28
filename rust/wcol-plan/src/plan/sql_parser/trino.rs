@@ -212,7 +212,7 @@ impl<'c, 'a> Names<'c, 'a> {
             }
             Expr::Cast { to, .. } => to.name.eq_ignore_ascii_case("date"),
             Expr::Agg {
-                func: AggFn::Min | AggFn::Max,
+                func: AggFn::Min | AggFn::Max | AggFn::AnyValue,
                 arg,
                 ..
             } => self.is_date(arg),
@@ -311,7 +311,7 @@ impl<'c, 'a> Names<'c, 'a> {
                     };
                     *func = AggFn::Count;
                 }
-                AggFn::Truths(_) => {}
+                AggFn::Truths(_) | AggFn::AnyValue => {}
                 // Trino's name for it is another: see `read_call`.
                 AggFn::ApproxDistinct => return Err("a function that may differ"),
                 AggFn::Spread(_) | AggFn::Quantile(_) => {
@@ -460,6 +460,7 @@ impl<'c, 'a> Names<'c, 'a> {
                 Expr::binary(BinOp::Rem, taken(left), taken(right))
             }
             ("approx_distinct", [value]) => Expr::aggregate(AggFn::ApproxDistinct, taken(value)),
+            ("arbitrary", [value]) => Expr::aggregate(AggFn::AnyValue, taken(value)),
             ("trim" | "ltrim" | "rtrim", [_, Expr::Str(_)]) => return Ok(None),
             ("trim" | "ltrim" | "rtrim", [_]) => {
                 args.push(Expr::Str(SPACES.into()));

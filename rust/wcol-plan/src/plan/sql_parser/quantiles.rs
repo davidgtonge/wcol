@@ -190,7 +190,7 @@ impl<'a> Counted<'_, 'a> {
             }
             AggFn::Sum => self.sum(func, arg)?,
             AggFn::Truths(truths) if truths.of == TruthsOf::Count => self.sum(func, arg)?,
-            AggFn::Truths(_) | AggFn::Min | AggFn::Max => {
+            AggFn::Truths(_) | AggFn::Min | AggFn::Max | AggFn::AnyValue => {
                 self.over_parts(func, Expr::aggregate(func, arg.clone()))?
             }
             AggFn::Avg => {

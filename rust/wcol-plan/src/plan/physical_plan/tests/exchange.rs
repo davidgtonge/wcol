@@ -296,6 +296,23 @@ fn range_workers_scale_with_the_rows_width_on_workers() {
     assert_eq!(native(1_000_000_000, 0), Ok(128));
 }
 
+/// A key of few values gives no more range workers than it parts the rows into, on each host.
+#[test]
+fn a_key_of_few_values_has_fewer_range_workers() {
+    for cross_slot in [CrossSlot::DoRpcWcs, CrossSlot::Thread] {
+        let splits = |max| {
+            let key = (PhysicalType::Int64, Some((1, max)));
+            let exporting = exporting(cross_slot);
+            match sorted_export(key, 100_000_000, 0, Vec::new(), &exporting) {
+                Ok(Shape::RangeSort { splits, .. }) => splits.concat(),
+                shape => panic!("{shape:?}"),
+            }
+        };
+        assert_eq!(splits(1), [Literal::Int(1)]);
+        assert_eq!(splits(3), [Literal::Int(1), Literal::Int(2)]);
+    }
+}
+
 /// The native host has a range worker for each of its threads while its budget has room for them
 /// and the rows, and never fewer than the rows' count asks.
 #[test]

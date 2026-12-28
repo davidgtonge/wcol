@@ -74,7 +74,7 @@ Runs:
 - `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT_IF`, `BOOL_OR` and `BOOL_AND`.
 - All of these within an expression, and over aggregates: `RANK() OVER (ORDER BY COUNT(*) DESC)`.
 - Any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end.
-- `QUALIFY`.
+- `QUALIFY`, and a window that a `WINDOW` clause names: `SUM(x) OVER w … WINDOW w AS (PARTITION BY g)`.
 
 Refused:
 
@@ -82,7 +82,7 @@ Refused:
 - `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
 - A fraction as the default of a `LAG` or `LEAD` of a computed `DECIMAL`, as in `LAG(x * 0.5, 1, 0.35)`, which DuckDB rounds to the places of `x * 0.5`. Write `CAST(x AS DOUBLE) * 0.5`.
 - `NTILE` of anything but a whole number written in the query, at least 1. DuckDB also takes a column, and gives NULL for a NULL; it refuses 0 and less only where there are rows.
-- `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
+- `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames, and a window made of a named one: `OVER (w ORDER BY x)`.
 - A window in `WHERE`: write `QUALIFY`.
 - `QUALIFY` by the alias of anything but a window or a group's value, or by an alias that is a column's name too, which DuckDB reads as the column.
 - `EXISTS`, or a subquery that depends on the outer row, in `QUALIFY` or in the `ORDER BY` of a query with one.
@@ -101,6 +101,7 @@ Runs:
 - `ORDER BY ALL`: every `SELECT` item in turn, all in the one direction written after it, as `ORDER BY ALL DESC NULLS FIRST`. A column named `all` is written `"all"`, here and everywhere else.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
 - `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
+- `SELECT DISTINCT ON (g) …`: of the rows alike in `g`, the first in the query's `ORDER BY`. Without one, it is any of them. In a `UNION` it goes in brackets.
 
 NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
 
@@ -113,7 +114,7 @@ Refused:
 - `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
 - A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.
 - A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT`.
-- `DISTINCT ON`.
+- `DISTINCT ON` of a subquery, beside `QUALIFY`, of a place after a `*`, or of an expression that reads a `SELECT` item by its name.
 - `GROUP BY ALL` of a `*`; of a `SELECT` item with both an aggregate and a column outside one, such as `a + COUNT(*)`; of a window over columns without an aggregate, such as `RANK() OVER (ORDER BY g)`; and of subqueries and constants alone.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` by a column that `SELECT` writes in another case.
 - `ORDER BY ALL` of a `*`.

@@ -708,6 +708,76 @@ fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
     }
 }
 
+/// `DISTINCT ON` keeps the first row, in the query's order, of those alike in its keys.
+#[test]
+fn distinct_on_is_a_qualify() {
+    let parsed = |sql: &str| format!("{:?}", parse_query(sql).unwrap());
+    for (sql, same) in [
+        (
+            "SELECT DISTINCT ON (g, x + 1) g, y FROM t WHERE x > 1 ORDER BY g, y DESC LIMIT 2",
+            "SELECT g, y FROM t WHERE x > 1
+             QUALIFY row_number() OVER (PARTITION BY g, x + 1 ORDER BY g, y DESC) = 1
+             ORDER BY g, y DESC LIMIT 2",
+        ),
+        // A place and a name are the SELECT item's.
+        (
+            "SELECT DISTINCT ON (1) a % 2 AS b, c FROM t ORDER BY b, 2",
+            "SELECT a % 2 AS b, c FROM t
+             QUALIFY row_number() OVER (PARTITION BY a % 2 ORDER BY a % 2, c) = 1 ORDER BY b, 2",
+        ),
+        (
+            "SELECT x FROM (SELECT DISTINCT ON (g) x FROM t) UNION (SELECT DISTINCT ON (g) x FROM u ORDER BY x)",
+            "SELECT x FROM (SELECT x FROM t QUALIFY row_number() OVER (PARTITION BY g) = 1)
+             UNION (SELECT x FROM u QUALIFY row_number() OVER (PARTITION BY g ORDER BY x) = 1 ORDER BY x)",
+        ),
+    ] {
+        assert_eq!(parsed(sql), parsed(same), "{sql}");
+    }
+    for sql in [
+        "SELECT DISTINCT ON (g) x FROM t UNION SELECT x FROM u",
+        "SELECT x FROM t UNION SELECT DISTINCT ON (g) x FROM u ORDER BY x",
+        "SELECT DISTINCT ON (g) x FROM t UNION SELECT x FROM (SELECT x FROM u)",
+        "SELECT DISTINCT ON (g) x FROM t QUALIFY RANK() OVER (ORDER BY x) = 1",
+        "SELECT DISTINCT ON (3) x, y FROM t",
+        "SELECT DISTINCT ON (1) * FROM t",
+        "SELECT DISTINCT ON (y + 1) x AS y FROM t",
+        "SELECT DISTINCT ON ((SELECT 1)) x FROM t",
+    ] {
+        assert!(parse_query(sql).is_err(), "{sql}");
+    }
+}
+
+/// `OVER name` is the window that its query's own WINDOW clause names, as if written out.
+#[test]
+fn a_named_window_is_the_one_written() {
+    let parsed = |sql: &str| format!("{:?}", parse_query(sql).unwrap());
+    let over = "(PARTITION BY g ORDER BY x DESC)";
+    let sql = |a: &str, b: &str, clause: &str| {
+        format!(
+            "SELECT SUM(x) OVER {a} AS s, COUNT(*) OVER {b} AS c FROM t WHERE x > 1 {clause}
+             QUALIFY RANK() OVER {a} < 3 ORDER BY x"
+        )
+    };
+    let clause = format!("WINDOW w AS {over}, \"V\" AS (ROWS 1 PRECEDING)");
+    assert_eq!(
+        parsed(&sql("w", "v", &clause)),
+        parsed(&sql(over, "(ROWS 1 PRECEDING)", ""))
+    );
+    // A nested query has its own, and a name is still a column's.
+    parsed("SELECT RANK() OVER w FROM (SELECT x, COUNT(*) OVER w AS c FROM t WINDOW w AS (PARTITION BY y)) WINDOW w AS (ORDER BY c)");
+    parsed("SELECT window, x FROM t ORDER BY window");
+    for sql in [
+        "SELECT RANK() OVER w FROM t",
+        "SELECT RANK() OVER w FROM (SELECT x FROM t WINDOW w AS (ORDER BY x))",
+        "SELECT RANK() OVER w FROM t WINDOW w AS (ORDER BY x), w AS (ORDER BY y)",
+        "SELECT RANK() OVER w FROM t WINDOW w AS (ORDER BY (SELECT 1))",
+        "SELECT x FROM t WINDOW w AS (ORDER BY x) ORDER BY RANK() OVER w",
+        "SELECT RANK() OVER w FROM t UNION SELECT 1 WINDOW w AS (ORDER BY x)",
+    ] {
+        assert!(parse_query(sql).is_err(), "{sql}");
+    }
+}
+
 /// `IS [NOT] DISTINCT FROM` parses as its own comparison, and `IS TRUE` as one of it.
 #[test]
 fn is_distinct_from_parses() {

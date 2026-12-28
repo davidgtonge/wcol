@@ -133,6 +133,15 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
     }
 }
 
+/// Whether `expr` holds a subquery.
+pub(super) fn has_query(expr: &Expr<'_>) -> bool {
+    let is_one = matches!(
+        expr,
+        Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists { .. }
+    );
+    is_one || children(expr).into_iter().any(has_query)
+}
+
 /// How many expressions `expr` is, itself among them.
 pub(super) fn size(expr: &Expr<'_>) -> usize {
     1 + children(expr).into_iter().map(size).sum::<usize>()

@@ -8,7 +8,7 @@ use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
 use wcol_parquet::footer::PageRanges;
-use wcol_parquet::footer_plan::Extremes;
+use wcol_parquet::footer_plan::SplitHint;
 
 /// One column chunk from cached footer metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,8 +83,8 @@ pub struct LeafStats {
     pub dictionary_bytes: Option<u64>,
     /// Its least and greatest integer, as proof: no row's is outside them.
     pub int_range: Option<IntRange>,
-    /// Of a number that is no integer, or a text.
-    pub extremes: Extremes,
+    /// Where to split a range sort by it, if it is no integer: never proof of what its rows hold.
+    pub split_hint: SplitHint,
 }
 
 impl LeafStats {
@@ -412,7 +412,7 @@ impl ParquetMetadataCatalog {
     pub(crate) fn from_footers(objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
         use wcol_parquet::footer_plan::Chunk;
         use wcol_parquet::{
-            leaf_dictionary_bytes, leaf_distinct_upper, leaf_extremes, leaf_int_ranges,
+            leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_ranges, leaf_split_hints,
         };
         let leaves = objects
             .first()
@@ -423,7 +423,7 @@ impl ParquetMetadataCatalog {
             .collect();
         let plans: Vec<&wcol_parquet::Plan> = objects.iter().map(|(_, footer)| *footer).collect();
         let int_ranges = leaf_int_ranges(leaves.len(), &plans);
-        let mut extremes = leaf_extremes(leaves.len(), &plans);
+        let mut split_hints = leaf_split_hints(leaves.len(), &plans);
         let distinct_upper = leaf_distinct_upper(leaves, &chunks);
         let dictionary_bytes = leaf_dictionary_bytes(leaves, &chunks);
         // Each of these is as long as `leaves`. By index, which a plan of a hundred columns
@@ -434,7 +434,7 @@ impl ParquetMetadataCatalog {
                 distinct_upper: distinct_upper[at],
                 dictionary_bytes: dictionary_bytes[at],
                 int_range: int_ranges[at],
-                extremes: std::mem::take(&mut extremes[at]),
+                split_hint: std::mem::take(&mut split_hints[at]),
             })
             .collect();
         Self {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use compact_parquet_thrift::parquet::scan_footer;
 use wcol_parquet::footer::{self, PageRanges};
-use wcol_parquet::footer_plan::{self, leaf_extremes, plan_footer, Bounds, Extremes};
+use wcol_parquet::footer_plan::{self, leaf_split_hints, plan_footer, Bounds, SplitHint};
 use wcol_parquet::internals::page;
 use wcol_parquet::internals::page::Kind;
 use wcol_parquet::Encoding;
@@ -92,10 +92,10 @@ fn survives(metadata: &[u8], data_end: u64) -> bool {
 }
 
 /// A footer plan's chunks are in row group and then leaf order, which the planner searches by,
-/// and each byte array's extremes are the least and greatest raw statistic of its chunks. A table's
-/// over several footers are the extremes of theirs.
+/// and each byte array's split hint is the least and greatest raw statistic of its chunks. A table's
+/// over several footers spans theirs.
 #[test]
-fn footer_plans_keep_chunk_order_and_leaf_extremes() {
+fn footer_plans_keep_chunk_order_and_leaf_split_hints() {
     let mut bounded = 0;
     for path in files() {
         let bytes = std::fs::read(&path).unwrap();
@@ -124,37 +124,37 @@ fn footer_plans_keep_chunk_order_and_leaf_extremes() {
             Ok(())
         })
         .unwrap();
-        for (leaf, extremes) in plan.extremes.iter().enumerate() {
+        for (leaf, hint) in plan.split_hints.iter().enumerate() {
             let what = format!("{} {}", path.display(), plan.leaves[leaf].name);
             if plan.leaves[leaf].physical.is_bytes() {
                 let expected = match (min[leaf], max[leaf]) {
-                    (None, None) => Extremes::Unknown,
-                    (min, max) => Extremes::Bytes(Bounds {
+                    (None, None) => SplitHint::Unknown,
+                    (min, max) => SplitHint::Bytes(Bounds {
                         min: min.map(<[u8]>::to_vec),
                         max: max.map(<[u8]>::to_vec),
                     }),
                 };
-                assert_eq!(*extremes, expected, "{what}");
+                assert_eq!(*hint, expected, "{what}");
             }
-            bounded += usize::from(*extremes != Extremes::Unknown);
+            bounded += usize::from(*hint != SplitHint::Unknown);
         }
 
         let mut wider = plan.clone();
-        wider.extremes = vec![
-            Extremes::Bytes(Bounds {
+        wider.split_hints = vec![
+            SplitHint::Bytes(Bounds {
                 min: Some(Vec::new()),
                 max: None,
             });
             leaves
         ];
-        let both = leaf_extremes(leaves, &[&plan, &wider]);
-        for (own, both) in plan.extremes.iter().zip(&both) {
-            if let (Extremes::Bytes(own), Extremes::Bytes(both)) = (own, both) {
+        let both = leaf_split_hints(leaves, &[&plan, &wider]);
+        for (own, both) in plan.split_hints.iter().zip(&both) {
+            if let (SplitHint::Bytes(own), SplitHint::Bytes(both)) = (own, both) {
                 assert_eq!((&both.min, &both.max), (&Some(Vec::new()), &own.max));
             }
         }
     }
-    assert!(bounded > 40, "{bounded} leaves with extremes");
+    assert!(bounded > 40, "{bounded} leaves with split hints");
 }
 
 #[test]

@@ -11,7 +11,7 @@ use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_iceberg::{Column, ColumnType};
 use wcol_parquet::footer::{self, Leaf};
-use wcol_parquet::footer_plan::{Chunk, Extremes, Plan};
+use wcol_parquet::footer_plan::{Chunk, Plan, SplitHint};
 
 /// `files`' footers, each with the leaves of a table of `columns`, in order: its own chunks
 /// where it has the column, by field id, and [`footer::Chunk::ABSENT`] where it was written
@@ -79,7 +79,7 @@ pub fn without_rows(columns: &[Column]) -> Plan {
         row_groups: Vec::new(),
         deleted: Vec::new(),
         chunks: Vec::new(),
-        extremes: Vec::new(),
+        split_hints: Vec::new(),
     }
 }
 
@@ -255,8 +255,8 @@ fn file_as_table(
         .zip(leaves)
         .map(|(column, leaf)| places.get(&column.id).copied().filter(|_| leaf.is_flat()))
         .collect();
-    let extremes =
-        |&at: &Option<usize>| at.map_or(Extremes::Unknown, |at| file.extremes[at].clone());
+    let split_hint =
+        |&at: &Option<usize>| at.map_or(SplitHint::Unknown, |at| file.split_hints[at].clone());
     // A footer has a chunk of each leaf in each row group, in order.
     let chunks = (0u32..)
         .zip(&file.row_groups)
@@ -278,7 +278,7 @@ fn file_as_table(
         row_groups: file.row_groups.clone(),
         deleted: file.deleted.clone(),
         chunks,
-        extremes: from.iter().map(extremes).collect(),
+        split_hints: from.iter().map(split_hint).collect(),
     }
 }
 

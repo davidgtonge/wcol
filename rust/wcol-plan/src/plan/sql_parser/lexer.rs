@@ -220,27 +220,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'"' => return self.quoted_ident(start),
-            b'\'' => {
-                // String literal; `''` is a quote inside it.
-                let mut closed = false;
-                while let Some(n) = self.peek_byte() {
-                    self.i += 1;
-                    if n == b'\'' {
-                        if self.peek_byte() == Some(b'\'') {
-                            self.i += 1;
-                            continue;
-                        }
-                        closed = true;
-                        break;
-                    }
-                }
-                if !closed {
-                    // To the text's end: a backslash in the literal may be DuckDB's escape of
-                    // the quote this lexer pairs with the next, and so end it there.
-                    return Err(self.not_sql("unterminated string literal", start, self.len));
-                }
-                TokKind::Str
-            }
+            b'\'' => self.text(start)?,
             _ if is_ident_start(c) => {
                 while let Some(n) = self.peek_byte() {
                     if is_ident_continue(n) {
@@ -269,6 +249,22 @@ impl<'a> Lexer<'a> {
         };
 
         Ok(Tok { kind, start, lex })
+    }
+
+    /// A text, from just past the quote that opens it at `start`; `''` is a quote inside it.
+    fn text(&mut self, start: usize) -> PResult<TokKind> {
+        while let Some(byte) = self.bump() {
+            if byte != b'\'' {
+                continue;
+            }
+            if self.peek_byte() != Some(b'\'') {
+                return Ok(TokKind::Str);
+            }
+            self.i += 1;
+        }
+        // To the text's end: a backslash in the literal may be DuckDB's escape of the quote this
+        // lexer pairs with the next, and so end it there.
+        Err(self.not_sql("unterminated string literal", start, self.len))
     }
 
     /// A number, from just past its first digit. A letter or a `_` that follows it starts the next

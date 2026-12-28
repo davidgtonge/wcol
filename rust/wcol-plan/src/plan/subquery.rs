@@ -519,7 +519,9 @@ fn plan_nested(
     Ok((exec, plan, columns))
 }
 
-/// The type of a NULL among values that print as `print`, `number`s in DuckDB if not texts.
+/// The type of a NULL among values that print as `print`, `number`s in DuckDB if not texts. How
+/// they are held only tells apart those that print plain, and a DECIMAL held as an integer of its
+/// digits prints as a DECIMAL: every other number but an integer is held in a double.
 fn null_among(print: Print, number: Option<NumberKind>) -> CastKind {
     let held = match number {
         None => Type::Text,

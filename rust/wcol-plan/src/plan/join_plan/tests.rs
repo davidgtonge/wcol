@@ -414,7 +414,8 @@ fn a_computed_key_has_the_type_of_the_column_beside_it() {
         ("b.d = CAST(a.ts AS DATE)", Logical::Date),
         ("a.d = b.ts", fixture("times.parquet").leaves[3].logical),
     ] {
-        let (_, program) = joins(&times(on).unwrap())[0];
+        let exec = times(on).unwrap();
+        let (_, program) = joins(&exec)[0];
         let of = |column: u32| program.catalog[column as usize].logical;
         assert_eq!(of(program.keys[0].build), logical, "{on}");
         assert_eq!(of(program.keys[0].probe), logical, "{on}");

@@ -92,6 +92,7 @@ Refused:
 Runs:
 
 - Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`.
+- `ANY_VALUE(x)`: the least of a group's values, and `NULL` only where all are. DuckDB gives the first it reads, which is not the same one every time. At most three of texts run in one `GROUP BY`, counting its `MIN` and `MAX` of texts too.
 - `COUNT_IF(x > 1)`, `BOOL_OR` and `BOOL_AND` of a condition or a `BOOLEAN`. Of no rows, or of NULLs alone, each is NULL, `COUNT_IF` too, as in DuckDB; Trino's, in its dialect, is 0.
 - `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`, `VAR_SAMP`, `VAR_POP`, `COVAR_SAMP`, `COVAR_POP` and `CORR` of numbers, computed in `DOUBLE`.
 - `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same.
@@ -109,7 +110,7 @@ The few most counted groups of one text column, as `SELECT url, COUNT(*) AS c â€
 
 Refused:
 
-- Every other aggregate, such as `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
+- Every other aggregate, such as `ARG_MAX` and `STRING_AGG`.
 - `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `STDDEV(DISTINCT x)`, `MEDIAN(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
 - `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
 - A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.
@@ -227,7 +228,7 @@ It is a part of what the lists above run. These mean what they do in Trino:
 |---|---|
 | `day_of_week`, `dow` | 1 to 7, Sunday 7 |
 | `day_of_month`, `day_of_year`, `doy`, `week_of_year` | the same, also in `EXTRACT` |
-| `to_unixtime(t)`, `date(t)`, `mod(a, b)`, `approx_distinct(x)` | the same |
+| `to_unixtime(t)`, `date(t)`, `mod(a, b)`, `approx_distinct(x)`, `arbitrary(x)` | the same |
 | `date_trunc` of a `DATE` | a `DATE` |
 | `date_diff` | whole units, as `DATE_SUB` counts, from `'millisecond'` to `'year'` |
 | `trim`, `ltrim`, `rtrim` | line breaks and tabs are stripped too |

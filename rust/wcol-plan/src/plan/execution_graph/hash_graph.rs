@@ -130,7 +130,7 @@ fn pad_partials(programs: &mut [NodeProgram], aggregates: &[AggExpr]) -> WcolRes
             other => other,
         };
         combines[0].aggregates = aggregates.iter().map(padded).collect();
-        let entry = computed_catalog_column(&null, &program.catalog)?;
+        let entry = computed_catalog_column(&null, &program.catalog, |_, _| false)?;
         program.catalog.push(entry);
         program.computed.push(null);
     }

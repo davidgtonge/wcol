@@ -5,7 +5,7 @@ use super::*;
 use crate::plan::sql_parser::parse_query;
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, DateField, PrintedTime, Ticks, Type, Value,
+    Branch, CastTo, ColumnExpr, DateField, PrintedTime, Ticks, Type, Value,
 };
 use wcol_predicate::Literal;
 
@@ -365,25 +365,23 @@ fn two_columns_compare_as_one_type() {
     let compare = |op, left, right| ColumnExpr::Compare { op, left, right };
     assert_eq!(exprs("d < d"), [compare(CmpOp::Lt, D, D)]);
     assert_eq!(exprs("tz >= tz"), [compare(CmpOp::GtEq, TZ, TZ)]);
-    let midnight = [
-        ColumnExpr::DateTrunc {
-            column: D,
-            field: DateField::Day,
-            ticks: Ticks::Days,
-        },
-        ColumnExpr::Constant(Value::Int(1_000_000)),
-        ColumnExpr::Arith {
-            op: ArithOp::Mul,
-            left: 8,
-            right: 9,
-            of: Type::Int,
-        },
-    ];
-    let with = |last| [&midnight[..], &[last]].concat();
-    assert_eq!(exprs("ts = d"), with(compare(CmpOp::Eq, TS, 10)));
-    assert_eq!(exprs("d > ts"), with(compare(CmpOp::Gt, 10, TS)));
+    let midnight = ColumnExpr::AddInterval {
+        column: D,
+        ticks: Ticks::Days,
+        unit: TimeUnit::Micros,
+        months: 0,
+        add: 0,
+    };
+    assert_eq!(
+        exprs("ts = d"),
+        [midnight.clone(), compare(CmpOp::Eq, TS, 8)]
+    );
+    assert_eq!(
+        exprs("d > ts"),
+        [midnight.clone(), compare(CmpOp::Gt, 8, TS)]
+    );
     let start = exprs("DATE_TRUNC('month', d) = d");
-    assert_eq!(start.last(), Some(&compare(CmpOp::Eq, 9, 12)));
+    assert_eq!(start[2..], [midnight, compare(CmpOp::Eq, 9, 10)]);
     for filter in [
         "tz > d", "ts = tz", "dec > d", "t < ts", "u = u", "n = d", "n > u",
     ] {

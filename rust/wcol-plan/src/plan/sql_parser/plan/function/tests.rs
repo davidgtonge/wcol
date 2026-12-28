@@ -69,7 +69,7 @@ fn a_function_plans_as_the_expression_it_is() {
         ("DATESUB('Month', d, ts)", "DATE_SUB('month', d, ts)"),
         (
             "DATE_DIFF('Second', d, ts)",
-            "DATE_SUB('second', DATE_TRUNC('second', d), DATE_TRUNC('second', ts))",
+            "DATE_SUB('second', d, DATE_TRUNC('second', ts))",
         ),
         (
             "DATE_DIFF('month', d, ts)",

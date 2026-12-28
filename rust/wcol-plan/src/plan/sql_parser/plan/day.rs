@@ -122,7 +122,7 @@ impl Columns<'_, '_> {
     }
 
     /// DATE or TIMESTAMP column `id` as a TIMESTAMP that counts `unit`, no coarser than its own.
-    fn in_unit(&mut self, id: u32, unit: TimeUnit) -> Result<u32, PlanError> {
+    pub(super) fn in_unit(&mut self, id: u32, unit: TimeUnit) -> Result<u32, PlanError> {
         let ticks = match self.print(id) {
             Print::Timestamp { unit: own, .. } if own == unit => return Ok(id),
             Print::Timestamp { unit, .. } => Ticks::Of(unit),

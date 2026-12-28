@@ -6,11 +6,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow_schema::{DataType, Schema, TimeUnit};
 use datafusion::datasource::file_format::parquet::ParquetFormat;
-use datafusion::datasource::listing::ListingTable;
+use datafusion::datasource::listing::{ListingTable, ListingTableUrl};
 use datafusion::object_store::local::LocalFileSystem;
+use datafusion::object_store::ObjectMeta;
 use datafusion_catalog::default_table_source::source_as_provider;
 use datafusion_catalog::Session;
+use datafusion_common::Result;
+use datafusion_execution::cache::TableScopedPath;
 use datafusion_expr::TableScan;
+use futures::TryStreamExt;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol::{TableFile, Threads, WcolResult};
 use wcol_data::catalog::Logical;
@@ -152,27 +156,70 @@ pub async fn listed(scan: &TableScan, session: &dyn Session) -> Result<Listed, L
     if let Some(why) = why {
         return Err(Left::Table(why));
     }
-    let listed = table.list_files_for_scan(session, &[], None).await;
     // DataFusion lists them again, and says why it cannot.
-    let listed = listed.map_err(|_| Left::Table("its table's files cannot be listed"))?;
-    let files = listed.file_groups.iter().flat_map(|group| group.files());
-    let paths = files.map(|file| {
-        let path = LocalFileSystem::new().path_to_filesystem(&file.object_meta.location);
-        match file.range {
-            None => path.map_err(|_| Left::Table("a file of its table has no path")),
-            Some(_) => Err(Left::Table("its table is of parts of files")),
-        }
+    let unlisted = |_| Left::Table("its table's files cannot be listed");
+    let files = files_of(table, session).await.map_err(unlisted)?;
+    let paths = files.iter().map(|(_, file)| {
+        let path = LocalFileSystem::new().path_to_filesystem(&file.location);
+        path.map_err(|_| Left::Table("a file of its table has no path"))
     });
-    let mut paths = paths.collect::<Result<Vec<_>, _>>()?;
+    let paths = paths.collect::<Result<Vec<_>, _>>()?;
     if paths.is_empty() {
         return Err(Left::Table("its table has no files"));
     }
     if paths.len() > MOST_FILES {
         return Err(Left::Table("its table has more than 100 files"));
     }
-    paths.sort_unstable();
-    let rows = listed.statistics.num_rows.get_value().copied();
+    let rows = match kept_rows(&files, session) {
+        Some(rows) => Some(rows),
+        None => {
+            let listed = table.list_files_for_scan(session, &[], None).await;
+            let statistics = listed.map_err(unlisted)?.statistics;
+            statistics.num_rows.get_value().copied()
+        }
+    };
     Ok(Listed { paths, rows })
+}
+
+/// The files of `table` that have any bytes, as `list_files_for_scan` finds them, each with the
+/// path of the table's that names it. That also sums up the statistics of every column, which a
+/// short query of many files would feel.
+async fn files_of<'a>(
+    table: &'a ListingTable,
+    session: &dyn Session,
+) -> Result<Vec<(&'a ListingTableUrl, ObjectMeta)>> {
+    let mut files = Vec::new();
+    for path in table.table_paths() {
+        let store = session.runtime_env().object_store(path)?;
+        let ending = &table.options().file_extension;
+        let listed = path.list_all_files(session, &store, ending).await?;
+        let listed: Vec<ObjectMeta> = listed.try_collect().await?;
+        let listed = listed.into_iter().filter(|file| file.size > 0);
+        files.extend(listed.map(|file| (path, file)));
+    }
+    // Two of the table's paths may name one file.
+    files.sort_unstable_by(|(_, one), (_, other)| one.location.cmp(&other.location));
+    files.dedup_by(|(_, one), (_, other)| one.location == other.location);
+    Ok(files)
+}
+
+/// The rows of `files`, if the session has kept the statistics of each since it was last written.
+fn kept_rows(files: &[(&ListingTableUrl, ObjectMeta)], session: &dyn Session) -> Option<usize> {
+    let kept = session
+        .runtime_env()
+        .cache_manager
+        .get_file_statistic_cache()?;
+    let rows = files.iter().map(|(path, file)| {
+        let of_file = kept.get(&TableScopedPath {
+            table: path.get_table_ref().clone(),
+            path: file.location.clone(),
+        })?;
+        let is_same =
+            (of_file.meta.size, of_file.meta.last_modified) == (file.size, file.last_modified);
+        let rows = of_file.statistics.num_rows.get_value().copied();
+        rows.filter(|_| is_same)
+    });
+    rows.sum()
 }
 
 /// Whether this build of WCOL reads `tables`' files as they are compressed, which it would else say

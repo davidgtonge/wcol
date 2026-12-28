@@ -31,7 +31,7 @@ unchanged.
 | --- | --- | --- |
 | 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol-host/src/run_native/task.rs`); every job test runs whole tasks |
 | 2. One runner, two executors | Implemented, tested | `run_native(exec, sources, Executor, budget, sink)`: `Executor::Single(Order)` (`single.rs`) and `Executor::Threads(Threads)` (`threads.rs`) drive the same `Task::run_until_blocked` through the `Host` trait; `executors()` in `wcol/tests/common/jobs.rs` |
-| 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes a `Task` out of its slot in the table (`table.rs`, `Table::start`); the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
+| 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<Guarded>` (`threads/state.rs`), changed only by the call that tells the waiting threads (`Signals::change`), a worker takes a `Task` out of its slot in the table (`table.rs`, `Table::start`); the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_run_fails_with_reads_in_flight` |
@@ -213,7 +213,8 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   not "can progress". A task parks only when its last pass did none of these:
   - a step reported `STEP_PROGRESS`;
   - the session offered a read and it was taken;
-  - a spill op was pending (`spill_op` not 0);
+  - the session offered a spill op and it was taken; while it is out, that alone keeps no task
+    from parking, and its completion wakes the task;
   - a buffer moved;
   - a completion was applied.
 
@@ -592,10 +593,10 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   `wcol --memory`). Grants are built, merge fan-in included (stage 6, below). Engine memory is measured as the
   allocator's peak above the run's start (`alloc_track`, `native_bench`'s `peak_bytes`), and a
   counted run checks every reservation against it (below). Process memory is reported apart
-  from it (`native_bench`'s `counted.process`, below). **Open point:** the
-  floors overstate what tasks open with, by up to ten times on 500k at four workers (Q8: 521
-  MiB of floors, a 56 MiB peak), because a reducer's floor counts its group table at its
-  planned target. Which floor each kind declares is decided with stage 6.
+  from it (`native_bench`'s `counted.process`, below). Until stage 6 the floors were up to ten
+  times what tasks opened with, on 500k at four workers (Q8: 521 MiB of floors, a 56 MiB peak),
+  as a reducer's counted its group table at its planned target. It counts the table at its
+  opening size now, as below.
 - **The host has one budget,** given or detected. Before opening any task, it sums each task's
   floor once, as the task's own sum gives it, with its session's own structures, a constant
   and an amount a port (`run_native/floors.rs`: `floor`, `SESSION_BYTES`, `PORT_BYTES`):
@@ -855,11 +856,10 @@ for more before it spills, and spills only if the host refuses. This is the firs
 proposal's redistribution (§12). Reviewed on 2026-12-06: the approach is approved, with the
 changes below folded in. **Built 2026-12-10** (stage 6), merge fan-in on 2026-12-11.
 
-**Decided, outstanding (2026-12-10):** stage 6 keeps the three terms, floor, grant and budget,
-and keeps permanent growth (`extra_bytes`) apart from the temporary peak while a table resizes
+**Decided (2026-12-10), and built:** stage 6 keeps the three terms, floor, grant and budget, and
+keeps permanent growth (`extra_bytes`) apart from the temporary peak while a table resizes
 (`temporary_bytes`). A reducer asks for more memory before it spills, including memory that
-finished scans have released. None of the pool, `Grow` or credits is built. Q32 (a group per
-row on the subsets, the worst spiller) is the case to measure first.
+finished scans have released.
 
 - **Three terms:**
   - **floor:** what a task needs to make progress, spilling included. Reserved at open, never
@@ -1015,7 +1015,9 @@ row on the subsets, the worst spiller) is the case to measure first.
   - **Each allocation is credited back only when it is freed:** a task's floor, grants and any
     temporary bytes when it ends and its session is dropped, but for its output slots. Its
     consumers may still hold those, and give them back to be freed only later, so they stay
-    counted until the run ends. A read in flight is its scan's own buffer, in its floor.
+    counted until the run ends. A read in flight is its scan's own buffer, in its floor. One
+    that is still out when its scan ends early, with the rows its limit takes, is the exception:
+    the floor is credited, and no budget counts that buffer until the read lands (section 3).
 - **Limits:**
   - **A table much bigger than the CPU cache makes every lookup slower.** Growth is for
     avoiding a spill, not a goal of its own.
@@ -1367,7 +1369,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
    memory goes when it ends (section 5).
    - `assert_send::<StreamPoolSession>()` (done 2026-12-10);
    - per-task counters in place of the thread-local ones (done: none remain, and each task's
-     counters are `NativeRun::task_pipeline`);
+     counters are `TaskRun::pipeline`);
    - the worker pool, I/O threads, local reads, claim queues, spill to local files.
    - Tests, all in place (`thread_counts()` and `executors()` in `wcol/tests/common/jobs.rs`):
      - every query equal to the single-thread executor at 1, 2, 4 and N workers: the fixture

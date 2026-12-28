@@ -1,9 +1,7 @@
 //! A query over tables of files, here and elsewhere: its plan and its run.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol::native_job::{
@@ -11,7 +9,7 @@ use wcol::native_job::{
 };
 use wcol::query::{self, Lent, RemoteVersion};
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
-use wcol_data::stop::{Switch, Until};
+use wcol_data::stop::Until;
 use wcol_host::run_native::{Source, Threads};
 use wcol_lake::{Lake, Snapshot};
 use wcol_plan::plan::job::{
@@ -22,7 +20,7 @@ use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
 use crate::footers::DataFile;
 use crate::prefetch;
-use crate::remote::{CachedFile, Remote, PREFETCHES, REQUESTS};
+use crate::remote::{CachedFile, Remote, REQUESTS};
 use crate::tables::{Table, Version};
 
 /// What runs queries: over files on this machine, and over others where it has what reads them.
@@ -392,28 +390,11 @@ impl Planned<'_> {
             .filter_map(|request| Some((file(request.source)?, request.blocks)))
             .filter(|(file, blocks)| !file.has(blocks.clone()))
             .collect();
-        // Set once the graph has ended, as it has soon after its query is stopped.
-        let (next, ended) = (AtomicUsize::new(0), Switch::default());
-        let until = ended.until();
-        let prefetch = || {
-            while !until.is_over() {
-                let Some((file, blocks)) = requests.get(next.fetch_add(1, Ordering::Relaxed))
-                else {
-                    break;
-                };
-                // A scan that needs these blocks asks for them itself, and says why it failed.
-                let _ = file.fill(blocks.clone(), &until);
-            }
+        let fetch = |(file, blocks): &(&CachedFile, Range<u64>), until: &Until| {
+            // A scan that needs these blocks asks for them itself, and says why it failed.
+            let _ = file.fill(blocks.clone(), until);
         };
-        thread::scope(|scope| {
-            for _ in 0..PREFETCHES.min(requests.len()) {
-                // Without one, less is fetched ahead.
-                let _ = thread::Builder::new().spawn_scoped(scope, prefetch);
-            }
-            let ran = on.run_graph(exec, tables);
-            ended.set();
-            ran
-        })
+        prefetch::beside(&requests, fetch, || on.run_graph(exec, tables))
     }
 }
 

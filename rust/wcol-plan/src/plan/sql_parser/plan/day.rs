@@ -36,9 +36,7 @@ impl Columns<'_, '_> {
     /// a DATE, itself; or of a local TIMESTAMP. An instant's day is a time zone's.
     pub(super) fn day(&mut self, cast: &Expr<'_>, time: &Expr<'_>) -> Result<u32, PlanError> {
         if let Some(days) = fold::date(cast) {
-            let column = self.add(ColumnExpr::Constant(Value::Int(days * 86_400)))?;
-            let unit = TimeUnit::Seconds;
-            return self.add(ColumnExpr::Day { column, unit });
+            return self.add_printed(ColumnExpr::Constant(Value::Int(days)), Some(Print::Date));
         }
         let column = self.resolve(time)?;
         match self.print(column) {

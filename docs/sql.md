@@ -133,7 +133,7 @@ Runs:
 - `REGEXP_REPLACE(x, pattern, new, 'g')` replaces every match, and without `g` the first. Its other options are DuckDB's: `i`, `c`, `s`, `l` and the like.
 - `REGEXP_EXTRACT(x, pattern, group, options)` is what a group of the first match holds, by its number, or the whole match without one. It is `''` where nothing matches. A list of names for the groups is not supported.
 - `TRIM`, `LTRIM` and `RTRIM`, of spaces or of the characters named: `TRIM(x, '/.')` or `TRIM(LEADING '/' FROM x)`.
-- `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, `DATE_DIFF` in days, months, quarters or years, and `DATE_SUB` ([Column types](#column-types)).
+- `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, `DATE_DIFF` and `DATE_SUB` ([Column types](#column-types)).
 - In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
 
 Refused:
@@ -191,10 +191,11 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - An integer `SUM` past 64 bits that a subquery gives is exact as a result column and in a comparison. In arithmetic, `CASE`, `COALESCE`, `GREATEST` or `LEAST` of a row it is the float nearest it.
 - `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE`, `SECOND` or `MILLISECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
 - `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'millisecond'`, is a `TIMESTAMP`.
-- `DATE_DIFF` counts the boundaries crossed, and `DATE_SUB` the whole units, from `'year'` to `'millisecond'`: from 23:00 to 01:00 is a day by the first and none by the second. Between two `TIMESTAMP`s in UTC with microseconds `DATE_SUB` is exact, and DuckDB's may differ.
+- `DATE_DIFF` counts the boundaries crossed, and `DATE_SUB` the whole units, from `'year'` to `'millisecond'`, `DATE_DIFF` not in weeks: from 23:00 to 01:00 is a day by the first and none by the second. Between two `TIMESTAMP`s in UTC with microseconds `DATE_SUB` is exact, and DuckDB's may differ.
 - `CAST(x AS DATE)` of a `TIMESTAMP` that is not in UTC is its day. A text column cannot be cast to a `DATE`.
 - `INTERVAL '1 year'`, `INTERVAL '3' MONTH`, `INTERVAL 5 DAY` and `'1 day'::INTERVAL` can be added to or taken from a `DATE` or `TIMESTAMP`, a literal or a column, which gives a `TIMESTAMP`, as in DuckDB: in microseconds, or in nanoseconds of a `TIMESTAMP` in nanoseconds. An interval is one constant: whole numbers of `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century` or `millennium`, singular or plural. Months are added first, and a day past the end of the new month becomes its last day: `DATE '2020-01-31' + INTERVAL 1 MONTH` is `2020-02-29 00:00:00`. A result past the range of a `TIMESTAMP` fails the query.
-- An infinite date or time in a file prints as `infinity`, but WCOL computes with it as with any other: moved by an `INTERVAL` it is finite, where in DuckDB it stays infinite.
+- An infinite date or time in a file prints as `infinity`, and stays infinite in `DATE_TRUNC`, moved by an `INTERVAL` and cast to a `TIMESTAMP`. `DATE_SUB` of one, and `DATE_DIFF` in hours or less, is `NULL`. WCOL computes the rest as with any other date: its `EXTRACT`, its `DATE_DIFF` in days or more, and an infinite `TIMESTAMP` cast to a `DATE`, are of a year far off, where DuckDB has `NULL` or `infinity`.
+- A `DATE` past what a `TIMESTAMP` holds, the years 290309 BC to 294247, fails the query in `DATE_TRUNC`, moved by an `INTERVAL` or cast to a `TIMESTAMP`, as in DuckDB.
 - A `TIMESTAMP` in UTC takes hours and shorter units only: DuckDB moves one by days and months in its time zone. A column, a result or a sum of intervals cannot itself be an `INTERVAL`.
 - `CAST(x AS VARCHAR)` of a `DATE` or `TIMESTAMP` is DuckDB's text, a `TIMESTAMP` in UTC with `+00` after it: `2020-01-02`, `2020-01-02 03:04:05.12`, and `0044-03-15 (BC)`.
 - `STRFTIME(x, format)` of a `DATE` or `TIMESTAMP` is DuckDB's text, of one format for every row: `%Y`, `%y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%b`, `%B`, `%a`, `%A`, `%j` and `%%`, and any other text as it stands. Other codes, an empty format and one that writes more than 256 bytes are refused. A fraction of a second is dropped. A `TIMESTAMP` in UTC is written in UTC, as `EXTRACT` reads it, which is DuckDB's answer with its `TimeZone` set to `UTC`.

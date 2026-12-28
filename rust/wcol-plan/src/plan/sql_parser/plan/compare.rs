@@ -6,8 +6,8 @@ use super::filter::no_row;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::{fold, Columns, PlanError, TYPED};
 use crate::plan::sql_parser::Expr;
-use wcol_data::catalog::{ColumnKind, TimeUnit};
-use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type, Value};
+use wcol_data::catalog::ColumnKind;
+use wcol_exec::program::compute::{ColumnExpr, Type};
 use wcol_exec::program::result_columns::Print;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -108,34 +108,14 @@ impl Columns<'_, '_> {
                 _ => Err(PlanError::Unsupported("a comparison of two types")),
             },
             (Print::Date, Print::Timestamp { unit, utc: false }) => {
-                Ok((self.midnight(left, unit)?, right))
+                Ok((self.in_unit(left, unit)?, right))
             }
             (Print::Timestamp { unit, utc: false }, Print::Date) => {
-                Ok((left, self.midnight(right, unit)?))
+                Ok((left, self.in_unit(right, unit)?))
             }
             (one, other) if one == other && stored(left) && stored(right) => Ok((left, right)),
             _ => Err(PlanError::Unsupported(TYPED)),
         }
-    }
-
-    /// The start of each day of DATE column `date`, counted in `unit`.
-    fn midnight(&mut self, date: u32, unit: TimeUnit) -> Result<u32, PlanError> {
-        let seconds = self.add(ColumnExpr::DateTrunc {
-            column: date,
-            field: DateField::Day,
-            ticks: Ticks::Days,
-        })?;
-        if unit == TimeUnit::Seconds {
-            return Ok(seconds);
-        }
-        let per_second = 10i64.pow(u32::from(unit.digits()));
-        let right = self.add(ColumnExpr::Constant(Value::Int(per_second)))?;
-        self.add(ColumnExpr::Arith {
-            op: ArithOp::Mul,
-            left: seconds,
-            right,
-            of: Type::Int,
-        })
     }
 }
 

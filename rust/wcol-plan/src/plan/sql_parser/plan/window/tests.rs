@@ -291,7 +291,7 @@ fn lag_and_lead_shift_a_column() {
 
 /// FIRST_VALUE, LAST_VALUE, MIN and MAX read a row of their frame, which is SUM's: to the
 /// peers when ordered, else the partition, or as written. Their values print as their column's.
-/// Text is refused.
+/// Text is a value as any other.
 #[test]
 fn a_value_of_a_frame_is_a_row_it_picks() {
     let planned = |over: &str| {
@@ -318,12 +318,10 @@ fn a_value_of_a_frame_is_a_row_it_picks() {
         planned("min(d) OVER (PARTITION BY a)"),
         (pick(3, Pick::Least, Frame::PARTITION), Print::Date)
     );
-    for text in ["min(t)", "last_value(t)", "lag(t)"] {
-        assert_eq!(
-            refusal(&format!("SELECT {text} OVER (ORDER BY a) FROM x")),
-            "a window LAG, LEAD, FIRST_VALUE, LAST_VALUE, MIN or MAX of text",
-        );
-    }
+    assert_eq!(
+        planned("max(t) OVER (ORDER BY a)"),
+        plain(pick(2, Pick::Greatest, Frame::Peers))
+    );
 }
 
 /// A default is a column of its LAG's or LEAD's type, which the window reads too: an integer
@@ -349,6 +347,11 @@ fn a_shift_s_default_is_of_its_column_s_type() {
     let int = |value| Some(ColumnExpr::Constant(Value::Int(value)));
     assert_eq!(planned("lag(a, 1, -1)").1, int(-1));
     assert_eq!(planned("lead(d, 1, '1970-01-03')").1, int(2));
+    let none = Value::Text("none".to_string());
+    assert_eq!(
+        planned("lag(t, 1, 'none')").1,
+        Some(ColumnExpr::Constant(none))
+    );
     let (_, of, _) = planned("lag(a / 2, 1, 0)");
     assert!(matches!(
         of,
@@ -362,6 +365,7 @@ fn a_shift_s_default_is_of_its_column_s_type() {
         "lag(a, 1, d)",
         "lag(d, 1, a)",
         "lag(a, 1, t)",
+        "lag(t, 1, 0)",
     ] {
         assert_eq!(
             refusal(&format!("SELECT {default} OVER () FROM x")),

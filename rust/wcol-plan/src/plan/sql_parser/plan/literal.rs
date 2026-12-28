@@ -17,7 +17,7 @@ pub(in crate::plan::sql_parser) fn expr_to_literal(expr: &Expr<'_>) -> Option<Li
         Expr::Number(number) => number.double().map(Literal::float),
         Expr::Str(value) => Some(Literal::Text(value.to_string())),
         Expr::Binary {
-            op: BinOp::Sub,
+            op: op @ (BinOp::Sub | BinOp::Neg),
             left,
             right,
         } => match (left.as_ref(), right.as_ref()) {
@@ -25,7 +25,8 @@ pub(in crate::plan::sql_parser) fn expr_to_literal(expr: &Expr<'_>) -> Option<Li
             // A subquery's DECIMAL negated is a DECIMAL's arithmetic.
             (Expr::Int(0), Expr::Number(number)) if !matches!(number, Number::Scaled { .. }) => {
                 // Only a DOUBLE's zero has a sign.
-                let zero = if number.is_double() { -0.0 } else { 0.0 };
+                let negated = *op == BinOp::Neg && number.is_double();
+                let zero = if negated { -0.0 } else { 0.0 };
                 number.double().map(|value| Literal::float(zero - value))
             }
             _ => None,

@@ -611,8 +611,11 @@ fn a_dictionarys_text_too_long_to_send_is_refused_only_where_a_row_has_it() {
     let all = query("SELECT s FROM t");
     for refused in [json(&all).unwrap_err(), rows(&all).unwrap_err()] {
         assert_eq!(refused.class(), ErrorClass::Refused, "{refused}");
-        let said = "bytes, more than the 65523 WCOL can send in one frame";
-        assert!(refused.as_str().contains("a row takes 7"), "{refused}");
-        assert!(refused.as_str().ends_with(said), "{refused}");
+        let said = refused.as_str();
+        assert!(
+            said.contains(": a row takes 70044 bytes, more than the "),
+            "{said}"
+        );
+        assert!(said.ends_with(" WCOL can send in one frame"), "{said}");
     }
 }

@@ -178,6 +178,7 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
             .iter()
             .map(|leaf| joins_on(leaf.physical))
             .collect(),
+        is_bytes: (footer.leaves.iter().map(|leaf| leaf.physical.is_bytes())).collect(),
         rows: 0,
         values: Box::new(|_| None),
     };

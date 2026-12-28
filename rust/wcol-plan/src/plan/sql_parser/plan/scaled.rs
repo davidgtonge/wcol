@@ -13,7 +13,7 @@ use crate::plan::sql_parser::{Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Type, Value};
 use wcol_exec::program::result_columns::Print;
-use wcol_exec::program::types::{AggValue, Apply, GroupValue, Operand, ValueOp};
+use wcol_exec::program::types::{AggExpr, AggKind, AggValue, Apply, GroupValue, Operand, ValueOp};
 use wcol_predicate::CmpOp;
 
 pub(super) const PAST: PlanError =
@@ -312,6 +312,7 @@ impl Columns<'_, '_> {
         let (mut ids, scales) = self.beside(exprs, resolve)?;
         let Some(scales) = scales else {
             self.in_one_unit(&mut ids)?;
+            self.beside_truths(&mut ids)?;
             let of = self.common_type(&ids)?;
             for id in &mut ids {
                 *id = self.as_type(*id, of)?;
@@ -360,14 +361,17 @@ pub(super) enum Held {
     Decimal(u8),
     Int,
     Float,
+    /// 1 or 0, which counts as that number beside another.
+    Truth,
 }
 
 impl Held {
     /// What `op` gives of two numbers held so, neither a DECIMAL.
     fn result(op: ValueOp, [left, right]: [Self; 2]) -> Self {
         match op {
-            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Self::Int,
+            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Self::Truth,
             _ if op.floats(left == Self::Float, right == Self::Float) => Self::Float,
+            _ if left == Self::Truth => Self::Int,
             _ => left,
         }
     }
@@ -433,7 +437,23 @@ impl Groups {
         };
         match computed {
             Some(&Held::Decimal(scale)) => Print::Decimal { scale },
-            _ => (self.column(source)).map_or(Print::Plain, |id| cols.print(id)),
+            Some(Held::Truth) => Print::Boolean,
+            _ => match (self.column(source)).map_or(Print::Plain, |id| cols.print(id)) {
+                Print::Boolean if self.adds(source) => Print::Plain,
+                print => print,
+            },
+        }
+    }
+
+    /// Whether result column `source` is a sum, or a value and a number.
+    fn adds(&self, source: OutputSource) -> bool {
+        let aggregate = match source {
+            OutputSource::Aggregate(at) => self.agg.aggregates.get(at as usize),
+            OutputSource::Key(_) | OutputSource::Column(_) => None,
+        };
+        match aggregate {
+            Some(AggExpr::Of { kind, offset, .. }) => *kind == AggKind::Sum || *offset != 0,
+            _ => false,
         }
     }
 
@@ -462,7 +482,7 @@ impl Groups {
                     "text in an expression over aggregates, but under TRY_CAST",
                 )),
                 (_, Print::Plain, Some(Type::Float)) => Ok(Held::Float),
-                (_, Print::Plain, _) => Ok(Held::Int),
+                (_, Print::Plain | Print::Boolean, _) => Ok(Held::Int),
                 _ => Err(PlanError::Unsupported(TYPED)),
             }
         };
@@ -531,7 +551,12 @@ impl Groups {
             ValueOp::Compare(CmpOp::NotEq) => (ValueOp::Compare(CmpOp::Eq), left),
             _ => return Ok(None),
         };
-        Ok(Some(self.apply(op, left, right, Held::Int)))
+        Ok(Some(self.apply(
+            op,
+            left,
+            right,
+            Held::result(op, [Held::Int; 2]),
+        )))
     }
 
     /// `op` of `operands`, those a query writes as numbers `literals`.
@@ -553,7 +578,7 @@ impl Groups {
         }
         let scale = |held| match held {
             Held::Decimal(scale) => Some(scale),
-            Held::Int => Some(0),
+            Held::Int | Held::Truth => Some(0),
             Held::Float => None,
         };
         let (false, [Some(a), Some(b)]) = (op == ValueOp::Div, both.map(scale)) else {
@@ -596,7 +621,7 @@ impl Groups {
                 let by = Operand::Int(units(scale)?);
                 self.apply(ValueOp::Div, operand, by, Held::Float)
             }
-            Held::Int | Held::Float => operand,
+            Held::Int | Held::Float | Held::Truth => operand,
         })
     }
 
@@ -609,7 +634,7 @@ impl Groups {
         match self.held(operand, cols)? {
             held @ Held::Decimal(_) => self.float(operand, held),
             // A number times 1.0 is the float it casts to.
-            Held::Int | Held::Float => {
+            Held::Int | Held::Float | Held::Truth => {
                 let one = Operand::Float(1f64.to_bits());
                 Ok(self.apply(ValueOp::Mul, operand, one, Held::Float))
             }

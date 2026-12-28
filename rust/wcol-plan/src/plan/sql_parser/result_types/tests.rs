@@ -60,6 +60,21 @@ fn a_column_keeps_its_type_and_a_star_gives_them_all() {
 }
 
 #[test]
+fn a_condition_is_a_boolean() {
+    for value in [
+        "small > 1",
+        "small IS NULL",
+        "NOT flag",
+        "contains(strftime(day, '%Y'), '2')",
+        "strftime(day, '%Y') ILIKE 'x'",
+        "CAST(small AS BOOLEAN)",
+        "TRUE",
+    ] {
+        assert_eq!(of(value), Boolean, "{value}");
+    }
+}
+
+#[test]
 fn a_written_time_is_a_text() {
     assert_eq!(of("strftime(day, '%Y')"), Text);
 }
@@ -149,7 +164,7 @@ fn a_window_is_typed_as_its_function() {
 #[test]
 fn an_expression_is_typed_by_its_parts() {
     let day = Timestamp {
-        unit: TimeUnit::Seconds,
+        unit: TimeUnit::Micros,
         utc: false,
     };
     for (value, ty) in [
@@ -186,6 +201,7 @@ fn an_expression_is_typed_by_its_parts() {
         ("DATE_TRUNC('hour', at)", AT),
         ("DATE_TRUNC('minute', toDateTime(big))", Int64),
         ("DATE_DIFF('day', day, day)", Int53),
+        ("DATE_DIFF('millisecond', day, day)", Int64),
         ("ABS(small)", Int53),
         ("ABS(big)", Int64),
         ("SIGN(x)", Int32),

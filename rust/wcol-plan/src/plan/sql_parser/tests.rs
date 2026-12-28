@@ -379,7 +379,6 @@ fn parse_case_when() {
         "SELECT CASE ELSE 1 END FROM t",
         "SELECT CASE END FROM t",
         "SELECT CASE WHEN a = 1 THEN b FROM t",
-        "SELECT CASE WHEN 'a' THEN b END FROM t",
         "SELECT CASE WHEN a = 1 b END FROM t",
     ] {
         assert!(parse_query(sql).is_err(), "accepted {sql}");
@@ -403,13 +402,13 @@ fn parenthesised_predicates_and_expressions() {
         "SELECT COUNT(*) FROM t WHERE (a) = 2",
         "SELECT COUNT(*) FROM t WHERE ((a + 1)) = 2",
         "SELECT COUNT(*) FROM t WHERE (length(a)) = 2",
+        "SELECT COUNT(*) FROM t WHERE (a = 1) = 2",
     ] {
         let q = parse_query(sql).unwrap();
         assert!(matches!(q.where_, Some(Expr::Compare { .. })), "{sql}");
     }
     for sql in [
         "SELECT COUNT(*) FROM t WHERE (a = 1",
-        "SELECT COUNT(*) FROM t WHERE (a = 1) = 2",
         "SELECT COUNT(*) FROM t WHERE (a + 1) b",
     ] {
         assert!(parse_query(sql).is_err(), "accepted {sql}");

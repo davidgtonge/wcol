@@ -13,6 +13,7 @@ pub(super) fn constant(expr: &Expr<'_>) -> bool {
         expr,
         Expr::Int(_) | Expr::Number(_) | Expr::Str(_) | Expr::Subquery(_)
     ) || fold::is_constant(expr)
+        || matches!(expr, Expr::Cast { .. } if matches!(fold::operand(expr.clone()), Expr::Int(_)))
 }
 
 /// `query`, and each query in it, with each constant beside its keys one key more, by its place in

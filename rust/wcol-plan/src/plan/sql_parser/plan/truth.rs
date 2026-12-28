@@ -4,7 +4,7 @@ use super::filter::collect_filters;
 use super::{Columns, PlanError};
 use crate::plan::sql_parser::lower::negate;
 use crate::plan::sql_parser::walk::{children, children_mut};
-use crate::plan::sql_parser::{fold, Expr, Function};
+use crate::plan::sql_parser::{fold, AggFn, Expr, Function};
 use wcol_exec::program::compute::{Branch, ColumnExpr, Type, Value};
 use wcol_exec::program::result_columns::Print;
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -85,6 +85,21 @@ impl Columns<'_, '_> {
             }
             _ => Err(PlanError::Unsupported(
                 "a cast to BOOLEAN but of a number or a BOOLEAN",
+            )),
+        }
+    }
+
+    /// `func` as one of the numbers `arg` holds, a truth's 1s and 0s of an aggregate of conditions,
+    /// which is refused of anything else.
+    pub(super) fn of_numbers(&mut self, func: AggFn, arg: &Expr<'_>) -> Result<AggFn, PlanError> {
+        let AggFn::Truths(truths) = func else {
+            return Ok(func);
+        };
+        let id = self.resolve(arg)?;
+        match self.print(id) {
+            Print::Boolean => Ok(truths.of_numbers()),
+            _ => Err(PlanError::Unsupported(
+                "a BOOL_OR, BOOL_AND or COUNT_IF of a value that is no condition",
             )),
         }
     }

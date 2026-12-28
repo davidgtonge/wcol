@@ -54,7 +54,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
         &[
-            "A22", "A23", "A24", "A30", "A33", "A34", "A35", "A46", "A47", "A51", "S18",
+            "A22", "A23", "A24", "A30", "A33", "A34", "A46", "A47", "A51", "S18",
         ],
     ),
     (

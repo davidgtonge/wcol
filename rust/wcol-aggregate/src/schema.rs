@@ -3,6 +3,7 @@
 //! [`put_key`] writes a key from one value per part.
 
 use core::ops::Range;
+use core::slice;
 
 use crate::agg::{self, Agg};
 use crate::arena::Kind;
@@ -69,10 +70,20 @@ impl AggKind {
     }
 }
 
+/// What a key part's values are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    Int,
+    Float,
+    String,
+}
+
 /// What every partial frame of a job carries, fixed by the plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Schema {
     key_parts: usize,
+    /// The bits of the parts of [`KeyKind::Float`], and of [`KeyKind::String`]: no part is in
+    /// both.
     float_keys: u32,
     string_keys: u32,
     specs: Vec<AggSpec>,
@@ -134,18 +145,12 @@ pub struct AggSpec {
 }
 
 impl Schema {
-    /// A schema of `key_parts` key parts, the parts in `float_keys` floats and those in
-    /// `string_keys` strings. With an [`AggKind::CountDistinct`] aggregate, rows are
-    /// (group, value) pairs whose value is the last key part, and every such aggregate must count
-    /// it (the same wire column).
-    pub fn new(
-        key_parts: usize,
-        float_keys: u32,
-        string_keys: u32,
-        specs: Vec<AggSpec>,
-    ) -> Result<Self, ConfigError> {
-        let within = |mask: u32| key_parts == 32 || mask >> key_parts == 0;
-        if key_parts > 32 || !within(float_keys | string_keys) || float_keys & string_keys != 0 {
+    /// A schema of a key part of each of `key_kinds`, 32 at most. With an
+    /// [`AggKind::CountDistinct`] aggregate, rows are (group, value) pairs whose value is the last
+    /// key part, and every such aggregate must count it (the same wire column).
+    pub fn new(key_kinds: &[KeyKind], specs: Vec<AggSpec>) -> Result<Self, ConfigError> {
+        let key_parts = key_kinds.len();
+        if key_parts > 32 {
             return Err(ConfigError::Invalid(Invalid::KeyParts));
         }
         if key_parts == 0 && specs.is_empty() {
@@ -154,14 +159,14 @@ impl Schema {
         if !specs.iter().all(|s| s.kind.keeps(s.agg)) {
             return Err(ConfigError::Invalid(Invalid::AggregateState));
         }
-        let keys = keys(key_parts, float_keys, string_keys, &specs)?;
+        let keys = keys(key_kinds, &specs)?;
         let aggs: Vec<Agg> = specs.iter().map(|s| s.agg).collect();
         let proofs = Proofs::none(key_parts, &specs);
         let columns = columns::Layout::new(&aggs, &proofs.counts_rows);
         let mut schema = Self {
             key_parts,
-            float_keys,
-            string_keys,
+            float_keys: parts_of(KeyKind::Float, key_kinds),
+            string_keys: parts_of(KeyKind::String, key_kinds),
             specs,
             aggs,
             keys,
@@ -278,6 +283,15 @@ impl Schema {
 
     pub fn key_parts(&self) -> usize {
         self.key_parts
+    }
+
+    /// What key part `part`'s values are.
+    pub fn key_kind(&self, part: usize) -> KeyKind {
+        match (self.is_string(part), self.is_float(part)) {
+            (true, _) => KeyKind::String,
+            (false, true) => KeyKind::Float,
+            (false, false) => KeyKind::Int,
+        }
     }
 
     /// Bit `p` set when key part `p` is a float.
@@ -485,33 +499,29 @@ fn parts_mask(parts: usize) -> u32 {
     }
 }
 
+/// The bits of the parts of `kind`, of 32 parts at most.
+fn parts_of(kind: KeyKind, kinds: &[KeyKind]) -> u32 {
+    let parts = kinds.iter().enumerate().filter(|&(_, &k)| k == kind);
+    parts.fold(0, |mask, (part, _)| mask | 1 << part)
+}
+
 /// What a schema's rows are keyed by: groups, or with an [`AggKind::CountDistinct`], (group, value)
 /// pairs, which fold into groups of the same parts but the last, counted by COUNTs.
-pub(crate) fn keys(
-    key_parts: usize,
-    float_keys: u32,
-    string_keys: u32,
-    specs: &[AggSpec],
-) -> Result<Keys, ConfigError> {
-    let layout = |parts: Range<usize>| {
-        let strings = parts
-            .clone()
-            .filter(|p| (string_keys >> p) & 1 == 1)
-            .count();
-        Layout::new(parts.len() - strings, strings)
+fn keys(kinds: &[KeyKind], specs: &[AggSpec]) -> Result<Keys, ConfigError> {
+    let layout = |kinds: &[KeyKind]| {
+        let strings = kinds.iter().filter(|&&k| k == KeyKind::String).count();
+        Layout::new(kinds.len() - strings, strings)
     };
     let mut distinct = specs.iter().filter(|s| s.kind == AggKind::CountDistinct);
     let Some(first) = distinct.next() else {
-        return Ok(Keys::Groups(layout(0..key_parts)));
+        return Ok(Keys::Groups(layout(kinds)));
     };
-    if key_parts == 0 {
+    let Some((value, group)) = kinds.split_last() else {
         return Err(ConfigError::Invalid(Invalid::DistinctWithoutValue));
-    }
+    };
     if distinct.any(|s| s.column != first.column) {
         return Err(ConfigError::Invalid(Invalid::DistinctColumns));
     }
-    let last = key_parts - 1;
-    let group = (1u32 << last) - 1;
     let counts = specs.iter().map(|&s| match s.kind {
         AggKind::CountDistinct => AggSpec {
             kind: AggKind::Count,
@@ -519,14 +529,9 @@ pub(crate) fn keys(
         },
         _ => s,
     });
-    let output = Schema::new(
-        last,
-        float_keys & group,
-        string_keys & group,
-        counts.collect(),
-    )?;
+    let output = Schema::new(group, counts.collect())?;
     Ok(Keys::Pairs {
-        value: layout(last..key_parts),
+        value: layout(slice::from_ref(value)),
         output: Box::new(output),
     })
 }

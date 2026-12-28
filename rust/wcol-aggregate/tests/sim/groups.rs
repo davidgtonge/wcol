@@ -157,7 +157,7 @@ fn an_ungrouped_aggregate_over_no_rows_outputs_one_empty_row() {
             agg: Agg::SumInt,
         },
     ];
-    let schema = Schema::new(0, 0, 0, specs).unwrap();
+    let schema = Schema::new(&[], specs).unwrap();
     let mut end = vec![0; HEADER_BYTES];
     encode_frame(FRAME_END, 0, &[], &mut end).unwrap();
     let empty_row = Summary::from([(vec![], vec![(0, None), (0, None)])]);

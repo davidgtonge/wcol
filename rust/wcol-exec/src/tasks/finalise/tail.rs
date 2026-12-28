@@ -35,17 +35,23 @@ pub(crate) struct Tail {
     sums: Vec<u32>,
     pub(crate) sink: RowSink,
     rows: Rows,
-    /// What the rows `whole` waits for need at once, until they have left: each batch's room
-    /// until it is gathered ([`OwnedWcolBatch::gather_bytes`]), and [`whole_row_bytes`] a row.
-    held: usize,
-    /// What gathering those rows copies ([`Self::copied`]).
+    held: Held,
+    /// The most a batch of gathered rows holds, but for one row past it.
+    batch_bytes: usize,
+}
+
+/// What the rows a tail's whole steps wait for take, until they have left.
+#[derive(Default)]
+struct Held {
+    /// What they need at once: each batch's room until it is gathered
+    /// ([`OwnedWcolBatch::gather_bytes`]), and [`whole_row_bytes`] a row.
+    bytes: usize,
+    /// What gathering them copies ([`Tail::copied`]).
     copied: usize,
-    /// The dictionaries `held` counts, by where their entries are
+    /// The dictionaries `bytes` counts, by where their entries are
     /// ([`DictEntries::place`](wcol_data::DictEntries::place)): a slot's batches share one a
     /// row group and column, and the batches held keep each alive.
     counted: HashSet<usize>,
-    /// The most a batch of gathered rows holds, but for one row past it.
-    batch_bytes: usize,
 }
 
 /// The rows a tail's whole steps take.
@@ -128,9 +134,7 @@ impl Tail {
             sums: Vec::new(),
             sink: open_sink(sink, slot_bytes).map_err(FinaliseError::tail)?,
             rows: Rows::Coming(Vec::new()),
-            held: 0,
-            copied: 0,
-            counted: HashSet::new(),
+            held: Held::default(),
             batch_bytes: slot_bytes,
         };
         match input {
@@ -220,12 +224,16 @@ impl Tail {
             return Err(FinaliseError::tail("rows after their end"));
         };
         if batch.row_count() > 0 {
-            let counted = &mut self.counted;
+            let Held {
+                bytes,
+                copied,
+                counted,
+            } = &mut self.held;
             // Its place in the list, whose room may be twice its length.
-            self.held += 2 * size_of::<OwnedWcolBatch>()
+            *bytes += 2 * size_of::<OwnedWcolBatch>()
                 + batch.gather_bytes(|dictionary| counted.insert(dictionary.place()))
                 + batch.row_count() * whole_row_bytes(&self.whole);
-            self.copied += batch.plain_bytes();
+            *copied += batch.plain_bytes();
             held.push(batch);
         }
         Ok(())
@@ -234,7 +242,7 @@ impl Tail {
     /// What the rows its whole steps wait for need at once, for its task to have granted before
     /// it reads on: past its floor, which counts only a slot's rows as they pass.
     pub(crate) fn held(&self) -> usize {
-        self.held
+        self.held.bytes
     }
 
     /// What gathering the rows held copies: a column at a time, each batch's let go once it is, so
@@ -242,12 +250,12 @@ impl Tail {
     /// allocator's pages with those not copied yet, so the process may hold every row twice until
     /// the last goes, and until the allocator gives back what it keeps of them.
     pub(crate) fn copied(&self) -> usize {
-        self.copied
+        self.held.copied
     }
 
     /// The rows held, which it holds no more.
     pub(crate) fn take_held(&mut self) -> Vec<OwnedWcolBatch> {
-        self.forget();
+        self.held = Held::default();
         match &mut self.rows {
             Rows::Coming(held) => std::mem::take(held),
             Rows::Leaving(_) => Vec::new(),
@@ -313,13 +321,8 @@ impl Tail {
             }
         }
         self.rows = Rows::Coming(Vec::new());
-        self.forget();
+        self.held = Held::default();
         Ok(true)
-    }
-
-    /// Count no rows as held.
-    fn forget(&mut self) {
-        (self.held, self.copied, self.counted) = (0, 0, HashSet::new());
     }
 
     /// Whether a limit has all the rows it takes.

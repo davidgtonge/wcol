@@ -23,10 +23,11 @@ use wcol_data::mask::for_each_set;
 use wcol_data::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
 /// The most `window`'s values take for each row, each with whether it has one: a sum's, whatever
-/// it sums, before it narrows, which is more than the row that a text is another's of; and the place of each row a limit keeps. Its order of the rows
-/// takes a sort's room ([`SORT_ROW_BYTES`](super::sort::SORT_ROW_BYTES)), which a sliding float
-/// sum ([`Sum::leaving`]), a sliding least value ([`Extremes`]) and integers as they narrow then
-/// have.
+/// it sums, before it narrows; and the place of each row a limit keeps. A window of texts holds
+/// the 4 bytes of a row's number there and no text, however long: the texts stay once in the
+/// column it reads ([`ColData::Picked`]). Its order of the rows takes a sort's room
+/// ([`SORT_ROW_BYTES`](super::sort::SORT_ROW_BYTES)), which a sliding float sum
+/// ([`Sum::leaving`]), a sliding least value ([`Extremes`]) and integers as they narrow then have.
 pub fn window_row_bytes(window: &Window) -> usize {
     let kept = window.at_most().map_or(0, |_| size_of::<usize>());
     let value = match window.function {
@@ -63,15 +64,30 @@ pub(crate) fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> WcolRe
         return Ok(());
     }
     let mut kept = None;
+    // The last window's order of the rows, for the next to take if it has the same keys.
+    let mut last: Option<(&Window, Vec<usize>)> = None;
     for window in windows {
-        let mut sorted = rows.order();
-        let values = window_column(&rows.columns, &mut sorted, window)?;
+        let reads = Reads::of(&rows.columns, window)?;
+        let mut sorted = match last.take() {
+            Some((last, sorted)) if same_order(last, window) => sorted,
+            // Let go first: the room is for one order at a time.
+            other => {
+                drop(other);
+                let mut sorted = rows.order();
+                let keys = [&reads.partition[..], &reads.order[..]].concat();
+                order_rows(&mut sorted, &rows.columns, &keys);
+                sorted
+            }
+        };
+        let values = window_column(&reads, &sorted, window.function)?;
         if let Some(most) = window.at_most() {
             let Values::Int(ranks) = &values else {
                 return Err("a rank whose values are not integers".into());
             };
             sorted.retain(|&row| ranks[row] as u64 <= most);
             kept = Some(sorted);
+        } else {
+            last = Some((window, sorted));
         }
         rows.columns.push(values.column(window.column));
     }
@@ -116,20 +132,22 @@ pub(crate) fn first_rows(
     Ok(kept)
 }
 
-/// `window`'s value at each row of `columns`. `sorted` is the rows as they came, which those
-/// tied on every key of the window keep; it leaves them in the window's order.
+/// Whether `a` and `b` order the rows alike.
+fn same_order(a: &Window, b: &Window) -> bool {
+    a.partition == b.partition && a.order == b.order
+}
+
+/// `function`'s value at each row, of what it `reads`. `sorted` is the rows in its window's
+/// order, those tied on every key as they came.
 fn window_column(
-    columns: &[PlainCol],
-    sorted: &mut [usize],
-    window: &Window,
+    reads: &Reads<'_>,
+    sorted: &[usize],
+    function: WindowFunction,
 ) -> WcolResult<Values> {
-    let reads = Reads::of(columns, window)?;
-    let mut values = Values::of(window.function, &reads, sorted.len())?;
-    let keys = [&reads.partition[..], &reads.order[..]].concat();
-    order_rows(sorted, columns, &keys);
+    let mut values = Values::of(function, reads, sorted.len())?;
     // Room for every row at once, where the sort's was: it never grows past it.
     let mut extremes = Extremes {
-        places: VecDeque::with_capacity(match window.function {
+        places: VecDeque::with_capacity(match function {
             WindowFunction::Pick {
                 row: Pick::Least | Pick::Greatest,
                 ..
@@ -146,13 +164,7 @@ fn window_column(
                 .take_while(|&&at| reads.tied(&reads.partition, first, at))
                 .count();
         extremes.clear(start);
-        reads.fill_partition(
-            window.function,
-            sorted,
-            start..end,
-            &mut extremes,
-            &mut values,
-        )?;
+        reads.fill_partition(function, sorted, start..end, &mut extremes, &mut values)?;
         start = end;
     }
     Ok(values)

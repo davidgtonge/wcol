@@ -193,9 +193,30 @@ pub(crate) fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> WcolR
     Ok(())
 }
 
-/// Put the rows `order` names in the order of `keys`, those tied on every key as they were.
+/// Put the rows `order` names in the order of `keys`, those tied on every key as they were: by the
+/// first key, then those tied on it by the rest. So most rows are compared on one column, and
+/// one of integers, as dates and timestamps are, by its values alone.
 pub(crate) fn order_rows(order: &mut [usize], columns: &[PlainCol], keys: &[(usize, RowSortKey)]) {
-    order.sort_by(|&a, &b| cmp_rows(columns, keys, a, b));
+    let Some((&(slot, RowSortKey { order: by, .. }), rest)) = keys.split_first() else {
+        return;
+    };
+    let column = &columns[slot];
+    match &column.data {
+        ColData::I64(values) if order.iter().all(|&row| column.present[row] != 0) => {
+            // An integer is less than another where its complement is greater.
+            let flip = if by.descending { -1 } else { 0 };
+            order.sort_by_key(|&row| values[row] ^ flip);
+        }
+        _ => order.sort_by(|&a, &b| cmp_cell(columns, column, a, b, by)),
+    }
+    if rest.is_empty() {
+        return;
+    }
+    for tied in order.chunk_by_mut(|&a, &b| cmp_cell(columns, column, a, b, by).is_eq()) {
+        if tied.len() > 1 {
+            order_rows(tied, columns, rest);
+        }
+    }
 }
 
 pub(crate) fn cmp_rows(

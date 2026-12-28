@@ -269,12 +269,12 @@ fn offset(bound: FrameBound, unbounded: FrameBound) -> Result<Option<i64>, PlanE
 const FRAMES: &str = "a RANGE frame other than from the partition's first row to the current row \
                       or its last, or a GROUPS frame";
 
-/// How column `id` prints: one of `windows`' that takes another's values as that does, and any
-/// other of theirs plain.
-pub(super) fn print(id: u32, windows: &[types::Window], cols: &Columns<'_, '_>) -> Print {
+/// The column whose values column `id` holds: itself, or of one of `windows`' the one that it
+/// takes them from, if it does.
+pub(super) fn column(id: u32, windows: &[types::Window]) -> Option<u32> {
     match windows.iter().find(|window| window.column == id) {
-        Some(window) => (window.function.picks()).map_or(Print::Plain, |of| cols.print(of)),
-        None => cols.print(id),
+        Some(window) => window.function.picks(),
+        None => Some(id),
     }
 }
 

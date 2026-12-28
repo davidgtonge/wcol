@@ -134,7 +134,7 @@ impl<'q, 'a> Groups<'q, 'a> {
                 | Expr::Number(_)
                 | Expr::Subquery(_) => true,
                 Expr::Binary {
-                    op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+                    op: BinOp::Add | BinOp::Sub | BinOp::Neg | BinOp::Mul | BinOp::Div,
                     ..
                 }
                 | Expr::Compare { .. }

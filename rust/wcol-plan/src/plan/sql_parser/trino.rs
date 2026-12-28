@@ -374,7 +374,7 @@ impl<'c, 'a> Names<'c, 'a> {
             _ => false,
         };
         match op {
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Concat => Ok(()),
+            BinOp::Add | BinOp::Sub | BinOp::Neg | BinOp::Mul | BinOp::Concat => Ok(()),
             // There of integers it is an integer, and by 0 an error or an infinity.
             BinOp::Div if by_a_number && (self.is_double(left) || self.is_double(right)) => Ok(()),
             BinOp::Div => Err("a division that may be of integers or by 0"),

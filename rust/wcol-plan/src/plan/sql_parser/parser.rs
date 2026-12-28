@@ -306,9 +306,7 @@ impl<'a> Parser<'a> {
         if matches!(self.cur.kind, TokKind::Int | TokKind::Num) {
             let token = self.cur;
             self.bump()?;
-            token
-                .lex
-                .parse::<f64>()
+            number::<f64>(token.lex)
                 .ok()
                 .filter(|value| value.is_finite())
                 .ok_or(ParseError::unsupported(
@@ -387,8 +385,7 @@ impl<'a> Parser<'a> {
             let t = self.cur;
             self.bump()?;
             // The lexer gives digits alone, which only fail to parse when they are too many.
-            t.lex
-                .parse::<u64>()
+            number::<u64>(t.lex)
                 .map_err(|_| ParseError::unsupported("an integer past 64 bits", t.start))
         } else {
             Err(ParseError::unsupported("expected integer", self.cur.start))

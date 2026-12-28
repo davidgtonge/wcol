@@ -3,14 +3,20 @@
 
 use crate::transport::spill::{HostOp, Run};
 
+/// The codes, which `src/runtime/host` copies (`tests/ffi-mirrors.test.ts`).
+const SPILL_OP_RUN_PUT: u8 = 5;
+const SPILL_OP_RUN_COMMIT: u8 = 6;
+const SPILL_OP_RUN_READ: u8 = 7;
+const SPILL_OP_GROW: u8 = 8;
+
 /// `op`'s code: 0 for none.
 pub(super) fn code(op: Option<HostOp>) -> u8 {
     match op {
         None => 0,
-        Some(HostOp::Put(_)) => 5,
-        Some(HostOp::Commit) => 6,
-        Some(HostOp::Read(_)) => 7,
-        Some(HostOp::Grow(_)) => 8,
+        Some(HostOp::Put(_)) => SPILL_OP_RUN_PUT,
+        Some(HostOp::Commit) => SPILL_OP_RUN_COMMIT,
+        Some(HostOp::Read(_)) => SPILL_OP_RUN_READ,
+        Some(HostOp::Grow(_)) => SPILL_OP_GROW,
     }
 }
 

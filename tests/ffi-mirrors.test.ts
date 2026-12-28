@@ -44,7 +44,7 @@ const FAMILIES: readonly { readonly prefix: string; readonly rust: string; reado
   },
   {
     prefix: "SPILL_OP_",
-    rust: "rust/wcol-exec/src/transport/spill.rs",
+    rust: "rust/wcol-exec/src/ffi/pool/op.rs",
     ts: {
       SPILL_OP_RUN_PUT: "src/runtime/host/spill-r2-pool-driver.ts",
       SPILL_OP_RUN_COMMIT: "src/runtime/host/spill-r2-pool-driver.ts",

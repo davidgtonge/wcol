@@ -292,7 +292,11 @@ fn a_subquerys_integer_sum_past_64_bits_is_a_number() {
     assert!(planned(&format!("SELECT n FROM t WHERE n < {sum}")).is_ok());
 
     let plan = planned(&format!("SELECT SUM(n) - {sum} FROM t")).unwrap();
-    let agg = plan.aggregate().unwrap();
+    assert_eq!(of_zeros(plan.aggregate().unwrap()), -past);
+}
+
+/// The last value `agg` computes of a group whose keys and aggregates are 0, an integer.
+fn of_zeros(agg: &Aggregate) -> i128 {
     let mut values: Vec<i128> = Vec::new();
     for value in &agg.computed {
         let int = |value| Some(types::Num::Int(value));
@@ -309,7 +313,33 @@ fn a_subquerys_integer_sum_past_64_bits_is_a_number() {
             other => panic!("{other:?}"),
         });
     }
-    assert_eq!(values.last(), Some(&-past));
+    values.pop().unwrap()
+}
+
+/// A group's DECIMAL is computed exactly with another past 64 bits, a subquery's or one written, in
+/// the smaller of their units; with more than 18 digits after its point it is refused.
+#[test]
+fn a_groups_decimal_is_exact_beside_one_past_64_bits() {
+    let past = i128::from(i64::MAX) + 5;
+    let computed = |sql: &str, scale| {
+        let answers = [Answer::Values(vec![sql_parser::Value::Decimal {
+            units: past,
+            scale,
+        }])];
+        let (query, items) = inline(&parse_query(sql).unwrap(), &answers).unwrap();
+        let (plan, _) = plan_lowered(query, &items, &columns())?;
+        Ok::<_, PlanError>(of_zeros(plan.aggregate().unwrap()))
+    };
+    let subquery = "SELECT SUM(m) - (SELECT SUM(m) FROM t) FROM t";
+    assert_eq!(computed(subquery, 2), Ok(-past));
+    assert_eq!(computed(subquery, 0), Ok(-past * 100));
+    assert_eq!(computed(subquery, 4), Ok(-past));
+    let written = "SELECT SUM(m) - 92233720368547758.12 FROM t";
+    assert_eq!(computed(written, 2), Ok(-past));
+    let fits = "SELECT SUM(m) - 92233720368547758 FROM t";
+    assert_eq!(computed(fits, 2), Ok(-9_223_372_036_854_775_800));
+    let product = "SELECT SUM(m) * (SELECT SUM(m) FROM t) FROM t";
+    assert_eq!(computed(product, 17), Err(PAST));
 }
 
 /// `-x` gives a DOUBLE's zero the other sign, which `0 - x` does not; no other number's has one.

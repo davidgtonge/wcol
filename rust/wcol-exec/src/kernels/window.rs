@@ -480,8 +480,7 @@ impl Values {
                 Self::Float(vec![0.0; rows], vec![0; rows])
             }
             (WindowFunction::Aggregate { of, .. }, None) => {
-                let kind = of.kind();
-                return Err(format!("window {kind} of a column that is not a number").into());
+                return Err(format!("window {of} of a column that is not a number").into());
             }
             (WindowFunction::Shift { .. } | WindowFunction::Pick { .. }, None) => {
                 return Err("a window takes values of a column that is not a number".into())

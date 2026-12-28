@@ -411,11 +411,7 @@ mod tests {
     /// fits no memory.
     #[test]
     fn a_scan_without_a_floor_is_not_too_large() {
-        let sum = AggExpr {
-            kind: AggKind::Sum,
-            column: Some(9),
-            offset: 0,
-        };
+        let sum = AggExpr::of(AggKind::Sum, 9);
         let combine = Combine {
             group_by: Vec::new(),
             aggregates: vec![sum],

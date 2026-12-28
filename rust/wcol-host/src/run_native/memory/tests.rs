@@ -469,11 +469,6 @@ pub fn reducer(group_by: u32, target: SpillTarget) -> HashReducerProgram {
         max_rep: 0,
         null_free: false,
     };
-    let agg = |kind, column| AggExpr {
-        kind,
-        column,
-        offset: 0,
-    };
     HashReducerProgram {
         producer_count: 2,
         catalog: vec![
@@ -483,7 +478,7 @@ pub fn reducer(group_by: u32, target: SpillTarget) -> HashReducerProgram {
             column("Price", PhysicalType::Double),
         ],
         group_by: vec![group_by],
-        aggregates: vec![agg(AggKind::CountStar, None), agg(AggKind::Sum, Some(3))],
+        aggregates: vec![AggExpr::CountStar, AggExpr::of(AggKind::Sum, 3)],
         skip: 0,
         fetch: None,
         cut: wcol_aggregate::Cut::None,

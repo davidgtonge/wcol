@@ -129,11 +129,7 @@ pub(super) fn compare(column: u32, op: CmpOp, value: i64) -> Predicate {
 }
 
 pub(super) fn example() -> WcolLogicalPlan {
-    let avg = AggExpr {
-        kind: AggKind::Avg,
-        column: Some(1),
-        offset: 0,
-    };
+    let avg = AggExpr::of(AggKind::Avg, 1);
     WcolLogicalPlan {
         filter: vec![compare(2, CmpOp::Gt, 30)],
         ..grouped(vec![0, 1, 2], vec![0], vec![avg])
@@ -141,11 +137,7 @@ pub(super) fn example() -> WcolLogicalPlan {
 }
 
 pub(super) fn sum_column() -> WcolLogicalPlan {
-    let sum = AggExpr {
-        kind: AggKind::Sum,
-        column: Some(0),
-        offset: 0,
-    };
+    let sum = AggExpr::of(AggKind::Sum, 0);
     grouped(vec![0], Vec::new(), vec![sum])
 }
 
@@ -268,11 +260,7 @@ pub(super) fn export_config(partitioned: bool) -> PhysicalPlannerConfig {
 }
 
 pub(super) fn grouped_count(keys: Vec<u32>) -> WcolLogicalPlan {
-    let count = AggExpr {
-        kind: AggKind::CountStar,
-        column: None,
-        offset: 0,
-    };
+    let count = AggExpr::CountStar;
     grouped(vec![0, 1], keys, vec![count])
 }
 
@@ -287,17 +275,9 @@ pub(super) fn million_row_keys() -> ParquetMetadataCatalog {
 }
 
 pub(super) fn grouped_distinct(keys: Vec<u32>, extra_count: bool) -> WcolLogicalPlan {
-    let mut aggregates = vec![AggExpr {
-        kind: AggKind::CountDistinct,
-        column: Some(1),
-        offset: 0,
-    }];
+    let mut aggregates = vec![AggExpr::of(AggKind::CountDistinct, 1)];
     if extra_count {
-        aggregates.push(AggExpr {
-            kind: AggKind::CountStar,
-            column: None,
-            offset: 0,
-        });
+        aggregates.push(AggExpr::CountStar);
     }
     grouped(vec![0, 1], keys, aggregates)
 }

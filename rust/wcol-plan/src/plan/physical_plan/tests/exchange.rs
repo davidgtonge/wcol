@@ -103,12 +103,7 @@ fn missing_dependencies_are_rejected() {
 fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
     use wcol_data::error::{ErrorClass, WcolError};
     use wcol_exec::program::compute::ColumnExpr;
-    let count = |column| AggExpr {
-        kind: AggKind::CountStar,
-        column,
-        offset: 0,
-    };
-    let kept = |truth| match grouped(vec![0], vec![0], vec![count(None)]) {
+    let kept = |truth| match grouped(vec![0], vec![0], vec![AggExpr::CountStar]) {
         WcolLogicalPlan {
             body: Body::Aggregate(aggregate),
             ..
@@ -152,10 +147,6 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
             "a window reads a column the scan does not read, or adds one it has",
         ),
         (grouped(vec![0], vec![], vec![]), "empty aggregate"),
-        (
-            grouped(vec![0], vec![0], vec![count(Some(0))]),
-            "COUNT(*) takes no column",
-        ),
         (
             WcolLogicalPlan {
                 body: kept(0),

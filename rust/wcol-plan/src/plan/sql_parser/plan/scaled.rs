@@ -390,11 +390,10 @@ impl Groups {
         match source {
             OutputSource::Column(id) => Some(id),
             OutputSource::Key(at) => self.agg.group_by.get(at as usize).copied(),
-            OutputSource::Aggregate(at) => {
-                (self.agg.aggregates.get(at as usize))
-                    .filter(|of| of.kind.value() == AggValue::OfColumn)?
-                    .column
-            }
+            OutputSource::Aggregate(at) => match self.agg.aggregates.get(at as usize)?.value() {
+                AggValue::OfColumn(id) => Some(id),
+                AggValue::Count | AggValue::Float => None,
+            },
         }
     }
 
@@ -429,7 +428,7 @@ impl Groups {
     /// is no number: either is refused.
     pub fn held(&self, operand: Operand, cols: &Columns<'_, '_>) -> Result<Held, PlanError> {
         let column = |id: Option<u32>| {
-            // Only COUNT(*) has no column, and a key is one of the keys.
+            // A key is one of the keys.
             let id = id.ok_or(PlanError::Bug("a group's operand has no column"))?;
             match (cols.kind(id), cols.print(id), cols.ty(id)) {
                 (_, Print::Decimal { scale }, _) => Ok(Held::Decimal(scale)),
@@ -446,14 +445,11 @@ impl Groups {
             Operand::Float(_) => Ok(Held::Float),
             Operand::Key(at) => column(self.agg.group_by.get(at as usize).copied()),
             Operand::Computed(at) => Ok(self.held[at as usize]),
-            Operand::Aggregate(at) => {
-                let aggregate = self.agg.aggregates[at as usize];
-                match aggregate.kind.value() {
-                    AggValue::OfColumn => column(aggregate.column),
-                    AggValue::Float => Ok(Held::Float),
-                    AggValue::Count => Ok(Held::Int),
-                }
-            }
+            Operand::Aggregate(at) => match self.agg.aggregates[at as usize].value() {
+                AggValue::OfColumn(id) => column(Some(id)),
+                AggValue::Float => Ok(Held::Float),
+                AggValue::Count => Ok(Held::Int),
+            },
         }
     }
 

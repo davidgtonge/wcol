@@ -469,11 +469,7 @@ fn count_by_a() -> HashReducerProgram {
         producer_count: 2,
         catalog: catalog_from_footers(&[("", &flat_footer())]),
         group_by: vec![0],
-        aggregates: vec![wcol_exec::program::types::AggExpr {
-            kind: wcol_exec::program::types::AggKind::CountStar,
-            column: None,
-            offset: 0,
-        }],
+        aggregates: vec![wcol_exec::program::types::AggExpr::CountStar],
         skip: 0,
         fetch: Some(10),
         cut: Cut::Rank(0),
@@ -614,7 +610,7 @@ fn scans_keep_only_the_smallest_groups_under_a_limit_by_key() {
 
 #[test]
 fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
-    use wcol_exec::program::types::AggKind;
+    use wcol_exec::program::types::{AggExpr, AggKind};
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
     let (exec, _, _) = plan_with(
@@ -629,8 +625,11 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
             panic!("a mixed scan that does not combine");
         };
         assert_eq!(combines.len(), 2);
-        assert_eq!(combines[0].aggregates[0].kind, AggKind::CountStar);
-        assert_eq!(combines[1].aggregates[0].kind, AggKind::CountDistinct);
+        assert_eq!(combines[0].aggregates[0], AggExpr::CountStar);
+        assert_eq!(
+            combines[1].aggregates[0].kind(),
+            Some(AggKind::CountDistinct)
+        );
         assert_eq!(combines[0].partitions, 2);
         assert_eq!(combines[1].partitions, 2);
         // Partitioned on (a, b): the states go by their group, the pairs by the whole pair.
@@ -652,8 +651,10 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
     assert_eq!(scan_to_reducer, scans * 4);
     assert_eq!(finaliser.producer_count, 4);
     let merge = merge_input(finaliser);
-    let kinds: Vec<AggKind> = merge.groups.aggregates.iter().map(|agg| agg.kind).collect();
-    assert_eq!(kinds, vec![AggKind::CountStar, AggKind::Count]);
+    assert_eq!(
+        merge.groups.aggregates,
+        [AggExpr::CountStar, AggExpr::of(AggKind::Count, 1)]
+    );
 }
 
 #[test]
@@ -732,7 +733,7 @@ fn built(
 
 #[test]
 fn a_gather_finaliser_reads_the_scans_partials() {
-    use wcol_exec::program::types::AggKind;
+    use wcol_exec::program::types::{AggExpr, AggKind};
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
     let (exec, steps) = built(sql, 1, None);
     // `flat.parquet` is below the byte floor of a second node.
@@ -746,13 +747,15 @@ fn a_gather_finaliser_reads_the_scans_partials() {
     assert_eq!(merge.spill_target, spill_target);
     assert_eq!((merge.partition, merge.having), (0, None));
     // No reducer folds a gather's pairs: the finaliser reads them as the scans send them.
-    let kinds: Vec<AggKind> = merge.groups.aggregates.iter().map(|agg| agg.kind).collect();
-    assert_eq!(kinds, vec![AggKind::CountDistinct]);
+    assert_eq!(
+        merge.groups.aggregates,
+        [AggExpr::of(AggKind::CountDistinct, 1)]
+    );
 }
 
 #[test]
 fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
-    use wcol_exec::program::types::AggKind;
+    use wcol_exec::program::types::{AggExpr, AggKind};
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
     let (exec, steps) = built(sql, 2, None);
     assert_eq!(
@@ -768,8 +771,7 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
     assert_eq!((merge.partition, merge.having), (2, None));
     assert_eq!(finaliser.tail, TailProgram::rows(steps));
     // The reducers fold COUNT(DISTINCT)'s pairs: their output counts each group's values.
-    let kinds: Vec<AggKind> = merge.groups.aggregates.iter().map(|agg| agg.kind).collect();
-    assert_eq!(kinds, vec![AggKind::Count]);
+    assert_eq!(merge.groups.aggregates, [AggExpr::of(AggKind::Count, 1)]);
 }
 
 #[test]
@@ -1146,9 +1148,9 @@ fn a_native_host_joins_complementary_families_a_partition_at_a_time() {
     let ScanOutput::Combine(combines) = &self::scans(&exec)[0].output else {
         panic!("a scan that does not combine");
     };
-    let kinds = |at: usize| combines[at].aggregates.iter().map(|agg| agg.kind);
-    assert!(kinds(0).eq([AggKind::CountStar, AggKind::Count]));
-    assert!(kinds(1).eq([AggKind::CountDistinct]));
+    let kinds = |at: usize| combines[at].aggregates.iter().map(|agg| agg.kind());
+    assert!(kinds(0).eq([None, Some(AggKind::Count)]));
+    assert!(kinds(1).eq([Some(AggKind::CountDistinct)]));
     // Two distinct counts: the joining reducers read theirs, and no scan.
     let (first, exec) = planned(
         "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u, COUNT(DISTINCT RegionID) FROM hits \

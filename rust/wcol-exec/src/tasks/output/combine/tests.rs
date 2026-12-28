@@ -54,8 +54,8 @@ fn catalog() -> Vec<CatalogColumn> {
     ]
 }
 
-fn agg(kind: AggKind, column: Option<u32>, offset: i8) -> AggExpr {
-    AggExpr {
+fn agg(kind: AggKind, column: u32, offset: i8) -> AggExpr {
+    AggExpr::Of {
         kind,
         column,
         offset,
@@ -158,8 +158,8 @@ fn text_keys_are_written_as_their_canonical_keys() {
         2 if t_present[r] != 0 => Part::Bytes(row_text(r)),
         _ => Part::Null,
     };
-    let count = || vec![agg(AggKind::CountStar, None, 0)];
-    let distinct = |column| vec![agg(AggKind::CountDistinct, Some(column), 0)];
+    let count = || vec![AggExpr::CountStar];
+    let distinct = |column| vec![agg(AggKind::CountDistinct, column, 0)];
     let drops = [|r: usize| r % 3 == 2, |r: usize| r / 32 == 1 && r % 3 == 2];
     let shapes = shapes
         .iter()
@@ -204,7 +204,7 @@ fn text_keys_are_written_as_their_canonical_keys() {
 #[test]
 fn text_keyed_by_its_hash_is_written_as_the_hash() {
     let (schema, inputs, mut keyed) =
-        keying_with(vec![], vec![agg(AggKind::CountDistinct, Some(2), 0)], 3);
+        keying_with(vec![], vec![agg(AggKind::CountDistinct, 2, 0)], 3);
     assert_eq!(inputs.text, build::TextKeys::Hashed);
     let column = [WcolColumn::Utf8 {
         column: 2,
@@ -228,8 +228,7 @@ fn text_keyed_by_its_hash_is_written_as_the_hash() {
 fn unique_keys_switch_to_forward_from_the_scan() {
     let n = 80;
     let catalog = catalog();
-    let job_of =
-        |table_bytes| combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], table_bytes);
+    let job_of = |table_bytes| combine(vec![0], vec![AggExpr::CountStar], table_bytes);
     let small = config(&job_of(0), &catalog, SLOT).err();
     let Some(Unsupported::Budget(least)) = small else {
         panic!("{small:?}");
@@ -263,7 +262,7 @@ fn unique_keys_switch_to_forward_from_the_scan() {
 fn forwarded_rows_wait_in_open_frames_until_closed() {
     let n = 80;
     let catalog = catalog();
-    let job = combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let job = combine(vec![0], vec![AggExpr::CountStar], 4 << 20);
     let schema = config(&job, &catalog, SLOT).unwrap().schema;
     let mut output = CombineOutput::open(&job, &catalog, SLOT, n).unwrap();
     output.combiner = Combiner::new(CombinerConfig {
@@ -303,7 +302,7 @@ fn forwarded_rows_wait_in_open_frames_until_closed() {
 
 #[test]
 fn a_frame_is_at_most_a_slot_and_a_slot_too_small_is_refused() {
-    let count = combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let count = combine(vec![0], vec![AggExpr::CountStar], 4 << 20);
     assert_eq!(frame_bytes(32 << 10), 32 << 10);
     assert_eq!(frame_bytes(1 << 20), MAX_FRAME);
     let config = config(&count, &catalog(), SLOT).unwrap();
@@ -469,7 +468,7 @@ fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
 
 /// A combine's keying of batches of `batch_rows`: its schema, inputs, and segment.
 fn keying(group_by: Vec<u32>, batch_rows: usize) -> (Schema, Inputs, Keyed) {
-    keying_with(group_by, vec![agg(AggKind::CountStar, None, 0)], batch_rows)
+    keying_with(group_by, vec![AggExpr::CountStar], batch_rows)
 }
 
 /// [`keying`] of a combine of `aggregates`.
@@ -556,7 +555,7 @@ fn kept_rows_point_at_their_keys_and_a_run_at_one() {
 /// bit.
 #[test]
 fn a_combine_without_keys_holds_a_bit_a_row() {
-    let job = combine(vec![], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
+    let job = combine(vec![], vec![AggExpr::CountStar], 4 << 20);
     let config = config(&job, &catalog(), SLOT).unwrap();
     let rows = 1 << 16;
     let per_rows = Keyed::bytes(&config, rows) - Keyed::bytes(&config, 0);
@@ -711,11 +710,7 @@ fn dictionary_runs_are_keyed_by_their_ids() {
 #[test]
 fn equal_dictionary_values_share_a_group() {
     let catalog = catalog();
-    let job = combine(
-        vec![0, 3, 4],
-        vec![agg(AggKind::CountStar, None, 0)],
-        4 << 20,
-    );
+    let job = combine(vec![0, 3, 4], vec![AggExpr::CountStar], 4 << 20);
     let config = config(&job, &catalog, SLOT).unwrap();
     let inputs = Inputs::of(&job, &catalog, &config.schema).unwrap();
     let schema = config.schema.clone();
@@ -1008,20 +1003,20 @@ impl Stat {
 
 /// Every aggregate's kind, with offsets: approx distinct too when `sketched`.
 fn every_aggregate(sketched: bool) -> Vec<AggExpr> {
-    use AggKind::{ApproxDistinct, Avg, Count, CountStar, Max, Min, Sum};
+    use AggKind::{ApproxDistinct, Avg, Count, Max, Min, Sum};
     let mut aggregates = vec![
-        agg(CountStar, None, 0),
-        agg(Count, Some(2), 0),
-        agg(Sum, Some(0), 3),
-        agg(Min, Some(0), -2),
-        agg(Max, Some(0), 5),
-        agg(Avg, Some(1), 0),
-        agg(Sum, Some(1), 1),
-        agg(Min, Some(1), 0),
-        agg(Max, Some(1), 2),
+        AggExpr::CountStar,
+        agg(Count, 2, 0),
+        agg(Sum, 0, 3),
+        agg(Min, 0, -2),
+        agg(Max, 0, 5),
+        agg(Avg, 1, 0),
+        agg(Sum, 1, 1),
+        agg(Min, 1, 0),
+        agg(Max, 1, 2),
     ];
     if sketched {
-        aggregates.push(agg(ApproxDistinct, Some(0), 0));
+        aggregates.push(agg(ApproxDistinct, 0, 0));
     }
     aggregates
 }
@@ -1168,12 +1163,7 @@ fn a_full_sketch_arena_flushes_mid_update_and_takes_the_rest() {
     let columns = rows.columns();
     let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let selection = every_third_dropped(n);
-    let aggregates = || {
-        vec![
-            agg(AggKind::CountStar, None, 0),
-            agg(AggKind::ApproxDistinct, Some(1), 0),
-        ]
-    };
+    let aggregates = || vec![AggExpr::CountStar, agg(AggKind::ApproxDistinct, 1, 0)];
     let small = config(&combine(vec![0], aggregates(), 0), &catalog, SLOT).err();
     let Some(Unsupported::Budget(least)) = small else {
         panic!("{small:?}");
@@ -1222,12 +1212,12 @@ fn keyless_integer_offsets_share_one_column_fold() {
     let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let selection = every_third_dropped(n);
     let mut aggregates = vec![
-        agg(AggKind::CountStar, None, 0),
-        agg(AggKind::Count, Some(0), 0),
-        agg(AggKind::Min, Some(0), 10),
-        agg(AggKind::Max, Some(0), -3),
+        AggExpr::CountStar,
+        agg(AggKind::Count, 0, 0),
+        agg(AggKind::Min, 0, 10),
+        agg(AggKind::Max, 0, -3),
     ];
-    aggregates.extend((0..90).map(|k| agg(AggKind::Sum, Some(0), k as i8)));
+    aggregates.extend((0..90).map(|k| agg(AggKind::Sum, 0, k as i8)));
     let job = combine(vec![], aggregates, 4 << 20);
     let mut output = CombineOutput::open(&job, &catalog, SLOT, n).unwrap();
     let (frames, _) = run(&mut output, &batch, &selection, 1);
@@ -1279,10 +1269,10 @@ fn all_null_keyless_sum_is_empty_and_count_star_counts_rows() {
     let job = combine(
         vec![],
         vec![
-            agg(AggKind::CountStar, None, 0),
-            agg(AggKind::Count, Some(0), 0),
-            agg(AggKind::Sum, Some(0), 2),
-            agg(AggKind::Min, Some(0), 10),
+            AggExpr::CountStar,
+            agg(AggKind::Count, 0, 0),
+            agg(AggKind::Sum, 0, 2),
+            agg(AggKind::Min, 0, 10),
         ],
         4 << 20,
     );
@@ -1359,12 +1349,12 @@ fn keyless_fold_keeps_i64_offset_overflow_in_i128() {
     let present = [1, 1, 1];
     let selection = SelectionMask::all(3);
     let aggregates = vec![
-        agg(AggKind::Sum, Some(0), 1),
-        agg(AggKind::Sum, Some(0), -1),
-        agg(AggKind::Min, Some(0), 1),
-        agg(AggKind::Max, Some(0), -1),
-        agg(AggKind::Min, Some(0), -128),
-        agg(AggKind::Max, Some(0), 127),
+        agg(AggKind::Sum, 0, 1),
+        agg(AggKind::Sum, 0, -1),
+        agg(AggKind::Min, 0, 1),
+        agg(AggKind::Max, 0, -1),
+        agg(AggKind::Min, 0, -128),
+        agg(AggKind::Max, 0, 127),
     ];
     let merged = take_keyless(aggregates, &values, &present, &selection);
     let n = 3i128;
@@ -1410,9 +1400,9 @@ fn keyless_fold_keeps_i64_offset_overflow_in_i128() {
 #[test]
 fn empty_input_and_empty_selection_leave_sum_empty() {
     let aggregates = vec![
-        agg(AggKind::CountStar, None, 0),
-        agg(AggKind::Sum, Some(0), 5),
-        agg(AggKind::Min, Some(0), -2),
+        AggExpr::CountStar,
+        agg(AggKind::Sum, 0, 5),
+        agg(AggKind::Min, 0, -2),
     ];
     let empty = take_keyless(aggregates.clone(), &[], &[], &SelectionMask::all(0));
     assert_eq!(empty, vec![Stat::default(); 3]);
@@ -1432,10 +1422,10 @@ fn empty_input_and_empty_selection_leave_sum_empty() {
 fn two_keyless_partials_merge_to_the_full_fold() {
     let catalog = catalog();
     let aggregates = vec![
-        agg(AggKind::CountStar, None, 0),
-        agg(AggKind::Sum, Some(0), -7),
-        agg(AggKind::Min, Some(0), 4),
-        agg(AggKind::Max, Some(0), -3),
+        AggExpr::CountStar,
+        agg(AggKind::Sum, 0, -7),
+        agg(AggKind::Min, 0, 4),
+        agg(AggKind::Max, 0, -3),
     ];
     let job = keyless_job(aggregates.clone());
     let schema = config(&job, &catalog, SLOT).unwrap().schema;
@@ -1566,7 +1556,7 @@ fn distinct_values_are_counted_once_across_scans_flushes_and_reducers() {
     let job = |table_bytes| {
         combine(
             vec![0],
-            vec![agg(AggKind::CountDistinct, Some(3), 0)],
+            vec![agg(AggKind::CountDistinct, 3, 0)],
             table_bytes,
         )
     };
@@ -1647,16 +1637,9 @@ fn a_group_of_only_null_distinct_values_still_arrives_from_the_ordinary_stream()
     ];
     let batch = WcolBatch::new(5, 0, &columns).unwrap();
     let selection = SelectionMask::all(5);
-    let ordinary = combine(vec![0], vec![agg(AggKind::CountStar, None, 0)], 4 << 20);
-    let distinct = combine(
-        vec![0],
-        vec![agg(AggKind::CountDistinct, Some(3), 0)],
-        4 << 20,
-    );
-    let mixed = vec![
-        agg(AggKind::CountStar, None, 0),
-        agg(AggKind::CountDistinct, Some(3), 0),
-    ];
+    let ordinary = combine(vec![0], vec![AggExpr::CountStar], 4 << 20);
+    let distinct = combine(vec![0], vec![agg(AggKind::CountDistinct, 3, 0)], 4 << 20);
+    let mixed = vec![AggExpr::CountStar, agg(AggKind::CountDistinct, 3, 0)];
     let union = crate::tasks::reduce::schema(&[0], &crate::tasks::reduce::folded(&mixed), &catalog)
         .unwrap();
     let mut ord = CombineOutput::open(&ordinary, &catalog, SLOT, 5).unwrap();
@@ -1711,11 +1694,7 @@ fn pair_routing_spreads_a_skewed_distinct_column_that_group_routing_concentrates
     let catalog = catalog();
     let job = Combine {
         route: Route::Group,
-        ..combine(
-            vec![0],
-            vec![agg(AggKind::CountDistinct, Some(3), 0)],
-            4 << 20,
-        )
+        ..combine(vec![0], vec![agg(AggKind::CountDistinct, 3, 0)], 4 << 20)
     };
     let mut cfg = config(&job, &catalog, SLOT).unwrap();
     assert_eq!(

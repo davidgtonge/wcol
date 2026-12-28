@@ -124,7 +124,7 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
     natively (`read_lend`, `read_give_back`), written in place on Workers (`read_room`,
     `read_landed`). A claim's answer and a page copy's read go in with
     `complete_read_at(ticket, Vec<u8>)`. Claims are reads at `CLAIM_TICKETS`.
-  - **Spill:** `spill_op` and its buffers, then `complete_spill`.
+  - **Spill:** `host_op`, what the task waits on its host for, then `complete_spill`.
 - **The Workers loop** (`src/runtime/host/stream-pool.ts`, `run`):
   - up to `STEPS_PER_RUN` (64) steps of `wcs_sp_step(handle, 100)`;
   - a read the session offers is taken, started, and stepping goes on;
@@ -553,8 +553,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     Its scans take turns where they do not fit together, and wait for room for a large page or
     long text, which a small budget may still refuse
     (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.
-- **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
-  same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
+- **Spill:** reducer v2's three spill ops (`HostOp::Put`, `Commit` and `Read`) go to files. The
+  R2 pool driver is told the same ones, as codes, so v2 sees no difference. A file takes parts of any
   size, so the host opens each session with `RunParts::Any` (`wiring::Sizes`, which its floor
   is counted from too): each of the reducer's writes is a part, and there is no 5 MiB part
   buffer, which R2's equal parts need (`RunParts::Equal(RUN_PART_BYTES)`, which Workers pass). Tested

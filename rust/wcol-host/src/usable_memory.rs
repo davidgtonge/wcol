@@ -2,6 +2,7 @@
 
 #![expect(unsafe_code, reason = "OS calls for the memory a process may use")]
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 /// The machine's physical memory in bytes, or the least its cgroups hold it to where that is
@@ -18,7 +19,8 @@ pub fn usable_memory() -> Option<u64> {
 /// most about 125 MiB up to 4 GiB, and huge pages added 100–200 MiB past it, so a fixed 1 GiB
 /// covers a large machine without leaving a quarter of it idle. Each process past the first adds
 /// what its own budget does not count, 128 MiB.
-pub fn budget_of(limit: u64, share: u64) -> u64 {
+pub fn budget_of(limit: u64, share: NonZeroUsize) -> u64 {
+    let share = share.get() as u64;
     let limit = limit.saturating_sub((share - 1) * (128 << 20));
     (limit / 4 * 3).max(limit.saturating_sub(1 << 30)) / share
 }
@@ -87,27 +89,32 @@ fn least_limit(path: &Path, max_of: impl Fn(&Path) -> Option<String>) -> Option<
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::path::Path;
 
     use super::{budget_of, least_limit};
 
     const GIB: u64 = 1 << 30;
 
+    fn shared(limit: u64, share: usize) -> u64 {
+        budget_of(limit, NonZeroUsize::new(share).expect("a process"))
+    }
+
     #[test]
     fn budget_is_three_quarters_up_to_4_gib_then_all_but_1_gib() {
-        assert_eq!(budget_of(GIB, 1), 3 * GIB / 4);
-        assert_eq!(budget_of(2 * GIB, 1), 3 * GIB / 2);
-        assert_eq!(budget_of(4 * GIB, 1), 3 * GIB);
-        assert_eq!(budget_of(8 * GIB, 1), 7 * GIB);
-        assert_eq!(budget_of(32 * GIB, 1), 31 * GIB);
-        assert_eq!(budget_of(0, 1), 0);
+        assert_eq!(shared(GIB, 1), 3 * GIB / 4);
+        assert_eq!(shared(2 * GIB, 1), 3 * GIB / 2);
+        assert_eq!(shared(4 * GIB, 1), 3 * GIB);
+        assert_eq!(shared(8 * GIB, 1), 7 * GIB);
+        assert_eq!(shared(32 * GIB, 1), 31 * GIB);
+        assert_eq!(shared(0, 1), 0);
     }
 
     #[test]
     fn processes_that_run_at_once_split_what_128_mib_for_each_past_the_first_leaves() {
-        assert_eq!(budget_of(32 * GIB, 4), (31 * GIB - 3 * GIB / 8) / 4);
-        assert_eq!(budget_of(2 * GIB, 4), (2 * GIB - 3 * GIB / 8) / 4 * 3 / 4);
-        assert_eq!(budget_of(GIB / 4, 4), 0);
+        assert_eq!(shared(32 * GIB, 4), (31 * GIB - 3 * GIB / 8) / 4);
+        assert_eq!(shared(2 * GIB, 4), (2 * GIB - 3 * GIB / 8) / 4 * 3 / 4);
+        assert_eq!(shared(GIB / 4, 4), 0);
     }
 
     /// A cgroup without a limit is held to those above it, and one with its own to the least.

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use wcol_exec::transport::spill::GrowPlan;
 
-use super::super::memory::tests::{freed, PoolKey, Standing};
+use super::super::memory::tests::{budget, freed, PoolKey, Standing};
 use super::super::memory::{Floor, ScanFloor, Turns};
 use super::super::pick::SplitMix;
 use super::super::run::{Idle, State};
@@ -55,6 +55,8 @@ enum Event {
     /// The running task's pass is over: blocked, or done.
     Blocked(usize),
     Finished(usize),
+    /// The running task's pass is over once the run is, as another task failed.
+    Stopped(usize),
     /// Its worker has freed the finished task.
     Freed(usize),
     /// The executor takes the task at this place in the ready queue, and it fails to open. The run
@@ -102,8 +104,9 @@ struct Task {
     unseen: bool,
     /// It found no room to open, or failed to, and no task has ended since.
     waits_its_turn: bool,
-    /// It failed, and is kept in its slot until the run has stopped: no pass sees what comes.
-    failed: bool,
+    /// It failed, or stopped as another had: it is kept in its slot until the run has stopped, and
+    /// no pass sees what comes.
+    kept: bool,
     /// What it holds of the budget past its floor.
     grown: u64,
 }
@@ -159,7 +162,7 @@ impl Model {
             scan: shape.scans(at).then_some(scan),
         };
         let floors = (0..shape.tasks).map(floor).collect();
-        let pool = Pool::new(shape.budget, 0, floors).unwrap();
+        let pool = Pool::new(budget(shape.budget), floors).unwrap();
         Self {
             shape,
             table: Table::new(vec![QUEUED; shape.tasks], Claims::new(&[]), pool),
@@ -212,10 +215,11 @@ impl Model {
 
     /// Whether a task has failed, and with it the run: a worker asks before it takes a task.
     fn has_failed(&self) -> bool {
-        self.tasks.iter().any(|task| task.failed)
+        self.tasks.iter().any(|task| task.kept)
     }
 
     fn enabled(&self, event: Event) -> bool {
+        let goes_on = |at: usize| self.runs(at) && !self.has_failed();
         let done = |at: usize| self.runs(at) && self.tasks[at].growth == Growth::None;
         let takes = |index: usize| index < self.table.ready.len() && !self.has_failed();
         let may_fail = self.shape.tasks == 2 && !self.has_failed();
@@ -230,7 +234,9 @@ impl Model {
                 }
                 Event::Failed(at) => self.runs(at) && may_fail,
                 Event::Wake(_) => true,
-                Event::Grow(at) | Event::Finished(at) => done(at),
+                Event::Grow(at) => done(at),
+                Event::Finished(at) => done(at) && goes_on(at),
+                Event::Stopped(at) => self.runs(at) && self.has_failed(),
                 Event::Grown(at) => self.runs(at) && self.tasks[at].growth == Growth::Granted,
                 // Applied before the next, so that they do not pile up.
                 Event::Read(at) => {
@@ -240,7 +246,7 @@ impl Model {
                         && self.table.completions[at].is_empty()
                 }
                 Event::Land(at) => self.tasks[at].read_out,
-                Event::Blocked(at) => self.runs(at) && self.tasks[at].growth != Growth::Granted,
+                Event::Blocked(at) => goes_on(at) && self.tasks[at].growth != Growth::Granted,
                 Event::Freed(at) => self.life(at) == Life::Ending,
                 Event::Idle => self.table.ready.is_empty() && !self.has_failed(),
             }
@@ -279,7 +285,7 @@ impl Model {
         match event {
             Event::Start(index) => {
                 let at = table.ready[index];
-                match table.start(index).unwrap() {
+                match table.start(ReadyPlace(index)).unwrap() {
                     Some(started) => {
                         assert_eq!(started.at, at);
                         self.pass(at);
@@ -314,13 +320,19 @@ impl Model {
                     Landed::Late(_) => assert!(self.finished(at), "dropped"),
                 }
             }
-            Event::Blocked(at) => match table.passed(at, (), false).unwrap().0 {
+            Event::Blocked(at) => match table.passed(at, (), Ran::Blocked).unwrap().0 {
                 Passed::Again(()) => self.pass(at),
                 Passed::Parked => {}
                 Passed::End(()) => panic!("a blocked task ended"),
             },
             Event::Finished(at) => {
-                assert_eq!(table.passed(at, (), true).unwrap().0, Passed::End(()));
+                let passed = table.passed(at, (), Ran::Finished).unwrap().0;
+                assert_eq!(passed, Passed::End(()));
+            }
+            Event::Stopped(at) => {
+                let passed = table.passed(at, (), Ran::Stopped).unwrap().0;
+                assert_eq!(passed, Passed::Parked);
+                self.tasks[at].kept = true;
             }
             Event::Freed(at) => {
                 table.ended(at, freed(), drop).unwrap();
@@ -329,14 +341,15 @@ impl Model {
             }
             Event::FailsToOpen(index) => {
                 let at = table.ready[index];
-                let started = table.start(index).unwrap().expect("there is room");
+                let started = table.start(ReadyPlace(index)).unwrap();
+                let started = started.expect("there is room");
                 table.failed(at, started.task).unwrap();
-                self.tasks[at].failed = true;
+                self.tasks[at].kept = true;
                 self.tasks[at].waits_its_turn = true;
             }
             Event::Failed(at) => {
                 table.failed(at, Taken::Open(())).unwrap();
-                self.tasks[at].failed = true;
+                self.tasks[at].kept = true;
             }
             Event::Idle => {
                 let io = self.tasks.iter().filter(|asked| asked.read_out).count();
@@ -389,13 +402,13 @@ impl Model {
         for (at, asked) in self.tasks.iter().enumerate() {
             let life = self.life(at);
             let place = self.place(at);
-            let legal = place.legal() || (asked.failed && place.left_by_a_failure());
+            let legal = place.legal() || (asked.kept && place.left_by_a_failure());
             assert!(legal, "{at} is at {place:?}: {trace:?}");
             let ready = table.ready.iter().filter(|&&ready| ready == at).count();
             assert!(ready <= 1, "{at} is queued twice: {trace:?}");
             let turned_away = matches!(life, Life::Unopened { queued: false, .. });
             assert_eq!(turned_away, asked.waits_its_turn, "{at}'s turn: {trace:?}");
-            let lost = life == BLOCKED && asked.unseen && !asked.failed;
+            let lost = life == BLOCKED && asked.unseen && !asked.kept;
             assert!(!lost, "{at} lost a wake: {trace:?}");
 
             let come = &table.completions[at];
@@ -411,7 +424,7 @@ impl Model {
             held += asked.grown + come.iter().filter(granted).count() as u64 * GROWTH.bytes();
             held += match life {
                 // One that takes turns holds nothing yet.
-                Life::Unopened { .. } if self.shape.turns == Turns::Allowed && !asked.failed => 0,
+                Life::Unopened { .. } if self.shape.turns == Turns::Allowed && !asked.kept => 0,
                 Life::Ended(()) => OUTPUTS,
                 Life::Unopened { .. }
                 | Life::Parked { .. }
@@ -442,6 +455,7 @@ impl Model {
             Event::Land,
             Event::Blocked,
             Event::Finished,
+            Event::Stopped,
             Event::Freed,
             Event::FailsToOpen,
             Event::Failed,
@@ -492,7 +506,8 @@ impl Place {
         there && pending == come
     }
 
-    /// Whether a task that failed may be there besides: blocked, with what came for it as it ran.
+    /// Whether a task that failed, or stopped as another did, may be there besides: blocked, with
+    /// what came for it as it ran.
     fn left_by_a_failure(self) -> bool {
         self.life == BLOCKED && !self.ready && self.come && self.pending
     }
@@ -540,7 +555,7 @@ fn explore(shape: Shape, places: &mut HashSet<Place>, standings: &mut HashSet<St
     let mut from = 0;
     while let Some(model) = next.pop_front() {
         model.check();
-        let went_on = (0..shape.tasks).filter(|&at| !model.tasks[at].failed);
+        let went_on = (0..shape.tasks).filter(|&at| !model.tasks[at].kept);
         places.extend(went_on.map(|at| model.place(at)));
         standings.extend((0..shape.tasks).map(|at| model.table.pool.standing(at)));
         if model.over == Some(Idle::Done) {
@@ -566,7 +581,7 @@ fn explore(shape: Shape, places: &mut HashSet<Place>, standings: &mut HashSet<St
         }
     }
     for (key, state) in seen {
-        let failed = key.tasks.iter().any(|task| task.failed);
+        let failed = key.tasks.iter().any(|task| task.kept);
         let ends = can_end[state] || failed || key.over == Some(Idle::Stalled);
         assert!(ends, "never ends: {:?}", ways[state]);
     }
@@ -625,7 +640,7 @@ fn each_scan_that_waits_its_turn_opens_in_the_end() {
         .collect();
     let mut passed_over = HashSet::new();
     for seed in 0..200 {
-        let pool = Pool::new(100, 0, floors.clone()).unwrap();
+        let pool = Pool::new(budget(100), floors.clone()).unwrap();
         let mut table: Table<(), (), ()> =
             Table::new(vec![QUEUED; floors.len()], Claims::new(&[]), pool);
         let mut pick = SplitMix(seed);
@@ -634,13 +649,13 @@ fn each_scan_that_waits_its_turn_opens_in_the_end() {
             // Every worker is busy, or none has a task it can open: the oldest ends.
             if running.len() == 2 || table.ready().is_empty() {
                 let at = running.pop_front().expect("one runs while any waits");
-                table.passed(at, (), true).unwrap();
+                table.passed(at, (), Ran::Finished).unwrap();
                 table.ended(at, freed(), drop).unwrap();
                 continue;
             }
             let index = pick.below(table.ready().len() as u64) as usize;
             let at = table.ready()[index];
-            match table.start(index).unwrap() {
+            match table.start(ReadyPlace(index)).unwrap() {
                 Some(_) => {
                     running.push_back(at);
                     opened.push(at);
@@ -663,7 +678,7 @@ fn each_scan_that_waits_its_turn_opens_in_the_end() {
 #[test]
 fn a_completion_waits_only_for_a_task_that_will_apply_it() {
     let states = lives();
-    let pool = Pool::new(u64::MAX, 0, vec![Floor::default(); states.len()]).unwrap();
+    let pool = Pool::new(budget(u64::MAX), vec![Floor::default(); states.len()]).unwrap();
     let mut table = Table::new(states.into(), Claims::new(&[]), pool);
     for (at, from) in states.into_iter().enumerate() {
         let asks = matches!(from, Life::Parked { .. } | Life::Running { .. });

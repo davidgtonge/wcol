@@ -45,7 +45,8 @@ fn census(out: &Out, into: &In) -> (Vec<Option<usize>>, Vec<*const u8>) {
 fn assert_two_buffers(out: &Out, into: &In) -> Vec<*const u8> {
     let (full, free) = census(out, into);
     let published = full.iter().filter(|item| item.is_some()).count();
-    let in_ports = usize::from(!out.empty) + usize::from(into.state == Port::Holds);
+    let in_ports = usize::from(matches!(out.sent, Sent::Nothing | Sent::Some))
+        + usize::from(into.state == Port::Holds);
     assert_eq!(
         free.len() + published + in_ports,
         2,
@@ -87,7 +88,7 @@ fn an_edge_carries_a_stream_round_its_two_buffers() {
             break;
         }
     }
-    assert_eq!((into.state, out.stream), (Port::Closed, Stream::Ended));
+    assert_eq!((into.state, out.sent), (Port::Closed, Sent::Ended));
     assert_eq!(seen.len(), 2, "the same two buffers, round and round");
     // The consumer sends its own stream's end once its input has ended.
     assert_ne!(consumer.step(100) & STEP_FINISHED, 0);
@@ -138,9 +139,29 @@ fn an_edge_that_carried_nothing_ends_absent() {
     producer.step(100);
     assert!(out.moves(&mut producer).unwrap().any);
     assert!(into.moves(&mut consumer).unwrap().any);
-    assert_eq!((into.state, out.stream), (Port::Closed, Stream::Ended));
+    assert_eq!((into.state, out.sent), (Port::Closed, Sent::Ended));
     // Marking it absent again is a no-op only on an absent port: an ended one refuses it.
     assert!(consumer.input_absent(0).is_ok());
+}
+
+/// A producer that ends with a buffer in its port, which it never wrote, ends its stream absent if it
+/// had sent nothing, and with its end if it had: the consumer is not to take it for one that carried
+/// nothing.
+#[test]
+fn a_stream_ends_absent_only_if_nothing_was_sent() {
+    for (sent, absent) in [(Sent::Nothing, true), (Sent::Some, false)] {
+        let mut producer = passing_rows(2);
+        let (mut out, into) = edge(0, 1, 1, 0);
+        out.sent = sent;
+        producer.input_end(0).unwrap();
+        producer.step(100);
+        out.moves(&mut producer).unwrap();
+        match into.full.try_recv() {
+            Ok(Item::Absent) => assert!(absent, "{sent:?}"),
+            Ok(Item::End) => assert!(!absent, "{sent:?}"),
+            Ok(Item::Published(..)) | Err(_) => panic!("{sent:?}: no end was sent"),
+        }
+    }
 }
 
 /// A consumer that gives back the buffer it read wakes the producer only once the producer
@@ -156,7 +177,7 @@ fn a_buffer_given_back_wakes_the_producer_only_once_it_waits_for_one() {
         producer.step(100);
         out.moves(&mut producer).unwrap();
     }
-    assert!(out.empty, "both buffers are published");
+    assert!(out.sent == Sent::All, "both buffers are published");
     into.moves(&mut consumer).unwrap();
     consumer.step(100);
     drain(&mut consumer);
@@ -177,14 +198,14 @@ fn a_buffer_given_back_wakes_the_producer_only_once_it_waits_for_one() {
     producer.step(100);
     out.moves(&mut producer).unwrap();
     assert!(
-        out.empty,
+        out.sent == Sent::All,
         "both buffers are published again, and the producer waits"
     );
     consumer.step(100);
     drain(&mut consumer);
     assert!(into.moves(&mut consumer).unwrap().wake);
     assert!(out.moves(&mut producer).unwrap().any);
-    assert!(!out.empty);
+    assert!(out.sent != Sent::All);
     producer.step(100);
     out.moves(&mut producer).unwrap();
     let mut got = Vec::new();
@@ -205,7 +226,7 @@ fn a_buffer_given_back_to_an_ended_producer_is_freed() {
     feed_last(&mut producer, &last);
     assert_ne!(producer.step(100) & STEP_FINISHED, 0);
     assert!(out.moves(&mut producer).unwrap().wake);
-    assert_eq!(out.stream, Stream::Ended);
+    assert_eq!(out.sent, Sent::Ended);
     drop((producer, out));
     let mut got = Vec::new();
     while into.state != Port::Closed {
@@ -231,7 +252,10 @@ fn a_consumer_opened_late_gives_its_slot_to_the_edge_on_its_first_pass() {
     feed(&mut producer, &frames[0]);
     producer.step(100);
     assert!(out.moves(&mut producer).unwrap().wake);
-    assert!(out.empty, "no free buffer before the consumer's first pass");
+    assert!(
+        out.sent == Sent::All,
+        "no free buffer before the consumer's first pass"
+    );
     assert_two_buffers(&out, &into);
     let moved = into.moves(&mut consumer).unwrap();
     assert!(
@@ -239,7 +263,7 @@ fn a_consumer_opened_late_gives_its_slot_to_the_edge_on_its_first_pass() {
         "the producer waits for no buffer"
     );
     assert!(out.moves(&mut producer).unwrap().any);
-    assert!(!out.empty && into.state == Port::Holds);
+    assert!(out.sent != Sent::All && into.state == Port::Holds);
     assert_two_buffers(&out, &into);
     consumer.step(100);
     assert_eq!(drain(&mut consumer), frames[0]);

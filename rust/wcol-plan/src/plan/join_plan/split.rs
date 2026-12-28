@@ -41,19 +41,15 @@ pub(super) struct Key {
     /// The columns the joined rows hold it as ([`Joining::sent`]).
     pub(super) sent: [u32; 2],
     pub(super) null_safe: bool,
+    pub(super) typed: Option<Typed>,
 }
 
-impl Key {
-    /// The column the joined rows hold its computed side as, and its other side's, a file's: none
-    /// where neither side is computed, or both are.
-    pub(super) fn computed_and_stored(&self) -> Option<(u32, u32)> {
-        let computed = [0, 1].map(|side| self.columns[side] != self.sent[side]);
-        match computed {
-            [true, false] => Some((self.sent[0], self.sent[1])),
-            [false, true] => Some((self.sent[1], self.sent[0])),
-            [true, true] | [false, false] => None,
-        }
-    }
+/// A computed column of a key, as the joined rows hold it, and the table's column that a
+/// comparison put in one unit with it, whose type it then has.
+#[derive(Clone, Copy)]
+pub(super) struct Typed {
+    pub(super) computed: u32,
+    pub(super) stored: u32,
 }
 
 /// Which side's columns a column of a join's plan is made of: none (a constant), one, or both.
@@ -144,6 +140,19 @@ impl Joining<'_> {
         }
     }
 
+    /// Which column of a [`Self::pair`] takes the other's type: the one that is computed.
+    fn typed(&self, pair: [u32; 2]) -> Option<Typed> {
+        let typed = |computed, stored| {
+            let computed = self.sent(computed);
+            Some(Typed { computed, stored })
+        };
+        match pair.map(|id| id < self.base()) {
+            [false, true] => typed(pair[0], pair[1]),
+            [true, false] => typed(pair[1], pair[0]),
+            [true, true] | [false, false] => None,
+        }
+    }
+
     /// The side of whose table's columns alone `predicate` tests.
     fn tests(&self, predicate: &Predicate) -> Option<usize> {
         let of = |column| match column < self.base() {
@@ -230,15 +239,16 @@ fn keys(joining: &Joining<'_>, logical: &WcolLogicalPlan, on: &JoinOn, kind: Kin
             Of::Side(0) => [a, b],
             _ => [b, a],
         };
-        (columns, key.null_safe)
+        (columns, key.null_safe, None)
     });
     let pairs = (on.predicates.iter().chain(wheres)).filter_map(|p| joining.pair(p));
     named
-        .chain(pairs.map(|columns| (columns, false)))
-        .map(|(columns, null_safe)| Key {
+        .chain(pairs.map(|columns| (columns, false, joining.typed(columns))))
+        .map(|(columns, null_safe, typed)| Key {
             columns,
             sent: columns.map(|id| joining.sent(id)),
             null_safe,
+            typed,
         })
         .collect()
 }

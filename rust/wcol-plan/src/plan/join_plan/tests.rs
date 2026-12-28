@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use wcol_data::catalog::Logical;
 use wcol_data::error::ErrorClass;
 
 use super::*;
@@ -17,9 +18,12 @@ use wcol_predicate::Predicate;
 
 /// The feature matrix's `tiny.parquet`: eight rows, `n` repeated and NULL.
 fn tiny() -> Plan {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/features/tiny.parquet");
-    open_plan(&path).unwrap().1
+    fixture("tiny.parquet")
+}
+
+fn fixture(name: &str) -> Plan {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/features");
+    open_plan(&folder.join(name)).unwrap().1
 }
 
 /// The graph of `sql`, a JOIN of table `hits`, `footer`, by a host of 4 nodes whose slots
@@ -394,6 +398,29 @@ fn a_semi_join_s_right_columns_are_refused_after_it() {
     ] {
         let refused = plan(sql, tiny(), CrossSlot::Thread).unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused, "{sql}: {refused}");
+    }
+}
+
+/// The key a side computes is sent as the type of the file's column beside it, in one unit with
+/// it. A day beside an instant is refused: its midnight is a time zone's.
+#[test]
+fn a_computed_key_has_the_type_of_the_column_beside_it() {
+    let times = |on: &str| {
+        let sql = format!("SELECT a.id FROM hits a JOIN hits b ON {on}");
+        plan(&sql, fixture("times.parquet"), CrossSlot::Thread)
+    };
+    for (on, logical) in [
+        ("CAST(a.ts AS DATE) = b.d", Logical::Date),
+        ("b.d = CAST(a.ts AS DATE)", Logical::Date),
+        ("a.d = b.ts", fixture("times.parquet").leaves[3].logical),
+    ] {
+        let (_, program) = joins(&times(on).unwrap())[0];
+        let of = |column: u32| program.catalog[column as usize].logical;
+        assert_eq!(of(program.keys[0].build), logical, "{on}");
+        assert_eq!(of(program.keys[0].probe), logical, "{on}");
+    }
+    for on in ["CAST(a.tz AS DATE) = b.d", "a.d = b.tz", "a.ts = b.tz"] {
+        assert_eq!(times(on).unwrap_err().class(), ErrorClass::Refused, "{on}");
     }
 }
 

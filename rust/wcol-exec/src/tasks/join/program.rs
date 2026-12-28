@@ -104,13 +104,21 @@ impl JoinProgram {
             match (column.kind(), column.logical) {
                 (ColumnKind::Text, _) => Some((ColumnKind::Text, Logical::None)),
                 (ColumnKind::Number, _) if !joins_on(column.physical) => None,
-                // Plain integers of any width are one type: each is its stored value.
-                (ColumnKind::Number, Logical::Integer { .. }) => {
-                    Some((ColumnKind::Number, Logical::None))
+                // Plain integers of any width are one type: each is its stored value. So is a
+                // DECIMAL of no digits after the point, and those of one scale, of any precision.
+                (
+                    ColumnKind::Number,
+                    Logical::Integer { .. } | Logical::Decimal { scale: 0, .. },
+                ) => Some((ColumnKind::Number, Logical::None)),
+                (ColumnKind::Number, Logical::Decimal { scale, .. }) => {
+                    let precision = 0;
+                    Some((ColumnKind::Number, Logical::Decimal { precision, scale }))
                 }
                 (ColumnKind::Number, logical) => Some((ColumnKind::Number, logical)),
             }
         };
+        // A computed column has the type the planner gave it, of the file's column it is compared
+        // with: this guards two files' columns, and the planner's comparison that one.
         for pair in &self.keys {
             match (kind(pair.build), kind(pair.probe)) {
                 (Some(build), Some(probe)) if build == probe => {}

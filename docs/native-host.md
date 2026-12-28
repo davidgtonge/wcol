@@ -549,7 +549,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     chunk then goes on in plain pages. A column that reaches the sink as ids keeps its own.
   - **Memory:** a scan's sink holds at most a row group's encoded pages and dictionaries, 16 MiB,
     and a quarter as much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
-    export 16 MiB of rows. So an unordered export needs no more memory for more rows, but for the
+    export 16 MiB of rows. A task that writes a step's table holds a quarter as much of rows too
+    (`table_format`), so at most 4 MiB, and starts a row group each time. So an unordered export needs no more memory for more rows, but for the
     file's footer, which grows with each row group's columns and is held until the end, uncounted.
     Its scans take turns where they do not fit together, and wait for room for a large page or
     long text, which a small budget may still refuse

@@ -19,6 +19,7 @@ pub(crate) use wire::{take_byte_list, take_job, take_u32};
 use crate::plan::refusal::{bad_input, refused};
 use core::num::NonZeroU32;
 use export::plan_export;
+pub(crate) use export::table_format;
 #[cfg(feature = "kmeans")]
 use model::plan_model;
 use tables::job_tables;

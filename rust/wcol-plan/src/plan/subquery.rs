@@ -19,9 +19,8 @@ use std::sync::Arc;
 use crate::plan::column_types::alike;
 use crate::plan::column_types::typed_step;
 use crate::plan::execution_graph::ExecutionPlan;
-use crate::plan::job_plan::take_footers;
+use crate::plan::job_plan::{table_format, take_footers};
 use crate::plan::join_plan::plan_join;
-use crate::plan::output_plan::TARGET_ROW_GROUP_ROWS;
 use crate::plan::physical_plan::{
     GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
     ESTIMATED_GROUP_BYTES,
@@ -40,7 +39,6 @@ use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{Entry, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::compute::Ticks;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
-use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::join::joins_on;
 use wcol_parquet::Plan;
 
@@ -470,7 +468,7 @@ fn plan_nested(
             config.sink = Sink::ROWS;
         }
         Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
-            config.sink = Sink::Parquet(ExportFormat::plain(TARGET_ROW_GROUP_ROWS));
+            config.sink = Sink::Parquet(table_format(&config));
             config.share_files(match nesting {
                 Nesting::Operand { count, .. } => count,
                 _ => 1,

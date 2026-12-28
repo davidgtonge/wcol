@@ -9,7 +9,7 @@ use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::job::{bind_partition_columns, ExportFiles, ExportTo, JobRequest};
 use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, workers_for_target_file,
-    OutputDestination, OutputFinalizer, OutputLayout, OutputPlan,
+    OutputDestination, OutputFinalizer, OutputLayout, OutputPlan, TARGET_ROW_GROUP_ROWS,
 };
 use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
@@ -250,21 +250,40 @@ fn finalizer_for_single_file_layout(
 /// several files open, so theirs end with each write.
 fn export_format(rows: u32, partitioned: bool, config: &PhysicalPlannerConfig) -> ExportFormat {
     let plain = ExportFormat::plain(rows);
-    match config.cross_slot {
-        CrossSlot::DoRpcWcs => plain,
-        CrossSlot::Thread if partitioned => ExportFormat {
+    match gathered_bytes(config) {
+        None => plain,
+        Some(_) if partitioned => ExportFormat {
             codec: Codec::Snappy,
             ..plain
         },
+        Some(row_group_bytes) => ExportFormat {
+            row_group_rows: rows,
+            row_group_bytes,
+            held_bytes: row_group_bytes / 4,
+            codec: Codec::Snappy,
+        },
+    }
+}
+
+/// How a step writes the table the next one reads: uncompressed, a page a column, as it is read
+/// once. The native host opens each task that writes one with room for all it may hold, so there it
+/// holds no more rows than an export does.
+pub(crate) fn table_format(config: &PhysicalPlannerConfig) -> ExportFormat {
+    let plain = ExportFormat::plain(TARGET_ROW_GROUP_ROWS);
+    ExportFormat {
+        held_bytes: gathered_bytes(config).map_or(plain.held_bytes, |bytes| bytes / 4),
+        ..plain
+    }
+}
+
+/// The bytes a row group gathers on the native host: an eighth of the memory, within bounds.
+/// `None` on Workers, where none gathers.
+fn gathered_bytes(config: &PhysicalPlannerConfig) -> Option<u32> {
+    match config.cross_slot {
+        CrossSlot::DoRpcWcs => None,
         CrossSlot::Thread => {
             let share = config.memory.map_or(usize::MAX, |memory| memory.graph) / 8;
-            let row_group_bytes = share.clamp(2 << 20, 16 << 20) as u32;
-            ExportFormat {
-                row_group_rows: rows,
-                row_group_bytes,
-                held_bytes: row_group_bytes / 4,
-                codec: Codec::Snappy,
-            }
+            Some(share.clamp(2 << 20, 16 << 20) as u32)
         }
     }
 }
@@ -294,6 +313,29 @@ mod tests {
         };
         let unknown = Destination::of(&ExportTo::Append(table), &files, None);
         assert!(unknown.is_err(), "an append the host gave no table for");
+    }
+
+    /// A step's table is written within the memory its host has: what an export's sink holds
+    /// there, and what it always did on Workers.
+    #[test]
+    fn a_steps_table_holds_no_more_rows_than_an_export() {
+        let held = |body: &str| {
+            let mut config = PhysicalPlannerConfig::default();
+            hint(&mut config, body).unwrap();
+            let format = table_format(&config);
+            assert_eq!(
+                (format.row_group_bytes, format.codec),
+                (0, Codec::Uncompressed)
+            );
+            format.held_bytes
+        };
+        assert_eq!(held("{}"), 16 << 20);
+        assert_eq!(held(r#"{"host":"native"}"#), 4 << 20);
+        assert_eq!(held(r#"{"host":"native","memoryBytes":67108864}"#), 2 << 20);
+        assert_eq!(
+            held(r#"{"host":"native","memoryBytes":1048576}"#),
+            512 << 10
+        );
     }
 
     /// Workers' files stay as they are, uncompressed.

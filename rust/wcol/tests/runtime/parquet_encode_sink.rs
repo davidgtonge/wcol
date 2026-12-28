@@ -240,12 +240,8 @@ fn parquet_encode_writes_chunk_min_max() {
         file.len() as u64,
     )
     .unwrap();
-    let got: Vec<(Option<i64>, Option<i64>)> = plan
-        .chunks
-        .iter()
-        .map(|chunk| (chunk.min_i64, chunk.max_i64))
-        .collect();
-    let expect: Vec<(Option<i64>, Option<i64>)> = values
+    let got: Vec<Option<(i64, i64)>> = plan.chunks.iter().map(|chunk| chunk.int_range).collect();
+    let expect: Vec<Option<(i64, i64)>> = values
         .chunks(10)
         .zip(present.chunks(10))
         .map(|(group, present)| {
@@ -256,16 +252,12 @@ fn parquet_encode_writes_chunk_min_max() {
                     .filter(|(_, p)| **p != 0)
                     .map(|(v, _)| *v)
             };
-            (kept().min(), kept().max())
+            kept().min().zip(kept().max())
         })
         .collect();
     assert_eq!(
         expect,
-        vec![
-            (Some(13), Some(37)),
-            (Some(-17), Some(10)),
-            (Some(-29), Some(-23))
-        ]
+        vec![Some((13, 37)), Some((-17, 10)), Some((-29, -23))]
     );
     assert_eq!(got, expect);
 }

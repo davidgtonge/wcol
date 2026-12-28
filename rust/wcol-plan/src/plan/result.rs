@@ -60,7 +60,7 @@ pub fn result_columns(
 }
 
 /// A row query's result columns: each `SELECT` item prints the scan column it names.
-pub fn row_result_columns(output: &[OutputItem]) -> WcolResult<Vec<ResultColumn>> {
+pub(crate) fn row_result_columns(output: &[OutputItem]) -> WcolResult<Vec<ResultColumn>> {
     output
         .iter()
         .map(|item| match item.source {
@@ -88,7 +88,7 @@ fn order_steps(sort: Vec<SortKey>, limit: Option<Limit>) -> Vec<CoordinatorStep>
 
 /// A row root's steps: its `windows`, then `sort`, `limit` and `project` over the rows it
 /// gathers.
-pub fn row_steps(
+pub(crate) fn row_steps(
     windows: &[Window],
     sort: &[SortKey],
     limit: Option<Limit>,
@@ -104,7 +104,10 @@ pub fn row_steps(
 /// Every window task's rows, as a root takes them. A task sends an integer SUM as `i64`, or as
 /// exact text where one of its own outgrew it, so the root is told which columns are such sums:
 /// it orders them as integers, and any other text as bytes.
-pub fn window_root_rows(windows: &[Window], catalog: &[CatalogColumn]) -> WcolResult<RowsInput> {
+pub(crate) fn window_root_rows(
+    windows: &[Window],
+    catalog: &[CatalogColumn],
+) -> WcolResult<RowsInput> {
     let mut sums = Vec::new();
     for window in windows {
         if sums_integers(window, catalog)? {
@@ -117,7 +120,7 @@ pub fn window_root_rows(windows: &[Window], catalog: &[CatalogColumn]) -> WcolRe
 /// A window task's steps, before a root runs [`row_steps`] without the `windows` over every
 /// task's rows: its `windows`, then, under a LIMIT, its first `skip + fetch` rows by `sort`
 /// (any, unsorted), then the columns the root reads, `project`'s and `sort`'s.
-pub fn window_task_steps(
+pub(crate) fn window_task_steps(
     windows: &[Window],
     sort: &[SortKey],
     limit: Option<Limit>,
@@ -166,7 +169,7 @@ pub fn row_sink(
 
 /// The Parquet column of each of a row query's result columns `results`, in order: a scanned or
 /// computed one stored as `catalog` says, a window's as its function makes it ([`exported`]).
-pub fn row_export(
+pub(crate) fn row_export(
     catalog: &[CatalogColumn],
     windows: &[Window],
     results: &[ResultColumn],
@@ -280,7 +283,7 @@ fn sums_integers(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<bool>
 
 /// The finalizer's steps for an aggregate: its sort, with sort targets moved onto the finalized
 /// row columns, and its limit.
-pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
+pub(crate) fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
     let group_by = &merge.aggregate.group_by;
     let keys = group_by.len() as u32;
     let sort = merge
@@ -306,7 +309,7 @@ pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
 
 /// An aggregate export's finalizer tail: [`finalize_steps`], then the result columns in
 /// `SELECT` order, then one Parquet file of them, each held as [`group_held`] says.
-pub fn export_tail(
+pub(crate) fn export_tail(
     merge: &Merge,
     columns: &[ResultColumn],
     catalog: &[CatalogColumn],

@@ -26,6 +26,9 @@ pub struct PhysicalPlannerConfig {
     /// Output ordinals for `partitionBy`, in request order. Empty means one file
     /// per node. Non-empty is allowed only when every node already emits final
     /// rows. Aggregates, global `ORDER BY`, and `LIMIT` are rejected.
+    ///
+    /// Not part of `sink`, which is also what a shape's root writes to: a root never splits its
+    /// files by a column, and would then have a list that no graph runs.
     pub partition_columns: Vec<u32>,
     /// Floor for `clamp(ceil(planned_bytes / min_bytes_per_node), 1, max_nodes)`.
     /// `1` keeps a caller-supplied slot list fully used. The coordinator Wasm
@@ -54,7 +57,7 @@ pub struct GraphMemory {
 impl GraphMemory {
     /// What each scan of a graph of rows alone may take, as such scans take turns
     /// ([`ROW_SCAN_EIGHTHS`]): no scan is refused its floor for the scans beside it.
-    pub fn row_scan(&self) -> usize {
+    pub(crate) fn row_scan(&self) -> usize {
         self.graph / 8 * ROW_SCAN_EIGHTHS as usize
     }
 }
@@ -66,7 +69,7 @@ impl GraphMemory {
 /// grouped, and 1 to 3 ns where a filter drops most rows first (Q12), which so breaks even
 /// between 2 and 11 million rows. Q36 and Q37 of ClickBench read 1.4 million rows, and took
 /// 4 to 11 ms longer by fingerprint.
-pub const FINGERPRINT_ROWS: u64 = 8_000_000;
+pub(crate) const FINGERPRINT_ROWS: u64 = 8_000_000;
 
 /// How the planner's edges between different slots move: between Durable Objects on Workers,
 /// or between threads of the native host (`docs/native-host.md` decision 5).
@@ -91,6 +94,12 @@ pub struct HashAggregateConfig {
     /// graph in, when it opens the graph (`docs/native-host.md` section 6). The counts of tasks
     /// go by [`Self::table_bytes`].
     pub spill_target: SpillTarget,
+    /// The most that an aggregate's groups may take, as the footers estimate them, for the plan to
+    /// gather them: each scan aggregates its own rows, and one task merges what they send. Not a
+    /// window's rows, which are gathered up to [`GATHER_GROUP_BYTES`] on every host. As a group is
+    /// charged [`ESTIMATED_GROUP_BYTES`] whatever its key, it is a number of groups: some 175,000
+    /// on Workers and 22,000 on the native host.
+    pub gather_bytes: u64,
     /// The most reducers the planner picks on its own, in all, for an aggregate whose scans
     /// combine it in several families; it refuses the plan instead of going past this. An
     /// explicit `reducers` is bounded only by the stream limit. At least 1.
@@ -153,6 +162,7 @@ impl Default for HashAggregateConfig {
     fn default() -> Self {
         Self {
             spill_target: SpillTarget::Bytes(TABLE_BYTES),
+            gather_bytes: GATHER_GROUP_BYTES,
             // Up to the stream limit. The estimate picks more than 64 only for groups that do
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
@@ -258,7 +268,7 @@ impl PhysicalPlannerConfig {
     /// Size the plan to write its share of one table's files, `plans` writing it in turn: a graph
     /// that reads the table takes a scan for each file, and a JOIN may read it
     /// ([`MAX_SIDE_SCANS`]).
-    pub fn share_files(&mut self, plans: usize) {
+    pub(crate) fn share_files(&mut self, plans: usize) {
         let plans = u32::try_from(plans).unwrap_or(u32::MAX);
         let files = (MAX_SIDE_SCANS / plans.max(1)).max(1);
         self.max_nodes = self.max_nodes.min(files);
@@ -320,7 +330,7 @@ pub(super) fn shard_bytes() -> u64 {
 }
 
 /// Bytes charged per group when no measured size is available, hash-table overhead included.
-pub const ESTIMATED_GROUP_BYTES: u64 = 384;
+pub(crate) const ESTIMATED_GROUP_BYTES: u64 = 384;
 
 /// What the footers tell of the bytes an aggregate's groups take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,50 +357,28 @@ impl GroupBytes {
     }
 }
 
-/// Power-of-two reducer count for `groups` distinct keys. `1` keeps the gather plan.
-pub fn hash_reducer_count(
-    groups: u64,
-    bytes_per_group: u64,
-    target_group_bytes: u64,
-    max_reducers: u32,
-) -> Result<u32, PlaceError> {
-    if groups == 0 || bytes_per_group == 0 || target_group_bytes == 0 {
-        return Ok(1);
-    }
-    let memory = groups.saturating_mul(bytes_per_group);
-    if memory <= target_group_bytes {
-        return Ok(1);
-    }
-    let need = memory.div_ceil(target_group_bytes).max(2);
-    let pow = need.next_power_of_two();
-    let reducers = u32::try_from(pow)
-        .map_err(|_| PlaceError::Unsupported("hash aggregate exceeds max reducers"))?;
-    if reducers > max_reducers {
-        return Err(PlaceError::Unsupported(
-            "hash aggregate exceeds max reducers (host limit on input/output streams per node)",
-        ));
-    }
-    Ok(reducers)
-}
-
 /// The most scans of a table: a task takes an input stream from each.
-pub const MAX_SCANS: u32 = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
+pub(crate) const MAX_SCANS: u32 = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
 
 /// The most scans of either table of a JOIN: a join task takes an input stream from each scan of
 /// both.
-pub const MAX_SIDE_SCANS: u32 = MAX_SCANS / 2;
+pub(crate) const MAX_SIDE_SCANS: u32 = MAX_SCANS / 2;
 
-/// Estimated group state the gather plan may hold in one place. There every scan aggregates
-/// its own rows and the coordinator merges the partials, so only partial rows cross the
-/// network; a hash exchange ships every source row to reducers. Below this the merge is
-/// cheaper even above one reducer's `target_group_bytes`: full-hits RegionID (a footer bound
-/// of 131K groups) ran in 2.6–3.5s gathered against 4.0–4.4s through 16 reducers. The
-/// estimate charges 384 bytes a group; the merge has no run-time budget to trip.
-pub const GATHER_GROUP_BYTES: u64 = 64 * 1024 * 1024;
+/// What a gather may hold on Workers, where only its partial rows cross the network and a hash
+/// exchange ships every source row to reducers. The merge is cheaper even above one reducer's
+/// table: full-hits RegionID (a footer bound of 131K groups) ran in 2.6–3.5s gathered against
+/// 4.0–4.4s through 16 reducers.
+pub(crate) const GATHER_GROUP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What a gather may hold on the native host, where rows go to reducers without a network and one
+/// thread merges what every scan sends. At 1, 3 and 10 million rows on 4 threads, gathering and
+/// partitioning take the same time up to here; at twice it partitioning takes 1 to 25% less, and
+/// at eight times, 24 to 84%.
+pub(crate) const NATIVE_GATHER_GROUP_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Rows one reducer ingests before another is worth starting. Measured on Cloudflare:
 /// ~6M rows per reducer kept full-hits RegionID ingest to ~4s.
-pub const ROWS_PER_REDUCER: u64 = 8 * 1024 * 1024;
+pub(crate) const ROWS_PER_REDUCER: u64 = 8 * 1024 * 1024;
 
 /// Largest power of two the host can fan out to (reducers are a scan's output stream ports).
 pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
@@ -400,52 +388,45 @@ pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
     1 << (31 - cap.leading_zeros())
 }
 
-/// Reducer count when the request does not fix one.
+/// Reducer count when the request does not fix one: a power of two, or one, the gather plan.
 ///
-/// Memory decides *whether* to hash-partition: groups within [`GATHER_GROUP_BYTES`] stay on
-/// the gather plan, where scans pre-aggregate. Once partitioned, the count also scales with input rows so every
-/// reducer ingests a bounded share in parallel. A memory need above the host limit is capped
-/// instead of refused when spill can absorb the excess, or when the need is only an upper
-/// bound: a reducer that really overflows fails with the group-budget error.
+/// Memory decides *whether* to hash-partition: groups within
+/// [`HashAggregateConfig::gather_bytes`] stay on the gather plan, where scans pre-aggregate, and
+/// so do those of which there is only an upper bound, if one table holds even that many. Once
+/// partitioned, there are two at least, and the count also scales with input rows so every reducer
+/// ingests a bounded share in parallel. Groups past what the most reducers hold spill.
 ///
 /// Memory counts under a host's share too, though the host fits the tables to it: more reducers
 /// have smaller tables, and fewer were no faster
 /// (`docs/diary/experiments/reducer-count-and-port-costs.md`).
-pub fn auto_reducer_count(
+pub(crate) fn auto_reducer_count(
     groups: u64,
     source_rows: u64,
     bytes_per_group: u64,
     hash: &HashAggregateConfig,
-) -> Result<u32, PlaceError> {
-    let need = GroupBytes::of(groups, source_rows, bytes_per_group);
-    // An upper bound tells nothing: it stays partitioned.
-    if matches!(need, GroupBytes::Estimate(bytes) if bytes <= GATHER_GROUP_BYTES) {
-        return Ok(1);
-    }
-    let largest = largest_reducer_count(hash.max_reducers);
-    let memory = match hash_reducer_count(groups, bytes_per_group, hash.table_bytes(), largest) {
-        Ok(count) => count,
-        Err(_) if hash.group_spill_enabled || matches!(need, GroupBytes::UpperBound(_)) => largest,
-        Err(err) => return Err(err),
+) -> u32 {
+    let (bytes, is_gathered) = match GroupBytes::of(groups, source_rows, bytes_per_group) {
+        GroupBytes::Estimate(bytes) => (bytes, bytes <= hash.gather_bytes),
+        GroupBytes::UpperBound(bytes) => (bytes, bytes <= hash.table_bytes()),
     };
-    if memory <= 1 {
-        return Ok(1);
+    if is_gathered {
+        return 1;
     }
-    let input = u32::try_from(
-        source_rows
-            .div_ceil(ROWS_PER_REDUCER)
-            .max(1)
-            .next_power_of_two(),
-    )
-    .unwrap_or(largest);
-    Ok(memory.max(input).min(largest))
+    let memory = bytes.div_ceil(hash.table_bytes().max(1));
+    let need = memory.max(source_rows.div_ceil(ROWS_PER_REDUCER)).max(2);
+    let largest = largest_reducer_count(hash.max_reducers);
+    u32::try_from(need).map_or(largest, |need| need.min(largest).next_power_of_two())
 }
 
 /// How many tasks a hash join runs: enough that each holds at most
 /// [`HashAggregateConfig::table_bytes`] of the build side's `build_bytes`, and joins at most
 /// [`ROWS_PER_REDUCER`] of the probe side's `probe_rows`, as a power of two the host fans out
 /// to, at most `max_reducers`: a task's build rows past its memory fail it.
-pub fn join_task_count(build_bytes: u64, probe_rows: u64, hash: &HashAggregateConfig) -> u32 {
+pub(crate) fn join_task_count(
+    build_bytes: u64,
+    probe_rows: u64,
+    hash: &HashAggregateConfig,
+) -> u32 {
     let memory = build_bytes.div_ceil(hash.table_bytes().max(1));
     let input = probe_rows.div_ceil(ROWS_PER_REDUCER);
     let need = memory.max(input).max(1).next_power_of_two();
@@ -456,7 +437,7 @@ pub fn join_task_count(build_bytes: u64, probe_rows: u64, hash: &HashAggregateCo
 /// Distinct-group upper bound for `keys`. Falls back to `source_rows` when any
 /// grouping column has no safe footer bound. The product of per-column bounds
 /// is a joint-key upper bound; it is not a joint NDV estimate.
-pub fn estimated_distinct_groups(
+pub(crate) fn estimated_distinct_groups(
     keys: &[u32],
     metadata: &ParquetMetadataCatalog,
     source_rows: u64,
@@ -490,7 +471,7 @@ pub(super) fn key_distinct_upper(column: u32, metadata: &ParquetMetadataCatalog)
 }
 
 /// `clamp(ceil(planned_bytes / min_bytes_per_node), 1, max_nodes)`.
-pub fn planned_node_slots(planned_bytes: u64, config: &PhysicalPlannerConfig) -> u32 {
+pub(crate) fn planned_node_slots(planned_bytes: u64, config: &PhysicalPlannerConfig) -> u32 {
     let min_bytes = config.min_bytes_per_node.max(1);
     let cap = config.max_nodes.max(1);
     let slots = planned_bytes.div_ceil(min_bytes).max(1);

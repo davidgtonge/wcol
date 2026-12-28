@@ -20,11 +20,7 @@ fn decode_first(body: &[u8], check: impl FnOnce(WcolColumn<'_>)) {
 /// The body of every row of `columns`, as long as it was sized.
 fn encode_projection_columns(columns: &[WcolColumn<'_>]) -> WcolResult<Vec<u8>> {
     let rows = columns.first().map_or(0, |column| column.present().len());
-    let batch = WcolBatch {
-        row_count: rows,
-        dict_scope: 0,
-        columns,
-    };
+    let batch = WcolBatch::new(rows, 0, columns).unwrap();
     let mut out = vec![0; projection_body_byte_len(batch, 0..rows)?];
     assert_eq!(write_projection(batch, 0..rows, &mut out)?, out.len());
     Ok(out)
@@ -73,11 +69,7 @@ fn a_row_range_is_written_as_its_rows_alone() {
         ]
     };
     let whole = columns(0..5);
-    let batch = WcolBatch {
-        row_count: 5,
-        dict_scope: 0,
-        columns: &whole,
-    };
+    let batch = WcolBatch::new(5, 0, &whole).unwrap();
     for rows in [0..0, 0..3, 1..3, 2..5, 4..5] {
         let alone = encode_projection_columns(&columns(rows.clone())).unwrap();
         let len = projection_body_byte_len(batch, rows.clone()).unwrap();
@@ -250,11 +242,7 @@ fn stepped_sizing_finds_what_the_search_found() {
             .enumerate()
             .map(|(at, (values, present))| view_of(at as u32, values, present))
             .collect();
-        let view = WcolBatch {
-            row_count: rows,
-            dict_scope: 0,
-            columns: &columns,
-        };
+        let view = WcolBatch::new(rows, 0, &columns).unwrap();
         for _ in 0..8 {
             let start = rng.below(rows as u64 + 1) as usize;
             let whole = projection_body_byte_len(view, start..rows).unwrap();
@@ -445,11 +433,8 @@ fn i64_width_roundtrip() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn rows_past_32_bits_are_not_written_cut_short() {
-    let batch = WcolBatch {
-        row_count: (1 << 32) + 1,
-        dict_scope: 0,
-        columns: &[],
-    };
+    let columns = [];
+    let batch = WcolBatch::new((1 << 32) + 1, 0, &columns).unwrap();
     let err = write_projection(batch, 0..(1 << 32) + 1, &mut [0; 16]).unwrap_err();
     assert_eq!(err.class(), crate::error::ErrorClass::Bug);
     assert_eq!(err.as_str(), "projection body past 4 GiB");

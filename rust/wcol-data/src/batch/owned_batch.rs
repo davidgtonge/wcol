@@ -1,6 +1,6 @@
 use super::dictionary::{DictEntries, Entries};
 use super::values::{gather, FloatVec, IntVec};
-use super::wcol_batch::{pack_utf8, text_end, utf8_span, WcolBatch, WcolColumn};
+use super::wcol_batch::{pack_utf8, text_end, utf8_span, WcolBatch, WcolColumn, MISALIGNED};
 use crate::error::{WcolError, WcolResult};
 use crate::mask::{for_each_set, SelectionMask};
 
@@ -40,14 +40,14 @@ impl OwnedWcolBatch {
     /// no more.
     pub fn of_columns(columns: Vec<OwnedColumn>) -> WcolResult<Self> {
         let rows = columns.first().map_or(Some(0), OwnedColumn::rows);
-        Self::of_rows(rows.ok_or("misaligned batch columns")?, columns)
+        Self::of_rows(rows.ok_or(MISALIGNED)?, columns)
     }
 
     /// `rows` rows of `columns`, as [`Self::of_columns`] makes them: for a caller that may have
     /// rows of no column, whose count nothing else would say.
     pub fn of_rows(rows: usize, columns: Vec<OwnedColumn>) -> WcolResult<Self> {
         if !columns.iter().all(|column| column.rows() == Some(rows)) {
-            return Err(WcolError::from("misaligned batch columns"));
+            return Err(WcolError::from(MISALIGNED));
         }
         Ok(Self {
             row_count: rows,
@@ -455,6 +455,7 @@ impl OwnedWcolBatch {
     pub fn view_with<'a, 'b>(&'a self, out: &'b mut Vec<WcolColumn<'a>>) -> WcolBatch<'b> {
         out.clear();
         out.extend(self.columns.iter().map(OwnedColumn::view));
+        // Not checked: whatever made or grew these rows kept their columns aligned.
         WcolBatch {
             row_count: self.row_count,
             dict_scope: self.dict_scope,

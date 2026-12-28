@@ -33,11 +33,7 @@ fn texts_compare_by_their_bytes() {
             dictionary: DictRef::Shared(&words),
         },
     ];
-    let batch = WcolBatch {
-        row_count: 6,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(6, 0, &columns).unwrap();
     let run = |op, selected: &[u32]| -> Vec<Option<i64>> {
         let expr = ColumnExpr::Compare {
             op,

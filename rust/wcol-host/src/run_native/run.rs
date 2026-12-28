@@ -11,24 +11,25 @@
 //! Each state, and what each event makes of it. Any pair left empty is a scheduler bug, a
 //! [`BadTransition`] that fails the run and leaves the state as it was:
 //!
-//! | state              | `wake` | `start`   | `passed`, blocked | `passed`, finished | `failed` | `ended` | `turned_away` | `try_again` |
-//! |--------------------|--------|-----------|-------------------|--------------------|----------|---------|---------------|-------------|
-//! | `Unopened`, queued | stays  | `Running` |                   |                    |          |         | waits         | stays       |
-//! | `Unopened`, waits  | stays  |           |                   |                    |          |         |               | queued      |
-//! | `Parked`, queued   | stays  | `Running` |                   |                    |          |         |               | stays       |
-//! | `Parked`, blocked  | queued |           |                   |                    |          |         |               | stays       |
-//! | `Running`          | woken  |           | `Parked`, blocked | `Ending`           | put back |         |               | stays       |
-//! | `Running`, woken   | stays  |           | `Running`, again  | `Ending`           | put back |         |               | stays       |
-//! | `Ending`           | stays  |           |                   |                    |          | `Ended` |               | stays       |
-//! | `Ended`            | stays  |           |                   |                    |          |         |               | stays       |
+//! | state              | `wake` | `start`   | `passed`, blocked | `passed`, finished | `passed`, stopped | `failed` | `ended` | `turned_away` | `try_again` |
+//! |--------------------|--------|-----------|-------------------|--------------------|-------------------|----------|---------|---------------|-------------|
+//! | `Unopened`, queued | stays  | `Running` |                   |                    |                   |          |         | waits         | stays       |
+//! | `Unopened`, waits  | stays  |           |                   |                    |                   |          |         |               | queued      |
+//! | `Parked`, queued   | stays  | `Running` |                   |                    |                   |          |         |               | stays       |
+//! | `Parked`, blocked  | queued |           |                   |                    |                   |          |         |               | stays       |
+//! | `Running`          | woken  |           | `Parked`, blocked | `Ending`           | `Parked`, blocked | put back |         |               | stays       |
+//! | `Running`, woken   | stays  |           | `Running`, again  | `Ending`           | `Parked`, blocked | put back |         |               | stays       |
+//! | `Ending`           | stays  |           |                   |                    |                   |          | `Ended` |               | stays       |
+//! | `Ended`            | stays  |           |                   |                    |                   |          |         |               | stays       |
 //!
 //! There is no failed state, as a failed task ends the whole run: one that fails to open or to
 //! run is put back as it was taken, `Unopened` or `Parked`, and kept until the run has stopped,
 //! and one that fails as it is freed stays `Ending`. The threaded executor keeps the failure
-//! beside the table and cancels the other workers' tasks. One of those may still end first, and
-//! memory it gives back queues a task that failed to open again, as if it waited its turn. It is
-//! not run: the failure is there before the task is back in its slot, and a worker takes no task
-//! before it has asked, under the same lock, whether the run is over.
+//! beside the table and stops the other workers' tasks, each put back as its pass ends. One that
+//! had finished by then still ends, and memory it gives back queues a task that failed to open
+//! again, as if it waited its turn. It is not run: the failure is there before the task is back in
+//! its slot, and a worker runs no task, one it has or one it would take, before it has asked,
+//! under the same lock, whether the run is over.
 
 /// A task's place in an executor's table, and the one record of where it is in its life. `U`
 /// is a task not opened yet, `T` one open, and `E` one's end.
@@ -90,12 +91,23 @@ pub(super) enum Taken<U, T> {
     Open(T),
 }
 
+/// How a pass of a task came to its end, but for one that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ran {
+    /// It can do no more until an event comes for it.
+    Blocked,
+    /// Its session is done, and every output it held is taken.
+    Finished,
+    /// The run is over, however far the task is.
+    Stopped,
+}
+
 /// What became of a task once a pass of it is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Passed<T> {
     /// An event came while it ran: run it again.
     Again(T),
-    /// It is blocked, and back in its slot.
+    /// It is blocked, or the run is over, and it is back in its slot.
     Parked,
     /// It finished: free it, then say it [`Life::ended`].
     End(T),
@@ -192,19 +204,20 @@ impl<U, T, E> Life<U, T, E> {
         }
     }
 
-    /// A pass of `task` is over: `finished`, its session done and every output it holds taken, or
-    /// blocked, and then back in its slot unless an event came while it ran.
-    pub(super) fn passed(&mut self, task: T, finished: bool) -> Result<Passed<T>, BadTransition> {
-        match (&*self, finished) {
-            (Life::Running { .. }, true) => {
+    /// A pass of `task` is over. Blocked, it goes back in its slot unless an event came while it
+    /// ran; stopped, it does whatever came, as nothing runs it again.
+    pub(super) fn passed(&mut self, task: T, ran: Ran) -> Result<Passed<T>, BadTransition> {
+        match (&*self, ran) {
+            (Life::Running { .. }, Ran::Finished) => {
                 *self = Life::Ending;
                 Ok(Passed::End(task))
             }
-            (Life::Running { woken: true }, false) => {
+            (Life::Running { woken: true }, Ran::Blocked) => {
                 *self = Life::Running { woken: false };
                 Ok(Passed::Again(task))
             }
-            (Life::Running { woken: false }, false) => {
+            (Life::Running { woken: false }, Ran::Blocked)
+            | (Life::Running { .. }, Ran::Stopped) => {
                 let queued = false;
                 *self = Life::Parked { task, queued };
                 Ok(Passed::Parked)

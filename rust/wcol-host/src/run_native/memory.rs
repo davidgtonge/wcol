@@ -242,10 +242,21 @@ struct Held {
     most_temporary: u64,
 }
 
+/// The bytes a run may use, and how many of them its host takes first.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Budget {
+    pub bytes: u64,
+    pub host: u64,
+}
+
 impl Pool {
-    /// Reserve the host's own structures, `host` bytes, and every task's floor from `budget`, or
-    /// room for scans to take turns in: a graph that needs more opens nothing.
-    pub fn new(budget: u64, host: u64, floors: Vec<Floor>) -> Result<Self, NativeError> {
+    /// Reserve the host's own structures and every task's floor from `budget`, or room for scans to
+    /// take turns in: a graph that needs more opens nothing.
+    pub fn new(budget: Budget, floors: Vec<Floor>) -> Result<Self, NativeError> {
+        let Budget {
+            bytes: budget,
+            host,
+        } = budget;
         let (scans, others): (Vec<&Floor>, Vec<&Floor>) =
             floors.iter().partition(|floor| floor.takes_turns());
         let sum = |bytes: &mut dyn Iterator<Item = u64>| bytes.fold(0u64, u64::saturating_add);

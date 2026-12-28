@@ -798,6 +798,28 @@ fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     assert_eq!((merge.partition, merge.having), (2, None));
 }
 
+/// However many reducers it takes: a gather, which has none, still runs.
+#[test]
+fn a_job_whose_groups_may_not_spill_is_refused_its_reducers() {
+    let sql = "SELECT a, COUNT(*) FROM flat GROUP BY a";
+    let planned = |reducers| {
+        let mut config = PhysicalPlannerConfig::default();
+        config.hash_aggregate.group_spill_enabled = false;
+        config.hash_aggregate.reducers = FixedReducers::new(reducers).ok();
+        plan_with(sql, ("flat", &flat_footer()), 8, &config).map(drop)
+    };
+    planned(1).unwrap();
+    let error = planned(2).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (
+            wcol_data::error::ErrorClass::Refused,
+            "WCOL cannot run this job: groupSpill is false, and WCOL groups on reducers only where \
+             they may spill"
+        )
+    );
+}
+
 #[test]
 fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
     let sql = "SELECT a, COUNT(*) FROM flat GROUP BY a";

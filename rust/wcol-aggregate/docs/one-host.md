@@ -561,7 +561,7 @@ aggregate job reaches the finaliser through `run_native` once the scan task send
     A v2 `Reducer` of the program's schema (`finalise::config`) merges them, with no LIMIT or
     rank: the tail sorts and limits. Its table is sized as a reducer's
     (`reducer_v2::sized_config`, one function for both): the program carries the planner's
-    group target (`target_group_bytes`, 16 MiB by default), shared by the host's
+    group target (`SpillTarget::Bytes`, 16 MiB by default), shared by the host's
     `budget_share`. Past it the task spills as any v2 reducer does, to runs named by
     `partition` (`StreamPoolSession::spill_session`; the planner gives a hash root the
     partition after its reducers'), through the pool's same spill entry points, so the

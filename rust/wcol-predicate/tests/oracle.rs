@@ -26,11 +26,8 @@ fn apply(filters: &[wcol_predicate::Filter], column: WcolColumn<'_>, mask: &mut 
         | WcolColumn::DictId { present, .. }
         | WcolColumn::Utf8 { present, .. } => present,
     };
-    let batch = WcolBatch {
-        row_count: present.len(),
-        dict_scope: 0,
-        columns: &[column],
-    };
+    let columns = [column];
+    let batch = WcolBatch::new(present.len(), 0, &columns).unwrap();
     let mut filters = Conjunction::new(filters.to_vec());
     filters.retain(&batch, mask).unwrap();
 }

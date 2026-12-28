@@ -90,11 +90,7 @@ fn a_map_reads_text() {
     let mut computing =
         Computing::open(&[length, over_length], &catalog(), |id| id < 2, limits(4)).unwrap();
     let columns = [text_column(0, &[0, 1], b"a", &[1])];
-    let batch = WcolBatch {
-        row_count: 1,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(1, 0, &columns).unwrap();
     assert!(computing.fill(&batch, None).is_err());
 }
 
@@ -108,11 +104,7 @@ fn a_replacement_writes_plain_rows() {
         BYTES,
         &[1, 1, 0, 1, 1],
     )];
-    let batch = WcolBatch {
-        row_count: 5,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(5, 0, &columns).unwrap();
     let mut computing =
         Computing::open(&[replace_host()], &catalog(), |id| id == 0, limits(8)).unwrap();
     let got = |computing: &mut Computing| {
@@ -137,11 +129,7 @@ fn a_replacement_writes_plain_rows() {
 #[test]
 fn a_batch_of_empty_values_lends_allocated_bytes() {
     let columns = [text_column(0, &[0, 0, 0], b"", &[1, 1])];
-    let batch = WcolBatch {
-        row_count: 2,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(2, 0, &columns).unwrap();
     let remove = Computed {
         id: 10,
         expr: ColumnExpr::MapText {
@@ -192,11 +180,7 @@ fn a_replacement_copies_what_a_repeated_value_wrote() {
         bytes: &bytes,
         present: &present,
     }];
-    let batch = WcolBatch {
-        row_count: rows,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(rows, 0, &columns).unwrap();
     let mut computing =
         Computing::open(&[replace_host()], &catalog(), |id| id == 0, limits(rows)).unwrap();
     // The filter drops each value's first row, and then keeps every other row.
@@ -236,11 +220,7 @@ fn a_replacement_derives_a_dictionary_once() {
         present: &[1, 1, 1, 0],
         dictionary: DictRef::Shared(&words),
     }];
-    let batch = WcolBatch {
-        row_count: 4,
-        dict_scope: 4,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(4, 4, &columns).unwrap();
     let mut computing =
         Computing::open(&[replace_host()], &catalog(), |id| id == 0, limits(4)).unwrap();
     let derived = |computing: &mut Computing| {
@@ -275,11 +255,7 @@ fn a_replacement_derives_a_dictionary_once() {
 fn a_batch_of_replaced_text_takes_its_bound() {
     const BYTES: &[u8] = b"http://www.a.com/xhttps://b.org/y/z";
     let columns = [text_column(0, &[0, 18, 35], BYTES, &[1, 1])];
-    let batch = WcolBatch {
-        row_count: 2,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(2, 0, &columns).unwrap();
     let exprs = [replace_host()];
     let mut computing = Computing::open(&exprs, &catalog(), |id| id == 0, limits(2)).unwrap();
     computing.fill(&batch, None).unwrap();
@@ -511,11 +487,7 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
             },
         ];
         for columns in [&plain, &coded] {
-            let batch = WcolBatch {
-                row_count: rows,
-                dict_scope: 3,
-                columns,
-            };
+            let batch = WcolBatch::new(rows, 3, columns).unwrap();
             let mut computing =
                 Computing::open(&exprs, &catalog(), |id| id == 0, limits(rows)).unwrap();
             computing.fill(&batch, None).unwrap();
@@ -580,11 +552,7 @@ fn mapped_text_past_4_gib_is_refused() {
 #[test]
 fn a_batch_whose_mapped_text_bound_overflows_is_refused() {
     let columns = [text_column(0, &[0, 2], b"ab", &[1])];
-    let batch = WcolBatch {
-        row_count: 1,
-        dict_scope: 0,
-        columns: &columns,
-    };
+    let batch = WcolBatch::new(1, 0, &columns).unwrap();
     let mut text = Text::new(&TextMap::Lower, 1).unwrap();
     text.growth = Growth {
         times: usize::MAX,

@@ -52,6 +52,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::net::TcpListener;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread::available_parallelism;
@@ -94,7 +95,7 @@ const USAGE: &str = "usage: wcol-server [--source NAME=FILE,... [--types COLUMN=
                      WCOL_ATHENA=DATABASE, WCOL_AT_ONCE=N";
 const LISTEN: &str = "127.0.0.1:8080";
 /// On 10 cores, of 1 to 10 at once, this gave 16 clients the shortest waits at the 95th percentile.
-const AT_ONCE: usize = 4;
+const AT_ONCE: NonZeroUsize = NonZeroUsize::new(4).expect("four");
 /// Of 100M rows of ClickBench's hits, on 10 cores: queries for a dashboard scanned up to 77 MiB, in
 /// about 0.1 s; those that took 0.7 to 2 s, 222 MiB and more.
 const HEAVY: u64 = 128 << 20;
@@ -159,7 +160,7 @@ enum Run {
         of: Of,
         listen: String,
         callers: Callers,
-        at_once: usize,
+        at_once: NonZeroUsize,
         heavy: u64,
     },
 }
@@ -191,9 +192,9 @@ struct Part {
 
 impl Run {
     /// Its queries that run at once.
-    fn at_once(&self) -> usize {
+    fn at_once(&self) -> NonZeroUsize {
         match self {
-            Self::One { .. } => 1,
+            Self::One { .. } => NonZeroUsize::MIN,
             Self::Serve { at_once, .. } => *at_once,
         }
     }
@@ -226,9 +227,9 @@ impl Run {
                 (answer, rooms * LARGEST * answer)
             }
         };
-        let share = self.at_once() as u64;
+        let share = self.at_once();
         let graph = match memory {
-            Memory::Given(all) => all / share,
+            Memory::Given(all) => all / share.get() as u64,
             Memory::Machine(all) => budget_of(all.saturating_sub(self.kept() + answers), share),
         };
         Part { graph, answer }
@@ -265,7 +266,7 @@ fn run() -> Result<(), String> {
         return health(&set("WCOL_LISTEN").unwrap_or_else(|| LISTEN.into()));
     }
     let args = parse_args(&given)?;
-    alloc_track::fit_pages(Some(args.limits.memory * args.run.at_once() as u64));
+    alloc_track::fit_pages(Some(args.limits.memory * args.run.at_once().get() as u64));
     match args.run {
         Run::One { sql, tables } => {
             let engine = engine(&tables, &args.cache)?;
@@ -284,7 +285,7 @@ fn run() -> Result<(), String> {
         } => {
             let settings = Settings {
                 dialect: args.dialect,
-                at_once,
+                at_once: at_once.get(),
                 limits: args.limits,
                 time: args.time,
                 heavy,
@@ -303,7 +304,7 @@ fn run() -> Result<(), String> {
                     (engine, Mode::Beside(Box::new(athena), Tables::Learned))
                 }
             };
-            if let Some(why) = open_files::make_room(at_once, engine.remote.is_some()) {
+            if let Some(why) = open_files::make_room(at_once.get(), engine.remote.is_some()) {
                 eprintln!("{why}");
             }
             let server = Server::new(engine, mode, settings).map_err(|why| why.to_string())?;
@@ -464,7 +465,8 @@ fn parse_args(given: &[String]) -> Result<Args, String> {
         }
     };
     let part = run.part(memory);
-    let workers = threads.unwrap_or_else(|| available_parallelism().map_or(1, |cores| cores.get()));
+    let cores = || available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    let workers = threads.unwrap_or_else(cores).get();
     let limits = Limits {
         workers,
         memory: part.graph,
@@ -472,7 +474,7 @@ fn parse_args(given: &[String]) -> Result<Args, String> {
         answer: part.answer,
         // Half the cache among them, so that what is fetched is there still when its scan comes
         // to it.
-        ahead: cache.bytes / 2 / run.at_once() as u64,
+        ahead: cache.bytes / 2 / run.at_once().get() as u64,
     };
     Ok(Args {
         dialect: dialect.unwrap_or(usual),
@@ -483,11 +485,8 @@ fn parse_args(given: &[String]) -> Result<Args, String> {
     })
 }
 
-fn positive(value: Option<String>, flag: &str) -> Result<usize, String> {
-    match number(value, flag)? {
-        0 => Err(format!("{flag} must be positive")),
-        number => Ok(number),
-    }
+fn positive(value: Option<String>, flag: &str) -> Result<NonZeroUsize, String> {
+    NonZeroUsize::new(number(value, flag)?).ok_or_else(|| format!("{flag} must be positive"))
 }
 
 fn number<T: std::str::FromStr>(value: Option<String>, flag: &str) -> Result<T, String> {
@@ -600,7 +599,7 @@ mod tests {
             of,
             listen: LISTEN.into(),
             callers: Callers::of(Vec::new()).unwrap(),
-            at_once: 4,
+            at_once: AT_ONCE,
             heavy: HEAVY,
         }
     }
@@ -630,7 +629,7 @@ mod tests {
         let machine = Memory::Machine(16 * GIB);
         assert_eq!(part(&one, machine), (15 * GIB, u64::MAX));
         // Four answers of 64 MiB, as many again for Athena's clients, and what a lake has kept.
-        let beside = |bytes: u64| (budget_of(16 * GIB - bytes, 4), 64 * MIB);
+        let beside = |bytes: u64| (budget_of(16 * GIB - bytes, AT_ONCE), 64 * MIB);
         let kept = KEPT_BYTES + FOOTER_BYTES;
         assert_eq!(part(&files, machine), beside(256 * MIB));
         assert_eq!(part(&lake, machine), beside(256 * MIB + kept));

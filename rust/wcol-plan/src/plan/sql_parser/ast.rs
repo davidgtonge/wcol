@@ -558,6 +558,8 @@ impl<'a> Expr<'a> {
         }
     }
 
+    /// A call of whatever function `name`, as the query wrote it, is of. A rewrite makes its own
+    /// ([`super::calls`]).
     pub(super) fn call(name: &'a str, args: impl Into<Vec<Self>>) -> Self {
         Self::Call {
             name: Ident(name),

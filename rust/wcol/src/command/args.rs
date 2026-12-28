@@ -145,10 +145,7 @@ pub(super) fn takes(settings: &Settings) -> WcolResult<Takes> {
         None => {
             let why = "cannot read the machine's memory: give --memory";
             let unknown = || WcolError::new(ErrorClass::BadInput, why);
-            budget_of(
-                usable_memory().ok_or_else(unknown)?,
-                settings.share.get() as u64,
-            )
+            budget_of(usable_memory().ok_or_else(unknown)?, settings.share)
         }
     };
     Ok(Takes {

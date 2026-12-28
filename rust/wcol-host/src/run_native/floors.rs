@@ -11,7 +11,7 @@ use wcol_exec::tasks::{finalise, join, reduce, scan};
 use wcol_plan::plan::execution_graph::{ExecutionTask, TaskProgram};
 
 use super::io::Io;
-use super::memory::{self, Floor, Pool, ScanFloor, Turns, Unsizable};
+use super::memory::{self, Budget, Floor, Pool, ScanFloor, Turns, Unsizable};
 use super::wiring::{Sizes, TaskPorts};
 use super::{Executor, NativeError};
 
@@ -110,7 +110,8 @@ pub(super) fn reserve(
     }
     // A sized program encodes as long as its planned one: only its spill target changes.
     debug_assert!(programs.iter().map(Vec::capacity).eq(lengths));
-    Ok((programs, Pool::new(budget, host, floors)?))
+    let bytes = budget;
+    Ok((programs, Pool::new(Budget { bytes, host }, floors)?))
 }
 
 /// Whether each task is as the one before it but for its partition, which no floor or table's

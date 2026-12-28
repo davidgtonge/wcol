@@ -70,7 +70,11 @@ pub(crate) fn scans_whole(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<bool> {
-    let plan = lower_rows(logical, table, 1, config)?;
+    let one_node = PhysicalPlannerConfig {
+        max_nodes: 1,
+        ..config.clone()
+    };
+    let plan = lower_rows(logical, table, &one_node)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
     let batch_rows = batch_kept(&plan, batch_rows);

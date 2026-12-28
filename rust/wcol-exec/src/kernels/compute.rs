@@ -656,11 +656,7 @@ fn lend<'v, 'a>(
     for at in 0..columns.len() {
         room.push(view(columns, at, batch)?);
     }
-    Ok(WcolBatch {
-        row_count: batch.row_count,
-        dict_scope: batch.dict_scope,
-        columns: room,
-    })
+    WcolBatch::new(batch.row_count, batch.dict_scope, room)
 }
 
 fn read_column<'a>(batch: &WcolBatch<'a>, id: u32) -> WcolResult<WcolColumn<'a>> {

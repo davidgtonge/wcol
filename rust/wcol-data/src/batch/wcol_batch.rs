@@ -123,6 +123,27 @@ impl<'a> WcolColumn<'a> {
         }
     }
 
+    /// Its rows, if it has a value and a presence for each.
+    pub(super) fn rows(&self) -> Option<usize> {
+        let rows = match *self {
+            Self::I64 { values, .. } => values.len(),
+            Self::F64 { values, .. } => values.len(),
+            Self::DictId { ids, .. } => ids.len(),
+            // A leading 0, then each row's end.
+            Self::Utf8 {
+                offsets,
+                lengths: None,
+                ..
+            } => offsets.len().checked_sub(1)?,
+            Self::Utf8 {
+                offsets,
+                lengths: Some(lengths),
+                ..
+            } => (offsets.len() == lengths.len()).then_some(offsets.len())?,
+        };
+        (self.present().len() == rows).then_some(rows)
+    }
+
     /// Row `row`'s value, a dictionary id's being its entry; `None` when NULL. An error for an
     /// id past its dictionary's entries. Panics past the last row, as a slice index does.
     #[inline]
@@ -205,7 +226,11 @@ impl<'a> WcolColumn<'a> {
 }
 
 /// Row-aligned batch passed between decode, query operators, and sinks.
+///
+/// Each of its columns has a value and a presence for every row: [`Self::new`] checks it, and is
+/// how other crates make one.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct WcolBatch<'a> {
     pub row_count: usize,
     /// The scope of its columns' dictionaries, all of them ([`DictionaryId`]).
@@ -213,7 +238,30 @@ pub struct WcolBatch<'a> {
     pub columns: &'a [WcolColumn<'a>],
 }
 
-impl WcolBatch<'_> {
+/// A batch's columns are not all of its rows: whoever built it is wrong, not its input.
+pub(super) const MISALIGNED: &str = "misaligned batch columns";
+
+impl<'a> WcolBatch<'a> {
+    /// `row_count` rows of `columns`, whose dictionaries are of `dict_scope`: an error unless
+    /// each column has a value and a presence for every row, and no more.
+    pub fn new(
+        row_count: usize,
+        dict_scope: u32,
+        columns: &'a [WcolColumn<'a>],
+    ) -> WcolResult<Self> {
+        if !columns
+            .iter()
+            .all(|column| column.rows() == Some(row_count))
+        {
+            return Err(MISALIGNED.into());
+        }
+        Ok(Self {
+            row_count,
+            dict_scope,
+            columns,
+        })
+    }
+
     /// The text of its rows that `selected` selects (mask words of its rows; all without):
     /// each string column's values, and each byte dictionary column's entries. What a copy of
     /// them ([`OwnedWcolBatch::from_view`]) holds past their offsets, ids and presence, or holds

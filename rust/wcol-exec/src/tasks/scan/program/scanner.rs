@@ -621,7 +621,7 @@ pub fn scan_bytes(
 /// two `Arc` blocks.
 pub fn dictionary_copy_bytes(footer: &Footer, dictionary_bytes: usize) -> usize {
     let dictionary_columns = (0..footer.leaves().len()).filter(|&c| {
-        (0..footer.row_groups.len()).any(|g| {
+        (0..footer.row_groups().len()).any(|g| {
             let chunk = footer.chunk(g, c);
             chunk.dictionary.is_some() || chunk.may_use(Encoding::Dictionary)
         })

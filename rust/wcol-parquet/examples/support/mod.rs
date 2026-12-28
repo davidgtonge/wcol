@@ -61,7 +61,7 @@ pub fn budgets(bytes: &[u8], footer: &Footer, columns: &[usize], sizing: Sizing)
         return (budgets.page_bytes, budgets.dictionary_bytes);
     }
     let mut most = (0, 0);
-    for (g, &rows) in footer.row_groups.iter().enumerate() {
+    for (g, &rows) in footer.row_groups().iter().enumerate() {
         if rows == 0 {
             continue;
         }

@@ -17,6 +17,7 @@ use std::ops::Range;
 use compact_parquet_thrift::parquet::{footer_range, scan_footer_with, ColumnChunkInfo};
 use compact_parquet_thrift::{Error as Thrift, Reader, WireType};
 use wcol_data::catalog::{Logical, PhysicalType};
+use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::codec::Codec;
 use crate::encoding::{Encoding, Physical};
@@ -71,6 +72,25 @@ impl std::fmt::Display for FooterError {
             Self::Rows => f.write_str("the file's rows are not the sum of its row groups' rows"),
             Self::ExternalFile => f.write_str("column chunks are stored in another file"),
         }
+    }
+}
+
+impl std::error::Error for FooterError {}
+
+/// The failure of whatever read the file.
+impl From<FooterError> for WcolError {
+    fn from(error: FooterError) -> Self {
+        let class = match error {
+            // A valid file, which WCOL does not read.
+            FooterError::ExternalFile => ErrorClass::Refused,
+            FooterError::Trailer
+            | FooterError::Thrift(_)
+            | FooterError::Schema
+            | FooterError::RowGroup(_)
+            | FooterError::Chunk { .. }
+            | FooterError::Rows => ErrorClass::BadInput,
+        };
+        Self::new(class, format!("Parquet footer: {error}"))
     }
 }
 
@@ -288,7 +308,7 @@ pub struct Footer {
     /// Each leaf's layout.
     layouts: Vec<Result<Layout, Unsupported>>,
     /// Each row group's rows.
-    pub row_groups: Vec<u64>,
+    row_groups: Vec<u64>,
     /// Row group `g`'s chunk of column `c` is at `g * leaves.len() + c`.
     chunks: Vec<Chunk>,
     /// Whether each of `chunks` has its decompressed size.
@@ -365,6 +385,11 @@ impl Footer {
     /// Column `column`'s layout. Panics if it is out of range.
     pub fn layout(&self, column: usize) -> Result<Layout, Unsupported> {
         self.layouts[column]
+    }
+
+    /// Each row group's rows.
+    pub fn row_groups(&self) -> &[u64] {
+        &self.row_groups
     }
 
     pub fn rows(&self) -> u64 {

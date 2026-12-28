@@ -5,15 +5,13 @@ use super::columns::find_column;
 use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::output::{output_name, unfiltered};
-use super::scaled::{literal, Groups, Held};
+use super::scaled::{exact_constant, literal, Groups, Held};
 use super::truth::NO_NUMBER;
 use super::{Column, Columns, NotNumbers, Numbers, PlanError, TYPED};
 use crate::plan::logical::Having;
 use crate::plan::sql_parser::unnest::reads;
 use crate::plan::sql_parser::walk::{children, visit_mut};
-use crate::plan::sql_parser::{
-    AggFn, BinOp, CastKind, Expr, Function, Ident, Number, Over, SpreadOf,
-};
+use crate::plan::sql_parser::{AggFn, BinOp, CastKind, Expr, Function, Ident, Over, SpreadOf};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::result_columns::Print;
@@ -173,13 +171,8 @@ pub(super) fn group_operand(
     {
         return Ok(Operand::Key(key as u32));
     }
-    if let Expr::Number(number) = expr {
-        if let Some((units, scale)) = number.scaled() {
-            return Ok(groups.add(GroupValue::Constant(units), Held::Decimal(scale)));
-        }
-        if let &Number::Scaled { units, scale: 0 } = number {
-            return Ok(groups.integer(units));
-        }
+    if let Some((units, held)) = exact_constant(expr) {
+        return Ok(groups.constant(units, held));
     }
     match expr_to_literal(expr) {
         Some(Literal::Int(value)) => return Ok(Operand::Int(value)),

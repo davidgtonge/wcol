@@ -12,7 +12,8 @@ use crate::plan::sql_parser::{BinOp, Expr, Function, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, Ends, Matches, MathFn, TextMap, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, DateField, Ends, Matches, MathFn, TextMap, Ticks, Type,
+    Value,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -432,12 +433,12 @@ impl Columns<'_, '_> {
             "month" => 12,
             "day" => {
                 let mut day = |time: &Expr<'_>| self.resolve(&Expr::cast(time.clone(), "date"));
-                let (right, left) = (day(from)?, day(to)?);
-                return self.add(ColumnExpr::Arith {
-                    op: ArithOp::Sub,
-                    left,
-                    right,
-                    of: Type::Int,
+                let (from, to) = (day(from)?, day(to)?);
+                return self.add(ColumnExpr::DateSub {
+                    field: DateField::Day,
+                    from,
+                    to,
+                    ticks: [Ticks::Days; 2],
                 });
             }
             // The whole ones between the starts of the two each is in.

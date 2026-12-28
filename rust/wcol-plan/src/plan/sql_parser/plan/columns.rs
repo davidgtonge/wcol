@@ -211,7 +211,7 @@ impl<'q, 'a> Columns<'q, 'a> {
             return self.cast_to_truth(cast, value);
         }
         if let CastKind::Decimal { digits, scale } = to {
-            return self.to_decimal(value, Decimal { digits, scale }, failing);
+            return self.cast_to_decimal(value, Decimal { digits, scale }, failing);
         }
         let to = cast_to(to).ok_or(PlanError::Unsupported(
             "a cast to a type but VARCHAR, INTEGER, BIGINT, DOUBLE, DECIMAL, BOOLEAN, DATE or \

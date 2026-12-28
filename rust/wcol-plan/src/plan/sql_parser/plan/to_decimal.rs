@@ -29,7 +29,7 @@ fn is_null(failing: Failing) -> bool {
 
 impl Columns<'_, '_> {
     /// `value` as a DECIMAL `to`.
-    pub(super) fn to_decimal(
+    pub(super) fn cast_to_decimal(
         &mut self,
         value: &Expr<'_>,
         to: Decimal,

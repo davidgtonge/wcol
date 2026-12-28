@@ -355,7 +355,7 @@ fn root_bytes(file: &[u8], plan: &JobPlan, executor: Executor) -> (u64, bool) {
     })
     .unwrap();
     let root = tasks.iter().position(|task| task.id == *root_task_id);
-    (run.task_input_bytes[root.unwrap()], run.spilled_bytes > 0)
+    (run.tasks[root.unwrap()].input_bytes, run.spilled_bytes > 0)
 }
 
 /// A LIMIT by group keys keeps the least groups by them, NULLs last, and each reducer, holding

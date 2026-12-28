@@ -17,10 +17,35 @@ pub struct SinkOutput<W> {
     pub out: W,
 }
 
+/// What one task did over a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskRun {
+    /// Time in its passes: its steps and the host's buffer moves on its edges.
+    pub run_time: Duration,
+    /// Heap its session added at open, on the thread that opened it: the tables and slots that
+    /// dominate a task's memory. Zero unless the counting allocator counts ([`alloc_track`]).
+    pub open_bytes: u64,
+    /// The most heap its session held, counted around its own calls (its open, steps and
+    /// completions) on whichever thread made them. Zero unless the counting allocator counts; edge
+    /// buffers changing hands between tasks are the host's moves, not counted.
+    pub heap_bytes: u64,
+    /// The most it held of the budget: its floor, its grants, and the most temporary bytes at
+    /// once. A counted run fails if a task's heap passed it ([`NativeError::OverHeld`]).
+    pub held_bytes: u64,
+    /// Bytes its input edges carried to it: a root's are what its producers sent it.
+    pub input_bytes: u64,
+    /// Bytes it published on its output edges.
+    pub output_bytes: u64,
+    /// Its combiner and reducer traffic.
+    pub pipeline: PipelineStats,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeRun<W> {
     /// In plan order.
     pub sinks: Vec<SinkOutput<W>>,
+    /// In plan order.
+    pub tasks: Vec<TaskRun>,
     /// Bytes the tasks put in spill runs.
     pub spilled_bytes: u64,
     /// Time the tasks' spill puts and reads were out, from submission until the I/O pool had
@@ -29,9 +54,6 @@ pub struct NativeRun<W> {
     /// Time opening every task's session, summed across the threads that opened them: programs
     /// decoded, slots and tables allocated.
     pub open_time: Duration,
-    /// Time in each task's passes, its steps and the host's buffer moves on its edges, in plan
-    /// order.
-    pub run_time: Vec<Duration>,
     /// Buffers the edges carried from producer to consumer.
     pub edge_moves: u64,
     /// Time workers waited with no task to run, summed across workers: zero on one thread.
@@ -40,26 +62,6 @@ pub struct NativeRun<W> {
     pub lock_wait: Duration,
     /// Combiner and reducer traffic, summed across this graph's tasks.
     pub pipeline: PipelineStats,
-    /// Heap each session added at open, on the thread that opened it, in plan order: the
-    /// tables and slots that dominate a task's memory. Zero unless the counting allocator
-    /// counts ([`alloc_track`]).
-    pub task_open_bytes: Vec<u64>,
-    /// The most heap each task's session held, counted around its own calls (its open, steps
-    /// and completions) on whichever thread made them, in plan order. Zero unless the counting
-    /// allocator counts; edge buffers changing hands between tasks are the host's moves, not
-    /// counted.
-    pub task_heap_bytes: Vec<u64>,
-    /// The most each task held of the budget, in plan order: its floor, its grants, and the
-    /// most temporary bytes at once. A counted run fails if a task's heap passed it
-    /// ([`NativeError::OverHeld`]).
-    pub task_held_bytes: Vec<u64>,
-    /// Combiner and reducer traffic of each task, in plan order.
-    pub task_pipeline: Vec<PipelineStats>,
-    /// Bytes each task's input edges carried to it, in plan order: a root's are what its
-    /// producers sent it.
-    pub task_input_bytes: Vec<u64>,
-    /// Bytes each task published on its output edges, in plan order.
-    pub task_output_bytes: Vec<u64>,
     /// The budget, the floors reserved from it, and the growths granted from the rest.
     pub memory: Memory,
 }
@@ -129,20 +131,14 @@ pub(super) fn finish_run<W>(
 ) -> Result<NativeRun<W>, NativeError> {
     let mut run = NativeRun {
         sinks: Vec::new(),
+        tasks: Vec::with_capacity(tasks.len()),
         spilled_bytes: 0,
         spill_wait: Duration::ZERO,
         open_time: Duration::ZERO,
-        run_time: Vec::with_capacity(tasks.len()),
         edge_moves: 0,
         idle_time: waited.idle,
         lock_wait: waited.lock,
         pipeline: PipelineStats::default(),
-        task_open_bytes: Vec::with_capacity(tasks.len()),
-        task_heap_bytes: Vec::with_capacity(tasks.len()),
-        task_held_bytes: Vec::with_capacity(tasks.len()),
-        task_pipeline: Vec::with_capacity(tasks.len()),
-        task_input_bytes: Vec::with_capacity(tasks.len()),
-        task_output_bytes: Vec::with_capacity(tasks.len()),
         memory,
     };
     for task in tasks {
@@ -154,15 +150,17 @@ pub(super) fn finish_run<W>(
                 held: task.held,
             });
         }
-        run.task_heap_bytes.push(heap);
-        run.task_held_bytes.push(task.held);
+        run.tasks.push(TaskRun {
+            run_time: task.measured.run_time,
+            open_bytes: task.measured.open_bytes,
+            heap_bytes: heap,
+            held_bytes: task.held,
+            input_bytes: task.measured.input_bytes,
+            output_bytes: task.measured.output_bytes,
+            pipeline: task.pipeline,
+        });
         run.pipeline.absorb(task.pipeline);
-        run.task_pipeline.push(task.pipeline);
-        run.task_input_bytes.push(task.measured.input_bytes);
-        run.task_output_bytes.push(task.measured.output_bytes);
         run.open_time += task.measured.open_time;
-        run.run_time.push(task.measured.run_time);
-        run.task_open_bytes.push(task.measured.open_bytes);
         run.edge_moves += task.measured.edge_moves;
         run.spilled_bytes += task.spilled_bytes;
         run.spill_wait += task.measured.spill_wait;

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::mem::{discriminant, Discriminant};
 
 use super::*;
 use wcol_aggregate::Reducer;
@@ -144,14 +145,28 @@ fn a_scan_opens_beside_another_where_one_could_still_grow() {
     assert!(pool.open(4).is_some());
 }
 
-/// A task that never had its floor reserved, a scheduler bug, is not given more.
+/// A task whose floor is not reserved yet, or is given back, is given no more, and gives nothing
+/// back: for it to ask is a scheduler bug.
 #[test]
-fn no_task_grows_before_its_floor_is_held() {
+fn only_a_task_that_holds_its_floor_grows_or_ends() {
     let mut pool = Pool::new(budget(880), rows_graph()).unwrap();
-    let bug = "a task grows before its floor is held";
-    assert_eq!(pool.grow(1, plan(1, 0)), Err(bug.into()));
-    assert!(pool.open(1).is_some());
+    let before = pool.key();
+    let holds_none = |pool: &mut Pool| {
+        let bug = "a task grows while its floor is not held";
+        assert_eq!(pool.grow(1, plan(1, 0)), Err(bug.into()));
+        assert!(!pool.grant(1, plan(1, 0)));
+        pool.grown(1, grown());
+        assert_eq!(pool.ended(1, freed()), None);
+    };
+    holds_none(&mut pool);
+    assert!(pool.key() == before);
+    assert_eq!(pool.open(1), Some(Room::Freed));
     assert_eq!(pool.grow(1, plan(1, 0)), Ok(Some(Grant::Granted)));
+    assert_eq!(pool.ended(1, freed()), Some(401));
+    let after = pool.key();
+    holds_none(&mut pool);
+    assert_eq!(pool.open(1), None, "it has ended");
+    assert!(pool.key() == after);
 }
 
 /// A scan of rows alone waits for what another holds, and is refused only when told that no
@@ -221,7 +236,7 @@ fn a_scan_grows_into_the_room_no_other_opened_in() {
     pool.ended(1, freed());
     assert!(pool.open(3).is_some());
     assert_eq!(pool.grow(3, plan(390, 0)), Ok(Some(Grant::Granted)));
-    assert_eq!(pool.ended(3, freed()), 690);
+    assert_eq!(pool.ended(3, freed()), Some(690));
     assert!(pool.open(2).is_some());
     assert_eq!(pool.memory().peak, 880);
 
@@ -345,7 +360,7 @@ fn a_growth_is_granted_whole_or_refused() {
 
 #[test]
 fn temporary_bytes_go_back_once_grown_and_extra_ones_when_the_task_ends() {
-    let mut pool = Pool::new(budget(100), vec![floor(50, 0), floor(30, 10)]).unwrap();
+    let mut pool = Pool::new(budget(100), vec![floor(50, 0), floor(30, 10), floor(0, 0)]).unwrap();
     assert!(pool.grant(0, plan(10, 10)));
     assert!(!pool.grant(0, plan(1, 0)));
     pool.grown(0, grown());
@@ -354,46 +369,47 @@ fn temporary_bytes_go_back_once_grown_and_extra_ones_when_the_task_ends() {
     // 50 + 15 + 30 reserved: 5 left.
     assert!(!pool.grant(0, plan(6, 0)));
     // The second task's floor comes back, but for its output slots.
-    assert_eq!(pool.ended(1, freed()), 30);
+    assert_eq!(pool.ended(1, freed()), Some(30));
     assert!(pool.grant(0, plan(25, 0)));
     assert!(!pool.grant(0, plan(1, 0)));
     // It held its floor, 40 granted, and at most 10 temporary bytes at once.
-    assert_eq!(pool.ended(0, freed()), 100);
-    assert!(pool.grant(0, plan(90, 0)));
+    assert_eq!(pool.ended(0, freed()), Some(100));
+    assert!(pool.grant(2, plan(90, 0)));
     assert_eq!(pool.memory().peak, 100);
 }
 
 /// What the pool holds for a task between its calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in super::super) struct Standing {
-    /// Its floor is not reserved yet.
-    waits: bool,
-    /// Its growth waits for room, or is granted and its temporary bytes held.
-    growth: bool,
-    temporary: bool,
-    /// It has grown, or is granted a growth: its extra bytes held.
-    extra: bool,
+pub(in super::super) enum Standing {
+    Waits,
+    Holds {
+        /// Its growth waits for room, or is granted and its temporary bytes held.
+        growth: bool,
+        temporary: bool,
+        /// It has grown, or is granted a growth: its extra bytes held.
+        extra: bool,
+    },
+    Ended,
 }
 
 impl Standing {
-    /// Every one the pool may hold for a task, of the 16 that can be written: one that has no
-    /// floor cannot grow, and a growth waits or is granted, its temporary bytes with its extra
-    /// ones.
+    /// Every one the pool may hold for a task, of the 10 that can be written: a growth waits or is
+    /// granted, its temporary bytes with its extra ones.
     pub(in super::super) fn legal() -> HashSet<Standing> {
-        let of = |[waits, growth, temporary, extra]: [bool; 4]| Standing {
-            waits,
+        let holds = |[growth, temporary, extra]: [bool; 3]| Standing::Holds {
             growth,
             temporary,
             extra,
         };
         let (no, yes) = (false, true);
         HashSet::from([
-            of([yes, no, no, no]),
-            of([no, no, no, no]),
-            of([no, yes, no, no]),
-            of([no, no, yes, yes]),
-            of([no, no, no, yes]),
-            of([no, yes, no, yes]),
+            Standing::Waits,
+            holds([no, no, no]),
+            holds([yes, no, no]),
+            holds([no, yes, yes]),
+            holds([no, no, yes]),
+            holds([yes, no, yes]),
+            Standing::Ended,
         ])
     }
 }
@@ -404,27 +420,40 @@ pub(in super::super) struct PoolKey {
     /// `free`, `turns`, `lent` and `scan_asked`.
     bytes: [u64; 4],
     growths: Vec<usize>,
-    tasks: Vec<(bool, u64, u64)>,
+    /// Each task's state, and the extra and temporary bytes of one that holds its floor.
+    tasks: Vec<(Discriminant<Held>, [u64; 2])>,
 }
 
 impl Pool {
     pub(in super::super) fn key(&self) -> PoolKey {
+        let bytes = |held: &Held| match held {
+            Held::Holds(held) => [held.extra, held.temporary],
+            Held::Waits(_) | Held::Ended => [0; 2],
+        };
         PoolKey {
             bytes: [self.free, self.turns, self.lent, self.scan_asked],
             growths: self.growths.iter().map(|&(at, _)| at).collect(),
             tasks: (self.tasks.iter())
-                .map(|held| (held.waits, held.extra, held.temporary))
+                .map(|held| (discriminant(held), bytes(held)))
                 .collect(),
         }
     }
 
     pub(in super::super) fn standing(&self, at: usize) -> Standing {
-        Standing {
-            waits: self.tasks[at].waits,
-            growth: self.growths.iter().any(|&(of, _)| of == at),
-            temporary: self.tasks[at].temporary > 0,
-            extra: self.tasks[at].extra > 0,
-        }
+        let growth = self.growths.iter().any(|&(of, _)| of == at);
+        let standing = match self.tasks[at] {
+            Held::Waits(_) => Standing::Waits,
+            Held::Ended => Standing::Ended,
+            Held::Holds(held) => {
+                return Standing::Holds {
+                    growth,
+                    temporary: held.temporary > 0,
+                    extra: held.extra > 0,
+                }
+            }
+        };
+        assert!(!growth, "a growth of {at} waits, which {standing:?}");
+        standing
     }
 }
 

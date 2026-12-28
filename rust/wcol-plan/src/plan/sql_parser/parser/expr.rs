@@ -377,6 +377,17 @@ impl<'a> Parser<'a> {
 
     /// `function`, or the window `function OVER (...)`, or `OVER name` of the WINDOW clause.
     fn parse_over(&mut self, function: Expr<'a>) -> PResult<Expr<'a>> {
+        let mut after = self.lx.clone();
+        let mut goes_on = |word| after.next().is_ok_and(|next| next.is(word));
+        // One before a bracket is of the call around `function`: `LAST_VALUE(SUM(x) IGNORE NULLS)`.
+        if (self.cur_is("ignore") || self.cur_is("respect")) && goes_on("nulls") && goes_on("over")
+        {
+            return Err(ParseError::unsupported(
+                "IGNORE NULLS or RESPECT NULLS after a function's parentheses: write it inside \
+                 them, as in LAST_VALUE(x IGNORE NULLS) OVER (ORDER BY y)",
+                self.cur.start,
+            ));
+        }
         if !self.eat_ident_word("OVER")? {
             return Ok(function);
         }
@@ -618,7 +629,29 @@ impl<'a> Parser<'a> {
                 args.push(self.parse_expr_bp(0)?);
             }
         }
-        Ok(Expr::call(name.0, args))
+        self.parse_nulls(Expr::call(name.0, args))
+    }
+
+    /// `call` with the `IGNORE NULLS` or the `RESPECT NULLS` that may follow its last argument, as
+    /// is without either. It respects them unless told not to.
+    fn parse_nulls(&mut self, mut call: Expr<'a>) -> PResult<Expr<'a>> {
+        use Function::{FirstValue, Lag, LastValue, Lead};
+        let Expr::Call {
+            function: Some(function @ (FirstValue | Lag | LastValue | Lead)),
+            ..
+        } = &mut call
+        else {
+            return Ok(call);
+        };
+        let at = self.cur.start;
+        if self.eat_ident_word("ignore")? {
+            *function = (function.of_present())
+                .ok_or_else(|| ParseError::unsupported("a LAG or LEAD with IGNORE NULLS", at))?;
+        } else if !self.eat_ident_word("respect")? {
+            return Ok(call);
+        }
+        self.expect_ident_word("nulls")?;
+        Ok(call)
     }
 
     pub(super) fn parse_expr_list(&mut self) -> PResult<Vec<Expr<'a>>> {

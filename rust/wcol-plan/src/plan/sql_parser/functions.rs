@@ -31,6 +31,8 @@ pub enum Function {
     Extract,
     /// `YEAR(x)`, and so for each field.
     Field(DateField),
+    /// `FIRST_VALUE(x IGNORE NULLS)`, which has no name of its own ([`Function::of_present`]).
+    FirstPresent,
     FirstValue,
     Floor,
     Glob,
@@ -41,6 +43,8 @@ pub enum Function {
     High,
     ILike,
     Lag,
+    /// `LAST_VALUE(x IGNORE NULLS)`.
+    LastPresent,
     LastValue,
     Lead,
     Least,
@@ -172,6 +176,15 @@ impl Function {
             "upper" | "ucase" => Self::Upper,
             _ => Self::extracting(&name)?,
         })
+    }
+
+    /// This one of a window with `IGNORE NULLS`, if WCOL has it.
+    pub(super) fn of_present(self) -> Option<Self> {
+        match self {
+            Self::FirstValue => Some(Self::FirstPresent),
+            Self::LastValue => Some(Self::LastPresent),
+            _ => None,
+        }
     }
 
     /// The one that gives what `EXTRACT(field FROM time)` does, `field` in any case.

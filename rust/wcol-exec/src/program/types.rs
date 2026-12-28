@@ -502,14 +502,16 @@ impl std::fmt::Display for WindowAggregate {
     }
 }
 
-/// The row of a frame a window takes its value from: its first or last, or one with the least
-/// or greatest value, NULLs aside, in a sort's order.
+/// The row of a frame a window takes its value from: its first or last; one with the least or
+/// greatest value, NULLs aside, in a sort's order; or the first or last that has a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pick {
     First,
     Last,
     Least,
     Greatest,
+    FirstPresent,
+    LastPresent,
 }
 
 impl WindowFunction {

@@ -29,8 +29,8 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::types::{
-    AggExpr, AggKind, Apply, GroupValue, KeyOrder, Operand, Rank, SortKey, SortTarget, ValueOp,
-    Window, WindowAggregate, WindowFunction,
+    AggExpr, AggKind, Apply, Frame, GroupValue, KeyOrder, Operand, Pick, Rank, SortKey, SortTarget,
+    ValueOp, Window, WindowAggregate, WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{
     CoordinatorStep, ExportColumn, ExportFormat, FinaliseSink, TailProgram,
@@ -1568,7 +1568,17 @@ fn a_window_refused_room_spills_its_rows_by_partition() {
     let rank = |rank, at_most| WindowFunction::Rank { rank, at_most };
     let sum = WindowFunction::Aggregate {
         of: WindowAggregate::Sum(USER),
-        frame: crate::program::types::Frame::Peers,
+        frame: Frame::Peers,
+    };
+    let before = WindowFunction::Shift {
+        column: URL,
+        by: -1,
+        default: Some(URL),
+    };
+    let greatest = WindowFunction::Pick {
+        column: URL,
+        row: Pick::Greatest,
+        frame: Frame::Peers,
     };
     let cases = [
         vec![window_over(20, rank(Rank::RowNumber, None), &[USER])],
@@ -1579,6 +1589,11 @@ fn a_window_refused_room_spills_its_rows_by_partition() {
             window_over(21, rank(Rank::Rank, None), &[USER]),
         ],
         vec![window_over(20, rank(Rank::DenseRank, None), &[URL])],
+        // Each holds which row's text a row has: one of its part, once it is read back.
+        vec![
+            window_over(20, before, &[USER]),
+            window_over(21, greatest, &[USER]),
+        ],
     ];
     let input = (60_000, 7000);
     for windows in cases {

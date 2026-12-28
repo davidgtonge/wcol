@@ -127,7 +127,7 @@ pub(super) fn last_number(column: &PlainCol) -> Option<Num> {
         ColData::I64(values) => values.last().map(|&value| Num::Int(value.into())),
         ColData::Wide(values) => values.last().map(|&value| Num::Int(value)),
         ColData::F64(values) => values.last().map(|&value| Num::Float(value)),
-        ColData::Bytes { .. } => None,
+        ColData::Bytes { .. } | ColData::Picked { .. } => None,
     }
 }
 
@@ -256,6 +256,11 @@ pub(super) fn push_state(
                 _ => return Err(ValuesError::Batch("an aggregate's column is text".into())),
             };
             push_bytes(column, value, present).map_err(ValuesError::Batch)?;
+        }
+        ColData::Picked { .. } => {
+            return Err(ValuesError::Batch(
+                "an aggregate of another column's texts".into(),
+            ))
         }
     }
     Ok(())

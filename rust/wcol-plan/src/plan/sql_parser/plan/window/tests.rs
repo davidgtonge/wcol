@@ -289,9 +289,39 @@ fn lag_and_lead_shift_a_column() {
     }
 }
 
+/// `IGNORE NULLS` and `RESPECT NULLS` are inside a window function's parentheses, as in DuckDB.
+#[test]
+fn ignore_nulls_is_of_first_value_and_last_value() {
+    for over in [
+        "lag(a IGNORE NULLS) OVER (ORDER BY b)",
+        "lead(a, 2 IGNORE NULLS) OVER (ORDER BY b)",
+        "max(a IGNORE NULLS) OVER (ORDER BY b)",
+        "abs(a RESPECT NULLS)",
+        "first_value(a IGNORE) OVER (ORDER BY b)",
+        "first_value(a IGNORE NULLS)",
+    ] {
+        let sql = format!("SELECT {over} FROM x");
+        assert!(parse_query(&sql).is_err() || plan(&sql).is_err(), "{over}");
+    }
+    let after = parse_query("SELECT first_value(a) IGNORE NULLS OVER (ORDER BY b) FROM x");
+    assert!(after.unwrap_err().msg.contains("write it inside them"));
+    let (_, output) = plan(
+        "SELECT last_value(a IGNORE NULLS) OVER (ORDER BY b), lag(a RESPECT NULLS) OVER () FROM x",
+    )
+    .unwrap();
+    let names: Vec<_> = output.iter().map(|column| &*column.name).collect();
+    assert_eq!(
+        names,
+        [
+            "last_value(a IGNORE NULLS) OVER (ORDER BY b)",
+            "lag(a) OVER ()"
+        ]
+    );
+}
+
 /// FIRST_VALUE, LAST_VALUE, MIN and MAX read a row of their frame, which is SUM's: to the
 /// peers when ordered, else the partition, or as written. Their values print as their column's.
-/// Text is refused.
+/// Text is a value as any other.
 #[test]
 fn a_value_of_a_frame_is_a_row_it_picks() {
     let planned = |over: &str| {
@@ -318,11 +348,17 @@ fn a_value_of_a_frame_is_a_row_it_picks() {
         planned("min(d) OVER (PARTITION BY a)"),
         (pick(3, Pick::Least, Frame::PARTITION), Print::Date)
     );
-    for text in ["min(t)", "last_value(t)", "lag(t)"] {
-        assert_eq!(
-            refusal(&format!("SELECT {text} OVER (ORDER BY a) FROM x")),
-            "a window LAG, LEAD, FIRST_VALUE, LAST_VALUE, MIN or MAX of text",
-        );
+    assert_eq!(
+        planned("max(t) OVER (ORDER BY a)"),
+        plain(pick(2, Pick::Greatest, Frame::Peers))
+    );
+    for (over, row) in [
+        ("first_value(a RESPECT NULLS)", Pick::First),
+        ("first_value(a IGNORE NULLS)", Pick::FirstPresent),
+        ("last_value(a ignore nulls)", Pick::LastPresent),
+    ] {
+        let planned = planned(&format!("{over} OVER (ORDER BY b)"));
+        assert_eq!(planned, plain(pick(0, row, Frame::Peers)), "{over}");
     }
 }
 
@@ -349,6 +385,11 @@ fn a_shift_s_default_is_of_its_column_s_type() {
     let int = |value| Some(ColumnExpr::Constant(Value::Int(value)));
     assert_eq!(planned("lag(a, 1, -1)").1, int(-1));
     assert_eq!(planned("lead(d, 1, '1970-01-03')").1, int(2));
+    let none = Value::Text("none".to_string());
+    assert_eq!(
+        planned("lag(t, 1, 'none')").1,
+        Some(ColumnExpr::Constant(none))
+    );
     let (_, of, _) = planned("lag(a / 2, 1, 0)");
     assert!(matches!(
         of,
@@ -362,6 +403,7 @@ fn a_shift_s_default_is_of_its_column_s_type() {
         "lag(a, 1, d)",
         "lag(d, 1, a)",
         "lag(a, 1, t)",
+        "lag(t, 1, 0)",
     ] {
         assert_eq!(
             refusal(&format!("SELECT {default} OVER () FROM x")),

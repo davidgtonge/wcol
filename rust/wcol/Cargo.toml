@@ -2,12 +2,22 @@
 name = "wcol"
 version = "0.1.0"
 edition = "2021"
-description = "Native entry points on wcol-host: the CLI and bench binaries, queries over files, and the end-to-end tests"
+description = "An embeddable SQL query engine over Parquet, CSV and Arrow, within a memory budget. Its library is called wcol"
 license = "MIT"
 default-run = "wcol"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
+keywords = ["sql", "query-engine", "parquet", "analytics", "olap"]
+categories = ["database-implementations"]
 
 [lints]
 workspace = true
+
+# Its name whatever the package's is, which on crates.io is another (`scripts/crates.ts`).
+[lib]
+name = "wcol"
 
 [dependencies]
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
@@ -190,3 +200,6 @@ required-features = ["remote"]
 name = "native_export"
 path = "tests/runtime/native_export.rs"
 required-features = ["native"]
+
+[package.metadata.docs.rs]
+features = ["gzip"]

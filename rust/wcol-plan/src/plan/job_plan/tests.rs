@@ -377,16 +377,22 @@ fn a_damaged_footer_is_named_once() {
     }
 }
 
+/// The footer of the matrix's file `name`.
+fn fixture(name: &str) -> Arc<Plan> {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/features");
+    let path = std::path::Path::new(folder).join(name);
+    Arc::new(wcol_parquet::open_plan(&path).unwrap().1)
+}
+
+fn tiny() -> Arc<Plan> {
+    fixture("tiny.parquet")
+}
+
 /// A host that keeps a table's statistics gets the plan of one that does not, whatever types the
 /// job gives its columns, and is refused where they are of other files than the job's.
 #[test]
 fn kept_statistics_plan_as_derived_ones_do() {
-    let fixture = |name: &str| {
-        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/features");
-        let path = std::path::Path::new(folder).join(name);
-        Arc::new(wcol_parquet::open_plan(&path).unwrap().1)
-    };
-    let footer = fixture("tiny.parquet");
+    let footer = tiny();
     let file = |footer: &Arc<Plan>| TableFile::Parquet(footer.clone());
     let files = [file(&footer), file(&footer)];
     // As many, the second not the job's.
@@ -427,6 +433,55 @@ fn kept_statistics_plan_as_derived_ones_do() {
             }
         }
     }
+}
+
+/// Only a table of Parquet has several files: another's rows would be left out of the answer.
+#[cfg(feature = "native")]
+#[test]
+fn a_table_of_several_files_is_all_parquet() {
+    use crate::plan::held::HeldFile;
+    let held = TableFile::Held(Arc::new(HeldFile::new(Vec::new(), vec![3])));
+    let body = r#"{"sources":{"t":{"keys":["http://x/1.parquet","http://x/2.parquet"]}},"sql":"SELECT COUNT(*) FROM t","output":{"format":"json"}}"#;
+    let host = PlanRequest {
+        files: vec![TableFile::Parquet(tiny()), held],
+        ..request(job_sources(body).unwrap().0, Vec::new(), 1)
+    };
+    let error = plan_next(&host, &[]).map(drop).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (
+            ErrorClass::Refused,
+            "table t has several files: a table in memory has one"
+        )
+    );
+}
+
+/// Footers count the rows an Iceberg table has deleted, so a host that keeps what they say of one
+/// has made a mistake.
+#[cfg(feature = "iceberg")]
+#[test]
+fn footers_statistics_are_none_of_an_iceberg_table() {
+    use crate::plan::iceberg_table::IcebergTable;
+    let body = r#"{"sources":{"t":{"iceberg":{"catalog":"c","namespace":"db","table":"t"}}},"sql":"SELECT COUNT(*) FROM t","output":{"format":"json"}}"#;
+    let files = [TableFile::Parquet(tiny())];
+    let host = PlanRequest {
+        iceberg: vec![IcebergTable {
+            columns: Vec::new(),
+            files: 1,
+            deleted: vec![vec![0]],
+            partitioned: Vec::new(),
+        }],
+        statistics: vec![table_statistics("t", &files)],
+        ..request(job_sources(body).unwrap().0, vec![tiny()], 1)
+    };
+    let error = plan_next(&host, &[]).map(drop).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (
+            ErrorClass::Bug,
+            "statistics of footers for the Iceberg table t"
+        )
+    );
 }
 
 /// An answer's columns are those of its one graph, whether it runs as that or as two.

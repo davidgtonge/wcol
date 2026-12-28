@@ -34,7 +34,7 @@ describe("execution graph wire", () => {
     assert.deepEqual(plan.edges, [{ from: 0, to: 0, transport: "do_rpc_wcs", partition: 3 }]);
     assert.equal(plan.rootOutput, "parquet");
     assert.equal(plan.output, undefined);
-    assert.deepEqual(plan.finalizer, { kind: "none" });
+    assert.deepEqual(plan.joinedShards, []);
   });
 
   it("leaves a whole-stream edge unpartitioned", () => {

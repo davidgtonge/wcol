@@ -321,8 +321,11 @@ fn a_join_of_texts_writes_row_groups_of_many_batches() {
                 LEFT JOIN t AS b ON a.k = b.k AND b.k % 8 = 1 WHERE a.k % 5 = 0";
     assert_eq!(write(&many, join, &path), 61_440);
     // One for each 8,192 rows, and a shorter last one of each task that writes.
-    let groups = footer(&File::open(&path).unwrap()).unwrap().row_groups;
-    assert!(groups.len() <= 16, "{} row groups", groups.len());
+    let groups = footer(&File::open(&path).unwrap())
+        .unwrap()
+        .row_groups
+        .len();
+    assert!(groups <= 16, "{groups} row groups");
     let wrong = "SELECT COUNT(*) AS n, COUNT(r) AS found, SUM(k) AS total, \
                  SUM(CASE WHEN r <> s THEN 1 ELSE 0 END) AS wrong FROM t";
     let expected =

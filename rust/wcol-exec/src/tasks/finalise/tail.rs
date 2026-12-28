@@ -38,6 +38,8 @@ pub(crate) struct Tail {
     /// What the rows `whole` waits for need at once, until they have left: each batch's room
     /// until it is gathered ([`OwnedWcolBatch::gather_bytes`]), and [`whole_row_bytes`] a row.
     held: usize,
+    /// What gathering those rows copies ([`Self::copied`]).
+    copied: usize,
     /// The dictionaries `held` counts, by where their entries are
     /// ([`DictEntries::place`](wcol_data::DictEntries::place)): a slot's batches share one a
     /// row group and column, and the batches held keep each alive.
@@ -127,6 +129,7 @@ impl Tail {
             sink: open_sink(sink, slot_bytes).map_err(FinaliseError::tail)?,
             rows: Rows::Coming(Vec::new()),
             held: 0,
+            copied: 0,
             counted: HashSet::new(),
             batch_bytes: slot_bytes,
         };
@@ -222,6 +225,7 @@ impl Tail {
             self.held += 2 * size_of::<OwnedWcolBatch>()
                 + batch.gather_bytes(|dictionary| counted.insert(dictionary.place()))
                 + batch.row_count() * whole_row_bytes(&self.whole);
+            self.copied += batch.plain_bytes();
             held.push(batch);
         }
         Ok(())
@@ -233,9 +237,17 @@ impl Tail {
         self.held
     }
 
+    /// What gathering the rows held copies: a column at a time, each batch's let go once it is, so
+    /// [`Self::held`] counts one column twice. But a batch's columns are small, and share the
+    /// allocator's pages with those not copied yet, so the process may hold every row twice until
+    /// the last goes, and until the allocator gives back what it keeps of them.
+    pub(crate) fn copied(&self) -> usize {
+        self.copied
+    }
+
     /// The rows held, which it holds no more.
     pub(crate) fn take_held(&mut self) -> Vec<OwnedWcolBatch> {
-        (self.held, self.counted) = (0, HashSet::new());
+        self.forget();
         match &mut self.rows {
             Rows::Coming(held) => std::mem::take(held),
             Rows::Leaving(_) => Vec::new(),
@@ -301,8 +313,13 @@ impl Tail {
             }
         }
         self.rows = Rows::Coming(Vec::new());
-        (self.held, self.counted) = (0, HashSet::new());
+        self.forget();
         Ok(true)
+    }
+
+    /// Count no rows as held.
+    fn forget(&mut self) {
+        (self.held, self.copied, self.counted) = (0, 0, HashSet::new());
     }
 
     /// Whether a limit has all the rows it takes.

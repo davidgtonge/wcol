@@ -3,10 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use wcol_cache::{blocks_of, runs, BLOCK_BYTES};
+use wcol_data::stop::{Switch, Until};
 use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TaskProgram};
+
+use crate::remote::PREFETCHES;
 
 /// The most blocks of one request, which a connection gives in tens of milliseconds.
 const REQUEST_BLOCKS: u64 = 8;
@@ -76,4 +81,75 @@ pub fn requests(exec: &ExecutionPlan, is_read: impl Fn(usize) -> bool, most: u64
         requests.extend(runs.map(|blocks| Request { source, blocks }));
     }
     requests
+}
+
+/// What `work` gives, with `requests` fetched beside it for as long as it runs, also if it panics.
+pub fn beside<R: Sync, T>(
+    requests: &[R],
+    fetch: impl Fn(&R, &Until) + Sync,
+    work: impl FnOnce() -> T,
+) -> T {
+    let (next, ended) = (AtomicUsize::new(0), Ended::default());
+    let until = ended.0.until();
+    let fetches = || {
+        while !until.is_over() {
+            let Some(request) = requests.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            fetch(request, &until);
+        }
+    };
+    thread::scope(|scope| {
+        // Dropped before the scope waits for its threads.
+        let _ended = ended;
+        for _ in 0..PREFETCHES.min(requests.len()) {
+            // Without one, less is fetched ahead.
+            let _ = thread::Builder::new().spawn_scoped(scope, fetches);
+        }
+        work()
+    })
+}
+
+/// Sets its switch when it is dropped.
+#[derive(Default)]
+struct Ended(Switch);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.set();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use wcol_data::stop::Until;
+
+    use super::beside;
+
+    #[test]
+    fn what_is_fetched_beside_work_ends_with_it_by_a_panic_too() {
+        const SILENT: Duration = Duration::from_secs(10);
+        for panics in [false, true] {
+            let began = Instant::now();
+            let (begun, fetching) = mpsc::channel();
+            let fetch = |_: &(), until: &Until| {
+                begun.send(()).unwrap();
+                while !until.is_over() && began.elapsed() < SILENT {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+            let work = || {
+                fetching.recv().unwrap();
+                assert!(!panics, "a fault");
+            };
+            let ran = catch_unwind(AssertUnwindSafe(|| beside(&[()], fetch, work)));
+            assert_eq!(ran.is_err(), panics);
+            assert!(began.elapsed() < SILENT / 2, "{:?}", began.elapsed());
+        }
+    }
 }

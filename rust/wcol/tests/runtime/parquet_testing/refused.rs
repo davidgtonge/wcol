@@ -103,8 +103,8 @@ pub const REFUSED: &[(ErrorClass, &str, &str)] = &[
     ),
     // Damaged, or at odds with its own footer, where DuckDB is more lenient.
     (
-        ErrorClass::Refused,
-        "and the scan has 8027 for pages",
+        ErrorClass::BadInput,
+        "more than the file's footer says its pages and dictionaries take",
         "gzip_short_page.parquet",
     ),
     (

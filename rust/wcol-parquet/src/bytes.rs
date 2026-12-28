@@ -41,7 +41,8 @@ pub fn append(
     };
     write(out);
     *used += len;
-    // The caller keeps its bytes buffer under 4 GiB, so offsets in it fit a `u32`.
+    // A scan's string buffer is under 4 GiB (`Setting::StringBytes`), so offsets in it fit a
+    // `u32`.
     *end = *used as u32;
     true
 }

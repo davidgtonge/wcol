@@ -7,7 +7,7 @@ use wcol_parquet::internals::encoding::plain_byte_arrays;
 use wcol_parquet::internals::fusion::{ColumnPlan, ColumnPreds, PageKernel};
 use wcol_parquet::internals::predicate;
 use wcol_parquet::internals::selection::Selection;
-use wcol_parquet::{Encoding, Physical};
+use wcol_parquet::{ColumnRole, Encoding, Physical};
 use wcol_predicate::{CmpOp, CompiledPredicate, Literal, Predicate, TextPred};
 use wcol_predicate::{IntPred, List};
 
@@ -16,7 +16,10 @@ fn plan(physical: PhysicalType, materialize: bool, specs: &[Predicate]) -> Colum
     let compiled = wcol_predicate::compile(specs, &[physical]).expect("compiles");
     let preds = ColumnPreds::of(compiled.into_iter().map(|filter| filter.pred));
     ColumnPlan {
-        materialize,
+        role: match materialize {
+            true => ColumnRole::Materialize,
+            false => ColumnRole::FilterOnly,
+        },
         preds: preds.expect("of the column's type"),
     }
 }

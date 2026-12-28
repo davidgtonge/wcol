@@ -153,21 +153,23 @@ impl Columns<'_, '_> {
         resolve: &mut dyn FnMut(&mut Self, usize, &Expr<'_>) -> Result<u32, PlanError>,
     ) -> Result<Scaled<Vec<u32>, Vec<Option<u8>>>, PlanError> {
         // A literal is a column of what it is beside, so it is resolved last.
+        let late = |expr: &Expr<'_>| literal(expr).is_some() || matches!(expr, Expr::Str(_));
         let mut ids = Vec::with_capacity(exprs.len());
         for (nth, expr) in exprs.iter().enumerate() {
-            ids.push(match (literal(expr), expr) {
-                (Some(_), _) => None,
+            ids.push(match (late(expr), expr) {
+                (true, _) => None,
                 // A subquery's SUM past 64 bits: the double nearest it.
-                (None, Expr::Number(number @ Number::Scaled { .. }))
+                (false, Expr::Number(number @ Number::Scaled { .. }))
                     if number.scaled().is_none() =>
                 {
                     let value = number.double().ok_or(PAST)?;
                     Some(self.add(ColumnExpr::Constant(Value::Float(value.to_bits())))?)
                 }
-                (None, _) => Some(resolve(self, nth, expr)?),
+                (false, _) => Some(resolve(self, nth, expr)?),
             });
         }
         let decimal = ids.iter().flatten().any(|&id| self.scale(id).is_some());
+        let time = ids.iter().flatten().find_map(|&id| self.time_type(id));
         let (mut columns, mut scales) = (Vec::new(), Vec::new());
         for (nth, (expr, id)) in exprs.iter().zip(ids).enumerate() {
             let (id, scale) = match (id, literal(expr)) {
@@ -176,7 +178,14 @@ impl Columns<'_, '_> {
                     Some(scale),
                 ),
                 (id, _) => {
-                    let id = id.map_or_else(|| resolve(self, nth, expr), Ok)?;
+                    let id = match (id, time, expr) {
+                        (Some(id), ..) => id,
+                        // DuckDB casts a text the query writes to the DATE or TIMESTAMP beside it.
+                        (None, Some(to), Expr::Str(_)) => {
+                            resolve(self, nth, &Expr::cast((*expr).clone(), to))?
+                        }
+                        (None, ..) => resolve(self, nth, expr)?,
+                    };
                     let integer = (self.ty(id) == Some(Type::Int)).then_some(0);
                     (id, self.scale(id).or(integer))
                 }
@@ -209,7 +218,7 @@ impl Columns<'_, '_> {
             right,
             of: Type::Int,
         };
-        self.add_scaled(expr, Some(scale))
+        self.add_printed(expr, Some(Print::Decimal { scale }))
     }
 
     /// Whether the scan computes column `id` in 32 bits: a table's INT32, or a constant it holds.
@@ -286,6 +295,7 @@ impl Columns<'_, '_> {
     ) -> Result<(Vec<u32>, Type), PlanError> {
         let (mut ids, scales) = self.beside(exprs, resolve)?;
         let Some(scales) = scales else {
+            self.in_one_unit(&mut ids)?;
             let of = self.common_type(&ids)?;
             for id in &mut ids {
                 *id = self.as_type(*id, of)?;
@@ -312,17 +322,16 @@ impl Columns<'_, '_> {
     /// [`Self::rescaled`], a column that prints as the DECIMAL it is.
     fn printed(&mut self, id: u32, from: u8, to: u8) -> Result<u32, PlanError> {
         let id = self.rescaled(id, from, to)?;
+        let print = Some(Print::Decimal { scale: to });
         match (self.scale(id), self.constant(id)) {
             (Some(_), _) => Ok(id),
-            (None, Some(value)) => {
-                self.add_scaled(ColumnExpr::Constant(Value::Int(value)), Some(to))
-            }
+            (None, Some(value)) => self.add_printed(ColumnExpr::Constant(Value::Int(value)), print),
             (None, None) => {
                 let cast = ColumnExpr::Cast {
                     column: id,
                     to: CastTo::Int64,
                 };
-                self.add_scaled(cast, Some(to))
+                self.add_printed(cast, print)
             }
         }
     }

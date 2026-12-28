@@ -1,3 +1,5 @@
+//! For WCOL's own crates, and hidden from the docs: programs ask a [`query`](crate::query).
+//!
 //! What a package that has WCOL inside it needs, whatever its language: the Node.js add-on
 //! (`wcol-nodejs`) and the Python extension module (`wcol-python`). They take the same tables,
 //! options and defaults, and tell failures apart by the same codes.
@@ -123,16 +125,8 @@ impl Connection {
         let cores = || available_parallelism().map_or(1, usize::from);
         let threads = tables.threads(asked.unwrap_or_else(cores));
         let memory = memory?;
-        let limits = Limits {
-            scans: tables.scans(threads.workers, memory),
-            memory,
-        };
-        let query = Query {
-            tables,
-            sql,
-            limits,
-        };
-        Ok((query, threads))
+        let limits = Limits::new(tables.scans(threads.workers, memory), memory);
+        Ok((Query::new(tables, sql, limits), threads))
     }
 
     /// Close its files, once the queries that read them have ended.
@@ -149,12 +143,9 @@ fn table((name, files, types): &Named) -> WcolResult<Table> {
         };
         Ok((column.clone(), source_type(ty).ok_or_else(unknown)?))
     };
-    Ok(Table {
-        name: name.clone(),
-        files: files.clone(),
-        types: types.iter().map(typed).collect::<WcolResult<_>>()?,
-        uncut: false,
-    })
+    let mut table = Table::new(name, files.clone());
+    table.types = types.iter().map(typed).collect::<WcolResult<_>>()?;
+    Ok(table)
 }
 
 #[cfg(test)]

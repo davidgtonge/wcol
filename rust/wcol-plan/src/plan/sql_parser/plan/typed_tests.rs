@@ -434,7 +434,8 @@ fn a_case_is_of_its_values_type() {
     };
     assert_eq!(null, [none, case(&[8, N], None, Type::Int)]);
     for value in [
-        "CASE WHEN n > 1 THEN d ELSE ts END",
+        "CASE WHEN n > 1 THEN tz ELSE ts END",
+        "CASE WHEN n > 1 THEN tz ELSE d END",
         "CASE WHEN n > 1 THEN d ELSE 0 END",
         "CASE WHEN n > 1 THEN u END",
         "CASE WHEN n > 1 THEN NULL END",
@@ -570,12 +571,87 @@ fn a_column_an_interval_moves_is_a_timestamp() {
         "tz + INTERVAL 1 DAY",
         "tz - INTERVAL 1 MONTH",
         "TIMESTAMPTZ '2020-01-01' + INTERVAL 1 DAY",
-        "TIMESTAMP '2020-01-01' + INTERVAL 1 DAY",
         "t + INTERVAL 1 HOUR",
         "n + INTERVAL 1 DAY",
         "d + INTERVAL 1 DAY + INTERVAL 1 DAY * 2",
         "INTERVAL 1 DAY - d",
         "INTERVAL 1 DAY",
+    ] {
+        assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
+    }
+}
+
+/// A TIMESTAMP the query writes, moved by an INTERVAL or not, is a constant column of its
+/// microseconds, and so is a text beside a DATE or a TIMESTAMP. Of two units, the times are in
+/// microseconds, and a DATE is its midnight.
+#[test]
+fn a_time_the_query_writes_is_a_column() {
+    const DAY: i64 = 86_400_000_000;
+    let unit = TimeUnit::Micros;
+    let int = |value| ColumnExpr::Constant(Value::Int(value));
+    let as_timestamp = |column, ticks| ColumnExpr::AddInterval {
+        column,
+        ticks,
+        unit,
+        months: 0,
+        add: 0,
+    };
+    let instant = Print::Timestamp { unit, utc: true };
+    for (value, columns, print) in [
+        ("TIMESTAMP '1970-01-02'", vec![int(DAY)], TIMESTAMP),
+        (
+            "TIMESTAMP '1970-01-01' + INTERVAL 1 DAY",
+            vec![int(DAY)],
+            TIMESTAMP,
+        ),
+        (
+            "TIMESTAMPTZ '1970-01-01 02:00:00+02'",
+            vec![int(0)],
+            instant,
+        ),
+        ("CAST(ts AS TIMESTAMP)", vec![], TIMESTAMP),
+        (
+            "CAST(d AS TIMESTAMP)",
+            vec![as_timestamp(D, Ticks::Days)],
+            TIMESTAMP,
+        ),
+    ] {
+        let (plan, items) = plan(&format!("SELECT {value} AS v FROM t")).unwrap();
+        let computed: Vec<_> = plan.computed.into_iter().map(|c| c.expr).collect();
+        assert_eq!((computed, items[0].print), (columns, print), "{value}");
+    }
+    for (value, columns, print) in [
+        ("COALESCE(ts, '1970-01-02')", vec![int(DAY)], TIMESTAMP),
+        (
+            "COALESCE(ts, TIMESTAMP '1970-01-02')",
+            vec![int(DAY)],
+            TIMESTAMP,
+        ),
+        (
+            "COALESCE(ts, d)",
+            vec![as_timestamp(D, Ticks::Days)],
+            TIMESTAMP,
+        ),
+        (
+            "COALESCE(tz, TIMESTAMPTZ '1970-01-02 00:00:00+00')",
+            vec![int(DAY), as_timestamp(TZ, Ticks::Of(TimeUnit::Millis))],
+            instant,
+        ),
+    ] {
+        let (plan, items) = plan(&format!("SELECT {value} AS v FROM t")).unwrap();
+        let mut computed: Vec<_> = plan.computed.into_iter().map(|c| c.expr).collect();
+        assert!(matches!(computed.pop(), Some(ColumnExpr::Case { .. })));
+        assert_eq!((computed, items[0].print), (columns, print), "{value}");
+    }
+    for value in [
+        "TIMESTAMP '1970-13-01'",
+        "TIMESTAMP 'infinity'",
+        "COALESCE(ts, 'x')",
+        "COALESCE(ts, 1)",
+        "COALESCE(tz, TIMESTAMP '1970-01-02')",
+        "CAST(tz AS TIMESTAMP)",
+        "CAST(ts AS TIMESTAMPTZ)",
+        "CAST(n AS TIMESTAMP)",
     ] {
         assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
     }

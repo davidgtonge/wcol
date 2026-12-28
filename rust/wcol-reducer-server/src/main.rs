@@ -49,10 +49,11 @@ static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
 /// One worker runs the reducer and one I/O thread its spill ops: a container has a fraction of
 /// a core, and a reducer has one spill op out at a time.
-const THREADS: Threads = Threads {
-    io: 1,
-    io_places: 1,
-    ..Threads::new(1)
+const THREADS: Threads = {
+    let mut threads = Threads::new(1);
+    threads.io = 1;
+    threads.io_places = 1;
+    threads
 };
 
 /// One for each input port a reducer may have and one for its output, and as many again for the

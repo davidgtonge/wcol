@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::stop::Until;
+pub use wcol_data::stop::Until;
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::TableFile;
 use wcol_remote::client::{Client, Store, Usage};
@@ -130,6 +130,7 @@ impl Stores {
     }
 
     /// What was asked of them all, if anything was.
+    #[doc(hidden)]
     pub fn usage(&self) -> Option<Usage> {
         let s3 = self.s3.lock().unwrap_or_else(PoisonError::into_inner);
         let s3 = s3.as_ref().map(|s3| s3.usage());
@@ -170,6 +171,7 @@ fn parquet<S: Store + 'static>(
 }
 
 /// Parquet `file` of `client`'s as it is now, and its footer.
+#[doc(hidden)]
 pub fn open_parquet<S: Store>(
     client: &Arc<Client<S>>,
     file: S::File,
@@ -205,6 +207,7 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8], until: &Until) -> WcolRes
 
 /// A `wcol-remote` file as a source the host reads by ranges. The trait is the host's and the
 /// file `wcol-remote`'s, so the type that joins them is here; a read through it is the file's own.
+#[doc(hidden)]
 pub struct Ranges<S: Store> {
     file: RemoteFile<S>,
     /// What it was opened until: a read that is not told otherwise is waited for until then too.

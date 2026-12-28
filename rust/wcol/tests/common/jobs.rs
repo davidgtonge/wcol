@@ -208,17 +208,11 @@ pub fn native_orders() -> impl Iterator<Item = Order> {
 /// The threaded executor's runs every job agrees with: 1, 2, 4 and 8 workers; storage that
 /// answers late and out of order; and a submission queue of one place, so reads wait for room.
 pub fn thread_counts() -> impl Iterator<Item = Threads> {
-    [1, 2, 4, 8].into_iter().map(Threads::new).chain([
-        Threads {
-            io_jitter: Some((7, Duration::from_micros(300))),
-            ..Threads::new(4)
-        },
-        Threads {
-            io: 1,
-            io_places: 1,
-            ..Threads::new(3)
-        },
-    ])
+    let mut late = Threads::new(4);
+    late.io_jitter = Some((7, Duration::from_micros(300)));
+    let mut full = Threads::new(3);
+    (full.io, full.io_places) = (1, 1);
+    ([1, 2, 4, 8].into_iter().map(Threads::new)).chain([late, full])
 }
 
 /// Every executor: the single-thread executor in each of its orders, then the threaded runs.

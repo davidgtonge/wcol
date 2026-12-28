@@ -506,12 +506,7 @@ fn parse_dialect(name: &str) -> Result<Dialect, String> {
 /// `orders=a.parquet,b.parquet`: table `orders` of these files.
 fn parse_files(source: &str) -> Result<Table, String> {
     let (name, files) = parse_source(OsStr::new(source))?;
-    Ok(Table::Files(query::Table {
-        name,
-        files,
-        types: Vec::new(),
-        uncut: false,
-    }))
+    Ok(Table::Files(query::Table::new(name, files)))
 }
 
 /// `orders=sales.eu.orders`: table `orders` of namespace `sales`, `eu`.

@@ -1,6 +1,6 @@
 //! The day a time is in, DuckDB's cast to a DATE, and the names of a date's fields.
 
-use super::{fold, interval, Columns, Interval, PlanError};
+use super::{fold, interval, Columns, Interval, PlanError, TYPED};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::kernels::compute::Format;
@@ -50,6 +50,93 @@ impl Columns<'_, '_> {
         }
     }
 
+    /// The constant column of the TIMESTAMP or TIMESTAMPTZ `expr` writes, moved by an INTERVAL or
+    /// not, if it is one: in microseconds, as DuckDB holds it.
+    pub(super) fn time_literal(&mut self, expr: &Expr<'_>) -> Result<Option<u32>, PlanError> {
+        let written = |&utc: &bool| Some((fold::time(expr, utc)?.micros()?, utc));
+        let Some((micros, utc)) = [false, true].iter().find_map(written) else {
+            return Ok(None);
+        };
+        let unit = TimeUnit::Micros;
+        self.add_printed(
+            ColumnExpr::Constant(Value::Int(micros)),
+            Some(Print::Timestamp { unit, utc }),
+        )
+        .map(Some)
+    }
+
+    /// `CAST(time AS TIMESTAMP)`, or AS TIMESTAMPTZ if `utc`: of a DATE its midnight, or of a time
+    /// that is one already. One with a time zone is another without by that zone.
+    pub(super) fn timestamp(&mut self, time: &Expr<'_>, utc: bool) -> Result<u32, PlanError> {
+        let column = self.resolve(time)?;
+        match self.print(column) {
+            Print::Date if !utc => self.in_unit(column, TimeUnit::Micros),
+            Print::Timestamp { utc: own, unit } if own == utc && unit != TimeUnit::Nanos => {
+                self.in_unit(column, TimeUnit::Micros)
+            }
+            _ => Err(PlanError::Unsupported(
+                "a cast to TIMESTAMP but of 'YYYY-MM-DD HH:MM:SS', a DATE or a TIMESTAMP",
+            )),
+        }
+    }
+
+    /// The type a text beside column `id` is cast to, where that is a DATE or a TIMESTAMP.
+    pub(super) fn time_type(&self, id: u32) -> Option<&'static str> {
+        match self.print(id) {
+            Print::Date => Some("date"),
+            Print::Timestamp { utc: false, .. } => Some("timestamp"),
+            Print::Timestamp { utc: true, .. } => Some("timestamptz"),
+            _ => None,
+        }
+    }
+
+    /// Make `ids` TIMESTAMPs of one unit where they are of several, or DATEs among them, as
+    /// DuckDB casts them. A DATE beside an instant is left: its midnight is a time zone's.
+    pub(super) fn in_one_unit(&mut self, ids: &mut [u32]) -> Result<(), PlanError> {
+        let prints: Vec<_> = ids.iter().map(|&id| self.print(id)).collect();
+        let local =
+            |print: &Print| matches!(print, Print::Date | Print::Timestamp { utc: false, .. });
+        let instant = |print: &Print| matches!(print, Print::Timestamp { utc: true, .. });
+        let same = prints.iter().all(|print| *print == prints[0]);
+        if same || !(prints.iter().all(local) || prints.iter().all(instant)) {
+            return Ok(());
+        }
+        let nanos = |print: &Print| {
+            matches!(
+                print,
+                Print::Timestamp {
+                    unit: TimeUnit::Nanos,
+                    ..
+                }
+            )
+        };
+        let unit = match prints.iter().any(nanos) {
+            true => TimeUnit::Nanos,
+            false => TimeUnit::Micros,
+        };
+        for id in ids {
+            *id = self.in_unit(*id, unit)?;
+        }
+        Ok(())
+    }
+
+    /// DATE or TIMESTAMP column `id` as a TIMESTAMP that counts `unit`, no coarser than its own.
+    fn in_unit(&mut self, id: u32, unit: TimeUnit) -> Result<u32, PlanError> {
+        let ticks = match self.print(id) {
+            Print::Timestamp { unit: own, .. } if own == unit => return Ok(id),
+            Print::Timestamp { unit, .. } => Ticks::Of(unit),
+            Print::Date => Ticks::Days,
+            _ => return Err(PlanError::Unsupported(TYPED)),
+        };
+        self.add(ColumnExpr::AddInterval {
+            column: id,
+            ticks,
+            unit,
+            months: 0,
+            add: 0,
+        })
+    }
+
     /// `time` moved `by`, DuckDB's `+` of a DATE or TIMESTAMP and an INTERVAL: a TIMESTAMP in
     /// microseconds, or in nanoseconds of one in them.
     pub(super) fn later(&mut self, time: &Expr<'_>, by: Interval) -> Result<u32, PlanError> {
@@ -57,19 +144,6 @@ impl Columns<'_, '_> {
             "days or more added to a TIMESTAMP with a time zone, in which their lengths are",
         );
         let calendar = by.months != 0 || by.days != 0;
-        // A TIMESTAMP or TIMESTAMPTZ literal is no column, so it is refused before it would be
-        // resolved.
-        if calendar && fold::time(time, true).is_some() {
-            return Err(ZONED);
-        }
-        let literal = [false, true]
-            .iter()
-            .any(|&utc| fold::time(time, utc).is_some());
-        if literal && interval::moved(time).is_none() {
-            return Err(PlanError::Unsupported(
-                "a TIMESTAMP literal in a column of the answer, moved by an INTERVAL or not",
-            ));
-        }
         let column = self.resolve(time)?;
         let (ticks, utc) = match self.print(column) {
             Print::Date => (Ticks::Days, false),

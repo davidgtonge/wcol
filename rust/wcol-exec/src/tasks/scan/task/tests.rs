@@ -1,7 +1,9 @@
 use super::memory::fused_bytes;
 use super::*;
 use crate::program::row_id::{row_id, RowPosition};
-use crate::program::types::{AggExpr, AggKind, KeyOrder, SortKey, SortTarget};
+use crate::program::types::{
+    AggExpr, AggKind, KeyOrder, Rank, SortKey, SortTarget, Window, WindowFunction,
+};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::output::{Combines, Kept, RowOutput};
 use crate::tasks::reduce::Unsupported;
@@ -502,6 +504,40 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
     for _ in 0..3 {
         output.take(&batch, None).unwrap();
         assert_eq!((output.views.as_ptr(), output.views.capacity()), room);
+    }
+}
+
+/// A scan under a rank's limit sends each batch's rows within it, and ranks no more batches once
+/// one has few past it.
+#[test]
+fn a_rank_s_limit_drops_rows_until_a_batch_has_few_past_it() {
+    let first = Window {
+        column: 9,
+        function: WindowFunction::Rank {
+            rank: Rank::RowNumber,
+            at_most: Some(1),
+        },
+        partition: vec![0],
+        order: Vec::new(),
+    };
+    let rows = Rows {
+        columns: vec![0, 2],
+        keep: Keep::First(first),
+        send: RowSend::Coordinator,
+    };
+    let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
+    // Rows in partitions of four, which it leaves one of; of two; and each in its own.
+    for (rows_each, goes_on) in [(4, true), (2, true), (1, false)] {
+        let values: Vec<i64> = (0..64).map(|row| row / rows_each).collect();
+        let present = vec![1u8; values.len()];
+        let columns = [0, 2].map(|column| WcolColumn::I64 {
+            column,
+            values: IntValues::I64(&values),
+            present: &present,
+        });
+        let batch = WcolBatch::new(values.len(), 0, &columns).unwrap();
+        output.take(&batch, None).unwrap();
+        assert_eq!(matches!(output.kept, Kept::First(_)), goes_on);
     }
 }
 

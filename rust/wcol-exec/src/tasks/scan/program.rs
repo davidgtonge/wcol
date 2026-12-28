@@ -18,7 +18,7 @@ use wire::{push_var_ids, read_source};
 use std::mem::size_of_val;
 
 use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Value};
-use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey, CLAIM_SOURCE};
+use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey, Window, CLAIM_SOURCE};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::scan::program::ingest::IngestGroup;
 use crate::tasks::scan::program::scanner::{
@@ -312,7 +312,11 @@ fn output_bytes(output: &ScanOutput) -> usize {
             vec_bytes(combines) + each.sum::<usize>()
         }
         ScanOutput::Rows(rows) => {
-            let keys = rows.top_k().map_or(0, |top| vec_bytes(&top.keys));
+            let keys = match &rows.keep {
+                Keep::Top(top) => vec_bytes(&top.keys),
+                Keep::First(window) => vec_bytes(&window.partition) + vec_bytes(&window.order),
+                Keep::All | Keep::Any(_) => 0,
+            };
             let send = match &rows.send {
                 RowSend::Coordinator => 0,
                 #[cfg(feature = "kmeans")]
@@ -450,7 +454,7 @@ impl Rows {
     pub fn top_k(&self) -> Option<&TopK> {
         match &self.keep {
             Keep::Top(top) => Some(top),
-            Keep::All | Keep::Any(_) => None,
+            Keep::All | Keep::Any(_) | Keep::First(_) => None,
         }
     }
 }
@@ -462,6 +466,9 @@ pub enum Keep {
     /// The first this many it comes to, whichever they are: its scan then ends, reading no more.
     Any(u64),
     Top(TopK),
+    /// Those within the limit of this rank ([`Window::at_most`]) among the rows of their batch:
+    /// all that the task which ranks every row keeps, and some that it drops.
+    First(Window),
 }
 
 /// The first `n` rows in `keys`' order.

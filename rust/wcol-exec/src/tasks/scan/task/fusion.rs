@@ -8,7 +8,7 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 use crate::program::row_id::row_position;
 use crate::program::types::SortTarget;
 use crate::tasks::scan::program::ingest::IngestGroup;
-use crate::tasks::scan::program::{RowSend, Rows, ScanOutput, ScanProgram};
+use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput, ScanProgram};
 
 pub(super) struct FusionSplit {
     pub(super) fused: wcol_parquet::Fusion,
@@ -147,12 +147,16 @@ fn needed_catalog_ids(output: &ScanOutput) -> Vec<u32> {
     match output {
         ScanOutput::Rows(rows) => {
             let mut ids = rows.columns.clone();
-            if let Some(top) = rows.top_k() {
-                for key in &top.keys {
-                    if let SortTarget::Column(column) = key.target {
-                        ids.push(column);
+            match &rows.keep {
+                Keep::All | Keep::Any(_) => {}
+                Keep::Top(top) => {
+                    for key in &top.keys {
+                        if let SortTarget::Column(column) = key.target {
+                            ids.push(column);
+                        }
                     }
                 }
+                Keep::First(window) => ids.extend(window.inputs()),
             }
             match &rows.send {
                 RowSend::Parquet {

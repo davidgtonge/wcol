@@ -72,8 +72,7 @@ pub(crate) fn split_owned_batch(
         let mut columns = Vec::new();
         let view = batch.view_with(&mut columns);
         let keys = key_columns(&view, &plan.keys)?;
-        let mask = batch.effective_selection_mask();
-        for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
+        for row in 0..view.row_count {
             staging[partition_for_row(&keys, row, plan)?].push(row);
         }
     }

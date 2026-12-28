@@ -6,9 +6,9 @@ use crate::inputs::{
     narrow_schema, stream_of, Approx, Keys, Pairs, Rng, DISTINCT_KINDS, NO_LABEL,
 };
 use crate::oracle::{assert_same, assert_top, oracle, output_labels, read_output, Summary};
-use crate::partials::{canonical_hash, PartialSnapshot};
+use crate::partials::{canonical_hash, key_kinds, PartialSnapshot};
 use wcol_aggregate::agg::Agg;
-use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, KeyKind, Schema};
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::{frame, Config, ConfigError, Cut, Emit, Error, Invalid, Limit, Reducer};
 use wcol_data::wcs::{encode_frame, FRAME_END, FRAME_PARTIAL};
@@ -74,13 +74,7 @@ fn output_frames_carry_each_groups_hash_resident_or_spilled() {
             },
         );
         let specs = [vec![lacked], schema.specs().to_vec()].concat();
-        let union = Schema::new(
-            schema.key_parts(),
-            schema.float_keys(),
-            schema.string_keys(),
-            specs,
-        )
-        .unwrap();
+        let union = Schema::new(&key_kinds(&schema), specs).unwrap();
         let at = (1..union.specs().len()).collect();
         let union = Emit { schema: union, at };
         for (groups, emit) in [(100_000, None), (20, None), (20, Some(union))] {
@@ -159,7 +153,7 @@ fn an_output_padded_to_a_union_holds_empty_states_for_the_aggregates_it_lacks() 
     let schema = grouped_schema();
     let lacked = schema.specs()[0];
     let specs = [vec![lacked], schema.specs().to_vec()].concat();
-    let union = Schema::new(2, 0b10, 0, specs).unwrap();
+    let union = Schema::new(&[KeyKind::Int, KeyKind::Float], specs).unwrap();
     let at = 0;
     let emit = Emit {
         at: (1..union.specs().len()).collect(),
@@ -213,8 +207,8 @@ fn a_frame_short_of_a_group_or_an_emit_that_drops_or_twice_places_an_aggregate_o
         ..sketched.clone()
     };
     assert!(Reducer::bytes_for(&fits).is_ok());
-    let dropped = Schema::new(1, 0, 0, schema.specs()[1..].to_vec()).unwrap();
-    let rekeyed = Schema::new(2, 0, 0, schema.specs().to_vec()).unwrap();
+    let dropped = Schema::new(&[KeyKind::Int], schema.specs()[1..].to_vec()).unwrap();
+    let rekeyed = Schema::new(&[KeyKind::Int; 2], schema.specs().to_vec()).unwrap();
     let every = |schema: Schema| Emit {
         at: (0..schema.specs().len()).collect(),
         schema,

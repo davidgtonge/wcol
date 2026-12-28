@@ -199,8 +199,25 @@ impl ParquetEncode {
         })
     }
 
-    /// Append the batch's selected rows, writing a row group when one fills.
+    /// Append the batch's rows, writing a row group when one fills.
     pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
+        self.push_selected(batch, &SelectionMask::all(batch.row_count()))
+    }
+
+    /// Append the batch's rows `selected`, writing a row group when one fills.
+    pub fn push_selected(
+        &mut self,
+        batch: &OwnedWcolBatch,
+        selected: &SelectionMask,
+    ) -> WcolResult<()> {
+        if selected.rows() != batch.row_count() {
+            return Err(format!(
+                "a selection of {} rows for a batch of {}",
+                selected.rows(),
+                batch.row_count()
+            )
+            .into());
+        }
         self.out.begin()?;
         if batch.row_count() == 0 {
             return Ok(());
@@ -224,8 +241,7 @@ impl ParquetEncode {
         if !goes_on {
             self.end_row_group(&mut encoder)?;
         }
-        let mask = batch.selection_mask().and_then(SelectionMask::words);
-        let mut rows = Selected::of(mask, batch.row_count());
+        let mut rows = Selected::of(selected);
         while rows.len() > 0 {
             if self.rows == 0 {
                 self.hold_dictionaries(columns);

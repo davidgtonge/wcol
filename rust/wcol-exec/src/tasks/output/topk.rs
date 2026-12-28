@@ -71,8 +71,7 @@ impl TopKOp {
         let mut op = Self::new(keys, n);
         for batch in batches {
             let mut col_view = Vec::new();
-            let selected = batch.selection_mask().and_then(|mask| mask.words());
-            op.push_batch(&batch.view_with(&mut col_view), selected, usize::MAX, 0)?;
+            op.push_batch(&batch.view_with(&mut col_view), None, usize::MAX, 0)?;
         }
         op.finish()?
             .ok_or_else(|| "top-k finished before any batch".into())

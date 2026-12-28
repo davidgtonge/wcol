@@ -367,7 +367,7 @@ impl Step {
         match self {
             Step::Project(project) => {
                 let mut columns = Vec::new();
-                Ok(project.project(&batch.view_with(&mut columns), None)?)
+                project.project(&batch.view_with(&mut columns))
             }
             Step::Limit { skip, fetch } => limit(batch, skip, fetch),
         }

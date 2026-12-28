@@ -647,13 +647,14 @@ fn parse_table_objects(value: &Value, what: &str) -> WcolResult<Vec<ObjectLocati
         .filter(|keys| !keys.is_empty())
         .ok_or_else(|| bad_input(format!("{what}.keys must be a non-empty list")))?;
     let mut locations = Vec::with_capacity(keys.len());
+    let mut listed = BTreeSet::new();
     for key in keys {
         let object = match value.get("bucket") {
             Some(bucket) => serde_json::json!({ "bucket": bucket, "key": key }),
             None => serde_json::json!({ "key": key }),
         };
         let location = parse_object(&object, &format!("{what}.keys"))?;
-        if locations.contains(&location) {
+        if !listed.insert(key.as_str()) {
             return Err(bad_input(format!("{what}.keys lists {key} twice")));
         }
         locations.push(location);

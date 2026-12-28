@@ -598,9 +598,12 @@ mod tests {
             parsed("SELECT CURRENT_DATE").unwrap().as_deref(),
             Some("_col0")
         );
-        for time in ["CURRENT_TIMESTAMP", "now()", "LOCALTIMESTAMP"] {
-            let sql = format!("SELECT {time}");
-            assert!(parsed(&sql).is_err(), "{time}");
+        for time in [
+            "SELECT CURRENT_TIMESTAMP",
+            "SELECT now()",
+            "SELECT LOCALTIMESTAMP",
+        ] {
+            assert!(parsed(time).is_err(), "{time}");
         }
     }
 

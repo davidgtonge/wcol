@@ -157,10 +157,14 @@ impl Rows {
         }
     }
 
+    /// What it needs for the rows `tail` holds. Those that may spill do unless there is room for
+    /// their copy too ([`Tail::copied`]); for others, which would fail, it asks no more than the
+    /// task allocates.
     fn needs(&self, tail: &Tail) -> Needs {
         let splits = self.spill.as_ref().is_some_and(RowSpill::splits);
+        let copied = if splits { tail.copied() } else { 0 };
         let holding = Holding {
-            held: self.held(tail),
+            held: self.held(tail).saturating_add(copied),
             besides: self.held_besides(),
             room: self.room.bytes(),
             splits,

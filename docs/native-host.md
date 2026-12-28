@@ -632,7 +632,12 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   Refused a grant, a window's rows spill (`RowSpill`): those held go to a run in 16 parts by a
   hash of the columns every one of its windows partitions by, and once its producers have ended,
   each part is read back, its windows computed and its rows sent before the next. A part refused
-  room is split again by the hash's next digit. A join task's rows spill the same way by its
+  room is split again by the hash's next digit. Those rows ask for room for all of their copy too
+  (`Tail::copied`), though the task allocates one column of it at a time: gathered from thousands
+  of small batches, they stay resident until the last column has gone and mimalloc gives its pages
+  back. Uncounted, 7 million rows of a 1.5 GiB budget passed a 2 GiB cgroup, which stopped the
+  run. Gathering a few batches at a time and giving pages back after each holds the rows once,
+  but it takes both, and the engine does not know its host's allocator. A join task's rows spill the same way by its
   key's hash: refused room for its build rows or their table, it writes those, the build rows
   still to come and then all its probe rows to the same 16 parts, and joins a part at a time,
   build rows first. One that is granted its room spills nothing. Its blocks are in the task's

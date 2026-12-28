@@ -240,11 +240,11 @@ fn a_tables_scans_share_its_units_while_their_lists_are_small() {
     };
     assert_eq!(sharing(&native, 192, SHARED_LIST_BYTES), Sharing::Table);
     assert_eq!(sharing(&native, 2, SHARED_LIST_BYTES + 1), Sharing::Object);
-    // Of all the scans' lists, where the graph runs within a budget.
+    // Within a budget, only where each scan has far more than it must, however small its list.
     native.within(1 << 30);
-    let part = native.memory.unwrap().scans / SHARED_LISTS_PART;
-    assert_eq!(sharing(&native, 100, part / 100), Sharing::Table);
-    assert_eq!(sharing(&native, 100, part / 100 + 1), Sharing::Object);
+    let scans = native.memory.unwrap().scans / SHARING_SCAN_BYTES;
+    assert_eq!(sharing(&native, scans, SHARED_LIST_BYTES), Sharing::Table);
+    assert_eq!(sharing(&native, scans + 1, 1), Sharing::Object);
     // A claim on Workers is a request.
     let workers = PhysicalPlannerConfig::default();
     assert_eq!(sharing(&workers, 2, 1), Sharing::Object);

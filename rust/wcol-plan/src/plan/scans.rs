@@ -58,14 +58,17 @@ pub enum Sharing {
 /// each of them holds all of it: about 1,400 row groups of 5 columns, or 90 of 105. Past this the
 /// scans of a table of many files would hold more of its footers than of its data.
 const SHARED_LIST_BYTES: usize = 1 << 20;
-/// Of the memory the scans' floors may take, the part their shared lists may.
-const SHARED_LISTS_PART: usize = 64;
+/// The least of the memory for scans' floors ([`GraphMemory::scans`]) that each scan has where a
+/// table's scans share: 64 times the most a list may be. No query should need so much a scan to run
+/// at all, so the lists never raise the least memory one runs in: of ClickBench's, the most is 35 MiB
+/// a scan, for all 105 columns.
+const SHARING_SCAN_BYTES: usize = 64 << 20;
 
 /// How `scans` scans share a table's units, each holding `list` bytes of its row groups if they
 /// share them all. On Workers, where each claim is a request to the coordinator, only the scans of
 /// one object do.
 pub fn sharing(config: &PhysicalPlannerConfig, scans: usize, list: usize) -> Sharing {
-    let fits = |memory: GraphMemory| scans.saturating_mul(list) <= memory.scans / SHARED_LISTS_PART;
+    let fits = |memory: GraphMemory| memory.scans / scans.max(1) >= SHARING_SCAN_BYTES;
     match config.cross_slot == CrossSlot::Thread
         && list <= SHARED_LIST_BYTES
         && config.memory.is_none_or(fits)
@@ -295,8 +298,9 @@ pub fn best_first(units: &mut [u32], program: &mut ScanProgram) {
     let groups = source.input.row_groups();
     let best: BTreeMap<u32, Option<i128>> = (source.claim_units.iter())
         .map(|unit| {
-            let groups = unit.members.iter().map(|&place| &groups[place as usize]);
-            let keys = groups.map(|group| best_key(group, column, descending));
+            // A CSV file's splits and a table in memory's parts have no bounds, nor row groups.
+            let groups = unit.members.iter().map(|&place| groups.get(place as usize));
+            let keys = groups.map(|group| best_key(group?, column, descending));
             let keys = keys.collect::<Option<Vec<i128>>>();
             (unit.id, keys.and_then(|keys| keys.into_iter().min()))
         })

@@ -297,7 +297,9 @@ fn columns_read<'a>(query: &Written<'a>, table: Ident<'a>) -> Option<Vec<SelectI
     while let Some(expr) = left.pop() {
         match *expr {
             Expr::Qualified { table: of, column } if same_name(of, table) => {
-                if !columns.iter().any(|item| item.alias == Some(column)) {
+                let named =
+                    |item: &SelectItem<'a>| item.alias.is_some_and(|own| same_name(own, column));
+                if !columns.iter().any(named) {
                     let (expr, alias) = (expr.clone(), Some(column));
                     columns.push(SelectItem { expr, alias });
                 }

@@ -97,10 +97,7 @@ fn a_typed_literal_compares_as_its_time() {
             "ts > TIMESTAMPTZ '1970-01-01 01:00:00+02'",
             (TS, Gt, int(-3_600 * SECOND)),
         ),
-        (
-            "d > TIMESTAMPTZ '1970-01-01 01:00:00+02'",
-            (D, Gt, int(-1)),
-        ),
+        ("d > TIMESTAMPTZ '1970-01-01 01:00:00+02'", (D, Gt, int(-1))),
         (
             "d = CAST(TIMESTAMPTZ '1970-01-01 01:00:00+02' AS DATE)",
             (D, Eq, int(-1)),
@@ -632,6 +629,11 @@ fn a_time_the_query_writes_is_a_column() {
             vec![int(0)],
             instant,
         ),
+        (
+            "CAST(TIMESTAMPTZ '1970-01-01 02:00:00+01' AS TIMESTAMP)",
+            vec![int(3_600_000_000)],
+            TIMESTAMP,
+        ),
         ("CAST(ts AS TIMESTAMP)", vec![], TIMESTAMP),
         (
             "CAST(d AS TIMESTAMP)",
@@ -654,6 +656,12 @@ fn a_time_the_query_writes_is_a_column() {
             "COALESCE(ts, d)",
             vec![as_timestamp(D, Ticks::Days)],
             TIMESTAMP,
+        ),
+        // Beside a constant instant a TIMESTAMP is one of UTC.
+        (
+            "COALESCE(ts, TIMESTAMPTZ '1970-01-02 01:00:00+01')",
+            vec![int(DAY), as_timestamp(TS, Ticks::Of(TimeUnit::Micros))],
+            instant,
         ),
         (
             "COALESCE(tz, TIMESTAMPTZ '1970-01-02 00:00:00+00')",

@@ -52,8 +52,8 @@ use std::borrow::Cow;
 
 pub use ast::*;
 pub use beside::{excluded, set_joined};
-pub(crate) use clock::{reads_clock, set_clock};
 pub use clock::JobTime;
+pub(crate) use clock::{reads_clock, set_clock};
 pub use functions::Function;
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;

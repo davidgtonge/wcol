@@ -112,7 +112,9 @@ pub fn reads_clock(query: &mut Written<'_>) -> bool {
     let mut found = false;
     visit_queries(query, &mut |query| {
         let is_reading = |expr: &Expr<'_>| Reading::of(expr).is_some();
-        found |= exprs(query).into_iter().any(|expr| reads(expr, &is_reading));
+        found |= exprs(query)
+            .into_iter()
+            .any(|expr| reads(expr, &is_reading));
     });
     found
 }
@@ -121,7 +123,8 @@ pub fn reads_clock(query: &mut Written<'_>) -> bool {
 fn names_given<'a>(query: &Written<'a>, given: &mut Vec<Ident<'a>>) {
     let own = |item: &SelectItem<'a>| {
         let alias = item.alias?;
-        let same = Reading::of(&item.expr).is_some_and(|own| Reading::of(&Expr::Ident(alias)) == Some(own));
+        let same = Reading::of(&item.expr)
+            .is_some_and(|own| Reading::of(&Expr::Ident(alias)) == Some(own));
         (!same).then_some(alias)
     };
     given.extend(query.select.iter().filter_map(own));

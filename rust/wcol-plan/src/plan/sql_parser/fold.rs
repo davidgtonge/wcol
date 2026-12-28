@@ -138,7 +138,17 @@ pub(super) fn holds(op: CmpOp, left: &Expr<'_>, right: &Expr<'_>) -> Result<bool
         Expr::Str(text) => day(text),
         expr => date(expr),
     };
-    let order = if date(left).is_some() || date(right).is_some() {
+    let zoned = [left, right].iter().any(|expr| time(expr, true).is_some());
+    let instant = |expr: &Expr<'_>| match expr {
+        Expr::Str(text) => timestamp(text, zoned)?.read_in(TimeUnit::Micros).micros(),
+        expr => date(expr).map_or_else(
+            || local(expr)?.micros(),
+            |days| days.checked_mul(MICROS_PER_DAY),
+        ),
+    };
+    let order = if local(left).is_some() || local(right).is_some() {
+        (instant(left).ok_or(TYPES)?).cmp(&instant(right).ok_or(TYPES)?)
+    } else if date(left).is_some() || date(right).is_some() {
         as_day(left).ok_or(TYPES)?.cmp(&as_day(right).ok_or(TYPES)?)
     } else {
         match (expr_to_literal(left), expr_to_literal(right)) {
@@ -192,6 +202,14 @@ mod tests {
         Expr::cast(text(day), "DATE")
     }
 
+    fn local(time: &str) -> Expr<'_> {
+        Expr::cast(text(time), "TIMESTAMP")
+    }
+
+    fn instant(time: &str) -> Expr<'_> {
+        Expr::cast(text(time), "TIMESTAMPTZ")
+    }
+
     #[test]
     fn a_text_cast_to_a_date_is_its_day() {
         assert_eq!(date(&date_of("1970-01-02")), Some(1));
@@ -227,6 +245,25 @@ mod tests {
             (text("a"), Gt, text("B"), true),
             (date_of("2020-01-02"), LtEq, date_of("2020-01-01"), false),
             (date_of("2020-01-02"), Eq, text("2020-01-02 00:00:00"), true),
+            // A DATE and a TIMESTAMP beside a TIMESTAMPTZ are times of UTC.
+            (
+                date_of("2020-01-02"),
+                Eq,
+                instant("2020-01-02 01:00:00+01"),
+                true,
+            ),
+            (
+                local("2020-01-02 00:00:01"),
+                Gt,
+                instant("2020-01-02"),
+                true,
+            ),
+            (
+                instant("2020-01-02"),
+                Lt,
+                text("2020-01-02 00:00:00-01"),
+                true,
+            ),
         ] {
             let found = holds(op, &left, &right);
             assert_eq!(found, Ok(expected), "{left:?} {op:?} {right:?}");

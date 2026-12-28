@@ -16,7 +16,11 @@ fn table() -> TableShape<'static> {
     }
 }
 
-fn read<'a>(sql: &'a str, now: Option<JobTime>, names: &'a Names) -> Result<Written<'a>, PlanError> {
+fn read<'a>(
+    sql: &'a str,
+    now: Option<JobTime>,
+    names: &'a Names,
+) -> Result<Written<'a>, PlanError> {
     let mut query = parse_query(sql).unwrap();
     set_clock(&mut query, &[table()], now, Some(names))?;
     Ok(query)
@@ -97,7 +101,12 @@ fn a_reading_without_a_clock_is_refused() {
 #[test]
 fn a_time_is_of_the_years_1_to_9999() {
     let [first, last] = [-62_135_596_800_000_000, 253_402_300_799_999_999];
-    for (micros, taken) in [(first, true), (first - 1, false), (last, true), (last + 1, false)] {
+    for (micros, taken) in [
+        (first, true),
+        (first - 1, false),
+        (last, true),
+        (last + 1, false),
+    ] {
         assert_eq!(JobTime::of_micros(micros).is_some(), taken, "{micros}");
     }
 }

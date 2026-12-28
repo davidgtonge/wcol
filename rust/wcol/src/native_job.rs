@@ -19,7 +19,9 @@ use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::RootOutputKind;
-use wcol_plan::plan::job::{Dialect, JobTime, Job, JobRequest, NamedObject, PlannerHints, TableLocation};
+use wcol_plan::plan::job::{
+    Dialect, Job, JobRequest, JobTime, NamedObject, PlannerHints, TableLocation,
+};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TaskProgram};
 

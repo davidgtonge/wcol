@@ -314,8 +314,9 @@ impl RowBatchWcsEgress {
             frame_type,
             partition,
             payload: next.payload,
+            sequence: self.next_sequence,
         };
-        wcs::write_header(header, self.next_sequence, of);
+        wcs::write_header(header, of);
         self.next_sequence = self.next_sequence.wrapping_add(1);
         self.next = None;
         if done {

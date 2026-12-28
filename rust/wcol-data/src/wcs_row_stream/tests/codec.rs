@@ -429,7 +429,7 @@ fn interleaved_frames_passed_on_keep_each_source_s_dictionaries() {
         pass(source, &wire, &mut out);
         ingress.feed(&out.drain_to_vec().unwrap()).unwrap();
         assert_eq!(ingress.dicts.len(), left);
-        assert!(!ingress.stream_complete());
+        assert!(ingress.finish_feed().is_err(), "no END yet");
     }
     out.push_end().unwrap();
     ingress.feed(&out.drain_to_vec().unwrap()).unwrap();

@@ -210,7 +210,7 @@ pub(crate) fn fitting(sides: &[(&WcolBatch<'_>, &[usize])]) -> usize {
     };
     let joined = sides.first().map_or(0, |(_, rows)| rows.len());
     let all = columns().map(|(column, rows)| column.text_len(rows));
-    if all.sum::<usize>() <= JOINED_TEXT_BYTES {
+    if all.sum::<u64>() <= JOINED_TEXT_BYTES as u64 {
         return joined;
     }
     let mut held = 0;

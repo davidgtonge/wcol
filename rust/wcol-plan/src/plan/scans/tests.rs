@@ -605,8 +605,8 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
 /// order.
 #[test]
 fn a_top_k_scan_without_claims_reads_its_best_row_groups_first() {
-    let read = |keep_all: bool| {
-        let mut program = top_k_scan(vec![key(1)]);
+    let read = |key: SortKey, keep_all: bool| {
+        let mut program = top_k_scan(vec![key]);
         program.source.claim_units.clear();
         if let (true, ScanOutput::Rows(rows)) = (keep_all, &mut program.output) {
             rows.keep = Keep::All;
@@ -616,6 +616,17 @@ fn a_top_k_scan_without_claims_reads_its_best_row_groups_first() {
         let groups = program.source.input.row_groups().iter();
         groups.map(|group| group.row_group).collect::<Vec<_>>()
     };
-    assert_eq!(read(false), [1, 3, 0, 2], "that of no bounds last");
-    assert_eq!(read(true), [0, 1, 2, 3], "no top-k");
+    let ordered = |descending, nulls_first| SortKey {
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
+        ..key(1)
+    };
+    // That of no bounds, as one of NULLs alone has, last.
+    assert_eq!(read(ordered(false, false), false), [1, 3, 0, 2]);
+    assert_eq!(read(ordered(true, false), false), [0, 3, 1, 2]);
+    // NULLs first leave no bound, and rows that are all kept have none.
+    assert_eq!(read(ordered(false, true), false), [0, 1, 2, 3]);
+    assert_eq!(read(ordered(false, false), true), [0, 1, 2, 3]);
 }

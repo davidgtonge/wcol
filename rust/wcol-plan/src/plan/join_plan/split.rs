@@ -131,12 +131,15 @@ impl Joining<'_> {
         }
     }
 
-    /// The side whose table's column alone `predicate` tests.
+    /// The side of whose table's columns alone `predicate` tests.
     fn tests(&self, predicate: &Predicate) -> Option<usize> {
-        let column = predicate.column()?;
-        match self.of(column) {
-            Of::Side(side) if column < self.base() => Some(side),
-            _ => None,
+        let of = |column| match column < self.base() {
+            true => self.of(column),
+            false => Of::Both,
+        };
+        match predicate.columns().map(of).fold(Of::Neither, Of::and) {
+            Of::Side(side) => Some(side),
+            Of::Neither | Of::Both => None,
         }
     }
 }
@@ -239,7 +242,7 @@ struct Placed {
 }
 
 /// Each predicate of `logical`'s join but its key, where it keeps the same rows: on one side's
-/// column alone in that side's scan, where a row it drops there leaves nothing the join keeps.
+/// columns alone in that side's scan, where a row it drops there leaves nothing the join keeps.
 fn place(joining: &Joining<'_>, logical: &WcolLogicalPlan, on: &JoinOn, kind: Kind) -> Placed {
     let mut placed = Placed::default();
     let wheres = logical.filter.iter().map(|p| (kind == Kind::Inner, p));
@@ -343,7 +346,7 @@ fn body_reads(logical: &WcolLogicalPlan) -> Vec<u32> {
         }
         Body::Aggregate(aggregate) => {
             reads.extend(&aggregate.group_by);
-            reads.extend(aggregate.aggregates.iter().filter_map(|agg| agg.column));
+            reads.extend(aggregate.aggregates.iter().filter_map(|agg| agg.column()));
         }
     }
     reads.extend(logical.sort.iter().filter_map(|key| match key.target {

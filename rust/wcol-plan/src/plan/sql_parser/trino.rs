@@ -332,7 +332,7 @@ impl<'c, 'a> Names<'c, 'a> {
             Expr::StarBut(_) | Expr::ColumnOr { .. } | Expr::Resolved { .. } => {
                 return Err("a rewritten query")
             }
-            Expr::StarOf(_) => return Err("a * of one table"),
+            Expr::StarOf { .. } => return Err("a * of one table, or with EXCLUDE"),
             Expr::Int(_)
             | Expr::Number(_)
             | Expr::Str(_)
@@ -568,7 +568,13 @@ fn read_cast(expr: &mut Expr<'_>, to: &str) -> Check {
             *expr = Expr::round(taken(expr));
             Ok(())
         }
-        ("varchar" | "date", _) => Ok(()),
+        // A date or time is refused as a part of a text: there a fraction of a second keeps its
+        // zeros, and a year BC is negative.
+        ("varchar", _) => {
+            *expr = Expr::binary(BinOp::Concat, taken(expr), Expr::Str("".into()));
+            Ok(())
+        }
+        ("date", _) => Ok(()),
         ("timestamp", Expr::Str(text)) if fraction_digits(text) <= 3 => Ok(()),
         ("timestamp", _) => Err("a cast to TIMESTAMP, there of milliseconds"),
         _ => Err("a cast but to INTEGER, BIGINT, DOUBLE, VARCHAR, DATE or TIMESTAMP"),

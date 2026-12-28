@@ -6,9 +6,9 @@ use std::num::NonZeroU64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
 
+/// What an aggregate of a column computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggKind {
-    CountStar,
     Count,
     Sum,
     Min,
@@ -23,6 +23,19 @@ pub enum AggKind {
     VarSamp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggExpr {
+    /// `COUNT(*)`, which alone is of no column.
+    CountStar,
+    Of {
+        kind: AggKind,
+        column: u32,
+        /// Constant added to the column before aggregating, as in `SUM(col + 3)`. Zero
+        /// otherwise.
+        offset: i8,
+    },
+}
+
 /// What an aggregate's value is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggValue {
@@ -30,47 +43,63 @@ pub enum AggValue {
     Count,
     /// A float, or NULL.
     Float,
-    /// Of its column's type, or NULL.
-    OfColumn,
+    /// Of this column's type, or NULL.
+    OfColumn(u32),
 }
 
-impl AggKind {
-    pub fn value(self) -> AggValue {
-        match self {
-            Self::CountStar | Self::Count | Self::CountDistinct | Self::ApproxDistinct => {
-                AggValue::Count
-            }
-            Self::Avg | Self::VarPop | Self::VarSamp => AggValue::Float,
-            Self::Sum | Self::Min | Self::Max => AggValue::OfColumn,
+impl AggExpr {
+    /// `kind` of `column`'s values as they are.
+    pub fn of(kind: AggKind, column: u32) -> Self {
+        Self::Of {
+            kind,
+            column,
+            offset: 0,
         }
     }
-}
 
-/// Its name in SQL.
-impl std::fmt::Display for AggKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::CountStar => "COUNT(*)",
-            Self::Count => "COUNT",
-            Self::Sum => "SUM",
-            Self::Min => "MIN",
-            Self::Max => "MAX",
-            Self::Avg => "AVG",
-            Self::CountDistinct => "COUNT(DISTINCT)",
-            Self::ApproxDistinct => "approx_count_distinct",
-            Self::VarPop => "VAR_POP",
-            Self::VarSamp => "VAR_SAMP",
-        })
+    /// `None` for `COUNT(*)`.
+    pub fn kind(self) -> Option<AggKind> {
+        match self {
+            Self::CountStar => None,
+            Self::Of { kind, .. } => Some(kind),
+        }
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AggExpr {
-    pub kind: AggKind,
-    /// `None` only for `COUNT(*)`, which alone has none (see [`check_aggregates`]).
-    pub column: Option<u32>,
-    /// Constant added to the column before aggregating, as in `SUM(col + 3)`. Zero otherwise.
-    pub offset: i8,
+    /// Whether it is `COUNT(*)` or a column's `COUNT`.
+    pub fn is_count(self) -> bool {
+        matches!(self.kind(), None | Some(AggKind::Count))
+    }
+
+    /// The column it reads.
+    pub fn column(self) -> Option<u32> {
+        match self {
+            Self::CountStar => None,
+            Self::Of { column, .. } => Some(column),
+        }
+    }
+
+    /// The column whose values it counts, if it is a `COUNT(DISTINCT)`.
+    pub fn distinct(self) -> Option<u32> {
+        match self {
+            Self::Of {
+                kind: AggKind::CountDistinct,
+                column,
+                ..
+            } => Some(column),
+            _ => None,
+        }
+    }
+
+    pub fn value(self) -> AggValue {
+        let Self::Of { kind, column, .. } = self else {
+            return AggValue::Count;
+        };
+        match kind {
+            AggKind::Count | AggKind::CountDistinct | AggKind::ApproxDistinct => AggValue::Count,
+            AggKind::Avg | AggKind::VarPop | AggKind::VarSamp => AggValue::Float,
+            AggKind::Sum | AggKind::Min | AggKind::Max => AggValue::OfColumn(column),
+        }
+    }
 }
 
 /// A value computed from two aggregates' final values, each an index into the aggregates:
@@ -300,18 +329,6 @@ pub fn check_values(computed: &[GroupValue], keys: usize, aggregates: usize) -> 
     })
 }
 
-/// Each aggregate but `COUNT(*)` names its column, and `COUNT(*)` names none.
-pub fn check_aggregates(aggregates: &[AggExpr]) -> Result<(), String> {
-    match aggregates
-        .iter()
-        .find(|agg| (agg.kind == AggKind::CountStar) != agg.column.is_none())
-    {
-        Some(agg) if agg.column.is_none() => Err(format!("{} needs a column", agg.kind)),
-        Some(agg) => Err(format!("{} takes no column", agg.kind)),
-        None => Ok(()),
-    }
-}
-
 /// What a sort key refers to. An aggregate ordinal is an output of the child
 /// aggregate, not a scan column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -444,23 +461,24 @@ pub enum WindowAggregate {
 }
 
 impl WindowAggregate {
-    /// `kind` of `column`, if a window has it.
-    pub(crate) fn new(kind: AggKind, column: Option<u32>) -> Option<Self> {
+    /// `kind` of `column`, or `COUNT(*)` of neither, if a window has it.
+    pub(crate) fn new(kind: Option<AggKind>, column: Option<u32>) -> Option<Self> {
         match (kind, column) {
-            (AggKind::CountStar, None) => Some(Self::CountStar),
-            (AggKind::Count, Some(column)) => Some(Self::Count(column)),
-            (AggKind::Sum, Some(column)) => Some(Self::Sum(column)),
-            (AggKind::Avg, Some(column)) => Some(Self::Avg(column)),
+            (None, None) => Some(Self::CountStar),
+            (Some(AggKind::Count), Some(column)) => Some(Self::Count(column)),
+            (Some(AggKind::Sum), Some(column)) => Some(Self::Sum(column)),
+            (Some(AggKind::Avg), Some(column)) => Some(Self::Avg(column)),
             _ => None,
         }
     }
 
-    pub fn kind(self) -> AggKind {
+    /// `None` for `COUNT(*)`.
+    pub(crate) fn kind(self) -> Option<AggKind> {
         match self {
-            Self::CountStar => AggKind::CountStar,
-            Self::Count(_) => AggKind::Count,
-            Self::Sum(_) => AggKind::Sum,
-            Self::Avg(_) => AggKind::Avg,
+            Self::CountStar => None,
+            Self::Count(_) => Some(AggKind::Count),
+            Self::Sum(_) => Some(AggKind::Sum),
+            Self::Avg(_) => Some(AggKind::Avg),
         }
     }
 
@@ -469,6 +487,18 @@ impl WindowAggregate {
             Self::CountStar => None,
             Self::Count(column) | Self::Sum(column) | Self::Avg(column) => Some(column),
         }
+    }
+}
+
+/// Its name in SQL.
+impl std::fmt::Display for WindowAggregate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::CountStar => "COUNT(*)",
+            Self::Count(_) => "COUNT",
+            Self::Sum(_) => "SUM",
+            Self::Avg(_) => "AVG",
+        })
     }
 }
 

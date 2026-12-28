@@ -159,6 +159,15 @@ fn a_cast_to_an_integer_rounds_a_tie_away_from_zero() {
     );
 }
 
+/// A `||` takes no date or time, whose text there is another; of a text or an integer it is the cast.
+#[test]
+fn a_cast_to_varchar_is_of_a_text_or_an_integer() {
+    means(
+        "SELECT CAST(id AS VARCHAR) AS c FROM t",
+        "SELECT CAST(id || '' AS VARCHAR) AS c FROM t",
+    );
+}
+
 #[test]
 fn names_columns_by_their_places() {
     for (sql, expected) in [

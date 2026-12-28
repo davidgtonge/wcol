@@ -89,7 +89,7 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         "GREATEST(n, a)",
         "GREATEST(n, d)",
         "CONCAT(f, 'x')",
-        "CONCAT(d, 'x')",
+        "d || 'x'",
         "CONCAT_WS(a, b)",
         "LEFT(a, 0 - 1)",
         "RIGHT(a, 100000)",

@@ -1418,15 +1418,13 @@ fn count_distinct_star_is_rejected() {
     assert!(parse_query("SELECT COUNT(DISTINCT *) FROM hits").is_err());
 }
 
-fn kinds(plan: &WcolLogicalPlan) -> Vec<AggKind> {
-    let aggregates = &plan.aggregate().unwrap().aggregates;
-    aggregates.iter().map(|agg| agg.kind).collect()
-}
-
 #[test]
 fn count_distinct_is_not_planned_as_count() {
     let plan = plan("SELECT COUNT(DISTINCT Income), COUNT(Income) FROM hits").unwrap();
-    assert_eq!(kinds(&plan), vec![AggKind::CountDistinct, AggKind::Count]);
+    assert_eq!(
+        plan.aggregate().unwrap().aggregates,
+        [AggKind::CountDistinct, AggKind::Count].map(|kind| AggExpr::of(kind, 1))
+    );
 }
 
 #[test]
@@ -1453,11 +1451,7 @@ fn plans_a_sum_from_names_and_types() {
         plan.body,
         Body::Aggregate(Aggregate {
             group_by: Vec::new(),
-            aggregates: vec![AggExpr {
-                column: Some(1),
-                kind: AggKind::Sum,
-                offset: 0,
-            }],
+            aggregates: vec![AggExpr::of(AggKind::Sum, 1)],
             computed: Vec::new(),
             having: Having::Every,
         })
@@ -1465,9 +1459,9 @@ fn plans_a_sum_from_names_and_types() {
 }
 
 fn agg(kind: AggKind, column: u32, offset: i8) -> AggExpr {
-    AggExpr {
+    AggExpr::Of {
         kind,
-        column: Some(column),
+        column,
         offset,
     }
 }
@@ -1598,18 +1592,13 @@ fn expressions_over_aggregates_are_values_of_each_group() {
     .unwrap();
     let (logical, output) = plan_query(&query, &columns()).unwrap();
     let agg = logical.aggregate().unwrap();
-    let of = |kind, column| AggExpr {
-        kind,
-        column,
-        offset: 0,
-    };
-    let income = Some(1);
+    let income = |kind| AggExpr::of(kind, 1);
     let aggregates = [
-        of(AggKind::Sum, income),
-        of(AggKind::CountStar, None),
-        of(AggKind::Avg, income),
-        of(AggKind::Max, income),
-        of(AggKind::Min, income),
+        income(AggKind::Sum),
+        AggExpr::CountStar,
+        income(AggKind::Avg),
+        income(AggKind::Max),
+        income(AggKind::Min),
     ];
     assert_eq!(agg.aggregates, aggregates);
     let apply = |op, left, right| GroupValue::Apply(Apply { op, left, right });

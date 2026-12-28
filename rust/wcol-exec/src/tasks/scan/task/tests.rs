@@ -1,7 +1,9 @@
 use super::memory::fused_bytes;
 use super::*;
 use crate::program::row_id::{row_id, RowPosition};
-use crate::program::types::{AggExpr, AggKind, KeyOrder, SortKey, SortTarget};
+use crate::program::types::{
+    AggExpr, AggKind, KeyOrder, Rank, SortKey, SortTarget, Window, WindowFunction,
+};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::output::{Combines, Kept, RowOutput};
 use crate::tasks::reduce::Unsupported;
@@ -66,11 +68,7 @@ fn rows(send: RowSend) -> ScanOutput {
 
 /// `COUNT(*)` by `group_by`, to `partitions` reducers.
 fn count_by(group_by: Vec<u32>, partitions: u32) -> ScanOutput {
-    let count = AggExpr {
-        kind: AggKind::CountStar,
-        column: None,
-        offset: 0,
-    };
+    let count = AggExpr::CountStar;
     ScanOutput::Combine(vec![Combine {
         group_by,
         aggregates: vec![count],
@@ -509,6 +507,40 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
     }
 }
 
+/// A scan under a rank's limit sends each batch's rows within it, and ranks no more batches once
+/// one has few past it.
+#[test]
+fn a_rank_s_limit_drops_rows_until_a_batch_has_few_past_it() {
+    let first = Window {
+        column: 9,
+        function: WindowFunction::Rank {
+            rank: Rank::RowNumber,
+            at_most: Some(1),
+        },
+        partition: vec![0],
+        order: Vec::new(),
+    };
+    let rows = Rows {
+        columns: vec![0, 2],
+        keep: Keep::First(first),
+        send: RowSend::Coordinator,
+    };
+    let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
+    // Rows in partitions of four, which it leaves one of; of two; and each in its own.
+    for (rows_each, goes_on) in [(4, true), (2, true), (1, false)] {
+        let values: Vec<i64> = (0..64).map(|row| row / rows_each).collect();
+        let present = vec![1u8; values.len()];
+        let columns = [0, 2].map(|column| WcolColumn::I64 {
+            column,
+            values: IntValues::I64(&values),
+            present: &present,
+        });
+        let batch = WcolBatch::new(values.len(), 0, &columns).unwrap();
+        output.take(&batch, None).unwrap();
+        assert_eq!(matches!(output.kept, Kept::First(_)), goes_on);
+    }
+}
+
 /// A top-k whose rows outgrow its room asks its host for more and holds the batch until the
 /// host answers; granted, it goes on in the batch from the row it stopped at, by the residual
 /// filter's mask of it, and refused, it fails.
@@ -666,14 +698,6 @@ fn numbers(names: &[&str]) -> Vec<CatalogColumn> {
         .collect()
 }
 
-fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
-    AggExpr {
-        kind,
-        column,
-        offset: 0,
-    }
-}
-
 fn computation(
     group_by: Vec<u32>,
     aggregates: Vec<AggExpr>,
@@ -738,11 +762,11 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
     ];
     let batch = WcolBatch::new(n, 0, &columns).unwrap();
     let selection = SelectionMask::all(n);
-    let ordinary = |bytes| computation(vec![0], vec![agg(AggKind::CountStar, None)], 2, bytes);
+    let ordinary = |bytes| computation(vec![0], vec![AggExpr::CountStar], 2, bytes);
     let distinct = |bytes| {
         computation(
             vec![0],
-            vec![agg(AggKind::CountDistinct, Some(1))],
+            vec![AggExpr::of(AggKind::CountDistinct, 1)],
             2,
             bytes,
         )
@@ -790,10 +814,9 @@ fn two_computations_resume_without_missing_or_duplicating_rows() {
         "a small table flushes mid-batch and resumes: {small_takes} takes"
     );
 
-    let ord_schema =
-        crate::tasks::reduce::schema(&[0], &[agg(AggKind::CountStar, None)], &catalog).unwrap();
+    let ord_schema = crate::tasks::reduce::schema(&[0], &[AggExpr::CountStar], &catalog).unwrap();
     let dist_schema =
-        crate::tasks::reduce::schema(&[0], &[agg(AggKind::CountDistinct, Some(1))], &catalog)
+        crate::tasks::reduce::schema(&[0], &[AggExpr::of(AggKind::CountDistinct, 1)], &catalog)
             .unwrap();
     let counts = |frames: &[Vec<u8>],
                   schema: &wcol_aggregate::schema::Schema,
@@ -852,7 +875,7 @@ fn a_text_min_too_long_to_hold_is_refused() {
         },
     ];
     let batch = WcolBatch::new(1, 0, &columns).unwrap();
-    let min = computation(vec![0], vec![agg(AggKind::Min, Some(1))], 1, 4 << 20);
+    let min = computation(vec![0], vec![AggExpr::of(AggKind::Min, 1)], 1, 4 << 20);
     let mut combines = Combines::open(&[min], &catalog, SLOT, 1).unwrap();
     let error = combines.begin(&batch, None).unwrap_err();
     assert!(error.as_str().contains("never cut"), "{error}");

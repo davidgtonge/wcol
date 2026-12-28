@@ -107,7 +107,7 @@ fn batch_kept(plan: &ScanPlan, most: u32) -> u32 {
     };
     match keep {
         Keep::Any(n) => u32::try_from(n.max(FEWEST)).map_or(most, |rows| rows.min(most)),
-        Keep::All | Keep::Top(_) => most,
+        Keep::All | Keep::Top(_) | Keep::First(_) => most,
     }
 }
 
@@ -411,11 +411,7 @@ mod tests {
     /// fits no memory.
     #[test]
     fn a_scan_without_a_floor_is_not_too_large() {
-        let sum = AggExpr {
-            kind: AggKind::Sum,
-            column: Some(9),
-            offset: 0,
-        };
+        let sum = AggExpr::of(AggKind::Sum, 9);
         let combine = Combine {
             group_by: Vec::new(),
             aggregates: vec![sum],

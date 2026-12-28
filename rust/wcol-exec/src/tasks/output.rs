@@ -10,6 +10,8 @@ use crate::kernels::compute::Computing;
 use crate::kernels::filter::{mark_selected, mask_bytes, mask_room, BatchFilter};
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::RowSortKey;
+use crate::kernels::window::first_rows;
+use crate::program::types::Window;
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::program::{Combine, Keep, Rows, ScanOutput};
@@ -17,7 +19,7 @@ use crate::tasks::scan::timings::Timings;
 use crate::transport::spill::{Grant, GrowPlan, Room};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::{emptied_views, mask, OwnedWcolBatch, WcolBatch, WcolColumn};
+use wcol_data::{emptied_views, mask, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use combine::CombineOutput;
@@ -64,6 +66,31 @@ pub(crate) enum Kept {
     /// It still takes this many.
     Any(u64),
     Top(TopKOp),
+    /// Those of each batch within this rank's limit, until a batch has few past it.
+    First(Window),
+}
+
+/// A batch pays for ranking the next where its rank's limit drops at least one row in this many.
+const RANKED_PER_DROPPED: u64 = 4;
+
+impl Kept {
+    /// Those a rank's limit keeps of the rows `selected` selects of `view`, if it has one. Where
+    /// it drops few of them, the batches after go on whole.
+    fn first_rows(
+        &mut self,
+        view: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<Option<SelectionMask>> {
+        let Kept::First(window) = self else {
+            return Ok(None);
+        };
+        let kept = first_rows(view, selected, window)?;
+        let ranked = selected.map_or(view.row_count as u64, mask::count);
+        if ranked - kept.selected_count() < ranked / RANKED_PER_DROPPED {
+            *self = Kept::All;
+        }
+        Ok(Some(kept))
+    }
 }
 
 /// `Rows`: the program's columns of each batch's selected rows, or of those it keeps, sent
@@ -538,6 +565,7 @@ impl RowOutput {
         let (kept, room) = match &rows.keep {
             Keep::All => (Kept::All, string_bytes),
             Keep::Any(n) => (Kept::Any(*n), string_bytes),
+            Keep::First(window) => (Kept::First(window.clone()), string_bytes),
             Keep::Top(top) => {
                 let keys = top
                     .keys
@@ -609,7 +637,8 @@ impl RowOutput {
     /// Take `batch`'s rows that `selected` keeps from row `from`, or stop there, asking its
     /// host for room: a top-k where a row it keeps needs more than it has, and a copy before
     /// it copies text its room cannot hold ([`WcolBatch::text_bytes`], as many times
-    /// over as its sink holds it, [`RowSink::text_copies`]).
+    /// over as its sink holds it, [`RowSink::text_copies`], or twice as its keys are gathered to
+    /// rank it).
     fn offer_from(
         &mut self,
         batch: &WcolBatch<'_>,
@@ -617,10 +646,13 @@ impl RowOutput {
         from: usize,
     ) -> WcolResult<()> {
         let room = self.room.bytes();
-        let copies = self.sink.text_copies();
+        let copies = match self.kept {
+            Kept::First(_) => self.sink.text_copies().max(2),
+            Kept::All | Kept::Any(_) | Kept::Top(_) => self.sink.text_copies(),
+        };
         let first = match self.kept {
             Kept::Any(left) => mask::first(selected, batch.row_count, left),
-            Kept::All | Kept::Top(_) => None,
+            Kept::All | Kept::Top(_) | Kept::First(_) => None,
         };
         let selected = first.as_deref().or(selected);
         let mut columns = emptied_views(mem::take(&mut self.views));
@@ -631,15 +663,15 @@ impl RowOutput {
                     Kept::Top(op) => op
                         .push_batch(&view, selected, room, from)
                         .map(|offered| (offered, None)),
-                    Kept::All | Kept::Any(_) => {
-                        match view.text_bytes(selected).saturating_mul(copies) {
-                            bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
-                            _ => Ok((
-                                Offered::All,
-                                Some(OwnedWcolBatch::from_view(&view, selected)?),
-                            )),
+                    kept => match view.text_bytes(selected).saturating_mul(copies) {
+                        bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
+                        _ => {
+                            let first = kept.first_rows(&view, selected)?;
+                            let first = first.as_ref().and_then(SelectionMask::words);
+                            let rows = OwnedWcolBatch::from_view(&view, first.or(selected))?;
+                            Ok((Offered::All, Some(rows)))
                         }
-                    }
+                    },
                 });
         self.views = emptied_views(columns);
         let (offered, copied) = offered?;

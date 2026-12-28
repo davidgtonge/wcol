@@ -119,8 +119,10 @@ fn unread(leaf: &Leaf, fits: impl FnOnce() -> bool) -> Option<Unread> {
 /// Whether every value of `column` lies below its physical type's sign bit, by its chunks'
 /// statistics: each chunk holds no value, or its least is not negative. Sound in either order a
 /// writer keeps them: ordered unsigned, a chunk reaching the sign bit has a greatest value that
-/// reads negative, so below its least, and [`Chunk::int_range`] drops the pair; ordered signed, its
-/// least reads negative.
+/// reads negative, so below its least, and [`int_range`] drops the pair; ordered signed, its least
+/// reads negative.
+///
+/// [`int_range`]: wcol_parquet::footer_plan::int_range
 fn below_sign_bit(objects: &[(&str, &Plan)], column: u32) -> bool {
     objects.iter().all(|(_, footer)| {
         footer

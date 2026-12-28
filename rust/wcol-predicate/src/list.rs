@@ -26,8 +26,15 @@ impl<T: Copy + Ord + Hash> List<T> {
         })
     }
 
+    pub(crate) fn len(&self) -> usize {
+        match &self.0 {
+            Numbers::Small(values) => values.len(),
+            Numbers::Set(values) => values.len(),
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.iter().next().is_none()
+        self.len() == 0
     }
 
     #[inline]
@@ -64,6 +71,7 @@ mod tests {
         let many = List::of((0..12).chain(0..12));
         assert!(matches!(few.0, Numbers::Small(_)) && matches!(many.0, Numbers::Set(_)));
         assert_eq!([few.iter().count(), many.iter().count()], [2, 12]);
+        assert_eq!([few.len(), many.len()], [2, 12]);
         assert!(few.holds(3) && !few.holds(2) && many.holds(11) && !many.holds(12));
         assert_eq!(
             many.keeping(|v| v < 3).iter().collect::<Vec<_>>(),

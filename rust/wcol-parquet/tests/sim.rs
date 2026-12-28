@@ -834,6 +834,13 @@ fn settings_that_cannot_work_are_errors() {
         ),
         (
             Config {
+                string_bytes: u32::MAX as usize + 1,
+                ..config.clone()
+            },
+            Setting::StringBytes,
+        ),
+        (
+            Config {
                 queued_row_groups: 0,
                 ..config.clone()
             },
@@ -912,6 +919,26 @@ fn predicates_the_scanner_cannot_evaluate_are_errors() {
         scanner.bound(spec.clone());
         let scanned = drive(&mut scanner, &file, &mut (0..1), |_| {});
         assert_eq!(scanned, refused, "{spec:?} as a bound");
+    }
+}
+
+/// A role is for each planned column, or for none: with fewer or more, one would be a guess.
+#[test]
+fn roles_for_some_of_the_columns_are_an_error() {
+    let mut rng = Rng(35);
+    let (file, config, _) = synthetic(&mut rng);
+    let n = config.columns.len();
+    for roles in 0..n + 2 {
+        let fusion = Fusion {
+            roles: vec![ColumnRole::Materialize; roles],
+            ..Fusion::default()
+        };
+        let built = Scanner::new(file.footer.clone(), config.clone(), fusion).map(drop);
+        let expected = match roles == 0 || roles == n {
+            true => Ok(()),
+            false => Err(Error::Config(Setting::Fusion)),
+        };
+        assert_eq!(built, expected, "{roles} roles for {n} columns");
     }
 }
 

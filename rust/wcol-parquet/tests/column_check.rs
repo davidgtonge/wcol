@@ -23,7 +23,7 @@ use wcol_parquet::internals::column::{
 use wcol_parquet::internals::fusion::ColumnPlan;
 use wcol_parquet::internals::page::ColumnType;
 use wcol_parquet::internals::selection::Selection;
-use wcol_parquet::{Codec, Counters, Encoding, Physical, Problem, Shortage, SourceNs};
+use wcol_parquet::{Codec, ColumnRole, Counters, Encoding, Physical, Problem, Shortage, SourceNs};
 
 /// The most rows a read takes.
 const MOST: usize = 256;
@@ -73,7 +73,7 @@ impl<'a> Scan<'a> {
             strings: vec![0; feed.strings],
             // More rows than any batch here has.
             selection: Selection::all(512),
-            plan: ColumnPlan::keep(),
+            plan: ColumnPlan::unfiltered(ColumnRole::Materialize),
             counters: Counters::default(),
             source_ns: SourceNs::default(),
         }

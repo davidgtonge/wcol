@@ -235,6 +235,25 @@ fn a_scan_splits_long_text_keys_within_its_room() {
     }
 }
 
+/// A scan that ranks its rows by a text key holds the copies it ranks within the room it asks for
+/// its text, whether it sends them to window tasks or, with no partition, to the root alone.
+#[test]
+fn a_scan_ranks_long_text_keys_within_its_room() {
+    for window in [
+        "PARTITION BY URL ORDER BY EventTime",
+        "ORDER BY URL, Referer, Title",
+    ] {
+        let sql = format!(
+            "SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER ({window}) AS rn FROM hits) t WHERE rn = 1"
+        );
+        for batch_rows in [BATCH_ROWS / 4, BATCH_ROWS] {
+            if let Err(why) = run_batches(&sql, 1, Executor::Single(Order::Tiers), batch_rows) {
+                panic!("{window} in batches of {batch_rows}: {why}");
+            }
+        }
+    }
+}
+
 /// A scan of several computations, one for each COUNT(DISTINCT)'s column, holds each one's own
 /// state within its floor.
 #[test]

@@ -18,7 +18,7 @@ use wire::{push_var_ids, read_source};
 use std::mem::size_of_val;
 
 use crate::program::compute::{Branch, ColumnExpr, Computed, TextMap, Value};
-use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey, CLAIM_SOURCE};
+use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey, Window, CLAIM_SOURCE};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::scan::program::ingest::IngestGroup;
 use crate::tasks::scan::program::scanner::{
@@ -295,6 +295,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }
         | ColumnExpr::DateSub { .. }
+        | ColumnExpr::Printed { .. }
         | ColumnExpr::AddInterval { .. }
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. }
@@ -312,7 +313,11 @@ fn output_bytes(output: &ScanOutput) -> usize {
             vec_bytes(combines) + each.sum::<usize>()
         }
         ScanOutput::Rows(rows) => {
-            let keys = rows.top_k().map_or(0, |top| vec_bytes(&top.keys));
+            let keys = match &rows.keep {
+                Keep::Top(top) => vec_bytes(&top.keys),
+                Keep::First(window) => vec_bytes(&window.partition) + vec_bytes(&window.order),
+                Keep::All | Keep::Any(_) => 0,
+            };
             let send = match &rows.send {
                 RowSend::Coordinator => 0,
                 #[cfg(feature = "kmeans")]
@@ -387,7 +392,7 @@ pub fn scan_computations(
     let columns = distinct_columns(aggregates);
     let ordinary: Vec<_> = aggregates
         .iter()
-        .filter(|agg| agg.kind != AggKind::CountDistinct)
+        .filter(|agg| agg.distinct().is_none())
         .cloned()
         .collect();
     let mixed = !group_by.is_empty()
@@ -395,14 +400,14 @@ pub fn scan_computations(
         && !ordinary.is_empty()
         && ordinary
             .iter()
-            .all(|agg| agg.kind != AggKind::ApproxDistinct);
+            .all(|agg| agg.kind() != Some(AggKind::ApproxDistinct));
     if columns.len() < 2 && !mixed {
         return vec![(group_by.to_vec(), aggregates.to_vec())];
     }
     let distinct = columns.into_iter().map(|column| {
         let counts = aggregates
             .iter()
-            .filter(|agg| agg.kind == AggKind::CountDistinct && agg.column == Some(column));
+            .filter(|agg| agg.distinct() == Some(column));
         (group_by.to_vec(), counts.cloned().collect())
     });
     let ordinary = (!ordinary.is_empty()).then(|| (group_by.to_vec(), ordinary));
@@ -412,10 +417,7 @@ pub fn scan_computations(
 /// The columns `aggregates`' `COUNT(DISTINCT)`s count, each once, in order of first use.
 pub fn distinct_columns(aggregates: &[AggExpr]) -> Vec<u32> {
     let mut columns = Vec::new();
-    let counted = aggregates
-        .iter()
-        .filter(|agg| agg.kind == AggKind::CountDistinct);
-    for column in counted.filter_map(|agg| agg.column) {
+    for column in aggregates.iter().filter_map(|agg| agg.distinct()) {
         if !columns.contains(&column) {
             columns.push(column);
         }
@@ -453,7 +455,7 @@ impl Rows {
     pub fn top_k(&self) -> Option<&TopK> {
         match &self.keep {
             Keep::Top(top) => Some(top),
-            Keep::All | Keep::Any(_) => None,
+            Keep::All | Keep::Any(_) | Keep::First(_) => None,
         }
     }
 }
@@ -465,6 +467,9 @@ pub enum Keep {
     /// The first this many it comes to, whichever they are: its scan then ends, reading no more.
     Any(u64),
     Top(TopK),
+    /// Those within the limit of this rank ([`Window::at_most`]) among the rows of their batch:
+    /// all that the task which ranks every row keeps, and some that it drops.
+    First(Window),
 }
 
 /// The first `n` rows in `keys`' order.

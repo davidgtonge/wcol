@@ -39,12 +39,10 @@ fn folder(test: &str) -> PathBuf {
 }
 
 fn files(name: &str, files: &[&Path]) -> Table {
-    Table::Files(query::Table {
-        name: name.into(),
-        files: files.iter().map(|&file| file.into()).collect(),
-        types: Vec::new(),
-        uncut: false,
-    })
+    Table::Files(query::Table::new(
+        name,
+        files.iter().map(|&file| file.into()).collect(),
+    ))
 }
 
 fn rows(engine: &Engine, tables: &[Version], sql: &str) -> WcolResult<Value> {
@@ -270,12 +268,7 @@ fn a_query_that_has_its_rows_waits_for_no_others() {
     };
     let at = at.unwrap();
     let urls = (0..80).map(|file| format!("http://{at}/{file}.parquet"));
-    let table = Table::Files(query::Table {
-        name: "t".into(),
-        files: urls.map(Into::into).collect(),
-        types: Vec::new(),
-        uncut: false,
-    });
+    let table = Table::Files(query::Table::new("t", urls.map(Into::into).collect()));
     let engine = warehouse::remote(None);
     let version = engine.read(&table, None, &Until::Never).unwrap();
     runs.store(true, Ordering::Relaxed);

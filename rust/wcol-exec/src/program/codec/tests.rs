@@ -70,17 +70,61 @@ fn a_flag_of_another_byte_is_refused() {
     encode_sort_key(&SortKey { target, order }, &mut key);
     refuses("sort order's flag", key, 5, decode_sort_key);
     let mut sum = Vec::new();
-    let agg = AggExpr {
-        kind: AggKind::Sum,
-        column: Some(4),
-        offset: 0,
-    };
+    let agg = AggExpr::of(AggKind::Sum, 4);
     encode_agg(&agg, &mut sum);
     refuses("option's flag", sum, 1, decode_agg);
     let mut frame = Vec::new();
     let (start, end) = (Some(-1), None);
     encode_frame(Frame::Rows { start, end }, &mut frame);
     refuses("frame bound's flag", frame, 1, decode_frame);
+}
+
+/// The bytes of an aggregate of each kind: another build may read them.
+#[test]
+fn an_aggregate_s_bytes_are_these() {
+    let of = |kind, offset| AggExpr::Of {
+        kind,
+        column: 0x0405,
+        offset,
+    };
+    let aggregates = [
+        (AggExpr::CountStar, vec![1, 0, 0]),
+        (of(AggKind::Count, 0), vec![2, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::Sum, 3), vec![3, 1, 5, 4, 0, 0, 3]),
+        (of(AggKind::Avg, 0), vec![4, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::Min, -1), vec![5, 1, 5, 4, 0, 0, 255]),
+        (of(AggKind::Max, 0), vec![6, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::CountDistinct, 0), vec![7, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::ApproxDistinct, 0), vec![8, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::VarPop, 0), vec![9, 1, 5, 4, 0, 0, 0]),
+        (of(AggKind::VarSamp, 0), vec![10, 1, 5, 4, 0, 0, 0]),
+    ];
+    for (aggregate, wire) in aggregates {
+        let mut out = Vec::new();
+        encode_agg(&aggregate, &mut out);
+        assert_eq!(out, wire, "{aggregate:?}");
+        assert_eq!(decode_agg(&mut Cursor::new(&wire)), Ok(aggregate));
+    }
+}
+
+/// Only COUNT(*) is of no column, and nothing is added to it.
+#[test]
+fn an_aggregate_whose_kind_and_column_disagree_is_refused() {
+    for wire in [
+        // COUNT(*) of column 5, and plus 3; a SUM and a COUNT(DISTINCT) of no column.
+        vec![1, 1, 5, 0, 0, 0, 0],
+        vec![1, 0, 3],
+        vec![3, 0, 0],
+        vec![7, 0, 0],
+    ] {
+        assert_eq!(
+            decode_agg(&mut Cursor::new(&wire)),
+            Err(Malformed::Invalid(
+                "COUNT(*) of a column or constant, or another aggregate of no column"
+            )),
+            "{wire:?}"
+        );
+    }
 }
 
 /// A window of `function` in hex: column 9, partitioned by column 2, ordered by column 1

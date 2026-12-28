@@ -164,6 +164,77 @@ fn a_sort_by_a_number_without_bounds_has_duckdbs_order() {
     }
 }
 
+/// Rows sorted by a key of fewer values than the host has threads: a worker has all the rows of a
+/// value, and they are DuckDB's, in its order but for ties.
+#[test]
+fn a_sort_by_few_values_has_duckdbs_order() {
+    let folder = Folder::new("few");
+    let source = folder.join("written.parquet");
+    let written = "SELECT n, 5 AS one, n % 2 AS two, n % 3 AS three, \
+                   CASE WHEN n % 7 = 0 THEN NULL ELSE 5 END AS gap FROM t WHERE n % 409 = 0";
+    let ranges = fixture_path(RANGES);
+    let target = Target::File(source.clone());
+    export(&ranges, written, target, None, threads(), BUDGET).unwrap();
+    // The number of keys, which come first, and of files, one perhaps of no rows.
+    let queries = [
+        (1, 2, "SELECT one, n FROM t ORDER BY one"),
+        (1, 2, "SELECT two, n FROM t ORDER BY two DESC"),
+        (1, 3, "SELECT three, n FROM t ORDER BY three"),
+        (1, 3, "SELECT three, n FROM t ORDER BY three DESC"),
+        (1, 2, "SELECT gap, n FROM t ORDER BY gap"),
+        (1, 2, "SELECT gap, n FROM t ORDER BY gap DESC NULLS FIRST"),
+        (2, 3, "SELECT two, three, n FROM t ORDER BY two DESC, three"),
+        (1, 3, "SELECT 'a' AS same, n FROM t ORDER BY same"),
+        (1, 2, "SELECT 7 AS same, n FROM t ORDER BY same DESC"),
+    ];
+    let answers = duckdb_answers(&source, "native_export_few", &queries.map(|(.., sql)| sql));
+    let parsed = |rows: Vec<String>| -> Vec<Vec<serde_json::Value>> {
+        let row = |row: String| serde_json::from_str(&row).unwrap();
+        rows.into_iter().map(row).collect()
+    };
+    let by_number = |mut rows: Vec<Vec<serde_json::Value>>| {
+        rows.sort_by_key(|row| row.last().unwrap().as_i64());
+        rows
+    };
+    let file = File::open(&source).unwrap();
+    for ((keys, files_in, sql), expected) in queries.into_iter().zip(answers) {
+        let expected = parsed(json_rows(&expected, false));
+        for executor in executors() {
+            let path = folder.join("sorted");
+            let target = Target::folder(path.clone());
+            let request = PlanRequest {
+                max_nodes: 8,
+                ..export_request(&source, &file, sql, &target, None, BUDGET).unwrap()
+            };
+            let job = plan(&request).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let to = Unfinished::begin(target, &Progress::default()).unwrap();
+            let sources = [Source::File(&file)];
+            let on = Runner {
+                memory: BUDGET,
+                ..Runner::new(&sources, executor)
+            };
+            let exported =
+                run_export(&on, &request, &job, to).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            assert_eq!(exported.written.files, files_in, "{sql}");
+            let rows = parsed(read_back(&path, "SELECT * FROM t"));
+            let sorted_by = |rows: &[Vec<serde_json::Value>]| -> Vec<Vec<serde_json::Value>> {
+                rows.iter().map(|row| row[..keys].to_vec()).collect()
+            };
+            assert_eq!(
+                sorted_by(&rows),
+                sorted_by(&expected),
+                "{sql}, on {executor:?}"
+            );
+            assert_eq!(
+                by_number(rows),
+                by_number(expected.clone()),
+                "{sql}, on {executor:?}"
+            );
+            fs::remove_dir_all(&path).unwrap();
+        }
+    }
+}
+
 /// The rows of four window tasks, in no order, have several writers: a file each in a folder, or
 /// one file between them. They are the rows one task gives.
 #[test]

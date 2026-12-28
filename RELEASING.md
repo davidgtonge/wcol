@@ -6,7 +6,7 @@ Only the maintainer can release: pushing a tag and approving the `npm` environme
 
 A release is a git tag `vMAJOR.MINOR.PATCH`, such as `v0.2.1`. The tag is the only place a version is written:
 
-- The `wcol` command takes its version from the tag when the release workflow builds it (`WCOL_VERSION`, read in `rust/wcol/src/command.rs`). Built any other way, `wcol --version` says `development build`.
+- The `wcol` command takes its version from the tag when the release workflow builds it (`WCOL_VERSION`, read in `rust/wcol/src/command/args.rs`). Built any other way, `wcol --version` says the package's version, or `development build` where that is the tree's `0.1.0`.
 - The npm packages and the Python package get the tag's version as their workflows build them. `nodejs/package.json` and `python/pyproject.toml` say `0.0.0` in the tree.
 - The crates in `rust/` and the root `package.json` say `0.1.0` and are never bumped. None of them is published under that number.
 

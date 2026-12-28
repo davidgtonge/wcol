@@ -159,9 +159,7 @@ impl From<physical_plan::PlaceError> for WcolError {
             | E::DuplicateColumn { .. }
             | E::InconsistentRows { .. }
             | E::Overflow => ErrorClass::BadInput,
-            E::BadConfig(_) | E::Invariant(_) | E::Aggregates(_) | E::RangeSortInvariant(_) => {
-                ErrorClass::Bug
-            }
+            E::BadConfig(_) | E::Invariant(_) | E::RangeSortInvariant(_) => ErrorClass::Bug,
         };
         WcolError::new(class, error.to_string())
     }
@@ -271,10 +269,7 @@ mod tests {
             ("SELECT FROM t", "expected expression at 7"),
             ("SELECT a FROM", "expected identifier at 13"),
             ("SELECT a FROM t WHERE", "expected expression at 21"),
-            (
-                "SELECT * AS x FROM t",
-                "a name, EXCLUDE or REPLACE after a * at 14",
-            ),
+            ("SELECT * AS x FROM t", "a name or REPLACE after a * at 14"),
             ("SELECT * FROM t JOIN u", "a JOIN without ON or USING at 22"),
             (
                 "SELECT CASE a COLLATE nocase WHEN 'x' THEN 1 END FROM t",

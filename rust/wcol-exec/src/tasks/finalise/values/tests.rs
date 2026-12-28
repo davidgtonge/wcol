@@ -10,11 +10,13 @@ use wcol_data::{utf8_span, OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, WcolC
 use super::{
     frame_bytes, push_computed, sort_room, ColData, FinalValues, GroupOrder, PlainCol, ValuesError,
 };
-use crate::program::types::{AddMultiple, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
+use crate::program::types::{
+    AddMultiple, AggExpr, AggKind, GroupValue, KeyOrder, SortKey, SortTarget,
+};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::reduce::schema;
 use crate::testutil::{
-    agg, aggregates, catalog, scan, stream_of, wcs_frames, Query, GROUPS, REGION, URL, USER,
+    aggregates, catalog, scan, stream_of, wcs_frames, Query, GROUPS, REGION, URL, USER,
 };
 
 /// The final values of `payloads`, partial frames of GROUPS, pushed in that order.
@@ -74,7 +76,7 @@ fn rows_are_in_key_order_however_the_groups_were_split_across_frames() {
 /// fills the frame.
 #[test]
 fn a_frames_final_values_stay_within_their_bound() {
-    let count = || vec![agg(AggKind::CountStar, None)];
+    let count = || vec![AggExpr::CountStar];
     let queries = [
         GROUPS,
         Query {
@@ -281,8 +283,8 @@ fn batch_bytes(batch: &OwnedWcolBatch) -> usize {
 fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
     let sum_and_count = || {
         vec![
-            agg(AggKind::Sum, Some(USER)),
-            agg(AggKind::Count, Some(USER)),
+            AggExpr::of(AggKind::Sum, USER),
+            AggExpr::of(AggKind::Count, USER),
         ]
     };
     let query = Query {
@@ -349,7 +351,7 @@ fn a_computed_value_adds_a_multiple_of_a_count_to_a_sum() {
 /// is; past `i64` it fails, as a sum past `i128` does.
 #[test]
 fn a_computed_key_adds_an_integer_to_its_key() {
-    let count = || vec![agg(AggKind::CountStar, None)];
+    let count = || vec![AggExpr::CountStar];
     let query = Query {
         group_by: &[USER],
         aggregates: count,
@@ -430,8 +432,8 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
     use wcol_predicate::CmpOp;
     let sum_and_count = || {
         vec![
-            agg(AggKind::Sum, Some(USER)),
-            agg(AggKind::Count, Some(USER)),
+            AggExpr::of(AggKind::Sum, USER),
+            AggExpr::of(AggKind::Count, USER),
         ]
     };
     let query = Query {
@@ -540,7 +542,7 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
 fn only_a_float_rounds_before_its_point() {
     use crate::program::types::{Apply, Operand, ValueOp};
     let round = |kind| {
-        let schema = schema(&[REGION], &[agg(kind, Some(USER))], &catalog()).unwrap();
+        let schema = schema(&[REGION], &[AggExpr::of(kind, USER)], &catalog()).unwrap();
         let tens = GroupValue::Apply(Apply {
             op: ValueOp::Round,
             left: Operand::Aggregate(0),

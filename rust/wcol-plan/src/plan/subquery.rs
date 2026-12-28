@@ -34,10 +34,11 @@ use crate::plan::sql_parser::{
 };
 use crate::plan::table_files::{TableFile, TableFiles};
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
-use wcol_data::catalog::CatalogColumn;
-use wcol_data::date::days_from_text;
+use wcol_data::catalog::{CatalogColumn, TimeUnit};
+use wcol_data::date::{civil_from_days, days_from_text};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{Entry, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_exec::program::compute::Ticks;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::join::joins_on;
@@ -498,16 +499,18 @@ fn plan_nested(
 /// them: one is no literal, or together they are past [`MAX_SET_BYTES`].
 fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, WcolError>> {
     let (column, number) = (&columns.results[0], columns.numbers[0]);
-    let date = match column.print {
-        Print::Plain => false,
-        Print::Date => true,
-        Print::Decimal { .. } => false,
-        _ => {
-            return Ok(Err(refused(
-                "a subquery of a TIME, TIMESTAMP or UUID column",
-            )))
-        }
-    };
+    // A literal's time is in microseconds.
+    if let Print::Time { .. }
+    | Print::Uuid
+    | Print::Timestamp {
+        unit: TimeUnit::Nanos,
+        ..
+    } = column.print
+    {
+        return Ok(Err(refused(
+            "a subquery of a TIME or UUID column, or of a TIMESTAMP in nanoseconds",
+        )));
+    }
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
     ingress.finish_feed()?;
@@ -521,19 +524,13 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
         for row in 0..view.row_count {
             let value = match found.entry(row)? {
                 None => Value::Null,
-                Some(Entry::Int(days)) if date => {
-                    let (year, month, day) = wcol_data::date::civil_from_days(days);
-                    if !(1..=9999).contains(&year) {
-                        return Ok(Err(refused("a subquery's DATE outside years 1 to 9999")));
+                Some(Entry::Int(value)) => match integer(value, column.print) {
+                    Some(value) => value,
+                    None => {
+                        return Ok(Err(refused(
+                            "a subquery's DATE or TIMESTAMP outside years 1 to 9999",
+                        )))
                     }
-                    Value::Date(format!("{year:04}-{month:02}-{day:02}"))
-                }
-                Some(Entry::Int(value)) => match column.print {
-                    Print::Decimal { scale } => Value::Decimal {
-                        units: value.into(),
-                        scale,
-                    },
-                    _ => Value::Int(value),
                 },
                 Some(Entry::Float(value)) => {
                     Value::float(value, number.unwrap_or(NumberKind::Double))
@@ -573,6 +570,31 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
         ))));
     }
     Ok(Ok(values))
+}
+
+/// What `value`, of a column that prints as `print`, stands for: `None` of a day or time outside
+/// the years 1 to 9999, which no literal names.
+fn integer(value: i64, print: Print) -> Option<Value> {
+    let named = |days| {
+        let (year, month, day) = civil_from_days(days);
+        (1..=9999)
+            .contains(&year)
+            .then(|| format!("{year:04}-{month:02}-{day:02}"))
+    };
+    Some(match print {
+        Print::Date => Value::Date(named(value)?),
+        Print::Timestamp { unit, utc } => {
+            named(value.div_euclid(Ticks::Of(unit).per_day()))?;
+            let digits = TimeUnit::Micros.digits().checked_sub(unit.digits())?;
+            let micros = value.checked_mul(10i64.pow(digits.into()))?;
+            Value::Timestamp { micros, utc }
+        }
+        Print::Decimal { scale } => Value::Decimal {
+            units: value.into(),
+            scale,
+        },
+        Print::Plain | Print::Time { .. } | Print::Uuid => Value::Int(value),
+    })
 }
 
 /// The one row of `written` without FROM, each SELECT item a subquery's value from `answers`, as a
@@ -619,6 +641,13 @@ pub fn one_row(
                 print = Print::Date;
                 int(days_from_text(date.as_bytes()).ok_or("a subquery's DATE")?)
             }
+            Some(&Value::Timestamp { micros, utc }) => {
+                print = Print::Timestamp {
+                    unit: TimeUnit::Micros,
+                    utc,
+                };
+                int(micros)
+            }
             Some(Value::Sum(units)) => text(&units.to_string()),
             Some(Value::Text(value)) => text(value),
             Some(Value::Null) | None => OwnedColumn::i64(column, vec![0], vec![0]),
@@ -638,6 +667,22 @@ mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_query;
     use wcol_data::error::ErrorClass;
+
+    /// In microseconds, whatever its column counts, and none outside the years a literal names.
+    #[test]
+    fn a_time_is_a_value_in_the_years_a_literal_names() {
+        let read = |value, unit| integer(value, Print::Timestamp { unit, utc: true });
+        let instant = |micros| Some(Value::Timestamp { micros, utc: true });
+        assert_eq!(read(-1, TimeUnit::Millis), instant(-1000));
+        assert_eq!(read(1, TimeUnit::Seconds), instant(1_000_000));
+        assert_eq!(read(1, TimeUnit::Micros), instant(1));
+        let last = 253_402_300_800_000_000;
+        assert_eq!(read(last - 1, TimeUnit::Micros), instant(last - 1));
+        for past in [last, i64::MAX, i64::MIN] {
+            assert_eq!(read(past, TimeUnit::Micros), None, "{past}");
+        }
+        assert_eq!(integer(-719_163, Print::Date), None);
+    }
 
     /// More than one row for a value is the request's mistake without FROM, as it is with one.
     #[test]

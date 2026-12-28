@@ -15,7 +15,7 @@ Runs:
 - `USING (k)` in place of `ON a.k = b.k`, of one column or several. The query may then name `k` alone.
 - Tables separated by commas, `FROM a, b WHERE a.k = b.k`. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
 - `CROSS JOIN` with a query of one row, or with an equality of the two sides in `WHERE`.
-- `SELECT *`, every column of every table in the order you write them, a `USING` column once, and `SELECT t.*`, those of one of them, beside other items too.
+- `SELECT *`, every column of every table in the order you write them, a `USING` column once, and `SELECT t.*`, those of one of them, beside other items too. `* EXCLUDE (a, b)` and `t.* EXCLUDE a` leave the named columns out.
 
 In a join, a column needs no table's name if only one table has it. If two have it, name the table. In a subquery, a column that its own tables lack is the outer query's.
 
@@ -52,7 +52,7 @@ Refused:
 
 Runs:
 
-- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`. A value of no rows is NULL, and one of several is an error.
+- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is NULL, and one of several is an error.
 - A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
 - `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
 
@@ -62,7 +62,8 @@ Refused:
 - `EXISTS`, or an `IN` that depends on the outer row, inside an `OR`; `EXISTS` in `SELECT`.
 - `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
-- A subquery of a `TIME`, `TIMESTAMP` or `UUID` column.
+- A subquery of a `TIME` or `UUID` column, or of a `TIMESTAMP` in nanoseconds.
+- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`, and one that is NULL beside a text: `COALESCE((SELECT MAX(ts) …), '1900-01-01')`. Write `TIMESTAMP '1900-01-01'`.
 - `NOT IN` of more than 4 MiB of values (about 65,000 numbers) with a NULL among them.
 - `GROUP BY` or `HAVING` of an alias beside several subqueries that depend on the outer row. Write the expression out.
 
@@ -126,7 +127,7 @@ Runs:
 
 - `+`, `-`, `*`, `/`, `%`, `ABS`, `SIGN`, `ROUND`, `FLOOR`, `CEIL`, `GREATEST`, `LEAST`.
 - `SQRT`, `LN`, `LOG10`, `LOG`, `EXP`, `POWER` and `POW` of numbers, in `DOUBLE`. `LOG(x)` is of base 10 and `LOG(b, x)` of base `b`. Outside a function's domain the answer is NaN or an infinity, as DuckDB 2 gives it: `SQRT(-1)` is NaN, `LN(0)` is -infinity. The last digit of `LN`, `LOG10`, `LOG`, `EXP` and `POWER` follows the host's maths library, so in the browser and on Cloudflare it may differ from a native host's.
-- `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers and of text to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`; `TRY_CAST` of the same, NULL where `CAST` would fail. A type may have any of DuckDB's names for it, as `FLOAT8` for `DOUBLE`.
+- `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers and of text to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers, `DATE` and `TIMESTAMP` to `VARCHAR`; `TRY_CAST` of the same, NULL where `CAST` would fail. A type may have any of DuckDB's names for it, as `FLOAT8` for `DOUBLE`.
 - A text is the number DuckDB reads in it: `' 12 '`, `-1_000.5`, `.5`, `1e3`, and as an integer `0x1F` and `0b11` too, a half rounding away from zero. `CAST` of any other text, `''` among them, fails the query and names the column and the text. It is read only for the rows that need it: those `WHERE` keeps, in a `CASE` those of its branch, and after an `AND` or an `OR` those the terms before it leave open. So `CASE WHEN x <> '' THEN CAST(x AS INTEGER) END` runs. A condition in `WHERE` does not narrow a cast in a join's `ON`, though DuckDB applies some of them first. A `LIMIT` does not narrow them: a text past it that `WHERE` keeps can fail the query. Nor does a `CASE` narrow arithmetic or a number's cast to `INTEGER`: either fails if it overflows on a row of another branch. DuckDB reads three spellings WCOL does not: `'1e5.'`, `'+-5'` and `'nan(1)'`.
 - `LENGTH`, `LOWER`, `UPPER`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `SPLIT_PART`, `CONCAT`, `CONCAT_WS`, `||`. `SPLIT_PART`'s separator and part are written in the query.
 - `REGEXP_REPLACE(x, pattern, new, 'g')` replaces every match, and without `g` the first. Its other options are DuckDB's: `i`, `c`, `s`, `l` and the like.
@@ -140,11 +141,11 @@ Refused:
 - `FLOOR`, `CEIL`, a cast to an integer or a text, and `ROUND` to fewer digits than it has, of a `DECIMAL` or its `SUM`. Cast it to `DOUBLE` first.
 - A text compared with a number, even in quotes: `id = '1'`.
 - `CAST` to `DOUBLE` of a key that is text, or of a text's `MIN` or `MAX`. Write `TRY_CAST`, which runs.
-- Casts of a float to a text, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
+- Casts of a float, a truth, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
 - `CASE x WHEN` where `x` holds a subquery.
 - A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
 - `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
-- `IS DISTINCT FROM`, `* EXCLUDE`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
+- `IS DISTINCT FROM`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
 
 ## Column types
 
@@ -168,10 +169,12 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - A text in quotes is read as the type of the column next to it: `'2020-01-02'` for a `DATE`, `'12:30:00.5'` for a `TIME`, and `'2020-01-02 12:30:00.5'` or `'2020-01-02T12:30:00.5'` for a `TIMESTAMP`. Any other form is an error.
 - For a `TIMESTAMP` in UTC, the text may end in an offset (`Z`, `+01` or `-05:30`). Without one, it means UTC.
 - `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a `DATE`. A time in the text is left out.
-- `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a `DATE`, or with a `TIMESTAMP` that is not in UTC. `TIMESTAMPTZ '…'`, or `TIMESTAMP WITH TIME ZONE '…'`, compares with one in UTC. None of them can be a column of the answer.
+- `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a `DATE`, or with a `TIMESTAMP` that is not in UTC. `TIMESTAMPTZ '…'`, or `TIMESTAMP WITH TIME ZONE '…'`, compares with one in UTC. Each can be a column of the answer too, and a value of `CASE`, `COALESCE`, `GREATEST` or `LAG`: `COALESCE(MAX(ts), TIMESTAMP '1900-01-01')`. There, as in a comparison, a text beside a `DATE` or `TIMESTAMP` is read as one: `COALESCE(ts, '1900-01-01')`.
+- A `DATE` beside a `TIMESTAMP` in a `CASE` or `COALESCE`, or cast to one, is its midnight. One in UTC goes with neither, as in DuckDB that depends on the session's time zone.
 - A `DATE` or `TIMESTAMP` moved by an [`INTERVAL`](#computing) compares as the `TIMESTAMP` it is: `d < DATE '2013-07-20' + INTERVAL 1 MONTH`.
 - Digits past a microsecond are dropped, as in DuckDB, except next to a column of nanoseconds.
 - A column of plain whole numbers next to `'2020-01-02'` is read as days since 1970.
+- A number next to a `FLOAT`, as in `f = 0.1`, is the `FLOAT` nearest it, as in DuckDB. One with an exponent, such as `1e-1`, is a `DOUBLE`, and no `FLOAT` is equal to 0.1 as a `DOUBLE`.
 - A `DECIMAL` compares exactly: `dec = 1.155` on a `DECIMAL(4, 2)` matches no row, and `dec > 1.155` matches the rows above 1.15.
 - `TRUE` and `FALSE` are the numbers 1 and 0, which a `BOOLEAN` column holds. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
 - A `UUID` cannot be compared with a text.
@@ -180,6 +183,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 
 - `MIN`, `MAX`, `COUNT`, `COUNT(DISTINCT x)`, `GROUP BY` and `ORDER BY` take every type.
 - `SUM` and `AVG` take numbers and `DECIMAL`. The `AVG` of a `DECIMAL` is a float.
+- A `FLOAT` is computed with as a `DOUBLE`, where [DuckDB](queries.md#differences-from-duckdb) rounds each result to 32 bits. It prints as one too: 0.1 is `0.10000000149011612`.
 - Arithmetic of a `DECIMAL` is exact. `+`, `-` and `%` keep as many digits after the point as the side with more, and `*` as many as both together. Next to a float, or divided, it becomes a float. `ABS`, `SIGN`, `GREATEST`, `LEAST`, `CASE`, `COALESCE` and `NULLIF` take one too. The `DECIMAL` a subquery gives, as `(SELECT MAX(price) FROM t)`, is exact as well.
 - A `DECIMAL` computed for a row has at most 18 digits after its point and must fit in 64 bits, or the query fails. DuckDB has 38 digits and 128 bits. A `SUM` may be larger.
 - An integer `SUM` past 64 bits that a subquery gives is exact as a result column and in a comparison. In arithmetic, `CASE`, `COALESCE`, `GREATEST` or `LEAST` of a row it is the float nearest it.
@@ -190,6 +194,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - `INTERVAL '1 year'`, `INTERVAL '3' MONTH`, `INTERVAL 5 DAY` and `'1 day'::INTERVAL` can be added to or taken from a `DATE` or `TIMESTAMP`, a literal or a column, which gives a `TIMESTAMP`, as in DuckDB: in microseconds, or in nanoseconds of a `TIMESTAMP` in nanoseconds. An interval is one constant: whole numbers of `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century` or `millennium`, singular or plural. Months are added first, and a day past the end of the new month becomes its last day: `DATE '2020-01-31' + INTERVAL 1 MONTH` is `2020-02-29 00:00:00`. A result past the range of a `TIMESTAMP` fails the query.
 - Infinite dates and times are not supported: `TIMESTAMP 'infinity' - INTERVAL 1 DAY` gives a finite time, where DuckDB gives `infinity`.
 - A `TIMESTAMP` in UTC takes hours and shorter units only: DuckDB moves one by days and months in its time zone. A column, a result or a sum of intervals cannot itself be an `INTERVAL`.
+- `CAST(x AS VARCHAR)` of a `DATE` or `TIMESTAMP` is DuckDB's text, a `TIMESTAMP` in UTC with `+00` after it: `2020-01-02`, `2020-01-02 03:04:05.12`, and `0044-03-15 (BC)`.
 - `STRFTIME(x, format)` of a `DATE` or `TIMESTAMP` is DuckDB's text, of one format for every row: `%Y`, `%y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%b`, `%B`, `%a`, `%A`, `%j` and `%%`, and any other text as it stands. Other codes, an empty format and one that writes more than 256 bytes are refused. A fraction of a second is dropped. A `TIMESTAMP` in UTC is written in UTC, as `EXTRACT` reads it, which is DuckDB's answer with its `TimeZone` set to `UTC`.
 - Other arithmetic, `LIKE` and other functions of a date, time or `UUID` are errors.
 - A query in `FROM` or `WITH` may hold every type.
@@ -231,6 +236,7 @@ Refused, as the answer would differ or might:
 - A comparison, `MIN`, `MAX`, `GREATEST` or `LEAST` of a `DOUBLE` column, for its `NaN`.
 - Arithmetic of a number with a point, such as `x * 0.35`, which Trino does in decimal digits. Write `x * 35e-2`.
 - `DECIMAL`, `REAL`, `BOOLEAN`, `TIME` and `UUID` columns, and a `TIMESTAMP` in UTC or of nanoseconds.
+- `CAST(x AS VARCHAR)` of a `DATE` or `TIMESTAMP`, whose fraction keeps its zeros there.
 - `CAST(x AS TIMESTAMP)`, which rounds to milliseconds there, but of a text of at most three digits after the second.
 - A regular expression but of characters, `.`, `^`, a `$` at the end, sets such as `[a-z0-9]`, groups, `|`, repeats, and `(?i)` at the start. So `\d`, `\w` and `\s`, which by its source take digits, letters and spaces past ASCII in Trino, `\b`, `\p`, `(?s)`, lookaheads, `\1` and `a*+` are refused, and a repeat of what may be empty, as `(a*)+`.
 - `regexp_replace` and `regexp_count` of a pattern that may match nothing, as `x*`, and `regexp_extract` of a group that a match may leave out, as in `(a)?b`.

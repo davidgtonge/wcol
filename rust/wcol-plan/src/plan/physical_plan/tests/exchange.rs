@@ -103,12 +103,7 @@ fn missing_dependencies_are_rejected() {
 fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
     use wcol_data::error::{ErrorClass, WcolError};
     use wcol_exec::program::compute::ColumnExpr;
-    let count = |column| AggExpr {
-        kind: AggKind::CountStar,
-        column,
-        offset: 0,
-    };
-    let kept = |truth| match grouped(vec![0], vec![0], vec![count(None)]) {
+    let kept = |truth| match grouped(vec![0], vec![0], vec![AggExpr::CountStar]) {
         WcolLogicalPlan {
             body: Body::Aggregate(aggregate),
             ..
@@ -152,10 +147,6 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
             "a window reads a column the scan does not read, or adds one it has",
         ),
         (grouped(vec![0], vec![], vec![]), "empty aggregate"),
-        (
-            grouped(vec![0], vec![0], vec![count(Some(0))]),
-            "COUNT(*) takes no column",
-        ),
         (
             WcolLogicalPlan {
                 body: kept(0),
@@ -294,6 +285,23 @@ fn range_workers_scale_with_the_rows_width_on_workers() {
     assert_eq!(native(1_000_000, 100 << 30), Ok(2));
     assert_eq!(native(100_000_000, 0), Ok(27));
     assert_eq!(native(1_000_000_000, 0), Ok(128));
+}
+
+/// A key of few values gives no more range workers than it parts the rows into, on each host.
+#[test]
+fn a_key_of_few_values_has_fewer_range_workers() {
+    for cross_slot in [CrossSlot::DoRpcWcs, CrossSlot::Thread] {
+        let splits = |max| {
+            let key = (PhysicalType::Int64, Some((1, max)));
+            let exporting = exporting(cross_slot);
+            match sorted_export(key, 100_000_000, 0, Vec::new(), &exporting) {
+                Ok(Shape::RangeSort { splits, .. }) => splits.concat(),
+                shape => panic!("{shape:?}"),
+            }
+        };
+        assert_eq!(splits(1), [Literal::Int(1)]);
+        assert_eq!(splits(3), [Literal::Int(1), Literal::Int(2)]);
+    }
 }
 
 /// The native host has a range worker for each of its threads while its budget has room for them

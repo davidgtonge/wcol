@@ -42,9 +42,6 @@ pub enum PlaceError {
     /// A logical plan that does not hold together (`check`): only the SQL planner
     /// builds one, so the planner's own mistake.
     Invariant(&'static str),
-    /// An aggregate with a column it does not take, or without the one it needs: the SQL
-    /// planner's mistake too.
-    Aggregates(String),
     RangeSort(String),
     /// A range sort planned for what it does not take: the planner's own mistake.
     RangeSortInvariant(&'static str),
@@ -80,7 +77,6 @@ impl fmt::Display for PlaceError {
             Self::Overflow => f.write_str("byte range overflows"),
             Self::Unsupported(what) => write!(f, "{what}"),
             Self::Invariant(what) => write!(f, "{what}"),
-            Self::Aggregates(what) => write!(f, "{what}"),
             Self::RangeSort(what) => write!(f, "range sort boundary planning failed: {what}"),
             Self::RangeSortInvariant(what) => {
                 write!(f, "range sort boundary planning failed: {what}")

@@ -26,7 +26,7 @@ use wcol_predicate::Predicate;
 use super::program::{RowGroups, ScanProgram};
 
 use lending::{begin, lend, Lending, RowIds};
-use room::ScannerRoom;
+use room::{past_footer, ScannerRoom};
 pub use skipping::skipping_bytes;
 use skipping::Skipping;
 
@@ -308,7 +308,10 @@ impl ParquetScan {
             Action::Done => Ok(Next::Done),
             Action::NeedRoom(need) => match self.room.ask(need) {
                 true => Ok(Next::Grow),
-                false => Err(describe(need.into(), &self.names, &self.lending.row_groups)),
+                false => {
+                    let lacks = describe(need.into(), &self.names, &self.lending.row_groups);
+                    Err(past_footer(lacks))
+                }
             },
             Action::Failed(error) => Err(describe(error, &self.names, &self.lending.row_groups)),
         }

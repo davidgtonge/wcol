@@ -19,7 +19,7 @@ pub(crate) const UNEQUATED: &str =
 /// `query`'s FROM, where it is a JOIN of a JOIN, or of two, with each such side a nested query, of
 /// each column of its tables that `query` reads, all named by `names`, as `#j0`. A conjunct of the
 /// WHERE that reads those tables alone goes into it, unless the outer JOIN keeps rows with that
-/// side's columns NULL.
+/// side's columns NULL: an IN too, whose query reads none around it.
 ///
 /// [`super::qualify`] has named each column of a JOIN as written with its table. A name still
 /// without one may be a column's or an alias's, so it is refused, but for an ORDER BY key that is
@@ -59,7 +59,7 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
 
     let (own, rest): (Vec<_>, Vec<_>) = (where_.take().map_or_else(Vec::new, conjuncts))
         .into_iter()
-        .partition(|conjunct| !kind.pads()[at] && reads_only(conjunct, &inner));
+        .partition(|conjunct| !kind.pads()[at] && asks_only(conjunct, &inner));
     *where_ = conjunction(rest);
 
     let nested = names.fresh("#j");
@@ -143,7 +143,7 @@ pub(super) fn rows_apart<'a>(query: &mut Written<'a>, names: &'a Names) -> Resul
     }
     let (own, rest): (Vec<_>, Vec<_>) = (query.where_.take().map_or_else(Vec::new, conjuncts))
         .into_iter()
-        .partition(|conjunct| reads_only(conjunct, &inner));
+        .partition(|conjunct| asks_only(conjunct, &inner));
     query.where_ = conjunction(rest);
     let source = std::mem::replace(&mut query.from.source, Source::OneRow);
 
@@ -289,6 +289,27 @@ pub(super) fn named(name: Ident<'_>, names: &[Ident<'_>]) -> bool {
     names.iter().any(|own| same_name(*own, name))
 }
 
+/// Whether `conjunct` asks something of `tables`' columns alone, so that it may be asked before
+/// they are joined to another: a test of them, or an IN of a query that reads no table around it.
+fn asks_only(conjunct: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
+    match conjunct {
+        Expr::InQuery { left, query, .. } => {
+            reads_only(left, tables) && !names_outer(&query.query, &[])
+        }
+        conjunct => reads_only(conjunct, tables),
+    }
+}
+
+/// Whether `query`, or a query in it, names a column of a table that neither it reads nor a query
+/// around it that reads `around`.
+fn names_outer(query: &Written<'_>, around: &[Ident<'_>]) -> bool {
+    let own = [around, &tables_of(&query.from.source, query.alias)].concat();
+    let outer =
+        |expr: &Expr<'_>| matches!(expr, Expr::Qualified { table, .. } if !named(*table, &own));
+    (exprs(query).into_iter()).any(|expr| reads(expr, &outer))
+        || (nested(query).into_iter()).any(|nested| names_outer(nested, &own))
+}
+
 /// Whether each name in `expr` is of a column of `tables`, and it reads no subquery.
 pub(super) fn reads_only(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
     match expr {
@@ -299,3 +320,6 @@ pub(super) fn reads_only(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
             .all(|child| reads_only(child, tables)),
     }
 }
+
+#[cfg(test)]
+mod tests;

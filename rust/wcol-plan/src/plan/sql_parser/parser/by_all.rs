@@ -19,7 +19,7 @@ pub(super) fn keys<'a>(select: &[SelectItem<'a>]) -> Result<All<'a>, &'static st
     let mut keys = Vec::new();
     let mut aggregated = false;
     for (at, SelectItem { expr, .. }) in (1i64..).zip(select) {
-        if matches!(expr, Expr::Star | Expr::StarOf(_)) {
+        if matches!(expr, Expr::Star | Expr::StarOf { .. }) {
             return Err("GROUP BY ALL of a *: name its columns");
         }
         let Holds { aggregate, column } = holds(expr);
@@ -58,7 +58,7 @@ pub(super) fn order<'a>(
         first = &op.operands[0].query;
     }
     let place = |(at, item): (i64, &SelectItem<'_>)| match item.expr {
-        Expr::Star | Expr::StarOf(_) => Err("ORDER BY ALL of a *: name its columns"),
+        Expr::Star | Expr::StarOf { .. } => Err("ORDER BY ALL of a *: name its columns"),
         _ => Ok(OrderItem {
             expr: Expr::Int(at),
             desc,

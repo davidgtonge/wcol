@@ -14,7 +14,7 @@ use wcol_aggregate::{Config, ConfigError, Emit, Limit, Reducer, Widths};
 
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, partial_kind};
 use crate::program::types::AggExpr;
-use crate::program::types::{check_aggregates, AggKind};
+use crate::program::types::AggKind;
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::RunParts;
@@ -70,7 +70,7 @@ pub enum Unsupported {
     NotANumber(u32),
     /// A table whose target its host was to size, opened unsized ([`SpillTarget::HostShare`]).
     Unsized,
-    /// An aggregate list the reducer cannot run (`check_aggregates`, `distinct_column`).
+    /// An aggregate list the reducer cannot run (`distinct_column`).
     Invalid(String),
     /// A schema, limit or size the reducer rejects, such as more than 32 key parts.
     Config(ConfigError),
@@ -327,15 +327,19 @@ pub fn task_bytes(config: &Config, slots: Slots, parts: RunParts) -> Result<usiz
 /// COUNT(DISTINCT) folds into the COUNT of its group's values, so its value is no longer a key
 /// part. With [`schema`], they give the schema of the output (`Schema::output`).
 pub fn folded(aggregates: &[AggExpr]) -> Vec<AggExpr> {
-    use crate::program::types::AggKind as Kind;
     aggregates
         .iter()
-        .map(|agg| match agg.kind {
-            Kind::CountDistinct => AggExpr {
-                kind: Kind::Count,
-                ..*agg
+        .map(|agg| match *agg {
+            AggExpr::Of {
+                kind: AggKind::CountDistinct,
+                column,
+                offset,
+            } => AggExpr::Of {
+                kind: AggKind::Count,
+                column,
+                offset,
             },
-            _ => *agg,
+            other => other,
         })
         .collect()
 }
@@ -359,7 +363,6 @@ pub fn schema(
             .get(id as usize)
             .ok_or(Unsupported::NoSuchColumn(id))
     };
-    check_aggregates(aggregates).map_err(Unsupported::Invalid)?;
     let distinct = distinct_column(aggregates).map_err(Unsupported::Invalid)?;
     let hashed = hashes_text_distinct(group_by, aggregates, distinct, catalog);
     let keys = group_by
@@ -378,41 +381,53 @@ pub fn schema(
     let specs = aggregates
         .iter()
         .map(|agg| {
-            // Checked: every aggregate but COUNT(*) names a column.
-            let id = || agg.column.ok_or(Unsupported::Invalid("no column".into()));
-            let numeric = |int: Agg, float: Agg| match column(id()?)? {
-                c if c.kind() != ColumnKind::Number => Err(Unsupported::NotANumber(id()?)),
-                c if PhysicalType::is_float(c.physical) => Ok(float),
-                _ => Ok(int),
+            let state = match *agg {
+                AggExpr::CountStar => Agg::Count,
+                AggExpr::Of {
+                    kind, column: id, ..
+                } => state(kind, id, column)?,
             };
-            let extreme = |int: Agg, float: Agg, text: Agg| match column(id()?)?.kind() {
-                ColumnKind::Text => Ok(text),
-                ColumnKind::Number => numeric(int, float),
-            };
-            let kind = match agg.kind {
-                AggKind::CountStar | AggKind::Count | AggKind::CountDistinct => Ok(Agg::Count),
-                AggKind::Sum | AggKind::Avg => numeric(Agg::SumInt, Agg::SumFloat),
-                AggKind::Min => extreme(Agg::MinInt, Agg::MinFloat, Agg::MinText),
-                AggKind::Max => extreme(Agg::MaxInt, Agg::MaxFloat, Agg::MaxText),
-                AggKind::ApproxDistinct => numeric(Agg::Sketch, Agg::Sketch),
-                AggKind::VarPop | AggKind::VarSamp => Ok(Agg::Codeviation),
-            }?;
             Ok(AggSpec {
-                kind: partial_kind(agg.kind),
+                kind: partial_kind(*agg),
                 // Frames do not say which column a COUNT counts, and no reader compares it: a
                 // scan pads its partials to another reducer's distinct count with a COUNT of an
                 // always-NULL column, and both are a number of rows of the group.
-                column: match kind {
-                    Agg::Count => u32::MAX,
-                    _ => agg.column.unwrap_or(u32::MAX),
+                column: match (state, agg.column()) {
+                    (Agg::Count, _) | (_, None) => u32::MAX,
+                    (_, Some(column)) => column,
                 },
-                agg: kind,
+                agg: state,
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
     Schema::new(&key_kinds, specs)
         .and_then(|schema| schema.with_proofs(proofs(&keys, aggregates, catalog)))
         .map_err(Unsupported::Config)
+}
+
+/// The state a reducer keeps of `kind` of column `id`, which `column` finds.
+fn state<'c>(
+    kind: AggKind,
+    id: u32,
+    column: impl Fn(u32) -> Result<&'c CatalogColumn, Unsupported>,
+) -> Result<Agg, Unsupported> {
+    let numeric = |int, float| match column(id)? {
+        c if c.kind() != ColumnKind::Number => Err(Unsupported::NotANumber(id)),
+        c if PhysicalType::is_float(c.physical) => Ok(float),
+        _ => Ok(int),
+    };
+    let extreme = |int, float, text| match column(id)?.kind() {
+        ColumnKind::Text => Ok(text),
+        ColumnKind::Number => numeric(int, float),
+    };
+    match kind {
+        AggKind::Count | AggKind::CountDistinct => Ok(Agg::Count),
+        AggKind::Sum | AggKind::Avg => numeric(Agg::SumInt, Agg::SumFloat),
+        AggKind::Min => extreme(Agg::MinInt, Agg::MinFloat, Agg::MinText),
+        AggKind::Max => extreme(Agg::MaxInt, Agg::MaxFloat, Agg::MaxText),
+        AggKind::ApproxDistinct => numeric(Agg::Sketch, Agg::Sketch),
+        AggKind::VarPop | AggKind::VarSamp => Ok(Agg::Codeviation),
+    }
 }
 
 /// What the catalog proves of a job's values ([`Proofs`]): an INT32 key part fits 4 bytes, a
@@ -428,16 +443,16 @@ fn proofs(keys: &[&CatalogColumn], aggregates: &[AggExpr], catalog: &[CatalogCol
             _ => 8,
         })
         .collect();
-    let required = |id: Option<u32>| {
-        id.and_then(|id| catalog.get(id as usize))
-            .is_some_and(|c| c.max_def == 0)
-    };
+    let required = |id: u32| catalog.get(id as usize).is_some_and(|c| c.max_def == 0);
     let counts_rows = aggregates
         .iter()
-        .map(|agg| match agg.kind {
-            AggKind::CountStar => true,
-            AggKind::Count | AggKind::CountDistinct => false,
-            _ => required(agg.column),
+        .map(|agg| match *agg {
+            AggExpr::CountStar => true,
+            AggExpr::Of {
+                kind: AggKind::Count | AggKind::CountDistinct,
+                ..
+            } => false,
+            AggExpr::Of { column, .. } => required(column),
         })
         .collect();
     let nullable = keys.iter().enumerate().filter(|(_, c)| c.may_be_null());

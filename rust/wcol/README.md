@@ -1,0 +1,47 @@
+# WCOL
+
+[WCOL](https://wcol.dev) is a SQL query engine that runs inside your program, over Parquet files,
+CSV files and [Arrow](https://arrow.apache.org) tables in memory. It keeps to the memory it is
+given, and writes to temporary files past that.
+
+The library is called `wcol`, whatever this package is called: on crates.io, `wcol` is another
+project's.
+
+```rust,no_run
+use std::error::Error;
+use std::sync::{atomic::AtomicBool, Arc};
+
+use wcol::query::{Limits, Query, Table, Tables};
+use wcol::Threads;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let table = Table {
+        name: "hits".into(),
+        files: vec!["hits.parquet".into()],
+        types: Vec::new(),
+        uncut: false,
+    };
+    let query = Query {
+        tables: Arc::new(Tables::open(vec![table])?),
+        sql: "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL".into(),
+        limits: Limits { scans: 8, memory: 4 << 30 },
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    // Arrow's C stream, which every version of every Arrow library reads.
+    let _answer = query.arrow_stream(Threads::new(8), stop)?;
+    Ok(())
+}
+```
+
+- **To embed it,** turn its default features off: they are for the `wcol` command. Then turn on what
+  you read: `zstd` and `gzip` for Parquet's pages, `csv` for CSV files.
+- **For `RecordBatch`es** of the `arrow` crates, add
+  [`wcol-arrow`](https://crates.io/crates/wcol-arrow).
+- **In a program that uses DataFusion,** take
+  [`wcol-datafusion`](https://crates.io/crates/wcol-datafusion) instead.
+
+[The guide](https://github.com/davidgtonge/wcol/blob/main/docs/arrow.md) says how answers stream, how
+to cancel a query, and which build settings matter. WCOL is new, and its names may still change in a
+minor version.
+
+The crates it is built on, `wcol-exec` and the like, are internal and promise nothing.

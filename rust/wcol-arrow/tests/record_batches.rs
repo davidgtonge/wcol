@@ -31,28 +31,19 @@ const HITS: &str = "data/hits_subset_500k.parquet";
 const DUCKDB: &str = "tests/fixtures/duckdb";
 
 /// One scan, so that rows that tie keep their order.
-const LIMITS: Limits = Limits {
-    scans: 1,
-    memory: 1 << 30,
-};
+const LIMITS: Limits = Limits::new(1, 1 << 30);
 
 /// Table `name` of `files` under the repository's root.
 fn table(name: &str, files: impl IntoIterator<Item = impl AsRef<Path>>) -> Table {
-    Table {
-        name: name.into(),
-        files: files.into_iter().map(|file| root().join(file)).collect(),
-        types: Vec::new(),
-        uncut: false,
-    }
+    Table::new(
+        name,
+        files.into_iter().map(|file| root().join(file)).collect(),
+    )
 }
 
 /// `sql` over `tables`.
 fn query(tables: Vec<Table>, sql: &str) -> WcolResult<Query> {
-    Ok(Query {
-        tables: Arc::new(Tables::open(tables)?),
-        sql: sql.into(),
-        limits: LIMITS,
-    })
+    Ok(Query::new(Arc::new(Tables::open(tables)?), sql, LIMITS))
 }
 
 /// `sql` over `file` as table `hits` or, if it reads none, `t`.

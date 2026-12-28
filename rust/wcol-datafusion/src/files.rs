@@ -59,12 +59,7 @@ impl Files {
         if let Some(open) = self.current(&paths) {
             return Ok(open);
         }
-        let table = Table {
-            name: NAME.into(),
-            files: paths.clone(),
-            types: Vec::new(),
-            uncut: false,
-        };
+        let table = Table::new(NAME, paths.clone());
         self.make_room(paths.len());
         let open = Arc::new(Open {
             tables: Arc::new(Tables::open(vec![table])?),
@@ -283,11 +278,11 @@ impl Open {
         let unknown: Vec<&str> = unknown.copied().collect();
         if !unknown.is_empty() {
             let quoted: Vec<String> = unknown.iter().map(|name| filter::quoted(name)).collect();
-            let query = Query {
-                tables: Arc::clone(&self.tables),
-                sql: format!("SELECT {} FROM {NAME}", quoted.join(", ")),
+            let query = Query::new(
+                Arc::clone(&self.tables),
+                format!("SELECT {} FROM {NAME}", quoted.join(", ")),
                 limits,
-            };
+            );
             let given = wcol_arrow::answer_schema(query, Threads::new(1));
             let given = given.map_err(Left::Unplanned)?;
             let given = given.fields().iter().map(|field| field.data_type().clone());

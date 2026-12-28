@@ -203,7 +203,7 @@ use wcol_datafusion::WcolTable;
 
 /// The URLs of one region, of `tables`' table `hits`.
 async fn of_a_region(context: &SessionContext, tables: Arc<Tables>) -> Result<DataFrame> {
-    let limits = Limits { scans: 8, memory: 4 << 30 };
+    let limits = Limits::new(8, 4 << 30);
     let by_url = "SELECT URL, RegionID, COUNT(*) AS c FROM hits GROUP BY URL, RegionID";
     let table = WcolTable::new(tables, by_url, limits, Threads::new(8))?;
 

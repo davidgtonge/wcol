@@ -309,12 +309,7 @@ fn what_is_not_read_from_elsewhere_is_refused() {
 }
 
 fn table(file: &str) -> Table {
-    Table {
-        name: "hits".into(),
-        files: vec![file.into()],
-        types: Vec::new(),
-        uncut: false,
-    }
+    Table::new("hits", vec![file.into()])
 }
 
 /// A program may be given names by those it answers, whom it does not let use its credentials or
@@ -355,14 +350,11 @@ fn a_query_that_is_stopped_waits_for_no_server() {
     }));
     let file = table(&format!("{server}/hits.parquet"));
     let tables = Stores::default().open(vec![file], &Until::from(Arc::clone(&stop)));
-    let query = Query {
-        tables: Arc::new(tables.unwrap()),
-        sql: "SELECT MAX(URL) FROM hits".into(),
-        limits: Limits {
-            scans: 1,
-            memory: 256 << 20,
-        },
-    };
+    let query = Query::new(
+        Arc::new(tables.unwrap()),
+        "SELECT MAX(URL) FROM hits",
+        Limits::new(1, 256 << 20),
+    );
     let began = Instant::now();
     let ran = query.rows(Threads::new(1), &stop, |_| Ok(|_| Ok(())));
     assert_eq!(ran.unwrap_err().class(), ErrorClass::Retryable);

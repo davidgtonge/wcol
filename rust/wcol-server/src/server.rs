@@ -532,12 +532,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/ranges/duckdb_ranges.parquet"
         );
-        let table = Table::Files(query::Table {
-            name: "t".into(),
-            files: vec![file.into()],
-            types: Vec::new(),
-            uncut: false,
-        });
+        let table = Table::Files(query::Table::new("t", vec![file.into()]));
         Server::new(Engine { remote: None }, Mode::Alone(vec![table]), settings).unwrap()
     }
 

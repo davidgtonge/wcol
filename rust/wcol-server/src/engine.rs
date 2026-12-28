@@ -288,14 +288,11 @@ impl Planned<'_> {
     /// Run it on `workers`.
     pub fn run(&self, workers: usize) -> WcolResult<Result<Answer, TooLarge>> {
         let started = Instant::now();
-        let threads = match self.tables.iter().any(Open::any_elsewhere) {
-            true => Threads {
-                io: REQUESTS,
-                io_places: REQUESTS,
-                ..Threads::new(workers)
-            },
-            false => Threads::new(workers),
-        };
+        let mut threads = Threads::new(workers);
+        if self.tables.iter().any(Open::any_elsewhere) {
+            threads.io = REQUESTS;
+            threads.io_places = REQUESTS;
+        }
         let files: Vec<&query::Tables> = (self.tables.iter())
             .filter_map(|open| match open {
                 Open::Files(files) => Some(&**files),
@@ -444,12 +441,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/flat.parquet"
         );
-        let table = Table::Files(query::Table {
-            name: "t".into(),
-            files: vec![path.into()],
-            types: Vec::new(),
-            uncut: false,
-        });
+        let table = Table::Files(query::Table::new("t", vec![path.into()]));
         let limits = Limits {
             workers: 1,
             memory: 1 << 30,

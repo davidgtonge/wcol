@@ -166,11 +166,9 @@ fn parse_args() -> Result<Args, String> {
     let executor = match workers {
         0 => Executor::Single(Order::Tiers),
         workers => {
-            let threads = Threads::new(workers);
-            Executor::Threads(Threads {
-                io: io.unwrap_or(threads.io),
-                ..threads
-            })
+            let mut threads = Threads::new(workers);
+            threads.io = io.unwrap_or(threads.io);
+            Executor::Threads(threads)
         }
     };
     Ok(Args {

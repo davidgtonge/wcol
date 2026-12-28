@@ -1109,8 +1109,8 @@ finished scans have released.
   sums are the exception: they depend on the order they add in (one-host.md decision 6).
 - **Built:** `run_native(exec, sources, executor)` takes `Executor::Single(Order::Tiers)`,
   `Executor::Single(Order::Seeded(seed))` (reads and spill complete after a seeded delay of up
-  to `MAX_IO_DELAY` steps), or `Executor::Threads(Threads { workers, io, io_places,
-  io_jitter })`.
+  to `MAX_IO_DELAY` steps), or `Executor::Threads(threads)`, whose `Threads` has
+  `workers`, `io`, `io_places` and `io_jitter`.
 - **Tested:** `executors()` (`wcol/tests/common/jobs.rs`) is tier order, 20 seeds, and the
   threaded executor at 1, 2, 4 and 8 workers, with read jitter, and with a one-place
   submission queue. Row, aggregate, hash, export and failure jobs run on all of them

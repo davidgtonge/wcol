@@ -1,3 +1,5 @@
+//! For WCOL's own crates, and hidden from the docs: programs ask a [`query`](crate::query).
+//!
 //! A job of rows on the native host (`docs/native-host.md` stage 3): its hints ask for a native
 //! plan, so edges between slots move between threads; its graphs run through `run_native`, each
 //! step's before the next is planned from its rows or the table it wrote ([`StepTables`]); and

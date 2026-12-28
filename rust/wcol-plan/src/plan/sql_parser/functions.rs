@@ -9,7 +9,8 @@ use wcol_exec::program::compute::DateField;
 pub enum Function {
     Abs,
     /// What a QUANTILE_CONT ends as, of a group's two values around its place and how far
-    /// between them it is, which the finaliser computes. No query can write its name.
+    /// between them it is, which the finaliser computes, and then how the query wrote the
+    /// quantile and its value. No query can write its name.
     Between,
     /// `STRLEN`.
     ByteLength,

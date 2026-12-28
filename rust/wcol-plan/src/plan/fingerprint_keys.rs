@@ -387,6 +387,7 @@ mod tests {
                 numbers: (physical.kind() == ColumnKind::Number).then_some(Numbers::Int64),
                 print: Print::Plain,
                 side: None,
+                read: true,
             })
             .collect();
         let catalog: Vec<CatalogColumn> = (columns.iter())

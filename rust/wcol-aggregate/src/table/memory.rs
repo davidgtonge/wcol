@@ -11,6 +11,9 @@ use crate::{ConfigError, Invalid};
 /// Bytes of an index slot: its tag and its id.
 pub(super) const SLOT_BYTES: usize = 5;
 
+/// The most groups a table holds, so that their ids and their count fit the index's `u32`s.
+pub(crate) const MOST_GROUPS: usize = u32::MAX as usize - 1;
+
 /// Groups, and the key and sketch arena bytes they use.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct InUse {
@@ -158,7 +161,7 @@ pub fn bytes_for(
         key_bytes,
         sketch_bytes,
     } = size;
-    if !(1..u32::MAX as usize).contains(&groups) {
+    if !(1..=MOST_GROUPS).contains(&groups) {
         return Err(ConfigError::Invalid(Invalid::Groups));
     }
     if u32::try_from(key_bytes).is_err() && *packing == Packing::Canonical {

@@ -57,6 +57,11 @@ pub(crate) fn narrowest(files: &TableFiles<'_>) -> Option<u32> {
         .map(|(column, _)| column)
 }
 
+/// Whether WCOL reads `leaf`'s type, whatever its values are.
+pub(crate) fn is_read(leaf: &Leaf) -> bool {
+    unread(leaf, || true).is_none()
+}
+
 /// Why WCOL does not read `leaf` as its file means it, if it does not. `fits` says whether its
 /// values lie below its physical type's sign bit; it is asked only of an unsigned integer as
 /// wide as its physical type.

@@ -319,7 +319,7 @@ impl<'c, 'a> Names<'c, 'a> {
                 }
             },
             Expr::Compare { .. }
-            | Expr::NotDistinct { .. }
+            | Expr::Distinct { .. }
             | Expr::Between { .. }
             | Expr::In { .. } => return self.read_compared(children_mut(expr)),
             Expr::InQuery { left, query, .. } => {

@@ -7,7 +7,8 @@ use super::walk::nested_mut;
 use super::{fold, Expr, Written};
 
 /// Whether `expr` is a literal, a negative number's, a DATE's or TIMESTAMP's and NULL too, or a
-/// value subquery.
+/// value subquery. The finaliser computes no NULL cast to a type: where that is no key,
+/// a second graph selects it from the groups.
 pub(super) fn constant(expr: &Expr<'_>) -> bool {
     matches!(
         expr,

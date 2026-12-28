@@ -85,6 +85,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 BinOp::Pair => self.floats(left, right),
             },
             Expr::Compare { .. }
+            | Expr::Distinct { .. }
             | Expr::And(..)
             | Expr::Or(..)
             | Expr::Not(_)

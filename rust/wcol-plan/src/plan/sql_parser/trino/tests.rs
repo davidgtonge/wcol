@@ -46,6 +46,7 @@ fn reads_what_means_the_same_as_it_is() {
         "SELECT a.id AS id FROM t a LEFT JOIN t b ON a.id = b.id WHERE b.url IS NULL",
         "SELECT id, ROW_NUMBER() OVER (PARTITION BY url ORDER BY at) AS r FROM t",
         "SELECT CASE id WHEN 1 THEN 'one' ELSE url END AS name FROM t",
+        "SELECT id IS DISTINCT FROM 1.5 AS a FROM t WHERE url IS NOT DISTINCT FROM 'x'",
         "SELECT round(price, 2) AS r, round(id) AS i, concat_ws('-', url, url) AS c FROM t",
         "SELECT CAST('2020-01-01 10:00:00.123' AS TIMESTAMP) AS a FROM t",
     ] {
@@ -225,6 +226,10 @@ fn says_what_may_differ() {
         ("SELECT id % id AS h FROM t", "a remainder"),
         ("SELECT id * 1.1 AS x FROM t", "decimals"),
         ("SELECT id FROM t WHERE price > 5", "comparison of doubles"),
+        (
+            "SELECT id FROM t WHERE price IS DISTINCT FROM 5",
+            "comparison of doubles",
+        ),
         ("SELECT MAX(price) AS m FROM t", "greatest of doubles"),
         ("SELECT EXTRACT(EPOCH FROM at) AS d FROM t", "a function"),
         ("SELECT APPROX_COUNT_DISTINCT(id) AS n FROM t", "a function"),

@@ -1,7 +1,7 @@
 //! The calls a rewrite makes, one constructor a function, so that none is misspelt or short of an
 //! argument. Each has the name a column of it takes ([`super::output_name`]).
 
-use super::{Expr, Function, Ident};
+use super::{Expr, Function, Ident, Stem};
 use std::borrow::Cow;
 
 fn made<'a>(name: &'static str, function: Function, args: impl Into<Vec<Expr<'a>>>) -> Expr<'a> {
@@ -21,7 +21,7 @@ impl<'a> Expr<'a> {
     pub(super) fn between(written: [String; 2], first: Self, second: Self, past: Self) -> Self {
         let [quantile, value] = written.map(text);
         made(
-            "#between",
+            Stem::Between.text(),
             Function::Between,
             [first, second, past, quantile, value],
         )
@@ -48,7 +48,7 @@ impl<'a> Expr<'a> {
     }
 
     pub(super) fn high(sum: Self) -> Self {
-        made("#high", Function::High, [sum])
+        made(Stem::High.text(), Function::High, [sum])
     }
 
     pub(super) fn length(text: Self) -> Self {

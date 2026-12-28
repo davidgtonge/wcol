@@ -22,7 +22,11 @@ impl<'a> Parser<'a> {
 
     /// `query`, its ORDER BY read, of the first row alone of those alike in `keys`: all its rows
     /// without keys.
-    pub(super) fn first_of(&mut self, query: &mut Written<'a>, keys: Vec<Expr<'a>>) -> PResult<()> {
+    pub(super) fn keep_first_of(
+        &mut self,
+        query: &mut Written<'a>,
+        keys: Vec<Expr<'a>>,
+    ) -> PResult<()> {
         if keys.is_empty() {
             return Ok(());
         }

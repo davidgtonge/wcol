@@ -8,7 +8,7 @@ use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::unnest::derived;
 use super::walk::children_mut;
-use super::{Expr, Ident, Names, OrderItem, Query, Scope, SelectItem, Written};
+use super::{Expr, Ident, Names, OrderItem, Query, Scope, SelectItem, Stem, Written};
 
 /// `query`'s groups, each item without a window and each value a window reads, nested in the row
 /// query that computes its windows, which read them by name: `#g0`, `#g1`... in `names` for each
@@ -108,8 +108,11 @@ fn lift_groups<'a>(
             (children_mut(expr).into_iter()).try_for_each(|part| lift_groups(part, inner, names))
         }
         _ => {
-            let hidden = |item: &&SelectItem<'_>| item.alias.is_some_and(|a| a.0.starts_with("#g"));
-            let name = names.made_up(format!("#g{}", inner.iter().filter(hidden).count()));
+            let hidden = |item: &&SelectItem<'_>| {
+                item.alias
+                    .is_some_and(|a| a.0.starts_with(Stem::Group.text()))
+            };
+            let name = names.made_up(Stem::Group, inner.iter().filter(hidden).count());
             *expr = Expr::Ident(column(expr, name, inner)?);
             Some(())
         }

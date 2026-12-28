@@ -10,7 +10,7 @@ use super::nest_join::{nests_reader, tables_of};
 use super::plan::output_name;
 use super::split::{is_alias, nest};
 use super::walk::{children_mut, visit_mut};
-use super::{Expr, Ident, Names, PlanError, SelectItem, Written};
+use super::{Expr, Ident, Names, PlanError, SelectItem, Stem, Written};
 
 /// `query` with its QUALIFY the WHERE of a reader of its rows; `None` where it has none.
 pub(super) fn kept_rows<'a>(
@@ -47,7 +47,7 @@ pub(super) fn kept_rows<'a>(
         // The reader tells two of one name apart, and its ORDER BY too, which reads an alias first.
         let alike = written.iter().filter(|other| same_name(**other, *name));
         if !star && alike.count() > 1 {
-            item.alias = Some(names.made_up(format!("#s{at}")));
+            item.alias = Some(names.made_up(Stem::Subquery, at));
         } else if item.name().is_none() {
             item.alias = Some(*name);
         }
@@ -159,7 +159,7 @@ impl<'a> Rows<'_, 'a> {
             return name;
         }
         let added = self.select.len() - self.query.select.len();
-        let name = self.names.made_up(format!("#q{added}"));
+        let name = self.names.made_up(Stem::Qualify, added);
         self.select.push(SelectItem {
             expr: expr.clone(),
             alias: Some(name),

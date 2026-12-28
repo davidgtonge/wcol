@@ -82,8 +82,7 @@ fn shared_within<'a>(
 }
 
 /// A task that fails to open, or to run, is back in its slot when its worker leaves it, so that
-/// it is dropped only once the I/O threads have stopped: a spill op of its own may still use
-/// its memory.
+/// it is dropped only once the run has stopped: a neighbour would else find its edge ends gone.
 #[test]
 fn a_task_that_failed_is_kept_in_the_table() {
     let going = AtomicBool::new(false);
@@ -258,11 +257,25 @@ fn with_no_place(
     (left, failed)
 }
 
+/// A transition the table refuses is a scheduler bug, and fails the run: a parked task is no
+/// worker's to give back.
+#[test]
+fn a_refused_transition_fails_the_run() {
+    let going = AtomicBool::new(false);
+    let shared = shared(vec![parked(passing(1, true))], &[], &going);
+    let mut state = shared.lock();
+    let given_back = Taken::Open(passing(1, true));
+    let refused = shared.transition(&mut state, |state| state.table.failed(0, given_back));
+    assert!(refused.is_none() && state.over());
+    assert!(matches!(state.failed, Some(NativeError::Scheduler(_))));
+}
+
 /// An answer to a spill op that its task does not wait for is a bug, and fails the run: the
 /// session would go on from an op it never offered.
 #[test]
 fn an_answer_no_spill_op_waits_for_fails_the_run() {
     let spilled = || Completion::Spilled {
+        block: None,
         waited: Duration::ZERO,
     };
     let grown = || Completion::Grown(Grant::Granted);

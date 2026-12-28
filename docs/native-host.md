@@ -116,7 +116,8 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
     `input_absent`.
   - **Output on Workers:** `output_len`, `output_ptr`, `output_release` and `output_done`.
   - **Native only** (`native` feature): `output_take`, `output_give`, `input_give` and
-    `input_take` (section 4), and `read_lend` and `read_give_back` (section 5).
+    `input_take` (section 4), and `read_lend`, `read_give_back`, `spill_run_lend` and
+    `spill_run_done` (section 5).
   - **Stepping:** `step(max_work)` returns `STEP_PROGRESS`, `STEP_RUNNABLE`, `STEP_FINISHED`,
     `STEP_FAILED`, `STEP_SPILL_EXEC` or `STEP_RESIDENT_READY`.
   - **Reads:** `read_at` and `take_read_at`. A scan's read lands in its own read buffer: lent
@@ -257,8 +258,7 @@ The transitions are pure functions on a slot: `wake`, `start`, `turned_away`, `t
 What each makes of each state is one table, at the top of `wcol-host/src/run_native/run.rs`,
 which `every_state_takes_the_events_the_table_allows_and_refuses_the_rest` checks whole. A pair
 it leaves empty is a `BadTransition`, a scheduler bug reported as `NativeError::Scheduler`,
-which fails the run and leaves the slot as it was. A task that its slot then does not take back
-is kept until every thread has stopped, as a spill op of its own may still use its memory.
+which fails the run and leaves the slot as it was.
 
 **Built** as `wcol-host/src/run_native/run.rs`, with the table both executors own in
 `table.rs`: the slots, the ready queue, each task's completions, the claim queues and the pool,
@@ -281,7 +281,7 @@ and with none of those, stalled, unless a crossing end is held that may still wa
 
 There is no `Failed` state: a failed task ends the whole run. The threaded executor records the
 first error (`State::failed`), sets `Shared::over` so a running task stops at its next
-pass, and joins every thread, with the I/O in flight, before any task or lent buffer drops. A
+pass, and joins every thread, with the I/O in flight, before it returns. A
 task that fails, opening or running, goes back in its slot with its edge ends until then
 (`failed`), so the first error is its own: a neighbour cannot fail first at an end gone
 (`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours`).
@@ -460,12 +460,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **Completions go to a per-task queue and wake the task.** The worker that next runs the task
   applies them before stepping: `complete_read_at`, `complete_spill`. An I/O thread never
   touches a session.
-- **Memory lent to an I/O operation stays lent until the operation completes, or until its
-  cancellation is confirmed.**
-  - A failed or cancelled job waits for its outstanding I/O before dropping any session or
-    buffer.
-  - This is what lets reads land in a scan's own buffers, and spill go from and to a reducer's
-    own blocks, without any other part of the task being touched by another thread.
+- **An I/O operation owns the memory it uses.** The buffer moves out of the session with the
+  operation, and back with its completion, so nothing is copied and nothing is shared.
+  - This is what lets reads land in a scan's own buffers, and spill go from and to a task's
+    own blocks, without any part of the task being touched by another thread.
+  - A failed or cancelled job still waits for its outstanding I/O before it returns.
 - **Reads:** `pread` on the job's file (`Source::File`), on an I/O thread, or inline on the
   single-thread executor. The scanner's read window bounds how many are in flight, as on
   Workers.
@@ -561,15 +560,15 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - Each task that spills appends its runs to one temporary file under `TMPDIR`
     (`run_native/spill.rs`). A task writes one run at a time, so a run is one extent, read back
     by offset.
-  - A put writes the reducer's write where it lies in its spill block
-    (`Reducer::pending_write`), and a read lands in the reducer's read buffer: no copy.
+  - A put writes the task's part from where it lies in its spill block, and a read lands in the
+    task's read block: no copy.
   - Both run on an I/O thread, as buffered `pwrite` and `pread` with no `fsync`
     (`spill::SpillIo`), or inline on the single-thread executor. The worker plans the op, its
-    file and offset, under the task (`Spill::put`, `Spill::read`), and lends the I/O thread the
-    block the op names (`spill::Lent`). The reducer cannot reach the block until the
-    completion is applied: the session steps no reducer while its spill op is pending
-    (`StreamPoolSession::step_reduce`), and the reducer has one pending op at a time. A commit
-    needs no I/O, and completes on the worker.
+    file and offset, under the task (`Spill::put`, `Spill::read`), and moves the block out of
+    the session into it (`StreamPoolSession::spill_run_lend`, `RunBlock`). The completion gives
+    the block back as the op is done (`spill_run_done`): until then the session steps nothing
+    that uses it, and a task has one spill op out at a time. A commit needs no I/O, and
+    completes on the worker.
   - Under a cgroup's memory limit each write to a file, a spill's or an export's, waits until the
     disk has that file's pages if the disk is far behind (`file_at::keep_pace`): if pages it has
     yet to take hold over an eighth of the limit. They count towards the limit and none can be
@@ -1183,7 +1182,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
    - A place is reserved before a request is taken. A full submission queue parks the task;
      it never blocks the worker.
    - Completions are queued per task and applied between steps.
-   - Lent memory stays lent until its operation completes or its cancellation is confirmed.
+   - An operation owns the memory it uses, and gives it back with its completion.
    - Claims are answered inline from per-group queues.
 7. **Each task's floor is reserved at open, and each byte is counted once.** Floors over
    budget are a typed error. Engine memory is the budget; process memory is reported beside

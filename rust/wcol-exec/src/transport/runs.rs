@@ -125,6 +125,17 @@ impl Spill {
         }
     }
 
+    /// Whether the waiting operation is on the task's own block: a read, or a put when every write
+    /// is a part.
+    #[cfg(feature = "native")]
+    pub(crate) fn in_block(&self) -> bool {
+        match self.op_code() {
+            SPILL_OP_RUN_READ => true,
+            SPILL_OP_RUN_PUT => matches!(self.parts, RunParts::Any),
+            _ => false,
+        }
+    }
+
     /// Take what fits the part of `bytes`, the rest of a task's write to `run`, and say how much
     /// that was. Nothing fits a full part: it goes to the host first. When every write is a part,
     /// `bytes` is put where it lies and nothing is taken: the task's write is done once the

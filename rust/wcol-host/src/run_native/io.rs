@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::scan::held::HeldTable;
-use wcol_exec::transport::spill::Grant;
+use wcol_exec::transport::spill::{Grant, RunBlock};
 
 use super::spill::SpillIo;
 use crate::file_at::{read_exact_at, storage_failed};
@@ -106,8 +106,12 @@ pub(super) enum Completion {
         buf: Box<[u8]>,
         len: usize,
     },
-    /// The task's put, read or commit is done, `waited` after it was submitted.
-    Spilled { waited: Duration },
+    /// The task's put, read or commit is done, `waited` after it was submitted, and the block a put
+    /// or read is of is given back.
+    Spilled {
+        block: Option<RunBlock>,
+        waited: Duration,
+    },
     /// The pool's answer to the task's growth.
     Grown(Grant),
     /// The I/O operation failed, or the pool did, a bug, on the task's growth.
@@ -130,7 +134,8 @@ pub(super) fn run_io(sources: &[Source], io: Io) -> Completion {
     match io {
         Io::Read(job) => read(sources, job),
         Io::Spill { io, submitted } => match io.run() {
-            Ok(()) => Completion::Spilled {
+            Ok(block) => Completion::Spilled {
+                block: Some(block),
                 waited: submitted.elapsed(),
             },
             Err(why) => Completion::Failed(why),

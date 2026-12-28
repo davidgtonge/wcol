@@ -28,9 +28,6 @@ use super::spill::Grown;
 /// The table of tasks not opened yet `U`, open `T` and ended `E`.
 pub(super) struct Table<U, T, E> {
     slots: Vec<Life<U, T, E>>,
-    /// Tasks whose slots refused them back, a scheduler bug. Kept, not dropped: a spill op of
-    /// theirs may be out, and use their memory until the run's I/O threads have stopped.
-    refused: Vec<Taken<U, T>>,
     ready: Vec<usize>,
     /// Tasks ever put on `ready` since the run began, with it ([`Self::queue`]).
     queued: usize,
@@ -71,7 +68,6 @@ impl<U, T, E> Table<U, T, E> {
             pending: slots.iter().map(|_| AtomicBool::new(false)).collect(),
             unfinished: slots.len(),
             slots,
-            refused: Vec::new(),
             claims,
             pool,
         }
@@ -142,8 +138,7 @@ impl<U, T, E> Table<U, T, E> {
         task: T,
         finished: bool,
     ) -> Result<(Passed<T>, VecDeque<Completion>), BadTransition> {
-        let passed = self.slots[at].passed(task, finished);
-        let passed = passed.map_err(|(bad, task)| self.keep(bad, Taken::Open(task)))?;
+        let passed = self.slots[at].passed(task, finished)?;
         let late = match passed {
             Passed::End(_) => self.completions(at),
             Passed::Again(_) | Passed::Parked => VecDeque::new(),
@@ -153,13 +148,7 @@ impl<U, T, E> Table<U, T, E> {
 
     /// Task `at` failed to open, or to run: it is kept until the run it failed has stopped.
     pub fn failed(&mut self, at: usize, task: Taken<U, T>) -> Result<(), BadTransition> {
-        let failed = self.slots[at].failed(task);
-        failed.map_err(|(bad, task)| self.keep(bad, task))
-    }
-
-    fn keep(&mut self, bad: BadTransition, task: Taken<U, T>) -> BadTransition {
-        self.refused.push(task);
-        bad
+        self.slots[at].failed(task)
     }
 
     /// What the run does with no task ready, `io` reads and spill ops out, and `held` crossing

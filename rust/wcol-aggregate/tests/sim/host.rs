@@ -681,7 +681,15 @@ pub(crate) fn host_run(
                     "read past its segment"
                 );
                 let offset = read_at(run, offset as usize);
-                buf.copy_from_slice(&runs[&run][offset..offset + buf.len()]);
+                let bytes = &runs[&run][offset..offset + buf.len()];
+                if stats.reads % 2 == 0 {
+                    buf.copy_from_slice(bytes);
+                } else {
+                    // As a host does whose I/O owns the block until the read is done.
+                    let (mut block, at) = r.lend_block().expect("a read has a block");
+                    block[at].copy_from_slice(bytes);
+                    r.give_back_block(block).expect("it was lent");
+                }
                 stats.reads += 1;
             }
             Action::Output { mut frame, .. } => out.extend_from_slice(&encoded(&mut frame)),

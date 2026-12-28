@@ -32,6 +32,8 @@ use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
 };
 use crate::transport::runs::{Next, Spill};
+#[cfg(feature = "native")]
+use crate::transport::spill::RunBlock;
 use crate::transport::spill::{reducer_spill_session, HostAnswer, RunParts, SPILL_OP_RUN_READ};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
@@ -105,6 +107,23 @@ impl ReduceTask {
                 "run read slot does not match the pending read",
             )),
         }
+    }
+
+    /// Move out the reducer's block that its spill's waiting put or read is of, if one waits and the
+    /// block is not out already.
+    #[cfg(feature = "native")]
+    pub(crate) fn lend_block(&mut self) -> Option<RunBlock> {
+        if !self.spill.in_block() {
+            return None;
+        }
+        let (block, at) = self.reducer.lend_block()?;
+        RunBlock::new(block.into_vec(), at)
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn give_back_block(&mut self, lent: RunBlock) -> WcolResult<()> {
+        let block = lent.into_block().into_boxed_slice();
+        self.reducer.give_back_block(block).map_err(failure)
     }
 
     /// The host has run the spill's operation: answer the reducer operation waiting on it.

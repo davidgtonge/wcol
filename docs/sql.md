@@ -52,7 +52,7 @@ Refused:
 
 Runs:
 
-- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`. A value of no rows is NULL, and one of several is an error.
+- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is NULL, and one of several is an error.
 - A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
 - `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
 
@@ -62,7 +62,8 @@ Refused:
 - `EXISTS`, or an `IN` that depends on the outer row, inside an `OR`; `EXISTS` in `SELECT`.
 - `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
-- A subquery of a `TIME`, `TIMESTAMP` or `UUID` column.
+- A subquery of a `TIME` or `UUID` column, or of a `TIMESTAMP` in nanoseconds.
+- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`, and its `TIMESTAMP` in `CASE` or `COALESCE`.
 - `NOT IN` of more than 4 MiB of values (about 65,000 numbers) with a NULL among them.
 - `GROUP BY` or `HAVING` of an alias beside several subqueries that depend on the outer row. Write the expression out.
 

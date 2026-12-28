@@ -46,6 +46,11 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
     ),
+    (
+        "a TIMESTAMP literal as a value, beside a subquery's or an aggregate, and a subquery's DATE \
+         or TIMESTAMP in a HAVING",
+        &["DW11", "DW14", "DW15"],
+    ),
     ("hash", &["E34"]),
     (
         "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
@@ -121,6 +126,10 @@ const REFUSED: &[(&str, &[&str])] = &[
     (
         "DuckDB casts text compared with a number to the column's type; WCOL compares neither",
         &["F13", "F90", "F91", "F92"],
+    ),
+    (
+        "a subquery's TIMESTAMP in nanoseconds, finer than a literal's, which is in microseconds",
+        &["DW5"],
     ),
     (
         "a CAST to DOUBLE of a grouped text: the finaliser computes one of numbers alone. TRY_CAST runs",

@@ -6,7 +6,7 @@ use super::guard::Rows;
 use super::literal::expr_to_literal;
 use super::truth::NO_NUMBER;
 use super::{interval, scaled, Column, Miss, NumberKind, Numbers, PlanError, TYPED};
-use crate::plan::sql_parser::fold::is_constant;
+use crate::plan::sql_parser::fold::{self, is_constant};
 use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::{BinOp, CastKind, Expr, Function, Ident, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
@@ -70,6 +70,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 Some((time, by)) => self.later(time, by),
                 None => Err(interval::refusal(expr)),
             },
+            Expr::Binary { .. } if fold::date(expr).is_some() => self.day(expr, expr),
             Expr::Binary { op, left, right } => match op {
                 BinOp::Add => self.arithmetic(ArithOp::Add, left, right),
                 BinOp::Neg if self.number_kind(right).has_signed_zero() => {

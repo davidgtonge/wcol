@@ -212,6 +212,7 @@ fn says_what_may_differ() {
         ("SELECT SUM(id) / 0 AS h FROM t", "a division"),
         ("SELECT id % id AS h FROM t", "a remainder"),
         ("SELECT id * 1.1 AS x FROM t", "decimals"),
+        ("SELECT DATE '2020-01-02' - 7 AS x FROM t", "a DATE"),
         ("SELECT id FROM t WHERE price > 5", "comparison of doubles"),
         ("SELECT MAX(price) AS m FROM t", "greatest of doubles"),
         ("SELECT EXTRACT(EPOCH FROM at) AS d FROM t", "a function"),

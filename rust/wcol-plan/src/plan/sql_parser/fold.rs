@@ -5,7 +5,7 @@
 use super::plan::{
     exact_number, expr_to_literal, moved, timestamp, Exact, Interval, MICROS_PER_DAY,
 };
-use super::{CastKind, CastType, Expr, PlanError};
+use super::{BinOp, CastKind, CastType, Expr, PlanError};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use wcol_data::catalog::TimeUnit;
@@ -35,14 +35,31 @@ pub(super) fn cast<'a>(expr: Expr<'a>, to: CastType<'a>) -> Expr<'a> {
     }
 }
 
-/// The day `expr` is, counted from 1970-01-01: `DATE '2020-01-02'`, or a text or a time
-/// ([`local`]) cast to a DATE.
+/// The day `expr` is, counted from 1970-01-01: `DATE '2020-01-02'`, a text or a time ([`local`])
+/// cast to a DATE, or such a day and a whole number of days added to it or taken from it.
 pub(super) fn date(expr: &Expr<'_>) -> Option<i64> {
     match expr {
         Expr::Cast { expr, to } if to.kind == CastKind::Date => match expr.as_ref() {
             Expr::Str(text) => day(text),
             time => Some(local(time)?.micros()?.div_euclid(MICROS_PER_DAY)),
         },
+        Expr::Binary { op, left, right } => {
+            let days = match (op, date(left), date(right)) {
+                (BinOp::Add, Some(day), None) => day.checked_add(whole(right)?),
+                (BinOp::Add, None, Some(day)) => day.checked_add(whole(left)?),
+                (BinOp::Sub, Some(day), None) => day.checked_sub(whole(right)?),
+                _ => None,
+            };
+            // DuckDB fails past them.
+            days.filter(|day| (-i64::from(i32::MAX) + 1..i64::from(i32::MAX)).contains(day))
+        }
+        _ => None,
+    }
+}
+
+fn whole(expr: &Expr<'_>) -> Option<i64> {
+    match expr_to_literal(expr)? {
+        Literal::Int(value) => Some(value),
         _ => None,
     }
 }
@@ -213,6 +230,12 @@ mod tests {
     #[test]
     fn a_text_cast_to_a_date_is_its_day() {
         assert_eq!(date(&date_of("1970-01-02")), Some(1));
+        let moved = |op, by| date(&Expr::binary(op, date_of("1970-01-02"), by));
+        assert_eq!(moved(BinOp::Add, Expr::Int(7)), Some(8));
+        assert_eq!(moved(BinOp::Sub, Expr::Int(7)), Some(-6));
+        assert_eq!(moved(BinOp::Sub, Expr::Int(1 << 31)), None);
+        assert_eq!(moved(BinOp::Mul, Expr::Int(7)), None);
+        assert_eq!(moved(BinOp::Sub, date_of("1970-01-02")), None);
         assert_eq!(date(&date_of("1969-12-31 23:59:59")), Some(-1));
         for other in ["1970-13-01", "1970-1-2", "1970-01-02x", ""] {
             assert_eq!(date(&date_of(other)), None, "{other:?}");

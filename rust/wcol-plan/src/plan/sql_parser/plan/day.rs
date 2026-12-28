@@ -32,8 +32,8 @@ pub(in crate::plan::sql_parser) fn field(name: &str) -> Option<DateField> {
 }
 
 impl Columns<'_, '_> {
-    /// `cast`, `CAST(time AS DATE)`: of a text the query writes, the day it is; of a DATE,
-    /// itself; or of a local TIMESTAMP. An instant's day is a time zone's.
+    /// `cast`, `CAST(time AS DATE)`: of what the query writes, the day it is ([`fold::date`]); of
+    /// a DATE, itself; or of a local TIMESTAMP. An instant's day is a time zone's.
     pub(super) fn day(&mut self, cast: &Expr<'_>, time: &Expr<'_>) -> Result<u32, PlanError> {
         if let Some(days) = fold::date(cast) {
             let column = self.add(ColumnExpr::Constant(Value::Int(days * 86_400)))?;
@@ -104,7 +104,7 @@ impl Columns<'_, '_> {
             Some(ColumnExpr::Constant(_)) => instant(print),
             _ => local(print),
         };
-        let in_utc = ids.iter().zip(&prints).all(written);
+        let in_utc = prints.iter().any(instant) && ids.iter().zip(&prints).all(written);
         if same || !(in_utc || prints.iter().all(local) || prints.iter().all(instant)) {
             return Ok(());
         }

@@ -298,19 +298,15 @@ fn dates_and_timestamps_export_as_such_and_other_typed_columns_are_refused() {
 /// of a column the shards wrote with a dictionary too.
 #[test]
 fn a_single_file_exports_shards_join_with_their_dictionaries() {
-    use wcol_plan::plan::output_plan::OutputFinalizer;
     let file = fixture();
     let single_file = r#","layout":"single_file""#;
     let sql = "SELECT d, p FROM t";
     let exec = export_plan(&file, Some(sql), 2, 1, single_file, "", Some(1));
-    let ExecutionPlan::Graph(ExecutionGraph { finalizer, .. }) = &exec else {
+    let ExecutionPlan::Graph(graph) = &exec else {
         panic!("a graph");
     };
-    let OutputFinalizer::ConcatParquet { partition_order } = finalizer else {
-        panic!("{finalizer:?}");
-    };
     let (_, shards) = run_graph(&file, &exec);
-    assert_eq!((partition_order.len(), shards.len()), (2, 2));
+    assert_eq!((graph.joined_shards().len(), shards.len()), (2, 2));
     let footers: Vec<_> = shards
         .iter()
         .map(|shard| (*footer(shard)).clone())

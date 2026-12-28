@@ -9,7 +9,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { errorClassOfCode } from "../src/runtime/error-class.ts";
-import { COORDINATOR_SLOT, OUTPUT_FINALIZERS, OUTPUT_LAYOUTS, ROOT_OUTPUTS, WHOLE_STREAM } from "../src/runtime/execution-graph.ts";
+import { COORDINATOR_SLOT, OUTPUT_LAYOUTS, ROOT_OUTPUTS, WHOLE_STREAM } from "../src/runtime/execution-graph.ts";
 import { CLAIM_SOURCE, NO_UNIT } from "../src/runtime/host/claim-read.ts";
 import { RESIDENT_COMMAND } from "../src/runtime/host/resident-graph.ts";
 
@@ -107,7 +107,7 @@ describe("TypeScript's copies of Rust's numbers", () => {
   });
 
   // `tests/fixtures/graph-wire.json` holds both sides to the wire's tags, task kinds and transports.
-  it("names a plan wire's root outputs, layouts and finalizers by the bytes Rust writes", () => {
+  it("names a plan wire's root outputs and layouts by the bytes Rust writes", () => {
     const rust = read("rust/wcol-plan/src/plan/execution_graph/wire.rs");
     const snake = (name: string) => name.replace(/(?!^)[A-Z]/g, (upper) => `_${upper}`).toLowerCase();
     /** The names of `family`'s cases in the order of the bytes Rust gives them. */
@@ -119,7 +119,6 @@ describe("TypeScript's copies of Rust's numbers", () => {
     };
     assert.deepEqual(byByte("RootOutputKind", /RootOutputKind::(\w+) => (\d+),/g), [...ROOT_OUTPUTS]);
     assert.deepEqual(byByte("OutputLayout", /OutputLayout::(\w+) => (\d+),/g), [...OUTPUT_LAYOUTS]);
-    assert.deepEqual(byByte("OutputFinalizer", /OutputFinalizer::(\w+)(?: \{[^}]*\})? => (?:\{\s*)?out\.push\((\d+)\)/g), [...OUTPUT_FINALIZERS]);
   });
 
   it("reads the coordinator's slot and a whole stream as Rust's u32::MAX", () => {

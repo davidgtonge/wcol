@@ -21,7 +21,7 @@ function graph(slots: readonly [number, TaskKind][], edges: readonly ExecutionEd
     edges: [...edges],
     rootTaskId,
     rootOutput: "rows",
-    finalizer: { kind: "none" },
+    joinedShards: [],
     resultColumns: new Uint8Array(),
   };
 }

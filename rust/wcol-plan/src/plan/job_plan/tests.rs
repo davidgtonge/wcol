@@ -417,3 +417,52 @@ fn kept_statistics_plan_as_derived_ones_do() {
         }
     }
 }
+
+/// An answer's columns are those of its one graph, whether it runs as that or as two.
+#[cfg(feature = "native")]
+#[test]
+fn an_answers_columns_are_its_one_graphs() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/hits_subset_500k.parquet");
+    let footer = Arc::new(wcol_parquet::open_plan(&path).unwrap().1);
+    for (sql, runs_as) in [
+        (
+            "SELECT URL AS u, COUNT(*) AS c FROM t GROUP BY URL",
+            Stage::Last,
+        ),
+        (
+            "SELECT * FROM t WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10",
+            Stage::Step,
+        ),
+        (
+            "SELECT 1, URL, COUNT(*) AS c FROM t GROUP BY URL ORDER BY c DESC LIMIT 10",
+            Stage::Step,
+        ),
+    ] {
+        let body = format!(
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"fingerprintRows":1,"output":{{"format":"json","rowCap":0}}}}"#
+        );
+        let host = request(job_sources(&body).unwrap().0, vec![footer.clone()], 2);
+        let first = plan_rows(&host, &[]).unwrap();
+        assert!(
+            matches!(first, JobPlan::Json(stage, _) if stage == runs_as),
+            "{sql}"
+        );
+
+        let config = job_config(&host).unwrap();
+        let mut sources = job_tables(&host).unwrap();
+        let next = next_graph(
+            sql.into(),
+            &mut sources,
+            &[],
+            host.batch_rows,
+            &config,
+            None,
+        );
+        let Next::Query(planned) = next.unwrap() else {
+            panic!("{sql} has no one graph");
+        };
+        let (_, _, whole) = planned.place(host.batch_rows, &config).unwrap();
+        assert_eq!(answer_columns(&host).unwrap(), Some(whole), "{sql}");
+    }
+}

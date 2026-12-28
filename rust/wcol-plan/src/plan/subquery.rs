@@ -29,16 +29,16 @@ use crate::plan::physical_plan::{
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error, Table};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    excluded, listed, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
-    OutputItem, Reads, Source, TableShape, Value, Written,
+    excluded, listed, null_print, null_type, one_value, set_joined, subquery, Answer, CastKind,
+    Expr, Inlined, Nesting, NumberKind, OutputItem, Reads, Source, TableShape, Value, Written,
 };
 use crate::plan::table_files::{TableFile, TableFiles};
-use crate::plan::union_table::{cast_floats, union_columns, written_columns};
+use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_columns};
 use wcol_data::catalog::{CatalogColumn, TimeUnit};
 use wcol_data::date::{civil_from_days, days_from_text};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{Entry, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
-use wcol_exec::program::compute::Ticks;
+use wcol_exec::program::compute::{Ticks, Type};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::join::joins_on;
@@ -354,7 +354,13 @@ fn answer_each<'a>(
             continue;
         }
         match values(&rows, &columns)? {
-            Ok(values) => answers.push(Answer::Values(values)),
+            Ok(mut values) => {
+                if nesting == Nesting::Value && values.is_empty() {
+                    let null = null_among(columns.results[0].print, columns.numbers[0]);
+                    values.push(Value::Null(null));
+                }
+                answers.push(Answer::Values(values));
+            }
             Err(unlisted) => written = set_joined(&written, id).ok_or(unlisted)?,
         }
     }
@@ -415,15 +421,34 @@ fn plan_operand(
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Step> {
     let plan = |operand: &Inlined<'_>| plan_nested(operand.clone(), sources, batch_rows, config);
-    let mut files = Vec::with_capacity(operands.len());
-    let mut numbers = Vec::new();
-    for operand in &operands {
-        let (mut exec, _, columns) = plan(operand)?;
-        numbers.push(columns.numbers);
-        let written = written_columns(&mut exec).into_iter().next();
-        let written = std::mem::take(written.ok_or("an operand of a UNION writes no file")?);
-        let prints = columns.results.into_iter().map(|column| column.print);
-        files.push(written.into_iter().zip(prints).collect::<Vec<_>>());
+    let written = |operands: &[Inlined<'_>]| -> WcolResult<(Vec<_>, Vec<_>)> {
+        let mut files = Vec::with_capacity(operands.len());
+        let mut numbers = Vec::with_capacity(operands.len());
+        for operand in operands {
+            let (mut exec, _, columns) = plan(operand)?;
+            numbers.push(columns.numbers);
+            let written = written_columns(&mut exec).into_iter().next();
+            let written = std::mem::take(written.ok_or("an operand of a UNION writes no file")?);
+            let prints = columns.results.into_iter().map(|column| column.print);
+            files.push(written.into_iter().zip(prints).collect::<Vec<_>>());
+        }
+        Ok((files, numbers))
+    };
+    let (mut files, mut numbers) = written(&operands)?;
+    let types: Vec<Vec<_>> = (files.iter().zip(&numbers))
+        .map(|(file, numbers)| {
+            let columns = file.iter().zip(numbers);
+            columns
+                .map(|((_, print), number)| null_among(*print, *number))
+                .collect()
+        })
+        .collect();
+    let mut queries: Vec<_> = operands
+        .iter_mut()
+        .map(|operand| &mut operand.query)
+        .collect();
+    if type_nulls(&mut queries, &types) {
+        (files, numbers) = written(&operands)?;
     }
     let table = union_columns(&files)?;
     let operand = &mut operands[at];
@@ -496,6 +521,16 @@ fn plan_nested(
     Ok((exec, plan, columns))
 }
 
+/// The type of a NULL among values that print as `print`, `number`s in DuckDB if not texts.
+fn null_among(print: Print, number: Option<NumberKind>) -> CastKind {
+    let held = match number {
+        None => Type::Text,
+        Some(NumberKind::Integer) => Type::Int,
+        Some(_) => Type::Float,
+    };
+    null_type(print, held)
+}
+
 /// The values of the first of `columns` in row frames `rows`, as literals, or why no list has
 /// them: one is no literal, or together they are past [`MAX_SET_BYTES`].
 fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, WcolError>> {
@@ -515,6 +550,7 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
     ingress.finish_feed()?;
+    let null = || Value::Null(null_among(column.print, number));
     let (mut values, mut listed) = (Vec::new(), 0usize);
     for batch in ingress.take_batches() {
         let mut storage = Vec::new();
@@ -524,7 +560,7 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
             .ok_or("a subquery's rows lack its column")?;
         for row in 0..view.row_count {
             let value = match found.entry(row)? {
-                None => Value::Null,
+                None => null(),
                 Some(Entry::Int(value)) => match integer(value, column.print) {
                     Some(value) => value,
                     None => {
@@ -656,7 +692,11 @@ pub fn one_row(
             }
             Some(Value::Sum(units)) => text(&units.to_string()),
             Some(Value::Text(value)) => text(value),
-            Some(Value::Null) | None => OwnedColumn::i64(column, vec![0], vec![0]),
+            Some(&Value::Null(of)) => {
+                print = null_print(of);
+                OwnedColumn::i64(column, vec![0], vec![0])
+            }
+            None => return Err("a subquery used as a value has no value".into()),
         });
         columns.push(ResultColumn {
             name: item.alias.map_or("?column?", |alias| alias.0).to_string(),

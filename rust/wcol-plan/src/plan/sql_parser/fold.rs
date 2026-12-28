@@ -18,15 +18,17 @@ pub(super) fn joined<'a>(left: &Expr<'a>, right: &Expr<'a>) -> Option<Expr<'a>> 
         (Expr::Str(left), Expr::Str(right)) => {
             Some(Expr::Str(Cow::Owned(format!("{left}{right}"))))
         }
-        (Expr::Null, Expr::Str(_) | Expr::Null) | (Expr::Str(_), Expr::Null) => Some(Expr::Null),
+        (Expr::Str(_), null) | (null, Expr::Str(_)) if null.is_null_literal() => Some(Expr::Null),
+        (left, right) if left.is_null_literal() && right.is_null_literal() => Some(Expr::Null),
         _ => None,
     }
 }
 
-/// `expr AS to`: itself where it is NULL, or a text cast to text.
+/// `expr AS to`: a text cast to text is itself, and NULL is of the last type it is cast to that
+/// WCOL has a column of.
 pub(super) fn cast<'a>(expr: Expr<'a>, to: CastType<'a>) -> Expr<'a> {
     match expr {
-        Expr::Null => expr,
+        null if null.is_null_literal() => Expr::null_as(to),
         Expr::Str(_) if to.kind == CastKind::Text => expr,
         _ => Expr::Cast {
             expr: Box::new(expr),
@@ -305,7 +307,9 @@ mod tests {
         assert_eq!(joined(&text("a"), &text("%")), Some(text("a%")));
         assert_eq!(joined(&text("a"), &Expr::Null), Some(Expr::Null));
         assert_eq!(joined(&text("a"), &Expr::Int(1)), None);
-        assert_eq!(cast(Expr::Null, CastType::named("DATE")), Expr::Null);
+        let [day, words] = ["DATE", "VARCHAR"].map(|to| cast(Expr::Null, CastType::named(to)));
+        assert_eq!(cast(words, CastType::named("DATE")), day);
+        assert_eq!(day, Expr::cast(Expr::Null, "DATE"));
         assert_eq!(cast(text("a"), CastType::named("VARCHAR")), text("a"));
     }
 }

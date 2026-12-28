@@ -9,8 +9,8 @@ use super::lower::{lower, same_name, Nested, Read};
 use super::plan::{has_aggregate, MICROS_PER_DAY};
 use super::walk::{children, exprs, nested};
 use super::{
-    Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, SelectItem, SetOp, Source,
-    Subquery, Written,
+    CastKind, Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, SelectItem, SetOp,
+    Source, Subquery, Written,
 };
 use wcol_data::date::civil_from_days;
 
@@ -48,7 +48,8 @@ pub enum Value {
         micros: i64,
         utc: bool,
     },
-    Null,
+    /// NULL, and its column's type.
+    Null(CastKind),
 }
 
 impl Value {
@@ -72,7 +73,7 @@ impl Value {
             Self::Text(text) => Expr::Str(Cow::Borrowed(text)),
             Self::Date(day) => Expr::cast(Expr::Str(Cow::Borrowed(day)), "date"),
             &Self::Timestamp { micros, utc } => timestamp(micros, utc),
-            Self::Null => Expr::Null,
+            &Self::Null(kind) => Expr::null_of(kind),
         }
     }
 }

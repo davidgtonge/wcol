@@ -13,7 +13,7 @@ use wcol_predicate::CmpOp;
 impl Columns<'_, '_> {
     /// `CASE WHEN .. THEN .. ELSE otherwise END` of `branches`: all text; integers; DECIMALs and
     /// integers, in one unit; floats, the other numbers among them cast to DOUBLE; or columns stored as integers of one logical type,
-    /// as dates and times are. NULL is a value of any, and `ELSE NULL` is no `ELSE`.
+    /// as dates and times are. NULL not cast is a value of any, and `ELSE NULL` is no `ELSE`.
     pub(super) fn case(
         &mut self,
         branches: &[(Expr<'_>, Expr<'_>)],

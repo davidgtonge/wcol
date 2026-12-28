@@ -109,13 +109,16 @@ either allocator:
   WCOL.
 - **Tables that stay:** a table with partition columns, encrypted files, files not on this machine's
   disk, or files whose columns differ from each other's. So does a column whose name has capitals
-  where the file's does not, or the other way round. So do columns of unsigned integers, decimals,
+  where the file's does not, or the other way round. So does an integer declared narrower than its
+  file says that it is. So do columns of unsigned integers, decimals,
   lists, bytes, and timestamps but those of microseconds without a time zone.
 - **Files compressed as WCOL was not built to read stay too.** It reads Snappy always, ZSTD with
   `wcol`'s feature `zstd`, and gzip with `gzip`. DataFusion reads both, so without the features
   these files are just no faster.
 - **It is decided as a query is planned.** `EXPLAIN` shows WCOL's part as `WcolExec`, with its SQL,
   and `EXPLAIN VERBOSE` says why there is none.
+- **Text that is not UTF-8,** which Parquet does not allow, fails in DataFusion. WCOL does not look
+  for it where it only counts, groups or matches, and does so by the bytes.
 - **What WCOL refuses as it runs, DataFusion does.** No plan can tell how long a text is, or how
   much memory is left. WCOL refuses a query if the keys of a group are together longer than 64 KiB,
   if a row of the first rows by an order is, with what it is ordered by, if a `MIN` or `MAX` of text

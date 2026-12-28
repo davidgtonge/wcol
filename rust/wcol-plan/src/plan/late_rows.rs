@@ -160,29 +160,20 @@ fn group_bytes<'a>(
     groups.into_values()
 }
 
-/// The late query of `logical` and the table it reads, `objects`, the job's sources from
-/// `start` on, or `None` when one pass reads it.
-fn late_query<'a>(
+/// The late query of `logical` over `table`, or `None` when one pass reads it.
+fn late_query(
     logical: &WcolLogicalPlan,
-    objects: &[(&'a str, &'a Plan)],
-    start: usize,
+    table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<Option<(LateQuery, Table<'a>)>> {
-    let files = TableFiles::Parquet(objects.to_vec());
-    check_read(&logical.columns, &files)?;
-    let row_id = files.leaves()?.len() as u32;
-    let Some(mut query) = limited_rows(logical, row_id) else {
+) -> WcolResult<Option<LateQuery>> {
+    check_read(&logical.columns, &table.files)?;
+    let row_id = table.catalog.len() as u32;
+    let Some(query) = limited_rows(logical, row_id) else {
         return Ok(None);
     };
-    let table = Table::new(files, start)?;
-    if !worth_reading_late(&query, logical, &table, batch_rows, config)? {
-        return Ok(None);
-    }
-    if query.narrow.is_empty() {
-        query.narrow.extend(narrowest(&table.files));
-    }
-    Ok(Some((query, table)))
+    let late = worth_reading_late(&query, logical, table, batch_rows, config)?;
+    Ok(late.then_some(query))
 }
 
 /// `project` of the rows that pass `filter`, scanning `read` too.
@@ -261,25 +252,26 @@ impl LateQuery {
 }
 
 /// The first graph of a late row query: its winners' row ids, under one result column
-/// that names the row-id column. `None` when the query reads its rows in one pass. It reads
-/// `objects` as the job's sources from `start` on, which its row ids name.
+/// that names the row-id column. `None` when the query reads its rows in one pass.
 pub(crate) fn plan_late_pick(
     (logical, _): &PlannedQuery,
-    objects: &[(&str, &Plan)],
-    start: usize,
+    table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Option<(ExecutionPlan, crate::plan::ScanPlan, Vec<ResultColumn>)>> {
-    let Some((query, table)) = late_query(logical, objects, start, batch_rows, config)? else {
+    let Some(mut query) = late_query(logical, table, batch_rows, config)? else {
         return Ok(None);
     };
-    let plan = lower_rows(&query.pick(), &table, config)?;
+    if query.narrow.is_empty() {
+        query.narrow.extend(narrowest(&table.files)?);
+    }
+    let plan = lower_rows(&query.pick(), table, config)?;
     let columns = vec![ResultColumn {
         name: "__row_id".to_string(),
         column: query.row_id,
         print: Print::Plain,
     }];
-    let exec = scan_graph(&plan, &table, batch_rows, config, &columns)?;
+    let exec = scan_graph(&plan, table, batch_rows, config, &columns)?;
     Ok(Some((ExecutionPlan::Graph(exec), plan, columns)))
 }
 
@@ -288,17 +280,16 @@ pub(crate) fn plan_late_pick(
 /// column group and row group holding a picked row, and a root that puts the rows back
 /// together in the pick's order and sends them to `sink`, a file of them as any row root's is
 /// ([`row_sink`]). With no rows picked the root runs alone and sends an empty answer. The pick
-/// read `objects` as the job's sources from `start` on, which its row ids name.
+/// read the same `table`.
 pub(crate) fn plan_late_read(
     (logical, items): &PlannedQuery,
-    objects: &[(&str, &Plan)],
-    start: usize,
+    table: &Table<'_>,
     picked: &[u8],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     sink: Sink,
 ) -> WcolResult<(ExecutionPlan, Vec<ResultColumn>)> {
-    let (query, table) = late_query(logical, objects, start, batch_rows, config)?
+    let query = late_query(logical, table, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
     let columns = row_result_columns(items)?;
     let ids = i64_column_values(picked, query.row_id)?;
@@ -307,24 +298,23 @@ pub(crate) fn plan_late_read(
         steps: (project.map(CoordinatorStep::Project).into_iter()).collect(),
         sink: row_sink(sink, &table.catalog, &[], &columns)?,
     };
-    let (sources, beside) = ((objects, start), Vec::new());
-    let exec = read_back_graph(&query, sources, ids, beside, then, batch_rows, config)?;
+    let exec = read_back_graph(&query, table, ids, Vec::new(), then, batch_rows, config)?;
     Ok((exec, columns))
 }
 
-/// A graph that reads `query`'s columns back for the rows `ids` names, of `objects`, the
-/// job's sources from `start` on: scans, and a root that puts their rows together in `ids`'
-/// order with `beside`, row frames of one more column group of those rows, then runs `then`.
+/// A graph that reads `query`'s columns back for the rows `ids` names of `table`: scans, and a
+/// root that puts their rows together in `ids`' order with `beside`, row frames of one more
+/// column group of those rows, then runs `then`.
 pub(crate) fn read_back_graph(
     query: &LateQuery,
-    (objects, start): (&[(&str, &Plan)], usize),
+    table: &Table<'_>,
     ids: Vec<i64>,
     beside: Vec<u8>,
     then: TailProgram,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<ExecutionPlan> {
-    let nodes = read_back_scans(query, objects, start, &ids, batch_rows, config)?;
+    let nodes = read_back_scans(query, table, &ids, batch_rows, config)?;
     let rows = RowsInput::ReadBack {
         row_id: query.row_id,
         ids,
@@ -338,8 +328,7 @@ pub(crate) fn read_back_graph(
 /// group and row group holding one, in slots of their own. None when `ids` is empty.
 fn read_back_scans(
     query: &LateQuery,
-    objects: &[(&str, &Plan)],
-    start: usize,
+    table: &Table<'_>,
     ids: &[i64],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
@@ -358,6 +347,7 @@ fn read_back_scans(
     };
     let read_back_rows = batch_rows.min(READ_BACK_BATCH_ROWS);
     let winners = winning_groups(ids)?;
+    let (objects, start) = (table.files.objects(), table.first_source);
     let narrowed: Vec<Plan> = objects
         .iter()
         .zip(start..)

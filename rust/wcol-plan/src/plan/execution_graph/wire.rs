@@ -75,7 +75,6 @@ pub(crate) fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec
                 edges,
                 root_task_id,
                 output,
-                finalizer,
             } = graph;
             let mut out = vec![WIRE_TAG_EXECUTION_GRAPH];
             push_len(&mut out, tasks.len());
@@ -113,7 +112,7 @@ pub(crate) fn encode_execution_plan_wire(plan: &ExecutionPlan) -> WcolResult<Vec
                 RootOutputKind::Parquet => 1,
                 RootOutputKind::Json => 2,
             });
-            encode_output_trailer(&mut out, output.as_ref(), finalizer)?;
+            encode_output_trailer(&mut out, output.as_ref(), &graph.joined_shards())?;
             Ok(out)
         }
     }
@@ -138,10 +137,11 @@ fn push_wire_str(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
+/// `output`, then the shards `joined` into its one file, if any are.
 pub(super) fn encode_output_trailer(
     out: &mut Vec<u8>,
     output: Option<&OutputPlan>,
-    finalizer: &OutputFinalizer,
+    joined: &[u32],
 ) -> WcolResult<()> {
     if let Some(plan) = output {
         out.push(1);
@@ -156,14 +156,11 @@ pub(super) fn encode_output_trailer(
     } else {
         out.push(0);
     }
-    match finalizer {
-        OutputFinalizer::None => out.push(0),
-        OutputFinalizer::ConcatParquet { partition_order } => {
-            out.push(1);
-            push_len(out, partition_order.len());
-            for id in partition_order {
-                out.extend_from_slice(&id.to_le_bytes());
-            }
+    out.push(u8::from(!joined.is_empty()));
+    if !joined.is_empty() {
+        push_len(out, joined.len());
+        for id in joined {
+            out.extend_from_slice(&id.to_le_bytes());
         }
     }
     Ok(())

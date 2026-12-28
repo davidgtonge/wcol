@@ -489,7 +489,6 @@ fn an_aggregate_of_numbers_names_itself_and_the_text_it_is_given() {
 #[test]
 fn shard_writers_are_the_parquet_sinks() {
     use wcol_plan::plan::execution_graph::parquet_export_shard_task_ids;
-    use wcol_plan::plan::output_plan::OutputFinalizer;
     let file = fixture();
     let group = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
     for (sql, hints, nodes, writers) in [
@@ -504,13 +503,8 @@ fn shard_writers_are_the_parquet_sinks() {
             panic!("{sql}: a graph");
         };
         let shards = parquet_export_shard_task_ids(graph);
-        match &graph.finalizer {
-            OutputFinalizer::ConcatParquet { partition_order } if writers > 1 => {
-                assert_eq!(partition_order, &shards, "{sql}{hints}: concat order")
-            }
-            OutputFinalizer::None if writers <= 1 => {}
-            other => panic!("{sql}{hints} on {nodes}: {other:?}"),
-        }
+        let joined = if writers > 1 { &shards[..] } else { &[] };
+        assert_eq!(graph.joined_shards(), joined, "{sql}{hints} on {nodes}");
         assert_eq!(shards.len(), writers, "{sql}{hints} on {nodes}: {shards:?}");
         for id in &shards {
             assert!(

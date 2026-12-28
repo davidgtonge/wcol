@@ -514,10 +514,7 @@ fn order_columns(
 fn sort_key(target: SortTarget, item: &OrderItem<'_>) -> SortKey {
     SortKey {
         target,
-        order: KeyOrder {
-            descending: item.desc,
-            nulls_first: item.nulls_first,
-        },
+        order: item.order,
     }
 }
 

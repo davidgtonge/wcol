@@ -68,7 +68,7 @@ fn over_parses_partition_order_and_frame() {
         }
     ));
     assert_eq!(window.partition.len(), 2);
-    assert!(window.order[0].desc);
+    assert!(window.order[0].order.descending);
     let frame = window.frame.unwrap();
     assert_eq!(frame.unit, FrameUnit::Rows);
     assert_eq!(

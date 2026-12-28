@@ -259,8 +259,7 @@ impl<'q, 'a> Groups<'q, 'a> {
             (columns.into_iter().zip(order))
                 .map(|(item, order)| OrderItem {
                     expr: expr(item),
-                    desc: order.desc,
-                    nulls_first: order.nulls_first,
+                    order: order.order,
                 })
                 .collect()
         })

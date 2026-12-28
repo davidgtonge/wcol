@@ -10,6 +10,7 @@ use super::scalar::{correlated, named};
 use super::unnest::{column_of, derived, nests, resolve, source_name, Ctes};
 use super::walk::{visit_all, visit_mut};
 use super::{AggFn, BinOp, Expr, Ident, Names, OrderItem, SelectItem, Stem, Window, Written};
+use wcol_exec::program::types::KeyOrder;
 use wcol_predicate::CmpOp;
 
 /// Each correlated subquery of `query` that counts the rows of a WITH query before one of the
@@ -111,7 +112,7 @@ fn place<'a>(
     function: Expr<'a>,
     outer: Ident<'a>,
     partition: &[Ident<'a>],
-    order: &[(Ident<'a>, bool)],
+    order: &[(Ident<'a>, KeyOrder)],
     ranked: &mut Vec<SelectItem<'a>>,
     names: &'a Names,
 ) -> Expr<'a> {
@@ -123,10 +124,9 @@ fn place<'a>(
     };
     let mut by = |upto: usize| {
         let name = names.made_up(Stem::Row, ranked.len());
-        let part = |&(own, desc): &(Ident<'a>, bool)| OrderItem {
+        let part = |&(own, order): &(Ident<'a>, KeyOrder)| OrderItem {
             expr: Expr::Ident(own),
-            desc,
-            nulls_first: false,
+            order,
         };
         let window = Window::new(
             function.clone(),
@@ -159,15 +159,15 @@ fn order_before<'a>(
     outer: Ident<'a>,
     inner: Ident<'a>,
     before: &Expr<'a>,
-) -> Option<Vec<(Ident<'a>, bool)>> {
+) -> Option<Vec<(Ident<'a>, KeyOrder)>> {
     let compared = |expr: &Expr<'a>| {
         let (op, own, other) = sided(counted, outer, expr)?;
         let column = column_of(own, inner)?;
         (column_of(other, outer) == Some(column)).then_some((op, column))
     };
     match compared(before) {
-        Some((CmpOp::Gt, column)) => return Some(vec![(column, true)]),
-        Some((CmpOp::Lt, column)) => return Some(vec![(column, false)]),
+        Some((CmpOp::Gt, column)) => return Some(vec![(column, KeyOrder::DESCENDING)]),
+        Some((CmpOp::Lt, column)) => return Some(vec![(column, KeyOrder::ASCENDING)]),
         _ => {}
     }
     let Expr::Or(left, right) = before else {

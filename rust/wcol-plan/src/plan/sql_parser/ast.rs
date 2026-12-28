@@ -4,6 +4,7 @@ use super::lexer::number;
 use super::Function;
 use super::NumberKind;
 use std::borrow::Cow;
+use wcol_exec::program::types::KeyOrder;
 
 /// A SELECT over `From`: what the query the planner plans reads ([`Reads`]), or a [`Scope`] in
 /// a query as written, which [`super::inline`] makes a query of one table or of an INNER JOIN.
@@ -235,9 +236,8 @@ impl<'a> SelectItem<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderItem<'a> {
     pub expr: Expr<'a>,
-    pub desc: bool,
-    /// `NULLS FIRST`: NULLs sort last without it, `DESC` too.
-    pub nulls_first: bool,
+    /// NULLs sort last without `NULLS FIRST`, `DESC` too.
+    pub order: KeyOrder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,7 +385,8 @@ pub enum Expr<'a> {
     Agg {
         func: AggFn,
         distinct: bool,
-        arg: Box<Expr<'a>>, // Star or Ident (strict)
+        /// `*`, or any expression.
+        arg: Box<Expr<'a>>,
     },
 
     // Minimal arithmetic (optional, but cheap)
@@ -403,7 +404,8 @@ pub enum Expr<'a> {
     },
     Like {
         left: Box<Expr<'a>>,
-        pattern: Box<Expr<'a>>, // must be Str
+        /// A text, or what gives one once its subqueries and calls are.
+        pattern: Box<Expr<'a>>,
         negated: bool,
     },
     And(Box<Expr<'a>>, Box<Expr<'a>>),

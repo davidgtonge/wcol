@@ -16,6 +16,7 @@ use super::{
     AggFn, BinOp, Expr, Fraction, Function, Ident, Names, Number, NumberKind, OrderItem, PlanError,
     Quantile, QuantileOf, Query, SelectItem, Stem, TruthsOf, Window, Written,
 };
+use wcol_exec::program::types::KeyOrder;
 use wcol_predicate::CmpOp;
 
 const UNGROUPED: PlanError =
@@ -318,8 +319,7 @@ impl<'a> Value<'a> {
     fn running(self, keys: &[Expr<'a>]) -> [SelectItem<'a>; 2] {
         let by_value = OrderItem {
             expr: Expr::Ident(self.value),
-            desc: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         };
         [(vec![by_value], self.upto), (Vec::new(), self.all)].map(|(order, name)| SelectItem {
             expr: Expr::Window(Box::new(Window::new(

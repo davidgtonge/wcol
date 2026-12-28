@@ -1,10 +1,10 @@
 //! Spill runs on disk (`docs/native-host.md` section 5): each task's runs in one temporary
-//! file ([`temp_file`]), served through the task's own spill ops (`SPILL_OP_RUN_*`), so a
-//! reducer, or a window's rows, see what they see on R2.
+//! file ([`temp_file`]), served through the task's own ops ([`HostOp`]), so a reducer, or a
+//! window's rows, see what they see on R2.
 //!
-//! - **A run is one extent of its task's file.** A task writes one run at a time (it seals a
-//!   run before it starts the next), so a run's parts arrive in order at the file's
-//!   end, and a read of a run is a read of its extent.
+//! - **A run is one extent of its task's file,** which is that task's alone, so a run's number
+//!   finds it. A task writes one run at a time (it seals a run before it starts the next), so a
+//!   run's parts arrive in order at the file's end, and a read of a run is a read of its extent.
 //! - **The worker plans, the I/O pool writes and reads.** [`Spill`] places each put and read in
 //!   the file on the worker that takes the op, and the I/O pool runs it ([`SpillIo`]), so no
 //!   worker waits on a file. The first put makes the file, on the I/O thread that runs it.
@@ -14,53 +14,22 @@
 //!   completion ([`RunBlock`]), as a scan's read buffer does, so nothing the op uses is another's.
 //!   Buffered `pwrite` and `pread`, no `fsync`: a run lives only as long as its task.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::sync::{Arc, OnceLock};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::stream_pool::StreamPoolSession;
-use wcol_exec::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, Grant, GrowPlan, RunBlock, RunPutPlan,
-    RunReadPlan, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
-};
+use wcol_exec::transport::spill::{Grant, HostOp, Run, RunBlock};
 
 use crate::file_at::{read_exact_at, storage_failed, temp_file, write_all_at};
-
-/// What the host does with a spill op a task offers.
-#[derive(Clone, Debug)]
-pub(super) enum SpillStep {
-    /// The pool answers a growth.
-    Grow(GrowPlan),
-    /// A commit is done at once.
-    Commit,
-    /// The I/O pool runs a put or read, into a place reserved first.
-    Run(RunOp),
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum RunOp {
-    Put(RunPutPlan),
-    Read(RunReadPlan),
-}
-
-/// What the host does with spill op `op`, which `payload` describes.
-pub(super) fn spill_step(op: u8, payload: &[u8]) -> WcolResult<SpillStep> {
-    Ok(match op {
-        SPILL_OP_GROW => SpillStep::Grow(decode_grow(payload)?),
-        SPILL_OP_RUN_COMMIT => SpillStep::Commit,
-        SPILL_OP_RUN_PUT => SpillStep::Run(RunOp::Put(decode_run_put_open(payload)?)),
-        SPILL_OP_RUN_READ => SpillStep::Run(RunOp::Read(decode_run_read_open(payload)?)),
-        _ => return Err(format!("unknown spill op {op}").into()),
-    })
-}
 
 /// A task's spill runs: where each lies in its file, which its first put makes.
 #[derive(Default)]
 pub(super) struct Spill {
     file: Arc<RunFile>,
-    /// Each run's extent: where it starts in the file, and how long it is.
-    runs: HashMap<String, (u64, u64)>,
+    /// Each run's extent, by its number: where it starts in the file, and how long it is. None
+    /// for a run the reducer kept in memory whole, which the host never hears of.
+    runs: Vec<Option<(u64, u64)>>,
     /// Bytes placed in the file: where the next part goes.
     pub bytes: u64,
     pub op: SpillOp,
@@ -124,32 +93,32 @@ impl Spill {
         Ok(())
     }
 
-    /// The I/O of `run`, the op `session` offers, with the block it is of: a put writes its part
-    /// from where it lies there ([`Sizes::run_parts`](super::wiring::Sizes)), and a read lands
-    /// there.
-    pub fn take(&mut self, session: &mut StreamPoolSession, run: &RunOp) -> WcolResult<SpillIo> {
+    /// The I/O of `op`, the put or read `session` offers, with the block it is of: a put writes
+    /// its part from where it lies there ([`Sizes::run_parts`](super::wiring::Sizes)), and a read
+    /// lands there.
+    pub fn take(&mut self, session: &mut StreamPoolSession, op: HostOp) -> WcolResult<SpillIo> {
         let block = session.spill_run_lend()?;
-        match run {
-            RunOp::Put(put) if put.byte_length == block.len() as u64 => {
-                self.put(&put.object_key, block)
+        match op {
+            HostOp::Put(put) if put.byte_length == block.len() as u64 => self.put(put.run, block),
+            HostOp::Read(read) if u64::from(read.length) == block.len() as u64 => {
+                self.read(read.run, read.offset, block)
             }
-            RunOp::Read(read) if u64::from(read.length) == block.len() as u64 => {
-                self.read(&read.object_key, read.offset, block)
-            }
-            _ => Err(bug(format!("{run:?} is of {} bytes", block.len()))),
+            _ => Err(bug(format!("{op:?} is of {} bytes", block.len()))),
         }
     }
 
-    /// Place the part `from` at the end of run `key`, which must be the run written last: the put
-    /// that writes it there.
-    fn put(&mut self, key: &str, from: RunBlock) -> WcolResult<SpillIo> {
+    /// Place the part `from` at the end of `run`, which must be the run written last, or a
+    /// later one: the put that writes it there.
+    fn put(&mut self, Run(run): Run, from: RunBlock) -> WcolResult<SpillIo> {
         let (at, grown) = (self.bytes, from.len() as u64);
-        match self.runs.get_mut(key) {
-            Some((start, len)) if *start + *len == at => *len += grown,
-            Some(_) => return Err(bug(format!("run {key} is written to after another run"))),
-            None => {
-                self.runs.insert(key.to_string(), (at, grown));
-            }
+        let place = usize::try_from(run).map_err(|_| bug(format!("run {run} has no place")))?;
+        if self.runs.len() <= place {
+            self.runs.resize(place, None);
+            self.runs.push(Some((at, 0)));
+        }
+        match self.runs[place..].as_mut() {
+            [Some((_, len))] => *len += grown,
+            _ => return Err(bug(format!("run {run} is written to after another run"))),
         }
         self.bytes += grown;
         Ok(SpillIo::Put {
@@ -159,17 +128,17 @@ impl Spill {
         })
     }
 
-    /// The read that fills `into` from run `key` at `offset`.
-    fn read(&self, key: &str, offset: u64, into: RunBlock) -> WcolResult<SpillIo> {
+    /// The read that fills `into` from `run` at `offset`.
+    fn read(&self, Run(run): Run, offset: u64, into: RunBlock) -> WcolResult<SpillIo> {
         let len = into.len() as u64;
-        let out_of_range = || {
-            bug(format!(
-                "read of run {key} at {offset}+{len} is out of range"
-            ))
+        let extent = usize::try_from(run).ok().and_then(|run| self.runs.get(run));
+        let Some((start, written)) = extent.copied().flatten() else {
+            return Err(bug(format!("read of run {run}, which was never written")));
         };
-        let (start, run) = self.runs.get(key).copied().ok_or_else(out_of_range)?;
-        if offset.checked_add(len).is_none_or(|end| end > run) {
-            return Err(out_of_range());
+        if offset.checked_add(len).is_none_or(|end| end > written) {
+            return Err(bug(format!(
+                "read of run {run} at {offset}+{len} is out of range"
+            )));
         }
         Ok(SpillIo::Read {
             file: Arc::clone(&self.file),

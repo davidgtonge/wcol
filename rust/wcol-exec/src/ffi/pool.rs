@@ -22,12 +22,29 @@ use wcol_data::error::WcolError;
 
 use crate::stream_pool::{PoolPorts, StreamPoolSession};
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{HostAnswer, RunParts, RUN_PART_BYTES, SPILL_OP_GROW};
+use crate::transport::spill::{HostAnswer, HostOp, RunParts, RUN_PART_BYTES};
 
+mod op;
 #[cfg(feature = "kmeans")]
 pub mod resident;
 
-pub struct StreamPoolHandle(pub StreamPoolSession);
+pub struct StreamPoolHandle {
+    pub(crate) session: StreamPoolSession,
+    /// The waiting op's plan, as the host was last told it.
+    plan: Vec<u8>,
+}
+
+impl StreamPoolHandle {
+    /// The waiting op's plan in bytes, empty without one. A host asks for their place and their
+    /// length in two calls, in either order: the second writes the same bytes to the same place.
+    fn plan(&mut self) -> &[u8] {
+        self.plan.clear();
+        if let Some(op) = self.session.host_op() {
+            op::encode(op, self.session.spill_session(), &mut self.plan);
+        }
+        &self.plan
+    }
+}
 
 /// Open the task `program` runs, its slots the sizes the planner counted ([`Slots::for_ports`]).
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -56,7 +73,12 @@ pub unsafe extern "C" fn wcs_sp_open_graph(
         // Workers' runs are R2 objects.
         RunParts::Equal(RUN_PART_BYTES),
     );
-    recorded(opened).map(|session| Box::new(StreamPoolHandle(session)))
+    recorded(opened).map(|session| {
+        Box::new(StreamPoolHandle {
+            session,
+            plan: Vec::new(),
+        })
+    })
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -79,7 +101,7 @@ pub extern "C" fn wcs_sp_step(p: Option<&mut StreamPoolHandle>, budget: u32) -> 
     let Some(p) = p else {
         return 0;
     };
-    p.0.step(budget)
+    p.session.step(budget)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -87,7 +109,7 @@ pub extern "C" fn wcs_sp_in_ptr(p: Option<&mut StreamPoolHandle>, port: u32) -> 
     let Some(p) = p else {
         return ptr::null_mut();
     };
-    p.0.input_ptr(port)
+    p.session.input_ptr(port)
 }
 
 /// The bytes the host may write at `wcs_sp_in_ptr`: the port's slot size, or 0 while it is
@@ -97,7 +119,7 @@ pub extern "C" fn wcs_sp_in_free(p: Option<&mut StreamPoolHandle>, port: u32) ->
     let Some(p) = p else {
         return 0;
     };
-    p.0.input_free(port)
+    p.session.input_free(port)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -109,7 +131,7 @@ pub extern "C" fn wcs_sp_in_commit(
     let Some(p) = p else {
         return misused("wcs_sp_in_commit", -1);
     };
-    recorded(p.0.input_commit(port, length)).map_or(-2, |()| 0)
+    recorded(p.session.input_commit(port, length)).map_or(-2, |()| 0)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -117,7 +139,7 @@ pub extern "C" fn wcs_sp_in_end(p: Option<&mut StreamPoolHandle>, port: u32) -> 
     let Some(p) = p else {
         return misused("wcs_sp_in_end", -1);
     };
-    recorded(p.0.input_end(port)).map_or(-2, |()| 0)
+    recorded(p.session.input_end(port)).map_or(-2, |()| 0)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -125,7 +147,7 @@ pub extern "C" fn wcs_sp_in_absent(p: Option<&mut StreamPoolHandle>, port: u32) 
     let Some(p) = p else {
         return misused("wcs_sp_in_absent", -1);
     };
-    recorded(p.0.input_absent(port)).map_or(-2, |()| 0)
+    recorded(p.session.input_absent(port)).map_or(-2, |()| 0)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -133,7 +155,7 @@ pub extern "C" fn wcs_sp_out_len(p: Option<&mut StreamPoolHandle>, port: u32) ->
     let Some(p) = p else {
         return 0;
     };
-    p.0.output_len(port)
+    p.session.output_len(port)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -141,7 +163,7 @@ pub extern "C" fn wcs_sp_out_ptr(p: Option<&mut StreamPoolHandle>, port: u32) ->
     let Some(p) = p else {
         return ptr::null();
     };
-    p.0.output_ptr(port)
+    p.session.output_ptr(port)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -149,7 +171,7 @@ pub extern "C" fn wcs_sp_out_release(p: Option<&mut StreamPoolHandle>, port: u32
     let Some(p) = p else {
         return misused("wcs_sp_out_release", -1);
     };
-    recorded(p.0.output_release(port)).map_or(-2, |()| 0)
+    recorded(p.session.output_release(port)).map_or(-2, |()| 0)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -157,7 +179,7 @@ pub extern "C" fn wcs_sp_out_done(p: Option<&mut StreamPoolHandle>, port: u32) -
     let Some(p) = p else {
         return 0;
     };
-    p.0.output_done(port)
+    p.session.output_done(port)
 }
 
 /// The next output port with news, or -1 for none: the only ports whose waits the host checks
@@ -167,7 +189,7 @@ pub extern "C" fn wcs_sp_out_changed(p: Option<&mut StreamPoolHandle>) -> i32 {
     let Some(p) = p else {
         return -1;
     };
-    p.0.changed_output().map_or(-1, |port| port as i32)
+    p.session.changed_output().map_or(-1, |port| port as i32)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -175,7 +197,7 @@ pub extern "C" fn wcs_sp_read_at_ticket(p: Option<&mut StreamPoolHandle>) -> u32
     let Some(p) = p else {
         return 0;
     };
-    p.0.read_at().map_or(0, |read| read.ticket)
+    p.session.read_at().map_or(0, |read| read.ticket)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -183,7 +205,7 @@ pub extern "C" fn wcs_sp_read_at_source(p: Option<&mut StreamPoolHandle>) -> u16
     let Some(p) = p else {
         return 0;
     };
-    p.0.read_at().map_or(0, |read| read.source)
+    p.session.read_at().map_or(0, |read| read.source)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -191,7 +213,7 @@ pub extern "C" fn wcs_sp_read_at_offset(p: Option<&mut StreamPoolHandle>) -> u64
     let Some(p) = p else {
         return 0;
     };
-    p.0.read_at().map_or(0, |read| read.offset)
+    p.session.read_at().map_or(0, |read| read.offset)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -199,14 +221,14 @@ pub extern "C" fn wcs_sp_read_at_len(p: Option<&mut StreamPoolHandle>) -> u32 {
     let Some(p) = p else {
         return 0;
     };
-    p.0.read_at().map_or(0, |read| read.len)
+    p.session.read_at().map_or(0, |read| read.len)
 }
 
 /// Claim the exposed ReadAt so the next step can expose another.
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn wcs_sp_take_read_at(p: Option<&mut StreamPoolHandle>) {
     if let Some(p) = p {
-        p.0.take_read_at();
+        p.session.take_read_at();
     }
 }
 
@@ -230,7 +252,7 @@ pub unsafe extern "C" fn wcs_sp_complete_read_at(
     let Some(p) = p else {
         return misused("wcs_sp_complete_read_at", 0);
     };
-    recorded(p.0.complete_read_at(ticket, bytes)).map_or(0, |()| 1)
+    recorded(p.session.complete_read_at(ticket, bytes)).map_or(0, |()| 1)
 }
 
 /// Where the host writes ReadAt `ticket`'s `len` bytes: the scan's own read buffer, so nothing
@@ -247,7 +269,7 @@ pub extern "C" fn wcs_sp_read_room(
     let Some(p) = p else {
         return misused("wcs_sp_read_room", ptr::null_mut());
     };
-    recorded(p.0.read_room(ticket, len as usize))
+    recorded(p.session.read_room(ticket, len as usize))
         .flatten()
         .map_or(ptr::null_mut(), <[u8]>::as_mut_ptr)
 }
@@ -262,7 +284,7 @@ pub extern "C" fn wcs_sp_read_landed(
     let Some(p) = p else {
         return misused("wcs_sp_read_landed", 0);
     };
-    recorded(p.0.read_landed(ticket, len as usize)).map_or(0, |()| 1)
+    recorded(p.session.read_landed(ticket, len as usize)).map_or(0, |()| 1)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -270,7 +292,7 @@ pub extern "C" fn wcs_sp_error_ptr(p: Option<&mut StreamPoolHandle>) -> *const u
     let Some(p) = p else {
         return ptr::null();
     };
-    match p.0.error() {
+    match p.session.error() {
         Some(err) => err.as_str().as_ptr(),
         None => ptr::null(),
     }
@@ -281,7 +303,7 @@ pub extern "C" fn wcs_sp_error_len(p: Option<&mut StreamPoolHandle>) -> u32 {
     let Some(p) = p else {
         return 0;
     };
-    p.0.error().map_or(0, |err| err.as_str().len() as u32)
+    p.session.error().map_or(0, |err| err.as_str().len() as u32)
 }
 
 /// The session's error's [`ErrorClass::code`](wcol_data::error::ErrorClass::code); 0 when it
@@ -291,7 +313,7 @@ pub extern "C" fn wcs_sp_error_class(p: Option<&mut StreamPoolHandle>) -> u32 {
     let Some(p) = p else {
         return 0;
     };
-    p.0.error().map_or(0, |err| err.class().code())
+    p.session.error().map_or(0, |err| err.class().code())
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -299,7 +321,7 @@ pub extern "C" fn wcs_sp_spill_op(p: Option<&mut StreamPoolHandle>) -> u8 {
     let Some(p) = p else {
         return 0;
     };
-    p.0.spill_op()
+    op::code(p.session.host_op())
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -307,7 +329,7 @@ pub extern "C" fn wcs_sp_spill_append_len(p: Option<&mut StreamPoolHandle>) -> u
     let Some(p) = p else {
         return 0;
     };
-    p.0.spill_append_bytes().len() as u32
+    p.plan().len() as u32
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -315,7 +337,7 @@ pub extern "C" fn wcs_sp_spill_append_ptr(p: Option<&mut StreamPoolHandle>) -> *
     let Some(p) = p else {
         return ptr::null();
     };
-    let slice = p.0.spill_append_bytes();
+    let slice = p.plan();
     if slice.is_empty() {
         ptr::null()
     } else {
@@ -328,7 +350,7 @@ pub extern "C" fn wcs_sp_spill_run_upload_len(p: Option<&mut StreamPoolHandle>) 
     let Some(p) = p else {
         return 0;
     };
-    p.0.spill_run_upload_body().len() as u32
+    p.session.spill_run_upload_body().len() as u32
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -336,7 +358,7 @@ pub extern "C" fn wcs_sp_spill_run_upload_ptr(p: Option<&mut StreamPoolHandle>) 
     let Some(p) = p else {
         return ptr::null();
     };
-    let slice = p.0.spill_run_upload_body();
+    let slice = p.session.spill_run_upload_body();
     if slice.is_empty() {
         ptr::null()
     } else {
@@ -350,7 +372,7 @@ pub extern "C" fn wcs_sp_spill_read_slot(p: Option<&mut StreamPoolHandle>, len: 
     let Some(p) = p else {
         return misused("wcs_sp_spill_read_slot", ptr::null_mut());
     };
-    recorded(p.0.spill_run_read_slot(len as usize)).unwrap_or(ptr::null_mut())
+    recorded(p.session.spill_run_read_slot(len as usize)).unwrap_or(ptr::null_mut())
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -358,11 +380,11 @@ pub extern "C" fn wcs_sp_spill_complete(p: Option<&mut StreamPoolHandle>, ok: u3
     let Some(p) = p else {
         return misused("wcs_sp_spill_complete", -1);
     };
-    let answer = match p.0.spill_op() {
-        SPILL_OP_GROW => HostAnswer::growth(ok != 0),
+    let answer = match p.session.host_op() {
+        Some(HostOp::Grow(_)) => HostAnswer::growth(ok != 0),
         _ => HostAnswer::run(ok != 0),
     };
-    recorded(p.0.complete_spill(answer)).map_or(-2, |()| 0)
+    recorded(p.session.complete_spill(answer)).map_or(-2, |()| 0)
 }
 
 /// Length of [`STREAM_POOL_FFI`]; crates that keep the symbols alive size their copy by it.

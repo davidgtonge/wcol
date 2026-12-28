@@ -8,7 +8,7 @@ use super::StreamPoolSession;
 use crate::tasks::finalise::Input;
 use crate::tasks::reduce::ReduceTask;
 use crate::tasks::row_spill::RowSpill;
-use crate::transport::spill::{HostAnswer, SPILL_OP_GROW};
+use crate::transport::spill::{decode_grow, HostAnswer, HostOp};
 #[cfg(feature = "native")]
 use crate::transport::spill::{RunBlock, RunOutcome};
 
@@ -17,8 +17,8 @@ use crate::transport::spill::{RunBlock, RunOutcome};
 enum Wait<'a> {
     /// A growth, encoded: a scan's, a join's, a row finaliser's, or a merge's that sorts.
     Grow(&'a [u8]),
-    /// A reducer, whose spill holds its operation, its own growth among them, or none (op 0):
-    /// a reducer's, or a merging finaliser's.
+    /// A reducer, whose spill holds its operation, its own growth among them, or none: a
+    /// reducer's, or a merging finaliser's.
     Reducer(&'a ReduceTask),
     /// A run operation of the spill of a task that keeps rows: a row finaliser's or a join's.
     Rows(&'a RowSpill),
@@ -54,6 +54,18 @@ impl Driver {
         }
     }
 
+    /// The reducer whose groups it spills, if they are what it spills.
+    fn reducer(&self) -> Option<&ReduceTask> {
+        match self {
+            Driver::Reduce(task) => Some(task),
+            Driver::Finalise(f) => match &f.input {
+                Input::Merge(m) => Some(&m.reduce),
+                Input::Rows(_) | Input::Stream(_) => None,
+            },
+            Driver::Join(_) | Driver::Scan(_) | Driver::PageCopy(_) => None,
+        }
+    }
+
     /// The task whose spill may wait on a run operation, if it is of a kind that spills.
     fn spills(&mut self) -> Option<Spills<'_>> {
         match self {
@@ -70,22 +82,20 @@ impl Driver {
 }
 
 impl StreamPoolSession {
-    pub fn spill_op(&self) -> u8 {
-        match self.driver.wait() {
-            None => 0,
-            Some(Wait::Grow(_)) => SPILL_OP_GROW,
-            Some(Wait::Reducer(task)) => task.spill.op_code(),
-            Some(Wait::Rows(rows)) => rows.host().op_code(),
+    /// What the task waits on its host for.
+    pub fn host_op(&self) -> Option<HostOp> {
+        match self.driver.wait()? {
+            Wait::Grow(plan) => decode_grow(plan).ok().map(HostOp::Grow),
+            Wait::Reducer(task) => task.spill.op(),
+            Wait::Rows(rows) => rows.host().op(),
         }
     }
 
-    pub fn spill_append_bytes(&self) -> &[u8] {
-        match self.driver.wait() {
-            None => &[],
-            Some(Wait::Grow(plan)) => plan,
-            Some(Wait::Reducer(task)) => task.spill.plan(),
-            Some(Wait::Rows(rows)) => rows.host().plan(),
-        }
+    /// The task's number among those of its job that spill, for a host that keeps their runs
+    /// together: 0 for the one that spills rows, and past it the reducers, by partition.
+    pub fn spill_session(&self) -> u64 {
+        let partition = self.driver.reducer().map(|task| task.partition);
+        partition.map_or(0, |partition| u64::from(partition) + 1)
     }
 
     /// The part the pending run put uploads: the task's part buffer, or, when the host takes parts
@@ -142,7 +152,7 @@ impl StreamPoolSession {
         }
     }
 
-    /// The host's answer to the waiting op ([`Self::spill_op`]): a reducer's spill op or growth,
+    /// The host's answer to the waiting op ([`Self::host_op`]): a reducer's spill op or growth,
     /// or those of a task that keeps rows.
     pub fn complete_spill(&mut self, answer: HostAnswer) -> WcolResult<()> {
         match (&mut self.driver, answer) {

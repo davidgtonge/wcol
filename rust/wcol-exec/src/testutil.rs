@@ -23,10 +23,7 @@ use crate::stream_pool::{
 use crate::tasks::output::combine::testing::scan_stream;
 use crate::tasks::reduce::frames::decode;
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, HostAnswer, RunParts,
-    RUN_PART_BYTES, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
-};
+use crate::transport::spill::{GrowPlan, HostAnswer, HostOp, Run, RunParts, RUN_PART_BYTES};
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 use wcol_data::{OwnedColumn, OwnedWcolBatch};
 
@@ -267,8 +264,7 @@ pub(crate) fn drive_pool_watched(
         if status & STEP_SPILL_EXEC != 0 {
             // A growth goes to `grant`, which Workers' stream pool would grant; `serve` serves
             // the rest.
-            if s.spill_op() == SPILL_OP_GROW {
-                let plan = decode_grow(s.spill_append_bytes()).unwrap();
+            if let Some(HostOp::Grow(plan)) = s.host_op() {
                 s.complete_spill(HostAnswer::growth(grant(plan)))?;
             } else {
                 serve(&mut s);
@@ -293,12 +289,15 @@ pub(crate) fn drive_pool_watched(
     }
 }
 
-/// The R2 host in memory: runs by key, and every put's plan.
+/// A run among those of a job: its task's number there, and its own.
+pub(crate) type JobRun = (u64, Run);
+
+/// The R2 host in memory: a job's runs, and every put's plan.
 #[derive(Default)]
 pub(crate) struct SpillHost {
-    pub(crate) runs: HashMap<String, Vec<u8>>,
-    /// Each put's (key, part, last, bytes).
-    pub(crate) puts: Vec<(String, u32, bool, usize)>,
+    pub(crate) runs: HashMap<JobRun, Vec<u8>>,
+    /// Each put's (run, part, last, bytes).
+    pub(crate) puts: Vec<(JobRun, u32, bool, usize)>,
     pub(crate) reads: usize,
     /// Runs committed: what the host reports as the task's spill runs.
     pub(crate) commits: usize,
@@ -313,28 +312,26 @@ pub(crate) struct SpillHost {
 impl SpillHost {
     /// Serve the session's spill operation as `spill-r2-pool-driver.ts` does.
     pub(crate) fn serve(&mut self, s: &mut StreamPoolSession) {
-        match s.spill_op() {
-            SPILL_OP_RUN_PUT => {
-                let plan = decode_run_put_open(s.spill_append_bytes()).unwrap();
+        let session = s.spill_session();
+        match s.host_op() {
+            Some(HostOp::Put(plan)) => {
+                let key = (session, plan.run);
                 let body = s.spill_run_upload_body();
                 assert_eq!(body.len() as u64, plan.byte_length, "part length");
                 if self.fail_put == Some(self.puts.len()) {
-                    self.puts
-                        .push((plan.object_key, plan.part, plan.last, body.len()));
+                    self.puts.push((key, plan.part, plan.last, body.len()));
                     return s.complete_spill(HostAnswer::run(false)).unwrap();
                 }
-                let run = self.runs.entry(plan.object_key.clone()).or_default();
+                let run = self.runs.entry(key).or_default();
                 if plan.part == 1 {
                     run.clear();
                 }
                 run.extend_from_slice(body);
-                self.puts
-                    .push((plan.object_key, plan.part, plan.last, body.len()));
+                self.puts.push((key, plan.part, plan.last, body.len()));
             }
-            SPILL_OP_RUN_COMMIT => self.commits += 1,
-            SPILL_OP_RUN_READ => {
-                let plan = decode_run_read_open(s.spill_append_bytes()).unwrap();
-                let run = &self.runs[&plan.object_key];
+            Some(HostOp::Commit) => self.commits += 1,
+            Some(HostOp::Read(plan)) => {
+                let run = &self.runs[&(session, plan.run)];
                 let end = plan.offset + u64::from(plan.length);
                 assert!(
                     end <= plan.until && plan.until <= run.len() as u64,
@@ -350,7 +347,7 @@ impl SpillHost {
                 }
                 self.reads += 1;
             }
-            op => panic!("unsupported spill op {op}"),
+            op => panic!("no spill op: {op:?}"),
         }
         s.complete_spill(HostAnswer::run(true)).unwrap();
     }

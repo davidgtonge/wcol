@@ -83,8 +83,8 @@ impl RowsInput {
     pub const PLAIN: Self = Self::Sent { sums: Vec::new() };
 }
 
-/// The partials a table merges, sized to `spill_target` as a reducer's is, spilling to the runs
-/// of `partition`'s session (`reducer_spill_session`) when it fills. Its groups are whole, so it
+/// The partials a table merges, sized to `spill_target` as a reducer's is, spilling when it fills
+/// as `partition`'s reducer would. Its groups are whole, so it
 /// applies `having` where the reducers before it could not ([`wcol_aggregate::Limit`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeInput {

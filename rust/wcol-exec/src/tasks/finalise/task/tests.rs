@@ -36,7 +36,7 @@ use crate::tasks::finalise::coordinator::{
     CoordinatorStep, ExportColumn, ExportFormat, FinaliseSink, TailProgram,
 };
 use crate::transport::spill::{
-    Grant, GrowPlan, HostAnswer, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ,
+    Grant, GrowPlan, HostAnswer, HostOp, Room, RunParts, RUN_PART_BYTES,
 };
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, IntValues, OwnedColumn, OwnedWcolBatch, WcolColumn};
@@ -914,10 +914,10 @@ fn a_merging_finaliser_tells_its_host_of_a_spill_op_in_the_step_that_asks() {
     // The steps that did work and asked: each ended on its limit.
     let (mut limits, mut ahead) = (0, 0);
     let watch = |status: u32, s: &StreamPoolSession| {
-        let (told, op) = (status & STEP_SPILL_EXEC != 0, s.spill_op());
-        assert_eq!(told, op != 0, "a step tells its host of the operation {op}");
+        let (told, op) = (status & STEP_SPILL_EXEC != 0, s.host_op());
+        assert_eq!(told, op.is_some(), "a step tells its host of {op:?}");
         limits += usize::from(told && status & STEP_PROGRESS != 0);
-        ahead += usize::from(op == SPILL_OP_RUN_READ && s.rows_wait());
+        ahead += usize::from(matches!(op, Some(HostOp::Read(_))) && s.rows_wait());
     };
     // One unit of work a step, so every operation is asked for on a step's limit.
     let (rows, _) =
@@ -935,9 +935,9 @@ fn a_merge_past_its_table_spills_natively_and_matches_its_golden() {
     let mut host = SpillHost::default();
     let streamed = v2_rows_of(&p, &inputs, |s| host.serve(s)).unwrap();
     assert!(!host.puts.is_empty() && host.reads > 0, "it spilled");
-    let session = format!("wcol-spill/{:016x}/", INPUTS + 1);
+    let session = INPUTS as u64 + 1;
     assert!(
-        host.runs.keys().all(|k| k.starts_with(&session)),
+        host.runs.keys().all(|run| run.0 == session),
         "its partition's runs"
     );
     // The recorded rows, as one table merges them, in group-key order.

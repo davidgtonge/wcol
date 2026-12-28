@@ -474,6 +474,11 @@ fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Next, Error> {
     spill::commit(spill, &mut c.spills, resident, then.find(), stats)?;
     // Only the receiving reducer's first spill gives anything back: from it on, a receiving
     // table grows no further than `most_held` (`receiving_room`).
+    //
+    // Giving back and widening may go in either order: the table is empty, and each sizes it at
+    // the widths it has by then to what the reducer still holds. So either ends with the column
+    // wide and within `most_held`, if not at the same groups, which no answer depends on. In this
+    // order no column is widened in room about to be given up.
     if let Then::Receive { .. } = then {
         give_back(&c.setup, &mut c.resident, &mut c.spills.blocks)?;
     }
@@ -547,6 +552,12 @@ fn fold(c: &mut Common, source: Source, level: u8, mut room: Room) -> Result<Nex
 
 /// Output the table's groups, which are whole: those that never spilled, or a rebuilt
 /// partition's, or the one group its pairs folded into.
+///
+/// That group goes in the table before the cut, though no output shows it. Pairs are cut by a
+/// rank alone, as the config's checks refuse a HAVING and the other cuts for them
+/// (`budget::check`). A rank is no part of the answer, which the finaliser cuts again, and of one
+/// group it keeps that group. Cut first, the table would rank pairs that `unfold` then drops.
+/// Were another cut allowed for pairs, the order would matter: it would count or test pairs.
 fn output(c: &mut Common) -> Result<Next, Error> {
     let Scratch { take, output, .. } = &mut c.scratch;
     let ids = &mut take.ids;

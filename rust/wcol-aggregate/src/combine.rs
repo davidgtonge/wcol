@@ -40,7 +40,7 @@ use crate::frame;
 use crate::pack::Packing;
 use crate::partitions;
 use crate::raw::{self, Shape};
-use crate::schema::{group_hash, key_hash, Schema};
+use crate::schema::{group_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
 use crate::table::{self, clear, group, Bytes, GroupTable, KeyBatch, TableMemory};
 use crate::{filled, ConfigError, Invalid};
@@ -359,6 +359,7 @@ impl Combiner {
     }
 
     /// Whether rows skip the table's hash probe: each goes into a Raw frame.
+    #[cfg(feature = "test-support")]
     pub fn forwarding(&self) -> bool {
         matches!(self.mode, Mode::Forward(_))
     }
@@ -390,9 +391,11 @@ impl Combiner {
 
     /// The partition `key`, as the schema's tables store it, goes to, as every scan of the job
     /// sends it.
+    #[cfg(feature = "test-support")]
     pub fn partition(&self, key: &[u8]) -> u32 {
         let config = &self.common.config;
-        Router::of(config).partition(key_hash(&config.schema, key), || key)
+        let hash = crate::schema::key_hash(&config.schema, key);
+        Router::of(config).partition(hash, || key)
     }
 
     /// Start sending the table on: take frames with [`Combiner::next_frame_into`]. An empty

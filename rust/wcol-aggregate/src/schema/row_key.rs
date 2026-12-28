@@ -3,7 +3,7 @@
 use super::{parts_mask, KeyKind, Schema};
 use crate::agg;
 use crate::key;
-use crate::pack::{Fixed, Packing, CANONICAL};
+use crate::pack::{Fixed, Packing};
 
 /// The hash of `key`, a row's key of `schema` as its tables store it ([`Schema::packing`]): its
 /// segments' values folded in order ([`key::Fold`]).
@@ -13,8 +13,9 @@ pub fn key_hash(schema: &Schema, key: &[u8]) -> u64 {
 
 /// The hash of `key`, a row's canonical key of `schema` ([`put_key`]): the one it has stored
 /// ([`key_hash`]).
+#[cfg(feature = "test-support")]
 pub fn canonical_key_hash(schema: &Schema, key: &[u8]) -> u64 {
-    fold(schema, &CANONICAL, key, 2).finish()
+    fold(schema, &crate::pack::CANONICAL, key, 2).finish()
 }
 
 /// For pairs, the hash of a row's group, `key` as the tables store it: its key's fold stopped

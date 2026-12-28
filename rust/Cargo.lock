@@ -1089,6 +1089,7 @@ name = "wcol-aggregate"
 version = "0.1.0"
 dependencies = [
  "lz4_flex",
+ "wcol-aggregate",
  "wcol-data",
  "xxhash-rust",
 ]

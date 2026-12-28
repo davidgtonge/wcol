@@ -230,7 +230,7 @@ fn by_fingerprint(
             name: format!("__picked{index}"),
             source: OutputSource::Aggregate(index),
             print: Print::Plain,
-            number: NumberKind::Integer,
+            number: Some(NumberKind::Integer),
         })
         .collect();
     Some(FingerprintQuery {

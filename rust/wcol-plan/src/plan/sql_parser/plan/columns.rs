@@ -65,7 +65,10 @@ impl<'q, 'a> Columns<'q, 'a> {
             },
             Expr::Binary { op, left, right } => match op {
                 BinOp::Add => self.arithmetic(ArithOp::Add, left, right),
-                BinOp::Sub => self.arithmetic(ArithOp::Sub, left, right),
+                BinOp::Neg if self.number_kind(right) == NumberKind::Double => {
+                    self.arithmetic(ArithOp::Mul, right, &Expr::Int(-1))
+                }
+                BinOp::Sub | BinOp::Neg => self.arithmetic(ArithOp::Sub, left, right),
                 BinOp::Mul => self.arithmetic(ArithOp::Mul, left, right),
                 BinOp::Div => self.arithmetic(ArithOp::Div, left, right),
                 BinOp::Rem => self.remainder(left, right),
@@ -123,10 +126,17 @@ impl<'q, 'a> Columns<'q, 'a> {
     /// literal: `-1` is no arithmetic on a constant column. A float is DuckDB's DOUBLE; DuckDB
     /// reads one written with a point as a DECIMAL, which agrees with it to about 15 digits.
     fn number_literal(&mut self, expr: &Expr<'_>) -> Result<Option<u32>, PlanError> {
-        if let Expr::Number(number @ Number::Scaled { .. }) = expr {
-            let (units, scale) = number.scaled().ok_or(scaled::PAST)?;
-            let units = ColumnExpr::Constant(Value::Int(units));
-            return self.add_scaled(units, Some(scale)).map(Some);
+        if let Expr::Number(number @ Number::Scaled { units, scale }) = expr {
+            let column = match (number.scaled(), scale) {
+                (Some((units, scale)), _) => {
+                    self.add_scaled(ColumnExpr::Constant(Value::Int(units)), Some(scale))
+                }
+                // Its digits, as the finaliser writes them: a result column, but no number, which
+                // [`Self::beside`] makes it.
+                (None, 0) => self.add(ColumnExpr::Constant(Value::Text(units.to_string()))),
+                (None, _) => Err(scaled::PAST),
+            };
+            return column.map(Some);
         }
         let value = match expr_to_literal(expr) {
             Some(Literal::Int(value)) => Value::Int(value),

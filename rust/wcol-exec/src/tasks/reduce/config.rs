@@ -473,7 +473,7 @@ fn table_size(
         0 => 1,
         _ => MIN_STRING_GROUPS,
     };
-    let (mut lo, mut hi) = (least, u32::MAX as usize - 1);
+    let (mut lo, mut hi) = (least, schema.most_groups());
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if fits(mid) {

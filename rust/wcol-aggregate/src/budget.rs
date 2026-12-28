@@ -27,12 +27,16 @@ pub(super) fn growth_bytes(config: &Config) -> Result<usize, ConfigError> {
         })
 }
 
-/// The bytes the table and its order hold at `table`, a group's states `state_bytes`.
+/// The bytes the table and its order hold at `table`, a group's states `state_bytes`. Fails as
+/// [`table::bytes_for`] does, and past [`Schema::most_groups`].
 pub(super) fn held(
     config: &Config,
     table: TableSize,
     state_bytes: usize,
 ) -> Result<usize, ConfigError> {
+    if table.groups > config.schema.most_groups() {
+        return Err(ConfigError::Invalid(Invalid::Groups));
+    }
     let bytes = table::bytes_for(table, state_bytes, config.schema.packing())?;
     add(bytes, mul(table.groups, ORDER_BYTES)?)
 }
@@ -112,7 +116,7 @@ pub(super) fn dims(config: &Config) -> Result<Dims, ConfigError> {
     check(config).map_err(ConfigError::Invalid)?;
     let (s, limit) = (&config.schema, &config.limit);
     let payload = config.frame_bytes - HEADER_BYTES;
-    // Counts past `u32` saturate.
+    // Counts past `u32` saturate: this goes in the frames' headers, and decides nothing.
     let label = frame::Label {
         limit: limit
             .fetch
@@ -120,21 +124,19 @@ pub(super) fn dims(config: &Config) -> Result<Dims, ConfigError> {
         offset: u32::try_from(limit.skip).unwrap_or(u32::MAX),
         ranked: matches!(limit.cut, Cut::Rank(_)),
     };
-    // A cut only under a limit below `u32::MAX`, to the label's `offset + limit`
-    // groups; a rank not at all when that is 0.
-    let keep = match label.limit {
-        u32::MAX => None,
-        n => Some(
-            usize::try_from(u64::from(label.offset) + u64::from(n))
-                .map_err(|_| ConfigError::TooLarge)?,
-        ),
-    };
+    // Only a LIMIT the label can say cuts, to `skip + fetch` groups by the limit's own counts: from
+    // the label's, an OFFSET past `u32` would keep too few. A rank does not cut to none.
+    let keep = limit
+        .fetch
+        .filter(|&n| n < u64::from(u32::MAX))
+        .map(|n| limit.skip.saturating_add(n));
     let rank = match (limit.cut, keep) {
         (Cut::Rank(_) | Cut::Least, Some(keep)) => {
             let word = match limit.cut {
                 Cut::Rank(agg) => Some(agg::row_words(&s.aggs()[..agg])),
                 _ => None,
             };
+            let keep = usize::try_from(keep).map_err(|_| ConfigError::TooLarge)?;
             (keep > 0).then_some(Rank { word, keep })
         }
         _ => None,

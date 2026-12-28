@@ -4,7 +4,7 @@
 
 use super::fuse::{conjunction, conjuncts};
 use super::lower::same_name;
-use super::unnest::{derived, keep_names, reads, source_name};
+use super::unnest::{derived, keep_names, reads};
 use super::walk::{children, exprs, exprs_mut, nested, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, Names, PlanError, Query, SelectItem, Source, Stem, Written,
@@ -281,7 +281,7 @@ pub(super) fn tables<'a>(side: &Joined<'a>) -> Vec<Ident<'a>> {
 pub(super) fn tables_of<'a>(source: &Source<'a>, alias: Option<Ident<'a>>) -> Vec<Ident<'a>> {
     match source {
         Source::Join(join) => [tables(&join.left), tables(&join.right)].concat(),
-        source => alias.or(source_name(source)).into_iter().collect(),
+        source => alias.or(source.name()).into_iter().collect(),
     }
 }
 

@@ -11,7 +11,7 @@ use super::inline::grouped;
 use super::lower::same_name;
 use super::nest_join::{nest_join, reads_only};
 use super::scalar::{Lookup, FIRST_GROUPS};
-use super::unnest::{column_of, derived, nests, reads, resolve, source_name, Ctes};
+use super::unnest::{column_of, derived, nests, reads, resolve, Ctes};
 use super::walk::{children, exprs, nested, nested_mut, visit_all, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, Names, PlanError, SelectItem, Source, Stem, Subquery,
@@ -352,7 +352,7 @@ fn join_set(query: &mut Written<'_>, id: usize) -> Option<()> {
     if matches!(query.from.source, Source::Join(_) | Source::SetOp(_)) {
         return None;
     }
-    let outer = query.alias.or(source_name(&query.from.source));
+    let outer = query.name();
     if !grouped(&rows) && rows.limit.is_none() && rows.offset.is_none() {
         (rows.distinct, rows.order_by) = (true, Vec::new());
     }
@@ -556,7 +556,7 @@ fn joined_name<'a>(source: &Source<'a>) -> Option<Ident<'a>> {
             Source::Join(_) => joined_name(&join.left.source),
             _ => join.left.alias.filter(|_| join.right.alias == Some(BESIDE)),
         },
-        source => source_name(source),
+        source => source.name(),
     }
 }
 

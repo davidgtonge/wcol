@@ -193,7 +193,7 @@ fn fused_join<'a>(
     };
     /// A joined side's name and branch.
     fn side<'a>(joined: &Joined<'a>, ctes: &Ctes<'a>) -> Option<(Ident<'a>, Branch<'a>)> {
-        let name = joined.alias.or(source_name(&joined.source))?;
+        let name = joined.name()?;
         Some((name, branch_read(&joined.source, ctes)?))
     }
     let (Some((left_name, left)), Some((right_name, mut right))) =
@@ -321,8 +321,8 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
     };
     let sides = [(&join.left, &join.right), (&join.right, &join.left)];
     let found = sides.into_iter().find_map(|(rows, side)| {
-        let rows_name = rows.alias.or(source_name(&rows.source))?;
-        let name = side.alias.or(source_name(&side.source))?;
+        let rows_name = rows.name()?;
+        let name = side.name()?;
         let read = resolve(&side.source, ctes)?;
         let [item] = read.select.as_slice() else {
             return None;
@@ -417,7 +417,7 @@ pub(super) fn branch_through<'a>(query: &Written<'a>, ctes: &Ctes<'a>) -> Option
         return None;
     }
     let mut branch = branch_read(&from.source, ctes)?;
-    let name = alias.or(source_name(&from.source))?;
+    let name = alias.or(from.source.name())?;
     let select = (select.iter())
         .map(|item| {
             let column = column_of(&item.expr, name)?;
@@ -463,20 +463,12 @@ pub(super) fn branch_read<'a>(source: &Source<'a>, ctes: &Ctes<'a>) -> Option<Br
 /// Whether `source` is a WITH query that reads a name no longer what it was there: its own, or
 /// that of a WITH query after it.
 pub(super) fn hidden<'a>(source: &Source<'a>, ctes: &Ctes<'a>) -> bool {
-    let read = resolve(source, ctes).and_then(|query| source_name(&query.from.source));
-    let Some((name, read)) = source_name(source).zip(read) else {
+    let read = resolve(source, ctes).and_then(|query| query.from.source.name());
+    let Some((name, read)) = source.name().zip(read) else {
         return false;
     };
     let mut after = (ctes.iter().rev()).take_while(|(cte, _)| !same_name(*cte, name));
     same_name(name, read) || after.any(|(cte, _)| same_name(*cte, read))
-}
-
-/// What a source is named when it has no alias: a table's or WITH query's name.
-pub(super) fn source_name<'a>(source: &Source<'a>) -> Option<Ident<'a>> {
-    match source {
-        Source::Named(name) => Some(*name),
-        _ => None,
-    }
 }
 
 /// The column `expr` names, unqualified or qualified by `table`.
@@ -507,7 +499,7 @@ pub(super) fn reads<'a>(expr: &Expr<'a>, found: &impl Fn(&Expr<'a>) -> bool) -> 
 pub(super) fn names_read<'a>(query: &mut Written<'a>, names: &mut Vec<Ident<'a>>) {
     let mut sources = vec![&query.from.source];
     while let Some(source) = sources.pop() {
-        names.extend(source_name(source));
+        names.extend(source.name());
         if let Source::Join(join) = source {
             sources.extend([&join.left.source, &join.right.source]);
         }

@@ -83,6 +83,16 @@ impl<'a> Written<'a> {
             limit: None,
         }
     }
+
+    /// What it names the rows it reads: none for a join, or a nested query without an alias.
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        self.alias.or(self.from.source.name())
+    }
+
+    /// Whether its OFFSET or `LIMIT 0` may leave it no row where it would have one.
+    pub(super) fn may_skip_all(&self) -> bool {
+        self.offset.is_some_and(|rows| rows > 0) || self.limit == Some(0)
+    }
 }
 
 /// What a written query reads: its FROM, after the queries its WITH names, which its FROM and
@@ -125,6 +135,16 @@ pub enum Source<'a> {
     OneRow,
 }
 
+impl<'a> Source<'a> {
+    /// What it is named without an alias: a table's or WITH query's name.
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        match self {
+            Self::Named(name) => Some(*name),
+            _ => None,
+        }
+    }
+}
+
 /// A join of two sources, each named by its alias, else by its table's or query's name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Join<'a> {
@@ -144,6 +164,12 @@ pub struct Join<'a> {
 pub struct Joined<'a> {
     pub source: Source<'a>,
     pub alias: Option<Ident<'a>>,
+}
+
+impl<'a> Joined<'a> {
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        self.alias.or(self.source.name())
+    }
 }
 
 /// Which rows a join keeps: `Inner` the pairs of a match, `Left` those and every left row of

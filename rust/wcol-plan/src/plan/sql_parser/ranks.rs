@@ -7,7 +7,7 @@ use super::exists::{correlate, outer_column, sided};
 use super::fuse::conjuncts;
 use super::inline::has_window;
 use super::scalar::{correlated, named};
-use super::unnest::{column_of, derived, nests, resolve, source_name, Ctes};
+use super::unnest::{column_of, derived, nests, resolve, Ctes};
 use super::walk::{visit_all, visit_mut};
 use super::{AggFn, BinOp, Expr, Ident, Names, OrderItem, SelectItem, Stem, Window, Written};
 use wcol_exec::program::types::KeyOrder;
@@ -20,7 +20,7 @@ pub(super) fn ranks<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Nam
         return;
     };
     let columns = own.iter().map(|item| item.name().map(Expr::Ident));
-    let outer = query.alias.or(source_name(&query.from.source));
+    let outer = query.name();
     let Some((outer, columns)) = outer.zip(columns.collect::<Option<Vec<_>>>()) else {
         return;
     };
@@ -64,12 +64,11 @@ fn rank<'a>(
     let ([item], [before]) = (&counted.select[..], &split.residual[..]) else {
         return None;
     };
-    let cut = counted.offset.is_some_and(|rows| rows > 0) || counted.limit == Some(0);
     let clauses = !counted.group_by.is_empty() || counted.having.is_some() || counted.distinct;
-    if cut || clauses || split.query.where_.is_some() {
+    if counted.may_skip_all() || clauses || split.query.where_.is_some() {
         return None;
     }
-    let inner = counted.alias.or(source_name(&counted.from.source))?;
+    let inner = counted.name()?;
     let same = |(of_outer, own): (&Expr<'a>, &Expr<'a>)| {
         column_of(own, inner).filter(|own| column_of(of_outer, outer) == Some(*own))
     };

@@ -16,6 +16,16 @@ fn column(name: &str, optional: bool, physical: PhysicalType) -> ParquetSinkColu
     }
 }
 
+/// Pages take no place of a dictionary's whose rows are not yet written: they would be lost.
+#[test]
+fn pages_over_a_gathering_dictionary_are_a_bug() {
+    let dictionary = Dictionary::new(&column("n", false, Int32)).unwrap();
+    let mut pages = Pages::Gathering(dictionary);
+    let error = pages.push((vec![0], Default::default())).unwrap_err();
+    assert_eq!(error.class(), ErrorClass::Bug);
+    assert!(pages.take_dictionary().is_some());
+}
+
 /// One partition's rows use a few entries of their batch's dictionary; writing all of it
 /// made `partitionBy` files five times the size of an unpartitioned export.
 #[test]
@@ -46,7 +56,7 @@ fn presence_goes_on_from_one_batch_to_the_next() {
     let batch = WcolColumn::I64 {
         column: 0,
         values: wcol_data::IntValues::I64(&[0, 1, 2, 3, 4, 5, 6]),
-        nulls: &[1, 0, 1, 1, 0, 1, 1],
+        present: &[1, 0, 1, 1, 0, 1, 1],
     };
     held.extend(&schema, &batch, Selected::of(None, 7).first(5))
         .unwrap();
@@ -357,7 +367,7 @@ fn opening_a_sink_reserves_no_row_group() {
     )
     .unwrap();
     assert_eq!(sink.out.pending.capacity(), 0);
-    assert!((sink.pages.iter()).all(|pages| pages.encoded.capacity() == 0));
+    assert!((sink.pages.iter()).all(|pages| matches!(pages, Pages::None)));
     for held in &sink.held {
         assert_eq!(held.present.capacity(), 0);
         match &held.values {

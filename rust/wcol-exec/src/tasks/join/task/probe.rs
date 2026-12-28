@@ -235,11 +235,11 @@ impl JoinTask {
         let (Stage::Probing(probing), false) = (&self.stage, unmatched.is_empty()) else {
             return self.next_rows();
         };
-        let mut nulls = self.no_rows.probe.clone();
-        nulls.push_null_row()?;
+        let mut present = self.no_rows.probe.clone();
+        present.push_null_row()?;
         let mut views = Vec::new();
         let mut rows = OwnedWcolBatch::empty();
-        rows.refill_from(&nulls.view_with(&mut views), &vec![0; unmatched.len()])?;
+        rows.refill_from(&present.view_with(&mut views), &vec![0; unmatched.len()])?;
         let mut views = Vec::new();
         let mut build = OwnedWcolBatch::empty();
         build.refill_from(&probing.table.rows().view_with(&mut views), &unmatched)?;

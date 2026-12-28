@@ -4,8 +4,8 @@
 use super::{Problem, Shortage};
 use crate::alloc::zeroed;
 use crate::encoding::{plain_bools, Physical};
+use crate::fusion::ColumnPreds;
 use crate::page::{self, Out};
-use crate::state::ColumnPreds;
 use crate::{Error, Malformed};
 use wcol_data::Entries;
 use wcol_predicate::integer::in_range;

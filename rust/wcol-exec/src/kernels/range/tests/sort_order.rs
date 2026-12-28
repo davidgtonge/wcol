@@ -229,9 +229,11 @@ fn read_i64(batch: &OwnedWcolBatch) -> Vec<Vec<Cell>> {
     view.columns
         .iter()
         .map(|col| match col {
-            WcolColumn::I64 { values, nulls, .. } => values
+            WcolColumn::I64 {
+                values, present, ..
+            } => values
                 .iter()
-                .zip(nulls.iter())
+                .zip(present.iter())
                 .map(|(value, present)| if *present == 0 { None } else { Some(value) })
                 .collect(),
             _ => panic!("expected i64 columns"),

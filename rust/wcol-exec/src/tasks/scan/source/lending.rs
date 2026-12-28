@@ -116,13 +116,16 @@ pub(super) fn lend<'s, 'v>(
         views.push(match (view, copy) {
             (
                 WcolColumn::DictId {
-                    column, ids, nulls, ..
+                    column,
+                    ids,
+                    present,
+                    ..
                 },
                 Some(copy),
             ) => WcolColumn::DictId {
                 column,
                 ids,
-                nulls,
+                present,
                 dictionary: DictRef::Shared(copy),
             },
             (view, _) => view,
@@ -132,7 +135,7 @@ pub(super) fn lend<'s, 'v>(
         views.push(WcolColumn::I64 {
             column: ids.column,
             values: IntValues::I64(&ids.ids[..batch.rows]),
-            nulls: &ids.present[..batch.rows],
+            present: &ids.present[..batch.rows],
         });
     }
     let views: &'v [WcolColumn<'s>] = views;

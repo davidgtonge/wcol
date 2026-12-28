@@ -176,7 +176,7 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
 /// Row `row` of a column the scanner gave, its dictionary ids resolved.
 fn cell(column: WcolColumn<'_>, row: usize) -> Cell {
     use wcol_data::Entries;
-    if column.nulls()[row] == 0 {
+    if column.present()[row] == 0 {
         return Cell::Null;
     }
     let word = |bytes: &[u8], at: usize, width: usize| -> [u8; 8] {

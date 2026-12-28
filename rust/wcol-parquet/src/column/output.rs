@@ -157,23 +157,23 @@ impl Output {
         dictionary: Option<DictRef<'a>>,
     ) -> WcolColumn<'a> {
         assert!(rows <= self.rows, "{rows} rows of {}", self.rows);
-        let nulls = &self.present[..rows];
+        let present = &self.present[..rows];
         match (self.mode, &self.values) {
             (Mode::Ids, _) => WcolColumn::DictId {
                 column,
                 ids: &self.ids[..rows],
-                nulls,
+                present,
                 dictionary: dictionary.expect("ids index a dictionary"),
             },
             (Mode::Values, Values::Ints(v)) => WcolColumn::I64 {
                 column,
                 values: v.view().slice(0..rows),
-                nulls,
+                present,
             },
             (Mode::Values, Values::Floats(v)) => WcolColumn::F64 {
                 column,
                 values: v.view().slice(0..rows),
-                nulls,
+                present,
             },
             (
                 Mode::Values,
@@ -188,14 +188,14 @@ impl Output {
                     offsets: &offsets[..rows],
                     lengths: Some(&lengths[..rows]),
                     bytes: page.unwrap_or(&[]),
-                    nulls,
+                    present,
                 },
                 Layout::Packed { .. } => WcolColumn::Utf8 {
                     column,
                     offsets: &offsets[..=rows],
                     lengths: None,
                     bytes: &strings[..offsets[rows] as usize],
-                    nulls,
+                    present,
                 },
             },
         }

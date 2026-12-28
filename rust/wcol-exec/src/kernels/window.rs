@@ -340,7 +340,7 @@ impl Extremes {
         };
         for place in self.read.max(places.start)..places.end {
             let row = sorted[place];
-            if col.nulls[row] == 0 {
+            if col.present[row] == 0 {
                 continue;
             }
             let outlasts = |&last: &usize| cmp_cell(col, sorted[last], row, order).is_ge();
@@ -377,7 +377,7 @@ struct Sum {
 impl Sum {
     fn add(&mut self, arg: Option<&PlainCol>, row: usize) {
         self.rows += 1;
-        let Some(col) = arg.filter(|col| col.nulls[row] != 0) else {
+        let Some(col) = arg.filter(|col| col.present[row] != 0) else {
             return;
         };
         self.count += 1;
@@ -397,7 +397,7 @@ impl Sum {
             return;
         };
         let row = frame[0];
-        let present = col.nulls[row] != 0;
+        let present = col.present[row] != 0;
         self.count -= usize::from(present);
         match &col.data {
             ColData::I64(values) if present => self.int -= i128::from(values[row]),
@@ -408,7 +408,7 @@ impl Sum {
                     self.leaving.reserve_exact(frame.len());
                     let mut sum = 0.0;
                     self.leaving.extend(frame.iter().rev().map(|&at| {
-                        if col.nulls[at] != 0 {
+                        if col.present[at] != 0 {
                             sum += values[at];
                         }
                         sum
@@ -527,7 +527,7 @@ impl Values {
     /// `column`'s value at `row` at `at`. The column holds what [`Self::of`]'s does: integers
     /// or floats.
     fn copy(&mut self, at: usize, column: &PlainCol, row: usize) -> Result<(), &'static str> {
-        let present = column.nulls[row];
+        let present = column.present[row];
         match (self, &column.data) {
             (Self::Wide(values, presence), ColData::I64(from)) => {
                 (values[at], presence[at]) = (i128::from(from[row]), present)
@@ -545,7 +545,7 @@ impl Values {
 
     /// The values as column `id`: an integer sum's as `i64` where every one fits.
     fn column(self, id: u32) -> PlainCol {
-        let (data, nulls) = match self {
+        let (data, present) = match self {
             Self::Int(values) => {
                 let present = vec![1; values.len()];
                 (ColData::I64(values), present)
@@ -559,7 +559,7 @@ impl Values {
             Self::Wide(values, present) => (ColData::Wide(values), present),
             Self::Float(values, present) => (ColData::F64(values), present),
         };
-        PlainCol { id, data, nulls }
+        PlainCol { id, data, present }
     }
 }
 

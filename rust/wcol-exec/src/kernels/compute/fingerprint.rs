@@ -44,7 +44,7 @@ impl Fingerprints {
         input: WcolColumn<'_>,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
-        nulls: &mut [u8],
+        present: &mut [u8],
     ) -> WcolResult<()> {
         let rows = batch.row_count;
         match input {
@@ -52,7 +52,7 @@ impl Fingerprints {
                 offsets,
                 lengths,
                 bytes,
-                nulls: present,
+                present: valued,
                 ..
             } => {
                 let span = |row: usize| row_text(offsets, lengths, bytes, row);
@@ -67,13 +67,13 @@ impl Fingerprints {
                     }),
                     None => (0..rows).for_each(hash),
                 }
-                nulls[..rows].copy_from_slice(&present[..rows]);
+                present[..rows].copy_from_slice(&valued[..rows]);
                 Ok(())
             }
             WcolColumn::DictId {
                 column,
                 ids,
-                nulls: present,
+                present: valued,
                 dictionary,
             } => {
                 let from = Some(batch.dictionary_id(column, dictionary));
@@ -91,7 +91,7 @@ impl Fingerprints {
                 out.zip(ids).for_each(|((low, high), &entry)| {
                     (*low, *high) = (self.entries.get(entry as usize).copied()).unwrap_or((0, 0));
                 });
-                nulls[..rows].copy_from_slice(&present[..rows]);
+                present[..rows].copy_from_slice(&valued[..rows]);
                 Ok(())
             }
             WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {

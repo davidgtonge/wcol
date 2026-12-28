@@ -137,9 +137,9 @@ fn footer_plans_keep_chunk_order_and_leaf_byte_bounds() {
         let mut wider = plan.clone();
         wider.min_bytes = vec![Some(Vec::new()); leaves];
         wider.max_bytes = vec![None; leaves];
-        let (least, most) = leaf_byte_bounds(leaves, &[&plan, &wider]);
-        assert_eq!(least, wider.min_bytes);
-        assert_eq!(most, plan.max_bytes);
+        let bounds = leaf_byte_bounds(leaves, &[&plan, &wider]);
+        assert!(bounds.iter().map(|b| &b.min).eq(&wider.min_bytes));
+        assert!(bounds.iter().map(|b| &b.max).eq(&plan.max_bytes));
     }
     assert!(bounded > 50, "{bounded} leaves with byte bounds");
 }

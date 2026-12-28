@@ -12,7 +12,7 @@ pub struct OwnedColumn {
     /// The catalog column this is.
     pub column: u32,
     /// A row is NULL where it holds 0.
-    pub nulls: Vec<u8>,
+    pub present: Vec<u8>,
     pub data: OwnedData,
 }
 
@@ -52,30 +52,30 @@ impl OwnedData {
 }
 
 impl OwnedColumn {
-    fn new(column: u32, nulls: Vec<u8>, data: OwnedData) -> Self {
+    fn new(column: u32, present: Vec<u8>, data: OwnedData) -> Self {
         Self {
             column,
-            nulls,
+            present,
             data,
         }
     }
 
-    pub fn i64(column: u32, values: Vec<i64>, nulls: Vec<u8>) -> Self {
-        Self::new(column, nulls, OwnedData::I64(IntVec::I64(values)))
+    pub fn i64(column: u32, values: Vec<i64>, present: Vec<u8>) -> Self {
+        Self::new(column, present, OwnedData::I64(IntVec::I64(values)))
     }
 
-    pub fn f64(column: u32, values: Vec<f64>, nulls: Vec<u8>) -> Self {
-        Self::new(column, nulls, OwnedData::F64(FloatVec::F64(values)))
+    pub fn f64(column: u32, values: Vec<f64>, present: Vec<u8>) -> Self {
+        Self::new(column, present, OwnedData::F64(FloatVec::F64(values)))
     }
 
     /// Row `r`, where present, is entry `ids[r]` of `dict`.
-    pub fn dict_id(column: u32, ids: Vec<u32>, nulls: Vec<u8>, dict: DictEntries) -> Self {
-        Self::new(column, nulls, OwnedData::DictId { ids, dict })
+    pub fn dict_id(column: u32, ids: Vec<u32>, present: Vec<u8>, dict: DictEntries) -> Self {
+        Self::new(column, present, OwnedData::DictId { ids, dict })
     }
 
     /// Row `r` is `bytes[offsets[r]..offsets[r + 1]]`.
-    pub fn utf8(column: u32, offsets: Vec<u32>, bytes: Vec<u8>, nulls: Vec<u8>) -> Self {
-        Self::new(column, nulls, OwnedData::Utf8 { offsets, bytes })
+    pub fn utf8(column: u32, offsets: Vec<u32>, bytes: Vec<u8>, present: Vec<u8>) -> Self {
+        Self::new(column, present, OwnedData::Utf8 { offsets, bytes })
     }
 
     /// Its rows, if it has a value and a presence for each.
@@ -87,27 +87,27 @@ impl OwnedColumn {
             // A leading 0, then each row's end.
             OwnedData::Utf8 { offsets, .. } => offsets.len().checked_sub(1)?,
         };
-        (self.nulls.len() == rows).then_some(rows)
+        (self.present.len() == rows).then_some(rows)
     }
 
     /// A view of it, its slices borrowed.
     pub(super) fn view(&self) -> WcolColumn<'_> {
-        let (column, nulls) = (self.column, self.nulls.as_slice());
+        let (column, present) = (self.column, self.present.as_slice());
         match &self.data {
             OwnedData::I64(values) => WcolColumn::I64 {
                 column,
                 values: values.view(),
-                nulls,
+                present,
             },
             OwnedData::F64(values) => WcolColumn::F64 {
                 column,
                 values: values.view(),
-                nulls,
+                present,
             },
             OwnedData::DictId { ids, dict } => WcolColumn::DictId {
                 column,
                 ids,
-                nulls,
+                present,
                 dictionary: DictRef::Shared(dict),
             },
             OwnedData::Utf8 { offsets, bytes } => WcolColumn::Utf8 {
@@ -115,7 +115,7 @@ impl OwnedColumn {
                 offsets,
                 lengths: None,
                 bytes,
-                nulls,
+                present,
             },
         }
     }
@@ -134,7 +134,7 @@ impl OwnedColumn {
         };
         Self {
             column: col.column(),
-            nulls: Vec::new(),
+            present: Vec::new(),
             data,
         }
     }
@@ -158,7 +158,7 @@ impl OwnedColumn {
         };
         Self {
             column,
-            nulls: Vec::new(),
+            present: Vec::new(),
             data,
         }
     }
@@ -184,7 +184,7 @@ impl OwnedColumn {
         if !same || self.column != column {
             return false;
         }
-        self.nulls.clear();
+        self.present.clear();
         self.data.clear();
         true
     }
@@ -206,7 +206,7 @@ impl OwnedColumn {
         };
         Ok(Self {
             column: self.column,
-            nulls: Vec::with_capacity(rows),
+            present: Vec::with_capacity(rows),
             data,
         })
     }
@@ -228,7 +228,7 @@ impl OwnedColumn {
                 offsets.capacity() * size_of::<u32>() + bytes.capacity()
             }
         };
-        self.nulls.capacity() + data
+        self.present.capacity() + data
     }
 
     /// The most a plain copy of its first `rows` rows takes, as a sort or a join makes one:
@@ -255,7 +255,7 @@ impl OwnedColumn {
                 };
                 let present = ids
                     .iter()
-                    .zip(&self.nulls)
+                    .zip(&self.present)
                     .filter(|(_, &present)| present != 0);
                 let text = present.filter_map(|(&id, _)| entries.bytes(id as usize));
                 Some(text.map(|text| text.len() as u64).sum())
@@ -269,7 +269,7 @@ impl OwnedColumn {
         if self.column != from.column {
             return Err("append of another column".into());
         }
-        let present = &from.nulls;
+        let present = &from.present;
         match (&mut self.data, &from.data) {
             (OwnedData::I64(values), OwnedData::I64(from)) => values.append(from.view()),
             (OwnedData::F64(values), OwnedData::F64(from)) => values.append(from.view()),
@@ -296,13 +296,13 @@ impl OwnedColumn {
             }
             _ => return Err("append of a column of another kind".into()),
         }
-        self.nulls.extend_from_slice(present);
+        self.present.extend_from_slice(present);
         Ok(())
     }
 
     /// Give back the room its rows do not fill.
     pub(super) fn shrink(&mut self) {
-        self.nulls.shrink_to_fit();
+        self.present.shrink_to_fit();
         match &mut self.data {
             OwnedData::I64(values) => values.shrink(),
             OwnedData::F64(values) => values.shrink(),
@@ -321,7 +321,7 @@ impl OwnedColumn {
         if self.column != col.column() {
             return false;
         }
-        self.nulls.clear();
+        self.present.clear();
         match (&mut self.data, *col) {
             (OwnedData::I64(values), WcolColumn::I64 { values: from, .. }) => {
                 values.clear_for(from)
@@ -347,18 +347,23 @@ impl OwnedColumn {
 const DICTIONARY_BYTES: usize = 128;
 
 /// Append each row's entry of a dictionary of integers.
-fn append_ints(to: &mut IntVec, ids: &[u32], nulls: &[u8], entries: Entries<'_>) -> WcolResult<()> {
+fn append_ints(
+    to: &mut IntVec,
+    ids: &[u32],
+    present: &[u8],
+    entries: Entries<'_>,
+) -> WcolResult<()> {
     match (&mut *to, entries) {
-        (IntVec::Bools(to), Entries::Bools(e)) => append_ids(to, ids, nulls, e, |[b]| b),
-        (IntVec::I32(to), Entries::Int32(e)) => append_ids(to, ids, nulls, e, i32::from_le_bytes),
-        (IntVec::I64(to), Entries::Int64(e)) => append_ids(to, ids, nulls, e, i64::from_le_bytes),
+        (IntVec::Bools(to), Entries::Bools(e)) => append_ids(to, ids, present, e, |[b]| b),
+        (IntVec::I32(to), Entries::Int32(e)) => append_ids(to, ids, present, e, i32::from_le_bytes),
+        (IntVec::I64(to), Entries::Int64(e)) => append_ids(to, ids, present, e, i64::from_le_bytes),
         (IntVec::I64(to), Entries::Int32(e)) => {
-            append_ids(to, ids, nulls, e, |b| i32::from_le_bytes(b).into())
+            append_ids(to, ids, present, e, |b| i32::from_le_bytes(b).into())
         }
-        (IntVec::I64(to), Entries::Bools(e)) => append_ids(to, ids, nulls, e, |[b]| b.into()),
+        (IntVec::I64(to), Entries::Bools(e)) => append_ids(to, ids, present, e, |[b]| b.into()),
         (_, Entries::Bools(_) | Entries::Int32(_) | Entries::Int64(_)) => {
             to.widen();
-            append_ints(to, ids, nulls, entries)
+            append_ints(to, ids, present, entries)
         }
         _ => Err("append of a column of another kind".into()),
     }
@@ -368,20 +373,22 @@ fn append_ints(to: &mut IntVec, ids: &[u32], nulls: &[u8], entries: Entries<'_>)
 fn append_floats(
     to: &mut FloatVec,
     ids: &[u32],
-    nulls: &[u8],
+    present: &[u8],
     entries: Entries<'_>,
 ) -> WcolResult<()> {
     match (&mut *to, entries) {
-        (FloatVec::F32(to), Entries::Float(e)) => append_ids(to, ids, nulls, e, f32::from_le_bytes),
+        (FloatVec::F32(to), Entries::Float(e)) => {
+            append_ids(to, ids, present, e, f32::from_le_bytes)
+        }
         (FloatVec::F64(to), Entries::Double(e)) => {
-            append_ids(to, ids, nulls, e, f64::from_le_bytes)
+            append_ids(to, ids, present, e, f64::from_le_bytes)
         }
         (FloatVec::F64(to), Entries::Float(e)) => {
-            append_ids(to, ids, nulls, e, |b| f32::from_le_bytes(b).into())
+            append_ids(to, ids, present, e, |b| f32::from_le_bytes(b).into())
         }
         (FloatVec::F32(_), Entries::Double(_)) => {
             to.widen();
-            append_floats(to, ids, nulls, entries)
+            append_floats(to, ids, present, entries)
         }
         _ => Err("append of a column of another kind".into()),
     }
@@ -392,14 +399,14 @@ fn append_strings(
     offsets: &mut Vec<u32>,
     bytes: &mut Vec<u8>,
     ids: &[u32],
-    nulls: &[u8],
+    present: &[u8],
     entries: Entries<'_>,
 ) -> WcolResult<()> {
     let Entries::Bytes(..) = entries else {
         return Err("append of a column of another kind".into());
     };
     offsets.reserve(ids.len());
-    for (&id, &present) in ids.iter().zip(nulls) {
+    for (&id, &present) in ids.iter().zip(present) {
         if present != 0 {
             let entry = entries.bytes(id as usize);
             bytes.extend_from_slice(
@@ -418,7 +425,7 @@ fn append_strings(
 fn append_ids<const N: usize, T: Default>(
     to: &mut Vec<T>,
     ids: &[u32],
-    nulls: &[u8],
+    present: &[u8],
     entries: &[u8],
     read: impl Fn([u8; N]) -> T,
 ) -> WcolResult<()> {
@@ -426,12 +433,12 @@ fn append_ids<const N: usize, T: Default>(
     // Most batches have no NULL and every id in range, which one look at the whole batch tells:
     // then no row is checked by itself.
     let greatest = ids.iter().fold(0, |greatest, &id| id.max(greatest));
-    if (greatest as usize) < entries.len() && nulls.len() == ids.len() && !holds_null(nulls) {
+    if (greatest as usize) < entries.len() && present.len() == ids.len() && !holds_null(present) {
         to.extend(ids.iter().map(|&id| read(entries[id as usize])));
         return Ok(());
     }
     to.reserve(ids.len());
-    for (&id, &present) in ids.iter().zip(nulls) {
+    for (&id, &present) in ids.iter().zip(present) {
         if present == 0 {
             to.push(T::default());
             continue;

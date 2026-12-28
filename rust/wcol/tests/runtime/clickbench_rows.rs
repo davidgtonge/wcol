@@ -59,17 +59,21 @@ impl Cell {
 }
 
 fn cell_of(col: &WcolColumn<'_>, row: usize) -> Cell {
-    let present = |nulls: &[u8]| nulls.get(row).copied().unwrap_or(1) != 0;
+    let valued = |present: &[u8]| present.get(row).copied().unwrap_or(1) != 0;
     match col {
-        WcolColumn::I64 { values, nulls, .. } => {
-            if present(nulls) {
+        WcolColumn::I64 {
+            values, present, ..
+        } => {
+            if valued(present) {
                 Cell::Int(values.get(row))
             } else {
                 Cell::Null
             }
         }
-        WcolColumn::F64 { values, nulls, .. } => {
-            if present(nulls) {
+        WcolColumn::F64 {
+            values, present, ..
+        } => {
+            if valued(present) {
                 Cell::Text(format!("{}", values.get(row)))
             } else {
                 Cell::Null
@@ -79,10 +83,10 @@ fn cell_of(col: &WcolColumn<'_>, row: usize) -> Cell {
             offsets,
             lengths,
             bytes,
-            nulls,
+            present,
             ..
         } => {
-            if present(nulls) {
+            if valued(present) {
                 let text = std::str::from_utf8(utf8_span(offsets, *lengths, bytes, row))
                     .unwrap()
                     .to_string();
@@ -93,11 +97,11 @@ fn cell_of(col: &WcolColumn<'_>, row: usize) -> Cell {
         }
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } => {
-            if !present(nulls) {
+            if !valued(present) {
                 return Cell::Null;
             }
             match dictionary.as_entries().get(ids[row] as usize).unwrap() {

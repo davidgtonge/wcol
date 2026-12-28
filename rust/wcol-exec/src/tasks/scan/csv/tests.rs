@@ -71,7 +71,7 @@ fn scan(file: &str, program: &ScanProgram) -> WcolResult<Vec<String>> {
         let mut views = Vec::new();
         let (ticket, bytes) = match scan.next(&mut views)? {
             Next::Rows(batch, _) => {
-                let value = |column: &WcolColumn<'_>, row| match column.nulls()[row] {
+                let value = |column: &WcolColumn<'_>, row| match column.present()[row] {
                     0 => "NULL".into(),
                     _ => match *column {
                         WcolColumn::I64 { values, .. } => values.get(row).to_string(),

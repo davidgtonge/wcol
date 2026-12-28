@@ -39,14 +39,14 @@ pub(super) fn text_column(
     column: u32,
     offsets: &'static [u32],
     bytes: &'static [u8],
-    nulls: &'static [u8],
+    present: &'static [u8],
 ) -> WcolColumn<'static> {
     WcolColumn::Utf8 {
         column,
         offsets,
         lengths: None,
         bytes,
-        nulls,
+        present,
     }
 }
 
@@ -57,20 +57,20 @@ pub(super) fn strings(column: &WcolColumn<'_>) -> Vec<Option<String>> {
             offsets,
             lengths,
             bytes,
-            nulls,
+            present,
             ..
-        } => (0..nulls.len())
-            .map(|row| (nulls[row] != 0).then(|| string(utf8_span(offsets, lengths, bytes, row))))
+        } => (0..present.len())
+            .map(|row| (present[row] != 0).then(|| string(utf8_span(offsets, lengths, bytes, row))))
             .collect(),
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
-        } => (0..nulls.len())
+        } => (0..present.len())
             .map(|row| {
                 let entries = dictionary.as_entries();
-                (nulls[row] != 0).then(|| string(entries.bytes(ids[row] as usize).unwrap()))
+                (present[row] != 0).then(|| string(entries.bytes(ids[row] as usize).unwrap()))
             })
             .collect(),
         ref other => panic!("{other:?}"),
@@ -109,17 +109,17 @@ fn columns<'a>(
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I32(int32),
-            nulls: present,
+            present,
         },
         WcolColumn::I64 {
             column: 1,
             values: IntValues::I64(int64),
-            nulls: present,
+            present,
         },
         WcolColumn::DictId {
             column: 2,
             ids,
-            nulls: present,
+            present,
             dictionary: DictRef::Shared(words),
         },
     ]
@@ -129,21 +129,21 @@ fn ints(column: &WcolColumn<'_>) -> Vec<Option<i64>> {
     match *column {
         WcolColumn::I64 {
             values: IntValues::I64(values),
-            nulls,
+            present,
             ..
         } => values
             .iter()
-            .zip(nulls)
+            .zip(present)
             .map(|(&v, &p)| (p != 0).then_some(v))
             .collect(),
         WcolColumn::DictId {
             ids,
-            nulls,
+            present,
             dictionary,
             ..
         } => ids
             .iter()
-            .zip(nulls)
+            .zip(present)
             .map(|(&id, &p)| {
                 (p != 0).then(|| match dictionary.as_entries().get(id as usize) {
                     Some(Entry::Int(v)) => v,
@@ -252,8 +252,8 @@ fn an_overflow_fails_only_on_a_kept_row() {
 fn a_float_constant_computes_as_a_double() {
     let words = DictEntries::byte_arrays(&[&b"a"[..]]);
     let int32 = [3, -1, 7];
-    let (int64, ids, present) = ([0; 3], [0; 3], [1, 1, 0]);
-    let columns = columns(&int32, &int64, &ids, &present, &words);
+    let (int64, ids, valued) = ([0; 3], [0; 3], [1, 1, 0]);
+    let columns = columns(&int32, &int64, &ids, &valued, &words);
     let batch = WcolBatch {
         row_count: 3,
         dict_scope: 0,
@@ -276,9 +276,9 @@ fn a_float_constant_computes_as_a_double() {
         let floats = |column: &WcolColumn<'_>| match *column {
             WcolColumn::F64 {
                 values: FloatValues::F64(values),
-                nulls,
+                present,
                 ..
-            } => (values.iter().zip(nulls))
+            } => (values.iter().zip(present))
                 .map(|(&v, &p)| (p != 0).then_some(v))
                 .collect::<Vec<_>>(),
             ref other => panic!("{other:?}"),
@@ -341,7 +341,7 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
         "e\u{301}",
     ];
     let chars = [5, 5, 2, 4, 2];
-    let present = [1, 1, 1, 1, 1, 0];
+    let valued = [1, 1, 1, 1, 1, 0];
     let lengths = |column: WcolColumn<'_>| {
         let exprs = [
             computed(9, ColumnExpr::CharLength { text: 2 }),
@@ -382,7 +382,7 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
         offsets: &ends,
         lengths: None,
         bytes: bytes.as_bytes(),
-        nulls: &present,
+        present: &valued,
     };
     assert_eq!(lengths(packed), expected(in_order));
     let sizes: Vec<u32> = texts
@@ -395,7 +395,7 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
         offsets: &starts,
         lengths: Some(&sizes),
         bytes: bytes.as_bytes(),
-        nulls: &present,
+        present: &valued,
     };
     assert_eq!(lengths(lent), expected(in_order));
 
@@ -404,7 +404,7 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
     let dictionary = WcolColumn::DictId {
         column: 2,
         ids: &ids,
-        nulls: &present,
+        present: &valued,
         dictionary: DictRef::Shared(&words),
     };
     assert_eq!(lengths(dictionary), expected([4, 3, 2, 1, 0]));
@@ -415,7 +415,7 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
 #[test]
 fn a_fingerprint_is_its_texts_two_halves_in_any_layout() {
     let texts = ["apple", "", "\u{c4}pfel", "apple"];
-    let present = [1, 1, 1, 1, 0];
+    let valued = [1, 1, 1, 1, 0];
     let halves = |column: WcolColumn<'_>, selected: Option<&[u32]>| {
         let exprs = [
             computed(9, ColumnExpr::Fingerprint { text: 2 }),
@@ -455,7 +455,7 @@ fn a_fingerprint_is_its_texts_two_halves_in_any_layout() {
         offsets: &ends,
         lengths: None,
         bytes: bytes.as_bytes(),
-        nulls: &present,
+        present: &valued,
     };
     assert_eq!(halves(packed, None), expected);
     // A row the selection drops is not hashed: its text may be long, and no group reads it.
@@ -470,7 +470,7 @@ fn a_fingerprint_is_its_texts_two_halves_in_any_layout() {
         offsets: &starts,
         lengths: Some(&sizes),
         bytes: bytes.as_bytes(),
-        nulls: &present,
+        present: &valued,
     };
     assert_eq!(halves(lent, None), expected);
     let words = DictEntries::byte_arrays(&["\u{c4}pfel", "apple", ""].map(str::as_bytes));
@@ -478,7 +478,7 @@ fn a_fingerprint_is_its_texts_two_halves_in_any_layout() {
     let dictionary = WcolColumn::DictId {
         column: 2,
         ids: &ids,
-        nulls: &present,
+        present: &valued,
         dictionary: DictRef::Shared(&words),
     };
     assert_eq!(halves(dictionary, None), expected);

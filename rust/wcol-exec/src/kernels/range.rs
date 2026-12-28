@@ -217,20 +217,20 @@ mod tests {
 
     fn i64_batch(values: &[Option<i64>]) -> OwnedWcolBatch {
         let mut data = Vec::new();
-        let mut nulls = Vec::new();
+        let mut present = Vec::new();
         for value in values {
             match value {
                 Some(v) => {
                     data.push(*v);
-                    nulls.push(1);
+                    present.push(1);
                 }
                 None => {
                     data.push(0);
-                    nulls.push(0);
+                    present.push(0);
                 }
             }
         }
-        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, data, nulls)]).unwrap()
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, data, present)]).unwrap()
     }
 
     #[test]

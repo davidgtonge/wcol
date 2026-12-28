@@ -209,14 +209,14 @@ impl Strftime {
     }
 
     /// Compute column `id` from `column`'s `rows` rows that `selected` keeps (all without), and
-    /// their presence into `nulls`.
+    /// their presence into `present`.
     pub fn compute(
         &mut self,
         id: u32,
         column: WcolColumn<'_>,
         rows: usize,
         selected: Option<&[u32]>,
-        nulls: &mut [u8],
+        present: &mut [u8],
     ) -> WcolResult<()> {
         let Self {
             format,
@@ -226,13 +226,13 @@ impl Strftime {
             bytes,
         } = self;
         mark_selected(kept, selected, rows);
-        let (offsets, nulls) = (&mut offsets[..rows + 1], &mut nulls[..rows]);
+        let (offsets, present) = (&mut offsets[..rows + 1], &mut present[..rows]);
         offsets.fill(0);
-        nulls.fill(0);
+        present.fill(0);
         bytes.clear();
-        each_int(column, kept, |row, time, present| {
-            nulls[row] = present;
-            if present != 0 {
+        each_int(column, kept, |row, time, valued| {
+            present[row] = valued;
+            if valued != 0 {
                 format.write(time, *per_day, bytes);
             }
             offsets[row + 1] = bytes.len() as u32;
@@ -245,14 +245,14 @@ impl Strftime {
         Ok(())
     }
 
-    /// Column `id`'s last batch of `rows` rows, whose presence is `nulls`.
-    pub fn view<'a>(&'a self, id: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
+    /// Column `id`'s last batch of `rows` rows, whose presence is `present`.
+    pub fn view<'a>(&'a self, id: u32, rows: usize, present: &'a [u8]) -> WcolColumn<'a> {
         WcolColumn::Utf8 {
             column: id,
             offsets: &self.offsets[..rows + 1],
             lengths: None,
             bytes: &self.bytes,
-            nulls,
+            present,
         }
     }
 }

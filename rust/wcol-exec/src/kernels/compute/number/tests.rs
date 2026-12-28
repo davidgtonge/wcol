@@ -43,23 +43,23 @@ fn computed(
         dict_scope: 0,
         columns,
     };
-    let mut nulls = vec![0; rows];
+    let mut present = vec![0; rows];
     number
-        .compute(9, &batch, selected, &mut nulls)
+        .compute(9, &batch, selected, &mut present)
         .map_err(|error| error.to_string())?;
-    let present = |row: usize| nulls[row] != 0;
-    Ok(match number.view(9, rows, &nulls) {
+    let valued = |row: usize| present[row] != 0;
+    Ok(match number.view(9, rows, &present) {
         WcolColumn::I64 {
             values: IntValues::I64(values),
             ..
         } => (0..rows)
-            .map(|r| present(r).then(|| Num::Int(values[r])))
+            .map(|r| valued(r).then(|| Num::Int(values[r])))
             .collect(),
         WcolColumn::F64 {
             values: FloatValues::F64(values),
             ..
         } => (0..rows)
-            .map(|r| present(r).then(|| Num::Float(values[r])))
+            .map(|r| valued(r).then(|| Num::Float(values[r])))
             .collect(),
         other => panic!("{other:?}"),
     })
@@ -80,33 +80,33 @@ fn arith(op: ArithOp, left: u32, right: u32, of: Type) -> ColumnExpr {
 /// NaN.
 #[test]
 fn numbers_compute_as_duckdb_does() {
-    let present = [1, 1, 1, 1, 0];
+    let valued = [1, 1, 1, 1, 0];
     let all = [1; 5];
     let columns = [
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I32(&[7, -7, i32::MAX, 5, 0]),
-            nulls: &present,
+            present: &valued,
         },
         WcolColumn::I64 {
             column: 1,
             values: IntValues::I64(&[3, 0, 2, -3, 1]),
-            nulls: &all,
+            present: &all,
         },
         WcolColumn::F64 {
             column: 2,
             values: FloatValues::F64(&[2.5, -2.5, 3.5, 1e308, f64::NAN]),
-            nulls: &all,
+            present: &all,
         },
         WcolColumn::I64 {
             column: 3,
             values: IntValues::I64(&[2; 5]),
-            nulls: &all,
+            present: &all,
         },
         WcolColumn::I64 {
             column: 4,
             values: IntValues::I64(&[3_000_000_000, 0, 0, 0, 0]),
-            nulls: &all,
+            present: &all,
         },
     ];
     let physical = [Int32, Int64, Double, Int64, Int64];
@@ -280,24 +280,24 @@ fn integer_arithmetic_matches_exact_arithmetic() {
         let wide: Vec<i64> = (0..rows).map(|_| value(&mut rng, false)).collect();
         let narrow_constant = rng.below(2) == 0;
         let constant = value(&mut rng, narrow_constant);
-        let present: Vec<u8> = (0..rows).map(|_| u8::from(rng.below(5) != 0)).collect();
+        let valued: Vec<u8> = (0..rows).map(|_| u8::from(rng.below(5) != 0)).collect();
         let constants = vec![constant; rows];
         let all = vec![1; rows];
         let columns = [
             WcolColumn::I64 {
                 column: 0,
                 values: IntValues::I32(&narrow),
-                nulls: &present,
+                present: &valued,
             },
             WcolColumn::I64 {
                 column: 1,
                 values: IntValues::I64(&wide),
-                nulls: &all,
+                present: &all,
             },
             WcolColumn::I64 {
                 column: 2,
                 values: IntValues::I64(&constants),
-                nulls: &all,
+                present: &all,
             },
         ];
         let op = [ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Rem][rng.below(4) as usize];
@@ -326,10 +326,10 @@ fn integer_arithmetic_matches_exact_arithmetic() {
                 ArithOp::Rem => (y != 0).then(|| x % y),
                 ArithOp::Div | ArithOp::Pow => unreachable!(),
             };
-            let present = (left != 0 && right != 0) || present[row] != 0;
+            let valued = (left != 0 && right != 0) || valued[row] != 0;
             let value = match exact {
                 Some(exact) if width.contains(&exact) => Some(exact as i64),
-                Some(_) if present && kept(row) => {
+                Some(_) if valued && kept(row) => {
                     expected = Err(row);
                     break;
                 }
@@ -337,7 +337,7 @@ fn integer_arithmetic_matches_exact_arithmetic() {
                 None => None,
             };
             if let Ok(values) = &mut expected {
-                values.push((row, (present).then_some(value).flatten()));
+                values.push((row, (valued).then_some(value).flatten()));
             }
         }
         let expr = arith(op, left, right, Type::Int);
@@ -381,17 +381,17 @@ fn dates_and_times_give_their_fields_and_starts() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(&[1_373_864_767, -1]),
-            nulls: &all,
+            present: &all,
         },
         WcolColumn::I64 {
             column: 1,
             values: IntValues::I32(&[15_901, -1]),
-            nulls: &all,
+            present: &all,
         },
         WcolColumn::I64 {
             column: 2,
             values: IntValues::I64(&[1_373_864_767_500_000, -1]),
-            nulls: &all,
+            present: &all,
         },
     ];
     let seconds = Ticks::Of(TimeUnit::Seconds);
@@ -536,7 +536,7 @@ fn an_interval_moves_a_date_or_a_time() {
     let columns = [WcolColumn::I64 {
         column: 0,
         values: IntValues::I32(&[18_292, -1]),
-        nulls: &all,
+        present: &all,
     }];
     let moved = |months, add| {
         let expr = ColumnExpr::AddInterval {

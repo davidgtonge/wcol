@@ -6,14 +6,19 @@ use std::sync::Arc;
 /// of another width: both join one batch, whichever comes first.
 #[test]
 fn a_dictionarys_rows_and_plain_ones_append_to_one_batch() {
-    let nulls = || vec![1, 0, 1];
+    let present = || vec![1, 0, 1];
     let entries = [5i32, -6].iter().flat_map(|v| v.to_le_bytes()).collect();
     let dict = DictEntries::Int32(Arc::new(entries));
-    let ids =
-        OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(7, vec![1, 9, 0], nulls(), dict)])
+    let ids = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
+        7,
+        vec![1, 9, 0],
+        present(),
+        dict,
+    )])
+    .unwrap();
+    let plain =
+        OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(7, vec![1 << 40, 0, 3], present())])
             .unwrap();
-    let plain = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(7, vec![1 << 40, 0, 3], nulls())])
-        .unwrap();
     let values = |batches: [&OwnedWcolBatch; 2]| {
         let mut all = batches[0].with_room(1).unwrap();
         for batch in batches {
@@ -22,11 +27,11 @@ fn a_dictionarys_rows_and_plain_ones_append_to_one_batch() {
         assert_eq!(all.row_count(), 6);
         let column = all.into_columns().remove(0);
         match column.data {
-            OwnedData::I64(values) => (values, column.nulls),
+            OwnedData::I64(values) => (values, column.present),
             _ => panic!("an integer column"),
         }
     };
-    let present = [nulls(), nulls()].concat();
+    let present = [present(), present()].concat();
     let (small, large) = ([-6, 0, 5], [1 << 40, 0, 3]);
     let wide = |rows: [[i64; 3]; 2]| (IntVec::I64(rows.concat()), present.clone());
     assert_eq!(values([&ids, &plain]), wide([small, large]));
@@ -42,7 +47,7 @@ fn a_column_held_twice_is_copied_twice() {
     let column = WcolColumn::I64 {
         column: 3,
         values: crate::IntValues::I32(&[5, 6, 7]),
-        nulls: &[1, 0, 1],
+        present: &[1, 0, 1],
     };
     let view = WcolBatch {
         row_count: 3,
@@ -53,10 +58,13 @@ fn a_column_held_twice_is_copied_twice() {
     let rows = OwnedWcolBatch::from_view(&view, Some(&[0b110])).unwrap();
     let rows = OwnedWcolBatch::concat(&[&rows, &rows]).unwrap();
     for column in rows.view_with(&mut views).columns {
-        let WcolColumn::I64 { values, nulls, .. } = *column else {
+        let WcolColumn::I64 {
+            values, present, ..
+        } = *column
+        else {
             panic!("an integer column")
         };
-        assert_eq!(nulls, [0, 1, 0, 1]);
+        assert_eq!(present, [0, 1, 0, 1]);
         assert_eq!((values.get(1), values.get(3)), (7, 7));
     }
     assert_eq!(views.len(), 2);
@@ -71,22 +79,22 @@ fn copies_and_expansions_keep_the_physical_width() {
     let int32 = [5i32, -6, 7];
     let float32 = [0.5f32, -1.0, 2.25];
     let bools = [1u8, 0, 1];
-    let nulls = [1u8, 1, 0];
+    let present = [1u8, 1, 0];
     let columns = [
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I32(&int32),
-            nulls: &nulls,
+            present: &present,
         },
         WcolColumn::F64 {
             column: 1,
             values: FloatValues::F32(&float32),
-            nulls: &nulls,
+            present: &present,
         },
         WcolColumn::I64 {
             column: 2,
             values: IntValues::Bools(&bools),
-            nulls: &nulls,
+            present: &present,
         },
     ];
     let view = WcolBatch {
@@ -102,12 +110,12 @@ fn copies_and_expansions_keep_the_physical_width() {
             WcolColumn::I64 { column, values, .. } => WcolColumn::I64 {
                 column,
                 values: values.slice(rows.clone()),
-                nulls: &nulls[rows.clone()],
+                present: &present[rows.clone()],
             },
             WcolColumn::F64 { column, values, .. } => WcolColumn::F64 {
                 column,
                 values: values.slice(rows.clone()),
-                nulls: &nulls[rows.clone()],
+                present: &present[rows.clone()],
             },
             other => other,
         });
@@ -119,7 +127,7 @@ fn copies_and_expansions_keep_the_physical_width() {
     let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
         4,
         vec![1, 0, 1],
-        nulls.to_vec(),
+        present.to_vec(),
         dict,
     )])
     .unwrap();
@@ -164,14 +172,14 @@ fn from_view_copies_the_rows_its_words_select() {
         offsets,
         lengths: None,
         bytes,
-        nulls,
+        present,
         ..
     } = out_view.columns[2]
     else {
         panic!("{:?}", out_view.columns[2]);
     };
     assert_eq!(
-        (offsets, bytes, nulls),
+        (offsets, bytes, present),
         (&[0, 2, 6][..], &b"bbdddd"[..], &[0, 1][..])
     );
     let (
@@ -200,7 +208,7 @@ fn from_view_copies_the_rows_its_words_select() {
 fn a_copy_holds_exactly_the_text_counted_before_it() {
     let page = b"https://example.com/onetwothree";
     let (starts, lengths) = ([0u32, 8, 20, 0], [8u32, 12, 11, 0]);
-    let nulls = [1u8, 1, 1, 0];
+    let present = [1u8, 1, 1, 0];
     let dictionary = DictEntries::byte_arrays(&[&b"short"[..], &b"a longer entry"[..]]);
     // A NULL row's id indexes nothing.
     let ids = [1u32, 0, 1, 7];
@@ -210,12 +218,12 @@ fn a_copy_holds_exactly_the_text_counted_before_it() {
             offsets: &starts,
             lengths: Some(&lengths),
             bytes: page,
-            nulls: &nulls,
+            present: &present,
         },
         WcolColumn::DictId {
             column: 1,
             ids: &ids,
-            nulls: &nulls,
+            present: &present,
             dictionary: DictRef::Shared(&dictionary),
         },
     ];
@@ -296,14 +304,20 @@ fn a_refill_keeps_each_column_s_room_and_takes_the_new_dictionary() {
     };
     assert_eq!(ids, &[0]);
     assert_eq!(dictionary.as_entries().get(0), Some(Entry::Bytes(b"p")));
-    let WcolColumn::I64 { values, nulls, .. } = view.columns[2] else {
+    let WcolColumn::I64 {
+        values, present, ..
+    } = view.columns[2]
+    else {
         panic!("text became numbers: {:?}", view.columns[2]);
     };
-    assert_eq!((values, nulls), (crate::IntValues::I64(&[8]), &[1][..]));
-    let WcolColumn::I64 { values, nulls, .. } = view.columns[0] else {
+    assert_eq!((values, present), (crate::IntValues::I64(&[8]), &[1][..]));
+    let WcolColumn::I64 {
+        values, present, ..
+    } = view.columns[0]
+    else {
         panic!("{:?}", view.columns[0]);
     };
-    assert_eq!((values, nulls), (crate::IntValues::I64(&[20]), &[0][..]));
+    assert_eq!((values, present), (crate::IntValues::I64(&[20]), &[0][..]));
 }
 
 /// An INT32 column's rows are held at 32 bits where a page had a dictionary and at 64 where
@@ -327,7 +341,7 @@ fn rows_with_a_dictionary_and_without_concatenate_at_64_bits() {
     let both = |a: &OwnedWcolBatch, b: &OwnedWcolBatch| {
         [[a, b], [b, a]].map(|rows| OwnedWcolBatch::concat(&rows).unwrap())
     };
-    let nulls: [&[u8]; 2] = [&[1, 0, 1, 1, 0], &[1, 0, 1, 0, 1]];
+    let present: [&[u8]; 2] = [&[1, 0, 1, 1, 0], &[1, 0, 1, 0, 1]];
 
     let int32 = [7i32, -5].iter().flat_map(|v| v.to_le_bytes()).collect();
     let ints = both(
@@ -335,11 +349,11 @@ fn rows_with_a_dictionary_and_without_concatenate_at_64_bits() {
         &plain(OwnedColumn::i64(0, vec![1 << 40, 0], vec![1, 0])),
     );
     let want = [[-5, 0, 7, 1 << 40, 0], [1 << 40, 0, -5, 0, 7]];
-    for ((rows, want), nulls) in ints.iter().zip(&want).zip(nulls) {
+    for ((rows, want), present) in ints.iter().zip(&want).zip(present) {
         let want = WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(want),
-            nulls,
+            present,
         };
         assert_eq!(rows.view_with(&mut Vec::new()).columns, [want]);
     }
@@ -350,11 +364,11 @@ fn rows_with_a_dictionary_and_without_concatenate_at_64_bits() {
         &plain(OwnedColumn::f64(0, vec![0.1, 0.0], vec![1, 0])),
     );
     let want = [[0.5, 0.0, 2.0, 0.1, 0.0], [0.1, 0.0, 0.5, 0.0, 2.0]];
-    for ((rows, want), nulls) in floats.iter().zip(&want).zip(nulls) {
+    for ((rows, want), present) in floats.iter().zip(&want).zip(present) {
         let want = WcolColumn::F64 {
             column: 0,
             values: FloatValues::F64(want),
-            nulls,
+            present,
         };
         assert_eq!(rows.view_with(&mut Vec::new()).columns, [want]);
     }
@@ -483,11 +497,11 @@ fn text_counted_past_4_gib_does_not_wrap() {
         ends: Arc::new(vec![1 << 20]),
         bytes: Arc::new(vec![b'a'; 1 << 20]),
     };
-    let (ids, nulls) = (vec![0; 4097], vec![1; 4097]);
+    let (ids, present) = (vec![0; 4097], vec![1; 4097]);
     let column = WcolColumn::DictId {
         column: 7,
         ids: &ids,
-        nulls: &nulls,
+        present: &present,
         dictionary: DictRef::Shared(&dictionary),
     };
     let view = WcolBatch {
@@ -507,16 +521,18 @@ fn text_counted_past_4_gib_does_not_wrap() {
 /// not at all: no rows of columns that have some, and no more or fewer of either.
 #[test]
 fn a_batch_of_rows_its_columns_do_not_hold_is_refused() {
-    // A column of `values` rows and `nulls` presences.
+    // A column of `values` rows and `present` presences.
     type Column = fn(usize, Vec<u8>) -> OwnedColumn;
     let kinds: [Column; 4] = [
-        |values, nulls| OwnedColumn::i64(0, vec![0; values], nulls),
-        |values, nulls| OwnedColumn::f64(0, vec![0.0; values], nulls),
-        |values, nulls| OwnedColumn::utf8(0, vec![0; values + 1], Vec::new(), nulls),
-        |values, nulls| OwnedColumn::dict_id(0, vec![0; values], nulls, DictEntries::int64(&[5])),
+        |values, present| OwnedColumn::i64(0, vec![0; values], present),
+        |values, present| OwnedColumn::f64(0, vec![0.0; values], present),
+        |values, present| OwnedColumn::utf8(0, vec![0; values + 1], Vec::new(), present),
+        |values, present| {
+            OwnedColumn::dict_id(0, vec![0; values], present, DictEntries::int64(&[5]))
+        },
     ];
     for column in kinds {
-        for (values, nulls, rows, aligned) in [
+        for (values, present, rows, aligned) in [
             (2, 2, 2, true),
             (0, 0, 0, true),
             (2, 2, 0, false),
@@ -526,12 +542,12 @@ fn a_batch_of_rows_its_columns_do_not_hold_is_refused() {
             (2, 2, 1, false),
         ] {
             let second = vec![OwnedColumn::i64(1, vec![0; rows], vec![1; rows])];
-            let columns = [second, vec![column(values, vec![1; nulls])]].concat();
+            let columns = [second, vec![column(values, vec![1; present])]].concat();
             let made = OwnedWcolBatch::of_columns(columns).map(|batch| batch.row_count());
             assert_eq!(
                 made.ok(),
                 aligned.then_some(rows),
-                "{values} {nulls} {rows}"
+                "{values} {present} {rows}"
             );
         }
     }

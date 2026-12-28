@@ -20,14 +20,14 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// AND `filters` onto `mask` over `column`, catalog column 0.
 fn apply(filters: &[wcol_predicate::Filter], column: WcolColumn<'_>, mask: &mut [u32]) {
-    let nulls = match column {
-        WcolColumn::I64 { nulls, .. }
-        | WcolColumn::F64 { nulls, .. }
-        | WcolColumn::DictId { nulls, .. }
-        | WcolColumn::Utf8 { nulls, .. } => nulls,
+    let present = match column {
+        WcolColumn::I64 { present, .. }
+        | WcolColumn::F64 { present, .. }
+        | WcolColumn::DictId { present, .. }
+        | WcolColumn::Utf8 { present, .. } => present,
     };
     let batch = WcolBatch {
-        row_count: nulls.len(),
+        row_count: present.len(),
         dict_scope: 0,
         columns: &[column],
     };
@@ -62,7 +62,7 @@ fn eval_int_at(spec: Predicate, values: IntValues<'_>) -> Vec<usize> {
     let view = WcolColumn::I64 {
         column: 0,
         values,
-        nulls: &present,
+        present: &present,
     };
     let mut mask = full_mask(values.len());
     apply(&filters, view, &mut mask);
@@ -89,7 +89,7 @@ fn eval_float_at(spec: Predicate, values: FloatValues<'_>) -> Vec<usize> {
     let view = WcolColumn::F64 {
         column: 0,
         values,
-        nulls: &present,
+        present: &present,
     };
     let mut mask = full_mask(values.len());
     apply(&filters, view, &mut mask);
@@ -110,7 +110,7 @@ fn eval_text(spec: Predicate, values: &[&str]) -> Vec<usize> {
         lengths: None,
         offsets: &offsets,
         bytes: &bytes,
-        nulls: &present,
+        present: &present,
     };
     let mut mask = full_mask(values.len());
     apply(&filters, view, &mut mask);
@@ -171,7 +171,7 @@ fn int_nulls_are_dropped() {
     let view = WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&values),
-        nulls: &present,
+        present: &present,
     };
     let mut mask = full_mask(3);
     apply(&filters, view, &mut mask);
@@ -394,7 +394,7 @@ fn float_comparisons_keep_the_order_of_their_keys() {
                 let column = WcolColumn::F64 {
                     column: 0,
                     values: FloatValues::F64(&values),
-                    nulls: &present,
+                    present: &present,
                 };
                 let mut kept = mask.clone();
                 apply(&filters, column, &mut kept);
@@ -466,7 +466,7 @@ fn conjunction_uses_keep_row_null_semantics() {
     let view = WcolColumn::I64 {
         column: 0,
         values: IntValues::I64(&values),
-        nulls: &present,
+        present: &present,
     };
     let mut mask = full_mask(3);
     apply(&filters, view, &mut mask);
@@ -518,11 +518,11 @@ fn numeric_dictionary_skips_null_ids() {
     let filters = compile(&[spec], &[PhysicalType::Int64]).unwrap();
     let dictionary = DictEntries::int64(&[7, 8]);
     let ids = [0u32, 99, 1];
-    let nulls = [1u8, 0, 1];
+    let present = [1u8, 0, 1];
     let view = WcolColumn::DictId {
         column: 0,
         ids: &ids,
-        nulls: &nulls,
+        present: &present,
         dictionary: DictRef::Shared(&dictionary),
     };
     let mut mask = full_mask(3);
@@ -534,7 +534,7 @@ fn numeric_dictionary_skips_null_ids() {
 /// the column holds, and the rows an earlier predicate cleared stay cleared.
 #[test]
 fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
-    let nulls = [1u8, 0, 1, 0, 0];
+    let present = [1u8, 0, 1, 0, 0];
     let (ints, floats, ids) = (
         [5i64, 0, 7, 0, 0],
         [0.5f64, 0.0, f64::NAN, 0.0, 0.0],
@@ -548,7 +548,7 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
             WcolColumn::I64 {
                 column: 0,
                 values: IntValues::I64(&ints),
-                nulls: &nulls,
+                present: &present,
             },
         ),
         (
@@ -556,7 +556,7 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
             WcolColumn::F64 {
                 column: 0,
                 values: FloatValues::F64(&floats),
-                nulls: &nulls,
+                present: &present,
             },
         ),
         (
@@ -564,7 +564,7 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
             WcolColumn::DictId {
                 column: 0,
                 ids: &ids,
-                nulls: &nulls,
+                present: &present,
                 dictionary: DictRef::Shared(&dictionary),
             },
         ),
@@ -575,7 +575,7 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
                 offsets: &offsets,
                 lengths: None,
                 bytes,
-                nulls: &nulls,
+                present: &present,
             },
         ),
     ];
@@ -583,7 +583,7 @@ fn is_null_keeps_the_rows_marked_null_and_is_not_null_the_rest() {
         for (negated, kept) in [(false, vec![1, 3]), (true, vec![2])] {
             let spec = Predicate::IsNull { column: 0, negated };
             let filters = compile(&[spec], &[meta]).unwrap();
-            let mut mask = full_mask(nulls.len());
+            let mut mask = full_mask(present.len());
             mask[0] &= !(1 << 0 | 1 << 4);
             apply(&filters, column, &mut mask);
             assert_eq!(selected(&mask), kept, "{column:?} negated: {negated}");
@@ -769,9 +769,9 @@ fn a_predicate_keeps_the_same_rows_however_many_are_selected() {
         let small: Vec<i32> = (0..rows as i32).map(|row| row * 7 % 13 - 5).collect();
         let wide: Vec<i64> = small.iter().map(|&v| i64::from(v)).collect();
         let bools: Vec<u8> = (0..rows).map(|row| u8::from(row % 5 < 2)).collect();
-        let nulls: Vec<u8> = (0..rows).map(|row| u8::from(row % 7 != 3)).collect();
+        let present: Vec<u8> = (0..rows).map(|row| u8::from(row % 7 != 3)).collect();
         // A NULL row's id is past the entries.
-        let ids: Vec<u32> = (wide.iter().zip(&nulls))
+        let ids: Vec<u32> = (wide.iter().zip(&present))
             .map(|(&v, &n)| if n == 0 { 99 } else { (v + 5) as u32 })
             .collect();
         let columns = [
@@ -786,16 +786,16 @@ fn a_predicate_keeps_the_same_rows_however_many_are_selected() {
                 unreachable!("every one is of integers")
             };
             let kept_of = |values: IntValues<'_>| -> Vec<usize> {
-                let passes = |&row: &usize| nulls[row] != 0 && pred.test(values.get(row));
+                let passes = |&row: &usize| present[row] != 0 && pred.test(values.get(row));
                 selected(&mask).into_iter().filter(passes).collect()
             };
             for values in columns {
                 let mut kept = mask.clone();
-                let nulls = &nulls[..];
+                let present = &present[..];
                 let column = WcolColumn::I64 {
                     column: 0,
                     values,
-                    nulls,
+                    present,
                 };
                 apply(filter, column, &mut kept);
                 assert_eq!(selected(&kept), kept_of(values), "{pred:?} on {values:?}");
@@ -803,7 +803,7 @@ fn a_predicate_keeps_the_same_rows_however_many_are_selected() {
                 let start = 13;
                 let mut kept = full_mask(start + rows);
                 retain_range(&mut kept, start, start + rows, |r| is_set(&mask, r - start));
-                retain_ints(&mut kept, start, values, nulls, pred);
+                retain_ints(&mut kept, start, values, present, pred);
                 let expected = (0..start).chain(kept_of(values).into_iter().map(|r| start + r));
                 assert!(
                     selected(&kept).into_iter().eq(expected),
@@ -814,7 +814,7 @@ fn a_predicate_keeps_the_same_rows_however_many_are_selected() {
             let column = WcolColumn::DictId {
                 column: 0,
                 ids: &ids,
-                nulls: &nulls,
+                present: &present,
                 dictionary: DictRef::Shared(&entries),
             };
             apply(filter, column, &mut kept);

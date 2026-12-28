@@ -8,8 +8,8 @@ use crate::arena::Arena;
 use crate::codec::Decompressor;
 use crate::encoding::Encoding;
 use crate::footer::PageRanges;
+use crate::fusion::{ColumnPlan, ColumnPreds, PageKernel};
 use crate::page::{self, DataPage, Kind};
-use crate::state::{ColumnPlan, ColumnPreds, PageKernel};
 use crate::Malformed;
 
 /// What a column's pages are loaded with. One page loads at a time: a column that has begun

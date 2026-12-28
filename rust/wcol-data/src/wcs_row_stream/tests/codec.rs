@@ -8,12 +8,12 @@ use crate::wcs::FRAME_DICTIONARY;
 #[test]
 fn a_partition_stream_sends_only_the_entries_its_rows_reference() {
     let scan_dict = dict_bytes(&[b"a", b"bb", b"ccc", b"dddd", b"eeeee", b"ffffff"]);
-    let batch = |scope: u32, ids: Vec<u32>, nulls: Vec<u8>| {
+    let batch = |scope: u32, ids: Vec<u32>, present: Vec<u8>| {
         let _rows = ids.len();
         let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
             3,
             ids,
-            nulls,
+            present,
             scan_dict.clone(),
         )])
         .unwrap();
@@ -227,12 +227,12 @@ fn a_scope_left_is_forgotten_at_both_ends_and_may_return() {
 /// single stream and on a partition's, beside a scope whose dictionary has entries.
 #[test]
 fn an_empty_dictionary_goes_as_a_frame_of_no_entries() {
-    let batch = |scope: u32, entries: &[&[u8]], nulls: Vec<u8>| {
-        let rows = nulls.len();
+    let batch = |scope: u32, entries: &[&[u8]], present: Vec<u8>| {
+        let rows = present.len();
         let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
             0,
             vec![0; rows],
-            nulls,
+            present,
             dict_bytes(entries),
         )])
         .unwrap();
@@ -324,17 +324,17 @@ fn random_mixed_batches_round_trip() {
         let mut columns = Vec::new();
         let scope = (next() % 3) as u32 + 1;
         let mut i64s = Vec::with_capacity(rows);
-        let mut i_nulls = Vec::with_capacity(rows);
+        let mut i_present = Vec::with_capacity(rows);
         let mut f64s = Vec::with_capacity(rows);
-        let mut f_nulls = Vec::with_capacity(rows);
+        let mut f_present = Vec::with_capacity(rows);
         let mut offsets = vec![0u32];
         let mut bytes = Vec::new();
-        let mut u_nulls = Vec::with_capacity(rows);
+        let mut u_present = Vec::with_capacity(rows);
         let mut ids = Vec::with_capacity(rows);
-        let mut d_nulls = Vec::with_capacity(rows);
+        let mut d_present = Vec::with_capacity(rows);
         for _ in 0..rows {
             i64s.push(next() as i64);
-            i_nulls.push(if next() % 5 == 0 { 0 } else { 1 });
+            i_present.push(if next() % 5 == 0 { 0 } else { 1 });
             let bits = match next() % 5 {
                 0 => 0.0f64.to_bits(),
                 1 => (-0.0f64).to_bits(),
@@ -343,21 +343,21 @@ fn random_mixed_batches_round_trip() {
                 _ => next(),
             };
             f64s.push(f64::from_bits(bits));
-            f_nulls.push(if next() % 4 == 0 { 0 } else { 1 });
+            f_present.push(if next() % 4 == 0 { 0 } else { 1 });
             let sample = samples[(next() as usize) % samples.len()];
             bytes.extend_from_slice(sample);
             offsets.push(bytes.len() as u32);
-            u_nulls.push(if next() % 3 == 0 { 0 } else { 1 });
+            u_present.push(if next() % 3 == 0 { 0 } else { 1 });
             ids.push((next() % 3) as u32);
-            d_nulls.push(if next() % 6 == 0 { 0 } else { 1 });
+            d_present.push(if next() % 6 == 0 { 0 } else { 1 });
         }
-        columns.push(OwnedColumn::i64(0, i64s, i_nulls));
-        columns.push(OwnedColumn::f64(1, f64s, f_nulls));
-        columns.push(OwnedColumn::utf8(2, offsets, bytes, u_nulls));
+        columns.push(OwnedColumn::i64(0, i64s, i_present));
+        columns.push(OwnedColumn::f64(1, f64s, f_present));
+        columns.push(OwnedColumn::utf8(2, offsets, bytes, u_present));
         columns.push(OwnedColumn::dict_id(
             3,
             ids,
-            d_nulls,
+            d_present,
             dict_bytes(&[b"a", "é".as_bytes(), b""]),
         ));
         let mut batch = OwnedWcolBatch::of_columns(columns).unwrap();

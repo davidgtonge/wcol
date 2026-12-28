@@ -26,9 +26,9 @@ fn catalog() -> Vec<CatalogColumn> {
 #[test]
 fn a_rows_hash_is_its_groups() {
     let ints = [7i64, -3, 0, 7, 1 << 40];
-    let int_nulls = [1u8, 1, 0, 1, 1];
+    let int_present = [1u8, 1, 0, 1, 1];
     let texts = ["ab", "", "zz", "ab", "q"];
-    let text_nulls = [1u8, 1, 1, 0, 1];
+    let text_present = [1u8, 1, 1, 0, 1];
     let mut offsets = vec![0u32];
     let mut bytes = Vec::new();
     for text in texts {
@@ -39,14 +39,14 @@ fn a_rows_hash_is_its_groups() {
         WcolColumn::I64 {
             column: 0,
             values: IntValues::I64(&ints),
-            nulls: &int_nulls,
+            present: &int_present,
         },
         WcolColumn::Utf8 {
             column: 1,
             offsets: &offsets,
             lengths: None,
             bytes: &bytes,
-            nulls: &text_nulls,
+            present: &text_present,
         },
     ];
     let batch = WcolBatch {
@@ -55,8 +55,8 @@ fn a_rows_hash_is_its_groups() {
         columns: &columns,
     };
     let part = |r: usize, column: u32| match column {
-        0 if int_nulls[r] != 0 => Part::Int(ints[r]),
-        1 if text_nulls[r] != 0 => Part::Bytes(texts[r].as_bytes()),
+        0 if int_present[r] != 0 => Part::Int(ints[r]),
+        1 if text_present[r] != 0 => Part::Bytes(texts[r].as_bytes()),
         _ => Part::Null,
     };
     let rows = [0u32, 1, 2, 3, 4];
@@ -103,13 +103,13 @@ fn a_batch_hashes_alike_after_another() {
         (vec!["b", "c"], 1),
     ] {
         let hashes = &mut hashers[at];
-        let (offsets, bytes, nulls) = text_batch(&texts);
+        let (offsets, bytes, present) = text_batch(&texts);
         let columns = [WcolColumn::Utf8 {
             column: 1,
             offsets: &offsets,
             lengths: None,
             bytes: &bytes,
-            nulls: &nulls,
+            present: &present,
         }];
         let batch = WcolBatch {
             row_count: texts.len(),

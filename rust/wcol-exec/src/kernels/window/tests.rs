@@ -10,9 +10,9 @@ use wcol_data::{OwnedColumn, OwnedWcolBatch, SelectionMask, WcolColumn};
 fn batch(columns: &[&[Option<i64>]]) -> OwnedWcolBatch {
     let mut made = Vec::new();
     for (id, values) in columns.iter().enumerate() {
-        let nulls = values.iter().map(|v| u8::from(v.is_some())).collect();
+        let present = values.iter().map(|v| u8::from(v.is_some())).collect();
         let values = values.iter().map(|v| v.unwrap_or(0)).collect();
-        made.push(OwnedColumn::i64(id as u32, values, nulls));
+        made.push(OwnedColumn::i64(id as u32, values, present));
     }
     OwnedWcolBatch::of_columns(made).unwrap()
 }
@@ -24,10 +24,10 @@ fn cells(batch: &OwnedWcolBatch, column: u32) -> Vec<String> {
     let col = view.columns.iter().find(|c| c.column() == column).unwrap();
     (0..view.row_count)
         .map(|row| match *col {
-            WcolColumn::I64 { nulls, .. }
-            | WcolColumn::F64 { nulls, .. }
-            | WcolColumn::Utf8 { nulls, .. }
-                if nulls[row] == 0 =>
+            WcolColumn::I64 { present, .. }
+            | WcolColumn::F64 { present, .. }
+            | WcolColumn::Utf8 { present, .. }
+                if present[row] == 0 =>
             {
                 "NULL".to_string()
             }
@@ -320,7 +320,7 @@ fn add(rows: &mut OwnedWcolBatch, column: OwnedColumn) {
 #[test]
 fn a_cut_keeps_its_rows_whole_and_text_as_text() {
     let mut rows = batch(&[&[Some(1); 5]]);
-    let text = |out: &mut OwnedWcolBatch, column, values: [&str; 5], nulls| {
+    let text = |out: &mut OwnedWcolBatch, column, values: [&str; 5], present| {
         let ends = values.iter().scan(0, |end, value| {
             *end += value.len() as u32;
             Some(*end)
@@ -328,7 +328,7 @@ fn a_cut_keeps_its_rows_whole_and_text_as_text() {
         let offsets = std::iter::once(0).chain(ends).collect();
         add(
             out,
-            OwnedColumn::utf8(column, offsets, values.concat().into_bytes(), nulls),
+            OwnedColumn::utf8(column, offsets, values.concat().into_bytes(), present),
         );
     };
     let past = "99999999999999999999";

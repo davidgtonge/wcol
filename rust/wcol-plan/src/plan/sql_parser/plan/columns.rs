@@ -65,7 +65,7 @@ impl<'q, 'a> Columns<'q, 'a> {
             },
             Expr::Binary { op, left, right } => match op {
                 BinOp::Add => self.arithmetic(ArithOp::Add, left, right),
-                BinOp::Neg if self.number_kind(right) == NumberKind::Double => {
+                BinOp::Neg if self.number_kind(right).has_signed_zero() => {
                     self.arithmetic(ArithOp::Mul, right, &Expr::Int(-1))
                 }
                 BinOp::Sub | BinOp::Neg => self.arithmetic(ArithOp::Sub, left, right),

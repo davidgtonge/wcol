@@ -6,7 +6,7 @@ use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::output::{output_name, unfiltered};
 use super::scaled::{literal, Groups, Held};
-use super::{Column, Columns, NotNumbers, NumberKind, Numbers, PlanError, TYPED};
+use super::{Column, Columns, NotNumbers, Numbers, PlanError, TYPED};
 use crate::plan::logical::Having;
 use crate::plan::sql_parser::unnest::reads;
 use crate::plan::sql_parser::walk::{children, visit_mut};
@@ -195,7 +195,7 @@ pub(super) fn group_operand(
             op: BinOp::Neg,
             right,
             ..
-        } if cols.number_kind(right) == NumberKind::Double => {
+        } if cols.number_kind(right).has_signed_zero() => {
             return groups.compute(ValueOp::Mul, right, &Expr::Int(-1), cols);
         }
         Expr::Binary { op, left, right } => {

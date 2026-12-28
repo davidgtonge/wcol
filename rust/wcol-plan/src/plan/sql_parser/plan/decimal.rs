@@ -27,13 +27,15 @@ pub enum NumberKind {
     Decimal,
     /// A DECIMAL, and the double nearest it: a literal such as 0.35.
     Nearest,
+    /// A FLOAT, or what doubles compute from one, which DuckDB rounds to 32 bits.
+    Single,
     Double,
     /// A DECIMAL computed from a [`NumberKind::Nearest`], and a double that may be neither its
     /// value nor the nearest to it.
     Near,
 }
 use super::Numbers;
-use NumberKind::{Decimal, Double, Integer, Near, Nearest, Scaled};
+use NumberKind::{Decimal, Double, Integer, Near, Nearest, Scaled, Single};
 
 impl NumberKind {
     /// The kind of a result computed from this one, otherwise of its kind.
@@ -44,10 +46,15 @@ impl NumberKind {
         }
     }
 
+    /// Whether a zero of this kind has a sign.
+    pub(super) fn has_signed_zero(self) -> bool {
+        matches!(self, Single | Double)
+    }
+
     /// The kind of a number between two of this one.
     fn between(self) -> Self {
         match self {
-            Scaled => Scaled,
+            Scaled | Single => self,
             _ => Double,
         }
     }
@@ -137,13 +144,14 @@ impl Columns<'_, '_> {
             Expr::Binary { op, left, right } => {
                 let kind = self.greatest_kind([&**left, &**right]);
                 match op {
-                    BinOp::Div => kind.cast(Double),
+                    BinOp::Div if kind != Single => kind.cast(Double),
                     _ => kind.computed(),
                 }
             }
             Expr::Agg { func, arg, .. } => match func {
                 AggFn::Count | AggFn::ApproxDistinct => Integer,
                 AggFn::Avg => self.number_kind(arg).computed().cast(Double),
+                AggFn::Sum if self.number_kind(arg) == Single => Double,
                 AggFn::Spread(_) => Double,
                 AggFn::Sum | AggFn::Min | AggFn::Max => self.number_kind(arg).computed(),
                 AggFn::Quantile(_) => self.number_kind(arg).between(),
@@ -189,6 +197,7 @@ impl Columns<'_, '_> {
             // Of 0.125, the double nearest 0.13.
             Some(Round) => match first() {
                 Decimal => Nearest,
+                Single => Double,
                 kind => kind,
             },
             Some(Sqrt | Ln | Log | Log10 | Exp | Power | Epoch) => Double,

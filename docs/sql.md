@@ -173,6 +173,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - A `DATE` or `TIMESTAMP` moved by an [`INTERVAL`](#computing) compares as the `TIMESTAMP` it is: `d < DATE '2013-07-20' + INTERVAL 1 MONTH`.
 - Digits past a microsecond are dropped, as in DuckDB, except next to a column of nanoseconds.
 - A column of plain whole numbers next to `'2020-01-02'` is read as days since 1970.
+- A number next to a `FLOAT`, as in `f = 0.1`, is the `FLOAT` nearest it, as in DuckDB. One with an exponent, such as `1e-1`, is a `DOUBLE`, and no `FLOAT` is equal to 0.1 as a `DOUBLE`.
 - A `DECIMAL` compares exactly: `dec = 1.155` on a `DECIMAL(4, 2)` matches no row, and `dec > 1.155` matches the rows above 1.15.
 - `TRUE` and `FALSE` are the numbers 1 and 0, which a `BOOLEAN` column holds. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
 - A `UUID` cannot be compared with a text.
@@ -181,6 +182,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 
 - `MIN`, `MAX`, `COUNT`, `COUNT(DISTINCT x)`, `GROUP BY` and `ORDER BY` take every type.
 - `SUM` and `AVG` take numbers and `DECIMAL`. The `AVG` of a `DECIMAL` is a float.
+- A `FLOAT` is computed with as a `DOUBLE`, where [DuckDB](queries.md#differences-from-duckdb) rounds each result to 32 bits. It prints as one too: 0.1 is `0.10000000149011612`.
 - Arithmetic of a `DECIMAL` is exact. `+`, `-` and `%` keep as many digits after the point as the side with more, and `*` as many as both together. Next to a float, or divided, it becomes a float. `ABS`, `SIGN`, `GREATEST`, `LEAST`, `CASE`, `COALESCE` and `NULLIF` take one too. The `DECIMAL` a subquery gives, as `(SELECT MAX(price) FROM t)`, is exact as well.
 - A `DECIMAL` computed for a row has at most 18 digits after its point and must fit in 64 bits, or the query fails. DuckDB has 38 digits and 128 bits. A `SUM` may be larger.
 - An integer `SUM` past 64 bits that a subquery gives is exact as a result column and in a comparison. In arithmetic, `CASE`, `COALESCE`, `GREATEST` or `LEAST` of a row it is the float nearest it.

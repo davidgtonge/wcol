@@ -599,7 +599,8 @@ mod tests {
             Some("_col0")
         );
         for time in ["CURRENT_TIMESTAMP", "now()", "LOCALTIMESTAMP"] {
-            assert!(parsed(&format!("SELECT {time}")).is_err(), "{time}");
+            let sql = format!("SELECT {time}");
+            assert!(parsed(&sql).is_err(), "{time}");
         }
     }
 

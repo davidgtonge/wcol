@@ -381,7 +381,7 @@ fn answers_trinos_sql_as_trino_does() {
                 &[table("t", name)],
                 Sql {
                     dialect,
-                    ..text.into()
+                    ..(*text).into()
                 },
                 workers,
             );

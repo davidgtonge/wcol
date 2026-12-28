@@ -243,7 +243,7 @@ fn typing_an_answer_refuses_sql_that_does_not_parse_as_planning_does() {
         row_groups: Vec::new(),
         deleted: Vec::new(),
         chunks: Vec::new(),
-        extremes: Vec::new(),
+        split_hints: Vec::new(),
     };
     let host = request(job_sources(body).unwrap().0, vec![Arc::new(footer)], 1);
     let typed = answer_types(&host, &[]).unwrap_err();

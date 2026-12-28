@@ -247,7 +247,7 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
         field_ids: Vec::new(),
         row_groups: vec![10; chunks.len()],
         chunks,
-        extremes: Vec::new(),
+        split_hints: Vec::new(),
         deleted: Vec::new(),
     }
 }

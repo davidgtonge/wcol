@@ -7,7 +7,7 @@ use wcol::remote::{open_parquet, Ranges};
 use wcol_cache::Kept;
 use wcol_data::error::WcolResult;
 use wcol_data::stop::Until;
-use wcol_parquet::footer_plan::{Bounds, Extremes, Plan};
+use wcol_parquet::footer_plan::{Bounds, Plan, SplitHint};
 use wcol_remote::concurrent;
 use wcol_remote::s3::{Buckets, Object, S3};
 
@@ -55,13 +55,13 @@ impl Footers {
 }
 
 /// The heap a parsed footer holds, near enough to bound what is kept by: its column chunks, row
-/// groups, leaves and each leaf's extremes.
+/// groups, leaves and each leaf's split hint.
 fn plan_bytes(plan: &Plan) -> u64 {
-    let extremes = plan.extremes.iter().map(|extremes| match extremes {
-        Extremes::Bytes(Bounds { min, max }) => {
+    let hints = plan.split_hints.iter().map(|hint| match hint {
+        SplitHint::Bytes(Bounds { min, max }) => {
             [min, max].into_iter().flatten().map(Vec::len).sum()
         }
-        Extremes::Unknown | Extremes::Float(_) => 0,
+        SplitHint::Unknown | SplitHint::Float(_) => 0,
     });
     let names: usize = plan.leaves.iter().map(|leaf| leaf.name.len()).sum();
     let bytes = size_of_val(plan.chunks.as_slice())
@@ -69,7 +69,7 @@ fn plan_bytes(plan: &Plan) -> u64 {
         + size_of_val(plan.leaves.as_slice())
         + size_of_val(plan.field_ids.as_slice())
         + names
-        + size_of_val(plan.extremes.as_slice())
-        + extremes.sum::<usize>();
+        + size_of_val(plan.split_hints.as_slice())
+        + hints.sum::<usize>();
     bytes as u64
 }

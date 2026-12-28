@@ -4,7 +4,7 @@ use crate::plan::physical_plan::{LeafStats, ParquetMetadataCatalog, PlaceError};
 use wcol_data::catalog::PhysicalType;
 use wcol_exec::kernels::range::compare_composite;
 use wcol_exec::program::types::{SortKey, SortTarget};
-use wcol_parquet::footer_plan::{Bounds, Extremes};
+use wcol_parquet::footer_plan::{Bounds, SplitHint};
 use wcol_predicate::Literal;
 
 /// Footer samples drawn per sort key.
@@ -91,12 +91,12 @@ fn scalar_at_quantile(
         return Ok(Some(Literal::Int(min.saturating_add_unsigned(offset))));
     }
     let text = leaf.physical.is_some_and(PhysicalType::is_bytes);
-    Ok(match &leaf.extremes {
-        Extremes::Float(Bounds {
+    Ok(match &leaf.split_hint {
+        SplitHint::Float(Bounds {
             min: Some(min),
             max: Some(max),
         }) if max >= min => Some(Literal::float(min + (max - min) * t)),
-        Extremes::Bytes(Bounds {
+        SplitHint::Bytes(Bounds {
             min: Some(min),
             max: Some(max),
         }) => Some(Literal::Text(interpolate_bytes(min, max, t))),
@@ -221,6 +221,27 @@ mod tests {
     }
 
     #[test]
+    fn a_float_splits_between_its_bounds_and_not_without_both() {
+        let keys = [SortKey {
+            target: SortTarget::Column(0),
+            order: KeyOrder::ASCENDING,
+        }];
+        let samples = |min, max| {
+            let metadata = ParquetMetadataCatalog {
+                leaves: vec![LeafStats {
+                    split_hint: SplitHint::Float(Bounds { min, max }),
+                    ..LeafStats::of(PhysicalType::Double)
+                }],
+                ..Default::default()
+            };
+            footer_composite_samples(&keys, &metadata, 3).unwrap()
+        };
+        let quarters = [-1.0, 0.0, 1.0].map(|at| vec![Literal::float(at)]);
+        assert_eq!(samples(Some(-2.0), Some(2.0)), Some(quarters.to_vec()));
+        assert_eq!(samples(Some(-2.0), None), None);
+    }
+
+    #[test]
     fn text_bounds_use_lexicographic_footer_bytes() {
         let keys = vec![SortKey {
             target: SortTarget::Column(0),
@@ -231,7 +252,7 @@ mod tests {
             objects: Vec::new(),
             leaves: vec![LeafStats {
                 distinct_upper: Some(100),
-                extremes: Extremes::Bytes(Bounds {
+                split_hint: SplitHint::Bytes(Bounds {
                     min: Some(b"a".to_vec()),
                     max: Some(b"z".to_vec()),
                 }),

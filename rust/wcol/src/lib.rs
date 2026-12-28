@@ -37,3 +37,8 @@ pub use wcol_parquet::Plan as ParquetPlan;
 pub use wcol_plan::plan::job::{Job, PlannerHints};
 pub use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 pub use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile, TaskProgram};
+
+/// Its README's example, compiled as a test.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

@@ -661,6 +661,29 @@
 {"id":"DW142","ordered":true,"rows":[[0,0,1,0],[1,0,1,1],[2,0,1,1],[4,0,1,1]]}
 {"id":"DW143","ordered":true,"rows":[[0,1,null,1,1],[1,0,null,0,1],[2,0,null,null,1],[3,null,null,null,1],[4,0,null,null,1]]}
 {"id":"DW144","rows":[[40]]}
+{"id":"NU1","ordered":true,"rows":[[0,null,null,null,null,null,null,null],[1,null,null,null,null,null,null,null],[2,null,null,null,null,null,null,null]]}
+{"id":"NU2","ordered":true,"rows":[[null,0,null,7],[null,1,null,7],[null,2,null,7],[null,3,null,7],[null,4,null,6],[null,5,null,6]]}
+{"id":"NU3","rows":[[0,40,null,null,0,null]]}
+{"id":"NU4","ordered":true,"rows":[[0,"paid",null,"2026-01-01 10:00:00.000001",0],[1,"open",null,"2026-01-16 11:07:19.000001",4.625],[2,null,"2026-01-23",null,null],[3,null,"2026-02-03",null,null]]}
+{"id":"NU5","rows":[[null,4,6],[null,5,6],[null,null,6],[null,0,7],[null,1,7],[null,2,7],[null,3,7],["paid",null,11],["void",null,11],["open",null,12]]}
+{"id":"NU6","ordered":true,"rows":[[null,0],[null,1],[null,2]]}
+{"id":"NU7","ordered":true,"rows":[[0,1,"x",null,null,"2026-01-02",0,"z",0],[1,1,"x",null,null,"2026-01-02",1,"z",0],[2,1,"x",null,null,"2026-01-02",null,"z",0]]}
+{"id":"NU8","rows":[[4]]}
+{"id":"NU9","ordered":true,"rows":[[0,"2026-01-01 00:00:00",0],[1,"2026-01-12 00:00:00",1],[2,"2026-01-23 00:00:00",null]]}
+{"id":"NU10","ordered":true,"rows":[[null,0,null,7],[null,1,null,7],[null,2,null,7],[null,3,null,7],[null,4,null,6],[null,5,null,6]]}
+{"id":"NU11","ordered":true,"rows":[[null,0,null],[null,1,null],[null,2,null],[null,3,null],[null,4,null],[null,5,null]]}
+{"id":"NU12","rows":[[0,null,1,null],[1,null,1,null],[2,null,1,null],[3,null,1,null],[4,null,1,null],[5,null,1,null]]}
+{"id":"NU13","rows":[["1900-01-01 00:00:00","1900-01-02"]]}
+{"id":"NU14","ordered":true,"rows":[]}
+{"id":"NU15","ordered":true,"rows":[[0,null,null,null,null],[1,null,null,null,null],[2,null,"2026-01-23","2026-01-31 12:14:38.000001",9.25],[3,"open","2026-02-03","2026-02-15 13:21:57.000001",1.25]]}
+{"id":"NU16","ordered":true,"rows":[[0,0,0,null,0],[1,1,0.0031,null,4.625],[2,2,0.0062,null,9.25],[3,3,0.0093,null,1.25]]}
+{"id":"NU17","rows":[[null,4875.42,150,null]]}
+{"id":"NU18","ordered":true,"rows":[[0,null,null,"2026-02-01 00:30:00.5+00","2026-01-01 00:00:00","2026-01-01 00:00:00"],[1,null,null,"2026-01-31 15:59:43.5+00","2026-01-12 00:00:00","2026-01-02 00:00:00"],[2,null,null,"2026-01-31 07:29:26.5+00","2026-01-23 00:00:00","2026-01-03 00:00:00"],[3,null,null,"2026-01-31 18:59:49.5+00","2026-02-03 00:00:00","2026-01-04 00:00:00"],[4,"1970-01-01 00:00:00.75",null,null,"2026-01-05 00:00:00",null],[5,"1970-01-01 00:00:01","2026-01-31 21:59:55.5+00","2026-01-31 21:59:55.5+00","2026-01-16 00:00:00",null]]}
+{"id":"NU19","ordered":true,"rows":[[0,null,null,0,0],[1,-8952.72,null,0.0031,1],[2,-7905.43,-7905.43,0.0062,2],[3,-6858.14,-6858.14,0.0093,3]]}
+{"id":"NU20","ordered":true,"rows":[[1],[7],[13],[19],[25],[31],[37]]}
+{"id":"NU21","ordered":true,"rows":[[0,0,0],[1,1,4.625],[2,2,9.25],[3,null,null]]}
+{"id":"NU22","ordered":true,"rows":[[0,"2026-02-01 00:30:00.5+00","1970-01-01 00:00:08.75",null],[1,"2026-01-31 22:59:57.5+00","1970-01-01 00:00:09",null],[2,"2026-01-31 23:29:58.5+00","1970-01-01 00:00:09.25",null],[3,"2026-01-31 23:59:59.5+00","1970-01-01 00:00:09.5",null],[4,"2026-01-31 19:29:50.5+00",null,null],[5,"2026-01-31 21:59:55.5+00",null,null]]}
+{"id":"NU23","ordered":true,"rows":[[0,null,null,null,null],[1,null,null,null,0],[2,null,null,null,1],[3,null,null,null,2]]}
 {"id":"T10","ordered":true,"rows":[[1,1.5],[2,2.5],[3,null],[4,0],[5,"NaN"],[6,1e+300],[7,-1],[8,2.5]]}
 {"id":"T11","ordered":true,"rows":[[1,"apple"],[2,"Banana"],[3,null],[4,"cherry pie"],[5,""],[6,"apple"],[7,"Äpfel"],[8,"naïve café"]]}
 {"id":"T12","rows":[[null,8]]}

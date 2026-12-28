@@ -204,7 +204,7 @@ impl<'a> Counted<'_, 'a> {
                     "a STDDEV, VARIANCE, COVAR or CORR beside a MEDIAN or quantile",
                 ))
             }
-            AggFn::Count | AggFn::ApproxDistinct if constant(arg) => {
+            AggFn::Count | AggFn::ApproxDistinct if is_value(arg) => {
                 return Err(PlanError::Unsupported(
                     "a COUNT(DISTINCT) of a constant beside a MEDIAN or quantile",
                 ))
@@ -288,10 +288,13 @@ impl<'a> Counted<'_, 'a> {
 
     /// The columns of `arg` as a value quantiles are of.
     fn value(&mut self, arg: &Expr<'a>) -> Result<Value<'a>, PlanError> {
-        if constant(arg) {
+        if is_value(arg) {
             return Err(PlanError::Unsupported("a MEDIAN or quantile of a constant"));
         }
-        let value = self.grouped(arg)?;
+        let value = match arg.written_null() {
+            Some(_) => self.grouped(&Expr::Null)?,
+            None => self.grouped(arg)?,
+        };
         if let Some(had) = self.values.iter().find(|had| had.value == value) {
             return Ok(*had);
         }
@@ -327,4 +330,9 @@ impl<'a> Value<'a> {
             alias: Some(name),
         })
     }
+}
+
+/// Whether `arg` is one value for all rows. NULL is none to count or to take a quantile of.
+fn is_value(arg: &Expr<'_>) -> bool {
+    constant(arg) && !arg.is_null_literal()
 }

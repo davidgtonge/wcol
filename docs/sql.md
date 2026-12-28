@@ -52,7 +52,7 @@ Refused:
 
 Runs:
 
-- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is NULL, and one of several is an error.
+- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is a NULL of its column's type, and one of several is an error.
 - A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
 - `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
 
@@ -63,7 +63,7 @@ Refused:
 - `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
 - A subquery of a `TIME` or `UUID` column, or of a `TIMESTAMP` in nanoseconds.
-- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`, and one that is NULL beside a text: `COALESCE((SELECT MAX(ts) …), '1900-01-01')`. Write `TIMESTAMP '1900-01-01'`.
+- The `DATE` or `TIMESTAMP` of a subquery in `HAVING`.
 - `NOT IN` of more than 4 MiB of values (about 65,000 numbers) with a NULL among them.
 - `GROUP BY` or `HAVING` of an alias beside several subqueries that depend on the outer row. Write the expression out.
 
@@ -180,6 +180,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - A condition is a `BOOLEAN`, and may stand where any value may: `SELECT a > b AS over, x IS NULL, status LIKE 'p%', TRUE`, `GROUP BY status = 'paid'`, `SUM(a > b)`. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
 - A `BOOLEAN` is 1 or 0 in a JSON answer, a column of a file or a condition alike. Arrow, Python, Node.js and an exported Parquet file have a boolean.
 - Beside a number a `BOOLEAN` counts as 1 or 0: `b = 1`, `COALESCE(b, 5)`. `CAST(b AS VARCHAR)` is `true` or `false`. `CAST(x AS BOOLEAN)` takes a number or a `BOOLEAN`, but not a text. Arithmetic of a `BOOLEAN`, `b + 1` or `n + (SELECT MAX(b) FROM t)`, is refused, as in DuckDB: write `CAST(b AS INTEGER) + 1`. `AVG(b)`, `MAX(b) + 1` and a `BOOLEAN` beside a `DOUBLE` or `DECIMAL` in `CASE` or `COALESCE` run, with its 1 or 0, where DuckDB refuses them.
+- `NULL` may stand where any value may, `SELECT NULL AS x` too, and `CAST(NULL AS VARCHAR)` is a `NULL` of that type. One without a cast takes the type of what it is beside, in a `CASE` or in the other queries of a `UNION`, and is an `INTEGER` alone, as in DuckDB. One with a cast gives way to a value beside it that WCOL does not cast to its type, where DuckDB may: `COALESCE(seen_at, CAST(NULL AS TIMESTAMP))` of a `TIMESTAMPTZ` is a `TIMESTAMPTZ`, and `CAST(NULL AS VARCHAR)` beside a number is a number.
 - A `UUID` cannot be compared with a text.
 
 ### Computing

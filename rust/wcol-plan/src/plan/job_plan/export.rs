@@ -20,7 +20,7 @@ use crate::plan::sql_parser::OutputItem;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
-use wcol_parquet::codec::Codec;
+use wcol_parquet::Codec;
 
 /// The next graph of a Parquet export.
 pub(super) fn plan_export(

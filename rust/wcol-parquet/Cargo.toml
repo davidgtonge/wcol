@@ -16,8 +16,8 @@ workspace = true
 default = ["gzip", "zstd"]
 gzip = ["dep:miniz_oxide", "dep:crc32fast"]
 zstd = ["dep:zstd-sys"]
-# `open_plan`, which reads a file's footer plan from disk, for the tests of the crates that plan
-# and scan. Never in a shipped build: the crate is sans-I/O.
+# What only tests call: `open_plan`, which reads a file's footer plan from disk, for the crates that
+# plan and scan, and this crate's inner modules, for its own. Never in a shipped build.
 test-support = []
 
 [dependencies]
@@ -42,6 +42,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 wcol-data = { path = "../wcol-data" }
 
 [dev-dependencies]
+# The crate's own tests and examples, with what they call of its inner modules (`test-support`).
+wcol-parquet = { path = ".", default-features = false, features = ["test-support"] }
 # gzip members to test against, with the optional header fields set.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 # ZSTD frames of every shape to test against.

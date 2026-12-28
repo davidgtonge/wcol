@@ -2,8 +2,8 @@
 
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
-use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer_plan::Leaf;
+use wcol_parquet::Physical;
 use wcol_plan::plan::held::Facts;
 
 use super::{ArrowSchema, NULLABLE};

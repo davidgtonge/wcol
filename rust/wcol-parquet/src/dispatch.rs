@@ -1,4 +1,4 @@
-//! Compose a [`PageKernel`](crate::PageKernel) with a decode consumer. Match happens once per
+//! Compose a `PageKernel` with a decode consumer. Match happens once per
 //! resume block.
 
 use wcol_data::mask::retain_row;

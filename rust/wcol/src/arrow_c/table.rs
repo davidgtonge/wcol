@@ -4,8 +4,8 @@
 use wcol_data::catalog::Logical;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::tasks::scan::held::{Bits, HeldColumn, HeldTable, HeldValues, Ints, Texts};
-use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer_plan::Leaf;
+use wcol_parquet::Physical;
 use wcol_plan::plan::held::{Facts, HeldFile, Known};
 
 use super::reader::{bad, OFFSETS};

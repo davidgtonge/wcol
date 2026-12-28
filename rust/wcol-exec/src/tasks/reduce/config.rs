@@ -311,9 +311,9 @@ pub fn combiner_config(
 /// in equal parts ([`RunParts::buffer_bytes`]), counted whether or not the task spills, and its
 /// stream pool's slots, one per input and one output
 /// (`wcol-aggregate/docs/task-memory.md`). Each growth of its table past that is granted
-/// (`SPILL_OP_GROW`), up to [`Reducer::bytes_for`]. Slots of whole frames, the native host's,
-/// add nothing; a transport that cuts frames, Workers', adds a carry of `MAX_FRAME` an input
-/// that cuts one.
+/// ([`HostOp::Grow`](crate::transport::spill::HostOp::Grow)), up to [`Reducer::bytes_for`].
+/// Slots of whole frames, the native host's, add nothing; a transport that cuts frames,
+/// Workers', adds a carry of `MAX_FRAME` an input that cuts one.
 pub fn task_bytes(config: &Config, slots: Slots, parts: RunParts) -> Result<usize, ConfigError> {
     let inputs = config.inputs.checked_mul(slots.input);
     Reducer::floor_bytes(config)?
@@ -377,19 +377,19 @@ pub fn schema(
             })
     };
     // A hashed value, the only key part, is an integer, as the scans key it.
-    let string_keys = mask(&|c| c.kind == ColumnKind::Text && !hashed);
-    let float_keys = mask(&|c| c.kind == ColumnKind::Number && PhysicalType::is_float(c.physical));
+    let string_keys = mask(&|c| c.kind() == ColumnKind::Text && !hashed);
+    let float_keys = mask(&|c| PhysicalType::is_float(c.physical));
     let specs = aggregates
         .iter()
         .map(|agg| {
             // Checked: every aggregate but COUNT(*) names a column.
             let id = || agg.column.ok_or(Unsupported::Invalid("no column".into()));
             let numeric = |int: Agg, float: Agg| match column(id()?)? {
-                c if c.kind != ColumnKind::Number => Err(Unsupported::NotANumber(id()?)),
+                c if c.kind() != ColumnKind::Number => Err(Unsupported::NotANumber(id()?)),
                 c if PhysicalType::is_float(c.physical) => Ok(float),
                 _ => Ok(int),
             };
-            let extreme = |int: Agg, float: Agg, text: Agg| match column(id()?)?.kind {
+            let extreme = |int: Agg, float: Agg, text: Agg| match column(id()?)?.kind() {
                 ColumnKind::Text => Ok(text),
                 ColumnKind::Number => numeric(int, float),
             };

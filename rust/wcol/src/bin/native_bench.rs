@@ -59,11 +59,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Out, Runner};
+use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Runner};
 use wcol::query::BATCH_ROWS;
 use wcol_data::error::ErrorClass;
 use wcol_host::alloc_track;
-use wcol_host::run_native::{Executor, NativeRun, Order, Source, Threads};
+use wcol_host::run_native::{Executor, Order, Source, TaskRun, Threads};
 use wcol_host::usage::usage;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::{parse_hints, Host, Job, PlannerHints};
@@ -304,10 +304,9 @@ fn counted(
         (ran, before, alloc_track::snapshot())
     });
     let ran = ran.map_err(|why| report("run failed", why.to_string()))?;
-    let per_task = |field: fn(&NativeRun<Out>) -> &Vec<u64>| -> Vec<u64> {
-        ran.graphs
-            .iter()
-            .flat_map(|graph| field(&graph.run).iter().copied())
+    let per_task = |field: fn(&TaskRun) -> u64| -> Vec<u64> {
+        (ran.graphs.iter())
+            .flat_map(|graph| graph.run.tasks.iter().map(field))
             .collect()
     };
     // Every byte the engine allocates is counted in a reservation: a task's floor and grants,
@@ -323,9 +322,9 @@ fn counted(
     let memory = json!({
         "peak_bytes": peak,
         "allocations": after.allocations - before.allocations,
-        "task_open_bytes": per_task(|run| &run.task_open_bytes),
-        "task_heap_bytes": per_task(|run| &run.task_heap_bytes),
-        "task_held_bytes": per_task(|run| &run.task_held_bytes),
+        "task_open_bytes": per_task(|task| task.open_bytes),
+        "task_heap_bytes": per_task(|task| task.heap_bytes),
+        "task_held_bytes": per_task(|task| task.held_bytes),
         "process": process.map(|process| process.json(before.live_bytes)),
     });
     Ok(Counted {

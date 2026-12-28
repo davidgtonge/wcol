@@ -38,7 +38,7 @@ pub fn hashes_text_distinct(
             .all(|agg| agg.kind == AggKind::CountDistinct)
         && distinct
             .and_then(|column| catalog.get(column as usize))
-            .is_some_and(|column| column.kind == ColumnKind::Text)
+            .is_some_and(|column| column.kind() == ColumnKind::Text)
 }
 
 /// The number of `kind` in a job's partials.

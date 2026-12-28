@@ -18,7 +18,7 @@ use crate::transport::port_budget::Slots;
 use crate::transport::spill::{Grant, Room};
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_data::error::ErrorClass;
 use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
@@ -514,7 +514,6 @@ fn a_rows_output_builds_every_batch_s_column_views_in_one_room() {
 /// filter's mask of it, and refused, it fails.
 #[test]
 fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
-    use crate::transport::spill::decode_grow;
     let ScanOutput::Rows(rows) = top_k(3) else {
         unreachable!("a top-k is a rows output")
     };
@@ -534,7 +533,7 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
         let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
         output.room = Room::new(0);
         output.take(&batch, residual).unwrap();
-        let plan = decode_grow(output.growing().expect("the first row asks")).unwrap();
+        let plan = output.growing().expect("the first row asks");
         assert!(plan.extra_bytes > 0);
         assert!(output.holding());
         if !granted {
@@ -567,7 +566,6 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
 /// it copies the batch, and refused, it fails. A batch that fits the room is copied at once.
 #[test]
 fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
-    use crate::transport::spill::decode_grow;
     let ScanOutput::Rows(rows) = rows(RowSend::Coordinator) else {
         unreachable!("a rows output")
     };
@@ -594,7 +592,7 @@ fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
     for granted in [true, false] {
         let mut output = RowOutput::open(&rows, &catalog(), SLOT, 0, None).unwrap();
         output.take(&batch, None).unwrap();
-        let plan = decode_grow(output.growing().expect("its text asks")).unwrap();
+        let plan = output.growing().expect("its text asks");
         assert!(plan.extra_bytes >= 12, "{plan:?}");
         assert!(output.holding());
         assert_eq!(output.sink.pending_port(), None, "nothing is copied yet");
@@ -658,7 +656,6 @@ fn numbers(names: &[&str]) -> Vec<CatalogColumn> {
         .iter()
         .map(|name| CatalogColumn {
             name: (*name).into(),
-            kind: ColumnKind::Number,
             physical: INT64,
             type_length: 0,
             logical: wcol_data::catalog::Logical::None,
@@ -831,7 +828,6 @@ fn a_text_min_too_long_to_hold_is_refused() {
     let mut catalog = numbers(&["g"]);
     catalog.push(CatalogColumn {
         name: "s".into(),
-        kind: ColumnKind::Text,
         physical: PhysicalType::ByteArray,
         type_length: 0,
         max_def: 1,

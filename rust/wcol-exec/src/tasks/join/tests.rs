@@ -1,6 +1,6 @@
 use super::*;
 use crate::program::compute::{ColumnExpr, Computed};
-use crate::program::error::tests::assert_refuses_damage;
+use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
 use crate::program::stream_program::{plan_operator, OP_JOIN};
 use crate::stream_pool::{PoolPorts, StreamPoolSession};
 use crate::tasks::output::combine::{route, RowHashes};
@@ -8,13 +8,10 @@ use crate::tasks::output::Written;
 use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
 use crate::testutil::{drive_pool_growing, SLOT_BYTES};
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, HostAnswer, RunParts,
-    SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
-};
+use crate::transport::spill::{HostAnswer, HostOp, Run, RunParts};
 use std::collections::HashMap;
 use std::sync::Arc;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{
     DictEntries, IntValues, OwnedColumn, OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress,
@@ -29,7 +26,6 @@ const SLOT: usize = 16 << 10;
 fn catalog() -> Vec<CatalogColumn> {
     let column = |name: &str| CatalogColumn {
         name: name.into(),
-        kind: ColumnKind::Number,
         physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
@@ -201,7 +197,7 @@ fn run_within(
     let mut ended = vec![false; inputs.len()];
     let mut out = vec![Vec::new(); outputs];
     let mut slot = vec![0u8; SLOT];
-    let mut runs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut runs: HashMap<Run, Vec<u8>> = HashMap::new();
     loop {
         match task.step()? {
             JoinAction::Write { port } => match task.write(port, &mut slot)? {
@@ -225,7 +221,6 @@ fn run_within(
             JoinAction::Host => {
                 let answer = match task.growth() {
                     Some(plan) => {
-                        let plan = decode_grow(plan).unwrap();
                         let ok = plan.bytes() <= room;
                         room -= if ok { plan.extra_bytes } else { 0 };
                         HostAnswer::growth(ok)
@@ -246,24 +241,21 @@ fn run_within(
 }
 
 /// Serve the run operation `task` waits on from `runs`.
-fn serve_run(task: &mut JoinTask, runs: &mut HashMap<String, Vec<u8>>) {
+fn serve_run(task: &mut JoinTask, runs: &mut HashMap<Run, Vec<u8>>) {
     let spill = task.spilling().unwrap();
-    let plan = spill.host().plan();
-    match spill.host().op_code() {
-        SPILL_OP_RUN_PUT => {
-            let key = decode_run_put_open(plan).unwrap().object_key;
+    match spill.host().op() {
+        Some(HostOp::Put(put)) => {
             let bytes = spill.upload();
-            runs.entry(key).or_default().extend_from_slice(bytes);
+            runs.entry(put.run).or_default().extend_from_slice(bytes);
         }
-        SPILL_OP_RUN_READ => {
-            let read = decode_run_read_open(plan).unwrap();
-            let from = &runs[&read.object_key][read.offset as usize..];
+        Some(HostOp::Read(read)) => {
+            let from = &runs[&read.run][read.offset as usize..];
             task.spill_mut()
                 .read_into()
                 .unwrap()
                 .copy_from_slice(&from[..read.length as usize]);
         }
-        op => assert_eq!(op, SPILL_OP_RUN_COMMIT),
+        op => assert_eq!(op, Some(HostOp::Commit)),
     }
 }
 
@@ -469,9 +461,9 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     let (op, mut body) = plan_operator(&bytes).unwrap();
     assert_eq!(op, OP_JOIN);
     assert_eq!(decode_join_program(&mut body).unwrap(), program);
-    assert_refuses_damage("join program", &bytes, |bytes| {
-        Ok(decode_join_program(&mut plan_operator(bytes)?.1)?)
-    });
+    let decode = |bytes: &[u8]| Ok(decode_join_program(&mut plan_operator(bytes)?.1)?);
+    assert_refuses_damage("join program", &bytes, decode);
+    assert_refuses_version("join program", &bytes, decode);
     let kinds = [
         JoinKind::Inner,
         JoinKind::Left,
@@ -486,7 +478,6 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
         assert_eq!(decode_join_program(&mut body).unwrap(), program);
     }
     let mut text = program.clone();
-    text.catalog[2].kind = ColumnKind::Text;
     text.catalog[2].physical = PhysicalType::ByteArray;
     let mut types = program.clone();
     types.catalog[2].logical = Logical::Date;
@@ -629,8 +620,7 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
     let mut catalog = catalog();
     for name in ["ps", "pt", "bs", "bt"] {
         let mut column = catalog[0].clone();
-        (column.name, column.kind, column.physical) =
-            (name.into(), ColumnKind::Text, PhysicalType::ByteArray);
+        (column.name, column.physical) = (name.into(), PhysicalType::ByteArray);
         catalog.push(column);
     }
     for null_safe in [[false; 3], [false, true, false], [true; 3]] {
@@ -790,8 +780,7 @@ fn a_long_text_joined_to_many_rows_needs_no_more_room() {
     let mut catalog = catalog();
     for name in ["ps", "pt", "bs", "bt"] {
         let mut column = catalog[0].clone();
-        (column.name, column.kind, column.physical) =
-            (name.into(), ColumnKind::Text, PhysicalType::ByteArray);
+        (column.name, column.physical) = (name.into(), PhysicalType::ByteArray);
         catalog.push(column);
     }
     let matched: &[JoinKind] = &[JoinKind::Inner, JoinKind::Left, JoinKind::Full];

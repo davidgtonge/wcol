@@ -3,10 +3,11 @@
 use wcol_data::catalog::PhysicalType;
 use wcol_data::mask::for_each_set;
 use wcol_data::IntValues;
-use wcol_parquet::encoding::{Encoding, Physical};
-use wcol_parquet::predicate;
-use wcol_parquet::selection::Selection;
-use wcol_parquet::{ColumnPlan, ColumnPreds, PageKernel};
+use wcol_parquet::internals::encoding::plain_byte_arrays;
+use wcol_parquet::internals::fusion::{ColumnPlan, ColumnPreds, PageKernel};
+use wcol_parquet::internals::predicate;
+use wcol_parquet::internals::selection::Selection;
+use wcol_parquet::{Encoding, Physical};
 use wcol_predicate::{CmpOp, CompiledPredicate, Literal, Predicate, TextPred};
 use wcol_predicate::{IntPred, List};
 
@@ -191,7 +192,7 @@ fn borrowed_plain_bytes_eq_matches_known_values() {
     let mut at = 0;
     let mut mask = Selection::all(values.len());
     let mut row = 0usize;
-    wcol_parquet::encoding::plain_byte_arrays(&bytes, &mut at, bytes.len(), values.len(), |s| {
+    plain_byte_arrays(&bytes, &mut at, bytes.len(), values.len(), |s| {
         predicate::and_dict_run(&mut mask, row, 1, s == b"aa");
         row += 1;
     })

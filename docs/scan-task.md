@@ -933,11 +933,6 @@ one-line fix. Line numbers are as of the review.
 4. Rules written more than once. DELTA_BYTE_ARRAY page doubling: column.rs:570-573,
    lib.rs:391-393 and examples/support/mod.rs:90. The physical type to output shape mapping:
    column.rs:269-278, :289-301 and lib.rs:340-345. Make each one function.
-5. Public surface: every kernel module is `pub` (lib.rs:10-19), but the engine uses only
-   `footer`, `codec::Codec`, `column::{ColumnError, Entries, Problem}`, `schedule::Op`,
-   `encoding::Physical` and root items. Some items are `pub` only for tests:
-   `ChunkReader::rows_left` and `Arena::page`, plus `Header::decompress` and
-   `Decompressor::decompress`, the whole-slice path `rust/wcol-parquet/docs/scanner.md` says goes.
 6. State: `Scanner`'s fields are flat (lib.rs:253-285).
    - The row-group-major chunk layout is relied on, but never stated or asserted.
    - `Progress::Idle` repeats `row_groups.is_empty()`.

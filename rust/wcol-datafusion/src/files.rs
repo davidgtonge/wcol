@@ -18,7 +18,7 @@ use futures::TryStreamExt;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol::{TableFile, Threads, WcolResult};
 use wcol_data::catalog::Logical;
-use wcol_parquet::codec::Codec;
+use wcol_parquet::Codec;
 
 use crate::filter;
 use crate::select::Left;

@@ -211,7 +211,7 @@ mod moved_buffers {
         let copy = PageCopy::open(&PageCopyProgram {
             inputs: 1,
             columns: vec![crate::testutil::catalog().swap_remove(0)],
-            codec: wcol_parquet::codec::Codec::Uncompressed,
+            codec: wcol_parquet::Codec::Uncompressed,
             row_groups: vec![CopiedRowGroup {
                 input: 0,
                 rows: 4,

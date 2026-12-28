@@ -1,13 +1,12 @@
 use super::*;
-use crate::program::error::tests::assert_refuses_damage;
+use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
 use crate::program::types::{AddMultiple, AggKind, Apply, GroupValue, Operand, ValueOp};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
-use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
+use wcol_data::catalog::{Logical, PhysicalType};
 
-fn column(name: &str, kind: ColumnKind, physical: PhysicalType) -> CatalogColumn {
+fn column(name: &str, physical: PhysicalType) -> CatalogColumn {
     CatalogColumn {
         name: name.into(),
-        kind,
         physical,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
@@ -79,8 +78,8 @@ fn program() -> FinaliseProgram {
 fn groups() -> Groups {
     Groups {
         catalog: vec![
-            column("URL", ColumnKind::Text, PhysicalType::ByteArray),
-            column("UserID", ColumnKind::Number, PhysicalType::Int64),
+            column("URL", PhysicalType::ByteArray),
+            column("UserID", PhysicalType::Int64),
         ],
         group_by: vec![0],
         aggregates: vec![
@@ -222,9 +221,9 @@ fn a_streaming_finaliser_reads_one_producer() {
 #[test]
 fn a_damaged_finaliser_program_is_refused() {
     let bytes = encode_finalise_program(&program());
-    assert_refuses_damage("finaliser program", &bytes, |bytes| {
-        Ok(decode_finalise_program(bytes)?)
-    });
+    let decode = |bytes: &[u8]| Ok(decode_finalise_program(bytes)?);
+    assert_refuses_damage("finaliser program", &bytes, decode);
+    assert_refuses_version("finaliser program", &bytes, decode);
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(decode_finalise_program(&trailing).is_err());

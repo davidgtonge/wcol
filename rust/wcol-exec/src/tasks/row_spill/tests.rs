@@ -1,8 +1,5 @@
 use super::*;
-use crate::transport::spill::{
-    decode_run_put_open, decode_run_read_open, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
-    SPILL_OP_RUN_READ,
-};
+use crate::transport::spill::Run;
 use std::collections::HashMap;
 use wcol_data::OwnedColumn;
 use wcol_data::WcolColumn;
@@ -44,33 +41,27 @@ fn cells(batches: &[OwnedWcolBatch]) -> Vec<(i64, i64)> {
 }
 
 /// Serve `spill`'s waiting operation, if any, from `runs`.
-fn serve(spill: &mut RowSpill, runs: &mut HashMap<String, Vec<u8>>) {
-    match spill.host().op_code() {
-        0 => return,
-        SPILL_OP_RUN_PUT => {
-            let put = decode_run_put_open(spill.host().plan()).unwrap();
+fn serve(spill: &mut RowSpill, runs: &mut HashMap<Run, Vec<u8>>) {
+    match spill.host().op() {
+        None => return,
+        Some(HostOp::Put(put)) => {
             assert_eq!(spill.upload().len() as u64, put.byte_length);
-            let run = runs.entry(put.object_key).or_default();
+            let run = runs.entry(put.run).or_default();
             run.extend_from_slice(spill.upload());
         }
-        SPILL_OP_RUN_READ => {
-            let read = decode_run_read_open(spill.host().plan()).unwrap();
-            let from = &runs[&read.object_key][read.offset as usize..];
+        Some(HostOp::Read(read)) => {
+            let from = &runs[&read.run][read.offset as usize..];
             let into = spill.read_into().unwrap();
             assert_eq!(into.len(), read.length as usize);
             into.copy_from_slice(&from[..into.len()]);
         }
-        op => assert_eq!(op, SPILL_OP_RUN_COMMIT),
+        op => assert_eq!(op, Some(HostOp::Commit)),
     }
     spill.complete(RunOutcome::Done).unwrap();
 }
 
 /// Spill `held` whole.
-fn spill_rows(
-    spill: &mut RowSpill,
-    held: Vec<OwnedWcolBatch>,
-    runs: &mut HashMap<String, Vec<u8>>,
-) {
+fn spill_rows(spill: &mut RowSpill, held: Vec<OwnedWcolBatch>, runs: &mut HashMap<Run, Vec<u8>>) {
     spill.start(held).unwrap();
     while spill.write().unwrap() {
         serve(spill, runs);
@@ -80,7 +71,7 @@ fn spill_rows(
 /// The next part, if one is left, all of its rows read back.
 fn next_part(
     spill: &mut RowSpill,
-    runs: &mut HashMap<String, Vec<u8>>,
+    runs: &mut HashMap<Run, Vec<u8>>,
 ) -> Option<Vec<OwnedWcolBatch>> {
     let mut rows = Vec::new();
     spill.next_part().unwrap().then(|| loop {
@@ -171,7 +162,7 @@ fn an_operations_block_moves_out_and_back() {
     spill.start(vec![rows(0..100, |place| place)]).unwrap();
     let mut puts = 0;
     while spill.write().unwrap() {
-        if spill.host().op_code() == SPILL_OP_RUN_PUT {
+        if matches!(spill.host().op(), Some(HostOp::Put(_))) {
             let written = spill.upload().to_vec();
             out_and_back(&mut spill, written.len());
             assert_eq!(spill.upload(), written);
@@ -184,7 +175,9 @@ fn an_operations_block_moves_out_and_back() {
     assert!(puts > 0);
     assert!(spill.next_part().unwrap());
     assert!(matches!(spill.next_step().unwrap(), Step::Wait));
-    let read = decode_run_read_open(spill.host().plan()).unwrap();
+    let Some(HostOp::Read(read)) = spill.host().op() else {
+        panic!("{:?}", spill.host().op());
+    };
     out_and_back(&mut spill, read.length as usize);
 }
 
@@ -203,7 +196,7 @@ fn a_failed_operation_may_be_retried() {
     spill_rows(&mut spill, vec![rows(0..100, |place| place)], &mut runs);
     assert!(spill.next_part().unwrap());
     assert!(matches!(spill.next_step().unwrap(), Step::Wait));
-    assert_eq!(spill.host().op_code(), SPILL_OP_RUN_READ);
+    assert!(matches!(spill.host().op(), Some(HostOp::Read(_))));
     let failed = spill.complete(RunOutcome::Failed).unwrap_err();
     assert_eq!(failed.class(), ErrorClass::Retryable);
 }

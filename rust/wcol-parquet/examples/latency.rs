@@ -20,8 +20,7 @@ use std::time::Instant;
 
 use support::{mib, Sizing};
 use wcol_parquet::footer::Footer;
-use wcol_parquet::schedule::Op;
-use wcol_parquet::{Action, Config, Event, Fusion, Scanner};
+use wcol_parquet::{Action, Config, Event, Fusion, Op, Scanner};
 
 /// Each read's transfer rate once it starts: an assumption, not a measurement.
 const BANDWIDTH: f64 = 100e6;

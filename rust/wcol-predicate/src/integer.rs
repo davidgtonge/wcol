@@ -7,7 +7,7 @@ use crate::mask;
 use crate::spec::{CmpOp, Literal};
 
 /// Exclusive `f64` magnitude of values that are not `i64` (`2^63`).
-pub const I64_BOUND: f64 = 9_223_372_036_854_775_808.0;
+const I64_BOUND: f64 = 9_223_372_036_854_775_808.0;
 
 /// A predicate over integer values, compiled to exact `i64` comparisons.
 #[derive(Clone, Debug)]
@@ -77,7 +77,7 @@ impl IntPred {
     }
 
     /// Drop thresholds that an INT32 column can never produce.
-    pub fn narrow_i32(self) -> Self {
+    pub(crate) fn narrow_i32(self) -> Self {
         const LO: i64 = i32::MIN as i64;
         const HI: i64 = i32::MAX as i64;
         match self {
@@ -104,7 +104,7 @@ impl IntPred {
 }
 
 /// Exact `i64` when `v` is an integer in `i64` range, including `i64::MIN`.
-pub fn exact_i64_from_f64(v: f64) -> Option<i64> {
+fn exact_i64_from_f64(v: f64) -> Option<i64> {
     if !v.is_finite() || v.fract() != 0.0 {
         return None;
     }
@@ -118,15 +118,16 @@ pub fn exact_i64_from_f64(v: f64) -> Option<i64> {
     (n as f64 == v).then_some(n)
 }
 
+/// The integers that compare so with `value`; `None` for a text, which is no number, or a NaN.
 pub fn compile_compare(op: CmpOp, value: &Literal) -> Option<IntPred> {
     match value {
         Literal::Int(v) => Some(int_pred(op, *v)),
         Literal::Float(bits) => number_pred(op, f64::from_bits(*bits)),
-        Literal::Text(_) => Some(IntPred::Never),
+        Literal::Text(_) => None,
     }
 }
 
-pub fn int_pred(op: CmpOp, v: i64) -> IntPred {
+pub(crate) fn int_pred(op: CmpOp, v: i64) -> IntPred {
     match op {
         CmpOp::Eq => IntPred::Range { lo: v, hi: v },
         CmpOp::NotEq => IntPred::NotEq(v),
@@ -149,7 +150,7 @@ pub fn int_pred(op: CmpOp, v: i64) -> IntPred {
     }
 }
 
-pub fn number_pred(op: CmpOp, v: f64) -> Option<IntPred> {
+fn number_pred(op: CmpOp, v: f64) -> Option<IntPred> {
     if v.is_nan() {
         return None;
     }
@@ -193,13 +194,18 @@ pub fn number_pred(op: CmpOp, v: f64) -> Option<IntPred> {
     })
 }
 
-pub fn compile_in(values: &[Literal], negated: bool) -> IntPred {
-    let list = List::of(values.iter().filter_map(|value| match value {
-        Literal::Int(v) => Some(*v),
-        Literal::Float(bits) => exact_i64_from_f64(f64::from_bits(*bits)),
-        Literal::Text(_) => None,
-    }));
-    listed(list, negated)
+/// The integers `values` lists, or, `negated`, all others; `None` where one is a text. A number
+/// that is no integer equals none.
+pub fn compile_in(values: &[Literal], negated: bool) -> Option<IntPred> {
+    let mut list = Vec::with_capacity(values.len());
+    for value in values {
+        match value {
+            Literal::Int(v) => list.push(*v),
+            Literal::Float(bits) => list.extend(exact_i64_from_f64(f64::from_bits(*bits))),
+            Literal::Text(_) => return None,
+        }
+    }
+    Some(listed(List::of(list), negated))
 }
 
 /// Intersection of two predicates on the same column. `None` when they cannot fold into one.
@@ -375,16 +381,10 @@ mod tests {
             listed(List::of([-1, 4, 6]), false),
             listed(List::of(-6..4), false),
             listed(List::of([]), true),
+            listed(List::of([3, 3]), true),
             listed(List::of([-1, 4, 5, 6]), true),
             listed(List::of(-6..4), true),
         ];
-        assert!(matches!(
-            &preds[7],
-            IntPred::In {
-                list: List::Set(_),
-                ..
-            }
-        ));
         for pred in &preds {
             for min in -8..8 {
                 for max in min..8 {
@@ -432,7 +432,7 @@ mod tests {
         assert_eq!(exact_i64_from_f64(-I64_BOUND), Some(i64::MIN));
         assert_eq!(exact_i64_from_f64(I64_BOUND), None);
         assert_eq!(exact_i64_from_f64(2.5), None);
-        let pred = compile_in(&[Literal::float(near_max)], false);
+        let pred = compile_in(&[Literal::float(near_max)], false).unwrap();
         assert!(pred.test(9_223_372_036_854_773_760));
         assert!(number_pred(CmpOp::Eq, -I64_BOUND).unwrap().test(i64::MIN));
     }

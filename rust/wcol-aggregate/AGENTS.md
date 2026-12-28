@@ -8,7 +8,7 @@ These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
 - **Centralize ownership, decentralize computation.** State has one clear owner (`Reducer`). Functions operate on narrowly borrowed portions of that state.
 - **Separate state from behaviour.** Prefer plain structs, enums and functions over stateful objects.
 - **Make state explicit.** Keep configuration (`Config`), authoritative state, derived state (`Dims`, the table index) and scratch (`Scratch`) apart. Scratch holds nothing a later step reads: a buffer that outlives a step belongs to its owner, and `tests/scratch.rs` fills the rest with garbage between steps. Avoid hidden mutable state.
-- **Make invalid states unrepresentable.** Use enums for mutually exclusive lifecycle phases (`Phase`, `At`, `Then`) rather than combinations of flags and optional fields.
+- **Make invalid states unrepresentable.** Use enums for mutually exclusive lifecycle phases (`Phase`, `Then`) rather than combinations of flags and optional fields.
 - **Write allocation-free kernels.** Accept borrowed inputs and caller-provided output and scratch buffers. Allocate only at provisioning boundaries (`Reducer::new`, growing a full part of the table, the first spill), never in a kernel or a hot loop.
 - **Reuse memory.** Prefer bounded, contiguous buffers. Make capacity, valid lengths and data lifetimes explicit.
 - **Use Sans-I/O.** Keep computation independent of networking, storage, clocks and async runtimes. External effects are `Action`s; their results come back as `Event`s.

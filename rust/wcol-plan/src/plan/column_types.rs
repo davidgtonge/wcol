@@ -124,15 +124,12 @@ fn unread(leaf: &Leaf, fits: impl FnOnce() -> bool) -> Option<Unread> {
 /// least reads negative.
 fn below_sign_bit(objects: &[(&str, &Plan)], column: u32) -> bool {
     objects.iter().all(|(_, footer)| {
-        let empty = |row_group: u32, nulls: Option<u64>| {
-            nulls.is_some() && footer.row_groups.get(row_group as usize).copied() == nulls
-        };
         footer
             .chunks
             .iter()
             .filter(|chunk| chunk.leaf == column)
             .all(|chunk| {
-                empty(chunk.row_group, chunk.null_count)
+                footer.holds_no_value(chunk)
                     || int_range(chunk.min_i64, chunk.max_i64).is_some_and(|(min, _)| min >= 0)
             })
     })

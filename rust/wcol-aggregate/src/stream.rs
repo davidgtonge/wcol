@@ -23,7 +23,7 @@
 
 use crate::frame::Origin;
 use wcol_data::wcs::{self, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_PARTIAL};
-use wcol_data::wcs_frame::{read_header, Carry, HeaderError};
+use wcol_data::wcs_frame::{read_header, Carry, Header, HeaderError};
 
 pub const HEADER_BYTES: usize = wcs::WCS_HEADER_BYTES;
 pub const MAX_PAYLOAD: usize = wcs::WCS_MAX_PAYLOAD;
@@ -279,7 +279,12 @@ pub fn write_header(out: &mut [u8], kind: FrameKind, len: usize) {
         FrameKind::End => FRAME_END,
         FrameKind::Dictionary => FRAME_DICTIONARY,
     };
-    wcs::write_header(out, frame_type, 0, 0, len);
+    let header = Header {
+        frame_type,
+        partition: 0,
+        payload: len,
+    };
+    wcs::write_header(out, 0, header);
 }
 
 impl From<HeaderError> for StreamError {

@@ -348,6 +348,102 @@ fn a_present_id_past_its_dictionary_is_an_error() {
     assert_eq!(decode([0, 0], 0), Ok(()));
 }
 
+/// `body` with entry `column`'s word `word` (its section's offset is 2, its length 3) moved by
+/// `by`.
+fn moved(body: &[u8], column: usize, word: usize, by: i32) -> Vec<u8> {
+    let mut body = body.to_vec();
+    let at = header_len(column) + word * 4;
+    let (word, _) = body[at..].split_first_chunk_mut().unwrap();
+    *word = u32::from_le_bytes(*word)
+        .wrapping_add_signed(by)
+        .to_le_bytes();
+    body
+}
+
+/// A body's sections follow one another to its end, each its rows' and no more, so none is
+/// decoded twice and nothing in a body goes unread.
+#[test]
+fn a_body_is_its_columns_sections_and_nothing_else() {
+    let (ints, ids) = ([5i64, 6, 7], [0u32, 1, 0]);
+    let whole = |present: &[u8]| {
+        let ints = WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I64(&ints),
+            present,
+        };
+        let text = WcolColumn::Utf8 {
+            column: 1,
+            offsets: &[0, 1, 1, 3],
+            lengths: None,
+            bytes: b"abc",
+            present,
+        };
+        encode_projection_columns(&[ints, text, dict_ids(2, &ids, present)]).unwrap()
+    };
+    let error = |body: &[u8]| {
+        let failed = decode_with(body, 2).map(drop).unwrap_err();
+        assert_eq!(failed.class(), crate::error::ErrorClass::Bug);
+        failed.to_string()
+    };
+    for present in [[1; 3], [1, 0, 1]] {
+        let body = whole(&present);
+        assert_eq!(decode_with(&body, 2).unwrap().row_count(), 3);
+        let apart = "a projection column that does not follow the one before";
+        for column in 0..3 {
+            for by in [-1, 1] {
+                assert_eq!(error(&moved(&body, column, 2, by)), apart);
+            }
+        }
+        // A section a byte longer than its rows, the next one moved after it.
+        for column in 0..3 {
+            let next = u32::from_le_bytes(body[24 + column * 16..][..4].try_into().unwrap());
+            let len = u32::from_le_bytes(body[28 + column * 16..][..4].try_into().unwrap());
+            let mut slack = body.clone();
+            slack.insert((next + len) as usize, 0);
+            let slack = moved(&slack, column, 3, 1);
+            let slack = (column + 1..3).fold(slack, |body, later| moved(&body, later, 2, 1));
+            assert_eq!(
+                error(&slack),
+                "projection nulls of another length than their rows"
+            );
+        }
+        let past = [&body[..], &[0]].concat();
+        assert_eq!(error(&past), "a projection body past its last column");
+        assert_eq!(
+            error(&body[..body.len() - 1]),
+            "truncated projection column"
+        );
+    }
+    let mut no_columns = [&PROJ_MAGIC[..], &[0; 8]].concat();
+    assert_eq!(decode_with(&no_columns, 0).unwrap().row_count(), 0);
+    no_columns[8] = 1;
+    assert_eq!(
+        error(&no_columns),
+        "a projection body of rows without columns"
+    );
+}
+
+/// A frame's columns cannot all name one section: 2,047 of them, each of 32,755 rows, would
+/// decode to 575 MB.
+#[test]
+fn a_section_is_one_columns() {
+    const COLUMNS: usize = 2_047;
+    const ROWS: usize = 32_755;
+    let entry = {
+        let section = (header_len(COLUMNS) as u32).to_le_bytes();
+        let kind = [PROJ_KIND_I64, 1, PROJ_NULL_ALL_VALID, 0];
+        [[0; 4], kind, section, (ROWS as u32).to_le_bytes()].concat()
+    };
+    let counts = [ROWS as u32, COLUMNS as u32].map(u32::to_le_bytes).concat();
+    let body = [&PROJ_MAGIC[..], &counts, &entry.repeat(COLUMNS), &[7; ROWS]].concat();
+    assert!(body.len() < crate::wcs::WCS_MAX_PAYLOAD);
+    let failed = decode_with(&body, 0).map(drop).unwrap_err();
+    assert_eq!(
+        failed.as_str(),
+        "a projection column that does not follow the one before"
+    );
+}
+
 /// Narrow columns are widened here, as they are written: a frame of INT32, booleans or
 /// FLOAT is the frame of the same values as `i64` and `f64`, so its readers see no width.
 #[test]

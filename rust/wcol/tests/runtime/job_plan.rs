@@ -208,20 +208,39 @@ fn same_groups_fixture(
     columns: &[compact_parquet_thrift::encode::Column<'_>],
     page_bytes: usize,
 ) -> Vec<u8> {
+    let stats = vec![Stats::Written; groups];
+    groups_fixture(&vec![columns; groups], page_bytes, &stats)
+}
+
+/// Whether a row group's chunks have statistics in the footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stats {
+    Written,
+    Absent,
+}
+
+/// A file of row groups, each of its columns, whose pages are at most `page_bytes`, with the
+/// `stats` of each row group.
+fn groups_fixture(
+    groups: &[&[compact_parquet_thrift::encode::Column<'_>]],
+    page_bytes: usize,
+    stats: &[Stats],
+) -> Vec<u8> {
     use compact_parquet_thrift::encode::{
-        scratch_len, write_footer, write_magic, write_row_group, ChunkPlace, RowGroupFooter,
+        scratch_len, write_footer, write_magic, write_row_group, ChunkPlace, ChunkStats,
+        RowGroupFooter,
     };
-    let rows = columns[0].rows;
-    let mut file = vec![0u8; groups * columns.len() * 2 * page_bytes + (1 << 20)];
-    let mut scratch = vec![0u8; scratch_len(rows, page_bytes).unwrap()];
+    let leaves = groups[0];
+    let most_rows = groups.iter().map(|columns| columns[0].rows).max().unwrap();
+    let mut file = vec![0u8; groups.len() * leaves.len() * 2 * page_bytes + (1 << 20)];
+    let mut scratch = vec![0u8; scratch_len(most_rows, page_bytes).unwrap()];
     let mut table = vec![0u32; 256];
-    let mut places = vec![vec![ChunkPlace::default(); columns.len()]; groups];
+    let mut places = vec![vec![ChunkPlace::default(); leaves.len()]; groups.len()];
     let mut at = write_magic(&mut file).unwrap();
-    for group in &mut places {
-        let rows = rows as i64;
+    for ((group, &columns), stats) in places.iter_mut().zip(groups).zip(stats) {
         let n = write_row_group(
             &mut file[at..],
-            rows,
+            columns[0].rows as i64,
             columns,
             group,
             &mut scratch,
@@ -233,18 +252,22 @@ fn same_groups_fixture(
             place.offset += at as u64;
             place.data_page_offset += at as u64;
             place.dictionary_page_offset = place.dictionary_page_offset.map(|o| o + at as u64);
+            if *stats == Stats::Absent {
+                place.stats = ChunkStats::default();
+            }
         }
         at += n;
     }
     let footers: Vec<RowGroupFooter<'_>> = places
         .iter()
-        .map(|places| RowGroupFooter {
-            num_rows: rows as i64,
+        .zip(groups)
+        .map(|(places, columns)| RowGroupFooter {
+            num_rows: columns[0].rows as i64,
             columns,
             places,
         })
         .collect();
-    at += write_footer(&mut file[at..], columns, &footers).unwrap();
+    at += write_footer(&mut file[at..], leaves, &footers).unwrap();
     file.truncate(at);
     file
 }

@@ -89,9 +89,9 @@ pub struct LeafStats {
     /// column's would take ([`ParquetMetadataCatalog::computed_dictionary_bytes`]). See
     /// [`few_valued_key`].
     pub dictionary_bytes: Option<u64>,
-    /// Its least integer.
+    /// Its least integer, as proof: no row's is less.
     pub min_i64: Option<i64>,
-    /// Its greatest integer.
+    /// Its greatest integer, as its least.
     pub max_i64: Option<i64>,
     /// Its lexicographic least value.
     pub min_bytes: Option<Vec<u8>>,
@@ -439,8 +439,8 @@ impl ParquetMetadataCatalog {
             .iter()
             .flat_map(|(_, footer)| &footer.chunks)
             .collect();
-        let ints = leaf_int_bounds(leaves, &chunks);
         let plans: Vec<&wcol_parquet::Plan> = objects.iter().map(|(_, footer)| *footer).collect();
+        let ints = leaf_int_bounds(leaves.len(), &plans);
         let mut bytes = leaf_byte_bounds(leaves.len(), &plans);
         let distinct_upper = leaf_distinct_upper(leaves, &chunks);
         let dictionary_bytes = leaf_dictionary_bytes(leaves, &chunks);

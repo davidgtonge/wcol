@@ -49,7 +49,7 @@ fn a_function_plans_as_the_expression_it_is() {
         ("POW(n, f)", "POWER(n, f)"),
         ("LOG(n)", "LOG10(n)"),
         ("LOG(2, n)", "LOG10(n) / LOG10(2)"),
-        ("ABS(n)", "CASE WHEN n < 0 THEN 0 - n ELSE n END"),
+        ("ABS(n)", "CASE WHEN n <= 0 THEN 0 - n ELSE n END"),
         ("CEIL(n)", "n"),
         ("GREATEST(n, NULL, n)", "GREATEST(n)"),
         ("IF(n > 1, a, b)", "CASE WHEN n > 1 THEN a ELSE b END"),

@@ -131,7 +131,7 @@ pub(in crate::plan::sql_parser) fn moved<'e, 'a>(
     match (op, read(left), read(right)) {
         (BinOp::Add, None, Some(by)) => Some((left, by)),
         (BinOp::Add, Some(by), None) => Some((right, by)),
-        (BinOp::Sub, None, Some(by)) => Some((left, by.negated()?)),
+        (BinOp::Sub | BinOp::Neg, None, Some(by)) => Some((left, by.negated()?)),
         _ => None,
     }
 }

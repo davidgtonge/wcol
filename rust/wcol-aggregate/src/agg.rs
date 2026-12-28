@@ -299,6 +299,7 @@ pub fn read(agg: Agg, w: &[u64]) -> State {
 
 /// Set the state in `w`, one aggregate's words of a row (its span from [`spans`]). A held
 /// state's slot is left for the caller to set, and a [`Codeviation`] is no `State`.
+#[cfg(feature = "test-support")]
 pub fn write(agg: Agg, w: &mut [u64], state: State) -> Result<(), AggError> {
     let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
     if count > MAX_COUNT {

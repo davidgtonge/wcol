@@ -130,7 +130,7 @@ impl Columns<'_, '_> {
             },
             // A literal negated.
             Expr::Binary {
-                op: BinOp::Sub,
+                op: BinOp::Sub | BinOp::Neg,
                 left,
                 right,
             } if **left == Expr::Int(0) => self.number_kind(right),

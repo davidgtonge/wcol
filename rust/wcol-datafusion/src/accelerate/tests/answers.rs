@@ -418,14 +418,14 @@ async fn files_of_other_columns_are_left() {
         (
             "turned",
             all.project(&turned).unwrap(),
-            Some("WCOL refuses it"),
+            Some("(BadInput): file 2 of a table"),
         ),
         (
             "without",
             all.project(&without).unwrap(),
-            Some("WCOL refuses it"),
+            Some("(BadInput): file 2 of a table"),
         ),
-        ("narrower", narrower, Some("WCOL refuses it")),
+        ("narrower", narrower, Some("(BadInput): file 2 of a table")),
     ] {
         let folder = Folder::new(test);
         folder.file("1.parquet", &all);

@@ -129,6 +129,49 @@ fn file_columns(path: &Path) -> Vec<(String, i32, Logical)> {
     leaves.iter().map(column).collect()
 }
 
+/// A file's columns are of one type whether a subquery has a value, has NULL or has no row, and
+/// beside the other queries of a UNION too. One no file can type is refused either way.
+#[test]
+fn a_files_types_do_not_depend_on_a_subquerys_rows() {
+    const ORDERS: &str = "features/orders.parquet";
+    const DECIMALS: &str = "features/decimals.parquet";
+    let folder = Folder::new("null_types");
+    let written = |source: &Path, sql: &str| {
+        let to = folder.join("t.parquet");
+        let (target, executor) = (Target::File(to.clone()), Executor::Single(Order::Tiers));
+        let ran = export(source, sql, target, None, executor, BUDGET);
+        ran.map(|_| {
+            let columns = file_columns(&to);
+            fs::remove_file(&to).unwrap();
+            columns
+        })
+        .map_err(|error| error.to_string())
+    };
+    let columns = "id customer status day created_at seen_at sent_ms gift amount";
+    let ordered = columns.split(' ').map(|value| (ORDERS, value));
+    let decimals = [(DECIMALS, "x"), (DECIMALS, "n * 2"), (DECIMALS, "m")];
+    for (file, value) in ordered.chain(decimals) {
+        let source = fixture_path(file);
+        let greatest = format!("(SELECT MAX({value}) FROM t WHERE id < BOUND)");
+        let one = format!("(SELECT {value} FROM t WHERE id = BOUND - 1)");
+        for sql in [
+            format!("SELECT id, {greatest} AS v, {one} AS w FROM t"),
+            format!("SELECT COUNT(*) AS n, {greatest} AS v FROM t"),
+            format!("SELECT {greatest} AS v FROM t UNION ALL SELECT (SELECT MIN({value}) FROM t) FROM t"),
+        ] {
+            let [some, none] =
+                [2, 0].map(|bound| written(&source, &sql.replace("BOUND", &bound.to_string())));
+            assert_eq!(some, none, "{sql}");
+            assert_eq!(some.is_err(), value == "m", "{sql}: {some:?}");
+            let boolean = |columns: Vec<(String, i32, Logical)>| {
+                let v = columns.iter().find(|(name, ..)| name == "v").unwrap();
+                v.1 == PhysicalType::Boolean.code()
+            };
+            assert_eq!(some.is_ok_and(boolean), value == "gift", "{sql}");
+        }
+    }
+}
+
 /// A few wide rows read late, by the row ids of the first, go to a file whose columns are the
 /// query's result columns, each under its name and a column named twice written twice, typed as
 /// the file of a query read in one pass types them.

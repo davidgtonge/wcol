@@ -80,8 +80,8 @@ impl Columns<'_, '_> {
     }
 
     /// The columns of `left` and `right`: two numbers, DECIMALs in one unit, two texts, or two
-    /// columns stored as integers of one logical type, TIMESTAMPs in one unit
-    /// ([`Self::in_one_unit`]).
+    /// columns stored as integers of one logical type. A DATE beside a TIMESTAMP is its midnight,
+    /// as DuckDB casts it; one beside an instant is not, since that midnight is a time zone's.
     pub(super) fn comparands(
         &mut self,
         left: &Expr<'_>,
@@ -99,7 +99,6 @@ impl Columns<'_, '_> {
             None => ids,
         };
         self.beside_truths(&mut ids)?;
-        self.in_one_unit(&mut ids)?;
         let (left, right) = two(ids);
         let stored = |id| self.kind(id) == Some(ColumnKind::Number);
         match (self.print(left), self.print(right)) {
@@ -110,6 +109,12 @@ impl Columns<'_, '_> {
                 }
                 _ => Err(PlanError::Unsupported("a comparison of two types")),
             },
+            (Print::Date, Print::Timestamp { unit, utc: false }) => {
+                Ok((self.in_unit(left, unit)?, right))
+            }
+            (Print::Timestamp { unit, utc: false }, Print::Date) => {
+                Ok((left, self.in_unit(right, unit)?))
+            }
             (one, other) if one == other && stored(left) && stored(right) => Ok((left, right)),
             _ => Err(PlanError::Unsupported(TYPED)),
         }

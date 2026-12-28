@@ -105,7 +105,8 @@ impl JoinProgram {
                 (ColumnKind::Text, _) => Some((ColumnKind::Text, Logical::None)),
                 (ColumnKind::Number, _) if !joins_on(column.physical) => None,
                 // Plain integers of any width are one type: each is its stored value. So is a
-                // DECIMAL of no digits after the point, and those of one scale, of any precision.
+                // DECIMAL of no digits after the point, and those of one scale, of any precision:
+                // the planner's comparison (`Columns::comparands`) puts two scales in one.
                 (
                     ColumnKind::Number,
                     Logical::Integer { .. } | Logical::Decimal { scale: 0, .. },

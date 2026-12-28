@@ -7,7 +7,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion_catalog::default_table_source::provider_as_source;
 use datafusion_catalog::TableProvider;
-use datafusion_common::{Column, DFSchemaRef, Result as DataFusionResult};
+use datafusion_common::{Column, DFSchemaRef, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::expr::{
     AggregateFunction, AggregateFunctionParams, Alias, Case, Cast, ScalarFunction,
 };
@@ -22,6 +22,7 @@ use datafusion_functions_aggregate::average::avg_udaf;
 use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
 use datafusion_functions_aggregate::sum::sum_udaf;
+use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::filter;
 
@@ -48,7 +49,8 @@ struct Value {
 enum Of {
     Any,
     /// A constant alone, which is no key: a whole number is there the position of a column to WCOL.
-    Constant,
+    /// And its number, if it is a `BIGINT` that 32 bits hold.
+    Constant(Option<i32>),
     /// A cast of this, a narrower value: their counts, sums and averages are the same, and WCOL
     /// makes no new column for that of the narrower.
     Widened(String),
@@ -67,14 +69,14 @@ impl Value {
     }
 
     fn is_constant(&self) -> bool {
-        matches!(self.of, Of::Constant)
+        matches!(self.of, Of::Constant(_))
     }
 
     /// What to count or add up for it, as SQL.
     fn summed(self) -> String {
         match self.of {
             Of::Widened(narrow) => narrow,
-            Of::Any | Of::Constant | Of::Shifted(_) => self.sql,
+            Of::Any | Of::Constant(_) | Of::Shifted(_) => self.sql,
         }
     }
 }
@@ -88,8 +90,45 @@ pub struct Select {
     columns: Vec<Value>,
     filters: Vec<String>,
     of: Rows,
-    /// What follows: `ORDER BY` and `LIMIT`.
-    end: String,
+    end: End,
+}
+
+/// Which of its rows a [`Select`] gives.
+#[derive(Clone)]
+enum End {
+    All,
+    /// The `most` first by `order`, or any if that is empty.
+    First {
+        order: Vec<String>,
+        most: usize,
+    },
+}
+
+impl End {
+    fn sql(&self) -> String {
+        match self {
+            Self::All => String::new(),
+            Self::First { order, most } => {
+                format!("{} LIMIT {most}", clause("ORDER BY", order, ", "))
+            }
+        }
+    }
+}
+
+/// `parts`, joined `by`, after `word`: nothing without any.
+fn clause(word: &str, parts: &[String], by: &str) -> String {
+    match parts {
+        [] => String::new(),
+        parts => format!(" {word} {}", parts.join(by)),
+    }
+}
+
+/// An aggregate of rows.
+struct Aggregated {
+    value: Value,
+    cost: Aggregates,
+    /// What it counts, as SQL, where it is the `COUNT` of a value.
+    counts: Option<String>,
 }
 
 #[derive(Clone)]
@@ -158,8 +197,8 @@ pub enum Left {
     Column(String),
     /// The session gives it too little memory, or no temporary files.
     Session(&'static str),
-    /// WCOL refuses it, saying this.
-    Refused(String),
+    /// WCOL cannot plan it. Whatever the class, DataFusion can.
+    Unplanned(WcolError),
 }
 
 impl fmt::Display for Left {
@@ -177,7 +216,10 @@ impl fmt::Display for Left {
             Self::Column(name) => {
                 write!(f, "WCOL may read the column {name} otherwise")
             }
-            Self::Refused(why) => write!(f, "WCOL refuses it: {why}"),
+            Self::Unplanned(why) => match why.class() {
+                ErrorClass::Refused => write!(f, "WCOL refuses it: {why}"),
+                class => write!(f, "WCOL cannot plan it ({class:?}): {why}"),
+            },
         }
     }
 }
@@ -218,7 +260,7 @@ pub fn part(plan: &LogicalPlan) -> Option<Result<Part, Left>> {
                 fetch: Some(Box::new(datafusion_expr::lit(i64::try_from(most).ok()?))),
                 input: Arc::clone(&limit.input),
             });
-            Ok(((select.limited(most), scan), first))
+            Ok(((select.ended(Vec::new(), most), scan), first))
         }
         _ => return None,
     };
@@ -271,7 +313,7 @@ impl Select {
                     columns,
                     filters: filters(&scan.filters, &filter::columns_of(&all))?,
                     of: Rows::Table,
-                    end: String::new(),
+                    end: End::All,
                 };
                 Ok((select, scan.clone()))
             }
@@ -338,7 +380,7 @@ impl Select {
                     works_out: *works_out,
                     filtered,
                 },
-                _ if self.end.is_empty() => Kind::Groups(*works_out),
+                _ if matches!(self.end, End::All) => Kind::Groups(*works_out),
                 [key] if small(key) => Kind::FirstBySmallKey(*works_out),
                 _ => Kind::FirstGroups(*works_out),
             },
@@ -390,9 +432,9 @@ impl Select {
         let mut works_out = Aggregates::None;
         for one in &aggregate.aggr_expr {
             let unlike = || Left::Expression(one.to_string());
-            let (value, cost) = self.aggregated(one).ok_or_else(unlike)?;
-            columns.push(value);
-            works_out = works_out.max(cost);
+            let one = self.aggregated(one).ok_or_else(unlike)?;
+            columns.push(one.value);
+            works_out = works_out.max(one.cost);
         }
         Ok(Self {
             schema: Arc::clone(&aggregate.schema),
@@ -428,8 +470,7 @@ impl Select {
         let counted = (*counted).clone().summed();
         let keys = keys.into_iter().cloned().collect();
         for one in &aggregate.aggr_expr {
-            let (value, _) = self.aggregated(one)?;
-            if value.sql != format!("COUNT({counted})") {
+            if self.aggregated(one)?.counts.as_ref() != Some(&counted) {
                 return None;
             }
             let sql = format!("COUNT(DISTINCT {counted})");
@@ -447,8 +488,7 @@ impl Select {
         })
     }
 
-    /// An aggregate of rows, as SQL.
-    fn aggregated(&self, one: &Expr) -> Option<(Value, Aggregates)> {
+    fn aggregated(&self, one: &Expr) -> Option<Aggregated> {
         let AggregateFunction { func, params } = match one {
             Expr::Alias(Alias { expr, .. }) => return self.aggregated(expr),
             Expr::AggregateFunction(function) => function,
@@ -468,29 +508,36 @@ impl Select {
             return None;
         };
         if *func == count_udaf() {
-            let (sql, cost) = match (arg, distinct) {
+            let (sql, cost, counts) = match (arg, distinct) {
                 (Expr::Literal(value, _), false) if !value.is_null() => {
-                    ("COUNT(*)".into(), Aggregates::Counts)
+                    ("COUNT(*)".into(), Aggregates::Counts, None)
                 }
                 (arg, false) => {
-                    let sql = format!("COUNT({})", self.typed_value(arg)?.summed());
-                    (sql, Aggregates::Counts)
+                    let of = self.typed_value(arg)?.summed();
+                    (format!("COUNT({of})"), Aggregates::Counts, Some(of))
                 }
                 (arg, true) => {
                     let of = self.typed_value(arg).filter(|of| !of.ty.is_floating())?;
-                    (
-                        format!("COUNT(DISTINCT {})", of.summed()),
-                        Aggregates::Distinct,
-                    )
+                    let sql = format!("COUNT(DISTINCT {})", of.summed());
+                    (sql, Aggregates::Distinct, None)
                 }
             };
-            return Some((Value::new(sql, DataType::Int64), cost));
+            return Some(Aggregated {
+                value: Value::new(sql, DataType::Int64),
+                cost,
+                counts,
+            });
         }
+        let of_no_count = |value, cost| Aggregated {
+            value,
+            cost,
+            counts: None,
+        };
         let extreme = [(min_udaf(), "MIN"), (max_udaf(), "MAX")];
         if let Some((_, name)) = extreme.iter().find(|(of, _)| of == func) {
             let Value { sql, ty, .. } = self.typed_value(arg)?;
             let value = Value::new(format!("{name}({sql})"), ty);
-            return (!value.ty.is_floating()).then_some((value, Aggregates::Counts));
+            return (!value.ty.is_floating()).then(|| of_no_count(value, Aggregates::Counts));
         }
         // Of whole numbers, which DataFusion makes floats of first for an average.
         let arg = match arg {
@@ -518,7 +565,8 @@ impl Select {
             true => Aggregates::Lengths,
             false => Aggregates::Sums,
         };
-        Some((Value::new(format!("{name}({})", of.summed()), ty), cost))
+        let value = Value::new(format!("{name}({})", of.summed()), ty);
+        Some(of_no_count(value, cost))
     }
 
     /// `expr` over the plan that this is.
@@ -533,8 +581,12 @@ impl Select {
             Expr::Column(column) => self.column(column).cloned(),
             Expr::Literal(value, _) => {
                 let ty = value.data_type();
+                let number = match value {
+                    ScalarValue::Int64(Some(number)) => i32::try_from(*number).ok(),
+                    _ => None,
+                };
                 Some(Value {
-                    of: Of::Constant,
+                    of: Of::Constant(number),
                     ..Value::new(filter::literal(expr, &ty)?, ty)
                 })
             }
@@ -557,18 +609,16 @@ impl Select {
                 let (left, right) = (self.typed_value(left)?, self.typed_value(right)?);
                 // Neither side is near 64 bits, past which DataFusion wraps and WCOL does not.
                 let small = |value: &Value| match value.of {
-                    Of::Widened(_) => true,
-                    Of::Constant => value.ty == DataType::Int64 && value.sql.parse::<i32>().is_ok(),
-                    Of::Any | Of::Shifted(_) => false,
+                    Of::Widened(_) | Of::Constant(Some(_)) => true,
+                    Of::Any | Of::Constant(None) | Of::Shifted(_) => false,
                 };
                 if !small(&left) || !small(&right) {
                     return None;
                 }
                 let sql = format!("({} {op} {})", left.sql, right.sql);
                 let of = match (left.of, op, right.of) {
-                    (Of::Widened(of), _, Of::Constant) | (Of::Constant, "+", Of::Widened(of)) => {
-                        Of::Shifted(of)
-                    }
+                    (Of::Widened(of), _, Of::Constant(_))
+                    | (Of::Constant(_), "+", Of::Widened(of)) => Of::Shifted(of),
                     _ => Of::Any,
                 };
                 Some(Value {
@@ -672,20 +722,13 @@ impl Select {
                 keys.push(format!("{} {way} NULLS {nulls}", key.sql));
             }
         }
-        if keys.is_empty() {
-            return Ok(self.limited(fetch));
-        }
-        Ok(Self {
-            end: format!(" ORDER BY {} LIMIT {fetch}", keys.join(", ")),
-            ..self
-        })
+        Ok(self.ended(keys, fetch))
     }
 
-    fn limited(self, fetch: usize) -> Self {
-        Self {
-            end: format!(" LIMIT {fetch}"),
-            ..self
-        }
+    /// The `most` first of its rows by `order`, of values as SQL.
+    fn ended(self, order: Vec<String>, most: usize) -> Self {
+        let end = End::First { order, most };
+        Self { end, ..self }
     }
 
     /// What it groups by: `keys`, and those columns that are a key and a constant. The groups are
@@ -696,7 +739,7 @@ impl Select {
         for column in &self.columns {
             let is_of_key = match &column.of {
                 Of::Shifted(of) => keys.iter().any(|key| key.sql == *of),
-                Of::Any | Of::Constant | Of::Widened(_) => false,
+                Of::Any | Of::Constant(_) | Of::Widened(_) => false,
             };
             if is_of_key && !by.contains(&column.sql) {
                 by.push(column.sql.clone());
@@ -715,10 +758,6 @@ impl Select {
             let any = if self.is_one_group() { "COUNT(*)" } else { "1" };
             items.push(any.into());
         }
-        let clause = |word: &str, parts: &[String], by: &str| match parts {
-            [] => String::new(),
-            parts => format!(" {word} {}", parts.join(by)),
-        };
         let (keys, having) = match &self.of {
             Rows::Table => (Vec::new(), &[][..]),
             Rows::Groups(Groups { keys, having, .. }) => (self.group_by(keys), &having[..]),
@@ -729,7 +768,7 @@ impl Select {
             clause("WHERE", &self.filters, " AND "),
             clause("GROUP BY", &keys, ", "),
             clause("HAVING", having, " AND "),
-            self.end,
+            self.end.sql(),
         )
     }
 }
@@ -780,6 +819,15 @@ fn is_same_rewrite(new: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fault of WCOL's own shows as one, where the query is only slower for it.
+    #[test]
+    fn why_a_part_is_not_planned_tells_a_refusal_from_a_fault() {
+        let said = |class| Left::Unplanned(WcolError::new(class, "no plan")).to_string();
+        assert_eq!(said(ErrorClass::Refused), "WCOL refuses it: no plan");
+        let fault = "WCOL cannot plan it (Bug): no plan";
+        assert_eq!(said(ErrorClass::Bug), fault);
+    }
 
     #[test]
     fn a_pattern_that_may_match_otherwise_is_left_to_datafusion() {

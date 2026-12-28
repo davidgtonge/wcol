@@ -199,7 +199,9 @@ impl Accelerator {
         }
         let memory = match runtime.memory_pool.memory_limit() {
             MemoryLimit::Finite(bytes) => bytes as u64 / 2,
-            MemoryLimit::Infinite | MemoryLimit::Unknown => part_of_memory(2).map_err(refused)?,
+            MemoryLimit::Infinite | MemoryLimit::Unknown => {
+                part_of_memory(2).map_err(Left::Unplanned)?
+            }
         };
         if memory < LEAST_MEMORY {
             return Err(Left::Session("the session's memory pool is too small"));
@@ -214,7 +216,7 @@ impl Accelerator {
         let files = Arc::clone(&self.files);
         // It reads files that are not open yet.
         Ok(SpawnedTask::spawn_blocking(move || {
-            let open = files.open(paths).map_err(refused)?;
+            let open = files.open(paths).map_err(Left::Unplanned)?;
             let tables = Arc::clone(&open.tables);
             files::decoded(&tables)?;
             let limits = Limits {
@@ -230,14 +232,10 @@ impl Accelerator {
                 threads: tables.threads(workers),
                 tables,
             };
-            let planned = asked.query().planned().map_err(refused)?;
+            let planned = asked.query().planned().map_err(Left::Unplanned)?;
             Ok((asked, Arc::new(planned), Arc::new(schema)))
         }))
     }
-}
-
-fn refused(why: wcol::WcolError) -> Left {
-    Left::Refused(why.as_str().into())
 }
 
 #[async_trait]
@@ -303,10 +301,12 @@ impl TableProvider for Answer {
         _: &[Expr],
         _: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let planned = Some(Arc::clone(&self.planned));
+        let asked_for = For::Part {
+            planned: Arc::clone(&self.planned),
+            instead: Arc::clone(&self.instead),
+        };
         let schema = Arc::clone(&self.schema);
-        let instead = Arc::clone(&self.instead);
-        let whole = WcolExec::new(self.asked.clone(), planned, For::Part { instead }, schema);
+        let whole = WcolExec::new(self.asked.clone(), asked_for, schema);
         match projection {
             None => Ok(Arc::new(whole)),
             Some(_) => internal_err!("a part of WCOL's is read whole"),

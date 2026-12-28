@@ -241,8 +241,8 @@ impl Open {
                 sql: format!("SELECT {} FROM {NAME}", quoted.join(", ")),
                 limits,
             };
-            let refused = |why: wcol::WcolError| Left::Refused(why.as_str().into());
-            let given = wcol_arrow::answer_schema(query, Threads::new(1)).map_err(refused)?;
+            let given = wcol_arrow::answer_schema(query, Threads::new(1));
+            let given = given.map_err(Left::Unplanned)?;
             let given = given.fields().iter().map(|field| field.data_type().clone());
             types.extend(unknown.into_iter().map(String::from).zip(given));
         }

@@ -353,6 +353,8 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
                 Pick::Last => 2,
                 Pick::Least => 3,
                 Pick::Greatest => 4,
+                Pick::FirstPresent => 5,
+                Pick::LastPresent => 6,
             });
             encode_frame(frame, out);
         }
@@ -440,6 +442,8 @@ pub fn decode_window(cur: &mut Cursor<'_>) -> Result<Window, Malformed> {
                 2 => Pick::Last,
                 3 => Pick::Least,
                 4 => Pick::Greatest,
+                5 => Pick::FirstPresent,
+                6 => Pick::LastPresent,
                 tag => return unknown("row of a window's frame", tag),
             },
             frame: decode_frame(cur)?,

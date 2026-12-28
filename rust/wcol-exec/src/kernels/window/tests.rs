@@ -787,8 +787,8 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
     }
 }
 
-/// The first and last row of a ROWS frame, and its least and greatest value, are those a scan of
-/// the frame finds: NULLs are rows, but never the least or greatest, and NULL without a row.
+/// The first and last row of a ROWS frame, its least and greatest value, and its first and last,
+/// are those a scan of the frame finds: NULLs are rows, but no value, and NULL without a row.
 #[test]
 fn a_pick_is_a_row_of_its_frame() {
     let n = 120;
@@ -811,9 +811,16 @@ fn a_pick_is_a_row_of_its_frame() {
     let rows = [rows];
     for start in BOUNDS {
         for end in BOUNDS {
-            for (pick, column) in [Pick::First, Pick::Last, Pick::Least, Pick::Greatest]
-                .into_iter()
-                .flat_map(|pick| [(pick, 2), (pick, 3), (pick, 4)])
+            for (pick, column) in [
+                Pick::First,
+                Pick::Last,
+                Pick::Least,
+                Pick::Greatest,
+                Pick::FirstPresent,
+                Pick::LastPresent,
+            ]
+            .into_iter()
+            .flat_map(|pick| [(pick, 2), (pick, 3), (pick, 4)])
             {
                 let expect: Vec<String> = (0..n as usize)
                     .map(|row| {
@@ -824,6 +831,8 @@ fn a_pick_is_a_row_of_its_frame() {
                             Pick::Last => values.next_back().flatten(),
                             Pick::Least => values.flatten().min(),
                             Pick::Greatest => values.flatten().max(),
+                            Pick::FirstPresent => values.flatten().next(),
+                            Pick::LastPresent => values.flatten().next_back(),
                         };
                         let print = |value: i64| match column {
                             4 => padded(value),

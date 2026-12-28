@@ -289,6 +289,35 @@ fn lag_and_lead_shift_a_column() {
     }
 }
 
+/// `IGNORE NULLS` and `RESPECT NULLS` are inside a window function's parentheses, as in DuckDB.
+#[test]
+fn ignore_nulls_is_of_first_value_and_last_value() {
+    for over in [
+        "lag(a IGNORE NULLS) OVER (ORDER BY b)",
+        "lead(a, 2 IGNORE NULLS) OVER (ORDER BY b)",
+        "max(a IGNORE NULLS) OVER (ORDER BY b)",
+        "abs(a RESPECT NULLS)",
+        "first_value(a IGNORE) OVER (ORDER BY b)",
+        "first_value(a IGNORE NULLS)",
+    ] {
+        assert!(plan(&format!("SELECT {over} FROM x")).is_err(), "{over}");
+    }
+    let after = parse_query("SELECT first_value(a) IGNORE NULLS OVER (ORDER BY b) FROM x");
+    assert!(after.unwrap_err().msg.contains("write it inside them"));
+    let (_, output) = plan(
+        "SELECT last_value(a IGNORE NULLS) OVER (ORDER BY b), lag(a RESPECT NULLS) OVER () FROM x",
+    )
+    .unwrap();
+    let names: Vec<_> = output.iter().map(|column| &*column.name).collect();
+    assert_eq!(
+        names,
+        [
+            "last_value(a IGNORE NULLS) OVER (ORDER BY b)",
+            "lag(a) OVER ()"
+        ]
+    );
+}
+
 /// FIRST_VALUE, LAST_VALUE, MIN and MAX read a row of their frame, which is SUM's: to the
 /// peers when ordered, else the partition, or as written. Their values print as their column's.
 /// Text is a value as any other.
@@ -322,6 +351,14 @@ fn a_value_of_a_frame_is_a_row_it_picks() {
         planned("max(t) OVER (ORDER BY a)"),
         plain(pick(2, Pick::Greatest, Frame::Peers))
     );
+    for (over, row) in [
+        ("first_value(a RESPECT NULLS)", Pick::First),
+        ("first_value(a IGNORE NULLS)", Pick::FirstPresent),
+        ("last_value(a ignore nulls)", Pick::LastPresent),
+    ] {
+        let planned = planned(&format!("{over} OVER (ORDER BY b)"));
+        assert_eq!(planned, plain(pick(0, row, Frame::Peers)), "{over}");
+    }
 }
 
 /// A default is a column of its LAG's or LEAD's type, which the window reads too: an integer

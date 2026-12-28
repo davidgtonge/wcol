@@ -3,7 +3,7 @@ name = "wcol-datafusion"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.95"
-description = "WCOL's queries as tables of DataFusion, and DataFusion's as WCOL's"
+description = "Makes DataFusion's queries over Parquet files faster, with one line: WCOL does the parts that it is faster at"
 license = "MIT"
 
 # Its own workspace, toolchain and lock file: DataFusion needs a newer Rust than WCOL is built with,
@@ -18,6 +18,13 @@ allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 dbg_macro = "warn"
 todo = "warn"
+
+[features]
+# libzstd's C, which DataFusion builds already.
+default = ["zstd"]
+# Parquet's ZSTD and GZIP pages: without one, tables of such files stay with DataFusion.
+zstd = ["wcol/zstd"]
+gzip = ["wcol/gzip"]
 
 [dependencies]
 wcol = { path = "../wcol", default-features = false }

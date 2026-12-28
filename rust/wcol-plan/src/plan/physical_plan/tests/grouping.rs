@@ -10,7 +10,7 @@ fn unknown_cardinality_uses_source_rows() {
         1_000_000
     );
     let plan = placed(
-        lower_to_physical(
+        lower_on(
             &grouped_count(vec![0, 1]),
             &meta,
             1,
@@ -32,7 +32,7 @@ fn small_domain_product_stays_on_gather() {
     meta.leaves[1].distinct_upper = Some(50);
     assert_eq!(estimated_distinct_groups(&[0, 1], &meta, 1_000_000), 1_000);
     let plan = placed(
-        lower_to_physical(
+        lower_on(
             &grouped_count(vec![0, 1]),
             &meta,
             1,
@@ -52,7 +52,7 @@ fn boolean_key_is_a_known_small_domain() {
     meta.leaves[1].distinct_upper = Some(4);
     assert_eq!(estimated_distinct_groups(&[0, 1], &meta, 1_000_000), 8);
     let plan = placed(
-        lower_to_physical(
+        lower_on(
             &grouped_count(vec![0, 1]),
             &meta,
             1,
@@ -65,10 +65,9 @@ fn boolean_key_is_a_known_small_domain() {
 
 #[test]
 fn grouped_count_distinct_hashes_on_group_keys() {
-    let config = four_nodes_four_reducers();
-    let plan = placed(
-        lower_to_physical(&grouped_distinct(vec![0], false), &few_groups(), 1, &config).unwrap(),
-    );
+    let config = four_reducers();
+    let plan =
+        placed(lower_on(&grouped_distinct(vec![0], false), &few_groups(), 1, &config).unwrap());
     assert_eq!(
         hash(&plan),
         Some((HashKeys::GroupsAndValue(1), 4)),
@@ -78,9 +77,9 @@ fn grouped_count_distinct_hashes_on_group_keys() {
 
 #[test]
 fn global_count_distinct_hashes_on_the_value() {
-    let config = four_nodes_four_reducers();
+    let config = four_reducers();
     let plan = placed(
-        lower_to_physical(
+        lower_on(
             &grouped_distinct(vec![], false),
             &million_row_keys(),
             1,
@@ -97,10 +96,9 @@ fn global_count_distinct_hashes_on_the_value() {
 
 #[test]
 fn mixed_distinct_and_count_hash_on_the_group_and_the_value() {
-    let config = four_nodes_four_reducers();
-    let plan = placed(
-        lower_to_physical(&grouped_distinct(vec![0], true), &few_groups(), 1, &config).unwrap(),
-    );
+    let config = four_reducers();
+    let plan =
+        placed(lower_on(&grouped_distinct(vec![0], true), &few_groups(), 1, &config).unwrap());
     assert_eq!(
         hash(&plan),
         Some((HashKeys::GroupsAndValue(1), 4)),
@@ -111,15 +109,13 @@ fn mixed_distinct_and_count_hash_on_the_group_and_the_value() {
 #[test]
 fn a_small_dictionary_keeps_the_value_in_the_keys() {
     // Q10: MobilePhoneModel has no bound, but its dictionary pages are tiny.
-    let config = four_nodes_four_reducers();
+    let config = four_reducers();
     let keys_for = |dictionary: u64| {
         let mut meta = million_row_keys();
         for leaf in &mut meta.leaves {
             leaf.dictionary_bytes = Some(dictionary);
         }
-        let plan = placed(
-            lower_to_physical(&grouped_distinct(vec![0], false), &meta, 1, &config).unwrap(),
-        );
+        let plan = placed(lower_on(&grouped_distinct(vec![0], false), &meta, 1, &config).unwrap());
         hash(&plan).unwrap().0
     };
     assert_eq!(keys_for(829), HashKeys::GroupsAndValue(1));
@@ -130,7 +126,7 @@ fn a_small_dictionary_keeps_the_value_in_the_keys() {
 /// what is computed from them; its mapped values are as few as the text's own.
 #[test]
 fn a_computed_key_keeps_the_value_in_the_keys_where_its_values_are_few() {
-    let config = four_nodes_four_reducers();
+    let config = four_reducers();
     let lengths = ColumnExpr::CharLength { text: 0 };
     let lower = ColumnExpr::MapText {
         text: 0,
@@ -156,11 +152,9 @@ fn a_computed_key_keeps_the_value_in_the_keys_where_its_values_are_few() {
             computed,
             ..grouped_distinct(vec![key], false)
         };
-        hash(&placed(
-            lower_to_physical(&plan, &meta, 1, &config).unwrap(),
-        ))
-        .unwrap()
-        .0
+        hash(&placed(lower_on(&plan, &meta, 1, &config).unwrap()))
+            .unwrap()
+            .0
     };
     let (few, many) = (829, 600_000);
     let spread = HashKeys::GroupsAndValue(1);
@@ -178,11 +172,11 @@ fn a_computed_key_keeps_the_value_in_the_keys_where_its_values_are_few() {
 fn a_distinct_is_written_as_shards_only_of_many_groups() {
     let config = PhysicalPlannerConfig {
         sink: Sink::Parquet(ExportFormat::plain(4096)),
-        ..four_nodes_four_reducers()
+        ..four_reducers()
     };
     let written = |meta: &ParquetMetadataCatalog| {
         let distinct = grouped_distinct(vec![0], true);
-        let plan = placed(lower_to_physical(&distinct, meta, 1, &config).unwrap());
+        let plan = placed(lower_on(&distinct, meta, 1, &config).unwrap());
         let Shape::Hash { merge, .. } = &plan.shape else {
             panic!("{plan:?}");
         };
@@ -207,7 +201,7 @@ fn a_distinct_written_where_memory_holds_one_writer_is_gathered() {
         };
         config.hash_aggregate.max_shards = max_shards;
         let distinct = grouped_distinct(vec![0], true);
-        let plan = lower_to_physical(&distinct, &few_groups(), 1, &config).unwrap();
+        let plan = lower_on(&distinct, &few_groups(), 1, &config).unwrap();
         matches!(placed(plan).shape, Shape::Gather(_))
     };
     assert!(gathered(1));
@@ -218,10 +212,10 @@ fn a_distinct_written_where_memory_holds_one_writer_is_gathered() {
 fn many_groups_partition_a_distinct_on_the_group_alone() {
     // Q13: an unbounded SearchPhrase has far more groups than reducers. Each group then
     // sits whole on one reducer, so its distinct count is final there.
-    let config = four_nodes_four_reducers();
+    let config = four_reducers();
     for extra_count in [false, true] {
         let plan = placed(
-            lower_to_physical(
+            lower_on(
                 &grouped_distinct(vec![0], extra_count),
                 &million_row_keys(),
                 1,
@@ -238,12 +232,8 @@ fn mixed_distinct_partitions_when_the_value_has_no_bound() {
     // A footer bound on the GROUP BY column alone used to keep Q9 on the gather plan.
     // The distinct value is part of the state, so a missing bound partitions.
     let meta = few_groups();
-    let config = PhysicalPlannerConfig {
-        max_nodes: 4,
-        ..Default::default()
-    };
-    let plan =
-        placed(lower_to_physical(&grouped_distinct(vec![0], true), &meta, 1, &config).unwrap());
+    let config = PhysicalPlannerConfig::default();
+    let plan = placed(lower_on(&grouped_distinct(vec![0], true), &meta, 1, &config).unwrap());
     let (keys, partitions) = hash(&plan).unwrap();
     assert!(partitions > 1);
     assert_eq!(keys, HashKeys::GroupsAndValue(1));
@@ -254,12 +244,8 @@ fn small_mixed_distinct_stays_on_gather() {
     let mut meta = million_row_keys();
     meta.leaves[0].distinct_upper = Some(100);
     meta.leaves[1].distinct_upper = Some(100);
-    let config = PhysicalPlannerConfig {
-        max_nodes: 4,
-        ..Default::default()
-    };
-    let plan =
-        placed(lower_to_physical(&grouped_distinct(vec![0], true), &meta, 1, &config).unwrap());
+    let config = PhysicalPlannerConfig::default();
+    let plan = placed(lower_on(&grouped_distinct(vec![0], true), &meta, 1, &config).unwrap());
     assert!(matches!(plan.shape, Shape::Gather(_)), "{plan:?}");
 }
 
@@ -269,15 +255,12 @@ fn string_group_key_uses_hash_exchange() {
     meta.leaves[0].physical = Some(PhysicalType::ByteArray);
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
-    let plan = placed(lower_to_physical(&grouped_count(vec![0]), &meta, 1, &config).unwrap());
+    let plan = placed(lower_on(&grouped_count(vec![0]), &meta, 1, &config).unwrap());
     assert_eq!(hash(&plan).map(|(_, partitions)| partitions), Some(2));
 }
 
-fn four_nodes_four_reducers() -> PhysicalPlannerConfig {
-    let mut config = PhysicalPlannerConfig {
-        max_nodes: 4,
-        ..Default::default()
-    };
+fn four_reducers() -> PhysicalPlannerConfig {
+    let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     config
 }
@@ -297,7 +280,7 @@ fn distincts_of_two_columns_hash_however_few_their_groups() {
     meta.leaves[0].distinct_upper = Some(20);
     meta.leaves[1].distinct_upper = Some(50);
     let plan = grouped(vec![0, 1], vec![], vec![distinct(0), distinct(1)]);
-    let lower = |config| lower_to_physical(&plan, &meta, 1, &config);
+    let lower = |config| lower_on(&plan, &meta, 1, &config);
     // A host of one reducer, as a browser's one thread is, gets the two they need.
     let mut one = PhysicalPlannerConfig::default();
     one.hash_aggregate.reducers = Some(FixedReducers::new(1).unwrap());
@@ -314,7 +297,7 @@ fn distincts_of_two_columns_are_sized_by_the_one_with_most_values() {
     let sized = |aggregates| {
         let plan = grouped(vec![0, 1], vec![], aggregates);
         let config = PhysicalPlannerConfig::default();
-        placed(lower_to_physical(&plan, &meta, 1, &config).unwrap()).estimated_group_bytes
+        placed(lower_on(&plan, &meta, 1, &config).unwrap()).estimated_group_bytes
     };
     let most = sized(vec![distinct(1)]);
     assert_ne!(sized(vec![distinct(0)]), most);

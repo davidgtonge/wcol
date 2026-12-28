@@ -569,11 +569,11 @@ impl<'a> Parser<'a> {
             _ => self.parse_expr_list()?,
         };
         if is("ifnull") && args.len() == 2 {
-            return Ok(Expr::call("coalesce", args));
+            return Ok(Expr::coalesce(args));
         }
         if is("position") && self.eat(TokKind::KwIn)? {
             args.insert(0, self.parse_expr_bp(0)?);
-            return Ok(Expr::call("strpos", args));
+            return Ok(Expr::strpos(args));
         }
         if is("substring") && self.eat(TokKind::KwFrom)? {
             args.push(self.parse_expr_bp(0)?);

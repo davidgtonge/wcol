@@ -18,18 +18,10 @@ use super::{
 };
 use wcol_predicate::CmpOp;
 
-/// The function a QUANTILE_CONT ends as, of a group's two values around its place and how far
-/// between them it is, which the finaliser computes. No query can write its name.
-pub(super) const BETWEEN: &str = "#between";
-
-/// The function that gives the multiple of 2^32 an integer SUM is past what 32 bits hold, over
-/// 2^32, and 0 of a float's, which the finaliser computes. No query can write its name either.
-pub(super) const HIGH: &str = "#high";
-
 const UNGROUPED: PlanError =
     PlanError::Unsupported("selected column is neither a key nor an aggregate");
 
-/// Whether `expr` is a call of [`BETWEEN`], a group's value as an aggregate is.
+/// Whether `expr` is a call of [`Function::Between`], a group's value as an aggregate is.
 pub(super) fn is_between(expr: &Expr<'_>) -> bool {
     matches!(
         expr,
@@ -194,7 +186,7 @@ impl<'a> Counted<'_, 'a> {
             AggFn::Quantile(quantile) => self.quantile(quantile, arg)?,
             AggFn::Count if !distinct => {
                 let count = self.over_parts(AggFn::Sum, Expr::aggregate(func, arg.clone()))?;
-                Expr::call("coalesce", [count, Expr::Int(0)])
+                Expr::coalesce([count, Expr::Int(0)])
             }
             AggFn::Sum => self.sum(arg)?,
             AggFn::Min | AggFn::Max => self.over_parts(func, Expr::aggregate(func, arg.clone()))?,
@@ -229,11 +221,11 @@ impl<'a> Counted<'_, 'a> {
     }
 
     /// `SUM(arg)`, from the counted groups' sums. One of integers may pass the 64 bits a column
-    /// holds, so it is two columns: the 2^32s in it ([`HIGH`]), none in a float's, and the rest.
+    /// holds, so it is two columns: the 2^32s in it ([`Function::High`]), none in a float's, and the rest.
     fn sum(&mut self, arg: &Expr<'a>) -> Result<Expr<'a>, PlanError> {
         let times = |high| Expr::binary(BinOp::Mul, high, Expr::Int(1 << 32));
         let sum = Expr::aggregate(AggFn::Sum, arg.clone());
-        let high = Expr::call(HIGH, vec![sum.clone()]);
+        let high = Expr::high(sum.clone());
         let low = Expr::binary(BinOp::Sub, sum, times(high.clone()));
         let high = self.over_parts(AggFn::Sum, high)?;
         let low = self.over_parts(AggFn::Sum, low)?;
@@ -280,11 +272,11 @@ impl<'a> Counted<'_, 'a> {
         let fraction = Number::Double(units as f64 / one as f64, NumberKind::Double);
         let before = |count| Expr::binary(BinOp::Sub, count, Expr::Int(1));
         let place = Expr::binary(BinOp::Mul, before(all), Expr::Number(fraction));
-        let whole = Expr::call("floor", [place.clone()]);
+        let whole = Expr::floor(place.clone());
         let past = Expr::aggregate(AggFn::Min, Expr::binary(BinOp::Sub, place.clone(), whole));
         let first = least(upto.clone(), CmpOp::Gt, place.clone());
         let second = least(before(upto), CmpOp::GtEq, place);
-        Ok(Expr::call(BETWEEN, vec![first, second, past]))
+        Ok(Expr::between(first, second, past))
     }
 
     /// The columns of `arg` as a value quantiles are of.

@@ -40,15 +40,15 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
         // Each text after its separator, but for the first separator.
         (ConcatWs, [Expr::Str(separator), args @ ..]) if !args.is_empty() => {
             let start = separator.chars().count() as i64 + 1;
-            Expr::call("substring", [joined(separator, args), Expr::Int(start)])
+            Expr::substring([joined(separator, args), Expr::Int(start)])
         }
         (Left, [text, length @ Expr::Int(0..)]) => {
-            Expr::call("substring", [text.clone(), Expr::Int(1), length.clone()])
+            Expr::substring([text.clone(), Expr::Int(1), length.clone()])
         }
         (Strpos, [text, Expr::Str(found)]) => position(text, found),
-        (Log, [value]) => Expr::call("log10", [value.clone()]),
+        (Log, [value]) => Expr::log10(value.clone()),
         (Log, [base, value]) => {
-            let log = |of: &Expr<'a>| Expr::call("log10", [of.clone()]);
+            let log = |of: &Expr<'a>| Expr::log10(of.clone());
             Expr::binary(BinOp::Div, log(value), log(base))
         }
         _ => return None,
@@ -449,7 +449,7 @@ fn text<'a>(text: &str) -> Expr<'a> {
 }
 
 fn extract<'a>(field: &str, time: &Expr<'a>) -> Expr<'a> {
-    Expr::call("extract", [text(field), time.clone()])
+    Expr::extract(field.to_string(), time.clone())
 }
 
 /// The number of `time`'s `field`, of which a year has `per_year`, counted from the year 0.
@@ -466,7 +466,7 @@ fn counted<'a>(field: &str, per_year: i64, time: &Expr<'a>) -> Expr<'a> {
 }
 
 fn replaced<'a>(value: &Expr<'a>, pattern: &str, by: &str) -> Expr<'a> {
-    Expr::call("regexp_replace", [value.clone(), text(pattern), text(by)])
+    Expr::regexp_replace([value.clone(), text(pattern), text(by)])
 }
 
 /// `before` and then the text of each of `args`, but for one that is NULL, joined.
@@ -491,8 +491,8 @@ fn joined<'a>(before: &str, args: &[Expr<'a>]) -> Expr<'a> {
 /// of what is before it.
 fn position<'a>(value: &Expr<'a>, found: &str) -> Expr<'a> {
     let before = replaced(value, &format!("(?s){}.*$", escaped(found)), "");
-    let at = Expr::binary(BinOp::Add, Expr::call("length", [before]), Expr::Int(1));
-    let contains = Expr::call("contains", [value.clone(), text(found)]);
+    let at = Expr::binary(BinOp::Add, Expr::length(before), Expr::Int(1));
+    let contains = Expr::contains(value.clone(), text(found));
     Expr::Case {
         branches: vec![
             (contains, at),

@@ -61,60 +61,38 @@ fn tiny_chunks_cost_their_requests_not_just_their_bytes() {
     );
 }
 
+/// The reducers of `groups` groups of `bytes` each, among `rows` rows.
+fn reducers(groups: u64, rows: u64, bytes: u64) -> u32 {
+    auto_reducer_count(groups, rows, bytes, &HashAggregateConfig::default())
+}
+
 #[test]
 fn few_groups_stay_on_gather_whatever_the_input_size() {
     // 9k groups fit one reducer: scans pre-aggregate on the gather plan.
-    assert_eq!(
-        auto_reducer_count(9_000, 100_000_000, 128, &spill(true)).unwrap(),
-        1
-    );
+    assert_eq!(reducers(9_000, 100_000_000, 128), 1);
     // Full-hits RegionID: a 131K-group footer bound is over one reducer's 16 MiB, but its
     // partials still merge in one place for less than shuffling 100M rows.
-    assert_eq!(
-        auto_reducer_count(131_070, 100_000_000, 384, &spill(true)).unwrap(),
-        1
-    );
+    assert_eq!(reducers(131_070, 100_000_000, 384), 1);
     // Past the gather budget, partition.
-    assert!(auto_reducer_count(200_000, 100_000_000, 384, &spill(true)).unwrap() > 1);
+    assert!(reducers(200_000, 100_000_000, 384) > 1);
 }
 
 #[test]
 fn partitioned_aggregates_scale_with_input_rows() {
     // Memory alone asks for 8; 100M rows at 8M per reducer asks for 16.
     let groups = 8 * 16 * 1024 * 1024 / 128;
-    assert_eq!(
-        auto_reducer_count(groups, 100_000_000, 128, &spill(true)).unwrap(),
-        16
-    );
+    assert_eq!(reducers(groups, 100_000_000, 128), 16);
     // Small input keeps the memory count.
-    assert_eq!(
-        auto_reducer_count(groups, 2_000_000, 128, &spill(true)).unwrap(),
-        8
-    );
+    assert_eq!(reducers(groups, 2_000_000, 128), 8);
 }
 
 #[test]
-fn a_row_count_fallback_estimate_is_capped_at_the_host_limit() {
+fn groups_past_what_the_most_reducers_hold_take_that_many() {
     // Keys without a footer bound fall back to the row count: 100M groups exceed every
     // reducer count, but the bound says nothing about the real (filtered) group count.
-    assert_eq!(
-        auto_reducer_count(100_000_000, 100_000_000, 128, &spill(true)).unwrap(),
-        128
-    );
-    assert_eq!(
-        auto_reducer_count(100_000_000, 100_000_000, 128, &spill(false)).unwrap(),
-        128
-    );
-}
-
-#[test]
-fn a_bounded_estimate_above_the_host_limit_is_refused_without_spill() {
-    // Footer bounds put 50M groups in 100M rows: more state than 128 reducers hold.
-    assert_eq!(
-        auto_reducer_count(50_000_000, 100_000_000, 128, &spill(true)).unwrap(),
-        128
-    );
-    assert!(auto_reducer_count(50_000_000, 100_000_000, 128, &spill(false)).is_err());
+    assert_eq!(reducers(100_000_000, 100_000_000, 128), 128);
+    // Footer bounds put 50M groups in 100M rows: more state than 128 reducers hold, who spill.
+    assert_eq!(reducers(50_000_000, 100_000_000, 128), 128);
 }
 
 #[test]
@@ -160,7 +138,7 @@ fn the_cap_is_the_largest_power_of_two_within_the_stream_limit() {
 fn a_table_without_a_row_group_is_scanned_as_one_of_no_rows() {
     let config = PhysicalPlannerConfig::default();
     let table = catalog(Vec::new());
-    let plan = placed(lower_to_physical(&scan(vec![0, 1]), &table, 4, &config).unwrap());
+    let plan = placed(lower_on(&scan(vec![0, 1]), &table, 4, &config).unwrap());
     let scans: Vec<_> = plan.scans.values().collect();
     let [scan] = scans.as_slice() else {
         panic!("{} scans", scans.len());

@@ -1,3 +1,4 @@
+use super::wire::encode_job_plan;
 use super::*;
 use crate::plan::execution_graph::ExecutionGraph;
 use crate::plan::job::parse_hints;

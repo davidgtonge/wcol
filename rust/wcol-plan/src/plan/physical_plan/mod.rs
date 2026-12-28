@@ -20,7 +20,6 @@ use wcol_predicate::{Literal, Predicate};
 /// Failure while building a [`WcolPhysicalPlan`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlaceError {
-    EmptyNodes,
     BadConfig(BadConfig),
     DuplicateObject(String),
     MissingColumn {
@@ -55,7 +54,6 @@ pub enum PlaceError {
 impl fmt::Display for PlaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyNodes => f.write_str("physical planning needs at least one node"),
             Self::BadConfig(what) => write!(f, "planner config: {what}"),
             Self::DuplicateObject(what) => write!(f, "duplicate object id {what}"),
             Self::MissingColumn {
@@ -215,14 +213,14 @@ pub struct Fetch {
     pub row_groups: Vec<u32>,
 }
 
-/// `logical` placed on nodes `0..nodes`, over the table whose footers `metadata` is of.
+/// `logical` placed on at most the config's nodes, over the table whose footers `metadata` is of.
 pub fn lower_to_physical(
     logical: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
-    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<WcolPhysicalPlan, PlaceError> {
-    check_placed(logical, nodes, config)?;
+    config.validate()?;
+    check(logical)?;
     // A computed column is sized from its inputs' statistics, as its expression maps them.
     let metadata = &*metadata.with_computed(&logical.computed);
     // An export writes files, which only tasks do.
@@ -244,7 +242,7 @@ pub fn lower_to_physical(
     for unit in units.iter_mut() {
         unit.weight = unit_cost(&unit.chunks);
     }
-    let plan = place_units(logical, units, metadata, nodes, config)?;
+    let plan = place_units(logical, units, metadata, config)?;
     Ok(WcolPhysicalPlan::Scans(plan))
 }
 
@@ -255,10 +253,10 @@ pub fn lower_splits(
     logical: &WcolLogicalPlan,
     splits: impl Iterator<Item = (u64, u64)>,
     metadata: &ParquetMetadataCatalog,
-    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<ScanPlan, PlaceError> {
-    check_placed(logical, nodes, config)?;
+    config.validate()?;
+    check(logical)?;
     let unit = |(split, (bytes, rows))| Unit {
         node: NodeId(0),
         source: 0,
@@ -271,7 +269,7 @@ pub fn lower_splits(
     };
     let units = (0..).zip(splits).map(unit).collect();
     let metadata = metadata.with_computed(&logical.computed);
-    place_units(logical, units, &metadata, nodes, config)
+    place_units(logical, units, &metadata, config)
 }
 
 /// How many of `nodes` may read a CSV file's splits for `logical`: one if it [`ends_early`].
@@ -296,39 +294,21 @@ fn ends_early(logical: &WcolLogicalPlan) -> bool {
     matches!(kept, wcol_exec::tasks::scan::program::Keep::Any(_))
 }
 
-/// Whether `logical` can be placed on `nodes` nodes at all.
-fn check_placed(
-    logical: &WcolLogicalPlan,
-    nodes: u32,
-    config: &PhysicalPlannerConfig,
-) -> Result<(), PlaceError> {
-    if nodes == 0 {
-        return Err(PlaceError::EmptyNodes);
-    }
-    config.validate()?;
-    check(logical)
-}
-
-/// `units` placed on as many of `nodes` as their weight asks for, and what runs after their
-/// scans.
+/// `units` placed on as many of the config's nodes as their weight asks for, and what runs after
+/// their scans.
 fn place_units(
     logical: &WcolLogicalPlan,
     mut units: Vec<Unit>,
     metadata: &ParquetMetadataCatalog,
-    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> Result<ScanPlan, PlaceError> {
     let planned_bytes = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.weight));
-    let cap = nodes.min(config.max_nodes).max(1);
-    let mut capped = config.clone();
-    capped.max_nodes = cap;
     // An object gets a node of its own while there are enough: the scans of one object balance
     // at run time, which those of several do only where all of a table's share (`Sharing`).
-    let objects = object_count(&units).min(cap as usize);
-    let count = (planned_node_slots(planned_bytes, &capped) as usize).max(objects);
-    let nodes = count.min(nodes as usize);
+    let objects = object_count(&units).min(config.max_nodes as usize);
+    let nodes = (planned_node_slots(planned_bytes, config) as usize).max(objects);
     place(&mut units, nodes);
 
     let source_rows = rows_of(&units);

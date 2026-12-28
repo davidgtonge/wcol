@@ -248,7 +248,7 @@ fn date_part_range(field: DateField) -> Option<IntRange> {
 
 /// The column a scan fills with each row's id: the one after the last of a table's `leaves`.
 /// `None` when the leaves are unknown.
-pub fn row_id_column(leaves: usize) -> Option<u32> {
+pub(crate) fn row_id_column(leaves: usize) -> Option<u32> {
     (leaves > 0).then_some(leaves as u32)
 }
 
@@ -417,7 +417,7 @@ impl ParquetMetadataCatalog {
 
     /// A table of `leaves` whose files say nothing of their values.
     #[cfg(any(feature = "csv", feature = "native"))]
-    pub fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
+    pub(crate) fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
         Self {
             leaves: (leaves.iter().map(|leaf| LeafStats::of(leaf.physical))).collect(),
             row_id: row_id_column(leaves.len()),
@@ -427,7 +427,7 @@ impl ParquetMetadataCatalog {
 
     /// One table backed by `objects` (same schema), in job-source order. Column statistics
     /// cover every object's chunks, so a table split into parts plans like the whole file.
-    pub fn from_footers(objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
+    pub(crate) fn from_footers(objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
         use wcol_parquet::footer_plan::Chunk;
         use wcol_parquet::{
             leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds,

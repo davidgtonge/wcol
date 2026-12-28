@@ -215,37 +215,34 @@ pub(crate) fn place_logical_job(
     let logical =
         break_ties_at_limit(logical, &output).map_err(|err| WcolError::from(err).context("sql"))?;
     let (logical, output) = derive_keys(logical, output, &table.metadata);
-    let plan = lower(&logical, table, config.max_nodes, config)?;
+    let plan = lower(&logical, table, config)?;
     let columns = result_columns(&plan, &output)?;
     Ok((plan, columns))
 }
 
-/// `logical` placed on slots `0..nodes` over `table`.
+/// `logical` placed over `table`.
 pub(crate) fn lower(
     logical: &WcolLogicalPlan,
     table: &Table<'_>,
-    nodes: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<WcolPhysicalPlan> {
     let metadata = &table.metadata;
     Ok(match &table.files {
-        TableFiles::Parquet(_) => lower_to_physical(logical, metadata, nodes, config)?,
+        TableFiles::Parquet(_) => lower_to_physical(logical, metadata, config)?,
         #[cfg(feature = "csv")]
         TableFiles::Csv(csv) => WcolPhysicalPlan::Scans(lower_splits(
             logical,
             csv.splits(),
             metadata,
-            split_nodes(logical, nodes),
-            config,
+            &PhysicalPlannerConfig {
+                max_nodes: split_nodes(logical, config.max_nodes),
+                ..config.clone()
+            },
         )?),
         #[cfg(feature = "native")]
-        TableFiles::Held(held) => WcolPhysicalPlan::Scans(lower_splits(
-            logical,
-            held.splits(),
-            metadata,
-            nodes,
-            config,
-        )?),
+        TableFiles::Held(held) => {
+            WcolPhysicalPlan::Scans(lower_splits(logical, held.splits(), metadata, config)?)
+        }
     })
 }
 
@@ -253,10 +250,9 @@ pub(crate) fn lower(
 pub(crate) fn lower_rows(
     logical: &WcolLogicalPlan,
     table: &Table<'_>,
-    node_count: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<ScanPlan> {
-    match lower(logical, table, node_count, config)? {
+    match lower(logical, table, config)? {
         WcolPhysicalPlan::Scans(plan) => Ok(plan),
         WcolPhysicalPlan::Footer { .. } => Err("a row query has no footer answer".into()),
     }

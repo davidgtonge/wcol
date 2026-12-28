@@ -238,7 +238,7 @@ pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlaceError> {
 /// A ranged R2 GET measured ~170ms on hits; at that latency a node is bound by how many
 /// requests it makes, not how many bytes. Weighting each request as 1 MiB keeps row groups
 /// with many tiny chunks from piling onto one node.
-pub const REQUEST_COST_BYTES: u64 = 1024 * 1024;
+pub(crate) const REQUEST_COST_BYTES: u64 = 1024 * 1024;
 
 /// Scan cost of one unit: its bytes plus its requests at [`REQUEST_COST_BYTES`] each.
 pub(super) fn unit_cost(chunks: &[IngestGroupChunk]) -> u64 {

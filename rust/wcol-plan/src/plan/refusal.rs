@@ -146,11 +146,9 @@ impl From<physical_plan::PlaceError> for WcolError {
             | E::DuplicateColumn { .. }
             | E::InconsistentRows { .. }
             | E::Overflow => ErrorClass::BadInput,
-            E::EmptyNodes
-            | E::BadConfig(_)
-            | E::Invariant(_)
-            | E::Aggregates(_)
-            | E::RangeSortInvariant(_) => ErrorClass::Bug,
+            E::BadConfig(_) | E::Invariant(_) | E::Aggregates(_) | E::RangeSortInvariant(_) => {
+                ErrorClass::Bug
+            }
         };
         WcolError::new(class, error.to_string())
     }

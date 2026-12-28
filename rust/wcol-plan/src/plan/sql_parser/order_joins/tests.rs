@@ -88,6 +88,23 @@ fn the_smallest_join_does_not_come_first_where_it_leads_to_a_large_one() {
     assert!(on);
 }
 
+/// A query of one row that nothing equates with a table comes last, wherever it is written: before
+/// them, it would be joined to every row of the first.
+#[test]
+fn what_nothing_equates_comes_last() {
+    let one = "(SELECT MAX(od) AS top FROM orders) m";
+    for from in [
+        format!("{one}, lineitem, orders"),
+        format!("lineitem, {one}, orders"),
+        format!("lineitem, orders, {one}"),
+    ] {
+        let names = Names::default();
+        let sql = format!("SELECT COUNT(*) FROM {from} WHERE lo = ok AND ls < m.top");
+        let (order, _) = sequence(&arranged(&sql, &names).from.source);
+        assert_eq!(order, ["lineitem", "orders", "?"], "{from}");
+    }
+}
+
 /// Of orders that make as many rows, the one from the table written first is taken.
 #[test]
 fn a_tie_goes_to_the_table_written_first() {

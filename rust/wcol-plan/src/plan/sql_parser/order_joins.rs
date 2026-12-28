@@ -244,12 +244,11 @@ struct Link<'a> {
 }
 
 /// `query`'s INNER JOINs, three or more leaves, as one after another, in the order whose joins make
-/// the fewest rows ([`sequence`]). Each equality of two
-/// leaves is in the ON of the join that first has both, every other predicate in the WHERE. An
-/// outer join comes first, as it is a step wherever it is, and a join of leaves before it would be
-/// one more. A leaf that nothing equates with those before it comes last, unless every join has an
-/// ON as written, which may equate it with several: `None` then, and `query` as it was. The rows it
-/// is estimated to have.
+/// the fewest rows ([`sequence`]). Each equality of two leaves is in the ON of the join that first
+/// has both, every other predicate in the WHERE. An outer join comes first, as it is a step wherever
+/// it is, and a join of leaves before it would be one more. A leaf that nothing equates with those
+/// before it comes last, unless every join has an ON as written, which may equate it with several:
+/// `None` then, and `query` as it was. The rows it is estimated to have.
 fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f64> {
     let on_each = on_each(&query.from.source);
     let mut predicates = query.where_.clone().map_or_else(Vec::new, conjuncts);
@@ -286,20 +285,23 @@ fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f
 /// The places of `leaves` in the order whose joins should make the fewest rows in all, by `links`:
 /// of the orders from each leaf ([`sequence_from`]), or from a side that is a JOIN already. The
 /// smallest join of two is no guide by itself: TPC-H's nations and suppliers make the fewest rows,
-/// and leave no way on but every row of lineitem. With it, the rows it makes; `None` where a leaf is
-/// linked to none of those before it and `on_each` asks that each is. Of orders that make as many,
-/// it is the one from the leaf written first.
+/// and leave no way on but every row of lineitem. A leaf without a link is first only where none has
+/// one, as every row of the next would be joined to it. With it, the rows it makes; `None` where a
+/// leaf is linked to none of those before it and `on_each` asks that each is. Of orders that make as
+/// many, it is the one from the leaf written first.
 fn sequence(
     leaves: &[Leaf<'_, '_>],
     links: &[Link<'_>],
     on_each: bool,
 ) -> Option<(Vec<usize>, f64)> {
     let outer = |leaf: &Leaf<'_, '_>| matches!(leaf.joined.source, Source::Join(_));
-    let firsts = match leaves.iter().position(outer) {
-        Some(at) => at..at + 1,
-        None => 0..leaves.len(),
+    let outer = leaves.iter().position(outer);
+    let is_first = |&at: &usize| match outer {
+        Some(outer) => at == outer,
+        None => links.is_empty() || links.iter().any(|link| link.leaves.contains(&at)),
     };
-    firsts
+    (0..leaves.len())
+        .filter(is_first)
         .filter_map(|first| sequence_from(first, leaves, links, on_each))
         .min_by(|a, b| a.made.total_cmp(&b.made))
         .map(|best| (best.places, best.rows))

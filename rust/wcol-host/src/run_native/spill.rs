@@ -40,7 +40,7 @@ pub(super) struct Spill {
 pub(super) enum SpillOp {
     #[default]
     None,
-    /// A put, read or commit is served, and waits for its completion.
+    /// A put or read is served, and waits for its completion.
     Out,
     /// A growth is asked for, and waits for the pool's answer.
     Asked,

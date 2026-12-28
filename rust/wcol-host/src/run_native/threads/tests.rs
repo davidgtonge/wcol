@@ -10,7 +10,7 @@ use mimalloc::MiMalloc;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_exec::transport::spill::Grant;
+use wcol_exec::transport::spill::{Grant, RunBlock};
 
 use super::super::claims::Claims;
 use super::super::io::{RangeRead, Read};
@@ -275,7 +275,7 @@ fn a_refused_transition_fails_the_run() {
 #[test]
 fn an_answer_no_spill_op_waits_for_fails_the_run() {
     let spilled = || Completion::Spilled {
-        block: None,
+        block: RunBlock::new(Vec::new(), 0..0).unwrap(),
         waited: Duration::ZERO,
     };
     let grown = || Completion::Grown(Grant::Granted);

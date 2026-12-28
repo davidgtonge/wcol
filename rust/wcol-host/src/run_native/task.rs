@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::stream_pool::{
@@ -354,13 +354,8 @@ impl<W: Write> Task<W> {
                 .heap(|| session.read_give_back(ticket, buf, len)),
             Completion::Spilled { block, waited } => {
                 self.measured.spill_wait += waited;
-                let done = HostAnswer::Run(RunOutcome::Done);
-                (self.spill.answered(SpillOp::Out, SpillOp::None)).and_then(|()| {
-                    self.measured.heap(|| match block {
-                        Some(block) => session.spill_run_done(block),
-                        None => session.complete_spill(done),
-                    })
-                })
+                (self.spill.answered(SpillOp::Out, SpillOp::None))
+                    .and_then(|()| self.measured.heap(|| session.spill_run_done(block)))
             }
             Completion::Grown(grant) => {
                 let answer = HostAnswer::Growth(grant);
@@ -472,9 +467,11 @@ impl<W: Write> Task<W> {
             // Each part is written once its put completes, and nothing syncs a run that lives
             // only as long as its task.
             Some(HostOp::Commit) => {
-                self.spill.op = SpillOp::Out;
-                let (block, waited) = (None, Duration::ZERO);
-                return self.took(Some(Completion::Spilled { block, waited }));
+                let done = HostAnswer::Run(RunOutcome::Done);
+                let answered = self.measured.heap(|| session.complete_spill(done));
+                return answered
+                    .map(|()| true)
+                    .map_err(|err| task_error(self.id, err));
             }
             Some(op @ (HostOp::Put(_) | HostOp::Read(_))) => op,
             None => {

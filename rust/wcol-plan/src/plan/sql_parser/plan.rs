@@ -47,6 +47,7 @@ use scaled::Groups;
 use single::round_beside_singles;
 
 pub(super) use aggregate::has_aggregate;
+pub use columns::{null_print, null_type};
 pub(super) use day::field as date_field;
 pub use decimal::NumberKind;
 pub(super) use exact::{exact_number, timestamp, Exact};

@@ -66,7 +66,8 @@ impl<'q, 'a> Columns<'q, 'a> {
             Expr::Resolved { column, .. } => Ok(*column),
             Expr::Str(text) => self.add(ColumnExpr::Constant(Value::Text(text.to_string()))),
             // An integer, which is cast to any number it is beside, or a text by [`Self::text`].
-            Expr::Null => self.add(ColumnExpr::null(Type::Int)),
+            Expr::Null => self.null(CastKind::Int64),
+            Expr::Cast { to, .. } if expr.is_null_literal() => self.null(to.kind),
             Expr::Binary { .. } if interval::beside(expr) => match interval::moved(expr) {
                 Some((time, by)) => self.later(time, by),
                 None => Err(interval::refusal(expr)),
@@ -111,11 +112,36 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
     }
 
+    /// The column that is NULL on every row, of type `of`.
+    pub(super) fn null(&mut self, of: CastKind) -> Result<u32, PlanError> {
+        let held = match of {
+            CastKind::Double => Type::Float,
+            CastKind::Text => Type::Text,
+            _ => Type::Int,
+        };
+        self.null_printed(held, null_print(of))
+    }
+
+    /// The column that is NULL on every row, of column `like`'s type.
+    pub(super) fn null_like(&mut self, like: u32) -> Result<u32, PlanError> {
+        self.null_printed(self.ty(like).unwrap_or(Type::Int), self.print(like))
+    }
+
+    fn null_printed(&mut self, held: Type, print: Print) -> Result<u32, PlanError> {
+        let print = Some(print).filter(|print| *print != Print::Plain);
+        self.add_printed(ColumnExpr::null(held), print)
+    }
+
+    /// The type of a NULL among column `id`'s values.
+    pub(super) fn null_type(&self, id: u32) -> CastKind {
+        null_type(self.print(id), self.ty(id).unwrap_or(Type::Int))
+    }
+
     /// `expr` resolved, for an operand read more than once: each reading of a nested one would
     /// resolve all it holds again. A constant stays as written, as what it is beside settles it,
     /// and so does a `||`, its parts resolved: one that it is a part of runs them together.
     pub(super) fn once<'e>(&mut self, expr: &Expr<'e>) -> Result<Expr<'e>, PlanError> {
-        let written = matches!(expr, Expr::Null | Expr::Number(_));
+        let written = matches!(expr, Expr::Number(_)) || expr.is_null_literal();
         if written || is_constant(expr) || exact_number(expr).is_some() {
             return Ok(expr.clone());
         }
@@ -130,7 +156,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 to: *to,
             },
             _ => match self.resolve(expr)? {
-                column if self.is_null(column) => Expr::Null,
+                column if self.is_null(column) => Expr::null_of(self.null_type(column)),
                 column => Expr::Resolved {
                     column,
                     kind: self.number_kind(expr),
@@ -283,19 +309,19 @@ impl<'q, 'a> Columns<'q, 'a> {
         expr: &Expr<'_>,
         kind: ColumnKind,
     ) -> Result<u32, PlanError> {
-        let id = match kind {
-            ColumnKind::Text => self.text(expr)?,
-            _ => self.resolve(expr)?,
-        };
+        let id = self.resolve_as(expr, kind)?;
         self.of_kind(id, kind)
     }
 
-    /// [`Self::resolve`] of an expression that is to be text, as NULL then is.
-    pub(super) fn text(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        let id = self.resolve(expr)?;
-        match self.is_null(id) {
-            true => self.add(ColumnExpr::null(Type::Text)),
-            false => Ok(id),
+    /// [`Self::resolve`] of an expression that is to be `of`, as a NULL then is that the query
+    /// does not cast, or casts to another type ([`Expr::written_null`]).
+    pub(super) fn resolve_as(&mut self, expr: &Expr<'_>, of: ColumnKind) -> Result<u32, PlanError> {
+        let written = expr.written_null();
+        let null = *expr == Expr::Null || written.is_some();
+        match of {
+            ColumnKind::Text if null => self.null(CastKind::Text),
+            _ if null && !written.is_some_and(CastKind::is_number) => self.null(CastKind::Int64),
+            _ => self.resolve(expr),
         }
     }
 
@@ -320,7 +346,7 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// [`Self::resolve`] of a number arithmetic reads: an integer or a float, not a truth.
     pub(super) fn number(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        let id = self.resolve(expr)?;
+        let id = self.resolve_as(expr, ColumnKind::Number)?;
         self.as_number(id)
     }
 
@@ -397,6 +423,41 @@ impl<'q, 'a> Columns<'q, 'a> {
     /// What column `id` holds, a table's or a computed one.
     pub(super) fn kind(&self, id: u32) -> Option<ColumnKind> {
         column_kind(id, self.table).or_else(|| self.expr(id).map(ColumnExpr::kind))
+    }
+}
+
+/// How a column of NULLs of type `of` prints.
+pub fn null_print(of: CastKind) -> Print {
+    match of {
+        CastKind::Boolean => Print::Boolean,
+        CastKind::Date => Print::Date,
+        CastKind::Timestamp { utc } => Print::Timestamp {
+            unit: TimeUnit::Micros,
+            utc,
+        },
+        CastKind::Decimal { scale, .. } => Print::Decimal { scale },
+        CastKind::Int32
+        | CastKind::Int64
+        | CastKind::Double
+        | CastKind::Text
+        | CastKind::Interval
+        | CastKind::Other => Print::Plain,
+    }
+}
+
+/// The type of a NULL among values held as `held` that print as `print`, which
+/// [`Columns::null`] makes a column of. A DECIMAL has the most digits. WCOL computes no TIME or
+/// UUID.
+pub fn null_type(print: Print, held: Type) -> CastKind {
+    match (print, held) {
+        (Print::Plain, Type::Int) => CastKind::Int64,
+        (Print::Plain, Type::Float) => CastKind::Double,
+        (Print::Plain, Type::Text) => CastKind::Text,
+        (Print::Boolean, _) => CastKind::Boolean,
+        (Print::Date, _) => CastKind::Date,
+        (Print::Timestamp { utc, .. }, _) => CastKind::Timestamp { utc },
+        (Print::Decimal { scale }, _) => CastKind::Decimal { digits: 38, scale },
+        (Print::Time { .. } | Print::Uuid, _) => CastKind::Other,
     }
 }
 

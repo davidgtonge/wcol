@@ -723,3 +723,34 @@ fn a_time_is_cast_to_the_text_it_prints_as() {
         assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
     }
 }
+
+/// Of an INTEGER, or of the type it is cast to; one cast to a type WCOL has no column of is
+/// refused.
+#[test]
+fn a_null_is_a_column_of_its_type() {
+    let unit = TimeUnit::Micros;
+    for (value, of, print) in [
+        ("NULL", Type::Int, Print::Plain),
+        ("CAST(NULL AS BIGINT)", Type::Int, Print::Plain),
+        ("CAST(NULL AS DOUBLE)", Type::Float, Print::Plain),
+        ("NULL::VARCHAR", Type::Text, Print::Plain),
+        ("CAST(NULL AS BOOLEAN)", Type::Int, Print::Boolean),
+        ("CAST(NULL AS REAL)", Type::Int, Print::Plain),
+        (
+            "CAST(CAST(NULL AS VARCHAR) AS DATE)",
+            Type::Int,
+            Print::Date,
+        ),
+        ("CAST(NULL AS TIMESTAMP)", Type::Int, TIMESTAMP),
+        (
+            "CAST(NULL AS TIMESTAMPTZ)",
+            Type::Int,
+            Print::Timestamp { unit, utc: true },
+        ),
+    ] {
+        let (plan, items) = plan(&format!("SELECT {value} AS v FROM t")).unwrap();
+        let computed: Vec<_> = plan.computed.into_iter().map(|c| c.expr).collect();
+        let expected = (vec![ColumnExpr::null(of)], print);
+        assert_eq!((computed, items[0].print), expected, "{value}");
+    }
+}

@@ -263,6 +263,9 @@ impl<'a> Scope<'_, 'a> {
             }
             // An INTERVAL adds no type to the time it moves, whose TIMESTAMP the plan prints.
             Expr::Cast { to, .. } if to.kind == CastKind::Interval => return Ok(None),
+            Expr::Cast { to, .. } if to.kind == CastKind::Other && expr.is_null_literal() => {
+                return Ok(None)
+            }
             Expr::Cast { to, .. } => cast(to.kind)?,
             Expr::Subquery(subquery) => {
                 let columns = query_columns(&subquery.query, self.tables, self.reads)?;

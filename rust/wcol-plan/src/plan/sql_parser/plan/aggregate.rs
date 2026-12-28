@@ -186,9 +186,18 @@ pub(super) fn group_operand(
     }
     let (op, left, right) = match expr {
         // NULL where 0 is 0.
-        Expr::Null => {
-            let zero = Operand::Int(0);
-            return Ok(groups.apply(ValueOp::NullIf, zero, zero, Held::Int));
+        null if null.is_null_literal() => {
+            let of = match null {
+                Expr::Cast { to, .. } => to.kind,
+                _ => CastKind::Int64,
+            };
+            let (zero, held) = match of {
+                CastKind::Double => (Operand::Float(0), Held::Float),
+                CastKind::Boolean => (Operand::Int(0), Held::Truth),
+                CastKind::Decimal { scale, .. } => (Operand::Int(0), Held::Decimal(scale)),
+                _ => (Operand::Int(0), Held::Int),
+            };
+            return Ok(groups.apply(ValueOp::NullIf, zero, zero, held));
         }
         Expr::Binary {
             op: BinOp::Neg,
@@ -543,6 +552,9 @@ fn aggregate_of(
     if matches!((func, arg), (AggFn::Count, Expr::Star)) {
         return Ok(AggExpr::CountStar);
     }
+    // DuckDB's mean of a DATE is a TIMESTAMP, and so NULL's is NULL.
+    let mean_of_null = func == AggFn::Avg && arg.written_null().is_some();
+    let arg = if mean_of_null { &Expr::Null } else { arg };
     let (column, offset) =
         agg_arg(arg, cols)?.ok_or(PlanError::Unsupported("aggregate argument is not a column"))?;
     let kind = if distinct && matches!(func, AggFn::Count) {

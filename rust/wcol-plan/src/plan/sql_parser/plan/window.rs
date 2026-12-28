@@ -199,6 +199,9 @@ fn whole(expr: &Expr<'_>) -> Option<i64> {
 fn default_for(column: u32, expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
     const OTHER: PlanError =
         PlanError::Unsupported("a LAG or LEAD default of another type than its column");
+    if expr.written_null().is_some() {
+        return cols.null_like(column);
+    }
     // A date's or time's text, or a DECIMAL's number, in the column's units.
     if !cols.print(column).is_stored() && expr_to_literal(expr).is_some() {
         let ColumnLiteral::Scaled(literal) = column_literal(expr, column, cols)? else {

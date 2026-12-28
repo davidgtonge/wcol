@@ -6,7 +6,7 @@
 //! 128, fails the query.
 
 use super::aggregate::group_operand;
-use super::exact::{self, exact_number};
+use super::exact::{self, exact_number, Exact};
 use super::{Columns, Numbers, OutputSource, PlanError, TYPED};
 use crate::plan::logical::{Aggregate, Having};
 use crate::plan::sql_parser::{Expr, Number};
@@ -50,6 +50,22 @@ fn is_written(expr: &Expr<'_>) -> bool {
         Expr::Binary { left, right, .. } => is_written(left) && is_written(right),
         _ => false,
     }
+}
+
+/// The units of `expr` and how they are held, where it is a subquery's DECIMAL, or a number past 64
+/// bits: a double would not tell it from a group's value beside it.
+pub(super) fn exact_constant(expr: &Expr<'_>) -> Option<(i128, Held)> {
+    let Exact { digits, frac } = exact::decimal(expr)?;
+    let scale = u8::try_from(frac)
+        .ok()
+        .filter(|&scale| scale <= MAX_SCALE)?;
+    let past = i64::try_from(digits).is_err();
+    let subquerys = matches!(expr, Expr::Number(Number::Scaled { .. }));
+    let held = match scale {
+        0 if past => Held::Int,
+        _ => Held::Decimal(scale),
+    };
+    (past || subquerys).then_some((digits, held))
 }
 
 /// The scale of a result of `op` on DECIMALs of `scales`, and the scale each is brought to first.
@@ -412,16 +428,17 @@ impl Groups {
         }
     }
 
-    /// The integer `value`: past 64 bits, computed of two within them, as 128 hold it.
-    pub fn integer(&mut self, value: i128) -> Operand {
+    /// The integer `value`, a number `held` so: past 64 bits, computed of two within them, as 128
+    /// hold it.
+    pub fn constant(&mut self, value: i128, held: Held) -> Operand {
         const HIGH: i64 = 1 << 62;
         if let Ok(value) = i64::try_from(value) {
-            return self.add(GroupValue::Constant(value), Held::Int);
+            return self.add(GroupValue::Constant(value), held);
         }
-        let high = self.integer(value.div_euclid(HIGH.into()));
+        let high = self.constant(value.div_euclid(HIGH.into()), Held::Int);
         let high = self.apply(ValueOp::Mul, high, Operand::Int(HIGH), Held::Int);
-        let low = self.integer(value.rem_euclid(HIGH.into()));
-        self.apply(ValueOp::Add, high, low, Held::Int)
+        let low = self.constant(value.rem_euclid(HIGH.into()), Held::Int);
+        self.apply(ValueOp::Add, high, low, held)
     }
 
     /// How `operand` is held. A date's or time's integer is not the value it prints, and a text
@@ -555,7 +572,10 @@ impl Groups {
         }
         let by = units(to - from)?;
         Ok(match operand {
-            Operand::Int(value) => Operand::Int(value.checked_mul(by).ok_or(PAST)?),
+            Operand::Int(value) => match value.checked_mul(by) {
+                Some(value) => Operand::Int(value),
+                None => self.constant(i128::from(value) * i128::from(by), Held::Decimal(to)),
+            },
             operand => self.apply(ValueOp::Mul, operand, Operand::Int(by), Held::Decimal(to)),
         })
     }

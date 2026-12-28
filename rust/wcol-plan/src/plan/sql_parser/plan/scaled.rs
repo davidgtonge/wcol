@@ -6,7 +6,7 @@
 //! 128, fails the query.
 
 use super::aggregate::group_operand;
-use super::exact::exact_number;
+use super::exact::{self, exact_number};
 use super::{Columns, Numbers, OutputSource, PlanError, TYPED};
 use crate::plan::logical::{Aggregate, Having};
 use crate::plan::sql_parser::{Expr, Number};
@@ -447,7 +447,47 @@ impl Groups {
             group_operand(left, cols, self)?,
             group_operand(right, cols, self)?,
         ];
+        if let Some(value) = self.beside_decimal(op, operands[0], right, cols)? {
+            return Ok(value);
+        }
+        if let ValueOp::Compare(op) = op {
+            let mirrored = ValueOp::Compare(op.mirror());
+            if let Some(value) = self.beside_decimal(mirrored, operands[1], left, cols)? {
+                return Ok(value);
+            }
+        }
         self.combine(op, operands, [literal(left), literal(right)], cols)
+    }
+
+    /// `left op right` of a whole number and a DECIMAL the query writes, by whole numbers alone, as
+    /// a double holds not all of either. `None` of any other two, of an `op` that does not compare
+    /// them, or of a DECIMAL past 64 bits.
+    fn beside_decimal(
+        &mut self,
+        op: ValueOp,
+        left: Operand,
+        right: &Expr<'_>,
+        cols: &Columns<'_, '_>,
+    ) -> Result<Option<Operand>, PlanError> {
+        let Some(value) = exact::decimal(right).map(|decimal| decimal.at(0)) else {
+            return Ok(None);
+        };
+        let (Held::Int, Ok(floor)) = (self.held(left, cols)?, i64::try_from(value.floor)) else {
+            return Ok(None);
+        };
+        let floor = Operand::Int(floor);
+        let (op, right) = match op {
+            ValueOp::Compare(_) | ValueOp::NullIf if value.exact => (op, floor),
+            // A DECIMAL between two whole numbers is equal to none.
+            ValueOp::NullIf => return Ok(Some(left)),
+            ValueOp::Compare(CmpOp::Lt | CmpOp::LtEq) => (ValueOp::Compare(CmpOp::LtEq), floor),
+            ValueOp::Compare(CmpOp::Gt | CmpOp::GtEq) => (ValueOp::Compare(CmpOp::Gt), floor),
+            // No, or yes, of each number, and NULL of NULL.
+            ValueOp::Compare(CmpOp::Eq) => (ValueOp::Compare(CmpOp::NotEq), left),
+            ValueOp::Compare(CmpOp::NotEq) => (ValueOp::Compare(CmpOp::Eq), left),
+            _ => return Ok(None),
+        };
+        Ok(Some(self.apply(op, left, right, Held::Int)))
     }
 
     /// `op` of `operands`, those a query writes as numbers `literals`.

@@ -32,6 +32,8 @@ pub struct Athena {
     tokens: Mutex<BTreeMap<String, usize>>,
     /// Requests yet to be told to come back.
     pub busy: Mutex<u32>,
+    /// Operations yet to be told to come back, each as often as it is here.
+    pub busy_with: Mutex<Vec<&'static str>>,
     /// How long it takes to say that a query is started.
     pub slow: Mutex<Duration>,
     /// Queries started whose client is not told so.
@@ -52,6 +54,15 @@ fn took(count: &Mutex<u32>) -> bool {
     let left = *count > 0;
     *count -= u32::from(left);
     left
+}
+
+impl Athena {
+    /// Whether it is too busy for this request, which is `action`.
+    fn is_busy(&self, action: &str) -> bool {
+        let mut with = self.busy_with.lock().unwrap();
+        let this = with.iter().position(|busy| *busy == action);
+        this.map(|at| with.remove(at)).is_some() || took(&self.busy)
+    }
 }
 
 pub fn serve(athena: Arc<Athena>) -> SocketAddr {
@@ -118,7 +129,7 @@ fn connection(athena: &Athena, mut to: TcpStream) -> io::Result<()> {
             continue;
         }
         athena.asked.lock().unwrap().push(action.to_owned());
-        let (status, answer) = match took(&athena.busy) {
+        let (status, answer) = match athena.is_busy(action) {
             true => (
                 400,
                 json!({ "__type": "com.amazonaws.athena#TooManyRequestsException" }),

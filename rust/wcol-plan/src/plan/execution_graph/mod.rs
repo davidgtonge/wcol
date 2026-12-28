@@ -152,8 +152,8 @@ pub struct TaskWork {
     pub own_units: Vec<u32>,
 }
 
-/// The scans that may take each other's units: those reading one object, `source` among the
-/// job's, of one `set` of scans planned together, which number their units alike. A table's
+/// The scans that may take each other's units, of one `set` of scans planned together, which number
+/// their units alike: `source` is the first object among the job's that they read. A table's
 /// scans are set 0; each side of a join and each column group of a late read is a set of its
 /// own, as two of them may read one object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

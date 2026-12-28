@@ -28,7 +28,7 @@ fn source() -> ScanSource {
         }),
         claim_units: vec![ClaimUnit {
             id: 9,
-            row_groups: vec![5, 3],
+            members: vec![5, 3],
         }],
     }
 }

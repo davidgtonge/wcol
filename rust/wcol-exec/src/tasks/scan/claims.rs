@@ -30,19 +30,11 @@ pub(super) enum More {
 }
 
 impl Claims {
-    /// All of `members`, or, of a scan that claims, `units` by the place in `members` of each
-    /// one they name.
-    pub(super) fn open(
-        units: &[ClaimUnit],
-        members: impl ExactSizeIterator<Item = u32>,
-    ) -> WcolResult<Self> {
+    /// All of a scan's `members` members, or, where it claims, `units` of them.
+    pub(super) fn open(units: &[ClaimUnit], members: usize) -> WcolResult<Self> {
         let (ready, units, more) = match units {
-            [] => ((0..members.len()).collect(), HashMap::new(), More::Nothing),
-            units => (
-                VecDeque::new(),
-                members_of(units, &members.zip(0..).collect())?,
-                More::Claimable,
-            ),
+            [] => ((0..members).collect(), HashMap::new(), More::Nothing),
+            units => (VecDeque::new(), places(units, members)?, More::Claimable),
         };
         Ok(Self {
             ready,
@@ -91,18 +83,16 @@ impl Claims {
     }
 }
 
-/// The members of each of `units`, by the place `places` has of each one they name.
-fn members_of(
-    units: &[ClaimUnit],
-    places: &HashMap<u32, usize>,
-) -> WcolResult<HashMap<u32, Vec<usize>>> {
-    let place = |unit: u32, member: &u32| {
-        places.get(member).copied().ok_or_else(|| {
-            format!("claim unit {unit} names member {member}, which this scan does not read")
+/// The places of each of `units`' members, all within a scan's `members`.
+fn places(units: &[ClaimUnit], members: usize) -> WcolResult<HashMap<u32, Vec<usize>>> {
+    let place = |unit: u32, member: u32| {
+        let place = member as usize;
+        (place < members).then_some(place).ok_or_else(|| {
+            format!("claim unit {unit} names member {member} of the {members} this scan reads")
         })
     };
     let units = units.iter().map(|unit| {
-        let members = unit.row_groups.iter().map(|member| place(unit.id, member));
+        let members = unit.members.iter().map(|&member| place(unit.id, member));
         Ok((unit.id, members.collect::<Result<_, String>>()?))
     });
     units.collect()

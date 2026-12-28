@@ -1,4 +1,4 @@
-//! The scans of a physical plan: what each node's scan reads, how the scans of one object share
+//! The scans of a physical plan: what each node's scan reads, how scans share
 //! their work, and what every scan makes of the rows it keeps. The planner builds the scan
 //! programs from them.
 
@@ -11,7 +11,8 @@ use wcol_exec::tasks::scan::program::{
 
 use crate::plan::logical::Having;
 use crate::plan::physical_plan::{
-    rows_kept, smallest_groups, HashKeys, Merge, ParquetObject, Scan, Shape,
+    rows_kept, smallest_groups, CrossSlot, GraphMemory, HashKeys, Merge, ParquetObject,
+    PhysicalPlannerConfig, Scan, Shape,
 };
 use crate::plan::result::row_export;
 use wcol_aggregate::combine::Route;
@@ -29,10 +30,10 @@ use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeScan {
     pub node: NodeId,
-    /// Its row groups' chunks in decode order: its own, then those of the other scans of its
-    /// one object, which it may claim.
+    /// Its row groups' chunks: its own, in the order it reads them; or, where it shares its units,
+    /// all of those of the scans it shares them with, by object and number.
     pub groups: Vec<IngestGroup>,
-    /// Empty: it scans every group. Otherwise every unit of its object it may claim.
+    /// Empty: it scans every group. Otherwise every unit it may claim, by places in `groups`.
     pub claim_units: Vec<ClaimUnit>,
     /// The ids of the units planned for it, in order: its queue on the coordinator.
     pub own_units: Vec<u32>,
@@ -44,15 +45,48 @@ pub struct NodeScan {
 /// What decoding one column chunk costs, for ordering scan work: `(source, row group, leaf)`.
 pub type ChunkCost<'a> = dyn Fn(u16, u32, u32) -> u64 + 'a;
 
+/// The scans of a table that share their units, so that one that runs out takes another's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// All of them.
+    Table,
+    /// Those that read one object alone, the same one.
+    Object,
+}
+
+/// The most bytes a scan holds of the list of row groups it shares with a table's other scans, as
+/// each of them holds all of it: about 1,400 row groups of 5 columns, or 90 of 105. Past this the
+/// scans of a table of many files would hold more of its footers than of its data.
+const SHARED_LIST_BYTES: usize = 1 << 20;
+/// The least of the memory for scans' floors ([`GraphMemory::scans`]) that each scan has where a
+/// table's scans share: 64 times the most a list may be. No query should need so much a scan to run
+/// at all, so the lists never raise the least memory one runs in: of ClickBench's, the most is 35 MiB
+/// a scan, for all 105 columns.
+const SHARING_SCAN_BYTES: usize = 64 << 20;
+
+/// How `scans` scans share a table's units, each holding `list` bytes of its row groups if they
+/// share them all. On Workers, where each claim is a request to the coordinator, only the scans of
+/// one object do.
+pub fn sharing(config: &PhysicalPlannerConfig, scans: usize, list: usize) -> Sharing {
+    let fits = |memory: GraphMemory| memory.scans / scans.max(1) >= SHARING_SCAN_BYTES;
+    match config.cross_slot == CrossSlot::Thread
+        && list <= SHARED_LIST_BYTES
+        && config.memory.is_none_or(fits)
+    {
+        true => Sharing::Table,
+        false => Sharing::Object,
+    }
+}
+
 /// Each node's scan, as `planned`, in node order. A table of no row
 /// groups has no planned scan: one scan on the first slot, 0, reads nothing, and the query
 /// answers from no rows.
 ///
-/// The scans that read one object alone, the same one, balance at run time, whatever they feed
-/// (hash or range reducers, the coordinator, Parquet output). Each can run any unit of that object
-/// (its groups hold them all) and names the units planned for it; the coordinator queues those per
-/// scan and hands each claim the front of the fullest queue. A unit is the row groups one scan's
-/// fetches join.
+/// The scans that share their units, by `sharing`, balance at run time, whatever they feed
+/// (hash or range reducers, the coordinator, Parquet output). Each can run any of those units
+/// (its groups hold them all, in one order) and names the units planned for it; the coordinator
+/// queues those per scan and hands each claim the front of the fullest queue. A unit is the row
+/// groups one scan's fetches join.
 ///
 /// Queues are dealt by cost (`chunk_cost`), most expensive first and snaking across the scans,
 /// so queue fronts are the heaviest work left: heavy units start early on whichever scan asks,
@@ -61,6 +95,7 @@ pub type ChunkCost<'a> = dyn Fn(u16, u32, u32) -> u64 + 'a;
 pub fn node_scans(
     planned: &BTreeMap<NodeId, Scan>,
     chunk_cost: &ChunkCost,
+    sharing: Sharing,
 ) -> WcolResult<Vec<NodeScan>> {
     if planned.is_empty() {
         return Ok(vec![NodeScan {
@@ -72,10 +107,9 @@ pub fn node_scans(
             fetched_bytes: 0,
         }]);
     }
-    let planned: Vec<(NodeId, &Scan)> = planned.iter().map(|(&node, scan)| (node, scan)).collect();
     let mut scans = planned
         .iter()
-        .map(|(node, scan)| {
+        .map(|(&node, scan)| {
             let fetched_bytes = scan
                 .fetches
                 .iter()
@@ -86,7 +120,7 @@ pub fn node_scans(
                     bad_input(why)
                 })?;
             Ok(NodeScan {
-                node: *node,
+                node,
                 groups: scan.groups.clone(),
                 claim_units: Vec::new(),
                 own_units: Vec::new(),
@@ -95,32 +129,43 @@ pub fn node_scans(
             })
         })
         .collect::<WcolResult<Vec<_>>>()?;
-    let mut by_object: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
-    for (index, (_, scan)) in planned.iter().enumerate() {
-        if let Some(source) = only_source(scan) {
-            by_object.entry(source).or_default().push(index);
-        }
-    }
-    for (source, members) in by_object
-        .into_iter()
-        .filter(|(_, members)| members.len() > 1)
-    {
-        let units: Vec<Vec<ClaimUnit>> = members
-            .iter()
-            .map(|&index| claim_units_of(planned[index].1))
+    let planned: Vec<&Scan> = planned.values().collect();
+    for members in sharers(&planned, sharing) {
+        let shared: Vec<&Scan> = members.iter().map(|&at| planned[at]).collect();
+        let mut groups: Vec<IngestGroup> = (shared.iter())
+            .flat_map(|scan| scan.groups.iter().cloned())
             .collect();
-        let queues = deal_by_cost(source, &members, &planned, &units, chunk_cost);
-        let catalog = units.concat();
-        for (&index, queue) in members.iter().zip(queues) {
-            let scan = &mut scans[index];
-            for &other in members.iter().filter(|&&other| other != index) {
-                scan.groups.extend(planned[other].1.groups.iter().cloned());
-            }
-            scan.claim_units = catalog.clone();
+        groups.sort_by_key(|group| (group.source, group.row_group));
+        let units = claim_units_of(&shared, &groups);
+        let queues = deal_by_cost(&units, &groups, members.len(), chunk_cost);
+        for (at, queue) in members.into_iter().zip(queues) {
+            let scan = &mut scans[at];
+            scan.groups.clone_from(&groups);
+            scan.claim_units.clone_from(&units);
             scan.own_units = queue;
         }
     }
     Ok(scans)
+}
+
+/// The places among `planned` of the scans of each group that shares its units, by `sharing`: a
+/// scan alone claims nothing.
+fn sharers(planned: &[&Scan], sharing: Sharing) -> Vec<Vec<usize>> {
+    let groups: Vec<Vec<usize>> = match sharing {
+        Sharing::Table => vec![(0..planned.len()).collect()],
+        Sharing::Object => {
+            let mut by_object: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+            for (at, scan) in planned.iter().enumerate() {
+                if let Some(source) = only_source(scan) {
+                    by_object.entry(source).or_default().push(at);
+                }
+            }
+            by_object.into_values().collect()
+        }
+    };
+    (groups.into_iter())
+        .filter(|members| members.len() > 1)
+        .collect()
 }
 
 /// The object every row group of `scan` is in, if one.
@@ -129,35 +174,25 @@ fn only_source(scan: &Scan) -> Option<u16> {
     (scan.groups.iter().all(|group| group.source == source)).then_some(source)
 }
 
-/// Every unit of `members`, the scans of object `source`, by descending decode cost of its reads
-/// (ties by id), dealt to one queue per scan in snake order: 0, 1, .., n-1, n-1, .., 0, 0, 1, ..
+/// `units` of `groups`, by descending decode cost of their reads (ties by id), dealt to one queue
+/// for each of `scans` scans in snake order: 0, 1, .., n-1, n-1, .., 0, 0, 1, ..
 fn deal_by_cost(
-    source: u16,
-    members: &[usize],
-    planned: &[(NodeId, &Scan)],
-    units: &[Vec<ClaimUnit>],
+    units: &[ClaimUnit],
+    groups: &[IngestGroup],
+    scans: usize,
     chunk_cost: &ChunkCost,
 ) -> Vec<Vec<u32>> {
-    let mut costed: Vec<(u64, u32)> = Vec::new();
-    for (&index, units) in members.iter().zip(units) {
-        let mut group_cost: BTreeMap<u32, u64> = BTreeMap::new();
-        for group in &planned[index].1.groups {
-            for chunk in &group.chunks {
-                *group_cost.entry(group.row_group).or_default() +=
-                    chunk_cost(source, group.row_group, chunk.column);
-            }
-        }
-        costed.extend(units.iter().map(|unit| {
-            let cost = unit
-                .row_groups
-                .iter()
-                .map(|group| group_cost.get(group).copied().unwrap_or(0))
-                .sum();
-            (cost, unit.id)
-        }));
-    }
+    let cost = |&member: &u32| -> u64 {
+        let group = &groups[member as usize];
+        let chunks = group.chunks.iter();
+        chunks
+            .map(|chunk| chunk_cost(group.source, group.row_group, chunk.column))
+            .sum()
+    };
+    let mut costed: Vec<(u64, u32)> = (units.iter())
+        .map(|unit| (unit.members.iter().map(cost).sum(), unit.id))
+        .collect();
     costed.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let scans = members.len();
     let mut queues = vec![Vec::new(); scans];
     for (turn, (_, id)) in costed.into_iter().enumerate() {
         let (round, at) = (turn / scans, turn % scans);
@@ -166,35 +201,43 @@ fn deal_by_cost(
     queues
 }
 
-/// The row groups of a scan of one object, joined where a fetch serves several, in row-group order.
-fn claim_units_of(scan: &Scan) -> Vec<ClaimUnit> {
-    let mut units: Vec<Vec<u32>> = scan
-        .groups
-        .iter()
-        .map(|group| vec![group.row_group])
+/// The units of `scans`, by their members' places in `groups`, all the scans' in order: a row group
+/// each, but for those that a fetch of one scan's serves together. Each has its first member's
+/// place for an id.
+fn claim_units_of(scans: &[&Scan], groups: &[IngestGroup]) -> Vec<ClaimUnit> {
+    let places: BTreeMap<(u16, u32), u32> = (groups.iter())
+        .zip(0u32..)
+        .map(|(group, place)| ((group.source, group.row_group), place))
         .collect();
-    for fetch in &scan.fetches {
-        let mut joined: Vec<u32> = Vec::new();
-        units.retain(|unit| {
-            if unit.iter().any(|group| fetch.row_groups.contains(group)) {
-                joined.extend(unit);
-                false
-            } else {
-                true
+    let mut units: Vec<Vec<u32>> = Vec::new();
+    for scan in scans {
+        let mut own: Vec<Vec<u32>> = (scan.groups.iter())
+            .map(|group| vec![places[&(group.source, group.row_group)]])
+            .collect();
+        for fetch in &scan.fetches {
+            let served: Vec<u32> = (fetch.row_groups.iter())
+                .map(|&group| places[&(fetch.source, group)])
+                .collect();
+            let mut joined: Vec<u32> = Vec::new();
+            own.retain(|unit| {
+                let joins = unit.iter().any(|member| served.contains(member));
+                if joins {
+                    joined.extend(unit);
+                }
+                !joins
+            });
+            if !joined.is_empty() {
+                own.push(joined);
             }
-        });
-        if !joined.is_empty() {
-            units.push(joined);
         }
+        units.extend(own);
     }
-    let mut units: Vec<ClaimUnit> = units
-        .into_iter()
-        .map(|mut row_groups| {
-            row_groups.sort_unstable();
-            row_groups.dedup();
+    let mut units: Vec<ClaimUnit> = (units.into_iter())
+        .map(|mut members| {
+            members.sort_unstable();
             ClaimUnit {
-                id: row_groups[0],
-                row_groups,
+                id: members[0],
+                members,
             }
         })
         .collect();
@@ -240,7 +283,7 @@ pub fn top_k_ranges(program: &mut ScanProgram, objects: &[ParquetObject]) {
 /// bounds ([`top_k_ranges`]): the least key any of its row groups may hold, or the greatest
 /// descending; without bounds last, and ties in their order. Its bound then tightens on what it
 /// reads first and passes over the rest unread. That is `units`, its queue, where it claims, and
-/// else its row groups, as those of several files. Another scan's stay as they are.
+/// else its row groups. Another scan's stay as they are.
 pub fn best_first(units: &mut [u32], program: &mut ScanProgram) {
     let Some((column, descending)) = first_key(program) else {
         return;
@@ -252,13 +295,12 @@ pub fn best_first(units: &mut [u32], program: &mut ScanProgram) {
         }
         return;
     }
-    let groups = source.input.row_groups().iter();
-    let keys: BTreeMap<u32, Option<i128>> = groups
-        .map(|group| (group.row_group, best_key(group, column, descending)))
-        .collect();
+    let groups = source.input.row_groups();
     let best: BTreeMap<u32, Option<i128>> = (source.claim_units.iter())
         .map(|unit| {
-            let keys = (unit.row_groups.iter()).map(|group| keys.get(group).copied().flatten());
+            // A CSV file's splits and a table in memory's parts have no bounds, nor row groups.
+            let groups = unit.members.iter().map(|&place| groups.get(place as usize));
+            let keys = groups.map(|group| best_key(group?, column, descending));
             let keys = keys.collect::<Option<Vec<i128>>>();
             (unit.id, keys.and_then(|keys| keys.into_iter().min()))
         })

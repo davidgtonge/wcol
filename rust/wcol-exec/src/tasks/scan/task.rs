@@ -30,7 +30,7 @@ use crate::transport::spill::Grant;
 use wcol_parquet::{Fusion, Listed};
 
 use fusion::{bound_column, bound_slot, rows_named, split_fusion};
-pub use memory::task_bytes;
+pub use memory::{listed_bytes, task_bytes};
 
 /// What the task needs of its host. The Parquet concat's page copy asks the same of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

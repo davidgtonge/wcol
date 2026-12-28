@@ -515,12 +515,13 @@ impl Frame {
     };
 }
 
-/// Scan work one scan claims at run time: row groups whose fetches serve no other unit.
-/// A claimed unit is decoded by exactly that scan; the others skip it.
+/// Scan work one scan claims at run time: members of what it reads (row groups, splits or parts),
+/// each by its place in the scan's list, whose fetches serve no other unit. A claimed unit is
+/// decoded by exactly that scan; the others skip it. So scans that share units list them alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimUnit {
     pub id: u32,
-    pub row_groups: Vec<u32>,
+    pub members: Vec<u32>,
 }
 
 /// The host read source that hands out units of scan work: each read returns the next

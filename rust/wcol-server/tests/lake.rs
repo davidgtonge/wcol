@@ -376,7 +376,7 @@ fn answers_trinos_sql_as_trino_does() {
     for workers in [1, 4] {
         for (name, text, columns, rows) in &cases {
             let dialect = Dialect::Trino;
-            let got = answer_on(&lake, &[table("t", name)], Sql { text, dialect }, workers);
+            let got = answer_on(&lake, &[table("t", name)], Sql { dialect, ..text.into() }, workers);
             let got = got.unwrap_or_else(|why| panic!("{text}: {why}"));
             assert_eq!((&got["columns"], &got["rows"]), (columns, rows), "{text}");
         }

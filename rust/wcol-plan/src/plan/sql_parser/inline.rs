@@ -71,22 +71,37 @@ impl Value {
             &Self::Float(value, kind) => Expr::Number(Number::Double(value, kind)),
             Self::Text(text) => Expr::Str(Cow::Borrowed(text)),
             Self::Date(day) => Expr::cast(Expr::Str(Cow::Borrowed(day)), "date"),
-            &Self::Timestamp { micros, utc } => {
-                let ty = if utc { "timestamptz" } else { "timestamp" };
-                Expr::cast(Expr::Str(Cow::Owned(time_text(micros))), ty)
-            }
+            &Self::Timestamp { micros, utc } => timestamp(micros, utc),
             Self::Null => Expr::Null,
         }
     }
 }
 
+/// The DATE literal of the day `micros` is in.
+pub(super) fn date<'a>(micros: i64) -> Expr<'a> {
+    let day = day_text(micros.div_euclid(MICROS_PER_DAY));
+    Expr::cast(Expr::Str(Cow::Owned(day)), "date")
+}
+
+/// The TIMESTAMP literal, or the TIMESTAMPTZ one if `utc`, of `micros` ([`time_text`]).
+pub(super) fn timestamp<'a>(micros: i64, utc: bool) -> Expr<'a> {
+    let ty = if utc { "timestamptz" } else { "timestamp" };
+    Expr::cast(Expr::Str(Cow::Owned(time_text(micros))), ty)
+}
+
 /// `micros` from 1970-01-01, of the years 1 to 9999, as `YYYY-MM-DD HH:MM:SS.ffffff`.
 fn time_text(micros: i64) -> String {
-    let (year, month, day) = civil_from_days(micros.div_euclid(MICROS_PER_DAY));
+    let day = day_text(micros.div_euclid(MICROS_PER_DAY));
     let of_day = micros.rem_euclid(MICROS_PER_DAY);
     let (seconds, fraction) = (of_day / 1_000_000, of_day % 1_000_000);
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{seconds:02}.{fraction:06}")
+    format!("{day} {hours:02}:{minutes:02}:{seconds:02}.{fraction:06}")
+}
+
+/// `days` from 1970-01-01, of the years 1 to 9999, as `YYYY-MM-DD`.
+fn day_text(days: i64) -> String {
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// `query` as a query of one table, each query it reads merged into it ([`lower`]), and its

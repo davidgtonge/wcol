@@ -27,7 +27,8 @@ use crate::plan::result::{
 use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
     arrange, break_ties_at_limit, check_names, parse_query, plan_lowered, unnest, Column, Dialect,
-    Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql, TableShape, Written,
+    set_clock, Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql, TableShape,
+    Written,
 };
 use crate::plan::table_files::TableFiles;
 use std::borrow::Cow;
@@ -275,6 +276,9 @@ pub(crate) fn parse_arranged<'s>(
 ) -> WcolResult<Written<'s>> {
     let mut written = parse_query(sql.text)?;
     check_names(sql.text)?;
+    // Trino names a column without an alias by its place.
+    let named = (sql.dialect == Dialect::DuckDb).then_some(names);
+    set_clock(&mut written, tables, sql.now, named).map_err(sql_error)?;
     match sql.dialect {
         Dialect::DuckDb => {}
         #[cfg(feature = "trino")]
@@ -568,16 +572,32 @@ fn footer_rows(values: &[i64], computed: &[GroupValue], rows: usize) -> WcolResu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::sql_parser::JobTime;
+
+    /// The day is the same there, but the time has fewer digits.
+    #[cfg(feature = "trino")]
+    #[test]
+    fn trino_reads_the_day_and_no_time() {
+        let parsed = |text| {
+            let sql = Sql {
+                text,
+                dialect: Dialect::Trino,
+                now: JobTime::of_micros(1_798_478_022_194_122),
+            };
+            let names = Names::default();
+            parse_arranged(sql, &[], &names).map(|query| query.select[0].name().map(|name| name.0.to_owned()))
+        };
+        assert_eq!(parsed("SELECT CURRENT_DATE").unwrap().as_deref(), Some("_col0"));
+        for time in ["CURRENT_TIMESTAMP", "now()", "LOCALTIMESTAMP"] {
+            assert!(parsed(&format!("SELECT {time}")).is_err(), "{time}");
+        }
+    }
 
     /// It would read what a rewrite holds under that name. Another of `#` is a query's to write.
     #[test]
     fn a_name_the_rewrites_make_up_is_refused_in_a_query() {
         let parsed = |sql: &str| {
-            let sql = Sql {
-                text: sql,
-                dialect: Dialect::DuckDb,
-            };
-            parse_arranged(sql, &[], &Names::default()).map(drop)
+            parse_arranged(sql.into(), &[], &Names::default()).map(drop)
         };
         for name in [
             "#0", "#k0", "#K12", "#s1.2", "#side", "#between", "#high", "#v",

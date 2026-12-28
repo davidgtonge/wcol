@@ -92,13 +92,30 @@ fn a_typed_literal_compares_as_its_time() {
         ("d <= TIMESTAMP '1970-01-02 00:00:00'", (D, LtEq, int(1))),
         ("d < TIMESTAMP '1970-01-02 00:00:00.5'", (D, LtEq, int(1))),
         ("d > TIMESTAMP '1969-12-31 12:00:00'", (D, Gt, int(-1))),
+        // A TIMESTAMPTZ the query writes is taken in UTC.
+        (
+            "ts > TIMESTAMPTZ '1970-01-01 01:00:00+02'",
+            (TS, Gt, int(-3_600 * SECOND)),
+        ),
+        (
+            "d > TIMESTAMPTZ '1970-01-01 01:00:00+02'",
+            (D, Gt, int(-1)),
+        ),
+        (
+            "d = CAST(TIMESTAMPTZ '1970-01-01 01:00:00+02' AS DATE)",
+            (D, Eq, int(-1)),
+        ),
+        (
+            "ts = CAST(TIMESTAMPTZ '1970-01-01 01:00:00+01' AS TIMESTAMP)",
+            (TS, Eq, int(0)),
+        ),
     ] {
         assert_eq!(compare(filter), Ok(expected), "{filter}");
     }
     for filter in [
         "tz > TIMESTAMP '1970-01-01 00:00:00'",
-        "ts > TIMESTAMPTZ '1970-01-01 00:00:00'",
-        "d > TIMESTAMPTZ '1970-01-01 00:00:00'",
+        "tz > CAST(TIMESTAMPTZ '1970-01-01 00:00:00' AS TIMESTAMP)",
+        "tz > DATE '1970-01-01'",
         "n > TIMESTAMP '1970-01-01 00:00:00'",
         "ts > TIMESTAMP '1970-01-32 00:00:00'",
         "ts > TRUE",
@@ -516,11 +533,18 @@ fn a_constant_an_interval_moves_compares_as_its_time() {
             "tz < TIMESTAMPTZ '1970-01-01' + '36 hours'::INTERVAL",
             (TZ, Lt, int(129_600_000)),
         ),
+        (
+            "tz < TIMESTAMPTZ '1970-01-31' + INTERVAL 1 MONTH",
+            (TZ, Lt, int(58 * DAY / 1000)),
+        ),
+        (
+            "ts > TIMESTAMPTZ '1970-01-02' - INTERVAL 1 DAY",
+            (TS, Gt, int(0)),
+        ),
     ] {
         assert_eq!(compare(filter), Ok(expected), "{filter}");
     }
     for filter in [
-        "tz < TIMESTAMPTZ '1970-01-01' + INTERVAL 1 DAY",
         "tz < DATE '1970-01-01' + INTERVAL 1 HOUR",
         "ts < '1970-01-01' + INTERVAL 1 DAY",
         "n < 1 + INTERVAL 1 DAY",
@@ -570,7 +594,6 @@ fn a_column_an_interval_moves_is_a_timestamp() {
     for value in [
         "tz + INTERVAL 1 DAY",
         "tz - INTERVAL 1 MONTH",
-        "TIMESTAMPTZ '2020-01-01' + INTERVAL 1 DAY",
         "t + INTERVAL 1 HOUR",
         "n + INTERVAL 1 DAY",
         "d + INTERVAL 1 DAY + INTERVAL 1 DAY * 2",
@@ -651,6 +674,10 @@ fn a_time_the_query_writes_is_a_column() {
         "COALESCE(tz, TIMESTAMP '1970-01-02')",
         "CAST(tz AS TIMESTAMP)",
         "CAST(ts AS TIMESTAMPTZ)",
+        // Such a constant is an integer to the scan, and no number.
+        "TIMESTAMP '1970-01-02' + 1",
+        "COALESCE(1, TIMESTAMP '1970-01-02')",
+        "SUM(TIMESTAMP '1970-01-02')",
         "CAST(n AS TIMESTAMP)",
     ] {
         assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");

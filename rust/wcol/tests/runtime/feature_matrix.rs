@@ -131,7 +131,7 @@ const REFUSED: &[(&str, &[&str])] = &[
     (
         "a TIMESTAMPTZ made a TIMESTAMP, or beside one: DuckDB's answer depends on the session's \
          time zone",
-        &["DW75", "DW76"],
+        &["DW75", "DW76", "CK10"],
     ),
     (
         "a CAST to DOUBLE of a grouped text: the finaliser computes one of numbers alone. TRY_CAST runs",

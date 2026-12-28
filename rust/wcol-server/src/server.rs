@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use wcol::native_job::clock;
 use wcol_athena::{Athena, Beside, Here, Times};
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
 use wcol_http::{Connections, Method, Reply, Request};
@@ -325,6 +326,7 @@ impl Server {
             let sql = Sql {
                 text: &alone,
                 dialect: self.settings.dialect,
+                now: clock(),
             };
             self.engine.plan(&versions, sql, limits, until)
         })?;

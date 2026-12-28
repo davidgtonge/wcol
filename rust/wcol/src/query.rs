@@ -24,7 +24,7 @@ use crate::arrow_c::ArrowTable;
 use crate::export::{self, parquet_job, write_export, Exported, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
-    default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner, NEVER,
+    clock, default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner, NEVER,
 };
 pub use crate::open_file::{check_written_here, is_elsewhere};
 #[doc(hidden)]
@@ -294,7 +294,12 @@ impl Query {
         json_job(&self.tables.named(), &self.sql, row_cap, self.hints())
     }
 
+    /// `job` as it is asked for now: each run is of its own time.
     fn request(&self, job: Job, batch_rows: u32) -> PlanRequest {
+        let job = Job {
+            now: clock(),
+            ..job
+        };
         PlanRequest {
             max_nodes: self.limits.scans,
             batch_rows,

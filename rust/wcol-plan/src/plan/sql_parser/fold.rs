@@ -35,19 +35,26 @@ pub(super) fn cast<'a>(expr: Expr<'a>, to: CastType<'a>) -> Expr<'a> {
     }
 }
 
-/// The day `expr` is, counted from 1970-01-01: `DATE '2020-01-02'`, or a text cast to a DATE.
+/// The day `expr` is, counted from 1970-01-01: `DATE '2020-01-02'`, or a text or a time
+/// ([`local`]) cast to a DATE.
 pub(super) fn date(expr: &Expr<'_>) -> Option<i64> {
     match expr {
         Expr::Cast { expr, to } if to.kind == CastKind::Date => match expr.as_ref() {
             Expr::Str(text) => day(text),
-            _ => None,
+            time => Some(local(time)?.micros()?.div_euclid(MICROS_PER_DAY)),
         },
         _ => None,
     }
 }
 
+/// The time `expr` is beside one without a time zone ([`time`]): a TIMESTAMPTZ's is that in UTC.
+pub(super) fn local(expr: &Expr<'_>) -> Option<Exact> {
+    time(expr, false).or_else(|| time(expr, true))
+}
+
 /// The seconds from 1970-01-01 that `expr` is: a text cast to a TIMESTAMPTZ if `utc`, and to a
-/// TIMESTAMP if not; or such a time, or a DATE, moved by an INTERVAL.
+/// TIMESTAMP if not; a TIMESTAMPTZ cast to a TIMESTAMP; or such a time, or a DATE, moved by an
+/// INTERVAL.
 pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
     if let Some((from, by)) = moved(expr) {
         return later(from, by, utc);
@@ -56,6 +63,7 @@ pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
         Expr::Cast { expr, to } if to.kind == (CastKind::Timestamp { utc }) => {
             match expr.as_ref() {
                 Expr::Str(text) => Some(timestamp(text, utc)?.read_in(TimeUnit::Micros)),
+                time if !utc => local(time),
                 _ => None,
             }
         }
@@ -63,12 +71,9 @@ pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
     }
 }
 
-/// `from` moved `by`. A DATE's midnight makes a TIMESTAMP without a time zone, as does none
-/// with one: the days and months an instant moves by are a time zone's.
+/// `from` moved `by`, a TIMESTAMPTZ by days and months of UTC. A DATE's midnight makes a TIMESTAMP
+/// without a time zone.
 fn later(from: &Expr<'_>, by: Interval, utc: bool) -> Option<Exact> {
-    if utc && (by.months != 0 || by.days != 0) {
-        return None;
-    }
     let micros = match date(from) {
         Some(days) if !utc => days.checked_mul(MICROS_PER_DAY)?,
         _ => time(from, utc)?.micros()?,

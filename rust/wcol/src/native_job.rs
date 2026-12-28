@@ -10,6 +10,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::atomic::AtomicBool;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{TooLarge, WcolError, WcolResult};
@@ -18,7 +19,7 @@ use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::RootOutputKind;
-use wcol_plan::plan::job::{Dialect, Job, JobRequest, NamedObject, PlannerHints, TableLocation};
+use wcol_plan::plan::job::{Dialect, JobTime, Job, JobRequest, NamedObject, PlannerHints, TableLocation};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage};
 use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TaskProgram};
 
@@ -247,7 +248,7 @@ impl<'a> NativeTable<'a> {
 /// The job of `sql`'s rows, at most `row_cap` of them, over `tables`, whose names
 /// [`check_table_names`](wcol_plan::plan::job::check_table_names) allows. A host that runs each
 /// graph within a budget hints it ([`PlannerHints::native`]), so that the graphs' floors are
-/// planned to fit.
+/// planned to fit. It is of no time yet ([`clock`]).
 pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: PlannerHints) -> Job {
     Job {
         request: JobRequest::Json {
@@ -257,8 +258,20 @@ pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: Plan
             row_cap,
         },
         dialect: Dialect::default(),
+        now: None,
         hints,
     }
+}
+
+/// The time now, for the job a host accepts now: none of a clock set to before the year 1 or
+/// after 9999.
+pub fn clock() -> Option<JobTime> {
+    let now = SystemTime::now();
+    let micros = match now.duration_since(UNIX_EPOCH) {
+        Ok(since) => i64::try_from(since.as_micros()).ok()?,
+        Err(before) => -i64::try_from(before.duration().as_micros()).ok()?,
+    };
+    JobTime::of_micros(micros)
 }
 
 /// Scans for a run on `threads` workers when none are asked for: one a worker, at most the

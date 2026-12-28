@@ -16,7 +16,8 @@ use super::quantiles::is_between;
 use super::split::{is_alias, nest};
 use super::walk::{children, children_mut, nested_mut, visit_mut};
 use super::{
-    BinOp, CastKind, Expr, Function, Ident, Names, OrderItem, Query, SelectItem, Source, Written,
+    BinOp, CastKind, Expr, Function, Ident, Names, OrderItem, Query, SelectItem, Source, Stem,
+    Written,
 };
 
 /// `query`, and each query nested in it, with its groups [`apart`] where they must be.
@@ -225,7 +226,7 @@ impl<'q, 'a> Groups<'q, 'a> {
             self.hidden(name, expr) || names.any(|other| same_name(other, name))
         };
         if item.name().is_none_or(taken) {
-            item.alias = Some(self.names.made_up(format!("#k{}", self.inner.len())));
+            item.alias = Some(self.names.made_up(Stem::Key, self.inner.len()));
         }
         self.inner.push(item);
         self.inner.last()?.name()
@@ -258,8 +259,7 @@ impl<'q, 'a> Groups<'q, 'a> {
             (columns.into_iter().zip(order))
                 .map(|(item, order)| OrderItem {
                     expr: expr(item),
-                    desc: order.desc,
-                    nulls_first: order.nulls_first,
+                    order: order.order,
                 })
                 .collect()
         })

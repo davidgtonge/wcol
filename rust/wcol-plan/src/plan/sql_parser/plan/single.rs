@@ -44,9 +44,11 @@ fn of_one_type<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'a>> {
             op: BinOp::Neg | BinOp::Concat | BinOp::Pair,
             ..
         } => Vec::new(),
-        Expr::Binary { .. } | Expr::Compare { .. } | Expr::Between { .. } | Expr::In { .. } => {
-            children_mut(expr)
-        }
+        Expr::Binary { .. }
+        | Expr::Compare { .. }
+        | Expr::Distinct { .. }
+        | Expr::Between { .. }
+        | Expr::In { .. } => children_mut(expr),
         Expr::Call {
             function: Some(Coalesce | Greatest | Least | NullIf | Mod | Lag | Lead),
             args,

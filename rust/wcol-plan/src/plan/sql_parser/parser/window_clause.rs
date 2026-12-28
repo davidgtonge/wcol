@@ -9,6 +9,11 @@ impl<'a> Parser<'a> {
     /// The windows that the WINDOW clause of the query being read names, which is after the
     /// functions over them.
     pub(super) fn windows_ahead(&self) -> PResult<Vec<(Ident<'a>, Over<'a>)>> {
+        // Few queries have the word, and only those are read twice.
+        let mut words = self.lx.b[self.lx.i..].windows(b"window".len());
+        if !words.any(|word| word.eq_ignore_ascii_case(b"window")) {
+            return Ok(Vec::new());
+        }
         let mut ahead = self.clone();
         let mut open = 0usize;
         loop {

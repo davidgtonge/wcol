@@ -2,6 +2,7 @@
 
 use super::super::lower::same_name;
 use super::*;
+use wcol_exec::program::types::KeyOrder;
 
 impl<'a> Parser<'a> {
     /// `[WITH ...] select [op select ...] [ORDER BY ...] [LIMIT ...]`: a query, INTERSECT binding
@@ -28,14 +29,13 @@ impl<'a> Parser<'a> {
             let at = self.cur.start;
             query.order_by = match self.eat_ident_word("all")? {
                 true => {
-                    let (desc, nulls_first) = self.parse_direction()?;
-                    by_all::order(&query, desc, nulls_first)
-                        .map_err(|msg| ParseError::unsupported(msg, at))?
+                    let order = self.parse_direction()?;
+                    by_all::order(&query, order).map_err(|msg| ParseError::unsupported(msg, at))?
                 }
                 false => self.parse_order_list()?,
             };
         }
-        self.first_of(&mut query, keys)?;
+        self.keep_first_of(&mut query, keys)?;
         // `LIMIT n OFFSET m` or `OFFSET m LIMIT n`, each at most once, or in the standard's words
         // `OFFSET m ROWS FETCH FIRST n ROWS ONLY`.
         loop {
@@ -155,11 +155,11 @@ impl<'a> Parser<'a> {
         self.expect(TokKind::KwSelect)?;
         self.windows = self.windows_ahead()?;
         let mut distinct = self.eat_distinct()?;
-        let first_of = match distinct {
+        let keys = match distinct {
             true => self.parse_distinct_on()?,
             false => Vec::new(),
         };
-        distinct &= first_of.is_empty();
+        distinct &= keys.is_empty();
         let select = self.parse_select_list()?;
         let (source, alias) = match self.eat(TokKind::KwFrom)? {
             true => self.parse_from()?,
@@ -202,7 +202,7 @@ impl<'a> Parser<'a> {
             distinct &= !all.grouped;
             group_by = all.keys;
         }
-        self.first_of = first_of;
+        self.first_of = keys;
         Ok(Query {
             distinct,
             select,
@@ -578,12 +578,8 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             let expr = self.parse_value()?;
-            let (desc, nulls_first) = self.parse_direction()?;
-            items.push(OrderItem {
-                expr,
-                desc,
-                nulls_first,
-            });
+            let order = self.parse_direction()?;
+            items.push(OrderItem { expr, order });
             if !self.eat(TokKind::Comma)? {
                 break;
             }
@@ -591,10 +587,10 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
-    /// `[ASC | DESC] [NULLS FIRST | NULLS LAST]`: whether it is DESC, and whether NULLs are first.
-    fn parse_direction(&mut self) -> PResult<(bool, bool)> {
-        let desc = self.eat(TokKind::KwDesc)?;
-        if !desc {
+    /// `[ASC | DESC] [NULLS FIRST | NULLS LAST]`.
+    fn parse_direction(&mut self) -> PResult<KeyOrder> {
+        let descending = self.eat(TokKind::KwDesc)?;
+        if !descending {
             self.eat(TokKind::KwAsc)?;
         }
         let nulls_first = match self.eat_ident_word("NULLS")? {
@@ -605,7 +601,10 @@ impl<'a> Parser<'a> {
             }
             false => false,
         };
-        Ok((desc, nulls_first))
+        Ok(KeyOrder {
+            descending,
+            nulls_first,
+        })
     }
 }
 

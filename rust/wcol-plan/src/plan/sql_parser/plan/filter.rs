@@ -58,13 +58,6 @@ pub(super) fn collect_filter(
 ) -> Result<(), PlanError> {
     match pred {
         Expr::And(..) => out.extend(collect_filters(pred, cols)?),
-        // NULL, a subquery's answer without a row, compares as NULL: so does its negation.
-        Expr::Compare { left, right, .. } if matches!(**right, Expr::Null) => {
-            out.extend(no_row(cols.resolve(left)?))
-        }
-        Expr::Compare { left, right, .. } if matches!(**left, Expr::Null) => {
-            out.extend(no_row(cols.resolve(right)?))
-        }
         Expr::Between {
             left,
             low,
@@ -84,8 +77,10 @@ pub(super) fn collect_filter(
             // A subquery's rows may be none or hold a NULL. As SQL has it, IN of none holds for
             // no row and NOT IN of none for every row, NULL's too; with a NULL among them, IN
             // holds only where a value matches, and NOT IN for no row.
-            let null = values.iter().any(|value| matches!(value, Expr::Null));
-            match (values.is_empty(), null, *negated) {
+            // Nor is NULL itself in any, or not in it.
+            let of_null = matches!(**left, Expr::Null) && !values.is_empty();
+            let null = of_null || values.iter().any(|value| matches!(value, Expr::Null));
+            match (values.is_empty(), null, *negated || of_null) {
                 (true, _, false) | (_, true, true) => {
                     out.extend(no_row(column));
                     return Ok(());

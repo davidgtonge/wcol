@@ -63,6 +63,8 @@ impl<'q, 'a> Columns<'q, 'a> {
             Expr::Ident(_) | Expr::Qualified { .. } => Ok(column_id(expr, self.table)?),
             Expr::Resolved { column, .. } => Ok(*column),
             Expr::Str(text) => self.add(ColumnExpr::Constant(Value::Text(text.to_string()))),
+            // An integer, which is cast to any number it is beside, or a text by [`Self::text`].
+            Expr::Null => self.add(ColumnExpr::null(Type::Int)),
             Expr::Binary { .. } if interval::beside(expr) => match interval::moved(expr) {
                 Some((time, by)) => self.later(time, by),
                 None => Err(interval::refusal(expr)),
@@ -119,9 +121,12 @@ impl<'q, 'a> Columns<'q, 'a> {
                 expr: Box::new(self.once(expr)?),
                 to: *to,
             },
-            _ => Expr::Resolved {
-                column: self.resolve(expr)?,
-                kind: self.number_kind(expr),
+            _ => match self.resolve(expr)? {
+                column if self.is_null(column) => Expr::Null,
+                column => Expr::Resolved {
+                    column,
+                    kind: self.number_kind(expr),
+                },
             },
         })
     }
@@ -262,8 +267,26 @@ impl<'q, 'a> Columns<'q, 'a> {
         expr: &Expr<'_>,
         kind: ColumnKind,
     ) -> Result<u32, PlanError> {
-        let id = self.resolve(expr)?;
+        let id = match kind {
+            ColumnKind::Text => self.text(expr)?,
+            _ => self.resolve(expr)?,
+        };
         self.of_kind(id, kind)
+    }
+
+    /// [`Self::resolve`] of an expression that is to be text, as NULL then is.
+    pub(super) fn text(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
+        let id = self.resolve(expr)?;
+        match self.is_null(id) {
+            true => self.add(ColumnExpr::null(Type::Text)),
+            false => Ok(id),
+        }
+    }
+
+    /// Whether column `id` is NULL on every row, whatever its type.
+    pub(super) fn is_null(&self, id: u32) -> bool {
+        let of = self.expr(id).map(ColumnExpr::ty);
+        of.is_some_and(|of| self.expr(id) == Some(&ColumnExpr::null(of)))
     }
 
     /// Column `id`, if it is of `kind` and prints as its values are.

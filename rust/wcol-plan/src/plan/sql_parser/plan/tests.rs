@@ -515,6 +515,7 @@ fn a_case_becomes_a_column_of_its_values() {
         "SELECT CASE WHEN CounterID = 1 THEN URL END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN CounterID = 1 THEN CASE WHEN Income = 1 THEN URL END END AS s \
          FROM hits GROUP BY s",
+        "SELECT CASE WHEN CounterID = 1 THEN NULL END AS s FROM hits GROUP BY s",
     ] {
         assert!(plan(sql).is_ok(), "{sql}");
     }
@@ -523,7 +524,6 @@ fn a_case_becomes_a_column_of_its_values() {
         "SELECT CASE WHEN CounterID = 1 THEN Income ELSE '' END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN CounterID = 1 THEN URL ELSE 0 END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN CounterID = 1 THEN 1.5 ELSE URL END AS s FROM hits GROUP BY s",
-        "SELECT CASE WHEN CounterID = 1 THEN NULL END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN Nope = 1 THEN URL END AS s FROM hits GROUP BY s",
     ] {
         assert!(plan(sql).is_err(), "{sql}");

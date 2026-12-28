@@ -72,10 +72,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["A632", "A633"],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
-    (
-        "a NULL selected, or a constant without FROM",
-        &["T12", "S19", "S255", "J30"],
-    ),
+    ("a constant without FROM", &["S19"]),
     ("ROLLUP of a BOOLEAN", &["G49"]),
     ("DISTINCT ON", &["G26"]),
     (

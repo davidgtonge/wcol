@@ -716,19 +716,19 @@ fn distinct_on_is_a_qualify() {
         (
             "SELECT DISTINCT ON (g, x + 1) g, y FROM t WHERE x > 1 ORDER BY g, y DESC LIMIT 2",
             "SELECT g, y FROM t WHERE x > 1
-             QUALIFY ROW_NUMBER() OVER (PARTITION BY g, x + 1 ORDER BY g, y DESC) = 1
+             QUALIFY row_number() OVER (PARTITION BY g, x + 1 ORDER BY g, y DESC) = 1
              ORDER BY g, y DESC LIMIT 2",
         ),
         // A place and a name are the SELECT item's.
         (
             "SELECT DISTINCT ON (1) a % 2 AS b, c FROM t ORDER BY b, 2",
             "SELECT a % 2 AS b, c FROM t
-             QUALIFY ROW_NUMBER() OVER (PARTITION BY a % 2 ORDER BY a % 2, c) = 1 ORDER BY b, 2",
+             QUALIFY row_number() OVER (PARTITION BY a % 2 ORDER BY a % 2, c) = 1 ORDER BY b, 2",
         ),
         (
             "SELECT x FROM (SELECT DISTINCT ON (g) x FROM t) UNION (SELECT DISTINCT ON (g) x FROM u ORDER BY x)",
-            "SELECT x FROM (SELECT x FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY g) = 1)
-             UNION (SELECT x FROM u QUALIFY ROW_NUMBER() OVER (PARTITION BY g ORDER BY x) = 1 ORDER BY x)",
+            "SELECT x FROM (SELECT x FROM t QUALIFY row_number() OVER (PARTITION BY g) = 1)
+             UNION (SELECT x FROM u QUALIFY row_number() OVER (PARTITION BY g ORDER BY x) = 1 ORDER BY x)",
         ),
     ] {
         assert_eq!(parsed(sql), parsed(same), "{sql}");

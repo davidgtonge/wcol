@@ -7,7 +7,7 @@ use super::filter::collect_filters;
 use super::guard::Rows;
 use super::literal::expr_to_literal;
 use super::pattern::{escaped, regex_options};
-use super::{scaled, Columns, PlanError};
+use super::{scaled, Columns, PlanError, Print};
 use crate::plan::sql_parser::{BinOp, CastKind, Expr, Function, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
@@ -76,7 +76,7 @@ impl Columns<'_, '_> {
             (ToDateTime, [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
             (Epoch, [time]) => self.epoch(time)?,
             (Field(field), [time]) => self.date_part(field, time)?,
-            (DateTrunc, [Expr::Str(field), time]) => self.date_trunc(field, time)?,
+            (DateTrunc, [Expr::Str(field), time]) => return self.date_trunc(field, time),
             (Strftime, [time, format]) => self.strftime(time, format)?,
             (Length, [text]) => ColumnExpr::CharLength {
                 text: self.resolve_kind(text, ColumnKind::Text)?,
@@ -412,6 +412,16 @@ impl Columns<'_, '_> {
         self.resolve(&replaced(text, &pattern, group))
     }
 
+    /// `time` down to the start of its `unit`, no longer than an hour: a DATE is one, and need not
+    /// have a TIMESTAMP.
+    fn start<'a>(&mut self, unit: &str, time: &Expr<'a>) -> Result<Expr<'a>, PlanError> {
+        let id = self.resolve(time)?;
+        Ok(match self.print(id) {
+            Print::Date => time.clone(),
+            _ => Expr::date_trunc(unit.to_string(), time.clone()),
+        })
+    }
+
     /// How many starts of a `field` lie after `from` up to `to`, as DuckDB's `DATE_DIFF` counts.
     fn boundaries(
         &mut self,
@@ -433,9 +443,14 @@ impl Columns<'_, '_> {
                     of: Type::Int,
                 });
             }
+            // The whole ones between the starts of the two each is in.
+            unit @ ("hour" | "minute" | "second" | "millisecond") => {
+                let (from, to) = (self.start(unit, from)?, self.start(unit, to)?);
+                return self.resolve(&Expr::date_sub(unit.to_string(), from, to));
+            }
             _ => {
                 return Err(PlanError::Unsupported(
-                    "DATE_DIFF but of years, quarters, months or days",
+                    "DATE_DIFF of weeks, microseconds or a unit longer than a year",
                 ))
             }
         };

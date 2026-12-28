@@ -232,6 +232,29 @@ fn date_part_range(field: DateField) -> Option<IntRange> {
     }
 }
 
+/// Whether column `id`, which counts `ticks`, may hold an infinite date or time: one of `computed`
+/// may if what it is made of may, and a file's unless its `range` rules them out.
+pub(crate) fn may_be_infinite(
+    id: u32,
+    ticks: Ticks,
+    computed: &[Computed],
+    range: &impl Fn(u32) -> Option<IntRange>,
+) -> bool {
+    match computed.iter().find(|column| column.id == id) {
+        None => {
+            range(id).is_none_or(|(min, max)| min <= -ticks.infinity() || max >= ticks.infinity())
+        }
+        Some(column) => match column.expr {
+            ColumnExpr::Constant(Value::Int(value)) => ticks.is_infinite(value),
+            ColumnExpr::DateTrunc { column, ticks, .. }
+            | ColumnExpr::AddInterval { column, ticks, .. } => {
+                may_be_infinite(column, ticks, computed, range)
+            }
+            _ => true,
+        },
+    }
+}
+
 /// The column a scan fills with each row's id: the one after the last of a table's `leaves`.
 /// `None` when the leaves are unknown.
 pub(crate) fn row_id_column(leaves: usize) -> Option<u32> {
@@ -523,6 +546,39 @@ mod tests {
             ticks: Ticks::Of(TimeUnit::Seconds),
         };
         assert_eq!(range(minute), None);
+    }
+
+    /// A file's range rules an infinite date out, for what is cut or moved of it too.
+    #[test]
+    fn a_range_rules_an_infinite_date_out() {
+        let micros = Ticks::Of(TimeUnit::Micros);
+        let start = |column, ticks| ColumnExpr::DateTrunc {
+            column,
+            field: DateField::Hour,
+            ticks,
+        };
+        let computed = [
+            (10, start(0, Ticks::Days)),
+            (11, start(3, micros)),
+            (12, ColumnExpr::Constant(Value::Int(i64::MAX))),
+        ]
+        .map(|(id, expr)| Computed { id, expr });
+        let last = i64::from(i32::MAX);
+        let ranges = [
+            Some((-5, last - 1)),
+            Some((-5, last)),
+            Some((-last, 5)),
+            None,
+            Some((0, last)),
+        ];
+        let infinite =
+            |id, ticks| may_be_infinite(id, ticks, &computed, &|id: u32| ranges[id as usize]);
+        for (id, expected) in [(0, false), (1, true), (2, true), (3, true)] {
+            assert_eq!(infinite(id, Ticks::Days), expected, "{id}");
+        }
+        for (id, expected) in [(4, false), (3, true), (10, false), (11, true), (12, true)] {
+            assert_eq!(infinite(id, micros), expected, "{id}");
+        }
     }
 
     #[test]

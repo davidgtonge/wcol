@@ -548,7 +548,87 @@ fn an_interval_moves_a_date_or_a_time() {
     let hour = 3_600_000_000;
     let expected = [18_321 * DAY + hour, 30 * DAY + hour];
     assert_eq!(moved(1, hour), ints(expected));
-    assert!(moved(0, i64::MAX).unwrap_err().contains("overflows"));
+    let past = moved(0, i64::MAX).unwrap_err();
+    assert!(past.contains("past the range of a TIMESTAMP"), "{past}");
+}
+
+/// DuckDB's `infinity` and `-infinity`, of a DATE and of a TIMESTAMP, stay so cut to a field or
+/// moved, and no whole fields lie to or from one. The days beside them are finite.
+#[test]
+fn an_infinite_date_or_time_stays_so() {
+    use crate::program::compute::Ticks;
+    use wcol_data::catalog::TimeUnit;
+    let all = [1; 4];
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I32(&[i32::MAX, -i32::MAX, 31, -1]),
+            present: &all,
+        },
+        WcolColumn::I64 {
+            column: 1,
+            values: IntValues::I64(&[i64::MAX, -i64::MAX, 31 * 86_400_000_000, -1]),
+            present: &all,
+        },
+    ];
+    let units = [Ticks::Days, Ticks::Of(TimeUnit::Micros)];
+    let found = |expr| {
+        let found = computed(expr, (4, &columns), &[Int32, Int64], &[], None)?;
+        let int = |value| match value {
+            Some(Num::Int(value)) => Some(value),
+            _ => None,
+        };
+        Ok::<_, String>(found.into_iter().map(int).collect::<Vec<_>>())
+    };
+    let endless = [Some(i64::MAX), Some(-i64::MAX)];
+    for (column, ticks) in (0..).zip(units) {
+        for field in [DateField::Month, DateField::Hour] {
+            let start = ColumnExpr::DateTrunc {
+                column,
+                field,
+                ticks,
+            };
+            assert_eq!(found(start).unwrap()[..2], endless, "{ticks:?} {field:?}");
+        }
+        let moved = ColumnExpr::AddInterval {
+            column,
+            ticks,
+            unit: TimeUnit::Micros,
+            months: 1,
+            add: 1,
+        };
+        assert_eq!(found(moved).unwrap()[..2], endless, "{ticks:?}");
+        let since = ColumnExpr::DateSub {
+            field: DateField::Day,
+            from: column,
+            to: 1 - column,
+            ticks: [ticks, units[1 - column as usize]],
+        };
+        assert_eq!(found(since), Ok(vec![None, None, Some(0), Some(0)]));
+    }
+}
+
+/// A finite DATE past a TIMESTAMP's range has none, as in DuckDB.
+#[test]
+fn a_date_past_a_timestamps_range_fails() {
+    use crate::program::compute::Ticks;
+    use wcol_data::catalog::TimeUnit;
+    let columns = [WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I32(&[i32::MAX - 1]),
+        present: &[1],
+    }];
+    let midnight = ColumnExpr::AddInterval {
+        column: 0,
+        ticks: Ticks::Days,
+        unit: TimeUnit::Micros,
+        months: 0,
+        add: 0,
+    };
+    let failed = computed(midnight, (1, &columns), &[Int32], &[], None);
+    assert!(failed
+        .unwrap_err()
+        .contains("the years 290309 BC to 294247"));
 }
 
 /// A quotient is a float's: a plan that asks for an integer one is refused when its scan opens,

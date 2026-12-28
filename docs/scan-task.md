@@ -1051,7 +1051,8 @@ exchanges as for any column. Scan wire version 3.
   `CONCAT` and `CONCAT_WS` are `||` with a NULL as no text; `LEFT` is a `SUBSTRING`; `RIGHT` and a
   `SUBSTRING` from before the end, `REGEXP_REPLACE`s, up to about 30 characters; `STRPOS`,
   `INSTR` and `POSITION` of a text the query writes, the length before it; `YEAR(x)` and the like
-  and `DATE_PART`, `EXTRACT`s; `DATE_DIFF` in days, months, quarters or years, a subtraction. As
+  and `DATE_PART`, `EXTRACT`s; `DATE_DIFF` in days, months, quarters or years, a subtraction, and in shorter
+  units the `DATE_SUB` of two `DATE_TRUNC`s. As
   predicates, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH` and `LIKE ... ESCAPE` are patterns.
   `DATE_SUB`, which counts whole units, is a kernel of its own (`kernels/compute/number.rs`).
 - What the query's constants settle is settled as it is planned (`sql_parser/fold.rs`): two

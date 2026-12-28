@@ -41,7 +41,6 @@ use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
-use wcol_parquet::Plan;
 
 use crate::plan::execution_graph::ExecutionPlan;
 
@@ -243,12 +242,10 @@ fn by_fingerprint(
 impl FingerprintQuery {
     /// The second graph and its result columns: the text read back for the groups in `picked`,
     /// the first graph's row frames, beside their values, in the query's order. The pick read
-    /// `objects` as the job's sources from `start` on, which its row ids name. None where
-    /// the cut falls between groups tied on the query's keys.
+    /// the same `table`. None where the cut falls between groups tied on the query's keys.
     pub(crate) fn read_back(
         &self,
-        objects: &[(&str, &Plan)],
-        start: usize,
+        table: &Table<'_>,
         picked: &[u8],
         batch_rows: u32,
         config: &PhysicalPlannerConfig,
@@ -322,8 +319,7 @@ impl FingerprintQuery {
             CoordinatorStep::Project(columns.iter().map(|column| column.column).collect()),
         ]);
         let text = LateQuery::of_columns(&self.pick.0.table, vec![self.text], self.row_id);
-        let sources = (objects, start);
-        let exec = read_back_graph(&text, sources, ids, beside, then, batch_rows, config)?;
+        let exec = read_back_graph(&text, table, ids, beside, then, batch_rows, config)?;
         Ok(Some((exec, columns)))
     }
 }

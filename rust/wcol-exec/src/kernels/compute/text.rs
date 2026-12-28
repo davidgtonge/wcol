@@ -1,7 +1,7 @@
 //! Text computed columns, each value mapped ([`TextMap`]): `REGEXP_REPLACE`, compiled once when
-//! its scan opens, `LOWER`, `UPPER`, `TRIM`, `REPLACE`, `SUBSTRING` and `MD5`. A dictionary column's
-//! rows keep a dictionary: a map is applied once an entry, the rows keeping their ids. Plain
-//! rows are written, a batch at a time, into buffers that are sized once a batch for the most
+//! its scan opens, `LOWER`, `UPPER`, `TRIM`, `REPLACE`, `SUBSTRING` and `MD5`. A dictionary
+//! column's rows keep a dictionary: a map is applied once an entry, the rows keeping their ids.
+//! Plain rows are written, a batch at a time, into buffers that are sized once a batch for the most
 //! it can write, so no row grows them; a replacement the automata run runs once on each value a
 //! batch's plain rows repeat, and the later rows copy what it wrote. A replacement and a regex
 //! search bytes, UTF-8 or not, as LIKE does, and MD5 is of bytes; the other maps need UTF-8 text.

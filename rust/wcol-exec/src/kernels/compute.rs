@@ -35,7 +35,7 @@ use ints::{Held, IntOf, Ints};
 use number::Number;
 use read_number::ReadNumber;
 pub use strftime::Format;
-use strftime::Strftime;
+use strftime::{Strftime, Writes};
 pub(crate) use text::REGEX_BYTES;
 pub use text::{parses, Growth, Regex, RegexError, Replace};
 use text::{seen_bytes, Text, TextView};
@@ -150,6 +150,10 @@ fn bounds(computed: &[Computed], limits: Limits) -> Vec<Bound> {
             ColumnExpr::Strftime { format, .. } => Bound {
                 rows: Format::new(format)
                     .map_or(0, |format| limits.batch_rows.saturating_mul(format.width())),
+                dictionary: 0,
+            },
+            ColumnExpr::Printed { print, .. } => Bound {
+                rows: limits.batch_rows.saturating_mul(print.width()),
                 dictionary: 0,
             },
             _ => Bound::default(),
@@ -301,8 +305,11 @@ impl Kind {
                 Self::Concat(Box::new(Concat::new(parts, batch_rows, rows)))
             }
             ColumnExpr::Strftime { ticks, format, .. } => {
-                let format = format_of(*id, format)?;
-                Self::Strftime(Box::new(Strftime::new(format, ticks.per_day(), batch_rows)))
+                let writes = Writes::Format(format_of(*id, format)?, ticks.per_day());
+                Self::Strftime(Box::new(Strftime::new(writes, batch_rows)))
+            }
+            ColumnExpr::Printed { print, .. } => {
+                Self::Strftime(Box::new(Strftime::new(Writes::Print(*print), batch_rows)))
             }
             ColumnExpr::Fingerprint { .. } => {
                 Self::Fingerprint(Box::new(Fingerprints::new(batch_rows)))
@@ -353,7 +360,7 @@ fn boxed_bytes(expr: &ColumnExpr) -> usize {
         ColumnExpr::MapText { .. } => size_of::<Text>(),
         ColumnExpr::Case { branches, .. } => Case::own_bytes(branches.len() + 1),
         ColumnExpr::Concat { parts } => size_of::<Concat>() + size_of_val(&parts[..]),
-        ColumnExpr::Strftime { .. } => size_of::<Strftime>(),
+        ColumnExpr::Strftime { .. } | ColumnExpr::Printed { .. } => size_of::<Strftime>(),
         ColumnExpr::MinuteOfHour { .. }
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. }
@@ -492,7 +499,9 @@ impl Computing {
                     of: Type::Int | Type::Float,
                     ..
                 } => ints.saturating_add(tests(branches)),
-                ColumnExpr::Concat { .. } | ColumnExpr::Strftime { .. } => {
+                ColumnExpr::Concat { .. }
+                | ColumnExpr::Strftime { .. }
+                | ColumnExpr::Printed { .. } => {
                     (texts + mask_bytes(batch_rows)).saturating_add(bound.rows.max(1))
                 }
                 ColumnExpr::Case {

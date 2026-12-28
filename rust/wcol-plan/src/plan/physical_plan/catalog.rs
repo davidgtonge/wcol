@@ -346,7 +346,8 @@ impl ParquetMetadataCatalog {
             }
             ColumnExpr::DateTrunc { column: id, .. }
             | ColumnExpr::AddInterval { column: id, .. }
-            | ColumnExpr::Strftime { column: id, .. } => (distinct(id), None),
+            | ColumnExpr::Strftime { column: id, .. }
+            | ColumnExpr::Printed { column: id, .. } => (distinct(id), None),
             ColumnExpr::DateSub { from, to, .. } => {
                 let pairs = distinct(from).zip(distinct(to));
                 (pairs.and_then(|(from, to)| from.checked_mul(to)), None)

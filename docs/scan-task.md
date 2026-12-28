@@ -1078,7 +1078,9 @@ exchanges as for any column. Scan wire version 3.
   such loop: months by the civil calendar, then a count of microseconds or nanoseconds, by
   `wcol_data::date::shift`, which also folds a literal one as it is planned. `STRFTIME`
   (`ColumnExpr::Strftime`, `kernels/compute/strftime.rs`) reads its one format once and writes
-  each row's text after the one before it, in a buffer of the format's widest per row.
+  each row's text after the one before it, in a buffer of the format's widest per row. A cast to
+  `VARCHAR` (`ColumnExpr::Printed`) is the same column with the finaliser's own writer of a date
+  or time (`kernels/print_time.rs`).
 - A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).
 - `strlen(text)` counts bytes and `length(text)` characters, as DuckDB's do: Unicode code
   points, the bytes that do not continue one, counted in a loop over the bytes without

@@ -425,16 +425,16 @@ pub fn scan_output(
             let keep = rows_kept(windows, sort, *limit);
             rows(&read(project, sort, windows), keep, RowSend::Coordinator)
         }
-        // A window task holds whole partitions: no scan may cut them to a top-k.
         Shape::HashWindows {
             partitioning,
             windows,
             sort,
+            limit,
             project,
             ..
         } => rows(
             &read(project, sort, windows),
-            Keep::All,
+            rows_kept(windows, sort, *limit),
             partitioning.row_send(),
         ),
         Shape::RangeSort {

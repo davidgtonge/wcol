@@ -2,7 +2,7 @@ use super::*;
 use crate::plan::logical::{Aggregate, Body, Having, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
-    PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, Writers,
+    Partitioning, PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, Writers,
 };
 use std::num::NonZeroU64;
 use wcol_data::catalog::Logical;
@@ -536,6 +536,53 @@ fn a_window_is_sent_the_columns_it_reads() {
     assert_eq!(sent(vec![window(vec![2], vec![key(0)])], vec![9]), [0, 2]);
     assert_eq!(sent(vec![window(vec![2], vec![])], vec![1, 9]), [1, 2]);
     assert_eq!(sent(vec![window(vec![], vec![])], vec![9]), [0, 1, 2]);
+}
+
+/// The rows a scan sends to a window's tasks, or to its one root, are every row; or, under a
+/// rank's limit, the first of each partition, whatever ranks are beside it. The query's own
+/// LIMIT, which counts rows after its windows, cuts none.
+#[test]
+fn a_rank_s_limit_goes_to_the_scans() {
+    let ranked = |rank, at_most| Window {
+        column: 9,
+        function: WindowFunction::Rank { rank, at_most },
+        partition: vec![2],
+        order: vec![key(0)],
+    };
+    let kept = |windows: &[Window]| {
+        let limit = Some(Limit {
+            skip: 0,
+            fetch: Some(5),
+        });
+        let (windows, project) = (windows.to_vec(), Some(vec![1, 9]));
+        let shapes = [
+            Shape::Rows {
+                windows: windows.clone(),
+                sort: Vec::new(),
+                limit,
+                project: project.clone(),
+                sink: Sink::ROWS,
+            },
+            Shape::HashWindows {
+                partitioning: Partitioning::by(vec![2], 4),
+                windows,
+                sort: Vec::new(),
+                limit,
+                project,
+                sink: Sink::ROWS,
+                writers: 1,
+            },
+        ];
+        shapes.map(|shape| match output(&shape) {
+            ScanOutput::Rows(rows) => rows.keep,
+            other => panic!("{other:?}"),
+        })
+    };
+    let every = ranked(Rank::Rank, None);
+    let first = ranked(Rank::RowNumber, Some(3));
+    assert_eq!(kept(std::slice::from_ref(&every)), [Keep::All, Keep::All]);
+    let limited = Keep::First(first.clone());
+    assert_eq!(kept(&[every, first]), [limited.clone(), limited]);
 }
 
 /// A scan of four row groups, units {0}, {1, 2} and {3}, whose rows go to a top-k on `keys`.

@@ -168,14 +168,15 @@ impl<'q, 'a> Columns<'q, 'a> {
         to: CastKind,
         failing: fn(CastTo) -> CastTo,
     ) -> Result<u32, PlanError> {
-        // DuckDB writes an integer's digits, and text is itself.
+        // DuckDB writes an integer's digits, a time as it prints it, and text is itself.
         if to == CastKind::Text {
             let id = self.resolve(value)?;
+            let id = self.time_text(id)?.unwrap_or(id);
             return match self.ty(id) {
                 Some(Type::Text) => Ok(id),
                 Some(Type::Int) => self.add(ColumnExpr::Concat { parts: vec![id] }),
                 _ => Err(PlanError::Unsupported(
-                    "a cast of a float, truth or date to text",
+                    "a cast of a float, a truth, a DECIMAL, a TIME or a UUID to text",
                 )),
             };
         }

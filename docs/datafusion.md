@@ -77,11 +77,13 @@ either allocator:
 | Groups without a `LIMIT` or an order | none | not measured | not measured |
 
 **Over many files WCOL wins less.** All of these are for a table of one file. Over the same 10
-million rows in 100 files, WCOL was 1.08 times faster over ClickBench by geometric mean on an EPYC
-7763 and on a Neoverse-N2, where it was 1.33 and 1.43 times over one: DataFusion gains more from
-files than WCOL does. The first rows by a time (Q24, Q26) took it about three times as long as
-DataFusion. Each scan has its own files there, and one whose files hold none of the first rows
-reads many to find that out.
+million rows in 98 files, WCOL was 1.16 times faster over ClickBench by geometric mean on an EPYC
+7763 and 1.22 times on a Neoverse-V3, where it was 1.36 and 1.51 times over one: DataFusion gains
+more from files than WCOL does. The largest loss was on Q39, 0.79 times on the EPYC. Over 4 files it
+was 1.39 and 1.54 times faster. A scan that has read its files takes others', but not in a table of
+so many row groups that the list of them would take over 1 MiB a scan, nor with under 64 MiB for
+each scan: a scan whose files hold none of the first rows by a time then reads many to find that
+out, and Q24 and Q26 took about three times as long as DataFusion.
 
 - **The least gained is on Q14:** 1.03 times faster on the EPYC with mimalloc, and 0.92 with the
   system's allocator. The short queries, Q36 to Q42, take up to 2.1 times the CPU time of DataFusion

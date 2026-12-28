@@ -46,7 +46,7 @@ with the system's allocator:
 
 | Kind that WCOL does | ClickBench's | EPYC, mimalloc | EPYC, system | Neoverse, mimalloc | Neoverse, system |
 | --- | --- | --- | --- | --- | --- |
-| The first groups, with `COUNT`, `MIN`, `MAX` or no aggregate | Q12, Q14 to Q18, Q21, Q33 to Q42 | 1.0 to 9.4 | 0.9 to 7.0 | 1.1 to 9.4 | 1.0 to 5.6 |
+| The first groups, with `COUNT`, `MIN`, `MAX` or, but by one key of 16 bits or fewer, no aggregate | Q12, Q14 to Q18, Q21, Q33 to Q42 | 1.0 to 9.4 | 0.9 to 7.0 | 1.1 to 9.4 | 1.0 to 5.6 |
 | The first groups, with `SUM` or `AVG` of a text's `length` too | Q27, Q28 | 1.6 to 1.7 | 1.6 to 1.7 | 1.2 to 1.7 | 1.2 to 1.6 |
 | The first rows by an order, with a filter | Q23 to Q26 | 1.3 to 3.2 | 1.2 to 3.1 | 1.5 to 3.3 | 1.6 to 3.3 |
 | `COUNT(DISTINCT)` of a whole table or what a filter keeps | Q4, Q5 | 1.3 | 1.1 to 1.4 | 1.2 to 1.5 | 1.0 to 1.4 |
@@ -70,7 +70,7 @@ either allocator:
 | Kind that WCOL does not do | ClickBench's | 10M rows | 100M rows |
 | --- | --- | --- | --- |
 | The first groups, with any other `SUM` or `AVG` | Q30 to Q32 | 0.8 to 1.4 | 0.6 to 1.4 |
-| The first groups by one key of 16 bits or fewer, with a `SUM`, `AVG` or `COUNT(DISTINCT)` | none | not measured | not measured |
+| The first groups by one key of 16 bits or fewer, with a `SUM`, `AVG` or `COUNT(DISTINCT)`, or with no aggregate | none | not measured | not measured |
 | `COUNT`, `MIN` or `MAX` of a whole table | Q0, Q6 | 0.6 to 0.8 | 0.5 to 0.8 |
 | `SUM` or `AVG` of what a filter keeps | none | not measured | not measured |
 | The first rows by an order of a whole table | none | not measured | not measured |

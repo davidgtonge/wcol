@@ -605,7 +605,49 @@ fn an_infinite_date_or_time_stays_so() {
             ticks: [ticks, units[1 - column as usize]],
         };
         assert_eq!(found(since), Ok(vec![None, None, Some(0), Some(0)]));
+        for field in [DateField::Year, DateField::Minute] {
+            let part = ColumnExpr::DatePart {
+                column,
+                field,
+                ticks,
+            };
+            let part = found(part).unwrap();
+            assert_eq!(part[..2], [None; 2], "{ticks:?} {field:?}");
+            assert!(part[2..].iter().all(Option::is_some));
+        }
     }
+    // Milliseconds from before 1970 to the last are more than an `i64` holds.
+    let millis = Ticks::Of(TimeUnit::Millis);
+    let before = [i64::MAX, i64::MAX, i64::MAX, -1];
+    let columns = [
+        WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I64(&[-1; 4]),
+            present: &all,
+        },
+        WcolColumn::I64 {
+            column: 1,
+            values: IntValues::I64(&before),
+            present: &all,
+        },
+    ];
+    let since = ColumnExpr::DateSub {
+        field: DateField::Millisecond,
+        from: 0,
+        to: 1,
+        ticks: [millis; 2],
+    };
+    let since = computed(since, (4, &columns), &[Int64, Int64], &[], None).unwrap();
+    assert_eq!(since, [None, None, None, Some(Num::Int(0))]);
+    let day = ColumnExpr::Day {
+        column: 1,
+        unit: TimeUnit::Micros,
+    };
+    let last = i64::from(i32::MAX);
+    assert_eq!(
+        found(day),
+        Ok(vec![Some(last), Some(-last), Some(31), Some(-1)])
+    );
 }
 
 /// A finite DATE past a TIMESTAMP's range has none, as in DuckDB.

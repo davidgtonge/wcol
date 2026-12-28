@@ -154,6 +154,11 @@ fn a_files_types_do_not_depend_on_a_subquerys_rows() {
                 [2, 0].map(|bound| written(&source, &sql.replace("BOUND", &bound.to_string())));
             assert_eq!(some, none, "{sql}");
             assert_eq!(some.is_err(), value == "m", "{sql}: {some:?}");
+            let boolean = |columns: Vec<(String, i32, Logical)>| {
+                let v = columns.iter().find(|(name, ..)| name == "v").unwrap();
+                v.1 == PhysicalType::Boolean.code()
+            };
+            assert_eq!(some.is_ok_and(boolean), value == "gift", "{sql}");
         }
     }
 }

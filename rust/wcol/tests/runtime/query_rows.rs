@@ -358,6 +358,8 @@ fn an_answers_types_do_not_depend_on_a_subquerys_rows() {
                 columns.last().unwrap().ty
             });
             assert_eq!(some, none, "{sql}");
+            let boolean = some.print() == Print::Boolean;
+            assert_eq!(boolean, value == "gift", "{sql}");
         }
     }
 }

@@ -4,10 +4,11 @@ use super::case::null_if;
 use super::exact::exact_number;
 use super::guard::Rows;
 use super::literal::expr_to_literal;
+use super::truth::NO_NUMBER;
 use super::{interval, scaled, Column, Miss, NumberKind, Numbers, PlanError, TYPED};
 use crate::plan::sql_parser::fold::is_constant;
 use crate::plan::sql_parser::lower::same_name;
-use crate::plan::sql_parser::{BinOp, CastKind, Expr, Ident, Number};
+use crate::plan::sql_parser::{BinOp, CastKind, Expr, Function, Ident, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type, Value};
 use wcol_exec::program::result_columns::Print;
@@ -82,10 +83,16 @@ impl<'q, 'a> Columns<'q, 'a> {
                 BinOp::Concat => self.concat(expr),
                 BinOp::Pair => self.floats(left, right),
             },
-            // A truth as a value: 1 or 0.
-            Expr::Compare { op, left, right } => {
-                let (op, (left, right)) = (*op, self.comparands(left, right)?);
-                self.add(ColumnExpr::Compare { op, left, right })
+            Expr::Compare { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Not(_)
+            | Expr::Like { .. }
+            | Expr::In { .. }
+            | Expr::IsNull { .. }
+            | Expr::Between { .. } => self.truth(expr),
+            Expr::Call { function, .. } if function.is_some_and(Function::matches) => {
+                self.truth(expr)
             }
             Expr::Cast { expr: value, to } => {
                 self.cast(expr, value, to.kind, std::convert::identity)
@@ -204,15 +211,15 @@ impl<'q, 'a> Columns<'q, 'a> {
         to: CastKind,
         failing: fn(CastTo) -> CastTo,
     ) -> Result<u32, PlanError> {
-        // DuckDB writes an integer's digits, a time as it prints it, and text is itself.
+        // DuckDB writes an integer's digits, a time or truth as it prints it, and text is itself.
         if to == CastKind::Text {
             let id = self.resolve(value)?;
-            let id = self.time_text(id)?.unwrap_or(id);
+            let id = self.printed_text(id)?.unwrap_or(id);
             return match self.ty(id) {
                 Some(Type::Text) => Ok(id),
                 Some(Type::Int) => self.add(ColumnExpr::Concat { parts: vec![id] }),
                 _ => Err(PlanError::Unsupported(
-                    "a cast of a float, a truth, a DECIMAL, a TIME or a UUID to text",
+                    "a cast of a float, a DECIMAL, a TIME or a UUID to text",
                 )),
             };
         }
@@ -225,10 +232,14 @@ impl<'q, 'a> Columns<'q, 'a> {
         if to == CastKind::Interval {
             return Err(interval::refusal(cast));
         }
+        if to == CastKind::Boolean {
+            return self.cast_to_truth(cast, value);
+        }
         let to = cast_to(to).ok_or(PlanError::Unsupported(
-            "a cast but of a number or a text to INTEGER, BIGINT or DOUBLE",
+            "a cast to a type but VARCHAR, INTEGER, BIGINT, DOUBLE, BOOLEAN, DATE or TIMESTAMP",
         ))?;
         let resolved = self.resolve(value)?;
+        let resolved = self.truth_number(resolved)?;
         if self.ty(resolved) == Some(Type::Text) {
             let to = failing(to);
             let column = match to == to.or_null() {
@@ -293,17 +304,18 @@ impl<'q, 'a> Columns<'q, 'a> {
         expr: &Expr<'_>,
         kind: ColumnKind,
     ) -> Result<u32, PlanError> {
-        let id = match kind {
-            ColumnKind::Text => self.text(expr)?,
-            _ => self.resolve(expr)?,
-        };
+        let id = self.resolve_as(expr, kind)?;
         self.of_kind(id, kind)
     }
 
-    /// [`Self::resolve`] of an expression that is to be text, as a NULL not cast then is.
-    pub(super) fn text(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        match expr {
-            Expr::Null => self.null(CastKind::Text),
+    /// [`Self::resolve`] of an expression that is to be `of`, as a NULL then is that the query
+    /// does not cast, or casts to another type ([`Expr::written_null`]).
+    pub(super) fn resolve_as(&mut self, expr: &Expr<'_>, of: ColumnKind) -> Result<u32, PlanError> {
+        let written = expr.written_null();
+        let null = *expr == Expr::Null || written.is_some();
+        match of {
+            ColumnKind::Text if null => self.null(CastKind::Text),
+            _ if null && !written.is_some_and(CastKind::is_number) => self.null(CastKind::Int64),
             _ => self.resolve(expr),
         }
     }
@@ -318,6 +330,8 @@ impl<'q, 'a> Columns<'q, 'a> {
     fn of_kind(&self, id: u32, kind: ColumnKind) -> Result<u32, PlanError> {
         if self.kind(id) != Some(kind) {
             Err(PlanError::Unsupported("an argument of the wrong type"))
+        } else if self.print(id) == Print::Boolean {
+            Err(NO_NUMBER)
         } else if self.print(id) != Print::Plain {
             Err(PlanError::Unsupported(TYPED))
         } else {
@@ -327,7 +341,7 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// [`Self::resolve`] of a number arithmetic reads: an integer or a float, not a truth.
     pub(super) fn number(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        let id = self.resolve(expr)?;
+        let id = self.resolve_as(expr, ColumnKind::Number)?;
         self.as_number(id)
     }
 
@@ -360,8 +374,9 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// How column `id` prints: a table's as its type does; the start of a date or time as
     /// the TIMESTAMP DuckDB's `DATE_TRUNC` gives, in its input's unit or a DATE's seconds; a
-    /// TIMESTAMP cast to a DATE as that; a time an INTERVAL moved as a TIMESTAMP; a `CASE` as its
-    /// values, which print alike but for an always NULL one; any other computed column plain.
+    /// TIMESTAMP cast to a DATE as that; a time an INTERVAL moved as a TIMESTAMP; a comparison as
+    /// a BOOLEAN; a `CASE` as its values, which print alike but for an always NULL one; any other
+    /// computed column plain.
     pub(super) fn print(&self, id: u32) -> Print {
         if let Some(column) = self.table.get(id as usize) {
             return column.print;
@@ -382,6 +397,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 utc: matches!(self.print(column), Print::Timestamp { utc: true, .. }),
             },
             Some(ColumnExpr::Day { .. }) => Print::Date,
+            Some(ColumnExpr::Compare { .. }) => Print::Boolean,
             Some(ColumnExpr::Case {
                 branches,
                 otherwise,
@@ -408,6 +424,7 @@ impl<'q, 'a> Columns<'q, 'a> {
 /// How a column of NULLs of type `of` prints.
 pub fn null_print(of: CastKind) -> Print {
     match of {
+        CastKind::Boolean => Print::Boolean,
         CastKind::Date => Print::Date,
         CastKind::Timestamp { utc } => Print::Timestamp {
             unit: TimeUnit::Micros,
@@ -418,7 +435,6 @@ pub fn null_print(of: CastKind) -> Print {
         | CastKind::Int64
         | CastKind::Double
         | CastKind::Text
-        | CastKind::Boolean
         | CastKind::Interval
         | CastKind::Other => Print::Plain,
     }
@@ -431,6 +447,7 @@ pub fn null_type(print: Print, held: Type) -> CastKind {
         (Print::Plain, Type::Int) => CastKind::Int64,
         (Print::Plain, Type::Float) => CastKind::Double,
         (Print::Plain, Type::Text) => CastKind::Text,
+        (Print::Boolean, _) => CastKind::Boolean,
         (Print::Date, _) => CastKind::Date,
         (Print::Timestamp { utc, .. }, _) => CastKind::Timestamp { utc },
         (Print::Decimal { scale }, _) => CastKind::Decimal { digits: 38, scale },

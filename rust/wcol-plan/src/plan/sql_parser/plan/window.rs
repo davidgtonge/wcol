@@ -15,7 +15,6 @@ use super::{sort_key, Columns, Miss, NumberKind, PlanError};
 use std::num::NonZeroU64;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
-use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{
     self, Frame, Pick, Rank, SortTarget, WindowAggregate, WindowFunction,
 };
@@ -89,7 +88,7 @@ pub(super) fn plan_window(
                 arg => Some(cols.resolve(arg)?),
             };
             let number = column.is_some_and(|id| {
-                cols.kind(id) == Some(ColumnKind::Number) && cols.print(id) == Print::Plain
+                cols.kind(id) == Some(ColumnKind::Number) && cols.print(id).is_stored()
             });
             let of = match (func, column) {
                 (AggFn::Count, None) => WindowAggregate::CountStar,
@@ -202,7 +201,7 @@ fn default_for(column: u32, expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Resu
         return cols.null_like(column);
     }
     // A date's or time's text, or a DECIMAL's number, in the column's units.
-    if cols.print(column) != Print::Plain && expr_to_literal(expr).is_some() {
+    if !cols.print(column).is_stored() && expr_to_literal(expr).is_some() {
         let ColumnLiteral::Scaled(literal) = column_literal(expr, column, cols)? else {
             return Err(OTHER);
         };

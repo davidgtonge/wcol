@@ -144,6 +144,9 @@ impl Columns<'_, '_> {
         const ZONED: PlanError = PlanError::Unsupported(
             "days or more added to a TIMESTAMP with a time zone, in which their lengths are",
         );
+        if let Some(CastKind::Timestamp { utc: true }) = time.written_null() {
+            return self.null(CastKind::Timestamp { utc: true });
+        }
         let calendar = by.months != 0 || by.days != 0;
         let column = self.resolve(time)?;
         let (ticks, utc) = match self.print(column) {
@@ -240,8 +243,8 @@ impl Columns<'_, '_> {
         match self.print(column) {
             Print::Date => Ok(Ticks::Days),
             Print::Timestamp { unit, .. } => Ok(Ticks::Of(unit)),
-            // Of NULL, a field is NULL in any.
-            _ if self.is_null(column) => Ok(Ticks::Days),
+            // Of a NULL without a type, a field is NULL in any.
+            _ if self.is_null(column) && self.ty(column) == Some(Type::Int) => Ok(Ticks::Days),
             _ => Err(PlanError::Unsupported(
                 "a date field of other than a date or time",
             )),

@@ -180,6 +180,7 @@ impl Sources {
                 name: &table.name,
                 columns: leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
                 joins_on: leaves.iter().map(|leaf| joins_on(leaf.physical)).collect(),
+                is_bytes: (leaves.iter().map(|leaf| leaf.physical.is_bytes())).collect(),
                 #[cfg(feature = "trino")]
                 alike: leaves.iter().map(alike).collect(),
                 rows: files.iter().map(|(_, file)| file.rows()).sum(),
@@ -629,6 +630,7 @@ fn integer(value: i64, print: Print) -> Option<Value> {
             units: value.into(),
             scale,
         },
+        Print::Boolean => Value::Truth(value != 0),
         Print::Plain | Print::Time { .. } | Print::Uuid => Value::Int(value),
     })
 }
@@ -665,6 +667,10 @@ pub fn one_row(
         let int = |value: i64| OwnedColumn::i64(column, vec![value], vec![1]);
         made.push(match one_value(values).map_err(sql_error)? {
             Some(Value::Int(value)) => int(*value),
+            Some(&Value::Truth(truth)) => {
+                print = Print::Boolean;
+                int(truth.into())
+            }
             Some(Value::Float(value, _)) => OwnedColumn::f64(column, vec![*value], vec![1]),
             Some(&Value::Decimal { units, scale }) => {
                 print = Print::Decimal { scale };

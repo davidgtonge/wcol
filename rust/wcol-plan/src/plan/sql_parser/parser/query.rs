@@ -149,7 +149,7 @@ impl<'a> Parser<'a> {
         };
         let where_ = if self.cur.kind == TokKind::KwWhere {
             self.bump()?;
-            Some(self.parse_or_predicate()?)
+            Some(self.parse_value()?)
         } else {
             None
         };
@@ -167,12 +167,12 @@ impl<'a> Parser<'a> {
         }
         let having = if self.cur.kind == TokKind::KwHaving {
             self.bump()?;
-            Some(self.parse_or_predicate()?)
+            Some(self.parse_value()?)
         } else {
             None
         };
         let qualify = match self.eat_ident_word("QUALIFY")? {
-            true => Some(self.parse_or_predicate()?),
+            true => Some(self.parse_value()?),
             false => None,
         };
         let mut distinct = distinct;
@@ -208,7 +208,7 @@ impl<'a> Parser<'a> {
                     each
                 }
                 None => {
-                    keys.push(self.parse_expr_bp(0)?);
+                    keys.push(self.parse_value()?);
                     vec![vec![keys.len() - 1]]
                 }
             };
@@ -308,7 +308,7 @@ impl<'a> Parser<'a> {
             // The bracket opened an expression, `(a + 1) * 2`.
             *self = before;
         }
-        keys.push(self.parse_expr_bp(0)?);
+        keys.push(self.parse_value()?);
         Ok(vec![from])
     }
 
@@ -354,7 +354,7 @@ impl<'a> Parser<'a> {
                 if self.eat_ident_word("using")? {
                     using = self.parse_names()?;
                 } else if self.eat_ident_word("on")? {
-                    on = Some(self.parse_or_predicate()?);
+                    on = Some(self.parse_value()?);
                 } else {
                     return Err(ParseError::unsupported(
                         "a JOIN without ON or USING",
@@ -530,7 +530,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_select_list(&mut self) -> PResult<Vec<SelectItem<'a>>> {
         let mut items = Vec::new();
         loop {
-            let expr = self.parse_expr_bp(0)?;
+            let expr = self.parse_value()?;
             let expr = self.parse_exclude(expr)?;
             let alias = if self.eat(TokKind::KwAs)? {
                 Some(self.parse_alias()?)
@@ -556,7 +556,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_order_list(&mut self) -> PResult<Vec<OrderItem<'a>>> {
         let mut items = Vec::new();
         loop {
-            let expr = self.parse_expr_bp(0)?;
+            let expr = self.parse_value()?;
             let (desc, nulls_first) = self.parse_direction()?;
             items.push(OrderItem {
                 expr,

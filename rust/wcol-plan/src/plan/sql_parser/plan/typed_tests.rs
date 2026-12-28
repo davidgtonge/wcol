@@ -730,7 +730,7 @@ fn a_null_is_a_column_of_its_type() {
         ("CAST(NULL AS BIGINT)", Type::Int, Print::Plain),
         ("CAST(NULL AS DOUBLE)", Type::Float, Print::Plain),
         ("NULL::VARCHAR", Type::Text, Print::Plain),
-        ("CAST(NULL AS BOOLEAN)", Type::Int, Print::Plain),
+        ("CAST(NULL AS BOOLEAN)", Type::Int, Print::Boolean),
         ("CAST(NULL AS REAL)", Type::Int, Print::Plain),
         (
             "CAST(CAST(NULL AS VARCHAR) AS DATE)",

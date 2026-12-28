@@ -340,14 +340,19 @@ pub enum CastKind {
 }
 
 impl CastKind {
-    /// Whether values of both types may stand beside each other, one cast to the other's.
-    pub(in crate::plan) fn joins(self, other: Self) -> bool {
+    /// Whether DuckDB casts a value of type `beside` to this one next to it, and WCOL does too.
+    pub(in crate::plan) fn widens(self, beside: Self) -> bool {
         use CastKind::{Date, Decimal, Double, Int32, Int64, Timestamp};
-        let number = |kind| matches!(kind, Int32 | Int64 | Double | Decimal { .. });
-        match (self, other) {
-            (Date, Timestamp { utc }) | (Timestamp { utc }, Date) => !utc,
-            _ => self == other || (number(self) && number(other)),
+        match self {
+            Timestamp { utc: false } => beside == Date,
+            Double => matches!(beside, Int32 | Int64 | Decimal { .. }),
+            _ => false,
         }
+    }
+
+    pub(super) fn is_number(self) -> bool {
+        use CastKind::{Decimal, Double, Int32, Int64};
+        matches!(self, Int32 | Int64 | Double | Decimal { .. })
     }
 }
 
@@ -610,9 +615,10 @@ impl<'a> Expr<'a> {
         }
     }
 
-    /// The type the query itself casts NULL to, if this is such a cast. It gives way to a type
-    /// beside it that it does not join ([`CastKind::joins`]): dbt's models write one for any
-    /// column. A subquery's does not, whose values would be refused there.
+    /// The type the query itself casts NULL to, if this is such a cast. dbt's models write one
+    /// for any column, so it gives way: beside a value it is of the value's type, unless its own
+    /// is the wider ([`CastKind::widens`]), and as an argument of the type that is read. A
+    /// subquery's NULL does not, as its values would be refused there.
     pub(in crate::plan) fn written_null(&self) -> Option<CastKind> {
         match self {
             Self::Cast { expr, to } if **expr == Self::Null && !to.name.is_empty() => Some(to.kind),
@@ -627,6 +633,11 @@ impl<'a> Expr<'a> {
             Self::Cast { expr, .. } => matches!(**expr, Self::Null),
             _ => false,
         }
+    }
+
+    /// TRUE or FALSE: its number cast, which `fold` reads.
+    pub(super) fn truth(truth: bool) -> Self {
+        Self::cast(Self::Int(truth.into()), "BOOLEAN")
     }
 
     pub(super) fn is_null(expr: Self) -> Self {

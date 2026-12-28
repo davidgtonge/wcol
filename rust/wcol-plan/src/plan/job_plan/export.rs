@@ -18,7 +18,7 @@ use crate::plan::refusal::refused;
 use crate::plan::result::check_exported;
 use crate::plan::sql_parser::OutputItem;
 use wcol_data::error::WcolResult;
-use wcol_exec::program::result_columns::{Print, ResultColumn};
+use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_parquet::Codec;
 
@@ -208,7 +208,7 @@ fn partition_columns(by: &[String], columns: &[OutputItem]) -> WcolResult<Vec<u3
     // A path holds a stored integer or text, not a typed column's printed value.
     let typed = (split.iter())
         .filter_map(|&index| columns.get(index as usize))
-        .find(|column| column.print != Print::Plain);
+        .find(|column| !column.print.is_stored());
     if let Some(typed) = typed {
         return Err(refused(format!(
                 "partitionBy {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID, which a path does not print",

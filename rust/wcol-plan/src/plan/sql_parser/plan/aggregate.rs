@@ -6,6 +6,7 @@ use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::output::{output_name, unfiltered};
 use super::scaled::{exact_constant, literal, Groups, Held};
+use super::truth::NO_NUMBER;
 use super::{Column, Columns, NotNumbers, Numbers, PlanError, TYPED};
 use crate::plan::logical::Having;
 use crate::plan::sql_parser::unnest::reads;
@@ -192,6 +193,7 @@ pub(super) fn group_operand(
             };
             let (zero, held) = match of {
                 CastKind::Double => (Operand::Float(0), Held::Float),
+                CastKind::Boolean => (Operand::Int(0), Held::Truth),
                 CastKind::Decimal { scale, .. } => (Operand::Int(0), Held::Decimal(scale)),
                 _ => (Operand::Int(0), Held::Int),
             };
@@ -217,6 +219,7 @@ pub(super) fn group_operand(
             };
             (op, left, right)
         }
+        Expr::Cast { to, .. } if to.kind == CastKind::Boolean => return Err(NO_NUMBER),
         Expr::Cast { expr: value, to } => {
             if to.kind != CastKind::Double {
                 return Err(PlanError::Unsupported(
@@ -276,6 +279,7 @@ fn no_number(id: u32, cols: &Columns<'_, '_>) -> &'static str {
         Print::Time { .. } => "a TIME",
         Print::Timestamp { .. } => "a TIMESTAMP",
         Print::Uuid => "a UUID",
+        Print::Boolean => "a BOOLEAN",
         Print::Plain | Print::Decimal { .. } => "text",
     }
 }
@@ -476,14 +480,15 @@ fn between(
         group_operand(second, cols, groups)?,
     ];
     let past = group_operand(past, cols, groups)?;
+    let column = match operands[0] {
+        Operand::Aggregate(at) => groups.agg.aggregates[at as usize].column(),
+        _ => None,
+    };
+    let truth = column.is_some_and(|id| cols.print(id) == Print::Boolean);
     let decimal = match groups.held(operands[0], cols) {
         Ok(held @ Held::Decimal(_)) => Some(held),
-        Ok(Held::Int | Held::Float) => None,
-        Err(_) => {
-            let column = match operands[0] {
-                Operand::Aggregate(at) => groups.agg.aggregates[at as usize].column(),
-                _ => None,
-            };
+        Ok(Held::Int | Held::Float) if !truth => None,
+        _ => {
             return Err(PlanError::NotNumbers(Box::new(NotNumbers {
                 aggregate: quantile.to_string(),
                 value: value.to_string(),
@@ -544,6 +549,9 @@ fn aggregate_of(
     if matches!((func, arg), (AggFn::Count, Expr::Star)) {
         return Ok(AggExpr::CountStar);
     }
+    // DuckDB's mean of a DATE is a TIMESTAMP, and so NULL's is NULL.
+    let mean_of_null = func == AggFn::Avg && arg.written_null().is_some();
+    let arg = if mean_of_null { &Expr::Null } else { arg };
     let (column, offset) =
         agg_arg(arg, cols)?.ok_or(PlanError::Unsupported("aggregate argument is not a column"))?;
     let kind = if distinct && matches!(func, AggFn::Count) {
@@ -553,7 +561,7 @@ fn aggregate_of(
     };
     // A sum of dates means nothing its integer does.
     match (cols.print(column), kind) {
-        (Print::Plain, _) => {}
+        (Print::Plain | Print::Boolean, _) => {}
         (Print::Decimal { .. }, _) | (_, AggKind::Min | AggKind::Max) => {}
         (_, AggKind::Sum | AggKind::Avg) => return Err(PlanError::Unsupported(TYPED)),
         (_, AggKind::Count | AggKind::CountDistinct) => {}
@@ -613,7 +621,7 @@ fn sum_and_count(column: u32) -> [AggExpr; 2] {
 /// would not): a computed column, added if new, when it is any other expression.
 fn agg_arg(expr: &Expr, cols: &mut Columns<'_, '_>) -> Result<Option<(u32, i8)>, PlanError> {
     if let Some((column, offset)) = offset_arg(expr, cols.table) {
-        if offset == 0 || cols.print(column) == Print::Plain {
+        if offset == 0 || cols.print(column).is_stored() {
             return Ok(Some((column, offset)));
         }
     }

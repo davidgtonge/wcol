@@ -30,6 +30,7 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Int(i64),
+    Truth(bool),
     /// A DECIMAL, `units` of 10^-`scale`.
     Decimal {
         units: i128,
@@ -65,6 +66,7 @@ impl Value {
     pub(super) fn expr(&self) -> Expr<'_> {
         match self {
             Self::Int(value) => Expr::Int(*value),
+            &Self::Truth(truth) => Expr::truth(truth),
             &Self::Decimal { units, scale } => Expr::Number(Number::Scaled { units, scale }),
             &Self::Sum(units) => Expr::Number(Number::Scaled { units, scale: 0 }),
             &Self::Float(value, kind) => Expr::Number(Number::Double(value, kind)),

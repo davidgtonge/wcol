@@ -64,8 +64,8 @@ fn union_column(
     Ok((column, *print))
 }
 
-/// Casts each NULL that `operands` select, untyped or of a type that does not join its column's,
-/// to that: in the first of them that selects a value there, or else a typed NULL, of `types`.
+/// Casts each NULL that `operands` select, untyped or one a query casts that is beside numbers and
+/// not the wider ([`Expr::written_null`]), to its column's type: in the first of them that selects a value there, or else a typed NULL, of `types`.
 /// Whether there is one. As for [`cast_floats`], a query of a `*` is left as it is.
 pub(crate) fn type_nulls<From>(
     operands: &mut [&mut Query<'_, From>],
@@ -96,8 +96,9 @@ pub(crate) fn type_nulls<From>(
             let (Some(kind), Some(expr)) = (*ty, selected(query, at)) else {
                 continue;
             };
-            let apart = expr.written_null().is_some_and(|of| !of.joins(kind));
-            if *expr != Expr::Null && !apart {
+            let number = matches!(kind, CastKind::Int64 | CastKind::Double);
+            let yields = number && expr.written_null().is_some_and(|of| !of.widens(kind));
+            if *expr != Expr::Null && !yields {
                 continue;
             }
             let typed = Expr::null_of(kind);
@@ -238,7 +239,23 @@ mod tests {
         assert_eq!(selected(&queries[0], 3), &null("date"));
         assert!(queries[0].group_by.contains(&null("varchar")));
         assert_eq!(selected(&queries[1], 2), &null("double"));
-        assert!(!type_nulls(&mut queries.each_mut(), &types));
+        // One the query casts gives way to numbers, unless it is a DOUBLE beside integers.
+        let mut queries = [
+            parse_query("SELECT CAST(NULL AS VARCHAR), CAST(NULL AS DOUBLE), a FROM t").unwrap(),
+            parse_query("SELECT a, a, CAST(NULL AS DATE) FROM t").unwrap(),
+        ];
+        let types = [vec![Text, Double, Text], vec![Int64, Int64, Date]];
+        assert!(type_nulls(&mut queries.each_mut(), &types));
+        assert_eq!(selected(&queries[0], 0), &null("bigint"));
+        assert_eq!(selected(&queries[0], 1), &null("double"));
+        assert_eq!(selected(&queries[1], 2), &null("date"));
+
+        let mut values =
+            ["SELECT a FROM t", "SELECT b FROM t"].map(|sql| parse_query(sql).unwrap());
+        assert!(!type_nulls(
+            &mut values.each_mut(),
+            &[vec![Int64], vec![Int64]]
+        ));
     }
 
     #[test]

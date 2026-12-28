@@ -42,3 +42,8 @@ pub use wcol_plan::plan::ResultType;
 /// For WCOL's own crates: what planning reads of a file ([`query::Tables::files`]).
 #[doc(hidden)]
 pub use wcol_plan::plan::TableFile;
+
+/// Its README's example, compiled as a test.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

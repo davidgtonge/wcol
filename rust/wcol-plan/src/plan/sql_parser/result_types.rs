@@ -65,9 +65,8 @@ impl ResultType {
             Self::Date => Print::Date,
             Self::Time { unit, utc } => Print::Time { unit, utc },
             Self::Timestamp { unit, utc } => Print::Timestamp { unit, utc },
-            Boolean | Int32 | Int53 | Int64 | IntegerSum | Float32 | Float64 | Text | Bytes => {
-                Print::Plain
-            }
+            Boolean => Print::Boolean,
+            Int32 | Int53 | Int64 | IntegerSum | Float32 | Float64 | Text | Bytes => Print::Plain,
         }
     }
 
@@ -76,6 +75,7 @@ impl ResultType {
     pub fn printed(self, print: Print) -> Self {
         match (print, self) {
             (Print::Plain, _) => self,
+            (Print::Boolean, _) => Boolean,
             (Print::Decimal { scale }, Decimal { precision, .. }) => Decimal { precision, scale },
             (Print::Decimal { scale }, _) => Decimal {
                 precision: SUM_DIGITS,
@@ -376,13 +376,13 @@ impl<'a> Scope<'_, 'a> {
             Some(TryCast | ToDateTime | NullIf | Lag | Lead | FirstValue | LastValue) => {
                 return first()
             }
-            // A pattern's match is a condition, not a value; an expression above, of other
-            // arguments, is none; and only a rewrite, after this, writes the last two.
             Some(
                 Contains | EndsWith | Glob | ILike | LikeEscape | RegexpFullMatch | RegexpMatches
-                | StartsWith | Concat | ConcatWs | Left | Log | Strpos | Between | High,
-            )
-            | None => {
+                | StartsWith,
+            ) => Boolean,
+            // An expression above, of other arguments, is none; and only a rewrite, after this,
+            // writes the last two.
+            Some(Concat | ConcatWs | Left | Log | Strpos | Between | High) | None => {
                 return Err(PlanError::Unsupported(
                     "the type of a function WCOL does not compute",
                 ))

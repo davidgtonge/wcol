@@ -109,11 +109,10 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Null)
             }
-            // A BOOLEAN is its number cast, which `fold` reads.
             TokKind::KwTrue | TokKind::KwFalse => {
-                let value = Expr::Int(i64::from(self.cur.kind == TokKind::KwTrue));
+                let truth = self.cur.kind == TokKind::KwTrue;
                 self.bump()?;
-                Ok(Expr::cast(value, "BOOLEAN"))
+                Ok(Expr::truth(truth))
             }
 
             TokKind::LParen => {
@@ -121,7 +120,7 @@ impl<'a> Parser<'a> {
                 if self.opens_query()? {
                     return self.parse_subquery().map(Expr::Subquery);
                 }
-                let e = self.parse_expr_bp(0)?;
+                let e = self.parse_value()?;
                 self.expect(TokKind::RParen)?;
                 Ok(e)
             }
@@ -194,7 +193,7 @@ impl<'a> Parser<'a> {
 
     /// `x AS t)`, of a cast whose bracket is open.
     fn parse_cast(&mut self) -> PResult<Expr<'a>> {
-        let expr = Box::new(self.parse_expr_bp(0)?);
+        let expr = Box::new(self.parse_value()?);
         self.expect(TokKind::KwAs)?;
         let to = self.parse_type()?;
         self.expect(TokKind::RParen)?;
@@ -242,7 +241,7 @@ impl<'a> Parser<'a> {
             self.bump()?;
             Expr::Star
         } else {
-            self.parse_expr_bp(0)?
+            self.parse_value()?
         };
         let arg = match func {
             AggFn::Spread(spread) if spread.of_pairs() => {
@@ -312,7 +311,7 @@ impl<'a> Parser<'a> {
         }
         let half = Fraction { units: 5, scale: 1 };
         let (arg, fraction, written) = match written {
-            QuantileAs::Median => (self.parse_expr_bp(0)?, half, written),
+            QuantileAs::Median => (self.parse_value()?, half, written),
             QuantileAs::Call => {
                 let arg = self.parse_expr_bp(0)?;
                 self.expect(TokKind::Comma)?;
@@ -363,7 +362,7 @@ impl<'a> Parser<'a> {
         self.grow()?;
         self.expect(TokKind::LParen)?;
         self.expect(TokKind::KwWhere)?;
-        let when = self.parse_or_predicate()?;
+        let when = self.parse_value()?;
         self.expect(TokKind::RParen)?;
         let then = match arg {
             Expr::Star => Expr::Int(1),
@@ -489,7 +488,7 @@ impl<'a> Parser<'a> {
         while self.eat(TokKind::KwWhen)? {
             self.grow()?;
             let when = match &value {
-                None => self.parse_or_predicate()?,
+                None => self.parse_value()?,
                 Some((value, size)) => {
                     // Each branch holds a copy, whose nodes count as if written out.
                     for _ in 1..*size {
@@ -499,13 +498,13 @@ impl<'a> Parser<'a> {
                 }
             };
             self.expect(TokKind::KwThen)?;
-            branches.push((when, self.parse_expr_bp(0)?));
+            branches.push((when, self.parse_value()?));
         }
         if branches.is_empty() {
             return Err(self.no_when());
         }
         let otherwise = if self.eat(TokKind::KwElse)? {
-            Some(Box::new(self.parse_expr_bp(0)?))
+            Some(Box::new(self.parse_value()?))
         } else {
             None
         };
@@ -549,13 +548,13 @@ impl<'a> Parser<'a> {
     fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
         let is = |function: &str| name.0.eq_ignore_ascii_case(function);
         if is("if") {
-            let when = self.parse_or_predicate()?;
+            let when = self.parse_value()?;
             self.expect(TokKind::Comma)?;
-            let then = self.parse_expr_bp(0)?;
+            let then = self.parse_value()?;
             self.expect(TokKind::Comma)?;
             return Ok(Expr::Case {
                 branches: vec![(when, then)],
-                otherwise: Some(Box::new(self.parse_expr_bp(0)?)),
+                otherwise: Some(Box::new(self.parse_value()?)),
             });
         }
         if is("extract") && matches!(self.cur.kind, TokKind::Ident | TokKind::Quoted) {
@@ -569,6 +568,8 @@ impl<'a> Parser<'a> {
         }
         let mut args = match self.cur.kind {
             TokKind::RParen => Vec::new(),
+            // Its IN is no condition's.
+            _ if is("position") => vec![self.parse_expr_bp(0)?],
             _ => self.parse_expr_list()?,
         };
         if is("ifnull") && args.len() == 2 {
@@ -590,7 +591,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_expr_list(&mut self) -> PResult<Vec<Expr<'a>>> {
         let mut xs = Vec::new();
         loop {
-            xs.push(self.parse_expr_bp(0)?);
+            xs.push(self.parse_value()?);
             if !self.eat(TokKind::Comma)? {
                 break;
             }

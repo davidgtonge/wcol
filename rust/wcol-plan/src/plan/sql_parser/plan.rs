@@ -32,6 +32,7 @@ mod pattern;
 mod read_filters;
 mod scaled;
 mod single;
+mod truth;
 #[cfg(test)]
 mod typed_tests;
 mod window;
@@ -635,7 +636,8 @@ fn on_key(conjunct: &Expr<'_>, cols: &Columns<'_, '_>) -> Option<OnKey> {
         Some((id, cols.table.get(id as usize)?))
     };
     let ((left, a), (right, b)) = (column(left)?, column(right)?);
-    let alike = (a.kind, a.print) == (b.kind, b.print);
+    let stored = a.print.is_stored() && b.print.is_stored();
+    let alike = a.kind == b.kind && (stored || a.print == b.print);
     (a.side != b.side && alike).then_some(OnKey {
         columns: [left, right],
         null_safe,

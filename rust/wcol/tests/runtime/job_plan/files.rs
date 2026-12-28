@@ -318,3 +318,79 @@ fn files_written_before_a_column_was_added_read_it_as_null() {
         assert_eq!(rows(sql), serde_json::json!([[null, absent]]));
     }
 }
+
+/// Row groups of an INT32 `x`, each its values and whether its footer has their statistics.
+fn numbers_file(groups: &[(&[i32], Stats)]) -> Vec<u8> {
+    use compact_parquet_thrift::encode::{Column, ColumnValues, UNCOMPRESSED};
+    let columns: Vec<_> = (groups.iter())
+        .map(|(values, _)| {
+            [Column {
+                name: "x",
+                rows: values.len(),
+                codec: UNCOMPRESSED,
+                present: None,
+                values: ColumnValues::I32(values),
+            }]
+        })
+        .collect();
+    let columns: Vec<&[Column<'_>]> = columns.iter().map(|group| group.as_slice()).collect();
+    let stats: Vec<Stats> = groups.iter().map(|group| group.1).collect();
+    groups_fixture(&columns, 1 << 10, &stats)
+}
+
+/// A row past its type's width fails the query wherever it is, also where only some of a table's
+/// row groups have statistics, whose bounds alone would say that none is.
+#[test]
+fn a_row_group_without_statistics_may_hold_a_row_that_overflows() {
+    use Stats::{Absent, Written};
+    let (small, large): (&[i32], &[i32]) = (&[1, 2, 3, 4, 5], &[i32::MAX]);
+    let whole = |groups: &[(&[i32], Stats)]| {
+        let bytes = numbers_file(groups);
+        let plan = footer(&bytes);
+        (bytes, plan)
+    };
+    // The least of a row group says nothing of its greatest.
+    let (bytes, plan) = whole(&[(small, Written), (large, Written)]);
+    let mut no_greatest = Plan::clone(&plan);
+    no_greatest.chunks[1].max_i64 = None;
+    let tables = [
+        (
+            "no file has statistics",
+            vec![whole(&[(small, Absent)]), whole(&[(large, Absent)])],
+        ),
+        (
+            "the second file has none",
+            vec![whole(&[(small, Written)]), whole(&[(large, Absent)])],
+        ),
+        (
+            "the second row group has none",
+            vec![whole(&[(small, Written), (large, Absent)])],
+        ),
+        (
+            "the second row group has no greatest",
+            vec![(bytes, Arc::new(no_greatest))],
+        ),
+    ];
+    let mut answered = Vec::new();
+    for (what, files) in &tables {
+        let files: Vec<_> = (files.iter())
+            .map(|(bytes, plan)| (bytes.as_slice(), Arc::clone(plan)))
+            .collect();
+        for sql in [
+            "SELECT x, x + 1, COUNT(*) FROM t GROUP BY x, x + 1",
+            "SELECT x, x - -1, COUNT(*) FROM t GROUP BY x, x - -1 ORDER BY x LIMIT 100",
+        ] {
+            let ran = over_files(&files, sql, 2, |sources, request, job| {
+                run_job(&Runner::new(sources, Order::Tiers.into()), request, job)
+            });
+            match ran {
+                Ok(answer) => answered.push((what, sql, answer.json)),
+                Err(error) => assert!(
+                    error.to_string().contains("overflows its type"),
+                    "{what}, {sql}: {error}"
+                ),
+            }
+        }
+    }
+    assert!(answered.is_empty(), "{answered:#?}");
+}

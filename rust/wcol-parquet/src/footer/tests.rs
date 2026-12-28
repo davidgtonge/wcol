@@ -875,3 +875,75 @@ fn the_trailer_gives_the_metadata_range() {
     bad[7] = b'2';
     assert_eq!(metadata_range(100, &bad), Err(FooterError::Trailer));
 }
+
+fn classed(error: FooterError) -> (ErrorClass, String) {
+    let error = WcolError::from(error);
+    (error.class(), error.to_string())
+}
+
+#[test]
+fn chunks_in_another_file_are_refused() {
+    assert_eq!(
+        classed(FooterError::ExternalFile),
+        (
+            ErrorClass::Refused,
+            "Parquet footer: column chunks are stored in another file".into()
+        )
+    );
+}
+
+#[test]
+fn a_damaged_footer_is_bad_input() {
+    assert_eq!(
+        classed(FooterError::Trailer),
+        (
+            ErrorClass::BadInput,
+            "Parquet footer: the file does not end in PAR1 after a footer length that fits the file"
+                .into()
+        )
+    );
+}
+
+/// The words are for the file's sender: none is a Rust name of ours, as `Footer(Thrift(..))`.
+#[test]
+fn every_failure_says_what_is_wrong_in_words() {
+    let thrift = compact_parquet_thrift::Error::EndOfInput;
+    let told = [
+        (
+            FooterError::Thrift(thrift),
+            "its Thrift is not well-formed: unexpected end of Thrift input",
+        ),
+        (
+            FooterError::RowGroup(2),
+            "row group 2 has a missing or negative row count, or not one chunk for each column",
+        ),
+        (
+            FooterError::Chunk {
+                row_group: 1,
+                column: 3,
+            },
+            "the chunk of column 3 in row group 1 has an offset, size, codec or type that is \
+             missing or wrong, or lies outside the file's data",
+        ),
+        (
+            FooterError::Rows,
+            "the file's rows are not the sum of its row groups' rows",
+        ),
+    ];
+    for (error, words) in told {
+        let told = (ErrorClass::BadInput, format!("Parquet footer: {words}"));
+        assert_eq!(classed(error), told);
+    }
+}
+
+/// As `footer::read` gives a physical type of a code the format does not define.
+#[test]
+fn a_physical_type_the_format_does_not_define_is_bad_input() {
+    assert_eq!(
+        classed(FooterError::Schema),
+        (
+            ErrorClass::BadInput,
+            "Parquet footer: the schema is missing or not one WCOL can read".into()
+        )
+    );
+}

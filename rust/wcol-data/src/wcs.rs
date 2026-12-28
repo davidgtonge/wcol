@@ -37,19 +37,21 @@ pub fn encode_frame(
         frame_type,
         partition: 0,
         payload: payload.len(),
+        sequence,
     };
-    write_header(out, sequence, header);
+    write_header(out, header);
     out[WCS_HEADER_BYTES..].copy_from_slice(payload);
     Some(total)
 }
 
 /// Write `header`, a frame's of a payload of at most [`WCS_MAX_PAYLOAD`] bytes, at the start of
-/// `out`, stamped with its sequence.
-pub fn write_header(out: &mut [u8], sequence: u32, header: Header) {
+/// `out`.
+pub fn write_header(out: &mut [u8], header: Header) {
     let Header {
         frame_type,
         partition,
         payload,
+        sequence,
     } = header;
     debug_assert!(payload <= WCS_MAX_PAYLOAD);
     let header = &mut out[..WCS_HEADER_BYTES];

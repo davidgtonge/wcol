@@ -276,7 +276,7 @@ fn scan(
 ) {
     let expected = bytes_for(&footer, &config).unwrap();
     let (window, columns, batch_rows) = (config.window, config.columns.len(), config.batch_rows);
-    let rows_of = footer.row_groups.clone();
+    let rows_of = footer.row_groups().to_vec();
     let mut batched = vec![0u64; rows_of.len()];
     let window_bytes = window * config.read_bytes;
     let (scanner, kept, peak, zeroed) = held(|| Scanner::new(footer, config, Fusion::default()));
@@ -352,7 +352,7 @@ fn scanning_fixture_columns_allocates_only_when_built() {
         let range = footer::metadata_range(file.len() as u64, tail).unwrap();
         let metadata = &file[range.start as usize..range.end as usize];
         let footer = footer::read(metadata, range.start).unwrap();
-        let order: Vec<usize> = (0..footer.row_groups.len()).collect();
+        let order: Vec<usize> = (0..footer.row_groups().len()).collect();
         let largest = order
             .iter()
             .flat_map(|&g| (0..footer.leaves().len()).map(move |c| (g, c)))
@@ -457,7 +457,7 @@ fn a_bound_allocates_only_where_a_row_group_begins() {
             header_bytes: 128,
             queued_row_groups: 1,
         };
-        let rows_of = file.footer.row_groups.clone();
+        let rows_of = file.footer.row_groups().to_vec();
         let mut scanner = Scanner::new(file.footer, config, Fusion::default()).unwrap();
         // One bound all through, or another after every batch.
         let changes = rng.one_in(2);

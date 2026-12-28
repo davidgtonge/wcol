@@ -3,7 +3,7 @@
 //! These are coverage counts, not timings. A large dictionary-encoded file can
 //! show zero [`Counters::plain_simd_rows`].
 
-/// Work that reached each fused kernel, plus residual and avoidable materialization.
+/// Work that reached each fused kernel, plus avoidable materialization.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
     /// Rows of PLAIN integers tested against a range in their page, a mask word at a time.
@@ -14,9 +14,6 @@ pub struct Counters {
     pub rle_run_rows: u64,
     /// Bytes examined by fused string predicates (PLAIN BYTE_ARRAY slices).
     pub string_predicate_bytes: u64,
-    /// Rows still evaluated by a residual filter (unfused specs or extra same-column
-    /// specs after a fused kernel).
-    pub residual_rows: u64,
     /// Decoded value bytes written for [`super::ColumnRole::FilterOnly`] columns.
     pub filter_only_materialized_bytes: u64,
     /// Decompressed page bytes placed in the arena.
@@ -53,7 +50,6 @@ impl std::ops::Add for Counters {
             dict_id_rows: self.dict_id_rows + rhs.dict_id_rows,
             rle_run_rows: self.rle_run_rows + rhs.rle_run_rows,
             string_predicate_bytes: self.string_predicate_bytes + rhs.string_predicate_bytes,
-            residual_rows: self.residual_rows + rhs.residual_rows,
             filter_only_materialized_bytes: self.filter_only_materialized_bytes
                 + rhs.filter_only_materialized_bytes,
             decompressed_bytes: self.decompressed_bytes + rhs.decompressed_bytes,
@@ -87,7 +83,6 @@ mod tests {
             dict_id_rows: 2,
             rle_run_rows: 3,
             string_predicate_bytes: 4,
-            residual_rows: 5,
             filter_only_materialized_bytes: 6,
             decompressed_bytes: 7,
             rows_decoded: 70,
@@ -105,7 +100,6 @@ mod tests {
             dict_id_rows: 20,
             rle_run_rows: 30,
             string_predicate_bytes: 40,
-            residual_rows: 50,
             filter_only_materialized_bytes: 60,
             decompressed_bytes: 70,
             rows_decoded: 700,
@@ -125,7 +119,6 @@ mod tests {
                 dict_id_rows: 22,
                 rle_run_rows: 33,
                 string_predicate_bytes: 44,
-                residual_rows: 55,
                 filter_only_materialized_bytes: 66,
                 decompressed_bytes: 77,
                 rows_decoded: 770,

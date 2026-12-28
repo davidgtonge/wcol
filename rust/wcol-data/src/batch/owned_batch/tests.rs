@@ -476,6 +476,19 @@ fn text_past_4_gib_is_refused() {
     let mut out = OwnedWcolBatch::empty();
     let gathered = out.refill_from(&plain.view_with(&mut views), &rows);
     refused(gathered, "utf8 gather overflow");
+    // A page's rows may share their bytes: 4097 rows of the one megabyte.
+    let (offsets, lengths) = (vec![0; 4097], vec![1 << 20; 4097]);
+    let (bytes, present) = (vec![b'a'; 1 << 20], vec![1; 4097]);
+    let columns = [WcolColumn::Utf8 {
+        column: 7,
+        offsets: &offsets,
+        lengths: Some(&lengths),
+        bytes: &bytes,
+        present: &present,
+    }];
+    let view = WcolBatch::new(4097, 0, &columns).unwrap();
+    let copied = OwnedWcolBatch::from_view(&view, None);
+    refused(copied.map(drop), "a batch of text past 4 GiB");
 }
 
 /// The text of rows that share a dictionary entry is counted past 4 GiB without wrapping: a
@@ -502,6 +515,35 @@ fn text_counted_past_4_gib_does_not_wrap() {
     let but_one = [vec![u32::MAX; 128], vec![0]].concat();
     let selected = view.text_bytes(Some(&but_one));
     assert_eq!(selected, counted((2 * 4096) << 20));
+    assert_eq!(column.text_len(&[0; 4097]), 4097 << 20);
+    let copy = OwnedWcolBatch::from_view(&view, None).unwrap();
+    // Each column's offsets and presence besides.
+    let beside = 4097 * 5 + 4;
+    assert_eq!(copy.plain_bytes(), counted(2 * (beside + (4097 << 20))));
+}
+
+/// A plain text column's rows are all of its bytes, in order: one whose offsets start past 0 or
+/// end before its bytes do is a bug, as joining it to another would misread it. A lent one's may.
+#[test]
+fn an_owned_text_columns_rows_are_all_of_its_bytes() {
+    let column = |offsets: &[u32]| {
+        let present = vec![1; offsets.len() - 1];
+        OwnedColumn::utf8(0, offsets.to_vec(), b"abcdefgh".to_vec(), present)
+    };
+    for offsets in [&[0, 8][..], &[0, 3, 3, 8]] {
+        assert!(OwnedWcolBatch::of_columns(vec![column(offsets)]).is_ok());
+    }
+    for offsets in [&[5, 8][..], &[0, 5], &[0], &[0, 9]] {
+        let column = column(offsets);
+        assert!(WcolBatch::new(offsets.len() - 1, 0, &[column.view()]).is_ok());
+        let made = OwnedWcolBatch::of_columns(vec![column]).map(drop);
+        let error = made.unwrap_err();
+        assert_eq!(
+            (error.class(), error.as_str()),
+            (ErrorClass::Bug, "misaligned batch columns"),
+            "{offsets:?}"
+        );
+    }
 }
 
 /// A batch, owned or lent, is made of columns that each hold a value and a presence for each of

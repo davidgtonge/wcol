@@ -128,7 +128,7 @@ fn read_back(path: &Path) -> Vec<Vec<Cell>> {
     let metadata = &bytes[range.start as usize..range.end as usize];
     let footer = footer::read(metadata, range.start).unwrap();
     let columns: Vec<usize> = (0..footer.leaves().len()).collect();
-    let row_groups: Vec<usize> = (0..footer.row_groups.len()).collect();
+    let row_groups: Vec<usize> = (0..footer.row_groups().len()).collect();
     let budgets = footer_budgets(&footer, &columns).unwrap();
     let config = Config {
         columns: columns.clone(),

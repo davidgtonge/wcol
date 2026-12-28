@@ -256,8 +256,7 @@ mod moved_buffers {
         for pair in row_frames::<8>().chunks(2) {
             commit(&mut producer, 0, &pair[0]);
             producer.step(10);
-            let (buf, len) = producer.output_take(0).unwrap();
-            let at = buf.as_ptr();
+            let first = producer.output_take(0).unwrap();
             assert!(producer.output_take(0).is_none(), "taken once");
             // Nothing is written while the port holds no buffer: the task reads the next
             // frame, then waits.
@@ -266,19 +265,21 @@ mod moved_buffers {
             assert_eq!(producer.step(10) & STEP_PROGRESS, 0);
             producer.output_give(0, free.pop().unwrap()).unwrap();
             assert_ne!(producer.step(10) & STEP_PROGRESS, 0);
-            assert_eq!(producer.output(0), pair[1]);
-            producer.output_release(0).unwrap();
+            let second = producer.output_take(0).unwrap();
 
-            let sent = buf[..len].to_vec();
-            assert_eq!(sent, pair[0]);
-            consumer.input_give(0, buf, len, Origin::Process).unwrap();
-            assert!(consumer.input_take(0).is_none(), "unread");
-            consumer.step(10);
-            assert_ne!(consumer.output_len(0), 0);
-            consumer.output_release(0).unwrap();
-            let back = consumer.input_take(0).unwrap();
-            assert_eq!(back.as_ptr(), at, "the same buffer, moved");
-            free.push(back);
+            for ((buf, len), frame) in [first, second].into_iter().zip(pair) {
+                let at = buf.as_ptr();
+                assert_eq!(buf[..len], frame[..]);
+                consumer.input_give(0, buf, len, Origin::Process).unwrap();
+                assert!(consumer.input_take(0).is_none(), "unread");
+                consumer.step(10);
+                assert_ne!(consumer.output_len(0), 0);
+                consumer.output_release(0).unwrap();
+                let back = consumer.input_take(0).unwrap();
+                assert_eq!(back.as_ptr(), at, "the same buffer, moved");
+                free.push(back);
+            }
+            producer.output_give(0, free.pop().unwrap()).unwrap();
         }
     }
 

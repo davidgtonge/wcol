@@ -127,7 +127,7 @@ Runs:
 
 - `+`, `-`, `*`, `/`, `%`, `ABS`, `SIGN`, `ROUND`, `FLOOR`, `CEIL`, `GREATEST`, `LEAST`.
 - `SQRT`, `LN`, `LOG10`, `LOG`, `EXP`, `POWER` and `POW` of numbers, in `DOUBLE`. `LOG(x)` is of base 10 and `LOG(b, x)` of base `b`. Outside a function's domain the answer is NaN or an infinity, as DuckDB 2 gives it: `SQRT(-1)` is NaN, `LN(0)` is -infinity. The last digit of `LN`, `LOG10`, `LOG`, `EXP` and `POWER` follows the host's maths library, so in the browser and on Cloudflare it may differ from a native host's.
-- `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers and of text to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`; `TRY_CAST` of the same, NULL where `CAST` would fail. A type may have any of DuckDB's names for it, as `FLOAT8` for `DOUBLE`.
+- `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers and of text to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers, `DATE` and `TIMESTAMP` to `VARCHAR`; `TRY_CAST` of the same, NULL where `CAST` would fail. A type may have any of DuckDB's names for it, as `FLOAT8` for `DOUBLE`.
 - A text is the number DuckDB reads in it: `' 12 '`, `-1_000.5`, `.5`, `1e3`, and as an integer `0x1F` and `0b11` too, a half rounding away from zero. `CAST` of any other text, `''` among them, fails the query and names the column and the text. It is read only for the rows that need it: those `WHERE` keeps, in a `CASE` those of its branch, and after an `AND` or an `OR` those the terms before it leave open. So `CASE WHEN x <> '' THEN CAST(x AS INTEGER) END` runs. A condition in `WHERE` does not narrow a cast in a join's `ON`, though DuckDB applies some of them first. A `LIMIT` does not narrow them: a text past it that `WHERE` keeps can fail the query. Nor does a `CASE` narrow arithmetic or a number's cast to `INTEGER`: either fails if it overflows on a row of another branch. DuckDB reads three spellings WCOL does not: `'1e5.'`, `'+-5'` and `'nan(1)'`.
 - `LENGTH`, `LOWER`, `UPPER`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `SPLIT_PART`, `CONCAT`, `CONCAT_WS`, `||`. `SPLIT_PART`'s separator and part are written in the query.
 - `REGEXP_REPLACE(x, pattern, new, 'g')` replaces every match, and without `g` the first. Its other options are DuckDB's: `i`, `c`, `s`, `l` and the like.
@@ -141,7 +141,7 @@ Refused:
 - `FLOOR`, `CEIL`, a cast to an integer or a text, and `ROUND` to fewer digits than it has, of a `DECIMAL` or its `SUM`. Cast it to `DOUBLE` first.
 - A text compared with a number, even in quotes: `id = '1'`.
 - `CAST` to `DOUBLE` of a key that is text, or of a text's `MIN` or `MAX`. Write `TRY_CAST`, which runs.
-- Casts of a float to a text, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
+- Casts of a float, a truth, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
 - `CASE x WHEN` where `x` holds a subquery.
 - A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
 - `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
@@ -191,6 +191,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - `INTERVAL '1 year'`, `INTERVAL '3' MONTH`, `INTERVAL 5 DAY` and `'1 day'::INTERVAL` can be added to or taken from a `DATE` or `TIMESTAMP`, a literal or a column, which gives a `TIMESTAMP`, as in DuckDB: in microseconds, or in nanoseconds of a `TIMESTAMP` in nanoseconds. An interval is one constant: whole numbers of `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century` or `millennium`, singular or plural. Months are added first, and a day past the end of the new month becomes its last day: `DATE '2020-01-31' + INTERVAL 1 MONTH` is `2020-02-29 00:00:00`. A result past the range of a `TIMESTAMP` fails the query.
 - Infinite dates and times are not supported: `TIMESTAMP 'infinity' - INTERVAL 1 DAY` gives a finite time, where DuckDB gives `infinity`.
 - A `TIMESTAMP` in UTC takes hours and shorter units only: DuckDB moves one by days and months in its time zone. A column, a result or a sum of intervals cannot itself be an `INTERVAL`.
+- `CAST(x AS VARCHAR)` of a `DATE` or `TIMESTAMP` is DuckDB's text, a `TIMESTAMP` in UTC with `+00` after it: `2020-01-02`, `2020-01-02 03:04:05.12`, and `0044-03-15 (BC)`.
 - `STRFTIME(x, format)` of a `DATE` or `TIMESTAMP` is DuckDB's text, of one format for every row: `%Y`, `%y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%b`, `%B`, `%a`, `%A`, `%j` and `%%`, and any other text as it stands. Other codes, an empty format and one that writes more than 256 bytes are refused. A fraction of a second is dropped. A `TIMESTAMP` in UTC is written in UTC, as `EXTRACT` reads it, which is DuckDB's answer with its `TimeZone` set to `UTC`.
 - Other arithmetic, `LIKE` and other functions of a date, time or `UUID` are errors.
 - A query in `FROM` or `WITH` may hold every type.
@@ -232,6 +233,7 @@ Refused, as the answer would differ or might:
 - A comparison, `MIN`, `MAX`, `GREATEST` or `LEAST` of a `DOUBLE` column, for its `NaN`.
 - Arithmetic of a number with a point, such as `x * 0.35`, which Trino does in decimal digits. Write `x * 35e-2`.
 - `DECIMAL`, `REAL`, `BOOLEAN`, `TIME` and `UUID` columns, and a `TIMESTAMP` in UTC or of nanoseconds.
+- `CAST(x AS VARCHAR)` of a `DATE` or `TIMESTAMP`, whose fraction keeps its zeros there.
 - `CAST(x AS TIMESTAMP)`, which rounds to milliseconds there, but of a text of at most three digits after the second.
 - A regular expression but of characters, `.`, `^`, a `$` at the end, sets such as `[a-z0-9]`, groups, `|`, repeats, and `(?i)` at the start. So `\d`, `\w` and `\s`, which by its source take digits, letters and spaces past ASCII in Trino, `\b`, `\p`, `(?s)`, lookaheads, `\1` and `a*+` are refused, and a repeat of what may be empty, as `(a*)+`.
 - `regexp_replace` and `regexp_count` of a pattern that may match nothing, as `x*`, and `regexp_extract` of a group that a match may leave out, as in `(a)?b`.

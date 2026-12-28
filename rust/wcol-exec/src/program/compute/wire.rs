@@ -3,8 +3,8 @@
 use wcol_data::catalog::TimeUnit;
 
 use super::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, MathFn, TextMap,
-    Ticks, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, MathFn, PrintedTime,
+    TextMap, Ticks, Type, Value,
 };
 use crate::program::codec::{
     decode_cmp, decode_predicate, encode_cmp, encode_predicate, push_str, push_u64, push_var,
@@ -34,6 +34,7 @@ const ADD_INTERVAL: u8 = 18;
 const STRFTIME: u8 = 19;
 const MATH: u8 = 20;
 const DATE_SUB: u8 = 21;
+const PRINTED: u8 = 22;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -339,6 +340,15 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             out.push(ticks_tag(*ticks));
             push_str(out, format);
         }
+        &ColumnExpr::Printed { column, print } => {
+            let (ticks, utc) = match print {
+                PrintedTime::Date => (Ticks::Days, false),
+                PrintedTime::Timestamp { unit, utc } => (Ticks::Of(unit), utc),
+            };
+            out.push(PRINTED);
+            push_var(out, u64::from(column));
+            out.extend([ticks_tag(ticks), u8::from(utc)]);
+        }
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
             push_var(out, u64::from(text));
@@ -503,6 +513,17 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
             column: cur.var_u32()?,
             ticks: cur.tag(&TICKS, "unit of a date column")?,
             format: cur.text()?,
+        },
+        PRINTED => ColumnExpr::Printed {
+            column: cur.var_u32()?,
+            print: match (cur.tag(&TICKS, "unit of a date column")?, cur.u8()?) {
+                (Ticks::Days, 0) => PrintedTime::Date,
+                (Ticks::Of(unit), utc @ (0 | 1)) => PrintedTime::Timestamp {
+                    unit,
+                    utc: utc == 1,
+                },
+                _ => return Err(Malformed::Invalid("a date or time that has no text")),
+            },
         },
         BYTE_LENGTH => ColumnExpr::ByteLength {
             text: cur.var_u32()?,

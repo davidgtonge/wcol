@@ -5,7 +5,7 @@ use super::*;
 use crate::plan::sql_parser::parse_query;
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, DateField, Ticks, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, DateField, PrintedTime, Ticks, Type, Value,
 };
 use wcol_predicate::Literal;
 
@@ -613,6 +613,33 @@ fn strftime_is_a_text_of_a_date_or_time() {
         "strftime(d)",
         "strftime('%Y', d)",
     ] {
+        assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
+    }
+}
+
+/// A DATE or TIMESTAMP cast to VARCHAR is a text column of how it prints, joined to a text too; as
+/// it is, it is no part of a text, by which Trino's SQL refuses its cast.
+#[test]
+fn a_time_is_cast_to_the_text_it_prints_as() {
+    let time = |unit, utc| PrintedTime::Timestamp { unit, utc };
+    for (value, column, print) in [
+        ("CAST(d AS VARCHAR)", D, PrintedTime::Date),
+        ("TRY_CAST(ts AS TEXT)", TS, time(TimeUnit::Micros, false)),
+        (
+            "CAST(tz AS VARCHAR) || '-'",
+            TZ,
+            time(TimeUnit::Millis, true),
+        ),
+        ("COALESCE(CAST(d AS VARCHAR), '-')", D, PrintedTime::Date),
+        ("CONCAT(d, '-')", D, PrintedTime::Date),
+    ] {
+        let (plan, items) =
+            plan(&format!("SELECT {value} AS v, COUNT(*) FROM t GROUP BY v")).unwrap();
+        let expected = ColumnExpr::Printed { column, print };
+        assert!(plan.computed.iter().any(|c| c.expr == expected), "{value}");
+        assert_eq!(items[0].print, Print::Plain, "{value}");
+    }
+    for value in ["CAST(t AS VARCHAR)", "d || '-'", "CAST(d || '' AS VARCHAR)"] {
         assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
     }
 }

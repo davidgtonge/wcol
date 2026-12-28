@@ -14,7 +14,7 @@ use wcol_iceberg::append::{
     commit_request, manifest, manifest_list, Added, FileColumn, Loaded, NewFile, Snapshot, Target,
 };
 use wcol_iceberg::{Column, ColumnType, Room};
-use wcol_parquet::footer_plan::{plan_footer, Plan};
+use wcol_parquet::footer_plan::{leaf_int_ranges, plan_footer, Plan};
 
 use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::iceberg_table::classed;
@@ -181,6 +181,7 @@ fn type_name(column_type: ColumnType) -> String {
 /// The data file of `length` bytes at `path`, as its footer describes it.
 fn new_file(path: String, length: u64, footer: &[u8], columns: &[Column]) -> WcolResult<NewFile> {
     let plan = plan_footer(footer, length).map_err(|err| err.to_string())?;
+    let ranges = leaf_int_ranges(plan.leaves.len(), &[&plan]);
     let leaves = plan.leaves.iter().zip(&plan.field_ids).enumerate();
     let columns = leaves
         .map(|(leaf, (described, id))| {
@@ -188,7 +189,7 @@ fn new_file(path: String, length: u64, footer: &[u8], columns: &[Column]) -> Wco
                 .iter()
                 .find(|column| Some(column.id) == *id && column.name == described.name)
                 .ok_or("a data file's column is not the table's")?;
-            Ok(file_column(&plan, leaf as u32, column))
+            Ok(file_column(&plan, leaf as u32, ranges[leaf], column))
         })
         .collect::<WcolResult<_>>()?;
     let split_offsets = (0..plan.row_groups.len() as u32)
@@ -206,22 +207,10 @@ fn new_file(path: String, length: u64, footer: &[u8], columns: &[Column]) -> Wco
     })
 }
 
-/// What the footer says of leaf `leaf`, `column`'s: bounds only where every chunk with a value
-/// has them, as the writer's footers do of booleans and integers.
-fn file_column(plan: &Plan, leaf: u32, column: &Column) -> FileColumn {
+/// What the footer says of leaf `leaf`, `column`'s, whose integers and booleans are in `range`.
+fn file_column(plan: &Plan, leaf: u32, range: Option<(i64, i64)>, column: &Column) -> FileColumn {
     let chunks = || plan.chunks.iter().filter(move |chunk| chunk.leaf == leaf);
     let nulls: Option<u64> = chunks().map(|chunk| chunk.null_count).sum();
-    let mut range: Option<(i64, i64)> = None;
-    let mut known = true;
-    for chunk in chunks() {
-        match (chunk.min_i64, chunk.max_i64) {
-            (Some(least), Some(most)) => {
-                let (low, high) = range.unwrap_or((least, most));
-                range = Some((low.min(least), high.max(most)));
-            }
-            _ => known &= plan.holds_no_value(chunk),
-        }
-    }
     use ColumnType as T;
     let serialized = |value: i64| match column.column_type {
         T::Boolean => Some(vec![u8::from(value != 0)]),
@@ -231,9 +220,7 @@ fn file_column(plan: &Plan, leaf: u32, column: &Column) -> FileColumn {
         }
         _ => None,
     };
-    let bounds = range
-        .filter(|_| known)
-        .and_then(|(least, most)| Some((serialized(least)?, serialized(most)?)));
+    let bounds = range.and_then(|(least, most)| Some((serialized(least)?, serialized(most)?)));
     FileColumn {
         field_id: column.id,
         size: chunks().map(|chunk| chunk.pages.len).sum(),

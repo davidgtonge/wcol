@@ -1,4 +1,5 @@
 use super::*;
+use wcol_parquet::footer_plan::Bounds;
 use wcol_parquet::Physical;
 
 fn column(id: i32, name: &str, column_type: ColumnType) -> Column {
@@ -17,17 +18,14 @@ fn file(leaves: Vec<(Option<i32>, Leaf)>) -> Plan {
     let (field_ids, leaves): (Vec<_>, Vec<_>) = leaves.into_iter().unzip();
     let chunk = |row_group: u32, leaf: usize| Chunk {
         null_count: Some(0),
-        min_i64: Some(1),
-        max_i64: Some(2),
+        int_range: Some((1, 2)),
         pages: footer::Chunk {
             len: leaf as u64 + 1,
             ..footer::Chunk::ABSENT
         },
         ..absent(leaf as u32, row_group, 0)
     };
-    let bounds: Vec<_> = (0..leaves.len())
-        .map(|leaf| Some(vec![leaf as u8]))
-        .collect();
+    let split_hints = (0..leaves.len()).map(hint_of).collect();
     Plan {
         rows: 30,
         field_ids,
@@ -35,11 +33,18 @@ fn file(leaves: Vec<(Option<i32>, Leaf)>) -> Plan {
         chunks: (0..2)
             .flat_map(|group| (0..leaves.len()).map(move |leaf| chunk(group, leaf)))
             .collect(),
-        min_bytes: bounds.clone(),
-        max_bytes: bounds,
+        split_hints,
         leaves,
         deleted: Vec::new(),
     }
+}
+
+fn hint_of(leaf: usize) -> SplitHint {
+    let value = Some(vec![leaf as u8]);
+    SplitHint::Bytes(Bounds {
+        min: value.clone(),
+        max: value,
+    })
 }
 
 fn long(name: &str) -> Leaf {
@@ -76,7 +81,7 @@ fn columns_are_found_by_id_whatever_their_name_and_place() {
         places(&table[1]),
         [(0, 0, 2), (0, 1, 1), (1, 0, 2), (1, 1, 1)]
     );
-    assert_eq!(table[0].min_bytes, [Some(vec![1]), None]);
+    assert_eq!(table[0].split_hints, [hint_of(1), SplitHint::Unknown]);
     // The absent column's statistics say it is all NULL.
     assert_eq!(table[0].chunks[1], absent(1, 0, 10));
     assert_eq!(table[0].chunks[3].null_count, Some(20));

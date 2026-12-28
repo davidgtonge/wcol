@@ -278,7 +278,7 @@ fn files_written_before_a_column_was_added_read_it_as_null() {
         for chunk in &mut file.chunks {
             if lacks(row_group, chunk.leaf) {
                 chunk.pages = wcol_parquet::footer::Chunk::ABSENT;
-                (chunk.min_i64, chunk.max_i64) = (None, None);
+                chunk.int_range = None;
                 (chunk.null_count, chunk.distinct_count) = (Some(file.rows), Some(0));
             }
         }
@@ -349,10 +349,6 @@ fn a_row_group_without_statistics_may_hold_a_row_that_overflows() {
         let plan = footer(&bytes);
         (bytes, plan)
     };
-    // The least of a row group says nothing of its greatest.
-    let (bytes, plan) = whole(&[(small, Written), (large, Written)]);
-    let mut no_greatest = Plan::clone(&plan);
-    no_greatest.chunks[1].max_i64 = None;
     let tables = [
         (
             "no file has statistics",
@@ -365,10 +361,6 @@ fn a_row_group_without_statistics_may_hold_a_row_that_overflows() {
         (
             "the second row group has none",
             vec![whole(&[(small, Written), (large, Absent)])],
-        ),
-        (
-            "the second row group has no greatest",
-            vec![(bytes, Arc::new(no_greatest))],
         ),
     ];
     let mut answered = Vec::new();

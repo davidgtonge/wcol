@@ -264,8 +264,7 @@ mod tests {
             row_groups: Vec::new(),
             deleted: Vec::new(),
             chunks: Vec::new(),
-            min_bytes: Vec::new(),
-            max_bytes: Vec::new(),
+            split_hints: Vec::new(),
         }
     }
 

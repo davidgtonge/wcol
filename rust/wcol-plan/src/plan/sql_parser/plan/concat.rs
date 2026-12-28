@@ -2,6 +2,7 @@
 
 use super::{Columns, PlanError};
 use crate::plan::sql_parser::{BinOp, CastKind, Expr};
+use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ColumnExpr, PrintedTime, TextMap, Type, Value};
 use wcol_exec::program::result_columns::Print;
 
@@ -87,7 +88,7 @@ impl Columns<'_, '_> {
                 Ok(())
             }
             _ => {
-                let id = self.resolve(expr)?;
+                let id = self.resolve_as(expr, ColumnKind::Text)?;
                 self.part(id, parts)
             }
         }

@@ -27,10 +27,7 @@ pub(crate) fn check_read(columns: &[u32], files: &TableFiles<'_>) -> WcolResult<
         let Some(leaf) = leaves.get(column as usize) else {
             continue;
         };
-        let why = files
-            .unread(column)
-            .or_else(|| unread(leaf, || below_sign_bit(files.objects(), column)));
-        if let Some(why) = why {
+        if let Some(why) = unread_of(files, column, leaf) {
             let name = leaf.name.clone();
             return Err(Refusal::Column { name, why }.into());
         }
@@ -38,22 +35,32 @@ pub(crate) fn check_read(columns: &[u32], files: &TableFiles<'_>) -> WcolResult<
     Ok(())
 }
 
+/// Why WCOL does not read `column` of `files`, one table's, whose leaf is `leaf`, if it does not.
+fn unread_of(files: &TableFiles<'_>, column: u32, leaf: &Leaf) -> Option<Unread> {
+    files
+        .unread(column)
+        .or_else(|| unread(leaf, || below_sign_bit(files.objects(), column)))
+}
+
 /// The column of `files`, one table's, whose chunks take the fewest bytes, of those WCOL reads:
 /// what a scan that only counts rows reads. A scan of a CSV file counts them without a column.
-pub(crate) fn narrowest(files: &TableFiles<'_>) -> Option<u32> {
+pub(crate) fn narrowest(files: &TableFiles<'_>) -> WcolResult<Option<u32>> {
     let objects = files.objects();
-    let leaves = objects.first().map_or(0, |(_, footer)| footer.leaves.len());
-    let mut bytes = vec![0u64; leaves];
+    if objects.is_empty() {
+        return Ok(None);
+    }
+    let leaves = files.leaves()?;
+    let mut bytes = vec![0u64; leaves.len()];
     for chunk in objects.iter().flat_map(|(_, footer)| &footer.chunks) {
         if let Some(bytes) = bytes.get_mut(chunk.leaf as usize) {
             *bytes = bytes.saturating_add(chunk.pages.len);
         }
     }
-    (0u32..)
-        .zip(bytes)
-        .filter(|(column, _)| check_read(&[*column], files).is_ok())
-        .min_by_key(|(_, bytes)| *bytes)
-        .map(|(column, _)| column)
+    let mut columns: Vec<_> = (0u32..).zip(leaves).zip(bytes).collect();
+    columns.sort_by_key(|(_, bytes)| *bytes);
+    let mut columns = columns.into_iter().map(|(column, _)| column);
+    let read = columns.find(|(column, leaf)| unread_of(files, *column, leaf).is_none());
+    Ok(read.map(|(column, _)| column))
 }
 
 /// Whether WCOL reads `leaf`'s type, whatever its values are.

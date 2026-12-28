@@ -241,7 +241,9 @@ pub(super) fn reads_numbers(
     cols: &Columns<'_, '_>,
 ) -> Result<(), PlanError> {
     let read = match func {
-        AggFn::Count | AggFn::Min | AggFn::Max | AggFn::Quantile(_) => return Ok(()),
+        AggFn::Count | AggFn::Min | AggFn::Max | AggFn::Quantile(_) | AggFn::Truths(_) => {
+            return Ok(())
+        }
         AggFn::Spread(spread) if spread.of_pairs() => sides(arg).to_vec(),
         AggFn::Sum | AggFn::Avg | AggFn::ApproxDistinct | AggFn::Spread(_) => vec![arg.clone()],
     };
@@ -310,6 +312,7 @@ fn aggregate_operand(
     if let AggFn::Spread(spread) = func {
         return spread_operand(spread.of, arg, cols, groups);
     }
+    let func = cols.of_numbers(func, arg)?;
     if let Some((column, offset)) = sum_plus(func, arg, cols.table) {
         let [base, times] = sum_and_count(column).map(|a| add_new(&mut groups.agg.aggregates, a));
         let value = GroupValue::AddMultiple(AddMultiple {
@@ -573,6 +576,7 @@ fn agg_kind(func: AggFn) -> Result<AggKind, PlanError> {
         AggFn::ApproxDistinct => AggKind::ApproxDistinct,
         AggFn::Quantile(_) => return Err(PlanError::Unsupported("a quantile as one aggregate")),
         AggFn::Spread(_) => return Err(PlanError::Unsupported("a spread as one aggregate")),
+        AggFn::Truths(truths) => agg_kind(truths.of_numbers())?,
     })
 }
 

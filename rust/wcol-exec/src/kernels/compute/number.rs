@@ -74,13 +74,13 @@ impl<R, W: Clone + Default> Buffers<R, W> {
 enum IntOp {
     Arith(IntArith, u32),
     Compare(CmpOp, u32),
-    /// The day of a time that counts this many a day.
-    Day(i64),
+    /// The day of a time counting so.
+    Day(Ticks),
     Cast(Fit),
     /// A `TRY_CAST`: a value past them is NULL.
     TryCast(Fit),
-    /// A date's or time's field, or its start, of values counting this many a day.
-    Part(DateField, i64),
+    /// A date's or time's field, or its start, of values counting so.
+    Part(DateField, Ticks),
     Trunc(DateField, Ticks),
     /// How many whole fields lie from one date or time to another, of values each counting so.
     Since(DateField, [Ticks; 2], u32),
@@ -191,14 +191,12 @@ impl Number {
                 let kernel = Kernel::Floats(FloatOp::Round(places), Buffers::one(batch_rows));
                 (column, None, kernel)
             }
-            ColumnExpr::Day { column, unit } => {
-                (column, None, part(IntOp::Day(Ticks::Of(unit).per_day())))
-            }
+            ColumnExpr::Day { column, unit } => (column, None, part(IntOp::Day(Ticks::Of(unit)))),
             ColumnExpr::DatePart {
                 column,
                 field,
                 ticks,
-            } => (column, None, part(IntOp::Part(field, ticks.per_day()))),
+            } => (column, None, part(IntOp::Part(field, ticks))),
             ColumnExpr::DateTrunc {
                 column,
                 field,
@@ -314,29 +312,41 @@ impl Number {
                         let second = read_column(batch, second)?;
                         let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
                         let both = (a, a_present, b, b_present);
-                        let failure = checked(both, out, present, kept, |x, y| {
-                            whole_fields(
-                                field,
-                                day_and_time(x, from.per_day()),
-                                day_and_time(y, to.per_day()),
-                            )
-                        });
-                        // From or to an infinite one, NULL.
-                        for (ticks, values) in [(from, a), (to, b)] {
-                            if holds_infinite(ticks, &values[..rows]) {
-                                (present.iter_mut().zip(values))
-                                    .for_each(|(n, &x)| *n &= u8::from(!ticks.is_infinite(x)));
+                        let endless =
+                            holds_infinite(from, &a[..rows]) || holds_infinite(to, &b[..rows]);
+                        let failure = match (field, from, to) {
+                            (DateField::Day, Ticks::Days, Ticks::Days) => {
+                                checked(both, out, present, kept, |x, y| y.checked_sub(x))
                             }
-                        }
+                            // Of an infinite one, NULL, they may be too many.
+                            _ => checked(both, out, present, kept, |x, y| {
+                                if endless && (from.is_infinite(x) || to.is_infinite(y)) {
+                                    return Some(0);
+                                }
+                                whole_fields(
+                                    field,
+                                    day_and_time(x, from.per_day()),
+                                    day_and_time(y, to.per_day()),
+                                )
+                            }),
+                        };
+                        null_infinite(present, a, from);
+                        null_infinite(present, b, to);
                         failure
                     }
-                    IntOp::Day(per_day) => {
-                        checked(one, out, present, kept, |x, _| Some(x.div_euclid(per_day)))
+                    IntOp::Day(ticks) => {
+                        let per_day = ticks.per_day();
+                        finite(one, out, present, kept, [ticks, Ticks::Days], |x| {
+                            Some(x.div_euclid(per_day))
+                        })
                     }
                     IntOp::Cast(fit) => checked(one, out, present, kept, |x, _| fit.keeps(x)),
                     IntOp::TryCast(fit) => tried(a, a_present, out, present, |x| fit.keeps(x)),
-                    IntOp::Part(field, per_day) => {
-                        date_part(one, out, present, kept, field, per_day)
+                    IntOp::Part(field, ticks) => {
+                        let per_day = ticks.per_day();
+                        let failure = date_part(one, out, present, kept, field, per_day);
+                        null_infinite(present, a, ticks);
+                        failure
                     }
                     IntOp::Trunc(field, ticks) => date_trunc(one, out, present, kept, field, ticks),
                     IntOp::Later {
@@ -345,7 +355,7 @@ impl Number {
                         per_day,
                         months,
                         add,
-                    } => finite(one, out, present, kept, from, |x| {
+                    } => finite(one, out, present, kept, [from, MICROS], |x| {
                         shift(x.checked_mul(scale)?, per_day, months, add)
                     }),
                 }
@@ -630,7 +640,7 @@ fn date_trunc(
         // Coarser ticks have none within one.
         DateField::Millisecond => (per_second / 1000).max(1),
         _ => {
-            return finite(one, out, present, kept, ticks, |x| {
+            return finite(one, out, present, kept, [ticks, MICROS], |x| {
                 first_day(field, x.div_euclid(per_day))
                     .checked_mul(per_day)?
                     .checked_mul(scale)
@@ -640,36 +650,47 @@ fn date_trunc(
     let start = |x: i64| x.div_euclid(step).checked_mul(step);
     match ticks {
         // A date's time fields leave the date as it is.
-        Ticks::Days => finite(one, out, present, kept, ticks, |x| x.checked_mul(scale)),
-        // An integer may be seconds, and is then no TIMESTAMP that could be infinite.
-        Ticks::Of(TimeUnit::Seconds) => checked(one, out, present, kept, |x, _| start(x)),
-        Ticks::Of(_) => finite(one, out, present, kept, ticks, start),
+        Ticks::Days => finite(one, out, present, kept, [ticks, MICROS], |x| {
+            x.checked_mul(scale)
+        }),
+        Ticks::Of(_) => finite(one, out, present, kept, [ticks, MICROS], start),
     }
 }
 
-/// [`checked`] of `f` of each finite date or time, counting `ticks`; an infinite one is that
-/// TIMESTAMP. Which rows are infinite is tested only in a batch that holds one.
+/// A TIMESTAMP's ticks, of which any but seconds has the same infinities.
+const MICROS: Ticks = Ticks::Of(TimeUnit::Micros);
+
+/// [`checked`] of `f` of each finite date or time, counting `from`; an infinite one is that of
+/// `to`. Which rows are infinite is tested only in a batch that holds one.
 fn finite(
     one: Both<'_, i64>,
     out: &mut [i64],
     present: &mut [u8],
     kept: impl Fn(usize) -> bool,
-    ticks: Ticks,
+    [from, to]: [Ticks; 2],
     f: impl Fn(i64) -> Option<i64>,
 ) -> Option<usize> {
-    match holds_infinite(ticks, &one.0[..out.len()]) {
+    match holds_infinite(from, &one.0[..out.len()]) {
         false => checked(one, out, present, kept, |x, _| f(x)),
-        true => checked(one, out, present, kept, |x, _| match ticks.is_infinite(x) {
-            true => Some(x.signum() * i64::MAX),
+        true => checked(one, out, present, kept, |x, _| match from.is_infinite(x) {
+            true => Some(x.signum() * to.infinity()),
             false => f(x),
         }),
     }
 }
 
+/// The rows of an infinite one of `values`, counting `ticks`, made NULL.
+fn null_infinite(present: &mut [u8], values: &[i64], ticks: Ticks) {
+    if holds_infinite(ticks, &values[..present.len()]) {
+        (present.iter_mut().zip(values)).for_each(|(n, &x)| *n &= u8::from(!ticks.is_infinite(x)));
+    }
+}
+
 /// Whether one of `values`, counting `ticks`, is infinite: every one is tested, which a loop does
-/// several at a time.
+/// several at a time. But for seconds: integers are read as those, and no TIMESTAMP column is.
 fn holds_infinite(ticks: Ticks, values: &[i64]) -> bool {
-    (values.iter()).fold(false, |any, &value| any | ticks.is_infinite(value))
+    ticks != Ticks::Of(TimeUnit::Seconds)
+        && (values.iter()).fold(false, |any, &value| any | ticks.is_infinite(value))
 }
 
 const NANOS_A_DAY: i64 = 86_400_000_000_000;

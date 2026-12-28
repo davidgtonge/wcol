@@ -540,7 +540,7 @@ fn a_constant_an_interval_moves_compares_as_its_time() {
         ),
         (
             "ts > TIMESTAMPTZ '1970-01-02' - INTERVAL 1 DAY",
-            (TS, Gt, int(0)),
+            (TS, CmpOp::Gt, int(0)),
         ),
     ] {
         assert_eq!(compare(filter), Ok(expected), "{filter}");

@@ -592,7 +592,7 @@ mod tests {
             };
             let names = Names::default();
             parse_arranged(sql, &[], &names)
-                .map(|query| query.select[0].name().map(|name| name.0.to_owned()))
+                .map(|query| query.select[0].alias.map(|name| name.0.to_owned()))
         };
         assert_eq!(
             parsed("SELECT CURRENT_DATE").unwrap().as_deref(),

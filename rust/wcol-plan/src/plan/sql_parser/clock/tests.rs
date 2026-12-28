@@ -11,6 +11,7 @@ fn table() -> TableShape<'static> {
         #[cfg(feature = "trino")]
         alike: Vec::new(),
         joins_on: vec![false; 3],
+        is_bytes: vec![false; 3],
         rows: 0,
         values: Box::new(|_| None),
     }

@@ -131,6 +131,62 @@ fn a_set_too_large_to_list_is_joined() {
     }
 }
 
+/// A query of a JOIN tests a set in a query of the side it tests, with that side's other conjuncts,
+/// so that the set meets that table's rows before the JOIN does. A conjunct that asks a set numbered
+/// later stays: its answer comes after the side is read.
+#[test]
+fn a_set_too_large_to_list_is_joined_to_the_side_of_a_join_it_tests() {
+    let set = "SELECT u FROM t GROUP BY u";
+    let on = "JOIN t p ON o.k = p.k";
+    for (listed, side, rest) in [
+        (
+            format!("SELECT p.a FROM t o {on} WHERE o.a = 1 AND p.b = 2 AND o.u IN ({set})"),
+            format!(
+                "SELECT o.k AS k, o.u AS u, o.a AS a FROM t o WHERE o.a = 1 AND o.u IN ({set})"
+            ),
+            "p.b = 2",
+        ),
+        (
+            format!("SELECT p.a FROM t o {on} WHERE o.u IN ({set}) AND o.a IN (SELECT k FROM t)"),
+            format!("SELECT o.k AS k, o.u AS u, o.a AS a FROM t o WHERE o.u IN ({set})"),
+            "o.a IN (SELECT k FROM t)",
+        ),
+    ] {
+        let read = unnested(&listed).expect("parses");
+        let joined = set_joined(&read, 0).expect(&listed);
+        let super::Source::Join(join) = &joined.from.source else {
+            panic!("{joined:?}");
+        };
+        let super::Source::Nested { id: 1, query, .. } = &join.left.source else {
+            panic!("{join:?}");
+        };
+        let mut query = (**query).clone();
+        query
+            .select
+            .sort_by_key(|item| item.alias.map(|name| name.0));
+        let mut alone = unnested(&side).expect("parses");
+        alone
+            .select
+            .sort_by_key(|item| item.alias.map(|name| name.0));
+        assert_eq!(Some(query), set_joined(&alone, 0), "{listed}");
+        let rest = format!("SELECT p.a FROM t o {on} WHERE {rest}");
+        let mut rest = unnested(&rest).unwrap();
+        for (id, _) in super::nested_mut(&mut rest) {
+            id.into_iter().for_each(|id| *id = 2);
+        }
+        assert_eq!(joined.where_, rest.where_, "{listed}");
+    }
+    for refused in [
+        // The JOIN gives rows with `o`'s columns NULL, which the test must see.
+        "SELECT p.a FROM t p LEFT JOIN t o ON o.k = p.k WHERE o.u IN (SELECT u FROM t)",
+        // Both sides are tested.
+        "SELECT p.a FROM t o JOIN t p ON o.k = p.k WHERE o.u + p.u IN (SELECT u FROM t)",
+    ] {
+        let read = unnested(refused).expect("parses");
+        assert_eq!(set_joined(&read, 0), None, "{refused}");
+    }
+}
+
 /// A test in a condition that is no conjunct asks whether a LEFT JOIN found the value, once.
 #[test]
 fn a_set_tested_within_a_condition_is_left_joined() {

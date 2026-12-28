@@ -74,7 +74,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     ("a constant without FROM", &["S19"]),
     ("a text cast to a BOOLEAN", &["DW130"]),
-    ("DISTINCT ON", &["G26"]),
     (
         "a FULL JOIN's USING column named alone, or in a *",
         &["MT77", "MT130"],

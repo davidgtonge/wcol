@@ -100,6 +100,7 @@ Runs:
 - `ORDER BY ALL`: every `SELECT` item in turn, all in the one direction written after it, as `ORDER BY ALL DESC NULLS FIRST`. A column named `all` is written `"all"`, here and everywhere else.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
 - `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
+- `SELECT DISTINCT ON (g) …`: of the rows alike in `g`, the first in the query's `ORDER BY`. Without one, it is any of them. In a `UNION` it goes in brackets.
 
 NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
 
@@ -112,7 +113,7 @@ Refused:
 - `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
 - A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.
 - A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT`.
-- `DISTINCT ON`.
+- `DISTINCT ON` of a subquery, beside `QUALIFY`, of a place after a `*`, or of an expression that reads a `SELECT` item by its name.
 - `GROUP BY ALL` of a `*`; of a `SELECT` item with both an aggregate and a column outside one, such as `a + COUNT(*)`; of a window over columns without an aggregate, such as `RANK() OVER (ORDER BY g)`; and of subqueries and constants alone.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` by a column that `SELECT` writes in another case.
 - `ORDER BY ALL` of a `*`.

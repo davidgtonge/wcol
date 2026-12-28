@@ -14,6 +14,7 @@ impl<'a> Parser<'a> {
             query = self.set_operation(op, query, right)?;
         }
         query.from.with = with;
+        let keys = std::mem::take(&mut self.first_of);
         if self.cur.kind == TokKind::KwOrder {
             self.bump()?;
             self.expect(TokKind::KwBy)?;
@@ -27,6 +28,7 @@ impl<'a> Parser<'a> {
                 false => self.parse_order_list()?,
             };
         }
+        self.first_of(&mut query, keys)?;
         // `LIMIT n OFFSET m` or `OFFSET m LIMIT n`, each at most once, or in the standard's words
         // `OFFSET m ROWS FETCH FIRST n ROWS ONLY`.
         loop {
@@ -102,6 +104,9 @@ impl<'a> Parser<'a> {
         let Some(&op) = ops.iter().find(|op| self.cur_is(word(op))) else {
             return Ok(None);
         };
+        if !self.first_of.is_empty() {
+            return Err(self.first_of_operand());
+        }
         self.bump()?;
         let at = self.cur.start;
         if !self.eat_ident_word("all")? {
@@ -141,7 +146,12 @@ impl<'a> Parser<'a> {
     /// source a name, a nested query or a join of them; one row without FROM.
     fn parse_select_core(&mut self) -> PResult<Written<'a>> {
         self.expect(TokKind::KwSelect)?;
-        let distinct = self.eat_distinct()?;
+        let mut distinct = self.eat_distinct()?;
+        let first_of = match distinct {
+            true => self.parse_distinct_on()?,
+            false => Vec::new(),
+        };
+        distinct &= first_of.is_empty();
         let select = self.parse_select_list()?;
         let (source, alias) = match self.eat(TokKind::KwFrom)? {
             true => self.parse_from()?,
@@ -175,13 +185,13 @@ impl<'a> Parser<'a> {
             true => Some(self.parse_value()?),
             false => None,
         };
-        let mut distinct = distinct;
         if let Some(at) = grouped_all {
             let all = by_all::keys(&select).map_err(|msg| ParseError::unsupported(msg, at))?;
             // Groups are distinct rows already, and so is an aggregate's one.
             distinct &= !all.grouped;
             group_by = all.keys;
         }
+        self.first_of = first_of;
         Ok(Query {
             distinct,
             select,

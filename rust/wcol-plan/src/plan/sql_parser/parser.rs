@@ -1,6 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
 mod by_all;
+mod distinct_on;
 mod expr;
 mod predicate;
 mod query;
@@ -36,6 +37,8 @@ pub(super) struct Parser<'a> {
     pub(super) within: Vec<Within<'a>>,
     /// The names of all WITH queries.
     pub(super) with: Vec<Ident<'a>>,
+    /// The keys of a DISTINCT ON just read, whose query's ORDER BY says which rows are first.
+    first_of: Vec<Expr<'a>>,
 }
 
 /// `"sales"."orders"`: a table by its database, or by its catalog and database.
@@ -71,6 +74,7 @@ impl<'a> Parser<'a> {
             set_operations: 0,
             within: Vec::new(),
             with: Vec::new(),
+            first_of: Vec::new(),
         })
     }
 

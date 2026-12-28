@@ -12,7 +12,6 @@ use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_parquet::footer_plan::{Leaf, Plan};
 
-use crate::plan::physical_plan::int_range;
 use crate::plan::refusal::{Refusal, Unread};
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::Alike;
@@ -120,7 +119,7 @@ fn unread(leaf: &Leaf, fits: impl FnOnce() -> bool) -> Option<Unread> {
 /// Whether every value of `column` lies below its physical type's sign bit, by its chunks'
 /// statistics: each chunk holds no value, or its least is not negative. Sound in either order a
 /// writer keeps them: ordered unsigned, a chunk reaching the sign bit has a greatest value that
-/// reads negative, so below its least, and [`int_range`] drops the pair; ordered signed, its
+/// reads negative, so below its least, and [`Chunk::int_range`] drops the pair; ordered signed, its
 /// least reads negative.
 fn below_sign_bit(objects: &[(&str, &Plan)], column: u32) -> bool {
     objects.iter().all(|(_, footer)| {
@@ -129,8 +128,7 @@ fn below_sign_bit(objects: &[(&str, &Plan)], column: u32) -> bool {
             .iter()
             .filter(|chunk| chunk.leaf == column)
             .all(|chunk| {
-                footer.holds_no_value(chunk)
-                    || int_range(chunk.min_i64, chunk.max_i64).is_some_and(|(min, _)| min >= 0)
+                footer.holds_no_value(chunk) || chunk.int_range.is_some_and(|(min, _)| min >= 0)
             })
     })
 }

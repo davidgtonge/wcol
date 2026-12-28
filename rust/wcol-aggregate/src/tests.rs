@@ -5,7 +5,7 @@ use super::*;
 use crate::agg::Agg;
 use crate::budget::held;
 use crate::grow::{give_back, most, next_size, old_buffer, refused};
-use crate::schema::AggKind;
+use crate::schema::{AggKind, KeyKind};
 use crate::state::{Grown, Source};
 use crate::stream::MAX_FRAME;
 use crate::table::TableSize;
@@ -15,9 +15,13 @@ use crate::testutil::spec;
 /// buffer, beside the table at full size, fits in `bytes_for`.
 #[test]
 fn every_growth_fits_in_bytes_for_beside_the_full_table() {
-    let sketched = Schema::new(1, 0, 1, vec![spec(AggKind::ApproxDistinct, Agg::Sketch)]).unwrap();
+    let sketched = Schema::new(
+        &[KeyKind::String],
+        vec![spec(AggKind::ApproxDistinct, Agg::Sketch)],
+    )
+    .unwrap();
     // Keys alone: no row words, so a group's largest buffer is its hash.
-    let keys_only = Schema::new(1, 0, 1, Vec::new()).unwrap();
+    let keys_only = Schema::new(&[KeyKind::String], Vec::new()).unwrap();
     let mut walked = 0;
     for schema in [sketched, keys_only] {
         let (key, sketch) = (schema.max_key_bytes(), schema.max_sketch_bytes());
@@ -111,7 +115,7 @@ fn groups_grow_through_sizes_that_fill_their_index() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
-    let schema = Schema::new(1, 0, 1, Vec::new()).unwrap();
+    let schema = Schema::new(&[KeyKind::String], Vec::new()).unwrap();
     let key_bytes = (u32::MAX as usize).div_ceil(2) + 1;
     let config = Config {
         schema: schema.clone(),
@@ -143,8 +147,12 @@ fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
 #[test]
 fn a_table_of_pairs_holds_no_more_than_their_fold_numbers() {
     let pairs = vec![spec(AggKind::CountDistinct, Agg::Count)];
-    let pairs = Schema::new(2, 0, 0, pairs).unwrap();
-    let groups = Schema::new(2, 0, 0, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
+    let pairs = Schema::new(&[KeyKind::Int; 2], pairs).unwrap();
+    let groups = Schema::new(
+        &[KeyKind::Int; 2],
+        vec![spec(AggKind::CountStar, Agg::Count)],
+    )
+    .unwrap();
     for (schema, most) in [(pairs, (1 << 31) - 1), (groups, u32::MAX as usize - 1)] {
         let mut config = Config {
             inputs: 1,
@@ -176,7 +184,7 @@ fn a_table_of_pairs_holds_no_more_than_their_fold_numbers() {
 /// a cut worked out from it would drop groups past an OFFSET of 2^32.
 #[test]
 fn a_cut_past_an_offset_the_label_cannot_say_keeps_every_group_it_must() {
-    let schema = Schema::new(1, 0, 0, vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
+    let schema = Schema::new(&[KeyKind::Int], vec![spec(AggKind::CountStar, Agg::Count)]).unwrap();
     let dims = |skip, fetch, cut| {
         dims(&Config {
             schema: schema.clone(),
@@ -219,7 +227,7 @@ fn a_cut_past_an_offset_the_label_cannot_say_keeps_every_group_it_must() {
 /// its columns are narrow, grows no further: the size it would step to is below its own.
 #[test]
 fn a_table_past_its_planned_groups_grows_no_further() {
-    let schema = Schema::new(1, 0, 0, vec![spec(AggKind::Sum, Agg::SumInt)]).unwrap();
+    let schema = Schema::new(&[KeyKind::Int], vec![spec(AggKind::Sum, Agg::SumInt)]).unwrap();
     let config = Config {
         schema: schema.clone(),
         inputs: 1,
@@ -245,7 +253,7 @@ fn a_table_past_its_planned_groups_grows_no_further() {
 /// What it held past the config's size goes to the blocks either way.
 #[test]
 fn a_first_spill_at_the_widest_widths_reopens_the_table_at_its_opening_size() {
-    let schema = Schema::new(1, 0, 1, vec![spec(AggKind::Sum, Agg::SumInt); 4]).unwrap();
+    let schema = Schema::new(&[KeyKind::String], vec![spec(AggKind::Sum, Agg::SumInt); 4]).unwrap();
     let config = Config {
         schema: schema.clone(),
         inputs: 1,

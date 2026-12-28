@@ -10,7 +10,7 @@ use crate::inputs::{grouped_schema, input, int_stat, Keys, Rng};
 use crate::partials::{frames_of, PartialAggSpec, PartialGroup, PartialSnapshot, PartialStat};
 use wcol_aggregate::agg::{Agg, AggError};
 use wcol_aggregate::frame::DecodeError;
-use wcol_aggregate::schema::{AggKind, AggSpec, Schema};
+use wcol_aggregate::schema::{AggKind, AggSpec, KeyKind, Schema};
 use wcol_aggregate::stream::{FrameKind, StreamError, HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::table::Batch;
 use wcol_aggregate::{
@@ -217,7 +217,7 @@ fn a_key_longer_than_any_group_fails_the_reducer() {
         column: 1,
         agg: Agg::Sketch,
     }];
-    let schema = Schema::new(1, 0, 1, specs).unwrap();
+    let schema = Schema::new(&[KeyKind::String], specs).unwrap();
     let longest = schema.max_key_bytes() - schema.key_fixed();
     let mut key = vec![0; schema.max_key_bytes()];
     let value = vec![b'k'; longest];
@@ -307,7 +307,7 @@ fn an_overflowing_sum_fails_the_reducer() {
         column: 1,
         agg: Agg::SumInt,
     }];
-    let schema = Schema::new(0, 0, 0, specs).unwrap();
+    let schema = Schema::new(&[], specs).unwrap();
     let big = PartialStat {
         sum_i: i128::MAX,
         ..int_stat(1, 0)
@@ -326,9 +326,7 @@ fn an_overflowing_sum_fails_the_reducer() {
             key: vec![],
             stats: vec![big],
         }],
-        key_len: 0,
-        key_float_mask: 0,
-        key_string_mask: 0,
+        key_kinds: Vec::new(),
     };
     let payload = &frames_of(&schema, &snap).unwrap()[0];
     let mut frame = vec![0; MAX_FRAME];

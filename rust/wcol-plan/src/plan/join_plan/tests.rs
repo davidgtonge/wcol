@@ -155,7 +155,8 @@ fn large() -> Plan {
             .chunks
             .extend(chunks.iter().cloned().map(|mut chunk| {
                 chunk.row_group = row_group;
-                chunk.max_i64 = chunk.min_i64.map(|min| min + footer.rows as i64);
+                let range = chunk.int_range;
+                chunk.int_range = range.map(|(min, _)| (min, min + footer.rows as i64));
                 (chunk.distinct_count, chunk.pages.dictionary) = (None, None);
                 chunk
             }));

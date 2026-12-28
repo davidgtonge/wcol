@@ -210,7 +210,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
 
 /// Each aggregate's value, when the footer answers an ungrouped, unfiltered aggregate alone:
 /// `COUNT(*)` from row counts, `MIN`/`MAX` of an integer column from every chunk's statistics.
-/// A column with any chunk lacking trustworthy bounds (see [`int_range`]) is read instead. Its
+/// A column with any chunk lacking trustworthy bounds ([`ChunkMeta::int_range`]) is read instead. Its
 /// one row needs no sort, and a limit keeps it or not ([`WcolPhysicalPlan::Footer`]).
 pub(super) fn metadata_answer(
     plan: &WcolLogicalPlan,

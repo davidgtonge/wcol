@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use wcol_data::error::ErrorClass;
 use wcol_data::float_key::float_key;
+use wcol_data::utf8_span;
 use wcol_data::OwnedColumn;
-use wcol_data::{utf8_span, SelectionMask};
 
 fn i64_batch(ids: &[i64], keys: &[Option<i64>]) -> OwnedWcolBatch {
     let mut columns = vec![OwnedColumn::i64(0, ids.to_vec(), vec![1; ids.len()])];
@@ -331,15 +331,15 @@ fn rows_by_id(batches: &[OwnedWcolBatch], ids: &[i64]) -> WcolResult<OwnedWcolBa
 #[test]
 fn rows_by_id_joins_column_groups_in_the_given_order() {
     // Group (id, 1) over two batches, its text plain; group (id, 2) in one, its text a
-    // dictionary's, and its last row, a repeat of id 1, not selected.
+    // dictionary's.
     let first = utf8_batch(&[2, 1], &[Some(b"two"), Some(b"one")]);
     let second = utf8_batch(&[3], &[None]);
-    let mut other = OwnedWcolBatch::of_columns(vec![
-        OwnedColumn::i64(0, vec![3, 1, 2, 1], vec![1; 4]),
+    let other = OwnedWcolBatch::of_columns(vec![
+        OwnedColumn::i64(0, vec![3, 1, 2], vec![1; 3]),
         OwnedColumn::dict_id(
             2,
-            vec![0, 1, 0, 1],
-            vec![1; 4],
+            vec![0, 1, 0],
+            vec![1; 3],
             wcol_data::DictEntries::Bytes {
                 ends: Arc::from(vec![1, 2]),
                 bytes: Arc::from(b"xy".to_vec()),
@@ -347,9 +347,6 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
         ),
     ])
     .unwrap();
-    let mut mask = SelectionMask::with_rows(4);
-    (0..3).for_each(|row| mask.set_selected(row, true));
-    other.set_selection_mask(mask);
     let joined = rows_by_id(&[first.clone(), other, second], &[3, 1, 2]).unwrap();
     assert_eq!(ids_of(&joined), vec![3, 1, 2]);
     let text = |value: &[u8]| Some(value.to_vec());

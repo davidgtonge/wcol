@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use compact_parquet_thrift::parquet::scan_footer;
 use wcol_parquet::footer::{self, PageRanges};
-use wcol_parquet::footer_plan::{self, leaf_byte_bounds, plan_footer, LeafByteBounds};
+use wcol_parquet::footer_plan::{self, leaf_split_hints, plan_footer, Bounds, SplitHint};
 use wcol_parquet::internals::page;
 use wcol_parquet::internals::page::Kind;
 use wcol_parquet::Encoding;
@@ -92,10 +92,10 @@ fn survives(metadata: &[u8], data_end: u64) -> bool {
 }
 
 /// A footer plan's chunks are in row group and then leaf order, which the planner searches by,
-/// and each leaf's byte bounds are the least and greatest raw statistic of its chunks. A table's
-/// bounds over several footers are the extremes of theirs.
+/// and each byte array's split hint is the least and greatest raw statistic of its chunks. A table's
+/// over several footers spans theirs.
 #[test]
-fn footer_plans_keep_chunk_order_and_leaf_byte_bounds() {
+fn footer_plans_keep_chunk_order_and_leaf_split_hints() {
     let mut bounded = 0;
     for path in files() {
         let bytes = std::fs::read(&path).unwrap();
@@ -124,24 +124,37 @@ fn footer_plans_keep_chunk_order_and_leaf_byte_bounds() {
             Ok(())
         })
         .unwrap();
-        let owned = |bounds: Vec<Option<&[u8]>>| -> LeafByteBounds {
-            bounds
-                .into_iter()
-                .map(|bound| bound.map(<[u8]>::to_vec))
-                .collect()
-        };
-        assert_eq!(plan.min_bytes, owned(min), "{}", path.display());
-        assert_eq!(plan.max_bytes, owned(max), "{}", path.display());
-        bounded += plan.min_bytes.iter().flatten().count();
+        for (leaf, hint) in plan.split_hints.iter().enumerate() {
+            let what = format!("{} {}", path.display(), plan.leaves[leaf].name);
+            if plan.leaves[leaf].physical.is_bytes() {
+                let expected = match (min[leaf], max[leaf]) {
+                    (None, None) => SplitHint::Unknown,
+                    (min, max) => SplitHint::Bytes(Bounds {
+                        min: min.map(<[u8]>::to_vec),
+                        max: max.map(<[u8]>::to_vec),
+                    }),
+                };
+                assert_eq!(*hint, expected, "{what}");
+            }
+            bounded += usize::from(*hint != SplitHint::Unknown);
+        }
 
         let mut wider = plan.clone();
-        wider.min_bytes = vec![Some(Vec::new()); leaves];
-        wider.max_bytes = vec![None; leaves];
-        let bounds = leaf_byte_bounds(leaves, &[&plan, &wider]);
-        assert!(bounds.iter().map(|b| &b.min).eq(&wider.min_bytes));
-        assert!(bounds.iter().map(|b| &b.max).eq(&plan.max_bytes));
+        wider.split_hints = vec![
+            SplitHint::Bytes(Bounds {
+                min: Some(Vec::new()),
+                max: None,
+            });
+            leaves
+        ];
+        let both = leaf_split_hints(leaves, &[&plan, &wider]);
+        for (own, both) in plan.split_hints.iter().zip(&both) {
+            if let (SplitHint::Bytes(own), SplitHint::Bytes(both)) = (own, both) {
+                assert_eq!((&both.min, &both.max), (&Some(Vec::new()), &own.max));
+            }
+        }
     }
-    assert!(bounded > 50, "{bounded} leaves with byte bounds");
+    assert!(bounded > 40, "{bounded} leaves with split hints");
 }
 
 #[test]
@@ -200,13 +213,9 @@ fn a_footer_by_parquet_net_gives_no_timestamp_ranges() {
         let plan = plan_footer(&metadata, bytes.len() as u64).unwrap();
         assert_eq!(plan.chunks.len(), 2);
         for chunk in &plan.chunks {
-            let ranges = [chunk.min_i64, chunk.max_i64].map(|value| value.is_some());
-            assert_eq!(ranges, [believed; 2]);
+            assert_eq!(chunk.int_range.is_some(), believed);
             assert_eq!(chunk.pages.page_ranges == PageRanges::Believed, believed);
             assert!(chunk.null_count.is_some());
-        }
-        for bound in plan.min_bytes.iter().chain(&plan.max_bytes) {
-            assert_eq!(bound.is_some(), believed);
         }
         let (.., chunks) = footer::read(&metadata, data_end).unwrap().into_parts();
         assert!(plan.chunks.iter().map(|chunk| chunk.pages).eq(chunks));

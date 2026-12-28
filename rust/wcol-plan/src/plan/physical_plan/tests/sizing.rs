@@ -254,12 +254,6 @@ fn row_groups_whose_bounds_exclude_the_filter_are_not_read() {
     );
 }
 
-#[test]
-fn bounds_across_the_sign_bit_are_not_trusted() {
-    assert_eq!(int_range(Some(5), Some(-1)), None);
-    assert_eq!(int_range(Some(-3), Some(7)), Some((-3, 7)));
-}
-
 /// The plans that write one table in turn write no more files than a JOIN's graph that reads two
 /// such tables scans.
 #[test]

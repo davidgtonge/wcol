@@ -151,9 +151,9 @@ fn parquet_encode_writes_an_empty_file_when_no_rows_match() {
         },
     )
     .unwrap();
-    let mut batch = batch_i64(&[1, 2, 3]);
-    batch.set_selection_mask(SelectionMask::with_rows(3));
-    let file = encode_file(&mut enc, vec![batch]).unwrap();
+    enc.push_selected(&batch_i64(&[1, 2, 3]), &SelectionMask::with_rows(3))
+        .unwrap();
+    let file = encode_file(&mut enc, vec![]).unwrap();
     assert!(file.starts_with(b"PAR1"));
     assert!(file.ends_with(b"PAR1"));
     assert!(footer_row_groups(&file).is_empty());
@@ -170,13 +170,11 @@ fn parquet_encode_honours_selection_mask() {
         },
     )
     .unwrap();
-    let mut masked = batch_i64(&[1, 2, 3, 4]);
     let mut mask = SelectionMask::with_rows(4);
     mask.set_selected(0, true);
     mask.set_selected(2, true);
-    masked.set_selection_mask(mask);
-
-    let file = encode_file(&mut enc, vec![masked]).unwrap();
+    enc.push_selected(&batch_i64(&[1, 2, 3, 4]), &mask).unwrap();
+    let file = encode_file(&mut enc, vec![]).unwrap();
     assert_eq!(sum_i64_values(&file), 1 + 3);
     assert_eq!(footer_row_groups(&file), vec![2]);
 }
@@ -242,12 +240,8 @@ fn parquet_encode_writes_chunk_min_max() {
         file.len() as u64,
     )
     .unwrap();
-    let got: Vec<(Option<i64>, Option<i64>)> = plan
-        .chunks
-        .iter()
-        .map(|chunk| (chunk.min_i64, chunk.max_i64))
-        .collect();
-    let expect: Vec<(Option<i64>, Option<i64>)> = values
+    let got: Vec<Option<(i64, i64)>> = plan.chunks.iter().map(|chunk| chunk.int_range).collect();
+    let expect: Vec<Option<(i64, i64)>> = values
         .chunks(10)
         .zip(present.chunks(10))
         .map(|(group, present)| {
@@ -258,16 +252,12 @@ fn parquet_encode_writes_chunk_min_max() {
                     .filter(|(_, p)| **p != 0)
                     .map(|(v, _)| *v)
             };
-            (kept().min(), kept().max())
+            kept().min().zip(kept().max())
         })
         .collect();
     assert_eq!(
         expect,
-        vec![
-            (Some(13), Some(37)),
-            (Some(-17), Some(10)),
-            (Some(-29), Some(-23))
-        ]
+        vec![Some((13, 37)), Some((-17, 10)), Some((-29, -23))]
     );
     assert_eq!(got, expect);
 }

@@ -222,7 +222,8 @@ fn a_joined_file_keeps_its_parts_statistics() {
     assert_eq!(nulls(&plan), nulls(&before));
     // A scan may take another's row groups, so which rows lie together is not given.
     let ranges: Vec<_> = (chunks_of(&plan, "n").into_iter())
-        .map(|chunk| chunk.min_i64.unwrap()..=chunk.max_i64.unwrap())
+        .map(|chunk| chunk.int_range.unwrap())
+        .map(|(min, max)| min..=max)
         .collect();
     assert!((0..6144).all(|n| ranges.iter().any(|range| range.contains(&n))));
     assert!(ranges.iter().all(|range| *range.end() < 6144));

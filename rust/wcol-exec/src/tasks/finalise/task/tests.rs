@@ -358,7 +358,7 @@ fn a_projection_sort_and_limit_equal_their_golden() {
     }
 }
 
-/// Each selected row of `bytes`, row frames without dictionaries, as its cells: each one's
+/// Each row of `bytes`, row frames without dictionaries, as its cells: each one's
 /// column, type and value or NULL.
 fn cells(bytes: &[u8]) -> Vec<Vec<String>> {
     let mut ingress = RowBatchWcsIngress::new();
@@ -366,10 +366,9 @@ fn cells(bytes: &[u8]) -> Vec<Vec<String>> {
     ingress.finish_feed().unwrap();
     let mut rows = Vec::new();
     for batch in ingress.take_batches() {
-        let mask = batch.effective_selection_mask();
         let mut view = Vec::new();
         let view = batch.view_with(&mut view);
-        for r in (0..view.row_count).filter(|&r| mask.is_selected(r)) {
+        for r in 0..view.row_count {
             rows.push(view.columns.iter().map(|column| cell(column, r)).collect());
         }
     }

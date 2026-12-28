@@ -1,6 +1,6 @@
 //! The selection mask's layout: one bit per row (`1` selected), packed little-endian into `u32`
 //! words, row `i` being bit `i & 31` of word `i >> 5`, and bits past the last row zero. The
-//! layout's primitives work on a caller's words; [`SelectionMask`] owns them for a batch.
+//! layout's primitives work on a caller's words; [`SelectionMask`] owns those of so many rows.
 //! Evaluating predicates into a mask is `wcol_predicate::mask`'s.
 
 /// Words needed for `rows` rows.

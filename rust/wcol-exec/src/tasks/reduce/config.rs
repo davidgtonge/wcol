@@ -7,7 +7,7 @@ use wcol_aggregate::agg::Agg;
 use wcol_aggregate::arena::Kind;
 use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
 use wcol_aggregate::pack::Packing;
-use wcol_aggregate::schema::{AggSpec, Proofs, Schema};
+use wcol_aggregate::schema::{AggSpec, KeyKind, Proofs, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::table::{self, TableSize};
 use wcol_aggregate::{Config, ConfigError, Emit, Limit, Reducer, Widths};
@@ -370,18 +370,14 @@ pub fn schema(
         .chain(&distinct)
         .map(|&id| column(id))
         .collect::<Result<Vec<_>, _>>()?;
-    // Bits past 32 parts are dropped; `Schema::new` rejects that many parts.
-    let mask = |is: &dyn Fn(&CatalogColumn) -> bool| {
-        keys.iter()
-            .enumerate()
-            .filter(|(_, c)| is(c))
-            .fold(0u32, |m, (i, _)| {
-                m | 1u32.checked_shl(i as u32).unwrap_or(0)
-            })
+    let key_kind = |c: &&CatalogColumn| match c.kind() {
+        // A hashed value, the only key part, is an integer, as the scans key it.
+        ColumnKind::Text if hashed => KeyKind::Int,
+        ColumnKind::Text => KeyKind::String,
+        ColumnKind::Number if PhysicalType::is_float(c.physical) => KeyKind::Float,
+        ColumnKind::Number => KeyKind::Int,
     };
-    // A hashed value, the only key part, is an integer, as the scans key it.
-    let string_keys = mask(&|c| c.kind() == ColumnKind::Text && !hashed);
-    let float_keys = mask(&|c| PhysicalType::is_float(c.physical));
+    let key_kinds: Vec<_> = keys.iter().map(key_kind).collect();
     let specs = aggregates
         .iter()
         .map(|agg| {
@@ -404,7 +400,7 @@ pub fn schema(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Schema::new(keys.len(), float_keys, string_keys, specs)
+    Schema::new(&key_kinds, specs)
         .and_then(|schema| schema.with_proofs(proofs(&keys, aggregates, catalog)))
         .map_err(Unsupported::Config)
 }

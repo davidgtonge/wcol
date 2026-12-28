@@ -565,9 +565,7 @@ fn a_gathered_chunks_bounds_cover_all_its_pages() {
     fs::write(&path, encode_file(&mut enc, batches.into()).unwrap()).unwrap();
     let (_, plan) = open_plan(&path).unwrap();
     assert_eq!(plan.row_groups, [9]);
-    let said = |chunk: &wcol_parquet::footer_plan::Chunk| {
-        (chunk.null_count, chunk.min_i64.zip(chunk.max_i64))
-    };
+    let said = |chunk: &wcol_parquet::footer_plan::Chunk| (chunk.null_count, chunk.int_range);
     let said: Vec<_> = plan.chunks.iter().map(said).collect();
     let nulls = Some(4);
     assert_eq!(said[..2], [(nulls, Some((-3, 9))); 2]);

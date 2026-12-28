@@ -28,7 +28,7 @@ mod tests {
     use super::*;
     use crate::agg::{merge_row, Agg};
     use crate::pack::CANONICAL;
-    use crate::schema::AggSpec;
+    use crate::schema::{AggSpec, KeyKind};
 
     /// GROUP BY an int: COUNT(DISTINCT) of an int, COUNT(*) and SUM.
     fn schema() -> Schema {
@@ -38,7 +38,7 @@ mod tests {
             spec(AggKind::CountStar, u32::MAX, Agg::Count),
             spec(AggKind::Sum, 4, Agg::SumInt),
         ];
-        Schema::new(2, 0, 0, specs).unwrap()
+        Schema::new(&[KeyKind::Int; 2], specs).unwrap()
     }
 
     /// The key of the pair (`group`, `value`), with `None` for NULL, as `schema()`'s tables
@@ -110,7 +110,7 @@ mod tests {
             column: 0,
             agg: Agg::Count,
         }];
-        let s = Schema::new(1, 0, 0b1, specs).unwrap();
+        let s = Schema::new(&[KeyKind::String], specs).unwrap();
         let mut key = 0u32.to_be_bytes().to_vec();
         key.extend(2u32.to_be_bytes());
         key.extend(b"ab");

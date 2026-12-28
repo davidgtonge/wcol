@@ -374,9 +374,8 @@ fn read_back_scans(
                 .filter(|chunk| winners.contains(&(source as u16, chunk.row_group)))
                 .cloned()
                 .collect(),
-            // The file's bounds, which hold for any of its row groups; a read-back sorts nothing.
-            min_bytes: footer.min_bytes.clone(),
-            max_bytes: footer.max_bytes.clone(),
+            // A read-back sorts nothing.
+            split_hints: Vec::new(),
         })
         .collect();
     let width = |column: u32| {

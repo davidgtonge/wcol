@@ -562,11 +562,14 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             }
             lowered
         }
-        Expr::NotDistinct { .. }
-        | Expr::Like { .. }
-        | Expr::IsNull { .. }
-        | Expr::Between { .. }
-        | Expr::Call { .. } => of_parts()?,
+        Expr::Distinct {
+            left,
+            right,
+            negated,
+        } => Expr::distinct(operand(lower(left)?), operand(lower(right)?), *negated),
+        Expr::Like { .. } | Expr::IsNull { .. } | Expr::Between { .. } | Expr::Call { .. } => {
+            of_parts()?
+        }
         Expr::In {
             left,
             values,
@@ -618,7 +621,7 @@ pub(super) fn between<'a>(
 }
 
 /// `NOT predicate`, pushed into it as far as SQL's three-valued logic lets it go: a comparison
-/// is its opposite, LIKE, IN and IS NULL are negated, and De Morgan's laws turn AND into OR and
+/// is its opposite, LIKE, IN, IS NULL and IS DISTINCT FROM are negated, and De Morgan's laws turn AND into OR and
 /// back, as they hold for NULL as for TRUE and FALSE. A number is its comparison with 0. Any
 /// other stays `NOT`, for the planner: of a pattern's function, such as `regexp_matches`, it
 /// plans the match negated.
@@ -629,6 +632,15 @@ pub(super) fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
             op: op.negated(),
             left,
             right,
+        },
+        Expr::Distinct {
+            left,
+            right,
+            negated,
+        } => Expr::Distinct {
+            left,
+            right,
+            negated: !negated,
         },
         Expr::Like {
             left,

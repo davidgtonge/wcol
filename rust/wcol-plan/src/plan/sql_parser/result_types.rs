@@ -234,7 +234,7 @@ impl<'a> Scope<'_, 'a> {
             | Expr::Or(..)
             | Expr::Not(_)
             | Expr::IsNull { .. }
-            | Expr::NotDistinct { .. }
+            | Expr::Distinct { .. }
             | Expr::Between { .. }
             | Expr::In { .. }
             | Expr::InQuery { .. }

@@ -48,18 +48,26 @@ impl<'a> Parser<'a> {
                 negated: false,
             });
         }
-        // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | [NOT] BETWEEN | IS [NOT] NULL | <cmp> <expr>
+        // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | [NOT] BETWEEN | IS [NOT] NULL | IS [NOT] TRUE |
+        // IS [NOT] DISTINCT FROM <expr> | <cmp> <expr>
         let left = self.parse_expr_bp(0)?;
 
         if self.eat(TokKind::KwIs)? {
             let negated = self.eat(TokKind::KwNot)?;
-            if negated && self.eat(TokKind::KwDistinct)? {
+            if self.eat(TokKind::KwDistinct)? {
                 self.expect(TokKind::KwFrom)?;
-                let right = self.parse_expr_bp(0)?;
-                return Ok(Expr::NotDistinct {
-                    left: Box::new(left),
-                    right: Box::new(right),
-                });
+                return Ok(Expr::distinct(left, self.parse_expr_bp(0)?, negated));
+            }
+            // As DuckDB, which casts what it tests: a NULL is neither.
+            let truth = match self.cur.kind {
+                TokKind::KwTrue => Some(true),
+                TokKind::KwFalse => Some(false),
+                _ => None,
+            };
+            if let Some(truth) = truth {
+                self.bump()?;
+                let left = Expr::cast(left, "BOOLEAN");
+                return Ok(Expr::distinct(left, Expr::truth(truth), !negated));
             }
             self.expect(TokKind::KwNull)?;
             return Ok(Expr::IsNull {

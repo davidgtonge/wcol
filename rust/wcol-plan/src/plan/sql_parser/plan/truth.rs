@@ -146,6 +146,7 @@ impl Columns<'_, '_> {
 fn holds_condition(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Compare { .. }
+        | Expr::Distinct { .. }
         | Expr::And(..)
         | Expr::Or(..)
         | Expr::Not(_)

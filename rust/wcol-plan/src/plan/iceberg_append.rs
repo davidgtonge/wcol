@@ -219,7 +219,7 @@ fn file_column(plan: &Plan, leaf: u32, column: &Column) -> FileColumn {
                 let (low, high) = range.unwrap_or((least, most));
                 range = Some((low.min(least), high.max(most)));
             }
-            _ => known &= chunk.null_count == Some(plan.row_groups[chunk.row_group as usize]),
+            _ => known &= plan.holds_no_value(chunk),
         }
     }
     use ColumnType as T;

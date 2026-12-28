@@ -49,6 +49,17 @@ pub struct Plan {
     pub max_bytes: LeafByteBounds,
 }
 
+impl Plan {
+    /// Whether `chunk`, one of its own, is known to hold NULLs alone, so that a lack of bounds
+    /// leaves no value out.
+    pub fn holds_no_value(&self, chunk: &Chunk) -> bool {
+        match self.row_groups.get(chunk.row_group as usize) {
+            Some(0) => true,
+            rows => rows.is_some() && rows == chunk.null_count.as_ref(),
+        }
+    }
+}
+
 /// The plan of the metadata of a file of `file_size` bytes, checked as the scanner reads it. The
 /// metadata ends where the file's last 8 bytes, its length and magic, start.
 pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, FooterPlanError> {
@@ -149,19 +160,30 @@ pub struct Bounds<T> {
     pub max: Option<T>,
 }
 
-/// Global integer bounds of each leaf from footer chunk statistics, when present. These take
-/// the chunks borrowed, as a table's span several footers.
-pub fn leaf_int_bounds(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Bounds<i64>> {
-    let mut all = vec![Bounds::default(); leaves.len()];
-    for chunk in chunks {
-        let Some(Bounds { min, max }) = all.get_mut(chunk.leaf as usize) else {
-            continue;
-        };
-        if let Some(value) = chunk.min_i64 {
-            *min = Some(min.map_or(value, |current: i64| current.min(value)));
+/// The least and greatest integer of each of `leaves` leaves over a table's footers, as proof: no
+/// row holds one outside them. So a leaf has both only where the statistics of every chunk do,
+/// but for chunks of NULLs alone, and its greatest is not below its least in any.
+pub fn leaf_int_bounds(leaves: usize, plans: &[&Plan]) -> Vec<Bounds<i64>> {
+    let mut all = vec![Bounds::default(); leaves];
+    let mut covered = vec![true; leaves];
+    for plan in plans {
+        for chunk in &plan.chunks {
+            let leaf = chunk.leaf as usize;
+            let Some(Bounds { min, max }) = all.get_mut(leaf) else {
+                continue;
+            };
+            match (chunk.min_i64, chunk.max_i64) {
+                (Some(least), Some(most)) if least <= most => {
+                    *min = Some(min.map_or(least, |current: i64| current.min(least)));
+                    *max = Some(max.map_or(most, |current: i64| current.max(most)));
+                }
+                _ => covered[leaf] &= plan.holds_no_value(chunk),
+            }
         }
-        if let Some(value) = chunk.max_i64 {
-            *max = Some(max.map_or(value, |current: i64| current.max(value)));
+    }
+    for (bounds, covered) in all.iter_mut().zip(covered) {
+        if !covered {
+            *bounds = Bounds::default();
         }
     }
     all
@@ -382,5 +404,59 @@ mod tests {
                 "Parquet footer: the schema is missing or not one WCOL can read".into()
             )
         );
+    }
+
+    /// A row group of an INT32 leaf: its rows, and its footer's least, greatest and NULLs.
+    type Group = (u64, Option<i64>, Option<i64>, Option<u64>);
+
+    fn int_plan(groups: &[Group]) -> Plan {
+        let chunk = |(row_group, &(_, min_i64, max_i64, null_count))| Chunk {
+            leaf: 0,
+            row_group,
+            pages: footer::Chunk::ABSENT,
+            has_page_index: false,
+            min_i64,
+            max_i64,
+            distinct_count: None,
+            null_count,
+        };
+        Plan {
+            rows: groups.iter().map(|group| group.0).sum(),
+            leaves: vec![Leaf::flat("x", crate::Physical::Int32, true)],
+            field_ids: vec![None],
+            row_groups: groups.iter().map(|group| group.0).collect(),
+            deleted: Vec::new(),
+            chunks: (0..).zip(groups).map(chunk).collect(),
+            min_bytes: vec![None],
+            max_bytes: vec![None],
+        }
+    }
+
+    #[test]
+    fn a_leaf_has_bounds_only_where_they_cover_every_value() {
+        let known = (5, Some(1), Some(5), None);
+        // Beside a row group of known bounds, in its file and in another.
+        let beside = |group: Group| {
+            let of_one = leaf_int_bounds(1, &[&int_plan(&[known, group])]);
+            let files = [int_plan(&[known]), int_plan(&[group])];
+            assert_eq!(leaf_int_bounds(1, &[&files[0], &files[1]]), of_one);
+            (of_one[0].min, of_one[0].max)
+        };
+        let none = (None, None);
+        assert_eq!(beside((3, Some(-2), Some(4), Some(1))), (Some(-2), Some(5)));
+        assert_eq!(
+            beside((3, None, None, Some(3))),
+            (Some(1), Some(5)),
+            "NULLs"
+        );
+        assert_eq!(beside((0, None, None, None)), (Some(1), Some(5)), "no rows");
+        assert_eq!(beside((3, None, None, None)), none, "no statistics");
+        assert_eq!(beside((3, None, None, Some(2))), none, "one value");
+        assert_eq!(beside((3, Some(2), None, Some(0))), none, "no greatest");
+        assert_eq!(beside((3, None, Some(2), Some(0))), none, "no least");
+        assert_eq!(beside((3, Some(4), Some(2), Some(0))), none, "crossed");
+        let nulls = int_plan(&[(3, None, None, Some(3))]);
+        assert_eq!(leaf_int_bounds(1, &[&nulls]), [Bounds::default()]);
+        assert_eq!(leaf_int_bounds(1, &[]), [Bounds::default()]);
     }
 }

@@ -296,3 +296,46 @@ fn a_query_reading_an_unread_column_is_refused_naming_it() {
     // Columns past the leaves are the scan's own: row ids and computed columns.
     assert!(check_read(&[1, 2], &both).is_ok());
 }
+
+/// A footer of `columns`, each a leaf and the bytes of its one chunk.
+fn sized(columns: Vec<(Leaf, u64)>) -> Plan {
+    let mut plan = unsigned(&[(None, None, Some(0))]);
+    let chunk = plan.chunks[0].clone();
+    plan.chunks = (0..)
+        .zip(&columns)
+        .map(|(leaf, (_, len))| Chunk {
+            leaf,
+            pages: footer::Chunk {
+                len: *len,
+                ..chunk.pages
+            },
+            ..chunk.clone()
+        })
+        .collect();
+    plan.leaves = columns.into_iter().map(|(leaf, _)| leaf).collect();
+    plan
+}
+
+#[test]
+fn the_narrowest_column_is_the_first_of_the_fewest_bytes_that_is_read() {
+    let plain = || Leaf::flat("p", Physical::Int64, false);
+    let nested = Leaf {
+        max_rep: 1,
+        ..plain()
+    };
+    let of = |bytes: [u64; 4]| {
+        let leaves = [plain(), nested.clone(), plain(), plain()];
+        sized(leaves.into_iter().zip(bytes).collect())
+    };
+    let (first, second) = (of([9, 1, 5, 5]), of([1, 1, 5, 6]));
+    let narrowest = |objects: Vec<(&'static str, &Plan)>| narrowest(&TableFiles::Parquet(objects));
+    assert_eq!(narrowest(vec![("a", &first)]), Ok(Some(2)));
+    // Of all the files' bytes, not the first's.
+    assert_eq!(narrowest(vec![("a", &second)]), Ok(Some(0)));
+    let three = vec![("a", &second), ("b", &first), ("c", &first)];
+    assert_eq!(narrowest(three), Ok(Some(2)));
+    let unread = sized(vec![(nested, 1)]);
+    assert_eq!(narrowest(vec![("a", &unread)]), Ok(None));
+    let refused = narrowest(vec![("a", &first), ("b", &unread)]).unwrap_err();
+    assert!(refused.as_str().contains("does not match its first"));
+}

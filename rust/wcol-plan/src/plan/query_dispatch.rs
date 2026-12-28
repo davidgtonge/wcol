@@ -207,7 +207,7 @@ pub(crate) fn place_logical_job(
     let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
     let counted = one_group && logical.computed.is_empty() && config.sink.format().is_none();
     if logical.columns.is_empty() && !counted {
-        logical.columns.extend(narrowest(&table.files));
+        logical.columns.extend(narrowest(&table.files)?);
     }
     check_read(&logical.columns, &table.files)?;
     let logical =

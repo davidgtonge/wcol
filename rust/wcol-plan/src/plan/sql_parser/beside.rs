@@ -9,7 +9,7 @@ use super::exists::{correlate, outer_column, Correlated};
 use super::fuse::{conjunction, conjuncts, fuse, Branch, Keep, Nulls};
 use super::inline::grouped;
 use super::lower::same_name;
-use super::nest_join::nest_join;
+use super::nest_join::{nest_join, reads_only};
 use super::scalar::{Lookup, FIRST_GROUPS};
 use super::unnest::{column_of, derived, nests, reads, resolve, source_name, Ctes};
 use super::walk::{children, exprs, nested, nested_mut, visit_all, visit_mut};
@@ -194,10 +194,119 @@ pub(super) fn joins_apart<'a>(query: &mut Written<'a>, names: &'a Names) -> Resu
 /// distinct values instead: for a set too large to list, and so not empty. A conjunct of WHERE is
 /// a SEMI JOIN, or ANTI JOIN; a test elsewhere in a condition, whether a LEFT JOIN found `x`
 /// ([`mark`]). `None` where it is read in no such place. A set that NOT IN tests must turn out to
-/// have no NULL ([`excluded`]), where it would hold of no row.
+/// have no NULL ([`excluded`]), where it would hold of no row. A query that reads a JOIN tests it in
+/// one of the table it tests, nested there ([`nest_tested`]).
 pub fn set_joined<'a>(query: &Written<'a>, id: usize) -> Option<Written<'a>> {
-    let mut query = query.clone();
+    let mut nested = query.clone();
+    make_room(&mut nested, id);
+    let mut query = match nest_tested(&mut nested, id) {
+        Some(()) => nested,
+        None => query.clone(),
+    };
     join_set(&mut query, id).map(|()| query)
+}
+
+/// Numbers each nested query past `id` one more, for another right after it.
+fn make_room(query: &mut Written<'_>, id: usize) {
+    for (own, nested) in nested_mut(query) {
+        if let Some(own) = own.filter(|own| **own > id) {
+            *own += 1;
+        }
+        make_room(nested, id);
+    }
+}
+
+/// `query`, or the query in it that reads a JOIN and in its WHERE tests one side's columns by IN of
+/// nested query `id`, with that side a nested query, numbered next, of its rows that pass: the
+/// columns that are read of it, under their own names, and the WHERE's conjuncts of it alone, but
+/// for one that asks a query numbered later, which would run after its reader.
+/// `None`, the query half rewritten, where there is none, or the JOIN keeps rows with that side's
+/// columns NULL.
+fn nest_tested<'a>(query: &mut Written<'a>, id: usize) -> Option<()> {
+    let all = query.where_.clone().map_or_else(Vec::new, conjuncts);
+    let Some(tested) = all.iter().find_map(|conjunct| tested_by(conjunct, id)) else {
+        let mut nested = nested_mut(query).into_iter();
+        return nested.find_map(|(_, nested)| nest_tested(nested, id));
+    };
+    let Source::Join(join) = &query.from.source else {
+        return None;
+    };
+    let pads = join.kind.pads();
+    let sides = [&join.left, &join.right].into_iter().zip(pads);
+    let (at, name) = sides.enumerate().find_map(|(at, (side, padded))| {
+        let name = side.alias.or(source_name(&side.source))?;
+        (!padded && reads_only(&tested, &[name])).then_some((at, name))
+    })?;
+    let select = columns_read(query, name)?;
+    let later = |expr: &Expr<'a>| match expr {
+        Expr::Subquery(query) | Expr::InQuery { query, .. } | Expr::Exists { query, .. } => {
+            query.id > id
+        }
+        _ => false,
+    };
+    let (own, rest) = all.into_iter().partition(|conjunct| {
+        let tested = tested_by(conjunct, id);
+        reads_only(tested.as_ref().unwrap_or(conjunct), &[name]) && !reads(conjunct, &later)
+    });
+    query.where_ = conjunction(rest);
+    let Source::Join(join) = &mut query.from.source else {
+        return None;
+    };
+    let side = if at == 0 {
+        &mut join.left
+    } else {
+        &mut join.right
+    };
+    let source = std::mem::replace(&mut side.source, Source::OneRow);
+    let mut rows = Written::plain(Vec::new(), source);
+    (rows.select, rows.where_, rows.alias) = (select, conjunction(own), side.alias);
+    side.source = Source::Nested {
+        id: id + 1,
+        query: Box::new(rows),
+        columns: Vec::new(),
+    };
+    side.alias = Some(name);
+    Some(())
+}
+
+/// `conjunct` with what it tests by IN of nested query `id` in place of that test, if it has one.
+fn tested_by<'a>(conjunct: &Expr<'a>, id: usize) -> Option<Expr<'a>> {
+    let mut tested = conjunct.clone();
+    let mut found = false;
+    visit_mut(&mut tested, &mut |expr| {
+        let left = match expr {
+            Expr::InQuery { left, query, .. } if query.id == id => Some((**left).clone()),
+            _ => None,
+        };
+        found |= left.is_some();
+        left.map(|left| *expr = left).is_none()
+    });
+    found.then_some(tested)
+}
+
+/// The columns of the side named `table` that `query`, of a JOIN, reads, as items that give them
+/// their own names: `None` where it reads one named without its table, or a `*`.
+fn columns_read<'a>(query: &Written<'a>, table: Ident<'a>) -> Option<Vec<SelectItem<'a>>> {
+    let aliases: Vec<_> = query.select.iter().filter_map(|item| item.alias).collect();
+    let star = |expr: &Expr<'a>| expr.is_star() || matches!(expr, Expr::StarOf { .. });
+    if query.select.iter().any(|item| star(&item.expr)) {
+        return None;
+    }
+    let mut columns: Vec<SelectItem<'a>> = Vec::new();
+    let mut left = exprs(query);
+    while let Some(expr) = left.pop() {
+        match *expr {
+            Expr::Qualified { table: of, column } if same_name(of, table) => {
+                if !columns.iter().any(|item| item.alias == Some(column)) {
+                    let (expr, alias) = (expr.clone(), Some(column));
+                    columns.push(SelectItem { expr, alias });
+                }
+            }
+            Expr::Ident(name) if !aliases.contains(&name) => return None,
+            _ => left.extend(children(expr)),
+        }
+    }
+    Some(columns)
 }
 
 /// Whether nested query `id` is a set that `query`, or a query in it, tests by NOT IN and reads by

@@ -206,9 +206,9 @@ impl Columns<'_, '_> {
             Some(
                 ByteLength | Concat | ConcatWs | Contains | DateDiff | DateSub | DateTrunc
                 | EndsWith | Extract | Field(_) | Glob | Grouping | High | ILike | Left | Length
-                | LikeEscape | Lower | Ltrim | RegexpFullMatch | RegexpMatches | RegexpReplace
-                | Replace | Right | Rtrim | Sign | SplitPart | StartsWith | Strftime | Strpos
-                | Substring | ToDateTime | Trim | Upper,
+                | LikeEscape | Lower | Ltrim | RegexpExtract | RegexpFullMatch | RegexpMatches
+                | RegexpReplace | Replace | Right | Rtrim | Sign | SplitPart | StartsWith
+                | Strftime | Strpos | Substring | ToDateTime | Trim | Upper,
             ) => Integer,
             Some(DenseRank | Ntile | Rank | RowNumber) => Integer,
             Some(CumeDist | PercentRank) => Double,

@@ -133,8 +133,9 @@ Runs:
 - `SQRT`, `LN`, `LOG10`, `LOG`, `EXP`, `POWER` and `POW` of numbers, in `DOUBLE`. `LOG(x)` is of base 10 and `LOG(b, x)` of base `b`. Outside a function's domain the answer is NaN or an infinity, as DuckDB 2 gives it: `SQRT(-1)` is NaN, `LN(0)` is -infinity. The last digit of `LN`, `LOG10`, `LOG`, `EXP` and `POWER` follows the host's maths library, so in the browser and on Cloudflare it may differ from a native host's.
 - `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers and of text to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers, `DATE` and `TIMESTAMP` to `VARCHAR`; `TRY_CAST` of the same, NULL where `CAST` would fail. A type may have any of DuckDB's names for it, as `FLOAT8` for `DOUBLE`.
 - A text is the number DuckDB reads in it: `' 12 '`, `-1_000.5`, `.5`, `1e3`, and as an integer `0x1F` and `0b11` too, a half rounding away from zero. `CAST` of any other text, `''` among them, fails the query and names the column and the text. It is read only for the rows that need it: those `WHERE` keeps, in a `CASE` those of its branch, and after an `AND` or an `OR` those the terms before it leave open. So `CASE WHEN x <> '' THEN CAST(x AS INTEGER) END` runs. A condition in `WHERE` does not narrow a cast in a join's `ON`, though DuckDB applies some of them first. A `LIMIT` does not narrow them: a text past it that `WHERE` keeps can fail the query. Nor does a `CASE` narrow arithmetic or a number's cast to `INTEGER`: either fails if it overflows on a row of another branch. DuckDB reads three spellings WCOL does not: `'1e5.'`, `'+-5'` and `'nan(1)'`.
-- `LENGTH`, `LOWER`, `UPPER`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `SPLIT_PART`, `CONCAT`, `CONCAT_WS`, `||`. `SPLIT_PART`'s separator and part are written in the query.
+- `LENGTH`, `LOWER`, `UPPER`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `REGEXP_EXTRACT`, `STRPOS`, `SPLIT_PART`, `CONCAT`, `CONCAT_WS`, `||`. `SPLIT_PART`'s separator and part are written in the query.
 - `REGEXP_REPLACE(x, pattern, new, 'g')` replaces every match, and without `g` the first. Its other options are DuckDB's: `i`, `c`, `s`, `l` and the like.
+- `REGEXP_EXTRACT(x, pattern, group, options)` is what a group of the first match holds, by its number, or the whole match without one. It is `''` where nothing matches. A list of names for the groups is not supported.
 - `TRIM`, `LTRIM` and `RTRIM`, of spaces or of the characters named: `TRIM(x, '/.')` or `TRIM(LEADING '/' FROM x)`.
 - `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, `DATE_DIFF` and `DATE_SUB` ([Column types](#column-types)).
 - In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
@@ -148,7 +149,7 @@ Refused:
 - Casts of a float, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast, casts of a text to `BOOLEAN`, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
 - `CASE x WHEN` where `x` holds a subquery.
 - `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
-- `IS DISTINCT FROM`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
+- `IS DISTINCT FROM`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT_ALL` and `HASH`.
 
 ## Column types
 

@@ -112,8 +112,8 @@ async function publishObjects(
     case "parquet": {
       const layout = graph.output?.layout;
       const parts =
-        graph.finalizer.kind === "concat_parquet" && layout === "single_file"
-          ? [await runQueryConcatFinalizer(ctx, job.jobId, attempt, outputs, publication, graph.finalizer.partitionOrder)]
+        graph.joinedShards.length > 0
+          ? [await runQueryConcatFinalizer(ctx, job.jobId, attempt, outputs, publication, graph.joinedShards)]
           : outputs;
       return publishParquet(ctx, job, publication, parts, attempt, layout);
     }

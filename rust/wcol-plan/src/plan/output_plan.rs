@@ -1,4 +1,4 @@
-//! Query output layout and post-graph finalisation (concat, manifest).
+//! Where an export's files go, and how they are laid out.
 
 use wcol_data::error::WcolResult;
 
@@ -12,6 +12,8 @@ pub(crate) const TARGET_ROW_GROUP_ROWS: u32 = 65_536;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputLayout {
+    /// One object: the files of several writers are joined into it
+    /// ([`ExecutionGraph::joined_shards`](crate::plan::execution_graph::ExecutionGraph::joined_shards)).
     SingleFile,
     /// One object per writing task.
     Partitioned,
@@ -44,15 +46,6 @@ impl OutputDestination {
 pub struct OutputPlan {
     pub destination: OutputDestination,
     pub layout: OutputLayout,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OutputFinalizer {
-    None,
-    /// Concatenate committed Parquet shards in this task-id order.
-    ConcatParquet {
-        partition_order: Vec<u32>,
-    },
 }
 
 /// Pick layout when the job body did not specify one.
@@ -89,17 +82,6 @@ pub(crate) fn workers_for_target_file(
 ) -> usize {
     let needed = estimated_bytes.max(1).div_ceil(target_file_bytes.max(1)) as usize;
     needed.clamp(1, max_workers.max(1))
-}
-
-/// Build finaliser for single-file parquet: concat shard tasks in stable task-id order.
-pub(crate) fn concat_finalizer_for_graph_tasks(task_ids: &[u32]) -> OutputFinalizer {
-    if task_ids.is_empty() {
-        OutputFinalizer::None
-    } else {
-        OutputFinalizer::ConcatParquet {
-            partition_order: task_ids.to_vec(),
-        }
-    }
 }
 
 #[cfg(test)]

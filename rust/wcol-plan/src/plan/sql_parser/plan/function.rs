@@ -6,7 +6,7 @@ use super::day::FIELD;
 use super::filter::collect_filters;
 use super::guard::Rows;
 use super::literal::expr_to_literal;
-use super::pattern::{escaped, regex_options};
+use super::pattern::{escaped, regex_options, whole_text};
 use super::{scaled, Columns, PlanError, Print};
 use crate::plan::sql_parser::{BinOp, Expr, Function, Ident};
 use wcol_data::catalog::ColumnKind;
@@ -130,6 +130,15 @@ impl Columns<'_, '_> {
                 RegexpReplace,
                 [text, Expr::Str(pattern), Expr::Str(replacement), Expr::Str(options)],
             ) => self.regexp_replace(text, pattern, replacement, options)?,
+            (RegexpExtract, [text, Expr::Str(pattern)]) => {
+                self.regexp_extract(text, pattern, 0, "")?
+            }
+            (RegexpExtract, [text, Expr::Str(pattern), Expr::Int(group)]) => {
+                self.regexp_extract(text, pattern, *group, "")?
+            }
+            (RegexpExtract, [text, Expr::Str(pattern), Expr::Int(group), Expr::Str(options)]) => {
+                self.regexp_extract(text, pattern, *group, options)?
+            }
             (Lower, [text]) => self.map_text(text, TextMap::Lower)?,
             (Upper, [text]) => self.map_text(text, TextMap::Upper)?,
             (Trim, args) => self.trim(Ends::Both, args)?,
@@ -200,6 +209,42 @@ impl Columns<'_, '_> {
             PlanError::UnsupportedFor(refused, why.to_string().into())
         })?;
         let replacement = replacement.to_string();
+        self.map_text(
+            text,
+            TextMap::RegexpReplace {
+                pattern,
+                replacement,
+                matches,
+            },
+        )
+    }
+
+    /// `REGEXP_EXTRACT(text, pattern, group, options)`: what `group` of the first match holds, 0
+    /// the match, or `''` where nothing matches. So the whole of a text is replaced by it: a text
+    /// without a match is all of the pattern's second branch, which leaves every group out.
+    fn regexp_extract(
+        &mut self,
+        text: &Expr<'_>,
+        pattern: &str,
+        group: i64,
+        options: &str,
+    ) -> Result<ColumnExpr, PlanError> {
+        let group = usize::try_from(group).ok().filter(|&group| group <= 9);
+        let group = group.ok_or(PlanError::Invalid("a REGEXP_EXTRACT group but 0 to 9"))?;
+        let (pattern, flags) = regex_options(pattern, options)?;
+        let pattern = format!("{flags}{pattern}");
+        let run = |pattern: &str, replacement: &str| {
+            Replace::new(pattern, replacement).map_err(|why| {
+                let refused = "a REGEXP_EXTRACT pattern or group the scan cannot run as RE2 does";
+                PlanError::UnsupportedFor(refused, why.to_string().into())
+            })
+        };
+        // First by itself: what is no pattern may be part of one.
+        run(&pattern, &format!(r"\{group}"))?;
+        let (whole, replacement) = whole_text(&pattern, group);
+        let pattern = format!("{whole}|(?s:^.*$)");
+        run(&pattern, &replacement)?;
+        let matches = Matches::First;
         self.map_text(
             text,
             TextMap::RegexpReplace {

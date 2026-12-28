@@ -76,6 +76,58 @@ fn a_key_of_few_values_does_not_join_two_large_tables() {
     }
 }
 
+/// TPC-H's query 9: nation and supplier make the fewest rows of any two, but every row of lineitem
+/// comes next. Its few orders come first instead, and what drops none of its rows last.
+#[test]
+fn the_smallest_join_does_not_come_first_where_it_leads_to_a_large_one() {
+    let names = Names::default();
+    let sql = "SELECT COUNT(*) FROM nation, supplier, lineitem, orders \
+               WHERE nk = sn AND sk = ls AND lo = ok AND od = 5";
+    let (order, on) = sequence(&arranged(sql, &names).from.source);
+    assert_eq!(order, ["lineitem", "orders", "supplier", "nation"]);
+    assert!(on);
+}
+
+/// A query of one row that nothing equates with a table comes last, wherever it is written: before
+/// them, it would be joined to every row of the first.
+#[test]
+fn what_nothing_equates_comes_last() {
+    let one = "(SELECT MAX(od) AS top FROM orders) m";
+    for from in [
+        format!("{one}, lineitem, orders"),
+        format!("lineitem, {one}, orders"),
+        format!("lineitem, orders, {one}"),
+    ] {
+        let names = Names::default();
+        let sql = format!("SELECT COUNT(*) FROM {from} WHERE lo = ok AND ls < m.top");
+        let (order, _) = sequence(&arranged(&sql, &names).from.source);
+        assert_eq!(order, ["lineitem", "orders", "?"], "{from}");
+    }
+}
+
+/// Of orders that make as many rows, the one from the table written first is taken.
+#[test]
+fn a_tie_goes_to_the_table_written_first() {
+    for from in [
+        "nation n1, nation n2, nation n3",
+        "nation n3, nation n1, nation n2",
+    ] {
+        let names = Names::default();
+        let sql = format!(
+            "SELECT COUNT(*) FROM {from} WHERE n1.nk = n2.nk AND n2.nk = n3.nk AND n1.nk = n3.nk"
+        );
+        let source = arranged(&sql, &names).from.source;
+        let written: Vec<_> = from
+            .split(", ")
+            .map(|table| &table["nation ".len()..])
+            .collect();
+        let joined: Vec<_> = (tables_of(&source, None).into_iter())
+            .map(|name| name.0)
+            .collect();
+        assert_eq!(joined, written);
+    }
+}
+
 /// The same tables and predicates, in any order, are as many: no predicate is lost.
 #[test]
 fn every_predicate_is_kept_once() {

@@ -243,13 +243,12 @@ struct Link<'a> {
     on: Expr<'a>,
 }
 
-/// `query`'s INNER JOINs, three or more leaves, as one after another: first the two leaves whose
-/// join has the fewest rows, then each time the leaf that leaves the fewest. Each equality of two
-/// leaves is in the ON of the join that first has both, every other predicate in the WHERE. An
-/// outer join comes first, as it is a step wherever it is, and a join of leaves before it would be
-/// one more. A leaf that nothing equates with those before it comes last, unless every join has an
-/// ON as written, which may equate it with several: `None` then, and `query` as it was. The rows it
-/// is estimated to have.
+/// `query`'s INNER JOINs, three or more leaves, as one after another, in the order whose joins make
+/// the fewest rows ([`sequence`]). Each equality of two leaves is in the ON of the join that first
+/// has both, every other predicate in the WHERE. An outer join comes first, as it is a step wherever
+/// it is, and a join of leaves before it would be one more. A leaf that nothing equates with those
+/// before it comes last, unless every join has an ON as written, which may equate it with several:
+/// `None` then, and `query` as it was. The rows it is estimated to have.
 fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f64> {
     let on_each = on_each(&query.from.source);
     let mut predicates = query.where_.clone().map_or_else(Vec::new, conjuncts);
@@ -283,15 +282,47 @@ fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f
     Some(rows)
 }
 
-/// The places of `leaves` in the order that should make the fewest rows, by `links`: from a side
-/// that is a JOIN already, else the pair that makes the fewest, each next leaf the one that makes
-/// the fewest with those before it. With it, the rows it makes; `None` where a leaf is linked to
-/// none of those before it and `on_each` asks that each is.
+/// The places of `leaves` in the order whose joins should make the fewest rows in all, by `links`:
+/// of the orders from each leaf ([`sequence_from`]), or from a side that is a JOIN already. The
+/// smallest join of two is no guide by itself: TPC-H's nations and suppliers make the fewest rows,
+/// and leave no way on but every row of lineitem. A leaf without a link is first only where none has
+/// one, as every row of the next would be joined to it. With it, the rows it makes; `None` where a
+/// leaf is linked to none of those before it and `on_each` asks that each is. Of orders that make as
+/// many, it is the one from the leaf written first.
 fn sequence(
     leaves: &[Leaf<'_, '_>],
     links: &[Link<'_>],
     on_each: bool,
 ) -> Option<(Vec<usize>, f64)> {
+    let outer = |leaf: &Leaf<'_, '_>| matches!(leaf.joined.source, Source::Join(_));
+    let outer = leaves.iter().position(outer);
+    let is_first = |&at: &usize| match outer {
+        Some(outer) => at == outer,
+        None => links.is_empty() || links.iter().any(|link| link.leaves.contains(&at)),
+    };
+    (0..leaves.len())
+        .filter(is_first)
+        .filter_map(|first| sequence_from(first, leaves, links, on_each))
+        .min_by(|a, b| a.made.total_cmp(&b.made))
+        .map(|best| (best.places, best.rows))
+}
+
+/// An order of joins: its leaves' places, the rows its last join makes, and those all of its joins
+/// do.
+struct Sequence {
+    places: Vec<usize>,
+    rows: f64,
+    made: f64,
+}
+
+/// The order of `leaves` from `first`, each next one that which makes the fewest rows with those
+/// before it, as [`sequence`] has it.
+fn sequence_from(
+    first: usize,
+    leaves: &[Leaf<'_, '_>],
+    links: &[Link<'_>],
+    on_each: bool,
+) -> Option<Sequence> {
     // The rows of a join of `rows` rows of the leaves `before` with leaf `at`: `None` where
     // nothing equates the two.
     let joined_rows = |rows: f64, before: &[usize], at: usize| -> Option<f64> {
@@ -308,29 +339,26 @@ fn sequence(
         let values = values?.min(other).min(leaves[at].rows).max(1.0);
         Some((rows * leaves[at].kept / values).max(1.0))
     };
-    let pairs = links.iter().map(|link| {
-        let [a, b] = link.leaves;
-        (a, joined_rows(leaves[a].kept, &[a], b).unwrap_or(f64::MAX))
-    });
-    let fewest = pairs.min_by(|a, b| a.1.total_cmp(&b.1));
-    let outer = |leaf: &Leaf<'_, '_>| matches!(leaf.joined.source, Source::Join(_));
-    let first = (leaves.iter().position(outer))
-        .or(fewest.map(|(at, _)| at))
-        .unwrap_or(0);
-    let (mut sequence, mut rows) = (vec![first], leaves[first].kept);
-    while sequence.len() < leaves.len() {
-        let left = || (0..leaves.len()).filter(|at| !sequence.contains(at));
-        let linked = left().filter_map(|at| Some((at, joined_rows(rows, &sequence, at)?)));
+    let mut found = Sequence {
+        places: vec![first],
+        rows: leaves[first].kept,
+        made: 0.0,
+    };
+    while found.places.len() < leaves.len() {
+        let left = || (0..leaves.len()).filter(|at| !found.places.contains(at));
+        let linked =
+            left().filter_map(|at| Some((at, joined_rows(found.rows, &found.places, at)?)));
         let next = linked.min_by(|a, b| a.1.total_cmp(&b.1));
         if next.is_none() && on_each {
             return None;
         }
-        let next = next.or_else(|| left().next().map(|at| (at, rows * leaves[at].kept)));
+        let next = next.or_else(|| left().next().map(|at| (at, found.rows * leaves[at].kept)));
         let Some((at, joined)) = next else { break };
-        sequence.push(at);
-        rows = joined;
+        found.places.push(at);
+        found.rows = joined;
+        found.made += joined;
     }
-    Some((sequence, rows))
+    Some(found)
 }
 
 /// `leaves` joined in the order of `sequence`, each link the ON of the first JOIN that has both

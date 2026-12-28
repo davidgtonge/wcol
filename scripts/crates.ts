@@ -88,7 +88,7 @@ async function isOnCratesIo(name: string, version: string): Promise<boolean> {
 const print = (names: readonly string[]): void => console.log(names.map((name) => `-p ${name}`).join(" "));
 
 const names = published.map(nameOf);
-const [command, version = ""] = process.argv.slice(2);
+const [command = "", version = ""] = process.argv.slice(2);
 switch (command) {
   case "stage":
     stage(version);

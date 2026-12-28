@@ -41,9 +41,9 @@ use crate::plan::physical_plan::{
     ReadWindow, Sink, WcolPhysicalPlan,
 };
 #[cfg(feature = "native")]
-use crate::plan::query_dispatch::parse_arranged;
+use crate::plan::query_dispatch::{parse_arranged, place_logical_job};
 use crate::plan::query_dispatch::{
-    parse_sql, place_logical_job, plan_inlined, plan_logical_job, sql_error, PlannedQuery, Table,
+    parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery, Table,
 };
 use crate::plan::result::check_exported;
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
@@ -346,6 +346,7 @@ impl Planned<'_> {
 
     /// The result columns of [`Self::place`], without its graph, but for a join, whose columns are
     /// known only once its graph is built.
+    #[cfg(feature = "native")]
     fn columns(
         &self,
         batch_rows: u32,

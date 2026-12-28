@@ -62,7 +62,7 @@ pub(super) fn column_literal(
     };
     let date = fold::date(value);
     match cols.print(column) {
-        Print::Plain => {
+        Print::Plain | Print::Boolean => {
             if let (Some(days), Some(ColumnKind::Number)) = (date, cols.kind(column)) {
                 return Ok(ColumnLiteral::Plain(Literal::Int(days)));
             }

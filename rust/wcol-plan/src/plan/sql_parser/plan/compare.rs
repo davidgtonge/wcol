@@ -29,7 +29,7 @@ impl Columns<'_, '_> {
                 // Arithmetic of literals is a number that digits are compared with.
                 (None, Some(_)) if self.by_digits(left, right)? => (left, right, op),
                 (Some(_), None) if self.by_digits(right, left)? => (right, left, op.mirror()),
-                _ => return self.truth(op, left, right),
+                _ => return self.holding(op, left, right),
             },
             (true, true) if fold::holds(op, left, right)? => return Ok(Vec::new()),
             (true, true) => return Ok(no_row(self.resolve(left)?).into()),
@@ -39,7 +39,7 @@ impl Columns<'_, '_> {
         let text = matches!(expr_to_literal(value), Some(Literal::Text(_)));
         let ordered = !matches!(op, CmpOp::Eq | CmpOp::NotEq);
         if text && ordered && self.ty(column) == Some(Type::Text) {
-            return self.truth(op, operand, value);
+            return self.holding(op, operand, value);
         }
         let (op, value) = match column_literal(value, column, self)? {
             ColumnLiteral::Plain(value) => (op, value),
@@ -61,7 +61,7 @@ impl Columns<'_, '_> {
 
     /// The rows for which `left op right` holds of two expressions: those where the column of its
     /// truth is 1.
-    fn truth(
+    fn holding(
         &mut self,
         op: CmpOp,
         left: &Expr<'_>,
@@ -84,7 +84,7 @@ impl Columns<'_, '_> {
         let (left, right) = (&self.once(left)?, &self.once(right)?);
         let (ids, decimals) =
             self.beside(&[left, right], &mut |cols, _, expr| cols.resolve(expr))?;
-        let ids = match decimals {
+        let mut ids = match decimals {
             Some(_) => {
                 return Ok(two(self
                     .alike(&[left, right], &mut |cols, _, expr| cols.resolve(expr))?
@@ -92,6 +92,7 @@ impl Columns<'_, '_> {
             }
             None => ids,
         };
+        self.beside_truths(&mut ids)?;
         let (left, right) = two(ids);
         let stored = |id| self.kind(id) == Some(ColumnKind::Number);
         match (self.print(left), self.print(right)) {

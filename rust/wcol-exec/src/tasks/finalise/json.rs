@@ -238,7 +238,7 @@ fn write_cell(
 /// One value, printed as `print` says.
 pub fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResult<()> {
     match (print, value) {
-        (Print::Plain, Entry::Int(value)) => write_i64(out, value),
+        (Print::Plain | Print::Boolean, Entry::Int(value)) => write_i64(out, value),
         (Print::Plain, Entry::Float(value)) => write_f64(out, value),
         (Print::Plain, Entry::Bytes(bytes)) => write_json_string(out, bytes),
         (Print::Decimal { scale }, Entry::Int(value)) => {

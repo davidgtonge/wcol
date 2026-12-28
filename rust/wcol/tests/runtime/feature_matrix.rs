@@ -64,7 +64,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          more than 9 digits, or one beside a key that is a whole number or a STDDEV",
         &[
             "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746", "A765", "A767", "A775",
-            "A778",
+            "A778", "DW131",
         ],
     ),
     (
@@ -76,7 +76,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "a NULL selected, or a constant without FROM",
         &["T12", "S19", "S255", "J30"],
     ),
-    ("ROLLUP of a BOOLEAN", &["G49"]),
+    ("a text cast to a BOOLEAN", &["DW130"]),
     ("DISTINCT ON", &["G26"]),
     (
         "a FULL JOIN's USING column named alone, or in a *",

@@ -5,7 +5,6 @@ use super::{Columns, PlanError, TYPED};
 use crate::plan::sql_parser::{Expr, Function};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::{parses, Regex};
-use wcol_exec::program::result_columns::Print;
 use wcol_predicate::Predicate;
 
 /// `text [NOT] LIKE pattern`, of a pattern that is one text for every row, or NULL.
@@ -34,7 +33,7 @@ pub(super) fn like(
 /// are not the text it prints.
 fn text_column(expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
     let column = cols.resolve(expr)?;
-    if cols.print(column) != Print::Plain {
+    if !cols.print(column).is_stored() {
         return Err(PlanError::Unsupported(TYPED));
     }
     match cols.kind(column) {

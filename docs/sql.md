@@ -114,7 +114,7 @@ Refused:
 - A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT`.
 - `DISTINCT ON`.
 - `GROUP BY ALL` of a `*`; of a `SELECT` item with both an aggregate and a column outside one, such as `a + COUNT(*)`; of a window over columns without an aggregate, such as `RANK() OVER (ORDER BY g)`; and of subqueries and constants alone.
-- `ROLLUP`, `CUBE` and `GROUPING SETS` by a `BOOLEAN`, or by a column that `SELECT` writes in another case.
+- `ROLLUP`, `CUBE` and `GROUPING SETS` by a column that `SELECT` writes in another case.
 - `ORDER BY ALL` of a `*`.
 
 A quantile counts each different value of a group. The groups go to disk where they do not fit in memory, but the different values of any one group must fit, at about 75 bytes each, and 16 to 48 more for each other aggregate beside it: a median of a hundred million different numbers, without `GROUP BY`, is refused in less than some 8 GB. Between two infinities of a `FLOAT`, DuckDB's `QUANTILE_CONT` is NaN; WCOL's is infinity, as both have it of a `DOUBLE`.
@@ -141,9 +141,9 @@ Refused:
 - `FLOOR`, `CEIL`, a cast to an integer or a text, and `ROUND` to fewer digits than it has, of a `DECIMAL` or its `SUM`. Cast it to `DOUBLE` first.
 - A text compared with a number, even in quotes: `id = '1'`.
 - `CAST` to `DOUBLE` of a key that is text, or of a text's `MIN` or `MAX`. Write `TRY_CAST`, which runs.
-- Casts of a float, a truth, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
+- Casts of a float, a `DECIMAL`, a `TIME` or a `UUID` to a text, `||` of a date or time without a cast, casts of a text to `BOOLEAN`, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
 - `CASE x WHEN` where `x` holds a subquery.
-- A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
+- `NULL` as a column of the answer.
 - `\B` and `\p` in a regular expression; `LIKE` of a column's pattern.
 - `IS DISTINCT FROM`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
 
@@ -176,7 +176,9 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - A column of plain whole numbers next to `'2020-01-02'` is read as days since 1970.
 - A number next to a `FLOAT`, as in `f = 0.1`, is the `FLOAT` nearest it, as in DuckDB. One with an exponent, such as `1e-1`, is a `DOUBLE`, and no `FLOAT` is equal to 0.1 as a `DOUBLE`.
 - A `DECIMAL` compares exactly: `dec = 1.155` on a `DECIMAL(4, 2)` matches no row, and `dec > 1.155` matches the rows above 1.15.
-- `TRUE` and `FALSE` are the numbers 1 and 0, which a `BOOLEAN` column holds. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
+- A condition is a `BOOLEAN`, and may stand where any value may: `SELECT a > b AS over, x IS NULL, status LIKE 'p%', TRUE`, `GROUP BY status = 'paid'`, `SUM(a > b)`. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
+- A `BOOLEAN` is 1 or 0 in a JSON answer, a column of a file or a condition alike. Arrow, Python, Node.js and an exported Parquet file have a boolean.
+- Beside a number a `BOOLEAN` counts as 1 or 0: `b = 1`, `COALESCE(b, 5)`. `CAST(b AS VARCHAR)` is `true` or `false`. `CAST(x AS BOOLEAN)` takes a number or a `BOOLEAN`, but not a text. Arithmetic of a `BOOLEAN`, `b + 1` or `n + (SELECT MAX(b) FROM t)`, is refused, as in DuckDB: write `CAST(b AS INTEGER) + 1`. `AVG(b)`, `MAX(b) + 1` and a `BOOLEAN` beside a `DOUBLE` or `DECIMAL` in `CASE` or `COALESCE` run, with its 1 or 0, where DuckDB refuses them.
 - A `UUID` cannot be compared with a text.
 
 ### Computing

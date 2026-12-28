@@ -77,6 +77,52 @@ fn few_groups_stay_on_gather_whatever_the_input_size() {
     assert!(reducers(200_000, 100_000_000, 384) > 1);
 }
 
+/// The reducers of `kib` KiB of groups, at 1 KiB each: as an estimate over 1, 10 and 100 million
+/// rows, and as an upper bound, of a group for every row.
+fn reducers_by_rows(kib: u64, hash: &HashAggregateConfig) -> [u32; 4] {
+    [1_000_000, 10_000_000, 100_000_000, kib].map(|rows| auto_reducer_count(kib, rows, 1024, hash))
+}
+
+#[test]
+fn workers_gather_up_to_64_mib_and_any_bound_that_one_table_holds() {
+    let config = HashAggregateConfig::default();
+    for (kib, reducers) in [
+        (8 << 10, [1, 1, 1, 1]),
+        (16 << 10, [1, 1, 1, 1]),
+        ((16 << 10) + 1, [1, 1, 1, 2]),
+        (64 << 10, [1, 1, 1, 4]),
+        ((64 << 10) + 1, [8, 8, 16, 8]),
+        (256 << 10, [16, 16, 16, 16]),
+    ] {
+        assert_eq!(reducers_by_rows(kib, &config), reducers, "{kib} KiB");
+    }
+}
+
+#[test]
+fn past_what_it_gathers_a_native_plan_has_two_reducers_or_more() {
+    let config = HashAggregateConfig {
+        gather_bytes: NATIVE_GATHER_GROUP_BYTES,
+        spill_target: SpillTarget::HostShare,
+        ..Default::default()
+    };
+    for (kib, reducers) in [
+        (8 << 10, [1, 1, 1, 1]),
+        ((8 << 10) + 1, [2, 2, 16, 1]),
+        (16 << 10, [2, 2, 16, 1]),
+        ((16 << 10) + 1, [2, 2, 16, 2]),
+        (64 << 10, [4, 4, 16, 4]),
+        ((64 << 10) + 1, [8, 8, 16, 8]),
+    ] {
+        assert_eq!(reducers_by_rows(kib, &config), reducers, "{kib} KiB");
+    }
+    // A plan that may have one reducer gathers them all.
+    let one = HashAggregateConfig {
+        max_reducers: 1,
+        ..config
+    };
+    assert_eq!(reducers_by_rows(16 << 10, &one), [1; 4]);
+}
+
 #[test]
 fn partitioned_aggregates_scale_with_input_rows() {
     // Memory alone asks for 8; 100M rows at 8M per reducer asks for 16.

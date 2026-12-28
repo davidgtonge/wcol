@@ -181,6 +181,17 @@ fn a_native_host_sizes_its_reducers_tables_unless_the_job_fixes_their_target() {
 }
 
 #[test]
+fn a_native_host_gathers_fewer_groups_whatever_its_tables_hold() {
+    let gathered = |body: &str| hinted(body).unwrap().gather_bytes >> 20;
+    assert_eq!(gathered(r#"{"sql":"SELECT 1"}"#), 64);
+    assert_eq!(gathered(r#"{"targetGroupBytes":2048}"#), 64);
+    assert_eq!(gathered(r#"{"targetGroupBytes":268435456}"#), 256);
+    assert_eq!(gathered(r#"{"host":"native"}"#), 8);
+    let fixed = r#"{"host":"native","targetGroupBytes":268435456}"#;
+    assert_eq!(gathered(fixed), 8);
+}
+
+#[test]
 fn a_native_host_reads_one_buffer_ahead() {
     let window = |body: &str| {
         let mut config = PhysicalPlannerConfig::default();

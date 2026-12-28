@@ -1,5 +1,5 @@
 //! Value encodings: which ones each physical type supports, and the decoders for PLAIN values,
-//! dictionary ids and RLE booleans. The delta encodings are in [`crate::delta`].
+//! dictionary ids and RLE booleans. The delta encodings are in `delta`.
 //!
 //! Decoders write values densely, one per present (non-NULL) row: placing them among a page's
 //! NULLs is a separate step. Positions in the page are plain data the caller keeps, so decoding

@@ -12,7 +12,8 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use compact_parquet_thrift::parquet::page_header;
-use wcol_parquet::codec::{Codec, Decompressor};
+use wcol_parquet::internals::codec::Decompressor;
+use wcol_parquet::Codec;
 
 #[test]
 fn every_compressed_page_decompresses_the_same_whole_and_in_pieces() {

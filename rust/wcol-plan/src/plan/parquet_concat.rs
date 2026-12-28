@@ -11,8 +11,8 @@ use wcol_data::error::WcolResult;
 use wcol_exec::tasks::page_copy::program::{
     encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram,
 };
-use wcol_parquet::codec::Codec;
 use wcol_parquet::footer_plan::{Chunk, Leaf, Plan};
+use wcol_parquet::Codec;
 
 /// [`concat_program`], encoded.
 pub fn concat_program_from_footers(footers: &[Plan]) -> WcolResult<Vec<u8>> {

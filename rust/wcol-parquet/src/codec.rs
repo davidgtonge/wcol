@@ -225,7 +225,9 @@ impl Decompressor {
         whole.then_some(()).ok_or(Malformed::Truncated)
     }
 
-    /// Decompress a page's stored bytes, all of `input`, into all of `out`.
+    /// Decompress a page's stored bytes, all of `input`, into all of `out`: for tests, as a scan
+    /// feeds a page its bytes as they arrive.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn decompress(
         &mut self,
         codec: Codec,

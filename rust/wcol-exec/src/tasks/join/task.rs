@@ -39,7 +39,7 @@ use crate::tasks::output::{
 use crate::tasks::row_spill::{self, Holding, Needs, RowSpill, Step};
 use crate::tasks::scan::task::ScanTaskError;
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{Grant, HostAnswer, Room, RunParts};
+use crate::transport::spill::{Grant, GrowPlan, HostAnswer, Room, RunParts};
 use probe::Probe;
 use sending::Sending;
 
@@ -322,9 +322,9 @@ impl JoinTask {
         self.sending.write(port, out)
     }
 
-    /// The growth it waits on its host for, encoded: room for the rows it holds or their table,
+    /// The growth it waits on its host for: room for the rows it holds or their table,
     /// or for the rows its output holds.
-    pub fn growth(&self) -> Option<&[u8]> {
+    pub fn growth(&self) -> Option<GrowPlan> {
         self.room.asking().or_else(|| self.sending.output.growing())
     }
 

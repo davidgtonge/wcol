@@ -21,7 +21,7 @@ use wcol_exec::stream_pool::{
 };
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::port_budget::Slots;
-use wcol_exec::transport::spill::{HostAnswer, RunParts, SPILL_OP_GROW};
+use wcol_exec::transport::spill::{HostAnswer, HostOp, RunParts};
 use wcol_host::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job::{source_type, PlannerHints};
@@ -326,7 +326,7 @@ pub fn run_finaliser(program: &[u8], streams: &[Vec<u8>]) -> Result<Vec<u8>, Str
         if status & STEP_FAILED != 0 {
             return Err(pool.error().map_or("failed", WcolError::as_str).to_string());
         }
-        if status & STEP_SPILL_EXEC != 0 && pool.spill_op() == SPILL_OP_GROW {
+        if status & STEP_SPILL_EXEC != 0 && matches!(pool.host_op(), Some(HostOp::Grow(_))) {
             pool.complete_spill(HostAnswer::growth(true))
                 .map_err(|err| err.to_string())?;
             continue;

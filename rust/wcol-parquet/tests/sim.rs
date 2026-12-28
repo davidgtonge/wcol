@@ -25,16 +25,12 @@ use support::Value;
 use support::{file, watchdog, Pages, Rng};
 use support::{DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, PLAIN};
 use wcol_data::{Entries, WcolColumn};
-use wcol_parquet::arena::TooLarge;
-use wcol_parquet::column::{ColumnError, Problem, Shortage};
-use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer;
 use wcol_parquet::footer::{Footer, Unsupported};
-use wcol_parquet::schedule::Op;
-use wcol_parquet::selection::GAP_WORDS;
+use wcol_parquet::internals::selection::GAP_WORDS;
 use wcol_parquet::{
-    bytes_for, footer_budgets, Action, Batch, Budgets, ColumnRole, Config, Counters, Error, Event,
-    Fusion, Listed, Scanner, Setting,
+    bytes_for, footer_budgets, Action, Batch, Budgets, ColumnError, ColumnRole, Config, Counters,
+    Error, Event, Fusion, Listed, Op, Physical, Problem, Scanner, Setting, Shortage, TooLarge,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -599,10 +595,12 @@ fn a_page_past_the_rows_after_lent_values_is_an_error() {
         |_| {},
     );
     let start = file.row_groups[0].starts[0];
-    let (first, len) =
-        wcol_parquet::page::header(&file.bytes[start as usize..], file.row_groups[0].types[0])
-            .unwrap()
-            .unwrap();
+    let (first, len) = wcol_parquet::internals::page::header(
+        &file.bytes[start as usize..],
+        file.row_groups[0].types[0],
+    )
+    .unwrap()
+    .unwrap();
     let bytes = Error::Column(ColumnError {
         column: 0,
         row_group: 0,
@@ -1173,10 +1171,10 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
     // passes the check before the page is taken.
     let start = start as usize;
     let column = file.row_groups[0].types[0];
-    let (header, len) = wcol_parquet::page::header(&file.bytes[start..], column)
+    let (header, len) = wcol_parquet::internals::page::header(&file.bytes[start..], column)
         .unwrap()
         .unwrap();
-    let wcol_parquet::page::Kind::Dictionary { entries } = header.kind else {
+    let wcol_parquet::internals::page::Kind::Dictionary { entries } = header.kind else {
         panic!("{header:?}");
     };
     let size = (header.size - 1) as i32;

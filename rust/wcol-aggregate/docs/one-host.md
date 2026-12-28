@@ -562,8 +562,8 @@ aggregate job reaches the finaliser through `run_native` once the scan task send
     rank: the tail sorts and limits. Its table is sized as a reducer's
     (`reducer_v2::sized_config`, one function for both): the program carries the planner's
     group target (`SpillTarget::Bytes`, 16 MiB by default), shared by the host's
-    `budget_share`. Past it the task spills as any v2 reducer does, to the runs of
-    `partition`'s session (`reducer_spill_session`; the planner gives a hash root the
+    `budget_share`. Past it the task spills as any v2 reducer does, to runs named by
+    `partition` (`StreamPoolSession::spill_session`; the planner gives a hash root the
     partition after its reducers'), through the pool's same spill entry points, so the
     coordinator serves it as a reducer's host does. A host that cannot serve spill refuses the
     first operation, and the task fails with the reducer's typed `Io` error rather than

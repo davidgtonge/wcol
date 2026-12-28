@@ -17,7 +17,7 @@ use super::program::scanner::Dictionaries;
 use super::program::{ScanInput, ScanProgram};
 use super::scan_memory::ScanMemory;
 use super::source::{Lent, Next, ParquetScan};
-use crate::transport::spill::Grant;
+use crate::transport::spill::{Grant, GrowPlan};
 
 #[cfg_attr(
     any(feature = "csv", feature = "native"),
@@ -94,7 +94,7 @@ impl Input {
         }
     }
 
-    pub fn growth(&self) -> Option<&[u8]> {
+    pub fn growth(&self) -> Option<GrowPlan> {
         self.parquet().and_then(ParquetScan::growth)
     }
 

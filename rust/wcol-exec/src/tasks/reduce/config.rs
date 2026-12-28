@@ -311,9 +311,9 @@ pub fn combiner_config(
 /// in equal parts ([`RunParts::buffer_bytes`]), counted whether or not the task spills, and its
 /// stream pool's slots, one per input and one output
 /// (`wcol-aggregate/docs/task-memory.md`). Each growth of its table past that is granted
-/// (`SPILL_OP_GROW`), up to [`Reducer::bytes_for`]. Slots of whole frames, the native host's,
-/// add nothing; a transport that cuts frames, Workers', adds a carry of `MAX_FRAME` an input
-/// that cuts one.
+/// ([`HostOp::Grow`](crate::transport::spill::HostOp::Grow)), up to [`Reducer::bytes_for`].
+/// Slots of whole frames, the native host's, add nothing; a transport that cuts frames,
+/// Workers', adds a carry of `MAX_FRAME` an input that cuts one.
 pub fn task_bytes(config: &Config, slots: Slots, parts: RunParts) -> Result<usize, ConfigError> {
     let inputs = config.inputs.checked_mul(slots.input);
     Reducer::floor_bytes(config)?

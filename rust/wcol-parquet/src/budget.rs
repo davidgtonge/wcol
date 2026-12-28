@@ -127,8 +127,15 @@ pub(crate) fn physical(footer: &Footer, column: usize) -> Physical {
 pub struct Budgets {
     pub page_bytes: usize,
     pub dictionary_bytes: usize,
-    /// [`STRING_BYTES`] if some column may claim the string buffer ([`string_share`]), else 0.
+    /// `STRING_BYTES` if some column may claim the string buffer (`string_share`), else 0.
     pub string_bytes: usize,
+}
+
+impl Budgets {
+    /// What the dictionaries take: their bytes, and an end and an acceptance byte an entry.
+    pub fn dictionary_room(self) -> usize {
+        Dictionaries::bytes_for(self.dictionary_bytes)
+    }
 }
 
 /// A scan's string buffer, when it has one. Strings fill a batch before numbers, so a smaller

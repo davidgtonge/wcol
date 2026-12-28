@@ -28,7 +28,7 @@ use refused::REFUSED;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_parquet::codec::Codec;
+use wcol_parquet::Codec;
 use Why::{Footer, Nanoseconds, OutOfType, Statistics, Utf8};
 
 /// DuckDB's answer to one query over one file: a line of `answers.jsonl`.

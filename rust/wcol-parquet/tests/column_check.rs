@@ -14,17 +14,16 @@ use oracle::first_difference;
 use std::num::NonZeroU64;
 use support::{Rng, Value};
 use wcol_data::{DictRef, WcolColumn};
-use wcol_parquet::arena::Arena;
-use wcol_parquet::codec::{Codec, Decompressor};
-use wcol_parquet::column::{
-    ChunkReader, Dictionaries, Fill, Filling, IdRoom, Load, Loading, Output, Place, Problem,
-    Shortage,
-};
-use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::{Chunk, PageRanges};
-use wcol_parquet::page::ColumnType;
-use wcol_parquet::selection::Selection;
-use wcol_parquet::{ColumnPlan, Counters, SourceNs};
+use wcol_parquet::internals::arena::Arena;
+use wcol_parquet::internals::codec::Decompressor;
+use wcol_parquet::internals::column::{
+    ChunkReader, Dictionaries, Fill, Filling, IdRoom, Load, Loading, Output, Place,
+};
+use wcol_parquet::internals::fusion::ColumnPlan;
+use wcol_parquet::internals::page::ColumnType;
+use wcol_parquet::internals::selection::Selection;
+use wcol_parquet::{Codec, Counters, Encoding, Physical, Problem, Shortage, SourceNs};
 
 /// The most rows a read takes.
 const MOST: usize = 256;
@@ -202,7 +201,7 @@ fn bad_chunks_are_errors() {
     let truncated = Err(Problem::Malformed(wcol_parquet::Malformed::Truncated));
     let cut = |len| Chunk { len, ..at };
     assert_eq!(run(&file, cut(at.len - 1), 500, &enough), truncated);
-    let (header, len) = wcol_parquet::page::header(&chunk.bytes, column)
+    let (header, len) = wcol_parquet::internals::page::header(&chunk.bytes, column)
         .unwrap()
         .unwrap();
     let dictionary_page = &chunk.bytes[..len + header.stored];
@@ -329,7 +328,7 @@ fn a_header_must_fit_the_header_buffer() {
     let (column, _, chunk, file, at) = bad_chunk_case(true);
     let mut longest = 0;
     let mut bytes = chunk.bytes.as_slice();
-    while let Some((header, len)) = wcol_parquet::page::header(bytes, column).unwrap() {
+    while let Some((header, len)) = wcol_parquet::internals::page::header(bytes, column).unwrap() {
         longest = longest.max(len);
         bytes = &bytes[len + header.stored..];
     }

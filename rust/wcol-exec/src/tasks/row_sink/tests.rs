@@ -115,7 +115,7 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
 fn a_parquet_sink_keeps_the_writers_class() {
     use crate::tasks::finalise::coordinator::ExportColumn;
     use wcol_data::error::ErrorClass;
-    use wcol_parquet::codec::Codec;
+    use wcol_parquet::Codec;
     let send = |codec| RowSend::Parquet {
         format: ExportFormat {
             codec,

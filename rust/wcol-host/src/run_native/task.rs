@@ -6,14 +6,14 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use wcol_exec::tasks::scan::held::HeldTable;
-use wcol_exec::transport::spill::{GrowPlan, HostAnswer, RunOutcome};
+use wcol_exec::transport::spill::{GrowPlan, HostAnswer, HostOp, RunOutcome};
 
 use super::edge::{In, Outs, Port, Sent};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -23,7 +23,7 @@ use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
 use super::memory::{Freed, Room};
 use super::run::{Asked, BadTransition, Life, Ran};
-use super::spill::{spill_step, Grown, Spill, SpillOp, SpillStep};
+use super::spill::{Grown, Spill, SpillOp};
 use super::wiring::{Sizes, TaskPorts};
 use super::{NativeError, Wait};
 use crate::alloc_track;
@@ -357,13 +357,8 @@ impl<W: Write> Task<W> {
                 .heap(|| session.read_give_back(ticket, buf, len)),
             Completion::Spilled { block, waited } => {
                 self.measured.spill_wait += waited;
-                let done = HostAnswer::Run(RunOutcome::Done);
-                (self.spill.answered(SpillOp::Out, SpillOp::None)).and_then(|()| {
-                    self.measured.heap(|| match block {
-                        Some(block) => session.spill_run_done(block),
-                        None => session.complete_spill(done),
-                    })
-                })
+                (self.spill.answered(SpillOp::Out, SpillOp::None))
+                    .and_then(|()| self.measured.heap(|| session.spill_run_done(block)))
             }
             Completion::Grown(grant) => {
                 let answer = HostAnswer::Growth(grant);
@@ -460,33 +455,36 @@ impl<W: Write> Task<W> {
         self.submitted(submitted)
     }
 
-    /// Take the spill op the task offers ([`spill_step`]): a growth is answered from the pool and
-    /// a commit at once, and a put or read goes to the I/O pool, into a place reserved first.
+    /// Take the op the task waits on its host for: a growth is answered from the pool and a commit
+    /// at once, and a put or read goes to the I/O pool, into a place reserved first.
     fn take_spill(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
         if self.spill.op.pending() {
             return Ok(false);
         }
-        let id = self.id;
-        let fail = |error: WcolError| task_error(id, error);
         let session = &mut self.session;
-        let run =
-            match spill_step(session.spill_op(), session.spill_append_bytes()).map_err(fail)? {
-                SpillStep::Grow(plan) => {
-                    self.spill.op = SpillOp::Asked;
-                    return self.took(host.grow(at, plan));
-                }
-                // Each part is written once its put completes, and nothing syncs a run that lives
-                // only as long as its task.
-                SpillStep::Commit => {
-                    self.spill.op = SpillOp::Out;
-                    let (block, waited) = (None, Duration::ZERO);
-                    return self.took(Some(Completion::Spilled { block, waited }));
-                }
-                SpillStep::Run(run) => run,
-            };
+        let op = match session.host_op() {
+            Some(HostOp::Grow(plan)) => {
+                self.spill.op = SpillOp::Asked;
+                return self.took(host.grow(at, plan));
+            }
+            // Each part is written once its put completes, and nothing syncs a run that lives
+            // only as long as its task.
+            Some(HostOp::Commit) => {
+                let done = HostAnswer::Run(RunOutcome::Done);
+                let answered = self.measured.heap(|| session.complete_spill(done));
+                return answered
+                    .map(|()| true)
+                    .map_err(|err| task_error(self.id, err));
+            }
+            Some(op @ (HostOp::Put(_) | HostOp::Read(_))) => op,
+            None => {
+                let why = "a step waits on its host for nothing";
+                return Err(task_error(self.id, WcolError::new(ErrorClass::Bug, why)));
+            }
+        };
         let spill = &mut self.spill;
         let submitted = host.submit(at, || {
-            let io = spill.take(session, &run)?;
+            let io = spill.take(session, op)?;
             spill.op = SpillOp::Out;
             let submitted = Instant::now();
             Ok(Io::Spill { io, submitted })

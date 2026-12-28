@@ -236,7 +236,7 @@ impl CopiedFooter {
 mod tests {
     use super::*;
     use crate::tasks::page_copy::program::{CopiedChunk, CopiedRowGroup};
-    use wcol_parquet::codec::Codec;
+    use wcol_parquet::Codec;
 
     /// Two inputs' one-chunk row groups: input 1's chunk takes two reads.
     fn program() -> PageCopyProgram {

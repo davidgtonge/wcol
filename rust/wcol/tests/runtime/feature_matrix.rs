@@ -37,7 +37,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use wcol_data::error::ErrorClass;
 use wcol_host::run_native::{Executor, Order, Threads};
-use wcol_parquet::codec::Codec;
+use wcol_parquet::Codec;
 
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[

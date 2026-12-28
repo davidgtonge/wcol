@@ -5,7 +5,7 @@ use crate::oracle::{Column as Rows, Values};
 use crate::support::Value;
 use wcol_data::Entries;
 use wcol_data::WcolColumn;
-use wcol_parquet::encoding::Physical;
+use wcol_parquet::Physical;
 
 pub fn is_bytes(physical: Physical) -> bool {
     matches!(

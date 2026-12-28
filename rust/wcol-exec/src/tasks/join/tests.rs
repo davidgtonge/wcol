@@ -8,10 +8,7 @@ use crate::tasks::output::Written;
 use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
 use crate::testutil::{drive_pool_growing, SLOT_BYTES};
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, HostAnswer, RunParts,
-    SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
-};
+use crate::transport::spill::{HostAnswer, HostOp, Run, RunParts};
 use std::collections::HashMap;
 use std::sync::Arc;
 use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType};
@@ -200,7 +197,7 @@ fn run_within(
     let mut ended = vec![false; inputs.len()];
     let mut out = vec![Vec::new(); outputs];
     let mut slot = vec![0u8; SLOT];
-    let mut runs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut runs: HashMap<Run, Vec<u8>> = HashMap::new();
     loop {
         match task.step()? {
             JoinAction::Write { port } => match task.write(port, &mut slot)? {
@@ -224,7 +221,6 @@ fn run_within(
             JoinAction::Host => {
                 let answer = match task.growth() {
                     Some(plan) => {
-                        let plan = decode_grow(plan).unwrap();
                         let ok = plan.bytes() <= room;
                         room -= if ok { plan.extra_bytes } else { 0 };
                         HostAnswer::growth(ok)
@@ -245,24 +241,21 @@ fn run_within(
 }
 
 /// Serve the run operation `task` waits on from `runs`.
-fn serve_run(task: &mut JoinTask, runs: &mut HashMap<String, Vec<u8>>) {
+fn serve_run(task: &mut JoinTask, runs: &mut HashMap<Run, Vec<u8>>) {
     let spill = task.spilling().unwrap();
-    let plan = spill.host().plan();
-    match spill.host().op_code() {
-        SPILL_OP_RUN_PUT => {
-            let key = decode_run_put_open(plan).unwrap().object_key;
+    match spill.host().op() {
+        Some(HostOp::Put(put)) => {
             let bytes = spill.upload();
-            runs.entry(key).or_default().extend_from_slice(bytes);
+            runs.entry(put.run).or_default().extend_from_slice(bytes);
         }
-        SPILL_OP_RUN_READ => {
-            let read = decode_run_read_open(plan).unwrap();
-            let from = &runs[&read.object_key][read.offset as usize..];
+        Some(HostOp::Read(read)) => {
+            let from = &runs[&read.run][read.offset as usize..];
             task.spill_mut()
                 .read_into()
                 .unwrap()
                 .copy_from_slice(&from[..read.length as usize]);
         }
-        op => assert_eq!(op, SPILL_OP_RUN_COMMIT),
+        op => assert_eq!(op, Some(HostOp::Commit)),
     }
 }
 

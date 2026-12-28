@@ -9,7 +9,7 @@ use crate::program::stream_program::{
 };
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_parquet::codec::Codec;
+use wcol_parquet::Codec;
 
 /// The most inputs one copy reads: the host opens a reader for each.
 pub const MAX_COPY_INPUTS: usize = 256;

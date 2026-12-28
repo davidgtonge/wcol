@@ -1,5 +1,6 @@
-//! What a task asks of its host besides its ports: the op codes of a spill run's put, commit
-//! and read and of a growth, the run-open payloads of a put and a read, and a growth's bytes.
+//! What a task asks of its host besides its ports, as values: a spill run's put, commit and
+//! read, and a growth. Only a host across the Wasm boundary is told them as bytes
+//! (`crate::ffi::pool`).
 //! A reducer's runs are its own (`wcol-aggregate/src/spill.rs`); a task that keeps rows writes
 //! its runs with `tasks::row_spill`.
 
@@ -7,16 +8,6 @@
 use std::ops::{Deref, DerefMut, Range};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-
-use crate::program::codec::take;
-
-pub const SPILL_OP_RUN_PUT: u8 = 5;
-pub const SPILL_OP_RUN_COMMIT: u8 = 6;
-pub const SPILL_OP_RUN_READ: u8 = 7;
-/// Memory for a task to grow past its floor (`docs/native-host.md` section 6), [`GrowPlan`]'s
-/// bytes: completed `ok`, it is granted and the task grows; not `ok`, it is refused, and the
-/// task spills instead if it can ([`Room`]).
-pub const SPILL_OP_GROW: u8 = 8;
 
 /// A host's answer to what a task waited on it for. It says what it answers, so a run's
 /// operation done is never taken for a growth granted while its bytes are still lent.
@@ -26,7 +17,7 @@ pub enum HostAnswer {
     Run(RunOutcome),
 }
 
-/// The answer to a growth ([`SPILL_OP_GROW`]).
+/// The answer to a growth ([`HostOp::Grow`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grant {
     Refused,
@@ -125,7 +116,7 @@ impl GrowPlan {
 /// not once a row.
 const ROOM_STEP: u64 = 64 << 10;
 
-/// What a task may keep past its step that its host grants as it grows ([`SPILL_OP_GROW`]),
+/// What a task may keep past its step that its host grants as it grows ([`HostOp::Grow`]),
 /// as a reducer's table grows: a top-k's kept rows, a rows output's batch of text, or the rows
 /// a row finaliser's sort or join holds and the dictionaries its ports keep. When a growth is
 /// refused, a window's rows and a join task's spill
@@ -136,8 +127,8 @@ const ROOM_STEP: u64 = 64 << 10;
 pub(crate) struct Room {
     /// What the task may keep: its floor's part, and each growth granted.
     bytes: u64,
-    /// The growth asked for and its encoded plan, until the host answers.
-    asking: Option<(u64, Vec<u8>)>,
+    /// The growth asked for, until the host answers.
+    asking: Option<GrowPlan>,
 }
 
 impl Room {
@@ -176,26 +167,26 @@ impl Room {
             .saturating_sub(self.bytes)
             .max(ROOM_STEP)
             .next_multiple_of(ROOM_STEP);
-        let plan = GrowPlan {
+        self.asking = Some(GrowPlan {
             extra_bytes: extra,
             temporary_bytes: moved as u64,
             or_spill_rows,
-        };
-        self.asking = Some((extra, encode_grow(plan)));
+        });
     }
 
-    /// The growth the host has yet to answer, encoded ([`decode_grow`]).
-    pub(crate) fn asking(&self) -> Option<&[u8]> {
-        self.asking.as_ref().map(|(_, plan)| plan.as_slice())
+    /// The growth the host has yet to answer.
+    pub(crate) fn asking(&self) -> Option<GrowPlan> {
+        self.asking
     }
 
     /// The host granted the growth asked for, or refused it: an error, for a task whose rows
     /// have nowhere to go.
     pub(crate) fn answer(&mut self, grant: Grant) -> WcolResult<()> {
-        let (extra, _) = self
+        let extra = self
             .asking
             .take()
-            .ok_or("a growth answered with none asked for")?;
+            .ok_or("a growth answered with none asked for")?
+            .extra_bytes;
         if grant == Grant::Refused {
             return Err(WcolError::new(
                 ErrorClass::Refused,
@@ -207,33 +198,6 @@ impl Room {
         }
         self.bytes = self.bytes.saturating_add(extra);
         Ok(())
-    }
-}
-
-pub fn encode_grow(plan: GrowPlan) -> Vec<u8> {
-    [plan.extra_bytes, plan.temporary_bytes]
-        .iter()
-        .flat_map(|n| n.to_le_bytes())
-        .chain([u8::from(plan.or_spill_rows)])
-        .collect()
-}
-
-pub fn decode_grow(payload: &[u8]) -> WcolResult<GrowPlan> {
-    let word = |at: usize| {
-        payload
-            .get(at..at + 8)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(u64::from_le_bytes)
-    };
-    match (word(0), word(8), payload.get(16..)) {
-        (Some(extra_bytes), Some(temporary_bytes), Some(&[or_spill_rows @ (0 | 1)])) => {
-            Ok(GrowPlan {
-                extra_bytes,
-                temporary_bytes,
-                or_spill_rows: or_spill_rows == 1,
-            })
-        }
-        _ => Err(format!("a growth plan of {} bytes, not 17", payload.len()).into()),
     }
 }
 
@@ -263,22 +227,29 @@ impl RunParts {
     }
 }
 
-/// The spill session of the hash reducer for `partition`: its runs' keys are its own.
-pub fn reducer_spill_session(partition: u32) -> u64 {
-    u64::from(partition) + 1
+/// A spill run of a task, by its number: from 0, in the order the task writes them, each sealed
+/// before the next is begun. A run that a reducer keeps in memory whole has a number too, which no
+/// host hears of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Run(pub u64);
+
+/// What a task waits on its host for, which the host answers ([`HostAnswer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostOp {
+    /// Memory for the task to grow past its floor (`docs/native-host.md` section 6): granted, it
+    /// grows; refused, it spills instead if it can ([`Room`]).
+    Grow(GrowPlan),
+    Put(RunPut),
+    /// The run whose last part was put is whole: from here on it may be read.
+    Commit,
+    Read(RunRead),
 }
 
-/// A run's object key: under `wcol-spill/`, which the host sweeps when the task ends, and
-/// within its reducer's [`reducer_spill_session`].
-pub fn run_object_key(session: u64, run: u64) -> String {
-    format!("wcol-spill/{session:016x}/run-{run:06}.bin")
-}
-
-/// One part of a run upload. A run that fits in one part is a single put; a longer one is a
+/// One part of a run. A run that fits in one part is a single put on R2; a longer one is a
 /// multipart upload the host opens at part 1 and completes at the last part.
-#[derive(Clone, Debug)]
-pub struct RunPutPlan {
-    pub object_key: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunPut {
+    pub run: Run,
     /// 1-based, as R2 numbers multipart parts.
     pub part: u32,
     pub last: bool,
@@ -286,160 +257,12 @@ pub struct RunPutPlan {
     pub byte_length: u64,
 }
 
-const RUN_PUT_TRAILER: usize = 4 + 1 + 8;
-
-#[derive(Clone, Debug)]
-pub struct RunReadPlan {
-    pub object_key: String,
-    /// Where the bytes the reducer reads in order from `offset` end, its segment's end: a host
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunRead {
+    pub run: Run,
+    /// Where the bytes the task reads in order from `offset` end, its segment's end: a host
     /// reads ahead no further.
     pub until: u64,
     pub offset: u64,
     pub length: u32,
-}
-
-pub fn decode_run_put_open(payload: &[u8]) -> WcolResult<RunPutPlan> {
-    let (key_len, cur) = Some(payload)
-        .filter(|open| open.len() >= 4 + RUN_PUT_TRAILER)
-        .and_then(<[u8]>::split_first_chunk)
-        .ok_or("run put open payload truncated")?;
-    let (key, mut cur) = cur
-        .split_at_checked(u32::from_le_bytes(*key_len) as usize)
-        .ok_or("run put key truncated")?;
-    let object_key = std::str::from_utf8(key)
-        .map_err(|_| "run put key not utf-8")?
-        .to_string();
-    let plan = || {
-        Some(RunPutPlan {
-            object_key,
-            part: u32::from_le_bytes(take(&mut cur)?),
-            last: take(&mut cur)? != [0],
-            byte_length: u64::from_le_bytes(take(&mut cur)?),
-        })
-    };
-    Ok(plan().ok_or("run put trailer truncated")?)
-}
-
-pub fn encode_run_put_open(plan: &RunPutPlan) -> WcolResult<Vec<u8>> {
-    let key = plan.object_key.as_bytes();
-    if key.len() > u32::MAX as usize {
-        return Err("run put key too long".into());
-    }
-    let mut out = Vec::with_capacity(4 + key.len() + RUN_PUT_TRAILER);
-    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-    out.extend_from_slice(key);
-    out.extend_from_slice(&plan.part.to_le_bytes());
-    out.push(u8::from(plan.last));
-    out.extend_from_slice(&plan.byte_length.to_le_bytes());
-    Ok(out)
-}
-
-pub fn decode_run_read_open(payload: &[u8]) -> WcolResult<RunReadPlan> {
-    let (key_len, cur) = Some(payload)
-        .filter(|open| open.len() >= 20)
-        .and_then(<[u8]>::split_first_chunk)
-        .ok_or("run read open payload truncated")?;
-    let (key, mut cur) = cur
-        .split_at_checked(u32::from_le_bytes(*key_len) as usize)
-        .ok_or("run read key truncated")?;
-    let object_key = std::str::from_utf8(key)
-        .map_err(|_| "run read key not utf-8")?
-        .to_string();
-    let plan = || {
-        Some(RunReadPlan {
-            object_key,
-            until: u64::from_le_bytes(take(&mut cur)?),
-            offset: u64::from_le_bytes(take(&mut cur)?),
-            length: u32::from_le_bytes(take(&mut cur)?),
-        })
-    };
-    Ok(plan().ok_or("run read trailer truncated")?)
-}
-
-pub fn encode_run_read_open(plan: &RunReadPlan) -> WcolResult<Vec<u8>> {
-    let key = plan.object_key.as_bytes();
-    if key.len() > u32::MAX as usize {
-        return Err("run read key too long".into());
-    }
-    let mut out = Vec::with_capacity(4 + key.len() + 20);
-    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-    out.extend_from_slice(key);
-    out.extend_from_slice(&plan.until.to_le_bytes());
-    out.extend_from_slice(&plan.offset.to_le_bytes());
-    out.extend_from_slice(&plan.length.to_le_bytes());
-    Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A run's open that is cut short says where, as the same failure every time.
-    #[test]
-    fn a_run_open_cut_short_says_where() {
-        let failed = |why: WcolError| (why.class(), why.as_str().to_string());
-        let bug = |why: &str| Some((ErrorClass::Bug, why.to_string()));
-        let key = "runs/7";
-        let put = RunPutPlan {
-            object_key: key.into(),
-            part: 3,
-            last: true,
-            byte_length: 1 << 40,
-        };
-        let wire = encode_run_put_open(&put).unwrap();
-        let decoded = |wire: &[u8]| {
-            decode_run_put_open(wire)
-                .map(|plan| {
-                    let RunPutPlan {
-                        object_key,
-                        part,
-                        last,
-                        byte_length,
-                    } = plan;
-                    (object_key, part, last, byte_length)
-                })
-                .map_err(failed)
-        };
-        assert_eq!(decoded(&wire), Ok((key.into(), 3, true, 1 << 40)));
-        for end in 0..wire.len() {
-            let why = match end < 4 + RUN_PUT_TRAILER {
-                true => "run put open payload truncated",
-                false => "run put trailer truncated",
-            };
-            assert_eq!(decoded(&wire[..end]).err(), bug(why));
-        }
-        let mut long_key = wire.clone();
-        long_key[..4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(decoded(&long_key).err(), bug("run put key truncated"));
-        let mut not_text = wire.clone();
-        not_text[4] = 0xff;
-        assert_eq!(decoded(&not_text).err(), bug("run put key not utf-8"));
-
-        let read = RunReadPlan {
-            object_key: key.into(),
-            until: 1 << 33,
-            offset: 12345,
-            length: 4096,
-        };
-        let wire = encode_run_read_open(&read).unwrap();
-        let decoded = |wire: &[u8]| {
-            decode_run_read_open(wire)
-                .map(|plan| (plan.object_key, plan.until, plan.offset, plan.length))
-                .map_err(failed)
-        };
-        assert_eq!(decoded(&wire), Ok((key.into(), 1 << 33, 12345, 4096)));
-        for end in 0..wire.len() {
-            let why = match end < 20 {
-                true => "run read open payload truncated",
-                false => "run read trailer truncated",
-            };
-            assert_eq!(decoded(&wire[..end]).err(), bug(why));
-        }
-        let mut long_key = wire.clone();
-        long_key[..4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(decoded(&long_key).err(), bug("run read key truncated"));
-        let mut not_text = wire.clone();
-        not_text[4] = 0xff;
-        assert_eq!(decoded(&not_text).err(), bug("run read key not utf-8"));
-    }
 }

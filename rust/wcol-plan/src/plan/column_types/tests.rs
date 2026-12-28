@@ -1,8 +1,8 @@
 use super::*;
 use wcol_data::catalog::TimeUnit;
-use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer;
 use wcol_parquet::footer_plan::Chunk;
+use wcol_parquet::Physical;
 
 fn leaf(physical: Physical, logical: Logical) -> Leaf {
     Leaf {

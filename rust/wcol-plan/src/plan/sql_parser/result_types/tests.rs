@@ -164,7 +164,7 @@ fn a_window_is_typed_as_its_function() {
 #[test]
 fn an_expression_is_typed_by_its_parts() {
     let day = Timestamp {
-        unit: TimeUnit::Seconds,
+        unit: TimeUnit::Micros,
         utc: false,
     };
     for (value, ty) in [
@@ -202,6 +202,7 @@ fn an_expression_is_typed_by_its_parts() {
         ("DATE_TRUNC('hour', at)", AT),
         ("DATE_TRUNC('minute', toDateTime(big))", Int64),
         ("DATE_DIFF('day', day, day)", Int53),
+        ("DATE_DIFF('millisecond', day, day)", Int64),
         ("ABS(small)", Int53),
         ("ABS(big)", Int64),
         ("SIGN(x)", Int32),

@@ -71,6 +71,20 @@ impl Ticks {
             Self::Of(unit) => 86_400 * 10i64.pow(u32::from(unit.digits())),
         }
     }
+
+    /// The greatest a column of them holds, a DATE an `i32` and a TIMESTAMP an `i64`: DuckDB's
+    /// `infinity`, and negated its `-infinity`.
+    pub fn infinity(self) -> i64 {
+        match self {
+            Self::Days => i32::MAX.into(),
+            Self::Of(_) => i64::MAX,
+        }
+    }
+
+    /// Whether `value` is one of the two infinities.
+    pub fn is_infinite(self, value: i64) -> bool {
+        value == self.infinity() || value == -self.infinity()
+    }
 }
 
 /// A date or time column that has a text, as DuckDB casts one to it.

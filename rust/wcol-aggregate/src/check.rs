@@ -3,7 +3,7 @@
 
 use crate::spill::{self, Parts};
 use crate::state::{Common, Last, Phase, RebuildWait, ReceiveWait, Source, SpillWait, Then};
-use crate::table::Part;
+use crate::table::{Find, Part};
 use crate::{Event, Reducer};
 
 /// What the event of a step grants: read before it.
@@ -50,8 +50,9 @@ pub(crate) fn after(r: &Reducer, before: Before) {
     );
     match &r.phase {
         Phase::Failed(_) => return,
-        Phase::Receiving { .. } => {
+        Phase::Receiving { intake, .. } => {
             assert!(unsent, "{over}");
+            assert_eq!(c.resident.table.find(), intake.find(), "how rows are taken");
             let streams = spill::of_streams(&c.setup.config.schema, &c.spills);
             spill::check_parts(&c.spills, streams);
         }
@@ -77,7 +78,10 @@ pub(crate) fn after(r: &Reducer, before: Before) {
             let sends = matches!(r.phase, Phase::Closing(Last::PassedRows));
             assert_eq!(sends, unsent, "passed rows sent twice, or not at all");
         }
-        Phase::Rebuilding { .. } | Phase::Sending { .. } => {}
+        Phase::Rebuilding { .. } => {
+            assert_eq!(c.resident.table.find(), Find::ByKey, "a rebuild combines");
+        }
+        Phase::Sending { .. } => {}
     }
     assert!(
         rows_wait(&r.phase) || !c.decoded.waiting(),

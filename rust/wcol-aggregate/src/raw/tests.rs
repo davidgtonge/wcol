@@ -327,7 +327,7 @@ fn a_q32_row_is_28_bytes_and_opens_to_its_states() {
         key_bytes: 24 * n,
     };
     let mut out = vec![0; crate::stream::HEADER_BYTES + bytes(2 * n)];
-    let section = frame::raw_parts(&s, room)[3];
+    let section = frame::raw_parts(&s, room).inputs;
     shape.put_head(&mut out[section..], &inputs);
     let mut held = RawRows::default();
     for part in [0..2, 2..n] {

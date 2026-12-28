@@ -28,7 +28,7 @@ pub(super) fn joined<'a>(left: &Expr<'a>, right: &Expr<'a>) -> Option<Expr<'a>> 
 /// WCOL has a column of.
 pub(super) fn cast<'a>(expr: Expr<'a>, to: CastType<'a>) -> Expr<'a> {
     match expr {
-        null if null.is_null_literal() => Expr::null_of(to.kind),
+        null if null.is_null_literal() => Expr::null_as(to),
         Expr::Str(_) if to.kind == CastKind::Text => expr,
         _ => Expr::Cast {
             expr: Box::new(expr),

@@ -184,6 +184,16 @@ impl Columns<'_, '_> {
                 (false, _) => Some(resolve(self, nth, expr)?),
             });
         }
+        let of_value =
+            |(expr, id): (&&Expr<'_>, &Option<u32>)| id.filter(|_| expr.written_null().is_none());
+        if let Some(value) = exprs.iter().zip(&ids).find_map(of_value) {
+            let beside = self.null_type(value);
+            for (expr, id) in exprs.iter().zip(&mut ids) {
+                if expr.written_null().is_some_and(|of| !of.joins(beside)) {
+                    *id = Some(self.null_like(value)?);
+                }
+            }
+        }
         let decimal = ids.iter().flatten().any(|&id| self.scale(id).is_some());
         let time = ids.iter().flatten().find_map(|&id| self.time_type(id));
         let (mut columns, mut scales) = (Vec::new(), Vec::new());

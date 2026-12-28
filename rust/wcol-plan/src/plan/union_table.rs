@@ -64,31 +64,42 @@ fn union_column(
     Ok((column, *print))
 }
 
-/// Casts each untyped NULL that `operands` select to the type of its column in the first of them
-/// that selects a value there, of `types`; whether there is one. As for
-/// [`cast_floats`], a query of a `*` is left as it is.
+/// Casts each NULL that `operands` select, untyped or of a type that does not join its column's,
+/// to that: in the first of them that selects a value there, or else a typed NULL, of `types`.
+/// Whether there is one. As for [`cast_floats`], a query of a `*` is left as it is.
 pub(crate) fn type_nulls<From>(
     operands: &mut [&mut Query<'_, From>],
     types: &[Vec<CastKind>],
 ) -> bool {
-    let nulls = |query: &Query<'_, From>, at: usize| {
+    fn selected<'q, 'a, From>(query: &'q Query<'a, From>, at: usize) -> Option<&'q Expr<'a>> {
         let star = query.select.iter().any(|item| item.expr.is_star());
-        !star && (query.select.get(at)).is_some_and(|item| item.expr == Expr::Null)
-    };
+        query
+            .select
+            .get(at)
+            .map(|item| &item.expr)
+            .filter(|_| !star)
+    }
     let columns = types.first().map_or(0, Vec::len);
     let given: Vec<Option<CastKind>> = (0..columns)
         .map(|at| {
-            let typed = |(query, _): &(&&mut Query<'_, From>, _)| !nulls(query, at);
-            let (_, types) = operands.iter().zip(types).find(typed)?;
-            types.get(at).copied()
+            let typed = operands.iter().zip(types).filter_map(|(query, types)| {
+                let expr = selected(query, at);
+                let written = expr.is_some_and(|expr| expr.written_null().is_some());
+                (expr != Some(&Expr::Null)).then_some((written, types.get(at)?))
+            });
+            typed.min_by_key(|(written, _)| *written).map(|(_, of)| *of)
         })
         .collect();
     let mut found = false;
     for query in operands {
         for (at, ty) in given.iter().enumerate() {
-            let Some(kind) = ty.filter(|_| nulls(query, at)) else {
+            let (Some(kind), Some(expr)) = (*ty, selected(query, at)) else {
                 continue;
             };
+            let apart = expr.written_null().is_some_and(|of| !of.joins(kind));
+            if *expr != Expr::Null && !apart {
+                continue;
+            }
             let typed = Expr::null_of(kind);
             // Beside keys it is one of them.
             if query.group_by.contains(&query.select[at].expr) {

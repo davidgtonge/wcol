@@ -312,11 +312,8 @@ pub(super) fn is_made_up(name: &str) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub struct CastType<'a> {
     pub kind: CastKind,
-    /// As written, which Trino's SQL is read by: it has fewer names for a type than DuckDB.
-    #[cfg_attr(
-        not(feature = "trino"),
-        expect(dead_code, reason = "only Trino's SQL is read by it")
-    )]
+    /// As written, which Trino's SQL is read by: it has fewer names for a type than DuckDB. Empty
+    /// of a type the query does not write, a subquery's NULL's.
     pub name: &'a str,
 }
 
@@ -340,6 +337,18 @@ pub enum CastKind {
     Interval,
     /// Any other, or no type at all.
     Other,
+}
+
+impl CastKind {
+    /// Whether values of both types may stand beside each other, one cast to the other's.
+    pub(in crate::plan) fn joins(self, other: Self) -> bool {
+        use CastKind::{Date, Decimal, Double, Int32, Int64, Timestamp};
+        let number = |kind| matches!(kind, Int32 | Int64 | Double | Decimal { .. });
+        match (self, other) {
+            (Date, Timestamp { utc }) | (Timestamp { utc }, Date) => !utc,
+            _ => self == other || (number(self) && number(other)),
+        }
+    }
 }
 
 /// By any of its names a type is one, so `CAST(x AS INT)` is a key's `CAST(x AS integer)`. A cast
@@ -585,14 +594,29 @@ impl<'a> Expr<'a> {
         }
     }
 
-    /// NULL of type `kind`: not cast, of one WCOL has no column of.
+    /// NULL of type `kind`, which the query does not write: [`Self::null_as`].
     pub(in crate::plan) fn null_of(kind: CastKind) -> Self {
-        match kind {
+        Self::null_as(CastType { kind, name: "" })
+    }
+
+    /// NULL of type `to`: not cast, of one WCOL has no column of.
+    pub(super) fn null_as(to: CastType<'a>) -> Self {
+        match to.kind {
             CastKind::Interval | CastKind::Other => Self::Null,
             _ => Self::Cast {
                 expr: Box::new(Self::Null),
-                to: CastType { kind, name: "" },
+                to,
             },
+        }
+    }
+
+    /// The type the query itself casts NULL to, if this is such a cast. It gives way to a type
+    /// beside it that it does not join ([`CastKind::joins`]): dbt's models write one for any
+    /// column. A subquery's does not, whose values would be refused there.
+    pub(in crate::plan) fn written_null(&self) -> Option<CastKind> {
+        match self {
+            Self::Cast { expr, to } if **expr == Self::Null && !to.name.is_empty() => Some(to.kind),
+            _ => None,
         }
     }
 

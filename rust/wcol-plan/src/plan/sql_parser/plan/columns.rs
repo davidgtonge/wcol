@@ -111,8 +111,22 @@ impl<'q, 'a> Columns<'q, 'a> {
             CastKind::Text => Type::Text,
             _ => Type::Int,
         };
-        let print = Some(null_print(of)).filter(|print| *print != Print::Plain);
+        self.null_printed(held, null_print(of))
+    }
+
+    /// The column that is NULL on every row, of column `like`'s type.
+    pub(super) fn null_like(&mut self, like: u32) -> Result<u32, PlanError> {
+        self.null_printed(self.ty(like).unwrap_or(Type::Int), self.print(like))
+    }
+
+    fn null_printed(&mut self, held: Type, print: Print) -> Result<u32, PlanError> {
+        let print = Some(print).filter(|print| *print != Print::Plain);
         self.add_printed(ColumnExpr::null(held), print)
+    }
+
+    /// The type of a NULL among column `id`'s values.
+    pub(super) fn null_type(&self, id: u32) -> CastKind {
+        null_type(self.print(id), self.ty(id).unwrap_or(Type::Int))
     }
 
     /// `expr` resolved, for an operand read more than once: each reading of a nested one would
@@ -134,10 +148,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 to: *to,
             },
             _ => match self.resolve(expr)? {
-                column if self.is_null(column) => {
-                    let held = self.expr(column).map_or(Type::Int, ColumnExpr::ty);
-                    Expr::null_of(null_type(self.print(column), held))
-                }
+                column if self.is_null(column) => Expr::null_of(self.null_type(column)),
                 column => Expr::Resolved {
                     column,
                     kind: self.number_kind(expr),

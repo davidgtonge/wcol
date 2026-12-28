@@ -74,7 +74,7 @@ impl Columns<'_, '_> {
                 Expr::Cast { to, .. } if to.kind == CastKind::Text => self.parts(value, parts),
                 _ => {
                     let id = self.resolve(value)?;
-                    let id = self.time_text(id)?.unwrap_or(id);
+                    let id = self.printed_text(id)?.unwrap_or(id);
                     self.part(id, parts)
                 }
             },
@@ -104,9 +104,13 @@ impl Columns<'_, '_> {
         }
     }
 
-    /// The text of column `id` if it is a DATE or TIMESTAMP, as DuckDB casts it.
-    pub(super) fn time_text(&mut self, id: u32) -> Result<Option<u32>, PlanError> {
+    /// The text of column `id` if it is a DATE, TIMESTAMP or truth, as DuckDB casts it.
+    pub(super) fn printed_text(&mut self, id: u32) -> Result<Option<u32>, PlanError> {
         let print = match self.print(id) {
+            Print::Boolean => {
+                let texts = ["true", "false"].map(|text| Value::Text(text.into()));
+                return self.of_truth(id, texts, None).map(Some);
+            }
             Print::Date => PrintedTime::Date,
             Print::Timestamp { unit, utc } => PrintedTime::Timestamp { unit, utc },
             Print::Plain | Print::Decimal { .. } | Print::Time { .. } | Print::Uuid => {

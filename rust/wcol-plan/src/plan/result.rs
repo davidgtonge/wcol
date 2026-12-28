@@ -188,13 +188,16 @@ pub(crate) fn row_export(
 /// The Parquet column of `result`, whose values are held as `held`: it means what it prints as. A
 /// column that prints as its file types it keeps that type whole, a text's annotation or a
 /// DECIMAL's precision; the catalog types a computed one as the integer the scan holds, so only
-/// its result column says it is a DATE, which is an INT32, or a TIMESTAMP.
+/// its result column says it is a DATE, which is an INT32, a TIMESTAMP or a BOOLEAN. A sum of
+/// truths is held as they are, and is a number.
 fn exported(result: &ResultColumn, held: ExportColumn) -> ExportColumn {
-    let physical = match result.print {
-        Print::Date => PhysicalType::Int32,
-        _ => held.physical,
+    let physical = match (result.print, held.physical) {
+        (Print::Date, _) => PhysicalType::Int32,
+        (Print::Boolean, _) => PhysicalType::Boolean,
+        (_, PhysicalType::Boolean) => PhysicalType::Int64,
+        (_, physical) => physical,
     };
-    let logical = match print(held.logical) == result.print {
+    let logical = match print(held.logical, physical) == result.print {
         true => held.logical,
         false => logical(result.print, physical),
     };
@@ -416,7 +419,7 @@ fn group_held(
 /// [`typed_step`](super::column_types::typed_step).)
 pub(crate) fn check_exported(items: &[OutputItem]) -> WcolResult<()> {
     let unsaid = |item: &&OutputItem| match item.print {
-        Print::Plain | Print::Date => false,
+        Print::Plain | Print::Boolean | Print::Date => false,
         Print::Timestamp { unit, .. } => unit == TimeUnit::Seconds,
         Print::Decimal { .. } | Print::Time { .. } | Print::Uuid => true,
     };

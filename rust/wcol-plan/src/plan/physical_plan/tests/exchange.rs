@@ -287,7 +287,8 @@ fn range_workers_scale_with_the_rows_width_on_workers() {
     assert_eq!(native(1_000_000_000, 0), Ok(128));
 }
 
-/// A key of few values gives no more range workers than it parts the rows into, on each host.
+/// A key of few values has a range worker for each of them, on each host, and one of one value
+/// has no ranges.
 #[test]
 fn a_key_of_few_values_has_fewer_range_workers() {
     for cross_slot in [CrossSlot::DoRpcWcs, CrossSlot::Thread] {
@@ -295,12 +296,14 @@ fn a_key_of_few_values_has_fewer_range_workers() {
             let key = (PhysicalType::Int64, Some((1, max)));
             let exporting = exporting(cross_slot);
             match sorted_export(key, 100_000_000, 0, Vec::new(), &exporting) {
-                Ok(Shape::RangeSort { splits, .. }) => splits.concat(),
-                shape => panic!("{shape:?}"),
+                Ok(Shape::RangeSort { splits, .. }) => Some(splits.concat()),
+                Ok(_) => None,
+                Err(error) => panic!("{error:?}"),
             }
         };
-        assert_eq!(splits(1), [Literal::Int(1)]);
-        assert_eq!(splits(3), [Literal::Int(1), Literal::Int(2)]);
+        assert_eq!(splits(1), None);
+        assert_eq!(splits(2), Some(vec![Literal::Int(2)]));
+        assert_eq!(splits(3), Some(vec![Literal::Int(2), Literal::Int(3)]));
     }
 }
 

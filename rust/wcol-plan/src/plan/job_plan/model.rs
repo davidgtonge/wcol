@@ -8,7 +8,6 @@ use crate::plan::query_dispatch::{parse_sql, plan_inlined, plan_logical_job, sql
 use crate::plan::refusal::refused;
 use crate::plan::sql_parser::{inline, KMeansOptions, Names};
 use wcol_data::error::WcolResult;
-use wcol_exec::program::result_columns::Print;
 
 /// A CREATE MODEL's one graph: scans that keep the rows of `query_sql` for k-means.
 #[cfg(feature = "kmeans")]
@@ -33,7 +32,7 @@ pub(super) fn plan_model(
         return Err(refused("CREATE MODEL query must produce rows"));
     };
     // K-means reads each feature's stored integer as its value.
-    if let Some(typed) = columns.iter().find(|column| column.print != Print::Plain) {
+    if let Some(typed) = columns.iter().find(|column| !column.print.is_stored()) {
         return Err(refused(format!(
             "CREATE MODEL takes plain numbers, and {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID",
             typed.name

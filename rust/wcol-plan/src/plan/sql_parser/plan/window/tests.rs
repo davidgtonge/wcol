@@ -2,6 +2,7 @@ use super::super::{plan_query, Body, Column, Numbers, OutputSource, WcolLogicalP
 use super::*;
 use crate::plan::sql_parser::{parse_query, unnest, FrameBound, OutputItem};
 use wcol_exec::program::compute::Value;
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{KeyOrder, SortKey};
 
 /// `a` and `b` integers, `t` text, `d` a DATE.

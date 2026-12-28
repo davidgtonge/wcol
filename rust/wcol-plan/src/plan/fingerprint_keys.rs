@@ -181,7 +181,7 @@ fn by_fingerprint(
         .map(|item| match item.source {
             OutputSource::Key(0) => Some(Carried::Text),
             OutputSource::Aggregate(index) if index < aggregates => {
-                (item.print == Print::Plain).then_some(Carried::Aggregate(index))
+                item.print.is_stored().then_some(Carried::Aggregate(index))
             }
             OutputSource::Aggregate(index) => {
                 match agg.computed.get((index - aggregates) as usize)? {

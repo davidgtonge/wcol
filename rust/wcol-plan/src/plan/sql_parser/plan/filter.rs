@@ -5,7 +5,7 @@ use super::literal::{column_literal, ColumnLiteral};
 use super::pattern::{like, matching};
 use super::{Columns, PlanError};
 use crate::plan::sql_parser::lower::between;
-use crate::plan::sql_parser::Expr;
+use crate::plan::sql_parser::{Expr, Function};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// The conditions `pred` is an AND of.
@@ -119,9 +119,18 @@ pub(super) fn collect_filter(
             });
         }
         Expr::Or(..) => out.extend(disjunction(pred, cols)?),
-        Expr::Call { .. } => out.push(matching(pred, false, cols)?),
-        // NOT of a pattern's match, NULL on NULL as the match is.
-        Expr::Not(call) => out.push(matching(call, true, cols)?),
+        Expr::Call { function, .. } if function.is_some_and(Function::matches) => {
+            out.push(matching(pred, false, cols)?);
+        }
+        // Any other function's number or truth, true where it is not 0.
+        Expr::Call { .. } => out.extend(cols.comparison(CmpOp::NotEq, pred, &Expr::Int(0))?),
+        // NOT of a function, NULL on NULL as the function is.
+        Expr::Not(call) => match call.as_ref() {
+            Expr::Call { function, .. } if !function.is_some_and(Function::matches) => {
+                out.extend(cols.comparison(CmpOp::Eq, call, &Expr::Int(0))?);
+            }
+            call => out.push(matching(call, true, cols)?),
+        },
         // Anything else (functions, arithmetic, bare columns) is not a predicate we can run;
         // dropping it would silently widen the result.
         _ => return Err(PlanError::Unsupported("predicate")),

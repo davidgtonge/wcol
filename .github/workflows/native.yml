@@ -49,9 +49,25 @@ jobs:
           node-version: 22
       - name: Format and lint
         run: npm run lint:rust
-      # Includes the memory-plateau harness (`--features memory-plateau`).
+      # Includes the memory-plateau harness (`--features memory-plateau`). A test that a signal ends
+      # leaves its memory in a file, named by its process and program.
       - name: Tests
-        run: npm run test:rust
+        run: |
+          mkdir -p "$RUNNER_TEMP/cores"
+          sudo sysctl -q -w kernel.core_pattern="$RUNNER_TEMP/cores/%p.%E"
+          ulimit -c unlimited
+          npm run test:rust
+      # One crash in some two hundred runs (2026-12-28) said nothing but SIGSEGV.
+      - name: Where a test crashed
+        if: failure()
+        run: |
+          shopt -s nullglob
+          for core in "$RUNNER_TEMP"/cores/*; do
+            command -v gdb > /dev/null || sudo apt-get install -qq -y gdb > /dev/null
+            program=$(basename "$core" | cut -d. -f2- | tr '!' /)
+            echo "$program"
+            gdb -batch -ex bt -ex 'info registers' -ex 'thread apply all bt 30' "$program" "$core" 2>&1 | tail -n 2000
+          done
       # The Python extension's own unit tests, which link Python and so are left out above: what
       # the extension decides without Python, tested where it is decided.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

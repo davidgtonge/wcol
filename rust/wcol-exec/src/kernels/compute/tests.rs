@@ -298,7 +298,8 @@ fn a_minute_past_int64_fails_and_a_wide_integer_widens() {
     let mut computing = Computing::open(&exprs, &[], |id| id < 3, limits(4)).unwrap();
     let error = computing.fill(&batch, None).unwrap_err();
     assert!(
-        (error.as_str()).contains("column 9 overflows its type at row 0"),
+        (error.as_str())
+            .contains("column 9 overflows its type, or the 64 bits WCOL holds it in, at row 0"),
         "{error}"
     );
     computing.fill(&batch, Some(&[0b1110])).unwrap();

@@ -81,7 +81,9 @@ fn rows_past_their_limit_are_no_failure() {
             answer,
             ..Runner::new(&sources, executor)
         };
-        let ran = run_job_on(&request, &job, |exec, tables| on.run_graph(exec, tables));
+        let ran = run_job_on(&on, &request, &job, |exec, tables| {
+            on.run_graph(exec, tables)
+        });
         ran.map(|ran| ran.map(drop))
     };
     for executor in executors() {

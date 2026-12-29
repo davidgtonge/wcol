@@ -75,6 +75,17 @@ pub enum JobPlan {
     Parquet(Stage, ParquetGraph),
 }
 
+impl JobPlan {
+    /// The graph it runs, or the footers' answer.
+    pub fn exec(&self) -> &ExecutionPlan {
+        match self {
+            Self::CreateModel { exec, .. }
+            | Self::Json(_, JsonGraph { exec, .. })
+            | Self::Parquet(_, ParquetGraph { exec, .. }) => exec,
+        }
+    }
+}
+
 /// Where a graph comes among its job's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -150,7 +161,17 @@ fn needs_iceberg(request: &JobRequest) -> bool {
 /// ([`Stage::Step`]) gave in the order they ran: root rows, or a table's footers. Planned again
 /// from the job alone, as each was: a new attempt runs every step again.
 pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
-    json_at_root(plan_graph(host, steps)?, host.job.hints.host)
+    plan_next_within(host, steps, None)
+}
+
+/// [`plan_next`], with at most `most_tasks` tasks in each stage of that graph but its scans, for a
+/// host without the memory to open more. A count that the job fixes stays.
+pub fn plan_next_within(
+    host: &PlanRequest,
+    steps: &[&[u8]],
+    most_tasks: Option<u32>,
+) -> WcolResult<JobPlan> {
+    json_at_root(plan_graph(host, steps, most_tasks)?, host.job.hints.host)
 }
 
 /// `plan`, a JSON job's last graph made to write the client JSON where its root can.
@@ -190,11 +211,15 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
         .collect())
 }
 
-/// [`plan_next`] for a host that hands a JSON job's rows on, typed ([`answer_types`]): every sink
+/// [`plan_next_within`] for a host that hands a JSON job's rows on, typed ([`answer_types`]): every sink
 /// of its last graph sends some of them as row frames, one if they are in order.
 #[cfg(feature = "native")]
-pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
-    let mut plan = plan_graph(host, steps)?;
+pub fn plan_rows(
+    host: &PlanRequest,
+    steps: &[&[u8]],
+    most_tasks: Option<u32>,
+) -> WcolResult<JobPlan> {
+    let mut plan = plan_graph(host, steps, most_tasks)?;
     if let JobPlan::Json(Stage::Last, graph) = &mut plan {
         crate::plan::execution_graph::write_rows_at_producers(&mut graph.exec);
     }
@@ -224,8 +249,8 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
     }
 }
 
-/// The next graph of [`plan_next`], a JSON job's last with a root that sends row frames.
-fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
+/// The next graph of [`plan_next_within`], a JSON job's last with a root that sends row frames.
+fn plan_graph(host: &PlanRequest, steps: &[&[u8]], most_tasks: Option<u32>) -> WcolResult<JobPlan> {
     let &PlanRequest {
         max_nodes, ref job, ..
     } = host;
@@ -235,7 +260,10 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
             "max_nodes {max_nodes} exceeds host limit of {host_stream_cap} input streams per node"
         )));
     }
-    let config = job_config(host)?;
+    let mut config = job_config(host)?;
+    if let Some(tasks) = most_tasks {
+        config.at_most(tasks);
+    }
     match &job.request {
         #[cfg(not(feature = "kmeans"))]
         JobRequest::CreateModel { .. } => Err(refused(

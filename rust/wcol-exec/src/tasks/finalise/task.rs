@@ -286,6 +286,10 @@ impl FinaliseTask {
                 (GroupOrder::KEYS, steps.iter().collect())
             }
         };
+        let order = match sink {
+            FinaliseSink::Parquet { .. } => order.free(),
+            _ => order,
+        };
         let mut tail = Tail::open(&program.input, &steps, sink, slot_bytes)?;
         let input = match &program.input {
             FinaliseInput::Merge(merge) => {

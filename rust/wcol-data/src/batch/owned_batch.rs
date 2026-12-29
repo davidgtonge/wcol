@@ -118,15 +118,11 @@ impl OwnedWcolBatch {
         Ok(())
     }
 
-    /// `other`'s columns after this batch's: the same rows, side by side.
-    /// `other` holds no dictionary ids, so its columns need none of this batch's scope.
+    /// `other`'s columns after this batch's: the same rows, side by side. They come into this
+    /// batch's scope, so a dictionary of `other`'s must be its column's in every batch of it.
     pub fn append_columns(&mut self, other: Self) -> WcolResult<()> {
         if other.row_count != self.row_count {
             return Err("appended columns of another row count".into());
-        }
-        let dictionary = |col: &OwnedColumn| matches!(col.data, OwnedData::DictId { .. });
-        if other.columns.iter().any(dictionary) {
-            return Err("appended columns of dictionary ids".into());
         }
         self.columns.extend(other.columns);
         Ok(())

@@ -33,7 +33,7 @@ use crate::tasks::reduce;
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
-use crate::tasks::row_spill::{self, RowSpill};
+use crate::tasks::row_spill::{self, First, RowSpill};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{Grant, GrowPlan, Room, RunParts};
 
@@ -363,7 +363,7 @@ impl FinaliseTask {
                     room: Room::new(spill_floor(&keys)),
                     spill: Some(keys)
                         .filter(|keys| !keys.is_empty())
-                        .map(|keys| RowSpill::new(vec![keys], parts)),
+                        .map(|keys| RowSpill::new(vec![keys], First::Given, parts)),
                     scopes: Scopes::default(),
                     copied: 0,
                 }))

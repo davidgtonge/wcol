@@ -2,7 +2,7 @@
 //! key, a batch of pairs at a time, sifted and offered to the output.
 
 use wcol_data::error::WcolResult;
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{OwnedWcolBatch, WcolBatch};
 
 use super::sending::Sift;
 use super::{JoinTask, Probing, Stage};
@@ -225,27 +225,57 @@ impl JoinTask {
         sending.offer(rows, sift)
     }
 
-    /// Every probe row is joined: the next build rows of no match, their probe columns NULL, where
-    /// the join keeps them, then the next rows.
+    /// Every probe row is joined: the next build rows of no match, where the join keeps them, then
+    /// the next rows.
     pub(super) fn finish_probe(&mut self) -> WcolResult<()> {
-        let unmatched = match (self.kind, &mut self.stage) {
-            (JoinKind::Full | JoinKind::Outer(Side::Build), Stage::Probing(probing)) => {
-                probing.table.take_unmatched(self.batch_rows)
-            }
-            _ => Vec::new(),
+        let Stage::Probing(probing) = &mut self.stage else {
+            return Err("a probe with no table".into());
         };
-        let (Stage::Probing(probing), false) = (&self.stage, unmatched.is_empty()) else {
+        let unmatched = match self.kind.keeps_build() {
+            true => probing.table.take_unmatched(self.batch_rows),
+            false => Vec::new(),
+        };
+        if unmatched.is_empty() {
             return self.next_rows();
-        };
-        let mut present = self.no_rows.probe.clone();
-        present.push_null_row();
+        }
         let mut views = Vec::new();
-        let mut rows = OwnedWcolBatch::empty();
-        rows.refill_from(&present.view_with(&mut views), &vec![0; unmatched.len()])?;
-        let mut views = Vec::new();
-        let mut build = OwnedWcolBatch::empty();
-        build.refill_from(&probing.table.rows().view_with(&mut views), &unmatched)?;
-        rows.append_columns(build)?;
-        self.sending.offer(rows, None)
+        let build = probing.table.rows().view_with(&mut views);
+        self.sending
+            .offer(alone(&self.no_rows.probe, &build, &unmatched)?, None)
     }
+
+    /// Offer the next of the build rows known to match nothing as they came: whether one was left.
+    pub(super) fn send_unmatched(&mut self) -> WcolResult<bool> {
+        let Some((rows, from)) = self.unmatched.front_mut() else {
+            return Ok(false);
+        };
+        let mut views = Vec::new();
+        let view = rows.view_with(&mut views);
+        let mut next: Vec<usize> = (*from..view.row_count).take(self.batch_rows).collect();
+        next.truncate(fitting(&[(&view, &next)]));
+        let joined = alone(&self.no_rows.probe, &view, &next)?;
+        *from += next.len();
+        if *from == view.row_count {
+            self.unmatched.pop_front();
+        }
+        self.sending.offer(joined, None)?;
+        Ok(true)
+    }
+}
+
+/// Build rows `which` of `build`, joined to no row: the columns of `no_probe_rows` are NULL.
+fn alone(
+    no_probe_rows: &OwnedWcolBatch,
+    build: &WcolBatch<'_>,
+    which: &[usize],
+) -> WcolResult<OwnedWcolBatch> {
+    let mut null_row = no_probe_rows.clone();
+    null_row.push_null_row();
+    let mut views = Vec::new();
+    let mut rows = OwnedWcolBatch::empty();
+    rows.refill_from(&null_row.view_with(&mut views), &vec![0; which.len()])?;
+    let mut kept = OwnedWcolBatch::empty();
+    kept.refill_from(build, which)?;
+    rows.append_columns(kept)?;
+    Ok(rows)
 }

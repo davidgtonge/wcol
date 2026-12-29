@@ -771,6 +771,71 @@ fn a_sorted_export_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
     }
 }
 
+/// A LEFT JOIN that builds its left side answers in little memory whatever that side's keys: rows
+/// of no key, which it sends on unheld, and many rows of one key, whose part builds the right side.
+/// Held, either was refused at both budgets.
+#[test]
+fn a_left_join_of_skewed_keys_answers_in_little_memory() {
+    let folder = std::env::temp_dir().join(format!("wcol-skewed-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let write = |tables, sql: &str, name: &str, budget: u64| {
+        let to = folder.join(name);
+        let query = Query::new(
+            Arc::new(Tables::open(tables).unwrap()),
+            sql,
+            Limits::new(1, budget),
+        );
+        let ran = query.export(
+            Target::File(to.clone()),
+            None,
+            Order::Tiers.into(),
+            &AtomicBool::new(false),
+            |target| Unfinished::begin(target, &Progress::default()),
+        );
+        ran.map(|_| to)
+    };
+    let hits = || vec![Table::new("hits", vec![hits_subset_path()])];
+    let id = "CAST(WatchID AS VARCHAR)";
+    let wide = format!(
+        "SELECT WatchID AS k, CONCAT({}) AS v FROM hits",
+        [id; 8].join(", ")
+    );
+    let right = write(hits(), &wide, "right.parquet", 4 << 30).unwrap();
+    for (name, others) in [("no-key.parquet", "NULL"), ("one-key.parquet", "1")] {
+        let skewed = format!(
+            "SELECT CASE WHEN WatchID % 10 = 0 THEN WatchID ELSE {others} END AS k, \
+             CONCAT({}) AS t FROM hits",
+            [id; 4].join(", ")
+        );
+        let left = write(hits(), &skewed, name, 4 << 30).unwrap();
+        let answer = |budget| {
+            let tables = [("a", &left), ("b", &right)];
+            let tables = tables.map(|(name, path)| Table::new(name, vec![path.clone()]));
+            let join = "SELECT COUNT(*) AS n, COUNT(b.v) AS found, MAX(a.t) AS t \
+                        FROM a LEFT JOIN b ON a.k = b.k";
+            let joined = write(tables.to_vec(), join, "joined.parquet", budget)
+                .unwrap_or_else(|why| panic!("{name}, {} MiB: {why}", budget >> 20));
+            let read = FileRun {
+                table: "t",
+                types: &[],
+                batch_rows: BATCH_ROWS,
+                nodes: 1,
+                executor: Order::Tiers.into(),
+                budget: None,
+                hash_reducers: None,
+            };
+            let rows = table_answer(&joined, "SELECT * FROM t", &read).unwrap();
+            std::fs::remove_file(&joined).unwrap();
+            rows
+        };
+        let whole = answer(4 << 30);
+        for mib in [96, 128] {
+            assert_eq!(answer(mib << 20), whole, "{name}, {mib} MiB");
+        }
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// More memory never refuses what less answered: a graph of more tasks a stage is taken only once it
 /// leaves room past its floors for a page of long texts, which its scan has no other place for.
 /// With floors that only fit, this was refused at 132 and 136 MiB, 160 and 164, and 208 and 212.

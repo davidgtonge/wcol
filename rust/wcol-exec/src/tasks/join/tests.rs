@@ -852,18 +852,73 @@ fn payloads_and_texts(bytes: &[u8]) -> (Vec<PayloadAndText>, bool) {
     (rows, ids)
 }
 
-/// Build rows of one key have nowhere to go: with no room for them the join is refused, though
-/// they spilled once, as only that told their keys.
+/// Rows of one key have nowhere to go, but only one side's must fit: with no room, a join that may
+/// build either side of a part sends the rows it does with room for all, whichever side has a key
+/// of many rows. A SEMI or ANTI join needs its build side's to fit, and any join one side's.
 #[test]
-fn build_rows_of_one_key_with_no_room_are_refused() {
-    let build: SideRows = (0..20_000).map(|i| (Some(7), i)).collect();
-    let probe = keyed(&[(7, 1), (8, 2)]);
-    let mut inputs = streams(&build, 1, 5);
-    inputs.extend(streams(&probe, 1, 0));
-    let program = program(1, 1, 1024, RowSend::Coordinator);
-    let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
-    let refused = run_within(&mut task, &inputs, 1, 0).unwrap_err();
-    assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
+fn only_one_side_s_rows_of_a_key_must_fit() {
+    let many: SideRows = (0..20_000)
+        .map(|i| (Some(if i % 10 == 0 { i } else { 7 }), i % 1000))
+        .collect();
+    let few: SideRows = (0..5_000).map(|i| (Some(i), i % 1000)).collect();
+    let joined = |kind, build, probe, residual, room| {
+        let mut inputs = streams(build, 2, 5);
+        inputs.extend(streams(probe, 2, 0));
+        let program = of_kind(program(2, 2, 1024, RowSend::Coordinator), kind, residual);
+        let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
+        run_within(&mut task, &inputs, 1, room)
+            .map(|(out, spilled)| (joined_rows(&out[0]), spilled))
+    };
+    for kind in KINDS {
+        for residual in [false, true] {
+            for (build, probe) in [(&many, &few), (&few, &many)] {
+                let at = format!("{kind:?}, residual {residual}, {} build rows", build.len());
+                let within = joined(kind, build, probe, residual, 0);
+                if build.len() == many.len() && matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+                    assert_eq!(within.unwrap_err().class(), ErrorClass::Refused, "{at}");
+                    continue;
+                }
+                let (rows, spilled) = within.unwrap();
+                let (want, _) = joined(kind, build, probe, residual, u64::MAX).unwrap();
+                assert!(rows == want, "{at}");
+                assert!(spilled > 0, "{at} spilled nothing");
+            }
+        }
+        let refused = joined(kind, &many, &many, false, 0).unwrap_err();
+        assert_eq!(
+            refused.class(),
+            ErrorClass::Refused,
+            "{kind:?}: {refused:?}"
+        );
+    }
+}
+
+/// Build rows whose key matches nothing are sent as they come, not held: any number of them take
+/// no room and spill nothing. A key compared NULL-safe does match, so its rows are held.
+#[test]
+fn build_rows_of_no_key_take_no_room() {
+    let build: SideRows = (0..100_000)
+        .map(|i| ((i % 1000 == 0).then_some(i), i % 1000))
+        .collect();
+    let probe: SideRows = (0..500).map(|i| ((i != 0).then_some(i * 100), i)).collect();
+    let mut inputs = streams(&build, 2, 5);
+    inputs.extend(streams(&probe, 2, 0));
+    for kind in [JoinKind::Outer(Side::Build), JoinKind::Full] {
+        let mut program = of_kind(program(2, 2, 1024, RowSend::Coordinator), kind, false);
+        let mut within = |null_safe| {
+            program.keys[0].null_safe = null_safe;
+            let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
+            run_within(&mut task, &inputs, 1, 0)
+        };
+        let (out, spilled) = within(false).unwrap();
+        assert_eq!(spilled, 0, "{kind:?}");
+        assert!(
+            joined_rows(&out[0]) == oracle_of(kind, &build, &probe, |_, _| true),
+            "{kind:?}"
+        );
+        // The probe row of no key pairs with 99,900 build rows.
+        assert!(within(true).unwrap().1 > 0, "{kind:?}");
+    }
 }
 
 /// A long text, of an entry or a row that a join copies for each row it is joined to.

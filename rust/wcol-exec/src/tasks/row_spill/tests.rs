@@ -90,7 +90,7 @@ fn a_part_holds_its_keys_rows_in_the_order_they_came() {
     let key = |place: i64| place * 31 % 1000 - 1;
     for deep in [false, true] {
         let (mut spill, mut runs) = (
-            RowSpill::new(vec![vec![KEY]], RunParts::Any),
+            RowSpill::new(vec![vec![KEY]], First::Given, RunParts::Any),
             HashMap::new(),
         );
         assert!(matches!(spill.next_step().unwrap(), Step::Send));
@@ -133,7 +133,7 @@ fn a_part_holds_its_keys_rows_in_the_order_they_came() {
 #[test]
 fn a_part_of_one_key_does_not_split() {
     let (mut spill, mut runs) = (
-        RowSpill::new(vec![vec![KEY]], RunParts::Any),
+        RowSpill::new(vec![vec![KEY]], First::Given, RunParts::Any),
         HashMap::new(),
     );
     assert!(spill.splits());
@@ -148,7 +148,7 @@ fn a_part_of_one_key_does_not_split() {
 #[test]
 fn an_operations_block_moves_out_and_back() {
     let (mut spill, mut runs) = (
-        RowSpill::new(vec![vec![KEY]], RunParts::Any),
+        RowSpill::new(vec![vec![KEY]], First::Given, RunParts::Any),
         HashMap::new(),
     );
     assert!(spill.lend_block().is_none());
@@ -185,14 +185,14 @@ fn an_operations_block_moves_out_and_back() {
 #[test]
 fn a_failed_operation_may_be_retried() {
     let (mut spill, mut runs) = (
-        RowSpill::new(vec![vec![KEY]], RunParts::Any),
+        RowSpill::new(vec![vec![KEY]], First::Given, RunParts::Any),
         HashMap::new(),
     );
     spill.start(vec![rows(0..100, |place| place)]).unwrap();
     assert!(spill.write().unwrap());
     let failed = spill.complete(RunOutcome::Failed).unwrap_err();
     assert_eq!(failed.class(), ErrorClass::Retryable);
-    let mut spill = RowSpill::new(vec![vec![KEY]], RunParts::Any);
+    let mut spill = RowSpill::new(vec![vec![KEY]], First::Given, RunParts::Any);
     spill_rows(&mut spill, vec![rows(0..100, |place| place)], &mut runs);
     assert!(spill.next_part().unwrap());
     assert!(matches!(spill.next_step().unwrap(), Step::Wait));
@@ -237,19 +237,38 @@ fn a_parts_own_parts_are_read_back_before_the_rest() {
     assert_eq!(queue, [part(1, 2), part(1, 1), part(2, 6), part(2, 5)]);
 }
 
-/// Rows split while a digit is left that their hashes may differ by.
+/// Rows split while a digit is left that their hashes may differ by: those of the first side, or
+/// of either where either may come first.
 #[test]
 fn rows_split_until_one_hash_or_no_digit_is_left() {
-    let splits = |digit, hashes| {
-        let part = Part {
-            hashes,
-            ..Part::new(digit)
-        };
-        part.splits()
+    let part = |digit, hashes| Part {
+        hashes,
+        ..Part::new(digit)
     };
-    assert!(splits(DIGITS - 1, Hashes(1, 2)));
-    assert!(!splits(DIGITS, Hashes(1, 2)));
-    assert!(!splits(1, Hashes(2, 2)));
+    let (many, one) = (Hashes(1, 2), Hashes(2, 2));
+    for first in [First::Given, First::Smaller] {
+        assert!(part(DIGITS - 1, [many, one]).splits(first));
+        assert!(!part(DIGITS, [many, many]).splits(first));
+        assert!(!part(1, [one, one]).splits(first));
+    }
+    assert!(!part(1, [one, many]).splits(First::Given));
+    assert!(part(1, [one, many]).splits(First::Smaller));
+}
+
+/// The smaller side of a part comes first, the input's first of equals, unless that is given.
+#[test]
+fn a_parts_smaller_side_comes_first() {
+    let first = |bytes: [u64; SIDES], first| {
+        let part = Part {
+            extents: bytes.map(|end| vec![Extent { run: 0, at: 0, end }]),
+            ..Part::new(1)
+        };
+        part.first(first)
+    };
+    assert_eq!(first([9, 5], First::Smaller), 1);
+    assert_eq!(first([5, 9], First::Smaller), 0);
+    assert_eq!(first([5, 5], First::Smaller), 0);
+    assert_eq!(first([9, 5], First::Given), 0);
 }
 
 /// A task asks for room once what it holds passes what it has: for its rows, which it spills if

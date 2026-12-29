@@ -285,6 +285,31 @@ pub(crate) fn fitting(sides: &[(&WcolBatch<'_>, &[usize])]) -> usize {
     fits.count().max(1)
 }
 
+/// Whether `column` is NULL in `row`.
+fn is_null(column: &WcolColumn<'_>, row: usize) -> bool {
+    (column.present().get(row)).is_some_and(|&present| present == 0)
+}
+
+/// `rows`' rows that may match by `key`'s build side, and those that match nothing.
+pub(super) fn parted_by_match(rows: &WcolBatch<'_>, key: &[KeyPair]) -> (Vec<usize>, Vec<usize>) {
+    let columns: Vec<_> = (key.iter())
+        .filter_map(|pair| {
+            let column = rows.columns.iter().find(|c| c.column() == pair.build);
+            column.map(|column| (column, pair.null_safe))
+        })
+        .collect();
+    let may_match = |&row: &usize| {
+        (columns.iter()).all(|&(column, null_safe)| null_safe || !is_null(column, row))
+    };
+    let all = 0..rows.row_count;
+    let unmatched: Vec<usize> = all.clone().filter(|row| !may_match(row)).collect();
+    let matching = match unmatched.is_empty() {
+        true => all.collect(),
+        false => all.filter(may_match).collect(),
+    };
+    (matching, unmatched)
+}
+
 /// Each row's key of some columns, written so that two rows' keys are equal exactly when their
 /// bytes are: for each part, whether it is NULL, then an integer's 8 bytes, or a text's length
 /// and bytes.
@@ -328,10 +353,7 @@ impl Keys {
         };
         for row in 0..n {
             for &(column, null_safe) in &columns {
-                let null = column
-                    .present()
-                    .get(row)
-                    .is_some_and(|&present| present == 0);
+                let null = is_null(column, row);
                 keys.bytes.push(u8::from(null));
                 keys.present[row] &= null_safe || !null;
                 match column {

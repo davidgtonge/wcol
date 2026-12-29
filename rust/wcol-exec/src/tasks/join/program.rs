@@ -143,6 +143,24 @@ pub fn joins_on(physical: PhysicalType) -> bool {
     matches!(physical, Boolean | Int32 | Int64) || physical.is_bytes()
 }
 
+impl JoinKind {
+    /// The kind that keeps the same rows once the table holds the other side's, if one does: a
+    /// SEMI or ANTI join keeps probe rows alone.
+    pub(super) fn sides_swapped(self) -> Option<Self> {
+        match self {
+            Self::Inner | Self::Full => Some(self),
+            Self::Outer(Side::Build) => Some(Self::Outer(Side::Probe)),
+            Self::Outer(Side::Probe) => Some(Self::Outer(Side::Build)),
+            Self::Semi | Self::Anti => None,
+        }
+    }
+
+    /// Whether it keeps the build rows of no match.
+    pub(super) fn keeps_build(self) -> bool {
+        matches!(self, Self::Full | Self::Outer(Side::Build))
+    }
+}
+
 /// The place of `kind` in [`KINDS`].
 fn kind_tag(kind: JoinKind) -> u8 {
     match kind {

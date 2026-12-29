@@ -1,3 +1,4 @@
+//! An EXISTS that reads nothing of the query around it, as a value ([`exists_alone`]).
 //! EXISTS and IN in a WHERE, fused with the query that reads them or with the grouped query it
 //! reads ([`semi_join`]), or an EXISTS as IN of the keys its rows have ([`exists_to_in`]); and a
 //! nested query split on what its WHERE reads of the query around it ([`correlate`]).
@@ -5,14 +6,43 @@
 use super::fuse::{conjunction, conjuncts, fuse, of_keys, Branch, Keep, Nulls};
 use super::inline::grouped;
 use super::lower::same_name;
+use super::nest_join::names_outer;
 use super::unnest::{
     branch_read, branch_through, column_of, covers, derived, nests, output_expr, reads, resolve,
     Ctes,
 };
+use super::walk::{exprs_mut, visit_mut, visit_queries};
 use super::{
     AggFn, Expr, Ident, PlanError, Query, SelectItem, Source, Subquery, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
+
+/// Each `EXISTS (inner)` in `query`, or in one nested in it, whose `inner` reads nothing of the
+/// queries around it, as `(SELECT 1 FROM (inner) LIMIT 1) IS NOT NULL`, one value for every row.
+pub(super) fn exists_alone(query: &mut Written<'_>) {
+    visit_queries(query, &mut |query| {
+        for expr in exprs_mut(query) {
+            visit_mut(expr, &mut |expr| {
+                if let Expr::Exists { query, negated } = expr {
+                    if !names_outer(&query.query, &[]) {
+                        *expr = is_there(&query.query, *negated);
+                    }
+                }
+                true
+            });
+        }
+    });
+}
+
+/// Whether `rows` has a row, or if `negated` whether it has none.
+fn is_there<'a>(rows: &Written<'a>, negated: bool) -> Expr<'a> {
+    let mut first = Written::plain(vec![Expr::Int(1)], derived(rows.clone()));
+    first.limit = Some(1);
+    Expr::IsNull {
+        left: Box::new(Expr::Subquery(Subquery::made(first))),
+        negated: !negated,
+    }
+}
 
 /// A conjunct of a WHERE that keeps the rows whose `columns` equal, in order, the `keys` of a
 /// grouped query of the outer query's source, or those whose do not: EXISTS correlated on

@@ -302,7 +302,7 @@ fn asks_only(conjunct: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
 
 /// Whether `query`, or a query in it, names a column of a table that neither it reads nor a query
 /// around it that reads `around`.
-fn names_outer(query: &Written<'_>, around: &[Ident<'_>]) -> bool {
+pub(super) fn names_outer(query: &Written<'_>, around: &[Ident<'_>]) -> bool {
     let own = [around, &tables_of(&query.from.source, query.alias)].concat();
     let outer =
         |expr: &Expr<'_>| matches!(expr, Expr::Qualified { table, .. } if !named(*table, &own));

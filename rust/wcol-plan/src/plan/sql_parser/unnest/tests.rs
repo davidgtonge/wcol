@@ -405,10 +405,6 @@ fn rewrites_a_join_to_a_query_of_one_key_as_in() {
 
 #[test]
 fn refuses_what_it_does_not_rewrite_by_name() {
-    refuses(
-        "SELECT k FROM t WHERE EXISTS (SELECT 1 FROM t WHERE a = 1)",
-        "but on an equality",
-    );
     for (clauses, refused) in [
         (
             "SELECT COUNT(*) FROM t e WHERE e.k = h.k",
@@ -448,6 +444,37 @@ fn refuses_what_it_does_not_rewrite_by_name() {
         "SELECT * FROM t EXCEPT SELECT * FROM t",
         "INTERSECT or EXCEPT",
     );
+}
+
+/// One whose query reads nothing of the queries around it is one value, wherever it stands; one that
+/// does, however far out, is not.
+#[test]
+fn an_exists_of_its_own_tables_alone_is_whether_its_first_row_is() {
+    let value = |rows: &str| format!("(SELECT 1 FROM ({rows}) LIMIT 1) IS");
+    for rows in [
+        "SELECT 1 FROM t WHERE a = 1",
+        "SELECT COUNT(*) FROM t e LIMIT 0",
+        "SELECT e.k FROM t e WHERE e.a = 1 GROUP BY e.k HAVING MAX(e.b) > 2 OFFSET 2",
+    ] {
+        let is = value(rows);
+        for (exists, there) in [("EXISTS", "NOT NULL"), ("NOT EXISTS", "NULL")] {
+            rewrites(
+                &format!(
+                    "SELECT k, {exists} ({rows}) AS e FROM t h WHERE a = 1 OR {exists} ({rows})"
+                ),
+                &format!("SELECT k, {is} {there} AS e FROM t h WHERE a = 1 OR {is} {there}"),
+            );
+        }
+    }
+    for outer in [
+        "SELECT 1 FROM t e WHERE e.k > 1 OR e.a = h.a",
+        "SELECT 1 FROM t e WHERE e.k IN (SELECT u.k FROM u WHERE u.a = h.a)",
+    ] {
+        refuses(
+            &format!("SELECT k FROM t h WHERE EXISTS ({outer})"),
+            "but on an equality",
+        );
+    }
 }
 
 /// A WITH query's body stays where its table is not another WITH query: a JOIN reads it by name.

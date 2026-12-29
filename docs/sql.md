@@ -59,13 +59,14 @@ Runs:
 
 - `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`, as in `WHERE ts > (SELECT MAX(ts) FROM loaded)`. A value of no rows is a NULL of its column's type, and one of several is an error.
 - A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
-- `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
+- `[NOT] EXISTS` of a query of any shape that reads nothing of the outer row, wherever a condition or a value may be.
+- `[NOT] EXISTS` in `WHERE` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
 
 Refused:
 
 - `ANY`, `ALL` and `(a, b) IN (SELECT …)`.
-- `EXISTS`, or an `IN` that depends on the outer row, inside an `OR`; `EXISTS` in `SELECT`.
-- `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
+- An `EXISTS` or `IN` that depends on the outer row, inside an `OR` or in `SELECT`.
+- An `EXISTS` that depends on the outer row, of an aggregate or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
 - A subquery of a `TIME` or `UUID` column, or of a `TIMESTAMP` in nanoseconds.
 - The `DATE` or `TIMESTAMP` of a subquery in `HAVING`.
@@ -92,7 +93,7 @@ Refused:
 - `DISTINCT`, `GROUPS`, other `RANGE` frames, and a window made of a named one: `OVER (w ORDER BY x)`.
 - A window in `WHERE`: write `QUALIFY`.
 - `QUALIFY` by the alias of anything but a window or a group's value, or by an alias that is a column's name too, which DuckDB reads as the column.
-- `EXISTS`, or a subquery that depends on the outer row, in `QUALIFY` or in the `ORDER BY` of a query with one.
+- A subquery that depends on the outer row, in `QUALIFY` or in the `ORDER BY` of a query with one.
 
 ## Aggregates, `ORDER BY` and `LIMIT`
 

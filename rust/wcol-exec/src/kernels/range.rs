@@ -62,10 +62,11 @@ impl RangePartitionPlan {
 }
 
 /// One batch per partition. Empty partitions are empty batches. Each row's keys are compared
-/// where they lie: partitioning allocates nothing a row.
+/// where they lie: partitioning allocates nothing a row. A batch of one partition's rows is that
+/// one's as it is, so that rows nearly all of one range cost no copy.
 pub(crate) fn split_owned_batch(
     plan: &RangePartitionPlan,
-    batch: &OwnedWcolBatch,
+    batch: OwnedWcolBatch,
 ) -> WcolResult<Vec<OwnedWcolBatch>> {
     let mut staging = vec![Vec::new(); plan.partitions as usize];
     if batch.row_count() > 0 {
@@ -75,8 +76,14 @@ pub(crate) fn split_owned_batch(
         for row in 0..view.row_count {
             staging[partition_for_row(&keys, row, plan)?].push(row);
         }
+        let has_all = |rows: &Vec<usize>| rows.len() == batch.row_count();
+        if let Some(only) = staging.iter().position(has_all) {
+            let mut parts: Vec<_> = staging.iter().map(|_| OwnedWcolBatch::empty()).collect();
+            parts[only] = batch;
+            return Ok(parts);
+        }
     }
-    split_rows(batch, staging)
+    split_rows(&batch, staging)
 }
 
 /// `batch`'s rows as one batch a part, each of the rows `parts` lists for it. Empty parts are
@@ -238,7 +245,7 @@ mod tests {
             RangePartitionPlan::new(vec![key(true, false)], 2, vec![vec![Some(Literal::Int(5))]])
                 .unwrap();
         let batch = i64_batch(&[Some(10), Some(1), None]);
-        let parts = split_owned_batch(&plan, &batch).unwrap();
+        let parts = split_owned_batch(&plan, batch.clone()).unwrap();
         assert_eq!(parts[0].row_count(), 1);
         assert_eq!(parts[1].row_count(), 2);
         let mut cols = Vec::new();
@@ -279,9 +286,25 @@ mod tests {
                     });
                     expected[partition] += 1;
                 }
-                let parts = split_owned_batch(&plan, &batch).unwrap();
+                let parts = split_owned_batch(&plan, batch.clone()).unwrap();
                 let found: Vec<usize> = parts.iter().map(OwnedWcolBatch::row_count).collect();
                 assert_eq!(found, expected, "{splits} splits, descending: {descending}");
+            }
+        }
+    }
+
+    /// The rows of a batch all in one partition are there as they came, the others empty.
+    #[test]
+    fn a_batch_of_one_partitions_rows_stays_whole() {
+        let split = vec![vec![Some(Literal::Int(5))]];
+        let plan = RangePartitionPlan::new(vec![key(false, false)], 2, split).unwrap();
+        for (rows, only) in [([4, 1, 2], 0), ([7, 5, 6], 1)] {
+            let parts = split_owned_batch(&plan, i64_batch(&rows.map(Some))).unwrap();
+            assert_eq!((parts.len(), parts[1 - only].row_count()), (2, 0));
+            let mut columns = Vec::new();
+            match &parts[only].view_with(&mut columns).columns[0] {
+                WcolColumn::I64 { values, .. } => assert_eq!(*values, IntValues::I64(&rows)),
+                _ => panic!("expected i64"),
             }
         }
     }
@@ -300,7 +323,9 @@ mod tests {
             (&int, float),
         ] {
             let plan = RangePartitionPlan::new(vec![key(false, false)], 2, vec![vec![Some(split)]]);
-            let error = split_owned_batch(&plan.unwrap(), batch).err().unwrap();
+            let error = split_owned_batch(&plan.unwrap(), batch.clone())
+                .err()
+                .unwrap();
             assert_eq!(error.class(), ErrorClass::Bug);
             assert_eq!(
                 error.as_str(),

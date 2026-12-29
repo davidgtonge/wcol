@@ -446,7 +446,8 @@ pub fn scan_output(
             &read(project, sort, &[]),
             Keep::All,
             RowSend::Ranges {
-                keys: sort.clone(),
+                // Those the splits have a value of: rows alike in them go to one worker.
+                keys: sort[..splits.first().map_or(0, Vec::len)].to_vec(),
                 splits: splits.clone(),
             },
         ),

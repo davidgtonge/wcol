@@ -345,15 +345,16 @@ fn a_join_but_on_an_equality_of_integers_or_text_is_refused() {
     }
 }
 
-/// A LEFT, SEMI or ANTI JOIN builds its right side, however few bytes its left sends, and
-/// probes with its left. Its ON's predicate of both sides is its residual, a right-side ON
-/// predicate filters the right side's scan, and a left-side one is the residual too, but in a
-/// SEMI JOIN, where it filters the left side's scan. A LEFT JOIN's right columns may be NULL.
+/// A LEFT JOIN whose left side sends more bytes builds its right side, as a SEMI or ANTI JOIN does
+/// whatever its sides send, and probes with its left. Its ON's predicate of both sides is its
+/// residual, a right-side ON predicate filters the right side's scan, and a left-side one is the
+/// residual too, but in a SEMI JOIN, where it filters the left side's scan. A LEFT JOIN's right
+/// columns may be NULL.
 #[test]
 fn a_join_that_keeps_left_rows_builds_its_right_side() {
     let width = tiny().leaves.len() as u32;
     for (word, kind) in [
-        ("LEFT", JoinKind::Left),
+        ("LEFT", JoinKind::Outer(Side::Probe)),
         ("SEMI", JoinKind::Semi),
         ("ANTI", JoinKind::Anti),
     ] {
@@ -390,8 +391,25 @@ fn a_join_that_keeps_left_rows_builds_its_right_side() {
         // `id` holds no NULL, but on the right of a LEFT JOIN.
         let nullable = |id: u32| program.catalog[id as usize].may_be_null();
         assert!(!nullable(0), "{sql}");
-        assert_eq!(nullable(width), kind == JoinKind::Left, "{sql}");
+        assert_eq!(nullable(width), word == "LEFT", "{sql}");
     }
+}
+
+/// A LEFT JOIN whose left side sends fewer bytes builds that side, and keeps its rows still: its
+/// right side's columns may be NULL, and its left's not.
+#[test]
+fn a_left_join_builds_a_smaller_left_side() {
+    let width = tiny().leaves.len() as u32;
+    let sql = "SELECT a.id, b.s FROM hits a LEFT JOIN hits b ON a.n = b.n";
+    let exec = plan(sql, tiny(), CrossSlot::Thread).unwrap();
+    let (_, program) = joins(&exec)[0];
+    assert_eq!(program.kind, JoinKind::Outer(Side::Build));
+    assert_eq!(
+        (program.keys[0].build, program.keys[0].probe),
+        (1, width + 1)
+    );
+    let nullable = |id: u32| program.catalog[id as usize].may_be_null();
+    assert_eq!((nullable(0), nullable(width)), (false, true));
 }
 
 /// A FULL JOIN keeps each side's rows: its ON's predicates are all its residual, its WHERE's all
@@ -521,8 +539,8 @@ fn each_equality_of_each_side_is_a_key_part() {
     }
 }
 
-/// An INNER or a FULL JOIN builds the side that sends fewer bytes, the left of equals; the
-/// others build the right, whatever its size.
+/// An INNER or a FULL JOIN builds the side that sends fewer bytes, the left of equals; so does a
+/// LEFT JOIN, but the right of equals; a SEMI or ANTI JOIN builds the right, whatever its size.
 #[test]
 fn a_join_builds_its_smaller_side_where_its_kind_lets_it() {
     let roles = |build, probe| Roles { build, probe };
@@ -531,7 +549,10 @@ fn a_join_builds_its_smaller_side_where_its_kind_lets_it() {
         assert_eq!(Roles::of(kind, [5, 10]), roles(0, 1));
         assert_eq!(Roles::of(kind, [5, 5]), roles(0, 1));
     }
-    for kind in [Kind::Left, Kind::Semi, Kind::Anti] {
+    assert_eq!(Roles::of(Kind::Left, [10, 5]), roles(1, 0));
+    assert_eq!(Roles::of(Kind::Left, [5, 10]), roles(0, 1));
+    assert_eq!(Roles::of(Kind::Left, [5, 5]), roles(1, 0));
+    for kind in [Kind::Semi, Kind::Anti] {
         assert_eq!(Roles::of(kind, [5, 10]), roles(1, 0));
         assert_eq!(Roles::of(kind, [10, 5]), roles(1, 0));
     }

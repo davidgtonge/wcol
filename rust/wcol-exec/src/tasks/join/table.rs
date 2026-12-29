@@ -5,8 +5,8 @@
 //! link to the row before it in its bucket. A probe walks its bucket's chain and emits every row
 //! of an equal key: a key of several build rows is no special case. After the build rows the table
 //! holds one row NULL in every column, in no chain: the build columns of a probe row with no match.
-//! It keeps which rows a pair has matched, for a FULL JOIN to send the others once every probe
-//! row is joined.
+//! It keeps which rows a pair has matched, for a join that keeps build rows of no
+//! match to send those once every probe row is joined.
 
 use std::sync::Arc;
 

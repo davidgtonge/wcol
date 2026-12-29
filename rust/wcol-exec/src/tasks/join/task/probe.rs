@@ -6,7 +6,7 @@ use wcol_data::OwnedWcolBatch;
 
 use super::sending::Sift;
 use super::{JoinTask, Probing, Stage};
-use crate::tasks::join::program::{JoinKind, KeyPair, Sides};
+use crate::tasks::join::program::{JoinKind, KeyPair, Side, Sides};
 use crate::tasks::join::table::{fitting, BuildTable, Keys};
 use crate::tasks::output::combine::RowHashes;
 
@@ -33,7 +33,7 @@ enum Phase {
         row: usize,
         at: Option<u32>,
     },
-    /// Every chain is walked: `row`, if no pair matched it, a LEFT, FULL or ANTI join's.
+    /// Every chain is walked: `row`, if no pair matched it, where the join keeps such rows.
     Unmatched {
         row: usize,
     },
@@ -83,8 +83,10 @@ impl Probe {
         }
         let phase = match kind {
             _ if row < self.hashes.len() => Phase::Pairs { row, at },
-            JoinKind::Left | JoinKind::Full | JoinKind::Anti => Phase::Unmatched { row: 0 },
-            JoinKind::Inner | JoinKind::Semi => Phase::Done,
+            JoinKind::Outer(Side::Probe) | JoinKind::Full | JoinKind::Anti => {
+                Phase::Unmatched { row: 0 }
+            }
+            JoinKind::Outer(Side::Build) | JoinKind::Inner | JoinKind::Semi => Phase::Done,
         };
         (pairs, phase)
     }
@@ -147,9 +149,9 @@ impl Probe {
 
 impl JoinTask {
     /// The probe's next batch of at most `batch_rows` rows, and as many as [`fitting`] says,
-    /// offered to the output: pairs of equal keys while chains remain to walk, then a LEFT, FULL
-    /// or ANTI join's probe rows of no match, each with the NULL row. The probe is done once both
-    /// are.
+    /// offered to the output: pairs of equal keys while chains remain to walk, then, where the
+    /// join keeps them, the probe rows of no match, each with the NULL row. The probe is done once
+    /// both are.
     pub(super) fn join_next(&mut self) -> WcolResult<()> {
         let Self {
             kind,
@@ -223,11 +225,11 @@ impl JoinTask {
         sending.offer(rows, sift)
     }
 
-    /// Every probe row is joined: a FULL join's next build rows of no match, their probe columns
-    /// NULL, then, as any other's, the next rows.
+    /// Every probe row is joined: the next build rows of no match, their probe columns NULL, where
+    /// the join keeps them, then the next rows.
     pub(super) fn finish_probe(&mut self) -> WcolResult<()> {
         let unmatched = match (self.kind, &mut self.stage) {
-            (JoinKind::Full, Stage::Probing(probing)) => {
+            (JoinKind::Full | JoinKind::Outer(Side::Build), Stage::Probing(probing)) => {
                 probing.table.take_unmatched(self.batch_rows)
             }
             _ => Vec::new(),

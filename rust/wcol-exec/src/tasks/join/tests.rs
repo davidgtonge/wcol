@@ -1,3 +1,4 @@
+use super::program::KINDS;
 use super::*;
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::error::tests::{assert_refuses_damage, assert_refuses_version};
@@ -69,7 +70,7 @@ fn program(build_ports: u32, probe_ports: u32, batch_rows: u32, send: RowSend) -
 }
 
 /// A side's rows: (key, payload), a `None` key NULL.
-type Side = Vec<(Option<i64>, i64)>;
+type SideRows = Vec<(Option<i64>, i64)>;
 
 /// `rows` as a batch of key column `key` and payload column `key + 1`.
 fn batch(rows: &[(Option<i64>, i64)], key: u32) -> OwnedWcolBatch {
@@ -84,10 +85,10 @@ fn batch(rows: &[(Option<i64>, i64)], key: u32) -> OwnedWcolBatch {
 
 /// Each of `ports` producers' stream of its share of `rows`, in batches of at most three rows:
 /// row frames then their end. A producer with no rows sends only its end.
-fn streams(rows: &Side, ports: usize, key: u32) -> Vec<Vec<u8>> {
+fn streams(rows: &SideRows, ports: usize, key: u32) -> Vec<Vec<u8>> {
     (0..ports)
         .map(|port| {
-            let mine: Side = rows.iter().copied().skip(port).step_by(ports).collect();
+            let mine: SideRows = rows.iter().copied().skip(port).step_by(ports).collect();
             let mut egress = RowBatchWcsEgress::new();
             for chunk in mine.chunks(3) {
                 egress.push_batch(batch(chunk, key)).unwrap();
@@ -98,12 +99,12 @@ fn streams(rows: &Side, ports: usize, key: u32) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// A joined row's columns, in order, `None` NULL: probe key and payload, then for INNER and
-/// LEFT the build key and payload, and for FULL, which has NULLs on either side.
+/// A joined row's columns, in order, `None` NULL: probe key and payload, then build key and
+/// payload; of a SEMI or ANTI join, the probe's alone.
 type Joined = Vec<Option<i64>>;
 
 /// The nested-loop INNER join of `build` and `probe` on `=`: a NULL key matches nothing.
-fn oracle(build: &Side, probe: &Side) -> Vec<Joined> {
+fn oracle(build: &SideRows, probe: &SideRows) -> Vec<Joined> {
     oracle_of(JoinKind::Inner, build, probe, |_, _| true)
 }
 
@@ -111,35 +112,55 @@ fn oracle(build: &Side, probe: &Side) -> Vec<Joined> {
 /// equal keys (a NULL key matches nothing) whose probe and build payloads pass `residual`.
 fn oracle_of(
     kind: JoinKind,
-    build: &Side,
-    probe: &Side,
+    build: &SideRows,
+    probe: &SideRows,
     residual: fn(i64, i64) -> bool,
 ) -> Vec<Joined> {
-    let mut rows = Vec::new();
-    for &(pk, pv) in probe {
-        let pairs: Vec<Joined> = (build.iter())
-            .filter(|&&(bk, bv)| pk.is_some() && bk == pk && residual(pv, bv))
-            .map(|&(bk, bv)| vec![pk, Some(pv), bk, Some(bv)])
-            .collect();
-        let unmatched = pairs.is_empty();
-        match kind {
-            JoinKind::Inner => rows.extend(pairs),
-            JoinKind::Left | JoinKind::Full if unmatched => {
-                rows.push(vec![pk, Some(pv), None, None])
-            }
-            JoinKind::Left | JoinKind::Full => rows.extend(pairs),
-            JoinKind::Semi if !unmatched => rows.push(vec![pk, Some(pv)]),
-            JoinKind::Anti if unmatched => rows.push(vec![pk, Some(pv)]),
-            JoinKind::Semi | JoinKind::Anti => {}
+    let pair = |&(bk, bv): &(Option<i64>, i64), &(pk, pv): &(Option<i64>, i64)| {
+        pk.is_some() && bk == pk && residual(pv, bv)
+    };
+    let columns = |&(key, payload): &(Option<i64>, i64)| [key, Some(payload)];
+    kept(kind, build, probe, pair, columns)
+}
+
+/// The rows a join of `kind` keeps, sorted: of the pairs of `build` and `probe` that are a `pair`,
+/// and of each side's rows in none. `columns` gives a row's.
+fn kept<T>(
+    kind: JoinKind,
+    build: &[T],
+    probe: &[T],
+    pair: impl Fn(&T, &T) -> bool,
+    columns: impl Fn(&T) -> [Option<i64>; 2],
+) -> Vec<Joined> {
+    const NULLS: [Option<i64>; 2] = [None; 2];
+    let matched = |p: &&T| build.iter().any(|b| pair(b, p));
+    let build_alone = || {
+        let alone = build.iter().filter(|b| !probe.iter().any(|p| pair(b, p)));
+        alone.map(|b| [NULLS, columns(b)].concat())
+    };
+    let probe_alone = || {
+        let alone = probe.iter().filter(|p| !matched(p));
+        alone.map(|p| [columns(p), NULLS].concat())
+    };
+    let pairs = probe.iter().flat_map(|p| {
+        let found = build.iter().filter(|b| pair(b, p));
+        found.map(|b| [columns(p), columns(b)].concat())
+    });
+    let mut rows: Vec<Joined> = match kind {
+        JoinKind::Inner => pairs.collect(),
+        JoinKind::Outer(Side::Build) => pairs.chain(build_alone()).collect(),
+        JoinKind::Outer(Side::Probe) => pairs.chain(probe_alone()).collect(),
+        JoinKind::Full => pairs.chain(build_alone()).chain(probe_alone()).collect(),
+        JoinKind::Semi => probe
+            .iter()
+            .filter(matched)
+            .map(|p| columns(p).to_vec())
+            .collect(),
+        JoinKind::Anti => {
+            let alone = probe.iter().filter(|p| !matched(p));
+            alone.map(|p| columns(p).to_vec()).collect()
         }
-    }
-    if kind == JoinKind::Full {
-        let matches = |bk: Option<i64>, bv| {
-            (probe.iter()).any(|&(pk, pv)| pk.is_some() && pk == bk && residual(pv, bv))
-        };
-        let unmatched = build.iter().filter(|&&(bk, bv)| !matches(bk, bv));
-        rows.extend(unmatched.map(|&(bk, bv)| vec![None, None, bk, Some(bv)]));
-    }
+    };
     rows.sort_unstable();
     rows
 }
@@ -259,7 +280,7 @@ fn serve_run(task: &mut JoinTask, runs: &mut HashMap<Run, Vec<u8>>) {
     }
 }
 
-fn keyed(rows: &[(i64, i64)]) -> Side {
+fn keyed(rows: &[(i64, i64)]) -> SideRows {
     rows.iter().map(|&(k, v)| (Some(k), v)).collect()
 }
 
@@ -268,11 +289,11 @@ fn keyed(rows: &[(i64, i64)]) -> Side {
 /// a joined batch's rows.
 #[test]
 fn an_inner_join_matches_a_nested_loop() {
-    let mut many_build: Side = (0..40).map(|i| (Some(i % 7), 100 + i)).collect();
+    let mut many_build: SideRows = (0..40).map(|i| (Some(i % 7), 100 + i)).collect();
     many_build.push((None, 999));
-    let mut many_probe: Side = (0..50).map(|i| (Some(i % 11), 200 + i)).collect();
+    let mut many_probe: SideRows = (0..50).map(|i| (Some(i % 11), 200 + i)).collect();
     many_probe.push((None, 998));
-    let cases: Vec<(&str, Side, Side)> = vec![
+    let cases: Vec<(&str, SideRows, SideRows)> = vec![
         (
             "one to one",
             keyed(&[(1, 10), (2, 20)]),
@@ -336,17 +357,17 @@ fn of_kind(mut program: JoinProgram, kind: JoinKind, residual: bool) -> JoinProg
     program
 }
 
-/// LEFT, FULL, SEMI and ANTI joins, with and without a residual that rejects some pairs, match a
-/// nested loop: keys absent on either side, NULL keys on both, a build key of many rows, empty
-/// sides, and no key matched at all. INNER with the residual too.
+/// Joins of every kind, outer ones of either side, with and without a residual that rejects some
+/// pairs, match a nested loop: keys absent on either side, NULL keys on both, a build key of many
+/// rows, empty sides, and no key matched at all.
 #[test]
 fn each_kind_of_join_matches_a_nested_loop() {
-    let mut mixed_build: Side = (0..40).map(|i| (Some(i % 7), (i * 13) % 50)).collect();
+    let mut mixed_build: SideRows = (0..40).map(|i| (Some(i % 7), (i * 13) % 50)).collect();
     mixed_build.push((None, 5));
-    let mut mixed_probe: Side = (0..50).map(|i| (Some(i % 11), (i * 7) % 50)).collect();
+    let mut mixed_probe: SideRows = (0..50).map(|i| (Some(i % 11), (i * 7) % 50)).collect();
     mixed_probe.push((None, 1));
-    let many: Side = (0..30).map(|i| (Some(1), i)).collect();
-    let cases: Vec<(&str, Side, Side)> = vec![
+    let many: SideRows = (0..30).map(|i| (Some(1), i)).collect();
+    let cases: Vec<(&str, SideRows, SideRows)> = vec![
         ("mixed", mixed_build, mixed_probe),
         (
             "a build key of many rows",
@@ -397,8 +418,8 @@ fn each_kind_of_join_matches_a_nested_loop() {
 /// The joined rows its filter keeps are the oracle's that pass it.
 #[test]
 fn a_join_s_filter_keeps_the_joined_rows_that_pass() {
-    let build: Side = (0..20).map(|i| (Some(i % 5), i)).collect();
-    let probe: Side = (0..30).map(|i| (Some(i % 6), 100 + i)).collect();
+    let build: SideRows = (0..20).map(|i| (Some(i % 5), i)).collect();
+    let probe: SideRows = (0..30).map(|i| (Some(i % 6), 100 + i)).collect();
     let mut program = program(2, 2, 8, RowSend::Coordinator);
     program.filter = vec![Predicate::Compare {
         column: 3,
@@ -418,8 +439,8 @@ fn a_join_s_filter_keeps_the_joined_rows_that_pass() {
 /// exchange.
 #[test]
 fn joined_rows_go_on_through_the_hash_exchange() {
-    let build: Side = (0..30).map(|i| (Some(i % 9), i)).collect();
-    let probe: Side = (0..40).map(|i| (Some(i % 13), 100 + i)).collect();
+    let build: SideRows = (0..30).map(|i| (Some(i % 9), i)).collect();
+    let probe: SideRows = (0..40).map(|i| (Some(i % 13), 100 + i)).collect();
     let send = RowSend::Hash {
         keys: vec![3],
         partitions: 4,
@@ -464,14 +485,7 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     let decode = |bytes: &[u8]| Ok(decode_join_program(&mut plan_operator(bytes)?.1)?);
     assert_refuses_damage("join program", &bytes, decode);
     assert_refuses_version("join program", &bytes, decode);
-    let kinds = [
-        JoinKind::Inner,
-        JoinKind::Left,
-        JoinKind::Full,
-        JoinKind::Semi,
-        JoinKind::Anti,
-    ];
-    for kind in kinds {
+    for kind in KINDS {
         let program = of_kind(program.clone(), kind, false);
         let bytes = encode_join_program(&program);
         let (_, mut body) = plan_operator(&bytes).unwrap();
@@ -505,8 +519,8 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
 /// a time with every growth granted, its rows are the oracle's.
 #[test]
 fn a_join_session_reads_its_probe_ports_only_after_its_build() {
-    let build: Side = (0..900).map(|i| (Some(i % 40), i)).collect();
-    let probe: Side = (0..700).map(|i| (Some(i % 50), 100 + i)).collect();
+    let build: SideRows = (0..900).map(|i| (Some(i % 40), i)).collect();
+    let probe: SideRows = (0..700).map(|i| (Some(i % 50), 100 + i)).collect();
     let bytes = encode_join_program(&program(2, 2, 256, RowSend::Coordinator));
     let open = || {
         StreamPoolSession::open_graph(
@@ -638,35 +652,14 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
             _ => false,
         };
         for kind in KINDS {
-            let pair = |&(pi, ps, pt, _): &Row3, &(bi, bs, bt, _): &Row3| {
+            let pair = |&(bi, bs, bt, _): &Row3, &(pi, ps, pt, _): &Row3| {
                 let int = |v: Option<i64>| v.map(|v| v.to_string());
                 equal(int(pi).as_deref(), int(bi).as_deref(), null_safe[0])
                     && equal(ps, bs, null_safe[1])
                     && equal(pt, bt, null_safe[2])
             };
-            let mut want = Vec::new();
-            for row in &probe {
-                let (pi, .., pv) = *row;
-                let pairs: Vec<Joined> = (build.iter())
-                    .filter(|build| pair(row, build))
-                    .map(|&(bi, _, _, bv)| vec![pi, Some(pv), bi, Some(bv)])
-                    .collect();
-                match kind {
-                    JoinKind::Inner => want.extend(pairs),
-                    JoinKind::Left | JoinKind::Full if pairs.is_empty() => {
-                        want.push(vec![pi, Some(pv), None, None])
-                    }
-                    JoinKind::Left | JoinKind::Full => want.extend(pairs),
-                    JoinKind::Semi if !pairs.is_empty() => want.push(vec![pi, Some(pv)]),
-                    JoinKind::Anti if pairs.is_empty() => want.push(vec![pi, Some(pv)]),
-                    JoinKind::Semi | JoinKind::Anti => {}
-                }
-            }
-            if kind == JoinKind::Full {
-                let unmatched = (build.iter()).filter(|row| !probe.iter().any(|p| pair(p, row)));
-                want.extend(unmatched.map(|&(bi, .., bv)| vec![None, None, bi, Some(bv)]));
-            }
-            want.sort_unstable();
+            let columns = |&(int, .., payload): &Row3| [int, Some(payload)];
+            let want = kept(kind, &build, &probe, pair, columns);
             for (build_ports, probe_ports, batch_rows) in [(1, 1, 1024), (2, 3, 4)] {
                 let mut program = of_kind(
                     program(build_ports, probe_ports, batch_rows, RowSend::Coordinator),
@@ -701,26 +694,21 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
     }
 }
 
-const KINDS: [JoinKind; 5] = [
-    JoinKind::Inner,
-    JoinKind::Left,
-    JoinKind::Full,
-    JoinKind::Semi,
-    JoinKind::Anti,
-];
-
 /// Refused room, a join of each kind spills both sides and sends the rows it does with room for
 /// all: with keys on one side only, keys of several rows, NULL keys on both sides, a residual,
 /// and a build side whose parts are split again. So it does granted some room, its table's or not.
 #[test]
 fn a_join_with_no_room_spills_and_sends_the_same_rows() {
-    let side = |n: i64, keys: i64, step: i64| -> Side {
+    let side = |n: i64, keys: i64, step: i64| -> SideRows {
         let key = |i: i64| (i % 97 != 0).then_some(i * step % keys);
         (0..n).map(|i| (key(i), i % 1000)).collect()
     };
     let (small, probe) = (side(9_000, 7_001, 3), side(12_000, 9_001, 5));
     let large = side(90_000, 70_001, 3);
-    for (build, kinds) in [(&small, &KINDS[..]), (&large, &[JoinKind::Full])] {
+    for (build, kinds) in [
+        (&small, &KINDS[..]),
+        (&large, &[JoinKind::Full, JoinKind::Outer(Side::Build)]),
+    ] {
         let mut inputs = streams(build, 2, 5);
         inputs.extend(streams(&probe, 2, 0));
         for &kind in kinds {
@@ -748,7 +736,7 @@ fn a_join_with_no_room_spills_and_sends_the_same_rows() {
 fn a_build_side_s_texts_reach_the_rows_they_join() {
     const ROWS: i64 = 20_000;
     let side =
-        |n: i64, step: i64| -> Side { (0..n).map(|i| (Some(i * step % 24_001), i)).collect() };
+        |n: i64, step: i64| -> SideRows { (0..n).map(|i| (Some(i * step % 24_001), i)).collect() };
     let (build, probe) = (side(ROWS, 3), side(ROWS, 5));
     let mut catalog = catalog();
     let mut column = catalog[0].clone();
@@ -758,7 +746,7 @@ fn a_build_side_s_texts_reach_the_rows_they_join() {
         // A build row's text, by its payload.
         let text = |payload: i64| (payload % 11 != 0).then(|| format!("text {}", payload % texts));
         let build_streams = (0..2).map(|port| {
-            let mine: Side = build.iter().copied().skip(port).step_by(2).collect();
+            let mine: SideRows = build.iter().copied().skip(port).step_by(2).collect();
             let mut egress = RowBatchWcsEgress::new();
             for chunk in mine.chunks(500) {
                 let of: Vec<Option<String>> = chunk.iter().map(|&(_, v)| text(v)).collect();
@@ -778,7 +766,12 @@ fn a_build_side_s_texts_reach_the_rows_they_join() {
             egress.drain_to_vec().unwrap()
         });
         let inputs: Vec<_> = build_streams.chain(streams(&probe, 2, 0)).collect();
-        for kind in [JoinKind::Inner, JoinKind::Left, JoinKind::Full] {
+        for kind in [
+            JoinKind::Inner,
+            JoinKind::Full,
+            JoinKind::Outer(Side::Build),
+            JoinKind::Outer(Side::Probe),
+        ] {
             let mut program = program(2, 2, 1024, RowSend::Coordinator);
             program.kind = kind;
             program.catalog = catalog.clone();
@@ -808,13 +801,23 @@ fn a_build_side_s_texts_reach_the_rows_they_join() {
 
 /// The build payload of each row of a join of `kind`, by a map of the build rows' keys, each of
 /// one row; `None` for a probe row of no match.
-fn oracle_by_key(kind: JoinKind, build: &Side, probe: &Side) -> impl Iterator<Item = Option<i64>> {
+fn oracle_by_key(
+    kind: JoinKind,
+    build: &SideRows,
+    probe: &SideRows,
+) -> impl Iterator<Item = Option<i64>> {
     let mut left: HashMap<Option<i64>, i64> = build.iter().copied().collect();
     assert_eq!(left.len(), build.len(), "a build key of one row");
     let mut rows: Vec<_> = probe.iter().map(|(key, _)| left.remove(key)).collect();
     match kind {
+        JoinKind::Outer(Side::Probe) => {}
         JoinKind::Full => rows.extend(left.into_values().map(Some)),
-        _ => rows.retain(|row| row.is_some() || kind == JoinKind::Left),
+        _ => {
+            rows.retain(Option::is_some);
+            if kind == JoinKind::Outer(Side::Build) {
+                rows.extend(left.into_values().map(Some));
+            }
+        }
     }
     rows.into_iter()
 }
@@ -853,7 +856,7 @@ fn payloads_and_texts(bytes: &[u8]) -> (Vec<PayloadAndText>, bool) {
 /// they spilled once, as only that told their keys.
 #[test]
 fn build_rows_of_one_key_with_no_room_are_refused() {
-    let build: Side = (0..20_000).map(|i| (Some(7), i)).collect();
+    let build: SideRows = (0..20_000).map(|i| (Some(7), i)).collect();
     let probe = keyed(&[(7, 1), (8, 2)]);
     let mut inputs = streams(&build, 1, 5);
     inputs.extend(streams(&probe, 1, 0));
@@ -900,12 +903,28 @@ fn a_long_text_joined_to_many_rows_needs_no_more_room() {
         (column.name, column.physical) = (name.into(), PhysicalType::ByteArray);
         catalog.push(column);
     }
-    let matched: &[JoinKind] = &[JoinKind::Inner, JoinKind::Left, JoinKind::Full];
-    let cases: [Case; 4] = [
+    let matched: &[JoinKind] = &[
+        JoinKind::Inner,
+        JoinKind::Outer(Side::Build),
+        JoinKind::Outer(Side::Probe),
+        JoinKind::Full,
+    ];
+    let cases: [Case; 5] = [
         (one(Some(LONG)), many(None), matched, ROWS),
         (many(None), one(Some(LONG)), matched, ROWS),
-        (other.clone(), many(Some(LONG)), &[JoinKind::Left], ROWS),
-        (many(Some(LONG)), other, &[JoinKind::Full], ROWS + 1),
+        (
+            other.clone(),
+            many(Some(LONG)),
+            &[JoinKind::Outer(Side::Probe)],
+            ROWS,
+        ),
+        (many(Some(LONG)), other.clone(), &[JoinKind::Full], ROWS + 1),
+        (
+            many(Some(LONG)),
+            other,
+            &[JoinKind::Outer(Side::Build)],
+            ROWS,
+        ),
     ];
     for (at, (build, probe, kinds, rows)) in cases.iter().enumerate() {
         for &kind in *kinds {
@@ -931,8 +950,8 @@ fn a_long_text_joined_to_many_rows_needs_no_more_room() {
             };
             let inputs = [stream(build, [10, 11, 12, 13]), stream(probe, [0, 1, 2, 3])];
             let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
-            // The last case's build rows hold their text a row each, which has to have room.
-            let room = if at == 3 { 32 << 20 } else { 0 };
+            // The last cases' build rows hold their text a row each, which has to have room.
+            let room = if at >= 3 { 32 << 20 } else { 0 };
             let (out, _) = run_within(&mut task, &inputs, 1, room)
                 .unwrap_or_else(|why| panic!("case {at}, {kind:?}: {why:?}"));
             assert_eq!(

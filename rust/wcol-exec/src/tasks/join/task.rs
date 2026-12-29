@@ -2,9 +2,9 @@
 //! row frames to their ends, holding the rows plain, builds its table over them, then reads
 //! its probe ports, pairing each probe batch's rows with the build rows of an equal key. Each
 //! batch of pairs, the probe row's columns then the build row's, is sifted by the residual and
-//! the join's kind ([`Sift`](sending::Sift)); a LEFT, FULL or ANTI join then sends each probe
-//! row no pair matched, paired with the table's NULL row, and a FULL join, once its probe side
-//! ends, each build row no pair matched, its probe columns NULL. What it keeps passes the
+//! the join's kind ([`Sift`](sending::Sift)); one that keeps probe rows of no match then
+//! sends each, paired with the table's NULL row, and one that keeps build rows of none sends each
+//! once its probe side ends, its probe columns NULL. What it keeps passes the
 //! program's filter and goes to
 //! the same output stage a scan ends in ([`Output`]). No I/O: [`JoinTask::step`] says what it
 //! needs, and its host feeds or drains a port and calls again. While it reads the build side its

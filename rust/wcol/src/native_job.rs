@@ -31,7 +31,8 @@ use crate::footer::footer_bytes;
 pub use crate::footer::{footer, table_file};
 use wcol_host::file_at::{storage_failed, temp_file, write_next};
 use wcol_host::run_native::{
-    check_budget, room_to_grow, run_until_stopped, Executor, NativeError, NativeRun, SinkOutput, Source,
+    check_budget, room_to_grow, run_until_stopped, Executor, NativeError, NativeRun, SinkOutput,
+    Source,
 };
 
 /// The stop of a run that nothing ends early.

@@ -297,14 +297,18 @@ fn what_an_or_asks_of_each_table_leaves_the_estimate() {
     let rows = |either: &str| {
         let sql = format!("SELECT ok FROM lineitem, orders WHERE lo = ok AND ({either})");
         let tables = tables();
-        let known: Vec<_> = (tables.iter())
+        let known = (tables.iter())
             .map(|table| Known {
                 name: Ident(table.name),
                 rows: table.rows as f64,
                 shape: Some(table),
             })
             .collect();
-        order(&mut parse_query(&sql).unwrap(), &known, None)
+        let scope = Scope {
+            known,
+            graph_rows: None,
+        };
+        order(&mut parse_query(&sql).unwrap(), &scope)
     };
     let asked = "(lineitem.ls = 1 AND orders.od = 2) OR (lineitem.ls = 3 AND orders.od = 4)";
     let not_asked = "(lineitem.ls = 1 AND orders.od = 2) OR lineitem.lp = orders.oc";

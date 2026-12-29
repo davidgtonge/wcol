@@ -30,6 +30,14 @@ struct Known<'s> {
     shape: Option<&'s TableShape<'s>>,
 }
 
+/// What the joins of a query are ordered by.
+#[derive(Clone)]
+struct Scope<'s> {
+    known: Vec<Known<'s>>,
+    /// What one more graph is worth, in rows sent to a join.
+    graph_rows: Option<u64>,
+}
+
 /// `query`, a job's, of `tables`, its INNER JOINs of three or more tables in the order their
 /// rows are fewest, and those of each query nested in it.
 pub(super) fn order_joins(
@@ -37,28 +45,28 @@ pub(super) fn order_joins(
     tables: &[TableShape<'_>],
     graph_rows: Option<u64>,
 ) {
-    let known: Vec<_> = (tables.iter())
+    let known = (tables.iter())
         .map(|table| Known {
             name: Ident(table.name),
             rows: table.rows as f64,
             shape: Some(table),
         })
         .collect();
-    order(query, &known, graph_rows);
+    order(query, &Scope { known, graph_rows });
 }
 
 /// [`order_joins`] of `query`: the rows it is estimated to have.
-fn order<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>], graph_rows: Option<u64>) -> f64 {
-    let mut known = known.to_vec();
+fn order<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'s>) -> f64 {
+    let mut scope = scope.clone();
     for cte in &mut query.from.with {
-        let rows = order(&mut cte.query, &known, graph_rows);
-        known.push(Known {
+        let rows = order(&mut cte.query, &scope);
+        scope.known.push(Known {
             name: cte.name,
             rows,
             shape: None,
         });
     }
-    order_nested(query, &known, graph_rows);
+    order_nested(query, &scope);
     let is_joined = matches!(query.from.source, Source::Join(_));
     if is_joined {
         let ons = ons_mut(&mut query.from.source);
@@ -72,14 +80,11 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>], graph_rows: O
         (ons.into_iter().chain(&mut query.where_)).for_each(|on| ask_each_table(on, &joined));
     }
     let joined = leaves(&query.from.source);
-    let sets = (graph_rows.filter(|_| joined > 1))
-        .map(|rows| implied(&JoinGraph::of(query, &known, Some(rows)), rows));
-    let reordered = (joined > 2)
-        .then(|| reorder(query, &known, graph_rows))
-        .flatten();
+    let sets = (scope.graph_rows.filter(|_| joined > 1))
+        .map(|rows| implied(&JoinGraph::of(query, &scope), rows));
+    let reordered = (joined > 2).then(|| reorder(query, &scope)).flatten();
     let rows = reordered.unwrap_or_else(|| {
-        rows_of(&mut query.from.source, &known, graph_rows)
-            * filter.iter().map(keeps).product::<f64>()
+        rows_of(&mut query.from.source, &scope) * filter.iter().map(keeps).product::<f64>()
     });
     // No fewer rows are estimated for them: the joins drop as many.
     if let Some(sets) = sets.filter(|sets| !sets.is_empty()) {
@@ -97,14 +102,14 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>], graph_rows: O
 }
 
 /// Orders the joins of the queries in `query`'s expressions, an ON's among them.
-fn order_nested<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>], graph_rows: Option<u64>) {
+fn order_nested<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'s>) {
     for expr in exprs_mut(query) {
         visit_mut(expr, &mut |expr| {
             if let Expr::Subquery(query)
             | Expr::InQuery { query, .. }
             | Expr::Exists { query, .. } = expr
             {
-                order(&mut query.query, known, graph_rows);
+                order(&mut query.query, scope);
             }
             true
         });
@@ -206,22 +211,18 @@ fn leaves(source: &Source<'_>) -> usize {
 
 /// The rows `source` is estimated to have, the joins of the queries in it ordered: a join's, those
 /// of its larger side, as where each of its rows matches one of the other.
-fn rows_of<'a: 's, 's>(
-    source: &mut Source<'a>,
-    known: &[Known<'s>],
-    graph_rows: Option<u64>,
-) -> f64 {
+fn rows_of<'a: 's, 's>(source: &mut Source<'a>, scope: &Scope<'s>) -> f64 {
     match source {
         Source::OneRow => 1.0,
-        Source::Named(name) => find(*name, known).map_or(1.0, |table| table.rows),
-        Source::Nested { query, .. } => order(query, known, graph_rows),
+        Source::Named(name) => find(*name, &scope.known).map_or(1.0, |table| table.rows),
+        Source::Nested { query, .. } => order(query, scope),
         Source::Join(join) => {
-            let left = rows_of(&mut join.left.source, known, graph_rows);
-            left.max(rows_of(&mut join.right.source, known, graph_rows))
+            let left = rows_of(&mut join.left.source, scope);
+            left.max(rows_of(&mut join.right.source, scope))
         }
         Source::SetOp(set_op) => {
             let operands = set_op.operands.iter_mut();
-            let rows = operands.map(|operand| order(&mut operand.query, known, graph_rows));
+            let rows = operands.map(|operand| order(&mut operand.query, scope));
             match set_op.op {
                 SetOpKind::Union | SetOpKind::UnionAll => rows.sum(),
                 SetOpKind::Intersect | SetOpKind::Except => rows.fold(1.0, f64::max),
@@ -270,14 +271,14 @@ pub(super) struct JoinGraph<'a, 's> {
 }
 
 impl<'a: 's, 's> JoinGraph<'a, 's> {
-    fn of(query: &Written<'a>, known: &[Known<'s>], graph_rows: Option<u64>) -> Self {
+    fn of(query: &Written<'a>, scope: &Scope<'s>) -> Self {
         let mut predicates = query.where_.clone().map_or_else(Vec::new, conjuncts);
         let mut leaves = Vec::new();
         let joined = Joined {
             source: query.from.source.clone(),
             alias: query.alias,
         };
-        flatten(joined, known, graph_rows, &mut leaves, &mut predicates);
+        flatten(joined, scope, &mut leaves, &mut predicates);
         for leaf in &mut leaves {
             let own = predicates.iter().filter(|p| reads_only(p, &leaf.names));
             leaf.kept = (leaf.rows * own.map(keeps).product::<f64>()).max(1.0);
@@ -307,17 +308,13 @@ impl<'a: 's, 's> JoinGraph<'a, 's> {
 /// it is, and a join of leaves before it would be one more. A leaf that nothing equates with those
 /// before it comes last, unless every join has an ON as written, which may equate it with several:
 /// `None` then, and `query` as it was. The rows it is estimated to have.
-fn reorder<'a: 's, 's>(
-    query: &mut Written<'a>,
-    known: &[Known<'s>],
-    graph_rows: Option<u64>,
-) -> Option<f64> {
+fn reorder<'a: 's, 's>(query: &mut Written<'a>, scope: &Scope<'s>) -> Option<f64> {
     let on_each = on_each(&query.from.source);
     let JoinGraph {
         leaves,
         links,
         rest,
-    } = JoinGraph::of(query, known, graph_rows);
+    } = JoinGraph::of(query, scope);
 
     let (sequence, rows) = sequence(&leaves, &links, on_each)?;
     if let Some(joined) = joined_in(&sequence, leaves, links) {
@@ -457,21 +454,20 @@ fn on_each(source: &Source<'_>) -> bool {
 /// the predicates of their ONs onto `predicates`.
 fn flatten<'a: 's, 's>(
     mut joined: Joined<'a>,
-    known: &[Known<'s>],
-    graph_rows: Option<u64>,
+    scope: &Scope<'s>,
     found: &mut Vec<Leaf<'a, 's>>,
     predicates: &mut Vec<Expr<'a>>,
 ) {
     match joined.source {
         Source::Join(join) if join.kind == JoinKind::Inner => {
             predicates.extend(join.on.map_or_else(Vec::new, conjuncts));
-            flatten(join.left, known, graph_rows, found, predicates);
-            flatten(join.right, known, graph_rows, found, predicates);
+            flatten(join.left, scope, found, predicates);
+            flatten(join.right, scope, found, predicates);
         }
         _ => {
-            let rows = rows_of(&mut joined.source, known, graph_rows);
+            let rows = rows_of(&mut joined.source, scope);
             let shape = match joined.source {
-                Source::Named(name) => find(name, known).and_then(|table| table.shape),
+                Source::Named(name) => find(name, &scope.known).and_then(|table| table.shape),
                 _ => None,
             };
             found.push(Leaf {

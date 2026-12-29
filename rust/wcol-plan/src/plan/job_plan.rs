@@ -212,8 +212,8 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
         .collect())
 }
 
-/// [`plan_next_within`] for a host that hands a JSON job's rows on, typed ([`answer_types`]): every sink
-/// of its last graph sends some of them as row frames, one if they are in order.
+/// [`plan_next_within`] for a host that hands a JSON job's rows on, typed ([`answer_types`]):
+/// every sink of its last graph sends some of them as row frames, one if they are in order.
 #[cfg(feature = "native")]
 pub fn plan_rows(
     host: &PlanRequest,

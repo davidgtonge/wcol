@@ -68,6 +68,11 @@ impl<'a> Written<'a> {
         let with = Vec::new();
         Self::of(exprs, Scope { with, source })
     }
+
+    /// What it names the rows it reads: none for a join, or a nested query without an alias.
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        self.alias.or(self.from.source.name())
+    }
 }
 
 impl<'a, From> Query<'a, From> {
@@ -89,11 +94,6 @@ impl<'a, From> Query<'a, From> {
             offset: None,
             limit: None,
         }
-    }
-
-    /// What it names the rows it reads: none for a join, or a nested query without an alias.
-    pub(super) fn name(&self) -> Option<Ident<'a>> {
-        self.alias.or(self.from.source.name())
     }
 
     /// Whether its OFFSET or `LIMIT 0` may leave it no row where it would have one.

@@ -194,6 +194,11 @@ name = "memory_fuzz"
 required-features = ["native", "alloc-track-native"]
 
 [[test]]
+name = "schemas"
+path = "tests/runtime/schemas.rs"
+required-features = ["native"]
+
+[[test]]
 name = "remote"
 path = "tests/runtime/remote.rs"
 required-features = ["remote"]

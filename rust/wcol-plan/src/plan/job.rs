@@ -13,7 +13,7 @@ use wcol_data::error::WcolResult;
 
 use crate::plan::output_plan::{TARGET_FILE_BYTES, TARGET_ROW_GROUP_ROWS};
 use crate::plan::sql_parser::{
-    inline, parse_query, parse_statement, reads_clock, unnest, KMeansOptions, Names, Statement,
+    inline, parse_statement, sql_reads_clock, unnest, KMeansOptions, Names, Statement,
 };
 
 pub use crate::plan::sql_parser::{Dialect, JobTime, Sql};
@@ -178,7 +178,7 @@ impl Job {
     /// Whether its SQL reads the clock, or may: a column too can have such a name.
     pub fn reads_clock(&self) -> WcolResult<bool> {
         Ok(match self.request.sql() {
-            Some(sql) => reads_clock(&mut parse_query(sql)?),
+            Some(sql) => sql_reads_clock(sql)?,
             None => false,
         })
     }

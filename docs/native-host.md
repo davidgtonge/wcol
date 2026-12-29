@@ -642,7 +642,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     the budget has left as the room, and asks a grant for each group past it
     (`floors::reserve_to_run`, `SortRoom`). The groups' tables are left no share then, as they
     can spill. `check_budget`, which decides whether to plan fewer tasks, counts the whole room:
-    a graph is cut only where no plan has room for all of it;
+    a graph is cut only where no plan has room for all of it. A merge into Parquet is never cut,
+    as its floor also holds a row group;
   Refused a grant, a window's rows spill (`RowSpill`): those held go to a run in 16 parts by a
   hash of the columns every one of its windows partitions by, and once its producers have ended,
   each part is read back, its windows computed and its rows sent before the next. A part refused

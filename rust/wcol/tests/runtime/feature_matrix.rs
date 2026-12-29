@@ -392,12 +392,13 @@ fn same_rows(ours: &[Vec<Value>], theirs: &[Vec<Value>], answer: &Answer) -> boo
         return true;
     }
     let estimate = |column: usize| answer.estimates.contains(&column);
-    let exact = |row: &Vec<Value>| -> String {
-        let cells = row
-            .iter()
-            .enumerate()
-            .filter(|(column, _)| !estimate(*column));
-        cells.map(|(_, cell)| cell.to_string() + "\0").collect()
+    let exact = |row: &Vec<Value>| {
+        let cells = row.iter().enumerate();
+        jobs::sort_key(
+            cells
+                .filter(|(column, _)| !estimate(*column))
+                .map(|(_, cell)| cell),
+        )
     };
     let sorted = |rows: &[Vec<Value>]| {
         let mut rows = rows.to_vec();
@@ -623,6 +624,48 @@ fn a_case_file_is_in_the_repository() {
     for case in cases().0 {
         for path in case.tables().iter().flat_map(|(_, paths)| paths) {
             assert!(path.is_file(), "{}: {}", case.id, path.display());
+        }
+    }
+}
+
+/// Rows in any order pair by what their numbers are, not by how each side writes them. Those that
+/// differ still do, and rows in another order are the same only where the order is not checked.
+#[test]
+fn rows_pair_however_their_numbers_are_written() {
+    let rows = |json: &str| -> Vec<Vec<Value>> { serde_json::from_str(json).unwrap() };
+    for (ours, theirs, in_order, in_any) in [
+        ("[[1.0],[2.5]]", "[[1],[2.5]]", true, true),
+        ("[[1],[2.5],[10]]", "[[10],[1],[2.5]]", false, true),
+        ("[[1e16],[12.0]]", "[[10000000000000000],[12]]", true, true),
+        ("[[-0.0],[-5.0]]", "[[0],[-5]]", true, true),
+        (
+            r#"[[2.00,"b"],[2.0,"a"]]"#,
+            r#"[[2,"a"],[2,"b"]]"#,
+            false,
+            true,
+        ),
+        ("[[1],[2]]", "[[1.5],[2]]", false, false),
+        ("[[1.0],[1.0],[10.0]]", "[[1],[10],[10]]", false, false),
+        (r#"[["1"],[2.0]]"#, "[[1],[2]]", false, false),
+        // One past 2^53 is a text, so that its last digit counts.
+        (
+            r#"[["9007199254740993"]]"#,
+            r#"[["9007199254740992"]]"#,
+            false,
+            false,
+        ),
+    ] {
+        for (ordered, same) in [(true, in_order), (false, in_any)] {
+            let answer = format!(r#"{{"id":"","rows":[],"ordered":{ordered}}}"#);
+            let answer: Answer = serde_json::from_str(&answer).unwrap();
+            let by_matrix = same_rows(&rows(ours), &rows(theirs), &answer);
+            let json = |rows: &str| format!(r#"{{"rows":{rows}}}"#);
+            let by_jobs = jobs::same_answer(&json(ours), &json(theirs), ordered);
+            assert_eq!(
+                (by_matrix, by_jobs),
+                (same, same),
+                "{ours} {theirs} {ordered}"
+            );
         }
     }
 }

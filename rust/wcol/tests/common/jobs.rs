@@ -272,12 +272,23 @@ pub fn same_answer(a: &str, b: &str, ordered: bool) -> bool {
         let value: serde_json::Value = serde_json::from_str(json).unwrap();
         let mut rows = value["rows"].as_array().unwrap().clone();
         if !ordered {
-            rows.sort_by_key(|row| row.to_string());
+            rows.sort_by_cached_key(|row| sort_key(row.as_array().unwrap()));
         }
         rows
     };
     let (a, b) = (rows(a), rows(b));
     a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| close(a, b))
+}
+
+/// What rows in any order are sorted by before they are compared: their cells' texts, a number's the
+/// same however it was written, as one side has 1 where the other has 1.0.
+pub fn sort_key<'a>(cells: impl IntoIterator<Item = &'a serde_json::Value>) -> String {
+    let text = |cell: &serde_json::Value| match cell.as_f64() {
+        // -0.0 and 0 are one number too.
+        Some(number) => (number + 0.0).to_string(),
+        None => cell.to_string(),
+    };
+    cells.into_iter().map(|cell| text(cell) + "\0").collect()
 }
 
 /// Run finaliser `program` in a stream pool, as Workers and `run_native` do, over `streams`, one

@@ -439,7 +439,7 @@ impl<'a> Side<'a> {
 /// keeps some of them or computes windows over them, which would not be what the reader asked:
 /// its filter would run first. A step writes such a query's rows as a table first
 /// ([`Nesting::Table`]).
-fn merges(query: &Query<'_>) -> bool {
+pub(super) fn merges<From>(query: &Query<'_, From>) -> bool {
     let windowed = query.select.iter().any(|item| has_window(&item.expr));
     let cut = query.limit.is_some() || query.offset.is_some();
     !grouped(query) && !windowed && !cut

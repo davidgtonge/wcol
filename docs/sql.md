@@ -97,7 +97,7 @@ Runs:
 - `ANY_VALUE(x)`: the least of a group's values, and `NULL` only where all are. DuckDB gives the first it reads, which is not the same one every time. At most three of texts run in one `GROUP BY`, counting its `MIN` and `MAX` of texts too.
 - `COUNT_IF(x > 1)`, `BOOL_OR` and `BOOL_AND` of a condition or a `BOOLEAN`. Of no rows, or of NULLs alone, each is NULL, `COUNT_IF` too, as in DuckDB; Trino's, in its dialect, is 0.
 - `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`, `VAR_SAMP`, `VAR_POP`, `COVAR_SAMP`, `COVAR_POP` and `CORR` of numbers, computed in `DOUBLE`.
-- `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same.
+- `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same. WCOL reads the table once for each different value that a query has medians or quantiles of, and once more for the other aggregates beside several, or beside one a `COUNT(DISTINCT y)` or a `STDDEV`: `MEDIAN(a), MEDIAN(b), COUNT(DISTINCT c)` is three reads. `MEDIAN(a), QUANTILE_CONT(a, 0.9), COUNT(DISTINCT a), SUM(b)` is one. A nested query in `FROM` runs once. Where the query's tables have at most 100,000 rows together, one read does for all of them, but beside a `STDDEV`.
 - Each of these with a `FILTER (WHERE …)`.
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
 - `GROUP BY ALL`: the keys are the `SELECT` items that hold no aggregate and read a column, as DuckDB takes them. A constant is no key, so `SELECT 'k' FROM t GROUP BY ALL` keeps every row. A column that `HAVING` or `ORDER BY` reads outside an aggregate must be one of the items; DuckDB groups by one `HAVING` reads too.
@@ -117,7 +117,7 @@ Refused:
 - `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `STDDEV(DISTINCT x)`, `MEDIAN(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
 - `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
 - A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.
-- A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT`.
+- A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT` over a `JOIN` or with a subquery outside `FROM`.
 - `DISTINCT ON` of a subquery, beside `QUALIFY`, of a place after a `*`, or of an expression that reads a `SELECT` item by its name.
 - `GROUP BY ALL` of a `*`; of a `SELECT` item with both an aggregate and a column outside one, such as `a + COUNT(*)`; of a window over columns without an aggregate, such as `RANK() OVER (ORDER BY g)`; and of subqueries and constants alone.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` by a column that `SELECT` writes in another case.

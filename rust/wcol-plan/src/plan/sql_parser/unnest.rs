@@ -54,7 +54,7 @@ pub fn unnest<'a>(
 ) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), tables, names)?;
     check_equated(&query)?;
-    quantiles_counted(&mut query, names)?;
+    quantiles_counted(&mut query, tables, names)?;
     expressions_apart(&mut query, names);
     constant_keys(&mut query);
     loop {

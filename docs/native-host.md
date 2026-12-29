@@ -708,8 +708,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     folder has. `GraphRun::most_tasks` and the `wcol` command's last line say when it happened.
   - **Only this host does so.** Workers and the browser plan a graph once.
   - **The eighth is no promise.** What cannot spill and needs more than is left when it asks can
-    still be refused, by a budget larger than one that answered: a page larger than the eighth, or
-    the copy of a batch's texts an export makes (`RowOutput::offer_from`).
+    still be refused, by a budget larger than one that answered: a page larger than the eighth,
+    the copy of a batch's texts an export makes (`RowOutput::offer_from`), or a sorted export's
+    rows.
 - **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
   which `native_bench` and `wcol --memory` set; `PhysicalPlannerConfig::within`): no more
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as

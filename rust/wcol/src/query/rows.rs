@@ -366,7 +366,10 @@ mod tests {
             let fits = |most_tasks| {
                 let job = plan_rows(&request, &[], most_tasks).unwrap();
                 let room = Room::of(*memory, job.exec());
-                (on.check(&job).is_ok(), room.runner(&on).check(&job).is_ok())
+                (
+                    on.check(&job).unwrap().fits(),
+                    room.runner(&on).check(&job).unwrap().fits(),
+                )
             };
             fits(None) == (true, false) && fits(Some(1)).1
         };

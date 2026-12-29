@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "trino")]
 use crate::plan::column_types::alike;
-use crate::plan::column_types::typed_step;
+use crate::plan::column_types::{key_kind, typed_step};
 use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::job_plan::{table_format, take_footers};
 use crate::plan::join_plan::plan_join;
@@ -27,27 +27,24 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error, Table};
 use crate::plan::sql_parser::{
-    excluded, listed, null_type, set_joined, subquery, Answer, CastKind, Inlined, Nesting,
-    NumberKind, OutputItem, Reads, TableShape, Value, Written,
+    excluded, implied_most, left_out, listed, null_type, set_joined, subquery, Answer, CastKind,
+    Inlined, Nesting, NumberKind, OutputItem, Reads, TableShape, Value, Written, MAX_LISTED,
 };
 use crate::plan::table_files::{TableFile, TableFiles};
 use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_columns};
 use wcol_data::catalog::{CatalogColumn, TimeUnit};
 use wcol_data::date::civil_from_days;
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, RowBatchWcsIngress};
 use wcol_exec::program::compute::{Ticks, Type};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportColumn;
-use wcol_exec::tasks::join::joins_on;
 use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
 /// which every scan that tests them holds, and its floor counts: 65,536 numbers, fewer texts.
 /// The list is also every scan's literals, which a host carries to each.
-const MAX_SET_BYTES: usize = 4 << 20;
-/// The most values a list within [`MAX_SET_BYTES`] holds: as many numbers.
-const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) as u64;
+const MAX_SET_BYTES: usize = MAX_LISTED as usize * wcol_predicate::in_value_bytes(None);
 
 /// The tables a job's graphs read: its own, in its request's order, then each table step's, in
 /// the order the steps ran.
@@ -177,7 +174,7 @@ impl Sources {
             Some(TableShape {
                 name: &table.name,
                 columns: leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
-                joins_on: leaves.iter().map(|leaf| joins_on(leaf.physical)).collect(),
+                key: Box::new(|at| key_kind(&leaves[at])),
                 is_bytes: (leaves.iter().map(|leaf| leaf.physical.is_bytes())).collect(),
                 #[cfg(feature = "trino")]
                 alike: leaves.iter().map(alike).collect(),
@@ -315,6 +312,18 @@ fn answer_each<'a>(
             answers.push(Answer::Merged);
             continue;
         }
+        if let Some(most) = implied_most(&written, id) {
+            answers.push(
+                match answer_implied(nested, most, sources, given, batch_rows, config)? {
+                    Some(values) => Answer::Values(values),
+                    None => {
+                        left_out(&mut written, id);
+                        Answer::Merged
+                    }
+                },
+            );
+            continue;
+        }
         if let Nesting::Operand { first, count } = nesting {
             let operand = |id| {
                 let found = subquery(&written, id, &answers).map_err(sql_error)?;
@@ -330,7 +339,7 @@ fn answer_each<'a>(
             }
             continue;
         }
-        let cut = nested.query.limit.is_some_and(|rows| rows <= MAX_VALUES);
+        let cut = nested.query.limit.is_some_and(|rows| rows <= MAX_LISTED);
         let step = plan_nested(nested, sources, batch_rows, config)?;
         if nesting == Nesting::Listed && !cut && may_be_past_cap(step.1) {
             if let Some(joined) = set_joined(&written, id) {
@@ -361,10 +370,34 @@ fn answer_each<'a>(
     }
 }
 
-/// Whether a set of `group_bytes` may give more than [`MAX_VALUES`], for all the footers tell.
+/// The values of `set`, which a join implies: `None` where they are more than `most`, or no list
+/// has them, or no step of its own can give them, or the host has no room for them, as the join
+/// runs without it. Its step has run by then all the same, and is one of those `given`.
+fn answer_implied(
+    mut set: Inlined<'_>,
+    most: u64,
+    sources: &Sources,
+    given: &mut Given<'_>,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<Option<Vec<Value>>, Stop> {
+    set.query.limit = Some(most + 1);
+    let step = match plan_nested(set, sources, batch_rows, config) {
+        Err(error) if error.class() == ErrorClass::Refused => return Ok(None),
+        step => step?,
+    };
+    let (rows, columns) = given.take(step)?;
+    if !config.implied_sets {
+        return Ok(None);
+    }
+    let listed = values(&rows, &columns)?.ok();
+    Ok(listed.filter(|values| values.len() as u64 <= most))
+}
+
+/// Whether a set of `group_bytes` may give more than [`MAX_LISTED`], for all the footers tell.
 fn may_be_past_cap(group_bytes: GroupBytes) -> bool {
     let (GroupBytes::Estimate(bytes) | GroupBytes::UpperBound(bytes)) = group_bytes;
-    bytes > MAX_VALUES * ESTIMATED_GROUP_BYTES
+    bytes > MAX_LISTED * ESTIMATED_GROUP_BYTES
 }
 
 /// The set that `joined`, the query joined to it, reads as its next nested query, run once: the
@@ -382,7 +415,7 @@ fn answer_set(
     let set = set.ok_or("a set joined to its reader is not numbered as it was")?;
     let (footers, columns) = given.take(plan_nested(set, sources, batch_rows, config)?)?;
     let table = sources.add(id, &footers, columns)?;
-    if sources.table(&table)?.files().rows() <= MAX_VALUES {
+    if sources.table(&table)?.files().rows() <= MAX_LISTED {
         let listed = listed(&table).map_err(sql_error)?;
         let (rows, columns) = given.take(plan_nested(listed, sources, batch_rows, config)?)?;
         if let Ok(values) = values(&rows, &columns)? {
@@ -467,7 +500,7 @@ fn plan_union(
 }
 
 /// The graph of `nested`, a query of one table among `sources`, a JOIN of two or a VALUES. A
-/// subquery's root prints its one column, at most one row past what is taken: past [`MAX_VALUES`]
+/// subquery's root prints its one column, at most one row past what is taken: past [`MAX_LISTED`]
 /// for IN, past one for a value, so that more are refused. A table step's tasks write its rows as
 /// Parquet.
 fn plan_nested(
@@ -485,7 +518,7 @@ fn plan_nested(
     match nesting {
         Nesting::Listed | Nesting::Value => {
             let cap = if nesting == Nesting::Listed {
-                MAX_VALUES + 1
+                MAX_LISTED + 1
             } else {
                 2
             };

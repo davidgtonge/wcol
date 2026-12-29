@@ -1,4 +1,4 @@
-use super::super::{parse_query, Names, TableShape};
+use super::super::{parse_query, KeyKind, Names, TableShape};
 use super::*;
 
 fn tables() -> Vec<TableShape<'static>> {
@@ -7,7 +7,7 @@ fn tables() -> Vec<TableShape<'static>> {
         columns: columns.to_vec(),
         #[cfg(feature = "trino")]
         alike: Vec::new(),
-        joins_on: vec![true; columns.len()],
+        key: Box::new(|_| Some(KeyKind::Integer)),
         is_bytes: vec![false; columns.len()],
         rows: 1,
         values: Box::new(|_| None),

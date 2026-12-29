@@ -26,17 +26,24 @@ const UNWRITTEN: PlanError = PlanError::Unsupported(
 impl<'a> Series<'a> {
     /// The series `call` is, `generate_series(...)` or `range(...)`, or UNNEST of one.
     pub(super) fn of(call: &Expr<'a>) -> Option<Self> {
+        match call {
+            Expr::Call { name, args, .. } if name.0.eq_ignore_ascii_case("unnest") => {
+                let [list] = &args[..] else {
+                    return None;
+                };
+                let name = Ident("unnest");
+                Self::list(list).map(|series| Self { name, ..series })
+            }
+            _ => Self::list(call),
+        }
+    }
+
+    /// The series `call` is, `generate_series(...)` or `range(...)`: a list, which UNNEST takes.
+    fn list(call: &Expr<'a>) -> Option<Self> {
         let Expr::Call { name, args, .. } = call else {
             return None;
         };
         let is = |word: &str| name.0.eq_ignore_ascii_case(word);
-        if is("unnest") {
-            let [list] = &args[..] else {
-                return None;
-            };
-            let name = Ident("unnest");
-            return Self::of(list).map(|series| Self { name, ..series });
-        }
         let (name, closed) = match () {
             () if is("generate_series") => (Ident("generate_series"), true),
             () if is("range") => (Ident("range"), false),
@@ -189,6 +196,9 @@ mod tests {
         ] {
             assert_eq!(values(call), counted, "{call}");
         }
+        // UNNEST takes a list, and one has given its values as rows.
+        let nested = parse_query("SELECT UNNEST(UNNEST(range(3)))").unwrap();
+        assert_eq!(Series::of(&nested.select[0].expr), None);
         for call in [
             "range(1, 2, 0)",
             "range(1.5)",

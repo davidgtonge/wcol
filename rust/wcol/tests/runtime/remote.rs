@@ -153,6 +153,40 @@ fn a_file_elsewhere_answers_as_one_here_in_few_requests() {
     }
 }
 
+/// The request that opens a small file brings all of it, so no other is made; nor does a join with
+/// one ask more than the other side alone does.
+#[test]
+fn a_small_file_elsewhere_is_read_as_it_is_opened() {
+    let tiny = hits().with_file_name("../tests/fixtures/features/tiny.parquet");
+    let size = tiny.metadata().unwrap().len();
+    let server = serve_file(&tiny, |_| "\"1\"".into());
+    let sql = "SELECT g, COUNT(*) AS c, SUM(n) AS s, MAX(s) AS m FROM t WHERE id > 1 GROUP BY g ORDER BY g";
+    let here = answer(wcol(&["--source", &format!("t={}", tiny.display()), sql]));
+    let there = answer(wcol(&["--source", &format!("t={server}/t.parquet"), sql]));
+    assert_eq!(there, (here.0, Some((1, size))));
+
+    // What is kept of it is memory that the query lacks.
+    let table = Table::new("t", vec![format!("{server}/t.parquet").into()]);
+    let tables = Stores::default().open(vec![table], &Until::Never).unwrap();
+    assert_eq!(tables.memory_beside(1 << 20), (1 << 20) - size);
+
+    // Past so many files none is kept: each then takes requests of its own.
+    let many = |files: usize| {
+        let names: Vec<_> = (0..files)
+            .map(|at| format!("{server}/{at}.parquet"))
+            .collect();
+        let source = format!("t={}", names.join(","));
+        let ran = wcol(&[
+            "--source",
+            &source,
+            "SELECT COUNT(*) AS c, SUM(id) AS s FROM t",
+        ]);
+        answer(ran).1.unwrap().0
+    };
+    assert_eq!(many(64), 64);
+    assert_eq!(many(65), 130);
+}
+
 #[test]
 fn several_files_and_a_join_with_one_here_read_as_files_here() {
     let hits = hits();

@@ -27,6 +27,7 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    /// `NOT p`, `EXISTS (SELECT ...)`, or an expression and what tests it, if anything does.
     pub(super) fn parse_predicate(&mut self) -> PResult<Expr<'a>> {
         // `NOT p` binds tighter than AND: `NOT a = 1 AND b = 2` negates only `a = 1`.
         if self.eat(TokKind::KwNot)? {
@@ -48,89 +49,22 @@ impl<'a> Parser<'a> {
                 negated: false,
             });
         }
-        // <expr> then [NOT] LIKE <pat> | [NOT] IN (list) | [NOT] BETWEEN | IS [NOT] NULL |
-        // IS [NOT] TRUE | IS [NOT] DISTINCT FROM <expr> | <cmp> <expr>
         let left = self.parse_expr_bp(0)?;
 
         if self.eat(TokKind::KwIs)? {
-            let negated = self.eat(TokKind::KwNot)?;
-            if self.eat(TokKind::KwDistinct)? {
-                self.expect(TokKind::KwFrom)?;
-                return Ok(Expr::distinct(left, self.parse_expr_bp(0)?, negated));
-            }
-            // As DuckDB, which casts what it tests: a NULL is neither.
-            let truth = match self.cur.kind {
-                TokKind::KwTrue => Some(true),
-                TokKind::KwFalse => Some(false),
-                _ => None,
-            };
-            if let Some(truth) = truth {
-                self.bump()?;
-                let left = Expr::cast(left, "BOOLEAN");
-                return Ok(Expr::distinct(left, Expr::truth(truth), !negated));
-            }
-            self.expect(TokKind::KwNull)?;
-            return Ok(Expr::IsNull {
-                left: Box::new(left),
-                negated,
-            });
+            return self.parse_is(left);
         }
-
-        let mut neg = false;
-        if self.cur.kind == TokKind::KwNot {
-            self.bump()?;
-            neg = true;
+        let negated = self.eat(TokKind::KwNot)?;
+        if self.eat(TokKind::KwLike)? {
+            return self.parse_like(left, negated);
         }
-
-        // LIKE / NOT LIKE
-        if self.cur.kind == TokKind::KwLike {
-            self.bump()?;
-            let pat = self.parse_expr_bp(0)?;
-            // DuckDB's function of a LIKE with an escape character.
-            if self.eat_ident_word("escape")? {
-                let args = vec![left, pat, self.parse_expr_bp(0)?];
-                return Ok(matched("like_escape", args, neg));
-            }
-            return Ok(Expr::Like {
-                left: Box::new(left),
-                pattern: Box::new(pat),
-                negated: neg,
-            });
+        if self.eat(TokKind::KwIn)? {
+            return self.parse_in(left, negated);
         }
-
-        // IN / NOT IN (list), or (SELECT ...)
-        if self.cur.kind == TokKind::KwIn {
-            self.bump()?;
-            self.expect(TokKind::LParen)?;
-            if self.opens_query()? {
-                return Ok(Expr::InQuery {
-                    left: Box::new(left),
-                    query: self.parse_subquery()?,
-                    negated: neg,
-                });
-            }
-            let values = self.parse_expr_list()?;
-            self.expect(TokKind::RParen)?;
-            return Ok(Expr::In {
-                left: Box::new(left),
-                values,
-                negated: neg,
-            });
-        }
-        // BETWEEN / NOT BETWEEN: its AND is its own, so its bounds are expressions.
         if self.eat(TokKind::KwBetween)? {
-            let low = self.parse_expr_bp(0)?;
-            self.expect(TokKind::KwAnd)?;
-            let high = self.parse_expr_bp(0)?;
-            return Ok(Expr::Between {
-                left: Box::new(left),
-                low: Box::new(low),
-                high: Box::new(high),
-                negated: neg,
-            });
+            return self.parse_between(left, negated);
         }
-        // ILIKE, GLOB, SIMILAR TO and `~` (`!~` its NOT), as the functions DuckDB names them,
-        // `~` since its 2.0 the one that matches anywhere in the text.
+        // As the functions DuckDB names them.
         let function = if self.eat_ident_word("ilike")? {
             Some("~~*")
         } else if self.eat_ident_word("glob")? {
@@ -138,26 +72,105 @@ impl<'a> Parser<'a> {
         } else if self.eat_ident_word("similar")? {
             self.expect_ident_word("to")?;
             Some("regexp_full_match")
-        } else if !neg && matches!(self.cur.kind, TokKind::Tilde | TokKind::NotTilde) {
-            neg = self.cur.kind == TokKind::NotTilde;
-            self.bump()?;
-            Some("regexp_matches")
         } else {
             None
         };
         if let Some(name) = function {
             let args = vec![left, self.parse_expr_bp(0)?];
-            return Ok(matched(name, args, neg));
+            return Ok(matched(name, args, negated));
         }
-        if neg {
+        if negated {
             return Err(ParseError::unsupported(
                 "expected LIKE, ILIKE, GLOB, SIMILAR TO, IN or BETWEEN after NOT",
                 self.cur.start,
             ));
         }
+        self.parse_comparison(left)
+    }
 
-        // Comparisons
+    /// What follows `left IS`: `[NOT] NULL`, `[NOT] TRUE`, `[NOT] FALSE` or `[NOT] DISTINCT FROM
+    /// <expr>`.
+    fn parse_is(&mut self, left: Expr<'a>) -> PResult<Expr<'a>> {
+        let negated = self.eat(TokKind::KwNot)?;
+        if self.eat(TokKind::KwDistinct)? {
+            self.expect(TokKind::KwFrom)?;
+            return Ok(Expr::distinct(left, self.parse_expr_bp(0)?, negated));
+        }
+        // As DuckDB, which casts what it tests: a NULL is neither.
+        let truth = match self.cur.kind {
+            TokKind::KwTrue => Some(true),
+            TokKind::KwFalse => Some(false),
+            _ => None,
+        };
+        if let Some(truth) = truth {
+            self.bump()?;
+            let left = Expr::cast(left, "BOOLEAN");
+            return Ok(Expr::distinct(left, Expr::truth(truth), !negated));
+        }
+        self.expect(TokKind::KwNull)?;
+        Ok(Expr::IsNull {
+            left: Box::new(left),
+            negated,
+        })
+    }
+
+    /// What follows `left [NOT] LIKE`: its pattern, and an escape character if it has one.
+    fn parse_like(&mut self, left: Expr<'a>, negated: bool) -> PResult<Expr<'a>> {
+        let pattern = self.parse_expr_bp(0)?;
+        if self.eat_ident_word("escape")? {
+            let args = vec![left, pattern, self.parse_expr_bp(0)?];
+            return Ok(matched("like_escape", args, negated));
+        }
+        Ok(Expr::Like {
+            left: Box::new(left),
+            pattern: Box::new(pattern),
+            negated,
+        })
+    }
+
+    /// What follows `left [NOT] IN`: a list, or a query.
+    fn parse_in(&mut self, left: Expr<'a>, negated: bool) -> PResult<Expr<'a>> {
+        self.expect(TokKind::LParen)?;
+        let left = Box::new(left);
+        if self.opens_query()? {
+            return Ok(Expr::InQuery {
+                left,
+                query: self.parse_subquery()?,
+                negated,
+            });
+        }
+        let values = self.parse_expr_list()?;
+        self.expect(TokKind::RParen)?;
+        Ok(Expr::In {
+            left,
+            values,
+            negated,
+        })
+    }
+
+    /// What follows `left [NOT] BETWEEN`. Its AND is its own, so its bounds are expressions.
+    fn parse_between(&mut self, left: Expr<'a>, negated: bool) -> PResult<Expr<'a>> {
+        let low = self.parse_expr_bp(0)?;
+        self.expect(TokKind::KwAnd)?;
+        let high = self.parse_expr_bp(0)?;
+        Ok(Expr::Between {
+            left: Box::new(left),
+            low: Box::new(low),
+            high: Box::new(high),
+            negated,
+        })
+    }
+
+    /// `left`, compared with what follows it if an operator does.
+    fn parse_comparison(&mut self, left: Expr<'a>) -> PResult<Expr<'a>> {
         let op = match self.cur.kind {
+            // DuckDB's `~`, since its 2.0 the function that matches anywhere in the text.
+            tilde @ (TokKind::Tilde | TokKind::NotTilde) => {
+                self.bump()?;
+                let negated = tilde == TokKind::NotTilde;
+                let args = vec![left, self.parse_expr_bp(0)?];
+                return Ok(matched("regexp_matches", args, negated));
+            }
             TokKind::Eq => CmpOp::Eq,
             TokKind::Ne => CmpOp::NotEq,
             TokKind::Lt => CmpOp::Lt,
@@ -184,7 +197,7 @@ impl<'a> Parser<'a> {
         while self.eat(TokKind::LParen)? {
             leading += 1;
         }
-        if self.cur.kind != TokKind::KwSelect && !self.cur_is("with") {
+        if self.cur.kind != TokKind::KwSelect && !self.cur_is("with") && !self.at_values() {
             return Ok(false);
         }
         let mut open = leading;

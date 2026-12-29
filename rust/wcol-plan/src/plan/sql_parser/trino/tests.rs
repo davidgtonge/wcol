@@ -202,19 +202,14 @@ fn names_columns_by_their_places() {
 
 #[test]
 fn a_cast_names_its_type_as_trino_does() {
-    for to in [
-        "float8",
-        "int4",
-        "text",
-        "datetime",
-        "timestamptz",
-        "TIMESTAMP WITH TIME ZONE",
-        "DECIMAL(10, 2)",
-    ] {
+    for to in ["float8", "int4", "text", "datetime", "DECIMAL(10, 2)"] {
         let sql = format!("SELECT CAST('2020-01-01' AS {to}) AS c FROM t");
         let why = "a cast but to INTEGER, BIGINT, DOUBLE, BOOLEAN, VARCHAR, DATE or TIMESTAMP";
         assert_eq!(refused(&sql, &COLUMNS), Err(why), "{to}");
     }
+    let sql = "SELECT CAST('2020-01-01' AS TIMESTAMP WITH TIME ZONE) AS c FROM t";
+    let why = "a TIMESTAMP with a time zone, there of milliseconds";
+    assert_eq!(refused(sql, &COLUMNS), Err(why));
 }
 
 #[test]
@@ -229,6 +224,7 @@ fn says_what_may_differ() {
         ("SELECT SUM(id) / 0 AS h FROM t", "a division"),
         ("SELECT id % id AS h FROM t", "a remainder"),
         ("SELECT id * 1.1 AS x FROM t", "decimals"),
+        ("SELECT DATE '2020-01-02' - 7 AS x FROM t", "a DATE"),
         ("SELECT id FROM t WHERE price > 5", "comparison of doubles"),
         (
             "SELECT id FROM t WHERE price IS DISTINCT FROM 5",

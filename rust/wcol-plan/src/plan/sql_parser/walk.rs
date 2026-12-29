@@ -29,10 +29,14 @@ pub(super) fn visit_all<'a, From>(
     }
 }
 
-/// The expressions of `query`'s own clauses, the ON of each of its JOINs among them, to change in
-/// place.
+/// The expressions of `query`'s own clauses, the ON of each of its JOINs and the values of a VALUES
+/// among them, to change in place.
 pub(super) fn exprs_mut<'q, 'a>(query: &'q mut Written<'a>) -> Vec<&'q mut Expr<'a>> {
-    (ons_mut(&mut query.from.source).into_iter())
+    let sourced = match &mut query.from.source {
+        Source::Values(rows) => rows.iter_mut().flatten().collect(),
+        source => ons_mut(source),
+    };
+    (sourced.into_iter())
         .chain(query.select.iter_mut().map(|item| &mut item.expr))
         .chain(&mut query.where_)
         .chain(&mut query.group_by)
@@ -71,8 +75,12 @@ fn ons<'q, 'a>(source: &'q Source<'a>) -> Vec<&'q Expr<'a>> {
 /// [`exprs_mut`] gives them: a JOIN that is a side of another has its ON until it is nested
 /// apart ([`super::nest_join`]), and a rewrite before that reads it too.
 pub(super) fn exprs<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Expr<'a>> {
+    let sourced = match &query.from.source {
+        Source::Values(rows) => rows.iter().flatten().collect(),
+        source => ons(source),
+    };
     (query.select.iter().map(|item| &item.expr))
-        .chain(ons(&query.from.source))
+        .chain(sourced)
         .chain(&query.where_)
         .chain(&query.group_by)
         .chain(&query.having)
@@ -208,7 +216,7 @@ pub(super) fn nested<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Written<'a>> {
             Source::Nested { query, .. } => found.push(query),
             Source::SetOp(set_op) => found.extend(set_op.operands.iter().map(|one| &*one.query)),
             Source::Join(join) => sources.extend([&join.left.source, &join.right.source]),
-            Source::Named(_) | Source::OneRow => {}
+            Source::Named(_) | Source::Values(_) | Source::OneRow => {}
         }
     }
     let mut exprs = exprs(query);
@@ -262,7 +270,6 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
 }
 
 /// Calls `visit` on `query`, as parsed, and on every query nested in it, at any depth.
-#[cfg(feature = "trino")]
 pub(super) fn visit_queries<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(&mut Written<'a>)) {
     visit(query);
     for (_, nested) in nested_mut(query) {
@@ -275,6 +282,7 @@ pub(super) fn visit_queries<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(
 fn sourced<'s, 'a>(source: &'s mut Source<'a>, found: &mut Vec<Nested<'s, 'a>>) {
     match source {
         Source::Named(_) | Source::OneRow => {}
+        Source::Values(rows) => (rows.iter_mut().flatten()).for_each(|one| subqueries(one, found)),
         Source::Nested { id, query, .. } => found.push((Some(id), query)),
         Source::Join(join) => {
             let Join {

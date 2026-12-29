@@ -81,6 +81,27 @@ fn no_set_is_tested_for_that_would_not_pay() {
     }
 }
 
+/// A VALUES has no footers to tell its keys' type and number by: no set is made of it, or tested on
+/// it. The other tables' are.
+#[test]
+fn a_values_implies_no_set() {
+    for from in [
+        "lineitem JOIN (VALUES (1), (2)) AS v (k) ON ls = k WHERE k < 2",
+        "lineitem JOIN supplier ON ls = sk JOIN (VALUES (1), (2)) AS v (k) ON sk = k WHERE k < 2",
+    ] {
+        implies(&format!("SELECT COUNT(*) FROM {from}"), &[]);
+    }
+    implies(
+        "WITH v (k) AS (VALUES (1), (2)) SELECT COUNT(*) FROM lineitem JOIN v ON ls = k WHERE k < 2",
+        &[],
+    );
+    implies(
+        "SELECT COUNT(*) FROM lineitem JOIN supplier ON ls = sk \
+         JOIN (VALUES (1), (2)) AS v (k) ON sk = k WHERE k < 2 AND sn = 7",
+        &["lineitem.ls IN (SELECT supplier.sk FROM supplier WHERE supplier.sn = 7)"],
+    );
+}
+
 /// What waiting for a graph is worth is the host's to say, and a set of three steps waits thrice.
 /// A host that says nothing waits for none.
 #[test]

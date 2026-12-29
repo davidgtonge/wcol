@@ -483,7 +483,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **Files elsewhere** (2026-12-24): a file in S3 or at a URL is a `Source::Remote`, whose bytes a
   `RangeRead` gets, `wcol-remote`'s `RemoteFile` for the `wcol` command. Its reads are the ones a
   local file would have, on the same I/O threads and into the same buffers, so they count in the
-  same floors and nothing is kept beside them. Two numbers differ, as such a read waits for a
+  same floors. Two numbers differ, as such a read waits for a
   server and not for this machine:
   - up to `REMOTE_READS` (64) I/O threads, started when a read finds none idle, and no more than
     `IO_PLACES`;
@@ -491,7 +491,14 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     has two reads of its window in flight, and more scans are how more are.
 
   Without a file elsewhere the command makes no client, reads no setting and starts no thread
-  for them. Every read of a file asks for the version that its footer came from, and a file with
+  for them.
+
+  A file is opened by its last 64 KiB, in one request. Where a whole column chunk lies in those, as
+  all of a small file does, the command and the library keep them, and a read inside them asks for
+  nothing. They count in the query's memory, and a query of over 64 files keeps none. The server
+  keeps none either: its cache has a small file whole from the first read of it.
+
+  Every request for a file's bytes asks for the version that its footer came from, and a file with
   neither a strong ETag nor a time is refused, as nothing could tell that it changed. Where it has
   both an ETag and a time, both must stay the same.
 

@@ -14,6 +14,7 @@ pub use plan::{
 mod ast;
 mod beside;
 mod calls;
+mod clock;
 mod constants;
 mod cut;
 mod exists;
@@ -46,6 +47,7 @@ mod tests;
 mod trino;
 mod union;
 mod unnest;
+mod values;
 mod walk;
 
 #[cfg(feature = "iceberg")]
@@ -53,6 +55,8 @@ use std::borrow::Cow;
 
 pub use ast::*;
 pub use beside::{excluded, set_joined};
+pub use clock::JobTime;
+pub(crate) use clock::{reads_clock, set_clock};
 pub use functions::Function;
 pub use implied::{implied_most, left_out};
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
@@ -67,6 +71,7 @@ pub use result_types::{result_types, ResultType};
 #[cfg(feature = "trino")]
 pub use trino::{from_trino, Alike};
 pub use unnest::unnest;
+pub use values::{value_name, written};
 
 /// The most values a set is listed as, for an IN to test.
 pub const MAX_LISTED: u64 = 65_536;
@@ -81,17 +86,22 @@ pub enum Dialect {
     Trino,
 }
 
-/// A query's text.
+/// A query's text, and what says what it means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sql<'a> {
     pub text: &'a str,
     pub dialect: Dialect,
+    /// What it reads the clock as: none where it may not.
+    pub now: Option<JobTime>,
 }
 
 impl<'a> From<&'a str> for Sql<'a> {
     fn from(text: &'a str) -> Self {
-        let dialect = Dialect::default();
-        Self { text, dialect }
+        Self {
+            text,
+            dialect: Dialect::default(),
+            now: None,
+        }
     }
 }
 

@@ -27,7 +27,7 @@ pub(super) fn grouping_sets<'a>(
     }
     if query.select.iter().any(|item| has_window(&item.expr)) {
         return Err(PlanError::Unsupported(
-            "a window over GROUPING SETS, ROLLUP or CUBE without an alias, or beside DISTINCT",
+            "a window over GROUPING SETS, ROLLUP or CUBE without an alias",
         ));
     }
     keep_names(&mut query.select, names);
@@ -89,7 +89,11 @@ pub(super) fn grouping_sets<'a>(
 }
 
 /// A query `groups` reads in its FROM made one of `query`'s WITH, which every set then reads.
-fn share_source<'a>(query: &mut Written<'a>, groups: &mut Written<'a>, names: &'a Names) {
+pub(super) fn share_source<'a>(
+    query: &mut Written<'a>,
+    groups: &mut Written<'a>,
+    names: &'a Names,
+) {
     groups.from.with.clear();
     if !matches!(groups.from.source, Source::Nested { .. }) {
         return;

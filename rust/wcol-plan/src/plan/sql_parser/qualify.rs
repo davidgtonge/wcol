@@ -8,6 +8,7 @@ use super::lower::same_name;
 use super::plan::output_name;
 use super::quantiles::has_quantile;
 use super::unnest::nests;
+use super::values::value_names;
 use super::walk::{children, exprs, visit_mut};
 use super::{
     Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem, Source, Stem, TableShape,
@@ -193,16 +194,20 @@ fn selected<'s, 'a>(expr: &Expr<'a>, select: &'s [SelectItem<'a>]) -> Option<&'s
 
 /// Spells out each `t.*` of `query`, which reads `scope`, as the columns of `t`, and each `*` as
 /// those of every side, where the query's rewrites or its other clauses need to know them: of a
-/// JOIN, in a query with a subquery, or whose SELECT items it groups by or counts; and each that
-/// excludes some. Of one table, `t.*` is else the `*` it is. A star of a JOIN of a side whose
-/// columns are not known stays.
+/// JOIN or a VALUES, in a query with a subquery, or whose SELECT items it groups by or counts; and
+/// each that excludes some. Of one table, `t.*` is else the `*` it is. A star of a JOIN of a side
+/// whose columns are not known stays.
 fn spell_out<'a: 't, 't>(
     query: &mut Written<'a>,
     scope: &Scope<'_, 'a, 't>,
     names: &'a Names,
 ) -> Result<(), PlanError> {
     let counted = |item: &OrderItem<'a>| matches!(item.expr, Expr::Int(_));
-    let told = scope.joined
+    // Their reader may rename them.
+    let written = matches!(&query.from.source, Source::Nested { query, .. }
+        if matches!(query.from.source, Source::Values(_)));
+    let told = written
+        || scope.joined
         || query.distinct
         || !query.group_by.is_empty()
         || query.order_by.iter().any(counted)
@@ -414,6 +419,10 @@ fn sides<'a: 't, 't>(
 ) -> Result<Vec<Side<'a, 't>>, PlanError> {
     let side = match source {
         Source::OneRow => return Ok(Vec::new()),
+        Source::Values(rows) => {
+            let columns = value_names(rows).map(|name| names.add(name)).collect();
+            Side::new(alias, Some(columns))
+        }
         Source::Named(name) => {
             let columns = known.iter().rfind(|(own, _)| same_name(*own, *name));
             let columns = columns.and_then(|(_, columns)| columns.clone());

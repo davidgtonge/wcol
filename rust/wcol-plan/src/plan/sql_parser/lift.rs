@@ -15,9 +15,8 @@ use super::{Expr, Names, SelectItem, Stem, Written};
 /// nested in the query that computes its SELECT list and ORDER BY, which read them by name.
 /// `None` where no window stands inside an expression, which the planner computes as written.
 pub(super) fn lift<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<'a>> {
-    let inside = |expr: &Expr<'_>| has_window(expr) && !matches!(expr, Expr::Window(_));
     let selected = |expr: &Expr<'_>| query.select.iter().any(|item| item.expr == *expr);
-    let in_select = query.select.iter().any(|item| inside(&item.expr));
+    let in_select = query.select.iter().any(|item| window_inside(&item.expr));
     let in_order =
         (query.order_by.iter()).any(|item| has_window(&item.expr) && !selected(&item.expr));
     if !(in_select || in_order) || grouped(query) {
@@ -39,6 +38,11 @@ pub(super) fn lift<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<
         lift_reads(&mut item.expr, &mut inner, names)?;
     }
     Some(nest(query.clone(), inner, outer, order))
+}
+
+/// Whether `expr` computes with a window's value.
+pub(super) fn window_inside(expr: &Expr<'_>) -> bool {
+    has_window(expr) && !matches!(expr, Expr::Window(_))
 }
 
 /// `expr` over `inner`: each window and column it reads an item of `inner`, read by name.

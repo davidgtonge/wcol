@@ -214,6 +214,7 @@ fn leaves(source: &Source<'_>) -> usize {
 fn rows_of<'a: 's, 's>(source: &mut Source<'a>, scope: &Scope<'s>) -> f64 {
     match source {
         Source::OneRow => 1.0,
+        Source::Values(rows) => rows.len() as f64,
         Source::Named(name) => find(*name, &scope.known).map_or(1.0, |table| table.rows),
         Source::Nested { query, .. } => order(query, scope),
         Source::Join(join) => {

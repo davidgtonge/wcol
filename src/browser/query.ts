@@ -172,7 +172,7 @@ export async function runBrowserQuery(query: BrowserQuery): Promise<{ text: stri
   try {
     const ran = await runQuery(
       coordinator,
-      planRequestFor(profile, request.sql, request.table, request.location),
+      planRequestFor(profile, request.sql, request.table, request.location, Date.now()),
       [reader],
       host,
       resultBytesFor(profile),

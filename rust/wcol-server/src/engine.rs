@@ -240,6 +240,7 @@ impl Engine {
                     row_cap: limits.row_cap,
                 },
                 dialect: sql.dialect,
+                now: sql.now,
                 hints: PlannerHints {
                     graph_rows,
                     ..PlannerHints::native(Some(limits.memory))

@@ -11,6 +11,7 @@
 mod jobs;
 
 use std::fs::File;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -768,4 +769,42 @@ fn a_sorted_export_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
             Err(why) => assert_eq!(why.class(), ErrorClass::Refused, "{mib} MiB: {why}"),
         }
     }
+}
+
+/// More memory never refuses what less answered: a graph of more tasks a stage is taken only once it
+/// leaves room past its floors for a page of long texts, which its scan has no other place for.
+/// With floors that only fit, this was refused within 88 to 108 MiB and 140 to 144.
+#[test]
+fn more_memory_does_not_refuse_a_join_of_long_texts() {
+    let folder = std::env::temp_dir().join(format!("wcol-long-texts-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let [long, joined] = ["long.parquet", "joined.parquet"].map(|name| folder.join(name));
+    let hits = || Table::new("hits", vec![hits_subset_path()]);
+    let write = |tables, sql: &str, to: &Path, budget: u64| {
+        let query = Query::new(
+            Arc::new(Tables::open(tables).unwrap()),
+            sql,
+            Limits::new(1, budget),
+        );
+        query.export(
+            Target::File(to.to_path_buf()),
+            None,
+            Order::Tiers.into(),
+            &AtomicBool::new(false),
+            |target| Unfinished::begin(target, &Progress::default()),
+        )
+    };
+    let texts = "SELECT WatchID, CONCAT(URL, URL, URL, URL, URL, URL, URL, URL) AS s FROM hits \
+                 WHERE WatchID % 4 = 0";
+    write(vec![hits()], texts, &long, 4 << 30).unwrap();
+    let join = "SELECT a.WatchID, COUNT(*) AS n, MAX(b.s) AS s FROM hits a \
+                LEFT JOIN long b ON a.WatchID = b.WatchID GROUP BY a.WatchID";
+    for (mib, most) in [(80, 1), (88, 1), (108, 1), (140, 2), (144, 2), (168, 4)] {
+        let tables = vec![hits(), Table::new("long", vec![long.clone()])];
+        let ran = write(tables, join, &joined, mib << 20)
+            .unwrap_or_else(|why| panic!("{mib} MiB: {why}"));
+        assert_eq!(ran.most_tasks, Some(most), "{mib} MiB");
+        std::fs::remove_file(&joined).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }

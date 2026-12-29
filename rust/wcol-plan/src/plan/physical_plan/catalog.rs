@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use wcol_data::catalog::{PhysicalType, TimeUnit};
+use wcol_data::date::add_days;
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
@@ -254,6 +255,7 @@ pub(crate) fn may_be_infinite(
             | ColumnExpr::AddInterval { column, ticks, .. } => {
                 may_be_infinite(column, ticks, computed, range)
             }
+            ColumnExpr::AddDays { column, .. } => may_be_infinite(column, ticks, computed, range),
             ColumnExpr::Day { column, unit } => {
                 may_be_infinite(column, Ticks::Of(unit), computed, range)
             }
@@ -392,6 +394,13 @@ impl ParquetMetadataCatalog {
                     .filter(|_| field == DateField::Day && ticks == [Ticks::Days; 2])
                     .and_then(|(to, from)| arith_range(ArithOp::Sub, to, from, IntWidth::Int64));
                 (pairs.and_then(|(from, to)| from.checked_mul(to)), days)
+            }
+            ColumnExpr::AddDays { column: id, days } => {
+                let pairs = distinct(id).zip(distinct(days));
+                let range = (range(id).zip(range(days))).and_then(|((min, max), (less, more))| {
+                    Some((add_days(min, less)?, add_days(max, more)?))
+                });
+                (pairs.and_then(|(day, days)| day.checked_mul(days)), range)
             }
             ColumnExpr::ByteLength { text }
             | ColumnExpr::CharLength { text }

@@ -128,8 +128,8 @@ fn a_finaliser_program_round_trips() {
 #[test]
 fn every_operation_of_a_value_round_trips() {
     let ops: Vec<ValueOp> = (0..=u8::MAX).map_while(tag_op).collect();
-    assert_eq!(ops.len(), 17);
-    assert!((17..=u8::MAX).all(|tag| tag_op(tag).is_none()));
+    assert_eq!(ops.len(), 18);
+    assert!((18..=u8::MAX).all(|tag| tag_op(tag).is_none()));
     for (tag, op) in ops.into_iter().enumerate() {
         assert_eq!(usize::from(op_tag(op)), tag);
         let apply = computing(GroupValue::Apply(Apply {

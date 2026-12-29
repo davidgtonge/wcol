@@ -27,7 +27,7 @@ use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scann
 use wcol_aggregate::combine::Route;
 use wcol_parquet::footer::PageRanges;
 
-const SCAN_WIRE_VERSION: u8 = 18;
+const SCAN_WIRE_VERSION: u8 = 19;
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
     let mut body = Vec::new();

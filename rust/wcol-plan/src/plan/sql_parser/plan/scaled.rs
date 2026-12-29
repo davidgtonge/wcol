@@ -6,10 +6,11 @@
 //! 128, fails the query.
 
 use super::aggregate::group_operand;
+use super::day::{takes_dates, DAYS};
 use super::exact::{self, exact_number, Exact};
 use super::{Columns, Numbers, OutputSource, PlanError, TYPED};
 use crate::plan::logical::{Aggregate, Having};
-use crate::plan::sql_parser::{BinOp, CastKind, Expr, Number};
+use crate::plan::sql_parser::{BinOp, Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Type, Value};
 use wcol_exec::program::result_columns::Print;
@@ -114,20 +115,14 @@ impl Columns<'_, '_> {
         }
     }
 
-    /// `left op right`, of numbers, or the days from one DATE to another.
+    /// `left op right`, of numbers, or the days from one DATE to another, or a DATE and so many days.
     pub(super) fn arithmetic(
         &mut self,
         op: ArithOp,
         left: &Expr<'_>,
         right: &Expr<'_>,
     ) -> Result<u32, PlanError> {
-        // DuckDB has a text or another type's NULL taken from a DATE as something else.
-        let dated = |expr: &Expr<'_>| match expr.written_null() {
-            Some(of) => of == CastKind::Date,
-            None => *expr != Expr::Null,
-        };
-        let days =
-            op == ArithOp::Sub && dated(left) && dated(right) && !matches!(right, Expr::Str(_));
+        let days = takes_dates(op, left, right);
         let operand = |cols: &mut Self, expr: &Expr<'_>| {
             let id = cols.resolve_as(expr, ColumnKind::Number)?;
             match days && cols.print(id) == Print::Date {
@@ -136,10 +131,8 @@ impl Columns<'_, '_> {
             }
         };
         let ([left, right], scales) = self.pair(left, right, operand)?;
-        match [left, right].map(|id| self.print(id) == Print::Date) {
-            [false, false] => {}
-            [true, true] => return self.days(left, right),
-            _ => return Err(PlanError::Unsupported(TYPED)),
+        if let Some(moved) = self.of_dates(op, left, right)? {
+            return Ok(moved);
         }
         let Some(scales) = scales else {
             let float = [left, right]
@@ -247,19 +240,6 @@ impl Columns<'_, '_> {
         Ok((columns, decimal.then_some(scales)))
     }
 
-    /// DATE `left` less DATE `right`, in days: of 64 bits, as two infinite ones are further apart
-    /// than 32 hold.
-    fn days(&mut self, left: u32, right: u32) -> Result<u32, PlanError> {
-        let to = CastTo::Int64;
-        let left = self.add(ColumnExpr::Cast { column: left, to })?;
-        self.add(ColumnExpr::Arith {
-            op: ArithOp::Sub,
-            left,
-            right,
-            of: Type::Int,
-        })
-    }
-
     /// `left op right` of integers in units of 10^-`scale`, computed in 64 bits.
     pub(super) fn integers(
         &mut self,
@@ -286,7 +266,7 @@ impl Columns<'_, '_> {
     }
 
     /// Whether the scan computes column `id` in 32 bits: a table's INT32, or a constant it holds.
-    fn narrow(&self, id: u32) -> bool {
+    pub(super) fn narrow(&self, id: u32) -> bool {
         match self.table.get(id as usize) {
             Some(column) => column.numbers == Some(Numbers::Int32),
             None => self
@@ -402,6 +382,15 @@ impl Columns<'_, '_> {
     }
 }
 
+/// The result column that `operand` is, a key or an aggregate.
+fn source(operand: Operand) -> Option<OutputSource> {
+    match operand {
+        Operand::Key(at) => Some(OutputSource::Key(at)),
+        Operand::Aggregate(at) => Some(OutputSource::Aggregate(at)),
+        Operand::Computed(_) | Operand::Int(_) | Operand::Float(_) => None,
+    }
+}
+
 /// How a group's number is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Held {
@@ -411,6 +400,8 @@ pub(super) enum Held {
     Float,
     /// 1 or 0, which counts as that number beside another.
     Truth,
+    /// A DATE, in days since 1970-01-01.
+    Date,
 }
 
 impl Held {
@@ -486,6 +477,7 @@ impl Groups {
         match computed {
             Some(&Held::Decimal(scale)) => Print::Decimal { scale },
             Some(Held::Truth) => Print::Boolean,
+            Some(Held::Date) => Print::Date,
             _ => match (self.column(source)).map_or(Print::Plain, |id| cols.print(id)) {
                 Print::Boolean if self.adds(source) => Print::Plain,
                 print => print,
@@ -538,7 +530,10 @@ impl Groups {
             Operand::Int(_) => Ok(Held::Int),
             Operand::Float(_) => Ok(Held::Float),
             Operand::Key(at) => column(self.agg.group_by.get(at as usize).copied()),
-            Operand::Computed(at) => Ok(self.held[at as usize]),
+            Operand::Computed(at) => match self.held[at as usize] {
+                Held::Date => Err(PlanError::Unsupported(TYPED)),
+                held => Ok(held),
+            },
             Operand::Aggregate(at) => match self.agg.aggregates[at as usize].value() {
                 AggValue::OfColumn(id) => column(Some(id)),
                 AggValue::Float => Ok(Held::Float),
@@ -547,17 +542,47 @@ impl Groups {
         }
     }
 
-    /// Whether `operand` is a DATE: a key, or the MIN, MAX or ANY_VALUE of a column.
+    /// Whether `operand` is a DATE: a key, the MIN, MAX or ANY_VALUE of a column, or so many days
+    /// from one.
     fn is_date(&self, operand: Operand, cols: &Columns<'_, '_>) -> bool {
-        let source = match operand {
-            Operand::Key(at) => OutputSource::Key(at),
-            Operand::Aggregate(at) => OutputSource::Aggregate(at),
-            Operand::Computed(_) | Operand::Int(_) | Operand::Float(_) => return false,
-        };
-        self.print(source, cols) == Print::Date
+        match operand {
+            Operand::Computed(at) => self.held[at as usize] == Held::Date,
+            operand => source(operand).is_some_and(|of| self.print(of, cols) == Print::Date),
+        }
     }
 
-    /// `left op right`, each a group's number, or two of its DATEs.
+    /// Whether DuckDB has `operand` as an INTEGER or a narrower type: a whole number, a key, or the
+    /// MIN, MAX or ANY_VALUE of a column.
+    fn is_integer(&self, operand: Operand, cols: &Columns<'_, '_>) -> bool {
+        match operand {
+            Operand::Int(value) => i32::try_from(value).is_ok(),
+            operand => source(operand)
+                .filter(|&of| !self.adds(of))
+                .and_then(|of| self.column(of))
+                .is_some_and(|id| cols.is_integer(id)),
+        }
+    }
+
+    /// DATE `date` and so many `days`, `back` or on.
+    fn add_days(
+        &mut self,
+        date: Operand,
+        days: Operand,
+        back: bool,
+        cols: &Columns<'_, '_>,
+    ) -> Result<Operand, PlanError> {
+        if !self.is_integer(days, cols) {
+            return Err(PlanError::Unsupported(DAYS));
+        }
+        let days = match (back, days) {
+            (false, days) => days,
+            (true, Operand::Int(days)) => Operand::Int(-days),
+            (true, days) => self.apply(ValueOp::Sub, Operand::Int(0), days, Held::Int),
+        };
+        Ok(self.apply(ValueOp::AddDays, date, days, Held::Date))
+    }
+
+    /// `left op right`, each a group's number, or one or two of its DATEs.
     pub fn compute(
         &mut self,
         op: ValueOp,
@@ -569,10 +594,15 @@ impl Groups {
             group_operand(left, cols, self)?,
             group_operand(right, cols, self)?,
         ];
-        // The days from one DATE to another, which a group holds as numbers of days.
-        if op == ValueOp::Sub && operands.iter().all(|&operand| self.is_date(operand, cols)) {
-            let [left, right] = operands;
-            return Ok(self.apply(op, left, right, Held::Int));
+        // A group holds a DATE as its number of days.
+        let [first, second] = operands;
+        match (op, operands.map(|operand| self.is_date(operand, cols))) {
+            (ValueOp::Sub, [true, true]) => return Ok(self.apply(op, first, second, Held::Int)),
+            (ValueOp::Add | ValueOp::Sub, [true, false]) => {
+                return self.add_days(first, second, op == ValueOp::Sub, cols)
+            }
+            (ValueOp::Add, [false, true]) => return self.add_days(second, first, false, cols),
+            _ => {}
         }
         if let Some(value) = self.beside_decimal(op, operands[0], right, cols)? {
             return Ok(value);
@@ -642,7 +672,7 @@ impl Groups {
         let scale = |held| match held {
             Held::Decimal(scale) => Some(scale),
             Held::Int | Held::Truth => Some(0),
-            Held::Float => None,
+            Held::Float | Held::Date => None,
         };
         let (false, [Some(a), Some(b)]) = (op == ValueOp::Div, both.map(scale)) else {
             let first = self.float(left, both[0])?;
@@ -684,7 +714,7 @@ impl Groups {
                 let by = Operand::Int(units(scale)?);
                 self.apply(ValueOp::Div, operand, by, Held::Float)
             }
-            Held::Int | Held::Float | Held::Truth => operand,
+            Held::Int | Held::Float | Held::Truth | Held::Date => operand,
         })
     }
 
@@ -697,7 +727,7 @@ impl Groups {
         match self.held(operand, cols)? {
             held @ Held::Decimal(_) => self.float(operand, held),
             // A number times 1.0 is the float it casts to.
-            Held::Int | Held::Float | Held::Truth => {
+            Held::Int | Held::Float | Held::Truth | Held::Date => {
                 let one = Operand::Float(1f64.to_bits());
                 Ok(self.apply(ValueOp::Mul, operand, one, Held::Float))
             }

@@ -382,6 +382,13 @@ fn a_subquerys_decimal_is_typed_as_it_is_planned() {
     }
 }
 
+#[test]
+fn a_date_and_a_number_of_days_is_a_date() {
+    for date in ["day + 1", "7 + day", "MAX(day) - 1", "day - 1 + 2"] {
+        assert_eq!(of(date), Date, "{date}");
+    }
+}
+
 /// DuckDB's BIGINT, of days that are far within 2^53.
 #[test]
 fn the_days_between_two_dates_are_a_number() {

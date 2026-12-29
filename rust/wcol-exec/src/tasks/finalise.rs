@@ -145,7 +145,7 @@ pub struct Groups {
 }
 
 /// The version of a finaliser's program, its input's and its tail's bytes.
-const FINALISE_WIRE_VERSION: u8 = 14;
+const FINALISE_WIRE_VERSION: u8 = 15;
 
 const ADD_MULTIPLE: u8 = 0;
 const KEY_PLUS: u8 = 1;
@@ -172,6 +172,7 @@ fn op_tag(op: ValueOp) -> u8 {
         ValueOp::Coalesce => 14,
         ValueOp::RootDiv => 15,
         ValueOp::AddWhole => 16,
+        ValueOp::AddDays => 17,
     }
 }
 
@@ -195,6 +196,7 @@ fn tag_op(tag: u8) -> Option<ValueOp> {
         14 => ValueOp::Coalesce,
         15 => ValueOp::RootDiv,
         16 => ValueOp::AddWhole,
+        17 => ValueOp::AddDays,
         _ => return None,
     })
 }

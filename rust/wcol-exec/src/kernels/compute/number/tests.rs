@@ -551,6 +551,34 @@ fn whole_fields_lie_between_two_times() {
     assert_eq!(whole_fields(Day, (i64::MIN, 0), (i64::MAX, 0)), None);
 }
 
+/// DuckDB's sums of a DATE and an INTEGER: an infinite DATE stays, NULL is NULL, and past the last
+/// DATE a row fails, unless no filter keeps it.
+#[test]
+fn a_number_of_days_moves_a_date() {
+    const INFINITY: i32 = i32::MAX;
+    let moved = |last: i64, selected: Option<&[u32]>| {
+        let columns = [
+            WcolColumn::I64 {
+                column: 0,
+                values: IntValues::I32(&[18_292, -INFINITY, 5, INFINITY - 1]),
+                present: &[1, 1, 0, 1],
+            },
+            WcolColumn::I64 {
+                column: 1,
+                values: IntValues::I64(&[-7, 7, 7, last]),
+                present: &[1; 4],
+            },
+        ];
+        let expr = ColumnExpr::AddDays { column: 0, days: 1 };
+        computed(expr, (4, &columns), &[Int32, Int64], &[], selected)
+    };
+    let day = |day: i32| Some(Num::Int(day.into()));
+    let kept = vec![day(18_285), day(-INFINITY), None, day(INFINITY - 2)];
+    assert_eq!(moved(-1, None), Ok(kept));
+    assert!(moved(1, None).unwrap_err().contains("the range of a DATE"));
+    assert!(moved(1, Some(&[0b0111])).is_ok());
+}
+
 /// DuckDB's sums of a DATE, or a time in seconds, and an INTERVAL, in microseconds: months
 /// before the rest, and past `i64` an error.
 #[test]

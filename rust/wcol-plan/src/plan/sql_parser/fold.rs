@@ -9,7 +9,7 @@ use super::{BinOp, CastKind, CastType, Expr, PlanError};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use wcol_data::catalog::TimeUnit;
-use wcol_data::date::{days_from_text, shift};
+use wcol_data::date::{add_days, days_from_text, shift};
 use wcol_predicate::{CmpOp, Literal};
 
 /// `left || right` of two texts, or NULL beside one or another NULL.
@@ -45,16 +45,12 @@ pub(super) fn date(expr: &Expr<'_>) -> Option<i64> {
             Expr::Str(text) => day(text),
             time => Some(local(time)?.micros()?.div_euclid(MICROS_PER_DAY)),
         },
-        Expr::Binary { op, left, right } => {
-            let days = match (op, date(left), date(right)) {
-                (BinOp::Add, Some(day), None) => day.checked_add(whole(right)?),
-                (BinOp::Add, None, Some(day)) => day.checked_add(whole(left)?),
-                (BinOp::Sub, Some(day), None) => day.checked_sub(whole(right)?),
-                _ => None,
-            };
-            // DuckDB fails past them.
-            days.filter(|day| (-i64::from(i32::MAX) + 1..i64::from(i32::MAX)).contains(day))
-        }
+        Expr::Binary { op, left, right } => match (op, date(left), date(right)) {
+            (BinOp::Add, Some(day), None) => add_days(day, whole(right)?),
+            (BinOp::Add, None, Some(day)) => add_days(day, whole(left)?),
+            (BinOp::Sub, Some(day), None) => add_days(day, whole(right)?.checked_neg()?),
+            _ => None,
+        },
         _ => None,
     }
 }

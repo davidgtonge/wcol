@@ -54,6 +54,9 @@ fn reads_what_means_the_same_as_it_is() {
          MAX(CASE WHEN day IS NULL THEN 1 END) AS a FROM t",
         "SELECT a - b AS c FROM (SELECT extract('year', day) AS a, COUNT(day) AS b FROM t \
          GROUP BY 1) AS s",
+        "SELECT CASE WHEN day > DATE '2020-01-01' THEN 1 ELSE 2 END - 1 AS a FROM t",
+        "SELECT extract('day', day) + 1 AS a, coalesce(id, length(url)) - 1 AS b, \
+         row_number() OVER (PARTITION BY day ORDER BY id) - 1 AS c FROM t",
     ] {
         means(sql, sql);
     }
@@ -69,6 +72,10 @@ fn reads_a_named_window_as_the_one_written() {
 
 #[test]
 fn reads_trinos_names() {
+    means(
+        "SELECT CAST(extract('day', day) AS bigint) + 1 AS a FROM t",
+        "SELECT CAST(round(extract('day', day)) AS bigint) + 1 AS a FROM t",
+    );
     for (sql, expected) in [
         ("day_of_week(at)", "extract('isodow', at)"),
         ("EXTRACT(DOW FROM at)", "extract('isodow', at)"),
@@ -230,6 +237,19 @@ fn says_what_may_differ() {
         ("SELECT id % id AS h FROM t", "a remainder"),
         ("SELECT id * 1.1 AS x FROM t", "decimals"),
         ("SELECT DATE '2020-01-02' - 7 AS x FROM t", "a DATE"),
+        // There neither is a number added to a DATE.
+        ("SELECT day + 1 AS x FROM t", "a DATE"),
+        ("SELECT MAX(day) - 1 AS x FROM t", "a DATE"),
+        ("SELECT date_trunc('month', day) - 1 AS x FROM t", "a DATE"),
+        ("SELECT greatest(day, day) - 1 AS x FROM t", "may be a DATE"),
+        (
+            "SELECT lag(day) OVER (ORDER BY id) + 1 AS x FROM t",
+            "may be a DATE",
+        ),
+        (
+            "SELECT 1 + a AS x FROM (SELECT MAX(day) AS a FROM t) AS s",
+            "may be a DATE",
+        ),
         // There the days between two DATEs are an INTERVAL.
         ("SELECT day - day AS x FROM t", "a DATE"),
         ("SELECT MAX(day) - MIN(day) AS x FROM t", "a DATE"),

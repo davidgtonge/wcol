@@ -165,6 +165,7 @@ impl<'c, 'a> Names<'c, 'a> {
             } if kind == Alike::Date => (branches.iter().map(|(_, value)| value))
                 .chain(otherwise.as_deref())
                 .any(|value| self.may_be(value, kind)),
+            Expr::Window(window) if kind == Alike::Date => self.may_be(&window.function, kind),
             _ if kind == Alike::Date && is_no_date(expr) => false,
             _ => children(expr)
                 .into_iter()
@@ -401,14 +402,14 @@ impl<'c, 'a> Names<'c, 'a> {
             _ => false,
         };
         match op {
+            // There the days between two are an INTERVAL, and a number is not added to one.
             BinOp::Add | BinOp::Sub if self.is_date(left) || self.is_date(right) => {
                 Err("arithmetic of a DATE")
             }
-            // There the days between two are an INTERVAL.
-            BinOp::Sub
+            BinOp::Add | BinOp::Sub
                 if [left, right]
                     .iter()
-                    .all(|side| self.may_be(side, Alike::Date)) =>
+                    .any(|side| self.may_be(side, Alike::Date)) =>
             {
                 Err("arithmetic of what may be a DATE")
             }

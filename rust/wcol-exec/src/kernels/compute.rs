@@ -294,6 +294,7 @@ impl Kind {
             | ColumnExpr::DatePart { .. }
             | ColumnExpr::DateTrunc { .. }
             | ColumnExpr::DateSub { .. }
+            | ColumnExpr::AddDays { .. }
             | ColumnExpr::AddInterval { .. } => {
                 let constant = |id: u32| match computed.iter().find(|c| c.id == id)?.expr {
                     ColumnExpr::Constant(Value::Int(value)) => Some(value),
@@ -356,6 +357,7 @@ fn boxed_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }
         | ColumnExpr::DateSub { .. }
+        | ColumnExpr::AddDays { .. }
         | ColumnExpr::AddInterval { .. } => size_of::<Number>(),
         ColumnExpr::MapText { .. } => size_of::<Text>(),
         ColumnExpr::Case { branches, .. } => Case::own_bytes(branches.len() + 1),
@@ -481,6 +483,7 @@ impl Computing {
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
                 | ColumnExpr::DateSub { .. }
+                | ColumnExpr::AddDays { .. }
                 | ColumnExpr::AddInterval { .. } => {
                     ints + column.expr.inputs().count() * batch_rows * size_of::<i64>()
                 }

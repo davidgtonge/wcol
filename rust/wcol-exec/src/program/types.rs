@@ -2,6 +2,7 @@
 //! kernels run them. They are not SQL.
 
 use std::num::NonZeroU64;
+use wcol_data::date::add_days;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
@@ -159,6 +160,8 @@ pub enum ValueOp {
     Coalesce,
     /// `left + right` as an integer, what is past the point dropped.
     AddWhole,
+    /// The DATE `right` days after DATE `left` ([`wcol_data::date::add_days`]).
+    AddDays,
 }
 
 impl ValueOp {
@@ -166,7 +169,11 @@ impl ValueOp {
     /// quotient is, a ROUND or NULLIF is as its first operand, and any other where either is.
     pub fn floats(self, left: bool, right: bool) -> bool {
         match self {
-            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or | ValueOp::AddWhole => false,
+            ValueOp::Compare(_)
+            | ValueOp::And
+            | ValueOp::Or
+            | ValueOp::AddWhole
+            | ValueOp::AddDays => false,
             ValueOp::Div | ValueOp::RootDiv => true,
             ValueOp::Round | ValueOp::NullIf => left,
             ValueOp::Add | ValueOp::Sub | ValueOp::Mul | ValueOp::Coalesce => left || right,
@@ -250,6 +257,10 @@ impl Apply {
             (ValueOp::Div, a, b) => Float(a.float() / b.float()),
             (ValueOp::RootDiv, a, b) => Float((a.float() / b.float()).sqrt()),
             (ValueOp::AddWhole, a, b) => Int((a.float() + b.float()) as i128),
+            // A group holds no float as either.
+            (ValueOp::AddDays, a, b) => int(whole(a)
+                .zip(whole(b))
+                .and_then(|(day, days)| Some(add_days(day, days)?.into())))?,
             (ValueOp::Round, Int(a), _) => Int(a),
             (ValueOp::Round, Float(x), places) => Float(round(x, places.float())),
             (ValueOp::Compare(op), a, b) => Int(i128::from(op.holds(order(a, b)))),
@@ -287,6 +298,14 @@ pub fn round(x: f64, places: f64) -> f64 {
         rounded
     } else {
         x
+    }
+}
+
+/// The integer `number` is, if 64 bits hold it.
+fn whole(number: Num) -> Option<i64> {
+    match number {
+        Num::Int(value) => value.try_into().ok(),
+        Num::Float(_) => None,
     }
 }
 
@@ -586,6 +605,21 @@ mod tests {
         };
         let read = |operand| [left, right][usize::from(operand == Operand::Computed(1))];
         apply.eval(read).unwrap()
+    }
+
+    /// A group's DATE moves as a row's does, and fails past the last one.
+    #[test]
+    fn a_groups_date_moves_by_days() {
+        const INFINITY: i128 = i32::MAX as i128;
+        let moved = |day, days| {
+            let (left, right) = (Operand::Computed(0), Operand::Int(days));
+            let op = ValueOp::AddDays;
+            Apply { op, left, right }.eval(|_| Some(Num::Int(day)))
+        };
+        assert_eq!(moved(10, -11).unwrap(), Some(Num::Int(-1)));
+        assert_eq!(moved(INFINITY, -1).unwrap(), Some(Num::Int(INFINITY)));
+        assert!(moved(INFINITY - 1, 1).is_err());
+        assert_eq!(eval(ValueOp::AddDays, None, Some(Num::Int(1))), None);
     }
 
     /// As DuckDB computes them: NULL where a side is, but for AND, OR, NULLIF and COALESCE; `/`

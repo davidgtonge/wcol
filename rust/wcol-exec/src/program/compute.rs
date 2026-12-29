@@ -283,6 +283,9 @@ pub enum ColumnExpr {
         months: i32,
         add: i64,
     },
+    /// A DATE so many `days` on, an integer column: DuckDB's DATE and INTEGER
+    /// ([`wcol_data::date::add_days`]). Past a DATE's range the scan fails, as DuckDB does.
+    AddDays { column: u32, days: u32 },
     /// A date or time written out by one format: DuckDB's `STRFTIME`
     /// ([`crate::kernels::compute::Format`]).
     Strftime {
@@ -335,6 +338,7 @@ impl ColumnExpr {
             | Self::Arith { .. }
             | Self::Compare { .. }
             | Self::DateSub { .. }
+            | Self::AddDays { .. }
             | Self::Concat { .. } => None,
             Self::Cast { column, .. } | Self::Math { column, .. } | Self::Round { column, .. } => {
                 Some(column)
@@ -366,6 +370,10 @@ impl ColumnExpr {
                 from: left,
                 to: right,
                 ..
+            }
+            | Self::AddDays {
+                column: left,
+                days: right,
             } => {
                 (*left, *right) = (to(*left), to(*right));
             }
@@ -420,6 +428,10 @@ impl ColumnExpr {
                 from: left,
                 to: right,
                 ..
+            }
+            | Self::AddDays {
+                column: left,
+                days: right,
             } => [Some(left), Some(right)],
             _ => [None, None],
         };
@@ -473,6 +485,7 @@ impl ColumnExpr {
             | Self::DateTrunc { .. }
             | Self::DateSub { .. }
             | Self::AddInterval { .. }
+            | Self::AddDays { .. }
             | Self::ByteLength { .. }
             | Self::CharLength { .. }
             | Self::Fingerprint { .. }

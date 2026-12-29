@@ -8,7 +8,7 @@
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::{PhysicalType, TimeUnit};
-use wcol_data::date::{civil_from_days, days_from_civil, shift};
+use wcol_data::date::{add_days, civil_from_days, days_from_civil, shift};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 use wcol_data::{Entries, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
@@ -86,6 +86,8 @@ enum IntOp {
     Trunc(DateField, Ticks),
     /// How many whole fields lie from one date or time to another, of values each counting so.
     Since(DateField, [Ticks; 2], u32),
+    /// So many days added to a DATE.
+    AddDays(u32),
     /// An INTERVAL added: its operand, counting `from`, scaled to the result's unit, of which
     /// `per_day` make a day, then moved.
     Later {
@@ -217,6 +219,11 @@ impl Number {
                 let op = IntOp::Since(field, ticks, to);
                 (from, Some(to), Kernel::Ints(op, Buffers::two(batch_rows)))
             }
+            ColumnExpr::AddDays { column, days } => (
+                column,
+                Some(days),
+                Kernel::Ints(IntOp::AddDays(days), Buffers::two(batch_rows)),
+            ),
             ColumnExpr::AddInterval {
                 column,
                 ticks,
@@ -313,6 +320,11 @@ impl Number {
                         checked((a, a_present, b, b_present), out, present, kept, |x, y| {
                             Some(i64::from(op.holds(x.cmp(&y))))
                         })
+                    }
+                    IntOp::AddDays(second) => {
+                        let second = read_column(batch, second)?;
+                        let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
+                        checked((a, a_present, b, b_present), out, present, kept, add_days)
                     }
                     IntOp::Since(field, [from, to], second) => {
                         let second = read_column(batch, second)?;
@@ -444,6 +456,9 @@ impl Number {
         let why = match self.kernel {
             Kernel::Ints(IntOp::Later { .. }, _) => {
                 "is past the range of a TIMESTAMP, in microseconds the years 290309 BC to 294247,"
+            }
+            Kernel::Ints(IntOp::AddDays(_), _) => {
+                "is past the range of a DATE, the years 5877642 BC to 5881580,"
             }
             _ => "overflows its type, or the 64 bits WCOL holds it in,",
         };

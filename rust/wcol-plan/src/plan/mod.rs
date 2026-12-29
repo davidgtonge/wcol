@@ -32,6 +32,7 @@ mod range_sort;
 mod refusal;
 pub mod result;
 mod scans;
+mod sources;
 mod sql_parser;
 mod subquery;
 mod table_files;

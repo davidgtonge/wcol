@@ -17,11 +17,11 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::result_columns;
 use crate::plan::scans::scan_output;
+use crate::plan::sources::{SourceTable, Sources, StepColumns};
 use crate::plan::sql_parser::{
     break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, OutputItem, Query, Reads,
     SelectItem,
 };
-use crate::plan::subquery::{SourceTable, Sources, StepColumns};
 use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;

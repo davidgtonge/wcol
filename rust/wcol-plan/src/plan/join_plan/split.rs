@@ -359,13 +359,16 @@ fn side(
 }
 
 /// The columns `logical` reads after its filter: its projection (its columns without one) and
-/// windows', or its keys and aggregates'; and those it sorts by.
+/// windows', or its keys and aggregates'; and those it sorts by. A window's own column is none: it
+/// is made of the joined rows.
 fn body_reads(logical: &WcolLogicalPlan) -> Vec<u32> {
     let mut reads = Vec::new();
+    let mut made: &[Window] = &[];
     match &logical.body {
         Body::Rows { project, windows } => {
             reads.extend(project.as_deref().unwrap_or(&logical.columns));
             reads.extend(windows.iter().flat_map(Window::inputs));
+            made = windows;
         }
         Body::Aggregate(aggregate) => {
             reads.extend(&aggregate.group_by);
@@ -376,5 +379,6 @@ fn body_reads(logical: &WcolLogicalPlan) -> Vec<u32> {
         SortTarget::Column(column) => Some(column),
         SortTarget::Aggregate(_) => None,
     }));
+    reads.retain(|id| made.iter().all(|window| window.column != *id));
     reads
 }

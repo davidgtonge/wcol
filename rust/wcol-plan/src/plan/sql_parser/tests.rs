@@ -1576,9 +1576,7 @@ fn nulls_sort_last_unless_said() {
 #[cfg(feature = "iceberg")]
 fn names_every_table_a_query_reads() {
     let named = |sql| {
-        let mut names: Vec<_> = (super::names_read(sql).unwrap().iter())
-            .map(|name| name.0)
-            .collect();
+        let mut names = super::names_read(sql, &[]).unwrap();
         names.sort_unstable();
         names.dedup();
         names.join(" ")
@@ -1610,50 +1608,60 @@ fn names_every_table_with_its_schema() {
                  JOIN cat . marts . b ON b.a > (SELECT MIN(a) FROM "staging.orders")"#;
     assert_eq!(
         read(sql),
-        ["cat|marts|b", "orders", "staging.orders", "staging|orders"]
+        ["cat|marts|b", "staging.orders", "staging|orders"]
+    );
+    // A WITH query is seen by those after it and by what it is the WITH of, and by no other.
+    let sql = "WITH a AS (SELECT k FROM a), b AS (SELECT k FROM a JOIN c ON true)
+               SELECT k FROM b WHERE k IN (WITH d AS (SELECT 1 AS k) SELECT k FROM d JOIN a ON true)
+               UNION ALL SELECT k FROM d";
+    assert_eq!(read(sql), ["a", "c", "d"]);
+    assert_eq!(
+        read("WITH a AS (SELECT 1 AS k), b AS (SELECT k FROM a) SELECT k FROM b"),
+        [""; 0]
     );
     assert_eq!(read("SELECT 'a.b', c.d FROM c"), ["c"]);
     assert!(super::tables_read("SELECT a FROM b.").is_err());
 }
 
+/// Each is called by its whole name, however much of it is said, and a WITH query by its own.
 #[test]
-#[cfg(feature = "iceberg")]
-fn a_table_may_be_named_with_its_database() {
-    let within = ["awsdatacatalog", "sales"];
-    let alone = |sql| super::tables_alone(sql, &within);
-    let cases = [
-        ("SELECT a FROM orders", "SELECT a FROM orders"),
-        (
-            r#"SELECT "sales"."orders"."a" FROM "AwsDataCatalog"."sales"."orders" LIMIT 1"#,
-            r#"SELECT         "orders"."a" FROM                          "orders" LIMIT 1"#,
-        ),
-        (
-            "SELECT o.a FROM Sales . orders o JOIN sales.lines AS l ON o.k = l.k",
-            "SELECT o.a FROM         orders o JOIN       lines AS l ON o.k = l.k",
-        ),
-        (
-            "WITH w AS (SELECT a FROM sales.orders) SELECT a FROM w WHERE a > (SELECT 1 FROM sales.lines)",
-            "WITH w AS (SELECT a FROM       orders) SELECT a FROM w WHERE a > (SELECT 1 FROM       lines)",
-        ),
-        // A text is none.
-        ("SELECT a FROM t WHERE b = 'sales.orders'", "SELECT a FROM t WHERE b = 'sales.orders'"),
-    ];
-    for (sql, expected) in cases {
-        assert_eq!(alone(sql).unwrap(), expected);
+fn a_table_may_be_named_with_as_much_of_its_home_as_a_query_likes() {
+    let home = ["cat", "sales"].map(String::from);
+    let parsed = |sql: &str| {
+        let names = Names::default();
+        let mut query = parse_at(sql, &home, &names)?;
+        let mut read = Vec::new();
+        unnest::names_read(&mut query, &mut read);
+        let mut read: Vec<_> = read.iter().map(|name| name.0.to_owned()).collect();
+        read.sort_unstable();
+        Ok::<_, ParseError>(read.join(" "))
+    };
+    let orders = r#""cat"."sales"."orders""#;
+    for from in ["orders", "sales.orders", r#"CAT . "Sales"."orders" AS o"#] {
+        assert_eq!(parsed(&format!("SELECT a FROM {from}")).unwrap(), orders);
     }
-    for sql in [
-        "SELECT a FROM hr.orders",
-        "SELECT a FROM other.sales.orders",
-        "SELECT a FROM x.awsdatacatalog.sales.orders",
-        "SELECT hr.orders.a FROM orders",
-        "SELECT a FROM orders JOIN hr.orders AS o ON orders.a = o.a",
-        // It is the table, where `orders` alone would be the query.
-        "WITH orders AS (SELECT 1 AS a) SELECT a FROM sales.orders",
-        "WITH Orders AS (SELECT a FROM sales.orders) SELECT a FROM orders",
+    let sql =
+        "WITH orders AS (SELECT a FROM orders) SELECT a FROM orders JOIN sales.orders ON true";
+    assert_eq!(parsed(sql).unwrap(), format!("{orders} {orders} orders"));
+    for (sql, at) in [
+        ("SELECT a FROM hr.orders", 14),
+        ("SELECT a FROM other.sales.orders", 14),
+        ("SELECT a FROM x.cat.sales.orders", 14),
+        ("SELECT a FROM cat.orders", 14),
+        ("SELECT hr.orders.a FROM orders", 7),
+        (
+            "SELECT a FROM orders JOIN hr.orders AS o ON orders.a = o.a",
+            26,
+        ),
     ] {
-        assert!(alone(sql).is_err(), "{sql}");
+        let why = parsed(sql).unwrap_err();
+        assert_eq!(
+            (why.msg, why.at),
+            ("a table of another database is not supported", at),
+            "{sql}"
+        );
     }
-    // Without a database that is known, none is taken for another.
+    // Without a home that is known, none is taken for another.
     let why = parse_query("SELECT a FROM sales.orders").unwrap_err();
     assert_eq!(why.at, 14);
 }

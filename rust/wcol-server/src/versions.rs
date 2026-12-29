@@ -177,10 +177,11 @@ impl Versions {
         true
     }
 
-    /// The versions of the tables that `sql` names. Where they are learned, it may name others too: a
-    /// query of its WITH looks like one, and planning finds one that is missing.
-    pub fn named_in(&self, sql: &str) -> WcolResult<Vec<Version>> {
-        let names = tables_named(sql)?;
+    /// The versions of the tables that `sql` names, each called by its name in the schema `home`.
+    /// Where they are learned, it may name others too: a query of its WITH looks like one, and
+    /// planning finds one that is missing.
+    pub fn named_in(&self, sql: &str, home: &[String]) -> WcolResult<Vec<Version>> {
+        let names = tables_named(sql, home)?;
         if let Some(database) = &self.learned {
             self.learn(&names, database);
         }
@@ -192,7 +193,7 @@ impl Versions {
         let (mut versions, mut unread) = (Vec::new(), None);
         for known in known.iter().filter(named) {
             match known.current(self.stale) {
-                Ok(version) => versions.push(version),
+                Ok(version) => versions.push(version.at(home)),
                 Err(why) if self.learned.is_some() && !known.is_read() => {
                     unread.get_or_insert(why);
                 }
@@ -213,7 +214,7 @@ impl Versions {
     }
 
     /// Have the tables `names` of `database` read at the next refresh.
-    fn learn(&self, names: &[&str], database: &str) {
+    fn learn(&self, names: &[String], database: &str) {
         let mut tables = self.lock();
         for name in names {
             let known = |known: &&Arc<Known>| known.table.name().eq_ignore_ascii_case(name);
@@ -479,7 +480,7 @@ mod tests {
         let versions = versions(&[("read", 0, None)]);
         let named = |name: &str| {
             let sql = format!("SELECT * FROM {name}");
-            versions.named_in(&sql).err().unwrap().to_string()
+            versions.named_in(&sql, &[]).err().unwrap().to_string()
         };
         for n in 0..LEARNED {
             named(&format!("made_up_{n}"));

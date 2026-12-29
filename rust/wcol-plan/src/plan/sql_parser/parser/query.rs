@@ -529,7 +529,7 @@ impl<'a> Parser<'a> {
             }
             match within.is_empty() && self.cur.kind == TokKind::LParen {
                 true => self.parse_table_call(table.1, table.0)?,
-                false => Source::Named(self.table_in(&within, table)),
+                false => Source::Named(self.table_in(&within, table.1)),
             }
         };
         let alias = match self.eat(TokKind::KwAs)? || self.alias_follows() {
@@ -570,7 +570,6 @@ impl<'a> Parser<'a> {
             self.expect(TokKind::LParen)?;
             let query = self.deeper(Self::parse_select)?;
             self.expect(TokKind::RParen)?;
-            self.with.push(name);
             with.push(Cte {
                 id: self.close()?,
                 name,

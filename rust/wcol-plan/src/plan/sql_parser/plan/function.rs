@@ -1,7 +1,7 @@
 //! DuckDB's functions by name: each one the scan computes, or other expressions it does.
 
 use super::case::{coalesce, null_if};
-use super::columns::cast_to;
+use super::columns::{cast_to, Failing};
 use super::day::FIELD;
 use super::filter::collect_filters;
 use super::guard::Rows;
@@ -12,8 +12,7 @@ use crate::plan::sql_parser::{BinOp, CastKind, Expr, Function, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, DateField, Ends, Matches, MathFn, TextMap, Ticks, Type,
-    Value,
+    ArithOp, Branch, ColumnExpr, DateField, Ends, Matches, MathFn, TextMap, Ticks, Type, Value,
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -86,7 +85,7 @@ impl Columns<'_, '_> {
                 text: self.resolve_kind(text, ColumnKind::Text)?,
             },
             (TryCast, [cast @ Expr::Cast { expr, to }]) => {
-                return self.cast(cast, expr, to.kind, CastTo::or_null)
+                return self.cast(cast, expr, to.kind, Failing::Null)
             }
             (Floor, [value]) => {
                 self.jumping([value])?;

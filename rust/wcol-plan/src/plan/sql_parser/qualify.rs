@@ -57,6 +57,11 @@ impl<'a, 't> Side<'a, 't> {
         shared.find_map(|(own, owner)| same_name(*own, column).then_some(*owner))
     }
 
+    /// Whether `column` is one that a FULL JOIN's USING joins.
+    fn is_either(&self, column: Ident<'_>) -> bool {
+        matches!(self.owner(column), Some(Owner::Either))
+    }
+
     /// Whether it has `column`, and as its own where the query names it without a table.
     fn owns(&self, column: Ident<'_>) -> bool {
         self.has(column) && !matches!(self.owner(column), Some(Owner::Table(_)))
@@ -615,9 +620,15 @@ fn side_of<'s, 'a, 't>(
 ) -> Result<Option<&'s Side<'a, 't>>, PlanError> {
     let mut sides = scope.sides.iter().filter(|side| side.owns(column));
     let found = sides.next();
-    match sides.next() {
-        None => Ok(found),
-        Some(_) => Err(PlanError::Invalid(
+    match (found, sides.next()) {
+        (_, None) => Ok(found),
+        (Some(side), Some(other)) if [side, other].iter().any(|side| side.is_either(column)) => {
+            Err(PlanError::Unsupported(
+                "a column of a FULL JOIN with USING, named without its table: write \
+                 COALESCE(a.k, b.k)",
+            ))
+        }
+        _ => Err(PlanError::Invalid(
             "a column named without its table, which two tables the query reads have",
         )),
     }

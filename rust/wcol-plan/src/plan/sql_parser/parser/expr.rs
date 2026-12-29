@@ -446,6 +446,7 @@ impl<'a> Parser<'a> {
             None
         };
         let frame = if let Some(unit) = unit {
+            let at = self.cur.start;
             let (start, end) = match self.eat(TokKind::KwBetween)? {
                 true => {
                     let start = self.parse_frame_bound()?;
@@ -454,6 +455,10 @@ impl<'a> Parser<'a> {
                 }
                 false => (self.parse_frame_bound()?, FrameBound::CurrentRow),
             };
+            if ends_before(start, end) {
+                let msg = "a window's frame that ends before it starts";
+                return Err(self.lx.not_sql(msg, at, at));
+            }
             Some(WindowFrame { unit, start, end })
         } else {
             None
@@ -702,4 +707,17 @@ fn quantile_named(name: &str) -> Option<(QuantileOf, QuantileAs)> {
     (ALL.into_iter())
         .find(|(own, ..)| own.eq_ignore_ascii_case(name))
         .map(|(_, of, written)| (of, written))
+}
+
+/// Whether DuckDB's parser refuses a frame from `start` to `end` as one that ends before it starts.
+/// It goes by the kinds of the bounds: `BETWEEN 3 PRECEDING AND 5 PRECEDING` is a frame of no rows.
+fn ends_before(start: FrameBound, end: FrameBound) -> bool {
+    use FrameBound::{CurrentRow, Following, Preceding, UnboundedFollowing, UnboundedPreceding};
+    matches!(
+        (start, end),
+        (UnboundedFollowing, _)
+            | (_, UnboundedPreceding)
+            | (CurrentRow | Following(_), Preceding(_))
+            | (Following(_), CurrentRow)
+    )
 }

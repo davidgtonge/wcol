@@ -9,7 +9,7 @@ use super::aggregate::group_operand;
 use super::exact::{self, exact_number, Exact};
 use super::{Columns, Numbers, OutputSource, PlanError, TYPED};
 use crate::plan::logical::{Aggregate, Having};
-use crate::plan::sql_parser::{CastKind, Expr, Number};
+use crate::plan::sql_parser::{BinOp, CastKind, Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Type, Value};
 use wcol_exec::program::result_columns::Print;
@@ -43,11 +43,17 @@ pub(in crate::plan::sql_parser) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)>
     Some((i64::try_from(exact.digits).ok()?, scale))
 }
 
+/// Whether `expr` is a number the query writes, or arithmetic of them that keeps their digits: a
+/// quotient is a DOUBLE.
 pub(super) fn is_written(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Int(_) => true,
         Expr::Number(number) => matches!(number, Number::Written(_)) && !number.is_double(),
-        Expr::Binary { left, right, .. } => is_written(left) && is_written(right),
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Neg | BinOp::Mul,
+            left,
+            right,
+        } => is_written(left) && is_written(right),
         _ => false,
     }
 }

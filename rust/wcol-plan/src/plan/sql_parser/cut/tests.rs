@@ -89,6 +89,21 @@ fn a_rank_is_limited_where_its_one_reader_bounds_it() {
             ),
             vec![None, Some(3)],
         ),
+        // Of two that are bounded only one, so no step has two limits that differ.
+        (
+            format!(
+                "SELECT a FROM (SELECT a, RANK() {RANK} AS k, ROW_NUMBER() {RANK} AS rn FROM t) \
+                 r WHERE rn <= 3 AND k <= 5"
+            ),
+            vec![Some(5), None],
+        ),
+        (
+            format!(
+                "SELECT a FROM (SELECT a, RANK() {RANK} AS k, RANK() {RANK} AS l FROM t) r WHERE \
+                 k <= 3 AND l <= 5"
+            ),
+            vec![Some(3), Some(3)],
+        ),
     ] {
         assert_eq!(limits(&sql), found, "{sql}");
     }

@@ -57,15 +57,48 @@ pub fn shared_partition(windows: &[Window]) -> Vec<u32> {
         .collect()
 }
 
+/// [`add_windows`] of rows that then leave, first put in the first window's order where that
+/// [saves reads](saves_reads): they leave in it. Rows in order already are not copied, nor those a
+/// limit drops, nor beside a column that has another's texts.
+pub(crate) fn add_last_windows(rows: &mut GatheredRows, windows: &[Window]) -> WcolResult<()> {
+    let limited = windows.iter().any(|window| window.at_most().is_some());
+    let arranges = !rows.is_empty() && !limited && rows.owns_texts();
+    let first = (windows.first()).filter(|_| arranges && saves_reads(rows.columns.len(), windows));
+    let Some(first) = first else {
+        return add_windows(rows, windows);
+    };
+    let sorted = order_of(rows, &Reads::of(&rows.columns, first)?);
+    rows.arrange(&sorted)?;
+    drop(sorted);
+    let arranged = rows.order();
+    add_each(rows, windows, Some((first, arranged)))
+}
+
+/// Whether putting rows of `columns` columns in the order of the first of `windows` saves more
+/// than it takes. It reads each column once from all over memory, as every window of that order
+/// otherwise does each column it reads.
+fn saves_reads(columns: usize, windows: &[Window]) -> bool {
+    let alike = (windows.iter()).take_while(|window| same_order(&windows[0], window));
+    alike.map(|window| window.inputs().count()).sum::<usize>() >= columns
+}
+
 /// Give `rows` a column for each of `windows`, its values over all of them. Under a limit only
 /// the rows it keeps go on, in its window's order.
 pub(crate) fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> WcolResult<()> {
+    add_each(rows, windows, None)
+}
+
+/// [`add_windows`], `last` a window's order of the rows, for the next to take if it has the same
+/// keys.
+fn add_each<'w>(
+    rows: &mut GatheredRows,
+    windows: &'w [Window],
+    mut last: Option<(&'w Window, Vec<usize>)>,
+) -> WcolResult<()> {
     if rows.is_empty() {
         return Ok(());
     }
     let mut kept = None;
-    // The last window's order of the rows, for the next to take if it has the same keys.
-    let mut last: Option<(&Window, Vec<usize>)> = None;
     for window in windows {
         let reads = Reads::of(&rows.columns, window)?;
         let mut sorted = match last.take() {
@@ -73,10 +106,7 @@ pub(crate) fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> WcolRe
             // Let go first: the room is for one order at a time.
             other => {
                 drop(other);
-                let mut sorted = rows.order();
-                let keys = [&reads.partition[..], &reads.order[..]].concat();
-                order_rows(&mut sorted, &rows.columns, &keys);
-                sorted
+                order_of(rows, &reads)
             }
         };
         let values = window_column(&reads, &sorted, window.function)?;
@@ -95,6 +125,14 @@ pub(crate) fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> WcolRe
         rows.keep(kept);
     }
     Ok(())
+}
+
+/// `rows` in the order of the window that `reads` its keys of them.
+fn order_of(rows: &GatheredRows, reads: &Reads<'_>) -> Vec<usize> {
+    let mut sorted = rows.order();
+    let keys = [&reads.partition[..], &reads.order[..]].concat();
+    order_rows(&mut sorted, &rows.columns, &keys);
+    sorted
 }
 
 /// The rows of `batches`, a scan's, that `window`'s limit keeps, in its order, as one batch

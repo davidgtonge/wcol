@@ -230,8 +230,8 @@ fn frame(frame: Option<WindowFrame>, ordered: bool) -> Result<Frame, PlanError> 
             start,
             end,
         }) => Ok(Frame::Rows {
-            start: offset(start, UnboundedPreceding)?,
-            end: offset(end, UnboundedFollowing)?,
+            start: offset(start)?,
+            end: offset(end)?,
         }),
         Some(WindowFrame {
             start: UnboundedPreceding,
@@ -246,18 +246,15 @@ fn frame(frame: Option<WindowFrame>, ordered: bool) -> Result<Frame, PlanError> 
     }
 }
 
-/// A ROWS frame's bound as places on from the row, `None` the partition's edge `unbounded`
-/// names.
-fn offset(bound: FrameBound, unbounded: FrameBound) -> Result<Option<i64>, PlanError> {
+/// A ROWS frame's bound as places on from the row, `None` the partition's edge: its start of a
+/// frame's start, and its end of an end, for the parser refuses a frame with them the other way.
+fn offset(bound: FrameBound) -> Result<Option<i64>, PlanError> {
     let places = |rows: u64| i64::try_from(rows).map_err(|_| PlanError::Unsupported(FRAMES));
     match bound {
-        bound if bound == unbounded => Ok(None),
+        FrameBound::UnboundedPreceding | FrameBound::UnboundedFollowing => Ok(None),
         FrameBound::Preceding(rows) => Ok(Some(-places(rows)?)),
         FrameBound::CurrentRow => Ok(Some(0)),
         FrameBound::Following(rows) => Ok(Some(places(rows)?)),
-        FrameBound::UnboundedPreceding | FrameBound::UnboundedFollowing => {
-            Err(PlanError::Unsupported(FRAMES))
-        }
     }
 }
 
@@ -292,11 +289,30 @@ pub(super) fn window_name(window: &Window<'_>) -> String {
         });
         clauses.push(format!("ORDER BY {}", keys.collect::<Vec<_>>().join(", ")));
     }
+    clauses.extend(window.frame.and_then(frame_name));
     format!(
         "{} OVER ({})",
         output_name(&window.function),
         clauses.join(" ")
     )
+}
+
+/// `frame` as DuckDB names it: the one that an ordered window has without a frame clause has no name,
+/// and any other it runs is one of ROWS.
+fn frame_name(frame: WindowFrame) -> Option<String> {
+    use FrameBound::{CurrentRow, Following, Preceding, UnboundedFollowing, UnboundedPreceding};
+    let WindowFrame { unit, start, end } = frame;
+    if (unit, start, end) == (FrameUnit::Range, UnboundedPreceding, CurrentRow) {
+        return None;
+    }
+    let name = |bound| match bound {
+        UnboundedPreceding => "UNBOUNDED PRECEDING".to_owned(),
+        Preceding(rows) => format!("{rows} PRECEDING"),
+        CurrentRow => "CURRENT ROW".to_owned(),
+        Following(rows) => format!("{rows} FOLLOWING"),
+        UnboundedFollowing => "UNBOUNDED FOLLOWING".to_owned(),
+    };
+    Some(format!("ROWS BETWEEN {} AND {}", name(start), name(end)))
 }
 
 #[cfg(test)]

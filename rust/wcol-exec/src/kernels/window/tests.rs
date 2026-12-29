@@ -693,6 +693,101 @@ fn a_window_of_texts_holds_none() {
     assert_eq!(batches, 3);
 }
 
+/// Rows that leave after their windows have the values they would in the order they came, in the
+/// first window's order; and those that came in it, that a limit cuts, or of which the windows
+/// read few columns, are not copied.
+#[test]
+fn rows_that_leave_are_put_in_the_first_windows_order_once() {
+    let n: i64 = 500;
+    let ids: Vec<_> = (0..n).map(|at| Some(at * 263 % n)).collect();
+    let of = |value: fn(i64) -> Option<i64>| -> Vec<_> {
+        (ids.iter()).map(|id| value(id.unwrap())).collect()
+    };
+    let names: Vec<_> = (ids.iter())
+        .map(|id| (id.unwrap() % 7 != 0).then(|| "n".repeat(id.unwrap() as usize % 11)))
+        .collect();
+    let names: Vec<_> = names.iter().map(Option::as_deref).collect();
+    let part = of(|id| (id % 5 != 0).then_some(id % 13));
+    let mut rows = batch(&[&ids, &part, &of(|id| Some(id * id % 17))]);
+    add(&mut rows, text(3, &names));
+
+    let lag = WindowFunction::Shift {
+        column: 3,
+        by: -1,
+        default: None,
+    };
+    let sum = aggregate(Sum(2), Frame::PARTITION);
+    let windows = [
+        (4, window(ranked(Rank::RowNumber), &[1], &[key(0, true)])),
+        (5, window(lag, &[1], &[key(0, true)])),
+        (6, window(sum, &[2], &[])),
+        (7, window(lag, &[], &[key(2, false), key(0, false)])),
+    ]
+    .map(|(column, window)| Window { column, ..window });
+    let first = |most| Window {
+        column: 4,
+        ..window(first(Rank::RowNumber, most), &[1], &[key(0, true)])
+    };
+
+    let values = |rows: &mut GatheredRows| match &rows.columns[0].data {
+        ColData::I64(values) => values.as_ptr(),
+        _ => panic!("integers"),
+    };
+    let run = |rows: &OwnedWcolBatch, windows: &[Window], add: Add| {
+        let mut rows = GatheredRows::gather(vec![rows.clone()], &[]).unwrap();
+        let came = values(&mut rows);
+        add(&mut rows, windows).unwrap();
+        let copied = values(&mut rows) != came;
+        (rows.next_batch(usize::MAX).unwrap().unwrap(), copied)
+    };
+    type Add = fn(&mut GatheredRows, &[Window]) -> WcolResult<()>;
+    let by_id = |batch: &OwnedWcolBatch, columns: std::ops::Range<u32>| {
+        let mut rows = vec![Vec::new(); batch.row_count()];
+        for column in columns {
+            for (row, cell) in rows.iter_mut().zip(cells(batch, column)) {
+                row.push(cell);
+            }
+        }
+        rows.sort();
+        rows
+    };
+
+    let (plain, copied) = run(&rows, &windows, add_windows);
+    assert!(!copied);
+    let (arranged, copied) = run(&rows, &windows, add_last_windows);
+    assert!(copied);
+    assert_eq!(by_id(&arranged, 0..8), by_id(&plain, 0..8));
+
+    let mut in_order = arranged.clone();
+    for _ in &windows {
+        in_order.drop_last_column();
+    }
+    let (again, copied) = run(&in_order, &windows, add_last_windows);
+    assert!(!copied);
+    assert_eq!(cells(&again, 0), cells(&arranged, 0));
+
+    let (few, copied) = run(&rows, &windows[..1], add_last_windows);
+    assert!(!copied);
+    assert_eq!(cells(&few, 0), cells(&plain, 0));
+
+    let (cut, copied) = run(&rows, &[first(2)], add_last_windows);
+    assert!(!copied);
+    let kept: Vec<_> = (by_id(&plain, 0..5).into_iter())
+        .filter(|row| ["1", "2"].contains(&row[4].as_str()))
+        .collect();
+    assert_eq!(by_id(&cut, 0..5), kept);
+}
+
+#[test]
+fn rows_kept_are_arranged_though_they_lie_in_order() {
+    let mut rows = GatheredRows::gather(vec![batch(&[P, O])], &[]).unwrap();
+    rows.keep(vec![0, 2, 5]);
+    rows.arrange(&rows.order()).unwrap();
+    let out = rows.next_batch(usize::MAX).unwrap().unwrap();
+    assert_eq!(cells(&out, 0), strings(&["1", "1", "2"]));
+    assert_eq!(cells(&out, 1), strings(&["5", "7", "NULL"]));
+}
+
 /// The bounds of ROWS frames before, around and after a row, and past its partition's edges.
 const BOUNDS: [Option<i64>; 8] = [
     None,

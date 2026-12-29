@@ -17,7 +17,7 @@ use std::collections::HashSet;
 
 use crate::kernels::project::ProjectOp;
 use crate::kernels::sort::{GatheredRows, RowSortKey, BY_ID_ROW_BYTES, SORT_ROW_BYTES};
-use crate::kernels::window::{add_windows, cut, shared_partition, window_row_bytes};
+use crate::kernels::window::{add_last_windows, cut, shared_partition, window_row_bytes};
 use crate::program::types::Window;
 use crate::tasks::finalise::coordinator::{export_sink_columns, CoordinatorStep, FinaliseSink};
 use crate::tasks::finalise::{FinaliseInput, RowsInput};
@@ -44,7 +44,8 @@ pub(crate) struct Tail {
 #[derive(Default)]
 struct Held {
     /// What they need at once: each batch's room until it is gathered
-    /// ([`OwnedWcolBatch::gather_bytes`]), and [`whole_row_bytes`] a row.
+    /// ([`OwnedWcolBatch::gather_bytes`]), one column of it twice, as one is when windows put the
+    /// rows in order, and [`whole_row_bytes`] a row.
     bytes: usize,
     /// What gathering them copies ([`Tail::copied`]).
     copied: usize,
@@ -355,7 +356,7 @@ impl Tail {
         for step in &self.whole {
             match step {
                 WholeStep::Sort(keys) => rows.sort(keys)?,
-                WholeStep::Window(windows) => add_windows(&mut rows, windows)?,
+                WholeStep::Window(windows) => add_last_windows(&mut rows, windows)?,
                 WholeStep::RowsById { .. } => {}
             }
         }

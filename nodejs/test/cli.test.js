@@ -35,7 +35,7 @@ test('it prints an answer of any size whole', async () => {
   assert.equal(JSON.parse(stdout).rows.length, 500_000);
 });
 
-test('it reads a file at a URL, by its parts', async (t) => {
+test('it reads a small file at a URL in one request', async (t) => {
   const file = readFileSync(TINY);
   const server = createServer((request, response) => {
     const [, from, to] = /^bytes=(\d*)-(\d*)$/.exec(request.headers.range ?? '') ?? assert.fail();
@@ -51,7 +51,7 @@ test('it reads a file at a URL, by its parts', async (t) => {
   const url = `http://127.0.0.1:${port}/tiny.parquet`;
   const { stdout, stderr } = await wcol(url, 'SELECT id, s FROM hits WHERE id = 1');
   assert.equal(stdout, '{"columns":["id","s"],"rows":[[1,"apple"]]}\n');
-  assert.match(stderr, / on \d+ workers, 3 requests for [1-9]\d* bytes\n$/);
+  assert.ok(stderr.endsWith(` workers, 1 request for ${file.length} bytes\n`), stderr);
 });
 
 const noSignals = process.platform === 'win32' && 'Windows has no signals';

@@ -28,7 +28,7 @@ use super::coordinator::FinaliseSink;
 use super::tail::{split_keys, Tail};
 use super::values;
 use super::values::{FinalValues, GroupOrder, ValuesError};
-use super::{FinaliseInput, FinaliseProgram, Groups, MergeInput};
+use super::{FinaliseInput, FinaliseProgram, Groups, MergeInput, SortRoom};
 use crate::tasks::reduce;
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
@@ -120,7 +120,7 @@ fn groups_schema(groups: &Groups) -> Result<Schema, FinaliseError> {
 /// the carry allocated the first time a slot's end cuts one. Native slots hold whole frames.
 /// A merge's client JSON text allocates on top of this. The final values of a merge that sorts
 /// hold groups past a frame: under a limit, room for them but for their text is in the floor
-/// ([`values::sort_room`]); their text, and every group a sort without a limit holds, grow
+/// ([`values::sort_room`]), as much of it as the program says ([`SortRoom`]); their text, and every group a sort without a limit holds, grow
 /// that room by grants ([`Merge::offer`]). A stream's final values are bounded by a frame.
 pub fn task_bytes(
     program: &FinaliseProgram,
@@ -135,7 +135,7 @@ pub fn task_bytes(
             let config = config(program.producer_count, merge, budget_share)?;
             let (schema, computed) = (config.schema.output(), merge.groups.computed.len());
             let (order, _) = GroupOrder::split(steps).map_err(FinaliseError::tail)?;
-            let values = values::sort_room(schema, computed, &order)
+            let values = held_sort_room(merge, schema, &order)
                 .and_then(|room| room.checked_add(values::frame_bytes(schema, computed)))
                 .ok_or(too_large.clone())?;
             reduce::task_bytes(&config, slots, parts)
@@ -158,6 +158,35 @@ pub fn task_bytes(
                 .ok_or(too_large)
         }
     }
+}
+
+/// What `merge`'s floor holds of the room its groups need sorted in `order`
+/// ([`values::sort_room`]).
+fn held_sort_room(merge: &MergeInput, schema: &Schema, order: &GroupOrder) -> Option<usize> {
+    let whole = values::sort_room(schema, merge.groups.computed.len(), order)?;
+    Some(match merge.sort_room {
+        SortRoom::Whole => whole,
+        SortRoom::Bytes(bytes) => usize::try_from(bytes).map_or(whole, |bytes| whole.min(bytes)),
+    })
+}
+
+/// What a finaliser of `program` can give up of its floor ([`task_bytes`]), as a merge's groups
+/// sorted under a limit may grow by grants instead ([`SortRoom`]). None of a Parquet sink's,
+/// whose floor holds a row group of such batches as well.
+pub fn sort_room(program: &FinaliseProgram, budget_share: u32) -> Result<u64, FinaliseError> {
+    let (FinaliseInput::Merge(merge), false) = (
+        &program.input,
+        matches!(program.tail.sink, FinaliseSink::Parquet { .. }),
+    ) else {
+        return Ok(0);
+    };
+    let config = config(program.producer_count, merge, budget_share)?;
+    let (order, _) = GroupOrder::split(&program.tail.steps).map_err(FinaliseError::tail)?;
+    held_sort_room(merge, config.schema.output(), &order)
+        .map(|bytes| bytes as u64)
+        .ok_or(FinaliseError::Unsupported(Unsupported::Config(
+            ConfigError::TooLarge,
+        )))
 }
 
 /// What a rows finaliser holds besides its slots that its program bounds: the rows of the one
@@ -228,7 +257,7 @@ pub(crate) struct Merge {
     /// The groups of the reducer's output frames so far, as final values.
     pub(crate) values: FinalValues,
     /// Room for what the groups `values` hold past a frame take: what its floor holds for a
-    /// sort under a limit ([`values::sort_room`]), and what its host grants past that.
+    /// sort under a limit ([`held_sort_room`]), and what its host grants past that.
     pub(crate) room: Room,
 }
 
@@ -299,7 +328,7 @@ impl FinaliseTask {
                 let config = config(program.producer_count, merge, budget_share)?;
                 let schema = config.schema.output().clone();
                 let computed = merge.groups.computed.clone();
-                let room = values::sort_room(&schema, computed.len(), &order).ok_or(
+                let room = held_sort_room(merge, &schema, &order).ok_or(
                     FinaliseError::Unsupported(Unsupported::Config(ConfigError::TooLarge)),
                 )?;
                 let values = FinalValues::new(schema, computed, order.keeping(merge.groups.keep))

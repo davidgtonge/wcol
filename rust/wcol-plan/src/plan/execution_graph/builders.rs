@@ -132,6 +132,7 @@ pub(crate) fn build_aggregate_graph(
         spill_target: SpillTarget::Bytes(config.hash_aggregate.table_bytes()),
         partition: 0,
         having: aggregate.having.bound(),
+        sort_room: SortRoom::Whole,
     });
     let program = TaskProgram::Finaliser(FinaliseProgram {
         producer_count,

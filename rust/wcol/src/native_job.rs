@@ -446,8 +446,9 @@ pub(crate) fn run_steps(
 
 /// Where `check` refuses `planned`, the graph after `steps`, for its floors, the same graph as
 /// `plan` makes it with fewer tasks, and at last without the sets its joins imply, which steps
-/// gave: the first that fits, and the most tasks it was given. `None` where `planned` fits, or
-/// nothing does: it then runs, and is refused as it was here.
+/// gave: the first that fits, or the last tried where none does, and the most tasks it was given.
+/// That last still runs if only the room of a sort under a limit is over, and is refused as it
+/// was here if not. `None` where `planned` fits, or is all there is.
 fn fewer(
     planned: &JobPlan,
     steps: &[&[u8]],
@@ -467,29 +468,26 @@ fn fewer(
     // query's own.
     let may_test_sets = !steps.is_empty();
     let can_shrink = may_test_sets || widest_stage(planned.exec()) > 1;
-    let mut last = None;
+    let mut last: Option<(JobPlan, u32)> = None;
     let mut before = None;
     let mut refused = can_shrink.then(|| refusal(planned)).flatten();
     while let Some(now) = refused {
         let most = match fewer_tasks(now, before) {
             Some(most) => most,
-            None if may_test_sets && last != Some(0) => 0,
-            None => return Ok(None),
+            None if may_test_sets && last.as_ref().is_none_or(|&(_, most)| most != 0) => 0,
+            None => return Ok(last),
         };
-        last = Some(most);
         let smaller = match plan(most) {
             Ok(smaller) => smaller,
             // Some queries need more tasks than that.
-            Err(why) if why.class() == ErrorClass::Refused => return Ok(None),
+            Err(why) if why.class() == ErrorClass::Refused => return Ok(last),
             Err(why) => return Err(why),
         };
         refused = refusal(&smaller);
-        if refused.is_none() {
-            return Ok(Some((smaller, most)));
-        }
+        last = Some((smaller, most));
         before = Some(now);
     }
-    Ok(None)
+    Ok(last)
 }
 
 /// A graph refused for its floors: the tasks of its widest stage, and the floors' sum.
@@ -644,6 +642,16 @@ mod tests {
         };
         let plan = |most| plan_next_within(&request, &steps, Some(most));
         let (found, most) = fewer(&tested, &steps, plan, check).unwrap().unwrap();
+        assert_eq!((found.exec(), most), (least.exec(), 0));
+
+        // Where none fits, the least still goes to run.
+        let nothing = |_: &JobPlan| {
+            Err(NativeError::OverBudget {
+                floors: 2,
+                budget: 1,
+            })
+        };
+        let (found, most) = fewer(&tested, &steps, plan, nothing).unwrap().unwrap();
         assert_eq!((found.exec(), most), (least.exec(), 0));
     }
 

@@ -81,6 +81,7 @@ fn program(query: Query) -> FinaliseProgram {
             spill_target: SpillTarget::Bytes(TARGET),
             partition: INPUTS as u32,
             having: None,
+            sort_room: SortRoom::Whole,
         }),
         tail: TailProgram::default(),
     }
@@ -881,6 +882,7 @@ fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
             spill_target: SpillTarget::Bytes(1 << 20),
             partition: INPUTS as u32,
             having: None,
+            sort_room: SortRoom::Whole,
         }),
         ..program(q)
     };

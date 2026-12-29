@@ -477,9 +477,7 @@ fn between(
     groups: &mut Groups,
 ) -> Result<Operand, PlanError> {
     let [first, second, past, Expr::Str(quantile), Expr::Str(value)] = args else {
-        return Err(PlanError::Invalid(
-            "a quantile between other than two values",
-        ));
+        return Err(PlanError::Bug("a quantile between other than two values"));
     };
     let operands = [
         group_operand(first, cols, groups)?,
@@ -534,7 +532,7 @@ fn high(
     groups: &mut Groups,
 ) -> Result<Operand, PlanError> {
     let [sum] = args else {
-        return Err(PlanError::Invalid("a part of other than one SUM"));
+        return Err(PlanError::Bug("a part of other than one SUM"));
     };
     let sum = group_operand(sum, cols, groups)?;
     let held = groups.held(sum, cols)?;

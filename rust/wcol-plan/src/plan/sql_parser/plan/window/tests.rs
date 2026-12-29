@@ -1,6 +1,6 @@
 use super::super::{plan_query, Body, Column, Numbers, OutputSource, WcolLogicalPlan};
 use super::*;
-use crate::plan::sql_parser::{parse_query, unnest, FrameBound, OutputItem};
+use crate::plan::sql_parser::{parse_query, unnest, FrameBound, OutputItem, ParseErrorKind};
 use wcol_exec::program::compute::Value;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{KeyOrder, SortKey};
@@ -93,6 +93,35 @@ fn over_parses_partition_order_and_frame() {
     assert!(parse_query("SELECT rank() OVER (ROWS 3 FOLLOWING AND) FROM x").is_err());
 }
 
+/// DuckDB's parser refuses a frame that ends before it starts by the kinds of its bounds, whatever
+/// function it is of. One of two bounds of a kind has no rows.
+#[test]
+fn a_frame_that_ends_before_it_starts_is_not_sql() {
+    let parses = |frame: &str| {
+        let sql = format!("SELECT rank() OVER (ORDER BY a {frame}) FROM x");
+        parse_query(&sql).map(drop).map_err(|err| err.kind)
+    };
+    for frame in [
+        "ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING",
+        "ROWS BETWEEN CURRENT ROW AND 0 PRECEDING",
+        "ROWS BETWEEN 0 FOLLOWING AND CURRENT ROW",
+        "ROWS 1 FOLLOWING",
+        "ROWS UNBOUNDED FOLLOWING",
+        "ROWS BETWEEN UNBOUNDED FOLLOWING AND UNBOUNDED FOLLOWING",
+        "ROWS BETWEEN 1 PRECEDING AND UNBOUNDED PRECEDING",
+        "RANGE BETWEEN CURRENT ROW AND 1 PRECEDING",
+    ] {
+        assert_eq!(parses(frame), Err(ParseErrorKind::Invalid), "{frame}");
+    }
+    for frame in [
+        "ROWS BETWEEN 3 PRECEDING AND 5 PRECEDING",
+        "ROWS BETWEEN 5 FOLLOWING AND 3 FOLLOWING",
+        "ROWS CURRENT ROW",
+    ] {
+        assert_eq!(parses(frame), Ok(()), "{frame}");
+    }
+}
+
 /// Each window adds a column after the table's and its row id's, which the projection keeps
 /// and ORDER BY may name; the scan reads what the windows read.
 #[test]
@@ -135,8 +164,35 @@ fn a_row_query_gains_a_column_for_each_window() {
         ]
     );
     let names: Vec<_> = output.iter().map(|item| item.name.as_str()).collect();
-    assert_eq!(names, vec!["a", "rn", "sum(b) OVER (ORDER BY a)", "n"]);
+    let sum = "sum(b) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+    assert_eq!(names, vec!["a", "rn", sum, "n"]);
     assert_eq!(output[1].source, OutputSource::Column(5));
+}
+
+/// A frame is a part of a window's name but where it is the one an ordered window has anyway.
+#[test]
+fn a_window_is_named_with_its_frame() {
+    let whole = "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING";
+    for (over, name) in [
+        (
+            "ORDER BY b ROWS 1 PRECEDING",
+            "ORDER BY b ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+        ),
+        (
+            "ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING",
+            "ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING",
+        ),
+        (whole, whole),
+        (
+            "RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+            whole,
+        ),
+        ("ORDER BY b RANGE UNBOUNDED PRECEDING", "ORDER BY b"),
+        ("", ""),
+    ] {
+        let (_, output) = plan(&format!("SELECT sum(a) OVER ({over}) FROM x")).unwrap();
+        assert_eq!(output[0].name, format!("sum(a) OVER ({name})"));
+    }
 }
 
 #[test]
@@ -185,7 +241,6 @@ fn a_frame_ends_at_the_peers_by_default_and_as_written() {
     for over in [
         "ORDER BY b RANGE BETWEEN 1 PRECEDING AND CURRENT ROW",
         "ORDER BY b RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
-        "ORDER BY b ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW",
     ] {
         assert_eq!(
             refusal(&format!("SELECT sum(a) OVER ({over}) FROM x")),

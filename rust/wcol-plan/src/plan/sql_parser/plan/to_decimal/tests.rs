@@ -71,6 +71,17 @@ fn a_written_number_is_cast_by_its_digits() {
     assert_eq!(value("CAST(n AS DECIMAL(38, 19))"), Err(PAST));
 }
 
+/// A quotient of written numbers is a DOUBLE, and the scan computes a remainder: the planner has
+/// neither by its digits.
+#[test]
+fn arithmetic_of_written_numbers_that_keeps_no_digits_is_computed() {
+    for of in ["1 / 3", "7 % 4", "2 / 3 + 1"] {
+        let (print, exprs) = value(&format!("CAST({of} AS DECIMAL(5, 2))")).unwrap();
+        assert_eq!(print, Print::Decimal { scale: 2 }, "{of}");
+        assert!(exprs.len() > 1, "{of}: {exprs:?}");
+    }
+}
+
 /// An integer's digits are checked before it is multiplied, which then passes 64 bits only as a
 /// value of more than 18 digits.
 #[test]

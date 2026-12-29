@@ -49,6 +49,11 @@ fn reads_what_means_the_same_as_it_is() {
         "SELECT id IS DISTINCT FROM 1.5 AS a FROM t WHERE url IS NOT DISTINCT FROM 'x'",
         "SELECT round(price, 2) AS r, round(id) AS i, concat_ws('-', url, url) AS c FROM t",
         "SELECT CAST('2020-01-01 10:00:00.123' AS TIMESTAMP) AS a FROM t",
+        // Numbers, though of dates.
+        "SELECT SUM(CASE WHEN day > DATE '2020-01-01' THEN 1 END) - \
+         MAX(CASE WHEN day IS NULL THEN 1 END) AS a FROM t",
+        "SELECT a - b AS c FROM (SELECT extract('year', day) AS a, COUNT(day) AS b FROM t \
+         GROUP BY 1) AS s",
     ] {
         means(sql, sql);
     }
@@ -225,6 +230,17 @@ fn says_what_may_differ() {
         ("SELECT id % id AS h FROM t", "a remainder"),
         ("SELECT id * 1.1 AS x FROM t", "decimals"),
         ("SELECT DATE '2020-01-02' - 7 AS x FROM t", "a DATE"),
+        // There the days between two DATEs are an INTERVAL.
+        ("SELECT day - day AS x FROM t", "a DATE"),
+        ("SELECT MAX(day) - MIN(day) AS x FROM t", "a DATE"),
+        (
+            "SELECT coalesce(day, day) - CASE WHEN id > 1 THEN day END AS x FROM t",
+            "may be a DATE",
+        ),
+        (
+            "SELECT a - b AS x FROM (SELECT day AS a, date(at) AS b FROM t) AS s",
+            "may be a DATE",
+        ),
         ("SELECT id FROM t WHERE price > 5", "comparison of doubles"),
         (
             "SELECT id FROM t WHERE price IS DISTINCT FROM 5",

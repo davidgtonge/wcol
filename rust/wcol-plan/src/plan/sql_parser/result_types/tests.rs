@@ -381,3 +381,15 @@ fn a_subquerys_decimal_is_typed_as_it_is_planned() {
         );
     }
 }
+
+/// DuckDB's BIGINT, of days that are far within 2^53.
+#[test]
+fn the_days_between_two_dates_are_a_number() {
+    for days in [
+        "day - day",
+        "MAX(day) - DATE '2024-01-01'",
+        "'2024-01-01' - day + 1",
+    ] {
+        assert_eq!(of(days), Int53, "{days}");
+    }
+}

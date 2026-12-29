@@ -409,3 +409,33 @@ fn an_operand_without_a_column_is_the_planners_bug() {
         "the planner: a group's operand has no column"
     );
 }
+
+/// One DATE less another is their days, in 64 bits, and of nothing else is a DATE a number.
+#[test]
+fn the_days_between_two_dates_are_computed_in_64_bits() {
+    let days = |first| {
+        let wide = ColumnExpr::Cast {
+            column: 5,
+            to: CastTo::Int64,
+        };
+        let less = arith(ArithOp::Sub, 7, 6, Type::Int);
+        (Print::Plain, vec![int(first), int(0), wide, less])
+    };
+    assert_eq!(value("DATE '1970-01-03' - DATE '1970-01-01'"), days(2));
+    for refused in [
+        "DATE '1970-01-03' - '1970-01-01'",
+        "DATE '1970-01-03' - NULL",
+        "DATE '1970-01-03' - CAST(NULL AS INTEGER)",
+        "DATE '1970-01-03' - n",
+        "DATE '1970-01-03' + DATE '1970-01-01'",
+        "TIMESTAMP '1970-01-03' - TIMESTAMP '1970-01-01'",
+        "TIMESTAMP '1970-01-03' - DATE '1970-01-01'",
+        "DATE '1970-01-03' - TIMESTAMP '1970-01-01'",
+    ] {
+        let planned = plan(&format!("SELECT {refused} AS v FROM t"));
+        assert!(
+            matches!(planned, Err(PlanError::Unsupported(_))),
+            "{refused}"
+        );
+    }
+}

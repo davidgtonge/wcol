@@ -84,7 +84,7 @@ If Athena starts a query and the server does not hear so, and the client asks ag
 A query goes to Athena if WCOL refuses it or fails, if it is the first of its table, if no turn is free, or if it takes longer than its time limit. So does one:
 
 - of another database or catalog, or with no database
-- that names a table of another database, or a `WITH` query as it names one of its tables with the database
+- that names a table of another database
 - of a table that is not Iceberg, or that Lake Formation governs, since its rules may hide rows or columns
 - with `ExecutionParameters`
 - longer than Athena takes, 262,144 characters
@@ -99,7 +99,7 @@ The server prints the reason for each.
 
 Such a query is stopped in Athena when its client leaves, and also when Athena does not answer the server about it, as the client is then told to ask again. The server asks Athena up to four times to stop it, for about a minute at most, and prints a line if that fails: the query may then run to its end, and be paid for. A server that is told to end does so at once, and leaves its queries in Athena to run.
 
-A table may be named alone, with its database, or with its catalog too: `orders`, `"sales"."orders"` and `"AwsDataCatalog"."sales"."orders"` are the same, in any case.
+A table may be named alone, with its database, or with its catalog too: `orders`, `"sales"."orders"` and `"AwsDataCatalog"."sales"."orders"` are the same, in any case. A `WITH` query may have a table's name: with its database, as in `WITH orders AS (SELECT * FROM sales.orders)`, it is the table.
 
 ## Where answers go
 

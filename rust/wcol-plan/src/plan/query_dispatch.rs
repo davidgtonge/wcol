@@ -294,7 +294,7 @@ pub(crate) fn parse_arranged<'s>(
     names: &'s Names,
     graph_rows: Option<u64>,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_of(sql.text, tables, names)?;
+    let mut written = parse_of(sql.text, sql.home, tables, names)?;
     check_names(sql.text)?;
     // Trino names a column without an alias by its place.
     let named = (sql.dialect == Dialect::DuckDb).then_some(names);
@@ -602,6 +602,7 @@ mod tests {
             let sql = Sql {
                 text,
                 dialect: Dialect::Trino,
+                home: &[],
                 now: crate::plan::job::JobTime::of_micros(1_798_478_022_194_122),
             };
             let names = Names::default();

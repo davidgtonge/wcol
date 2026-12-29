@@ -53,9 +53,6 @@ mod unnest;
 mod values;
 mod walk;
 
-#[cfg(feature = "iceberg")]
-use std::borrow::Cow;
-
 pub use ast::*;
 pub use beside::{excluded, set_joined};
 use clock::reads_clock;
@@ -63,8 +60,8 @@ pub(crate) use clock::set_clock;
 pub use clock::JobTime;
 pub use functions::Function;
 pub use implied::{implied_most, left_out};
-pub use in_schema::with_schema;
-use in_schema::{is_with_schema, own_name};
+pub use in_schema::at_home;
+use in_schema::{is_end_of, is_with_schema, own_name, visit_tables, with_schema};
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
@@ -98,6 +95,8 @@ pub enum Dialect {
 pub struct Sql<'a> {
     pub text: &'a str,
     pub dialect: Dialect,
+    /// The catalog and schema that its tables are all in ([`at_home`]), or empty.
+    pub home: &'a [String],
     /// What it reads the clock as: none where it may not.
     pub now: Option<JobTime>,
 }
@@ -107,6 +106,7 @@ impl<'a> From<&'a str> for Sql<'a> {
         Self {
             text,
             dialect: Dialect::default(),
+            home: &[],
             now: None,
         }
     }
@@ -156,81 +156,70 @@ pub fn arrange<'a>(
 }
 
 pub fn parse_query(input: &str) -> PResult<Written<'_>> {
-    Parser::new(input)?.parse_query()
+    Parser::new(input, InSchema::Refused)?.parse_query()
+}
+
+/// `sql`, whose tables are all in the schema `home`, parsed: each is called by its name there
+/// ([`at_home`]), however much of it `sql` says. Those of no schema, an empty `home`, are named alone.
+fn parse_at<'a>(sql: &'a str, home: &'a [String], names: &'a Names) -> PResult<Written<'a>> {
+    if home.is_empty() {
+        return parse_query(sql);
+    }
+    let mut query = Parser::new(sql, InSchema::Home(home, names))?.parse_query()?;
+    visit_tables(&mut query, &[], &mut |name| {
+        if !is_with_schema(name.0) {
+            *name = names.add(at_home(home, name.0));
+        }
+    });
+    Ok(query)
 }
 
 /// `sql`, of `tables`, parsed: where any of them is named with its schema ([`with_schema`]), so may
-/// those it reads be. Such a name is kept in `names`.
+/// those it reads be, but in no other than `home`, if there is one. The names are kept in `names`.
 pub fn parse_of<'a>(
     sql: &'a str,
+    home: &'a [String],
     tables: &[TableShape<'_>],
     names: &'a Names,
 ) -> PResult<Written<'a>> {
-    match tables.iter().any(|table| is_with_schema(table.name)) {
-        true => Parser::with_schemas(sql, names)?.parse_whole(),
-        false => parse_query(sql),
+    match home.is_empty() && tables.iter().any(|table| is_with_schema(table.name)) {
+        true => Parser::new(sql, InSchema::Any(names))?.parse_query(),
+        false => parse_at(sql, home, names),
     }
 }
 
 /// Whether `sql` reads the clock, or a column so named, whatever its tables are.
 pub fn sql_reads_clock(sql: &str) -> PResult<bool> {
-    Ok(reads_clock(&mut Parser::new(sql)?.parse_whole()?))
+    Ok(reads_clock(
+        &mut Parser::new(sql, InSchema::Refused)?.parse_whole()?,
+    ))
 }
 
-/// The names `sql` reads rows by: its tables', and those its WITH gives its own queries.
+/// The own names of what `sql` reads rows by: its tables, all in the schema `home`, or in none if
+/// that is empty, and the queries of its WITH.
 #[cfg(feature = "iceberg")]
-pub fn names_read(sql: &str) -> PResult<Vec<Ident<'_>>> {
-    let mut names = Vec::new();
-    unnest::names_read(&mut parse_query(sql)?, &mut names);
-    Ok(names)
+pub fn names_read(sql: &str, home: &[String]) -> PResult<Vec<String>> {
+    let (kept, mut names) = (Names::default(), Vec::new());
+    unnest::names_read(&mut parse_at(sql, home, &kept)?, &mut names);
+    Ok((names.into_iter())
+        .map(|name| own_name(name).0.into())
+        .collect())
 }
 
-/// The names `sql` reads rows by, as [`names_read`], each once: those of a table named with its
-/// schema as [`with_schema`] has them, by their parts.
+/// The tables that `sql` reads, each once, in whatever schemas, by the parts of their names. The
+/// queries of its WITH are none.
 #[cfg(feature = "iceberg")]
 pub fn tables_read(sql: &str) -> PResult<Vec<Vec<String>>> {
-    let (kept, mut names) = (Names::default(), Vec::new());
-    let mut query = Parser::with_schemas(sql, &kept)?.parse_whole()?;
-    unnest::names_read(&mut query, &mut names);
+    let kept = Names::default();
+    let mut query = Parser::new(sql, InSchema::Any(&kept))?.parse_query()?;
     let mut read: Vec<Ident<'_>> = Vec::new();
-    for name in names {
-        if !read.iter().any(|other| lower::same_name(*other, name)) {
-            read.push(name);
+    visit_tables(&mut query, &[], &mut |name| {
+        if !read.iter().any(|other| lower::same_name(*other, *name)) {
+            read.push(*name);
         }
-    }
+    });
     let parts = |name: Ident<'_>| in_schema::parts(name.0).map(String::from).collect();
     Ok(read.into_iter().map(parts).collect())
-}
-
-/// `sql` with each table named alone that it names `within` a catalog and database, or the last of
-/// these. Blanks stand for what is left out, so that all else keeps its place. An error if a table is
-/// in another, or if a query of a WITH has its name, which it would then be read as.
-#[cfg(feature = "iceberg")]
-pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> PResult<Cow<'a, str>> {
-    let mut parser = Parser::new(sql)?;
-    parser.parse_whole()?;
-    let mut alone = Cow::Borrowed(sql);
-    for Within { at, path, table } in &parser.within {
-        let refused = |msg| Err(ParseError::unsupported(msg, at.start));
-        let is_ours = within.len().checked_sub(path.len()).is_some_and(|from| {
-            let ours = within[from..].iter();
-            (ours.zip(path)).all(|(ours, name)| ours.eq_ignore_ascii_case(name.0))
-        });
-        if !is_ours {
-            return refused("a table of another database is not supported");
-        }
-        if parser
-            .with
-            .iter()
-            .any(|name| lower::same_name(*name, *table))
-        {
-            return refused("a table with the name of a WITH query is not supported");
-        }
-        // Of as many bytes, whatever they were.
-        let blank = " ".repeat(at.len());
-        alone.to_mut().replace_range(at.clone(), &blank);
-    }
-    Ok(alone)
 }
 
 /// Refuses `sql`, which parses, where it writes a name that only the rewrites make up
@@ -251,7 +240,7 @@ pub fn check_names(sql: &str) -> PResult<()> {
 }
 
 pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {
-    let mut parser = Parser::new(input)?;
+    let mut parser = Parser::new(input, InSchema::Refused)?;
     if parser.cur.is("CREATE") {
         parser.parse_create_model()
     } else {

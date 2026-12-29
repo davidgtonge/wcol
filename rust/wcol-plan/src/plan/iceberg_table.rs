@@ -2,7 +2,6 @@
 //! at a time. What to read next is decided here; the host reads it.
 
 use crate::plan::refusal::refused;
-use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -25,7 +24,7 @@ use crate::plan::job_plan::{take_byte_list, take_job, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
 use crate::plan::query_dispatch::{leaf_columns, parse_sql};
 use crate::plan::sql_parser::{
-    inline, names_read, read_filters, subquery, with_schema, Answer, Ident, Names, Nesting, Sql,
+    at_home, inline, names_read, read_filters, subquery, Answer, Ident, Names, Nesting, Sql,
     TableShape,
 };
 use crate::plan::TableFile;
@@ -151,10 +150,10 @@ fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
 }
 
 /// The names `sql` reads rows by, for a host with more tables than a query names, that it may read
-/// the metadata of those alone. A name may also be of a query of the WITH.
-pub fn tables_named(sql: &str) -> WcolResult<Vec<&str>> {
-    let names = names_read(sql)?;
-    Ok(names.into_iter().map(|name| name.0).collect())
+/// the metadata of those alone: a table's own, of those in the schema `home`, or in none if that is
+/// empty. A name may also be of a query of the WITH.
+pub fn tables_named(sql: &str, home: &[String]) -> WcolResult<Vec<String>> {
+    Ok(names_read(sql, home)?)
 }
 
 /// A table as a query names it.
@@ -168,18 +167,12 @@ pub struct NamedTable {
 impl NamedTable {
     /// What its host calls it, for the query to find it.
     pub fn called(&self) -> String {
-        match self.within.is_empty() {
-            true => self.name.clone(),
-            false => {
-                let parts = self.within.iter().chain([&self.name]);
-                with_schema(&parts.map(String::as_str).collect::<Vec<_>>())
-            }
-        }
+        at_home(&self.within, &self.name)
     }
 }
 
-/// As [`tables_named`], for a host whose tables are in schemas: each once, however often `sql`
-/// names it.
+/// The tables that `sql` reads, for a host with several schemas: each once, however often `sql` names
+/// it, and no query of its WITH.
 pub fn tables_read(sql: &str) -> WcolResult<Vec<NamedTable>> {
     let read = crate::plan::sql_parser::tables_read(sql)?.into_iter();
     let table = |mut within: Vec<String>| {
@@ -187,12 +180,6 @@ pub fn tables_read(sql: &str) -> WcolResult<Vec<NamedTable>> {
         Some(NamedTable { within, name })
     };
     Ok(read.filter_map(table).collect())
-}
-
-/// `sql` with the tables that it names `within` a catalog and database named alone
-/// ([`sql_parser::tables_alone`](crate::plan::sql_parser::tables_alone)).
-pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> WcolResult<Cow<'a, str>> {
-    Ok(crate::plan::sql_parser::tables_alone(sql, within)?)
 }
 
 /// What `sql` keeps of the rows of table `name`, of `columns`, each time it reads them

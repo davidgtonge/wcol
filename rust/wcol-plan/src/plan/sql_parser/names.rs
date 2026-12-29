@@ -43,6 +43,7 @@ stems! {
     Side = "#side",
     Table = "#t",
     Unnamed = "#u",
+    Unnest = "#unnest",
     UpTo = "#upto",
     Value = "#v",
     Window = "#w",

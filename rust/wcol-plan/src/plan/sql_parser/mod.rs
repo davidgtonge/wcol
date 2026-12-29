@@ -70,7 +70,7 @@ pub(crate) use nest_join::UNEQUATED;
 use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
-pub use series::Series;
+pub use series::{name_unnested, Series};
 #[cfg(feature = "trino")]
 pub use trino::{from_trino, Alike};
 pub use unnest::unnest;

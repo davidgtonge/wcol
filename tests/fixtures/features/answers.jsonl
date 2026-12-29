@@ -1055,6 +1055,10 @@
 {"id":"V34","rows":[[2,2]]}
 {"id":"V35","rows":[[1,1]]}
 {"id":"V36","error":"Binder Error: Nested UNNEST calls are not supported - use UNNEST(x, recursive := true) to unnest multiple levels"}
+{"id":"V37","rows":[[2,7],[4,7],[6,7]]}
+{"id":"V38","ordered":true,"rows":[[0],[1]]}
+{"id":"V39","error":"Binder Error: Referenced column \"unnest\" was not found because the FROM clause is missing"}
+{"id":"V40","ordered":true,"rows":[[-7,-2],[-7,-1],[-7,0]]}
 {"id":"S100","rows":[["b",-2]]}
 {"id":"S101","rows":[[7],[4],[5],[8]]}
 {"id":"S102","rows":[["a",3],["b",2],["c",1],[null,2]]}

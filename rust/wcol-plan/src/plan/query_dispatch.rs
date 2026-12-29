@@ -26,9 +26,9 @@ use crate::plan::result::{
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
-    arrange, break_ties_at_limit, check_names, parse_query, plan_lowered, set_clock, unnest,
-    Column, Dialect, Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql,
-    TableShape, Written,
+    arrange, break_ties_at_limit, check_names, name_unnested, parse_query, plan_lowered, set_clock,
+    unnest, Column, Dialect, Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem,
+    Sql, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use std::borrow::Cow;
@@ -299,6 +299,7 @@ pub(crate) fn parse_arranged<'s>(
     // Trino names a column without an alias by its place.
     let named = (sql.dialect == Dialect::DuckDb).then_some(names);
     set_clock(&mut written, tables, sql.now, named).map_err(sql_error)?;
+    name_unnested(&mut written, names);
     match sql.dialect {
         Dialect::DuckDb => {}
         #[cfg(feature = "trino")]

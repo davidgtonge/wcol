@@ -3,6 +3,7 @@
 //! than `p` digits fails, or is NULL under a `TRY_CAST`. One that fits the type and not 64 bits
 //! fails the query under either.
 
+use super::columns::Failing;
 use super::exact::exact_number;
 use super::scaled::{is_written, literal, units, MAX_SCALE, PAST};
 use super::{Columns, NumberKind, PlanError, Print};
@@ -18,13 +19,6 @@ const MAX_DIGITS: u8 = 18;
 pub(super) struct Decimal {
     pub digits: u8,
     pub scale: u8,
-}
-
-/// Whether a value that `Decimal` does not hold fails the query or is NULL.
-type Failing = fn(CastTo) -> CastTo;
-
-fn is_null(failing: Failing) -> bool {
-    failing(CastTo::Int64) != CastTo::Int64
 }
 
 impl Columns<'_, '_> {
@@ -101,7 +95,7 @@ impl Columns<'_, '_> {
                 let digits = i64::try_from(digits).map_err(|_| PAST)?;
                 ColumnExpr::Constant(Value::Int(digits))
             }
-            None if is_null(failing) => ColumnExpr::null(Type::Int),
+            None if failing == Failing::Null => ColumnExpr::null(Type::Int),
             None => {
                 return Err(PlanError::Invalid(
                     "a number past the DECIMAL it is cast to",
@@ -127,9 +121,9 @@ impl Columns<'_, '_> {
             places: 0,
         })?;
         let cast = match to.digits {
-            digits @ 0..=MAX_DIGITS => failing(CastTo::Digits(digits)),
+            digits @ 0..=MAX_DIGITS => failing.cast(CastTo::Digits(digits)),
             digits => {
-                if is_null(failing) {
+                if failing == Failing::Null {
                     column = self.nearer_zero(column, 10f64.powi(digits.into()))?;
                 }
                 CastTo::Int64
@@ -164,7 +158,7 @@ impl Columns<'_, '_> {
         }
         let cast = ColumnExpr::Cast {
             column: id,
-            to: failing(CastTo::Digits(digits)),
+            to: failing.cast(CastTo::Digits(digits)),
         };
         self.add_printed(cast, Some(Print::Decimal { scale }))
     }

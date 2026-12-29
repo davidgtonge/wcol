@@ -15,6 +15,25 @@ use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type, V
 use wcol_exec::program::result_columns::Print;
 use wcol_predicate::Literal;
 
+/// What comes of a value that a cast's type does not hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failing {
+    /// It fails the query, as a CAST does.
+    Query,
+    /// It is NULL, as of a TRY_CAST.
+    Null,
+}
+
+impl Failing {
+    /// `to`, one that fails so.
+    pub(super) fn cast(self, to: CastTo) -> CastTo {
+        match self {
+            Self::Query => to,
+            Self::Null => to.or_null(),
+        }
+    }
+}
+
 /// The columns a query reads, and those it computes from them ([`ColumnExpr`]): one for each
 /// expression, numbered after the table's columns and the row id that follows them.
 #[derive(Clone)]
@@ -97,9 +116,7 @@ impl<'q, 'a> Columns<'q, 'a> {
             Expr::Call { function, .. } if function.is_some_and(Function::matches) => {
                 self.truth(expr)
             }
-            Expr::Cast { expr: value, to } => {
-                self.cast(expr, value, to.kind, std::convert::identity)
-            }
+            Expr::Cast { expr: value, to } => self.cast(expr, value, to.kind, Failing::Query),
             Expr::Call { function, args, .. } => self.call(*function, args),
             Expr::Case {
                 branches,
@@ -205,14 +222,14 @@ impl<'q, 'a> Columns<'q, 'a> {
         self.arithmetic(ArithOp::Rem, left, right)
     }
 
-    /// `cast`, `CAST(value AS to)`, one that can fail as `failing` has it: `TRY_CAST`'s is
-    /// [`CastTo::or_null`]. A text's can to each type, and a number's but to a DOUBLE.
+    /// `cast`, `CAST(value AS to)`, one that can fail as `failing` has it. A text's can to each
+    /// type, and a number's but to a DOUBLE.
     pub(super) fn cast(
         &mut self,
         cast: &Expr<'_>,
         value: &Expr<'_>,
         to: CastKind,
-        failing: fn(CastTo) -> CastTo,
+        failing: Failing,
     ) -> Result<u32, PlanError> {
         // DuckDB writes an integer's digits, a time or truth as it prints it, and text is itself.
         if to == CastKind::Text {
@@ -248,11 +265,11 @@ impl<'q, 'a> Columns<'q, 'a> {
         let resolved = self.resolve(value)?;
         let resolved = self.truth_number(resolved)?;
         if self.ty(resolved) == Some(Type::Text) {
-            let to = failing(to);
-            let column = match to == to.or_null() {
-                true => resolved,
-                false => self.guarded(resolved, Type::Text)?,
+            let column = match failing {
+                Failing::Null => resolved,
+                Failing::Query => self.guarded(resolved, Type::Text)?,
             };
+            let to = failing.cast(to);
             return self.add(ColumnExpr::Cast { column, to });
         }
         let mut column = match to {
@@ -269,7 +286,7 @@ impl<'q, 'a> Columns<'q, 'a> {
         // A number is some double, and nothing for a TRY_CAST to give NULL for.
         let to = match to {
             CastTo::Float => to,
-            _ => failing(to),
+            _ => failing.cast(to),
         };
         self.add(ColumnExpr::Cast { column, to })
     }

@@ -39,6 +39,10 @@ fn a_computed_column_is_exported_as_it_prints() {
              NULLIF(d, DATE '1969-12-25') AS z, GREATEST(d, DATE '1975-01-01') AS g FROM t",
             &[INT64, DATE, DATE, DATE, DATE],
         ),
+        (
+            "SELECT i, d - 7 AS x, 1 + d AS y FROM t",
+            &[INT64, DATE, DATE],
+        ),
         // Sorted by workers, and by one root that keeps the first rows: none is read late, as
         // a late read computes no column.
         (
@@ -66,6 +70,10 @@ fn a_computed_column_is_exported_as_it_prints() {
             &[DATE, millis, DATE, INT64],
         ),
         (
+            "SELECT i, MAX(d) - 1 AS x, 30 + MIN(d) AS y FROM t GROUP BY i",
+            &[INT64, DATE, DATE],
+        ),
+        (
             "SELECT a.i, CAST(b.ts AS DATE) AS x, DATE_TRUNC('hour', a.tz) AS y FROM t AS a \
              JOIN t AS b ON a.i = b.i",
             &[INT64, DATE, instant],
@@ -75,6 +83,11 @@ fn a_computed_column_is_exported_as_it_prints() {
             "WITH g AS (SELECT i, CAST(ts AS DATE) AS x, DATE_TRUNC('month', ts_ms) AS y FROM t) \
              SELECT i, x, y FROM g",
             &[INT64, DATE, millis],
+        ),
+        (
+            "WITH g AS (SELECT i, d - 7 AS x FROM t), h AS (SELECT i, MAX(d) - 1 AS y FROM t \
+             GROUP BY i) SELECT g.i, x, y, y - x AS days FROM g JOIN h ON g.i = h.i",
+            &[INT64, DATE, DATE, INT64],
         ),
         (
             "SELECT i, CAST(ts AS DATE) AS x FROM t UNION ALL SELECT i, d AS x FROM t",

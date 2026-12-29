@@ -54,6 +54,7 @@ fn reads_what_means_the_same_as_it_is() {
          MAX(CASE WHEN day IS NULL THEN 1 END) AS a FROM t",
         "SELECT a - b AS c FROM (SELECT extract('year', day) AS a, COUNT(day) AS b FROM t \
          GROUP BY 1) AS s",
+        "SELECT CASE WHEN day > DATE '2020-01-01' THEN 1 ELSE 2 END - 1 AS a FROM t",
         "SELECT extract('day', day) + 1 AS a, coalesce(id, length(url)) - 1 AS b, \
          row_number() OVER (PARTITION BY day ORDER BY id) - 1 AS c FROM t",
     ] {

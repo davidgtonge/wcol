@@ -570,22 +570,16 @@ fn is_no_date(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Agg { func, .. } => matches!(func, AggFn::Sum | AggFn::Avg | AggFn::ApproxDistinct),
         Expr::Call { name, .. } => {
-            // Those of [`Names::read_call`]'s that give a value of theirs.
-            const GIVEN: [&str; 9] = [
-                "arbitrary",
-                "coalesce",
-                "date_trunc",
-                "first_value",
-                "greatest",
-                "lag",
-                "last_value",
-                "lead",
-                "least",
+            const NUMBERS: [&str; 6] = [
+                "date_diff",
+                "date_sub",
+                "epoch",
+                "extract",
+                "length",
+                "to_unixtime",
             ];
-            !(GIVEN.iter()).any(|own| own.eq_ignore_ascii_case(name.0))
+            field(name.0).is_some() || (NUMBERS.iter()).any(|own| own.eq_ignore_ascii_case(name.0))
         }
-        // One to a DATE is a date: see [`Names::may_be`].
-        Expr::Cast { .. } => true,
         Expr::Binary { .. }
         | Expr::Compare { .. }
         | Expr::And(..)

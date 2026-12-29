@@ -87,6 +87,12 @@ impl ParquetSinkColumn {
 /// memory, an 8 MiB cap to 82 MiB, and this cap to 54 MiB (its ingest peak).
 const MAX_ROW_GROUP_VALUE_BYTES: usize = 2 << 20;
 
+/// The rows a row group has before a change of dictionary ends it. A join's batches each bring a
+/// dictionary of their own, and a group for each made files of thousands of groups of a few
+/// hundred rows. A shorter group goes on with plain values instead ([`ParquetEncode::go_on_plain`]).
+/// TPC-H's joins took a little less time at this than at 65,536, which keeps fewer dictionaries.
+const LEAST_CODED_ROWS: usize = 8_192;
+
 /// What a held byte array takes besides its bytes: its end, and its slice as it is encoded.
 const BYTE_ARRAY_OVERHEAD: usize = size_of::<usize>() + size_of::<&[u8]>();
 /// What a held cell counts as, its byte array apart: a value or a dictionary id, and its presence.
@@ -232,13 +238,13 @@ impl ParquetEncode {
             )
             .into());
         }
-        // The row group goes on with these rows when each column is plain in both, or ids of one
-        // dictionary. Batches that share a dictionary are told so without reading it.
+        // The row group goes on with these rows as they are when each column is plain in both, or
+        // ids of one dictionary. Batches that share a dictionary are told so without reading it.
         let goes_on = (self.held.iter().zip(columns))
             .all(|(held, column)| held.dictionary() == shared_entries(column).as_ref());
         // One encoder for every page these rows fill: its room is reused, and freed with it.
         let mut encoder = PageEncoder::new(self.config.codec);
-        if !goes_on {
+        if !goes_on && !self.go_on_plain(columns)? {
             self.end_row_group(&mut encoder)?;
         }
         let mut rows = Selected::of(selected);
@@ -268,13 +274,35 @@ impl ParquetEncode {
         Ok(())
     }
 
+    /// Hold plain values in each column whose dictionary is not that of `columns`, the next rows',
+    /// for one row group to have both. Whether it may: not once it has [`LEAST_CODED_ROWS`], nor
+    /// where the values are more than it holds at once, as a long text of many rows would be.
+    fn go_on_plain(&mut self, columns: &[WcolColumn<'_>]) -> WcolResult<bool> {
+        if self.rows >= LEAST_CODED_ROWS {
+            return Ok(false);
+        }
+        let plain = self.value_bytes();
+        let mut changed: Vec<_> = (self.held.iter_mut().zip(&self.schema).zip(columns))
+            .filter(|((held, _), column)| held.dictionary() != shared_entries(column).as_ref())
+            .map(|(held, _)| held)
+            .collect();
+        let coded: usize = changed.iter().map(|(held, _)| held.coded_bytes()).sum();
+        if plain.saturating_add(coded) >= MAX_ROW_GROUP_VALUE_BYTES {
+            return Ok(false);
+        }
+        for (held, schema) in &mut changed {
+            held.make_plain(schema)?;
+        }
+        Ok(true)
+    }
+
     /// How many of `rows` the row group takes: the rows left to it, or up to the one whose byte
     /// arrays fill it.
     fn rows_until_full(&self, columns: &[WcolColumn<'_>], rows: Selected<'_>) -> usize {
         let most = rows.len().min(self.config.max_row_group_rows - self.rows);
-        // Dictionary ids' values are their dictionary's, counted apart.
-        let text = |column: &&WcolColumn<'_>| matches!(column, WcolColumn::Utf8 { .. });
-        let texts = || self.byte_arrays.iter().map(|&at| &columns[at]).filter(text);
+        // The values of ids held as ids are their dictionary's, counted apart.
+        let plain = |&&at: &&usize| self.held[at].dictionary().is_none();
+        let texts = || (self.byte_arrays.iter().filter(plain)).map(|&at| &columns[at]);
         if texts().next().is_none() {
             return most;
         }

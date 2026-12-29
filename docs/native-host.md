@@ -557,7 +557,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - **Dictionaries** (`wcol-parquet/src/writer/dictionary.rs`): rows that gather in a row group go
     to a dictionary a column, a run of held rows at a time, for as long as it and its ids take
     less than half the plain values, and it no more than a quarter of the row group's bytes. The
-    chunk then goes on in plain pages. A column that reaches the sink as ids keeps its own.
+    chunk then goes on in plain pages. A column that reaches the sink as ids keeps its own
+    dictionary; where the next rows come with another, as each batch of a join's does, a row group
+    of under 8,192 rows goes on with plain values, and a longer one ends.
   - **Memory:** a scan's sink holds at most a row group's encoded pages and dictionaries, 16 MiB,
     and a quarter as much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
     export 16 MiB of rows. A task that writes a step's table holds a quarter as much of rows too

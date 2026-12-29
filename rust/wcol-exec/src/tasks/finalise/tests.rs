@@ -29,6 +29,7 @@ fn program() -> FinaliseProgram {
             spill_target: SpillTarget::Bytes(16 << 20),
             partition: 3,
             having: None,
+            sort_room: SortRoom::Bytes(7),
         }),
         tail: TailProgram {
             steps: vec![

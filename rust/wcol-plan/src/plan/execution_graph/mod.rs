@@ -13,6 +13,7 @@ use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, FinaliseSink, Tai
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::finalise::{
     encode_finalise_program, FinaliseInput, FinaliseProgram, Groups, MergeInput, RowsInput,
+    SortRoom,
 };
 use wcol_exec::tasks::join::{encode_join_program, JoinProgram};
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};

@@ -479,18 +479,13 @@ fn run_native_grows_each_table_to_its_share_and_spills_past_it() {
             run
         };
         let mut asked = false;
-        let refused = run_native(
-            &exec,
-            &[Source::Memory(&file)],
-            executor,
-            floors - 1,
-            |_| {
-                asked = true;
-                Vec::new()
-            },
-        );
+        // Under the floors with none of the sort's room, which the run may give up.
+        let refused = run_native(&exec, &[Source::Memory(&file)], executor, 1 << 10, |_| {
+            asked = true;
+            Vec::new()
+        });
         assert!(
-            matches!(refused, Err(NativeError::OverBudget { floors: sum, .. }) if sum == floors),
+            matches!(refused, Err(NativeError::OverBudget { floors: least, .. }) if least < floors),
             "{executor:?}"
         );
         assert!(!asked, "{executor:?}: a refused graph opened a sink");
@@ -515,6 +510,56 @@ fn run_native_grows_each_table_to_its_share_and_spills_past_it() {
             );
         }
     }
+}
+
+/// A sort under a cap on its rows that few groups reach runs where the budget has no room for
+/// all the groups the cap would keep: its floor then holds what there is, and the rest comes by
+/// grants. Groups that need more than there is are refused it, and never pass the budget.
+#[test]
+fn a_row_cap_few_groups_reach_needs_no_room_for_all_it_would_keep() {
+    const CAP: usize = 1_000_000;
+    let file = big_fixture(200_000);
+    let planned = |key: &str| {
+        let sql = format!("SELECT {key} AS k, SUM(v) AS s FROM t GROUP BY k ORDER BY s DESC");
+        let body = format!(
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json","rowCap":{CAP}}}}}"#
+        );
+        match job(&body, &[&file], 1) {
+            JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) => exec,
+            _ => panic!("expected json"),
+        }
+    };
+    let run = |exec: &ExecutionPlan, budget| {
+        run_native(exec, &[Source::Memory(&file)], Order::Tiers, budget, |_| {
+            Vec::new()
+        })
+    };
+    // Each kept row takes at least its sum, an `i128`, twice.
+    let room = (2 * 2 * size_of::<i128>() * CAP) as u64;
+
+    let few = planned("v % 5");
+    let floors = check_budget(&few, Order::Tiers, u64::MAX).unwrap();
+    assert!(floors > room, "{floors}");
+    let budget = floors - room;
+    assert!(matches!(
+        check_budget(&few, Order::Tiers, budget),
+        Err(NativeError::OverBudget { .. })
+    ));
+    let whole = run(&few, floors).unwrap();
+    let cut = run(&few, budget).unwrap();
+    assert_eq!(cut.sinks[0].out, whole.sinks[0].out);
+    assert!(cut.memory.peak <= budget, "{:?}", cut.memory);
+
+    // With none of the room, it is refused for what is left.
+    let Err(NativeError::OverBudget { floors: least, .. }) = run(&few, 1 << 10) else {
+        panic!("1 KiB holds no floors");
+    };
+    assert!(least < budget, "{least}");
+    let many = planned("v");
+    let Err(refused) = run(&many, least + (1 << 20)) else {
+        panic!("200,000 groups in 1 MiB");
+    };
+    assert_eq!(refused.class(), ErrorClass::Refused, "{refused}");
 }
 
 /// A hash job whose reducers spill runs longer than one run read gives the right rows.

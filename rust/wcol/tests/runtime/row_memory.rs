@@ -672,7 +672,8 @@ fn many_tiny_files_are_read_in_little_memory() {
 
 /// A join and a grouping whose tasks' floors do not fit are planned again with fewer tasks, and
 /// answer from there as with no limit, spilling. Where one task has no room either, or the job
-/// fixes how many there are, the refusal is that of the plan as it first was.
+/// fixes how many there are, the refusal gives the least a run needs, under what the plan as it
+/// first was asked for: it counts none of the room a sort under a limit may do without.
 #[test]
 fn a_graph_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
     let join = "SELECT a.UserID, COUNT(*) AS n, COUNT(DISTINCT b.URL) AS u FROM hits a \
@@ -686,7 +687,7 @@ fn a_graph_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
     let first = |sql: &str, budget: u64, tasks| {
         let job = plan(&request(&file, sql, 4, Some(budget), tasks)).unwrap();
         match check_budget(job.exec(), one, budget) {
-            Err(why @ NativeError::OverBudget { .. }) => why.to_string(),
+            Err(NativeError::OverBudget { floors, .. }) => floors,
             fits => panic!("{sql} within {budget}: {fits:?}"),
         }
     };
@@ -705,6 +706,14 @@ fn a_graph_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
     for (sql, budget, tasks) in [(join, 48 << 20, None), (group, 40 << 20, Some(8))] {
         let refused = answer_of(sql, 4, Some(budget), (one, tasks)).err().unwrap();
         assert_eq!(refused.class(), ErrorClass::Refused);
-        assert_eq!(refused.to_string(), first(sql, budget, tasks), "{sql}");
+        let least: u64 = refused
+            .to_string()
+            .split(' ')
+            .find_map(|word| word.parse().ok())
+            .unwrap();
+        assert!(
+            (budget..first(sql, budget, tasks)).contains(&least),
+            "{sql}: {refused}"
+        );
     }
 }

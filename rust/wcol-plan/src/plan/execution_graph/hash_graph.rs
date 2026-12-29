@@ -349,6 +349,7 @@ impl HashGraph<'_> {
             spill_target: self.config.hash_aggregate.spill_target,
             partition: self.layout.reducers(),
             having: (self.merge.aggregate.having.bound()).filter(|_| !self.layout.whole),
+            sort_room: SortRoom::Whole,
         });
         let program = TaskProgram::Finaliser(FinaliseProgram {
             producer_count: outputs,

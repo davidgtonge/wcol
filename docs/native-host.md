@@ -635,7 +635,14 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     width nor its producers' dictionaries, so the rows a sort or a late read's join holds past
     those, the two copies it makes of them and its order of them at the end, and twice the
     dictionaries its ports keep for rows to come (a table's room, `dictionary_bytes`), are
-    granted as they arrive (`Rows::held`): it reads on only once they fit.
+    granted as they arrive (`Rows::held`): it reads on only once they fit. A merging one that
+    sorts under a limit cannot spill the groups it keeps, so its floor holds room for all the
+    limit would keep (`values::sort_room`). The limit is often a cap on an answer's rows, which
+    few answers fill, so a graph that only this room puts over the budget still runs, with what
+    the budget has left as the room, and asks a grant for each group past it
+    (`floors::reserve_to_run`, `SortRoom`). The groups' tables are left no share then, as they
+    can spill. `check_budget`, which decides whether to plan fewer tasks, counts the whole room:
+    a graph is cut only where no plan has room for all of it;
   Refused a grant, a window's rows spill (`RowSpill`): those held go to a run in 16 parts by a
   hash of the columns every one of its windows partitions by, and once its producers have ended,
   each part is read back, its windows computed and its rows sent before the next. A part refused
@@ -682,8 +689,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   Refused, it is planned with at most half as many joins, reducers and finalisers a stage as its
   widest had (`plan_next_within`), until one fits, one task is refused, or fewer made the sum no
   lower. More rows then go to each task, which spills what it has no memory for. A graph that fits
-  is checked once and is the plan it always was. Where none fits, the first is run, and refused
-  with its own sum. A count the job fixes (`hashReducers`) stays, and so does the count of scans.
+  is checked once and is the plan it always was. Where none fits, the last is run: with less
+  room for a sort under a limit if that is all it is over by (above), and else refused with its own
+  sum. A count the job fixes (`hashReducers`) stays, and so does the count of scans.
   - **So a plan depends on the memory,** and with it what the number of tasks may change: which rows an
     unordered `LIMIT` keeps, the last digits of a sum of floats, and how many files an export to a
     folder has. `GraphRun::most_tasks` and the `wcol` command's last line say when it happened.

@@ -8,6 +8,7 @@ use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::plan::output_name;
 use super::unnest::Ctes;
+use super::values::value_names;
 use super::{
     AggFn, Expr, Ident, Names, PlanError, SelectItem, SetOp, SetOpKind, Source, Stem, Written,
 };
@@ -171,6 +172,7 @@ fn source_names<'a>(
             Some(own)
         }
         Source::SetOp(set_op) => column_names(&set_op.operands[0].query, ctes, names),
+        Source::Values(rows) => Some(value_names(rows).map(|name| names.add(name)).collect()),
         Source::Join(_) | Source::OneRow => None,
     }
 }

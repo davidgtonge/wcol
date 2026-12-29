@@ -8,6 +8,7 @@ use std::borrow::Cow;
 
 use super::lower::same_name;
 use super::plan::{decimal_literal, expr_to_literal, expression, output_name, result_scale};
+use super::values::value_names;
 use super::{
     AggFn, BinOp, CastKind, Expr, Function, Ident, JoinKind, PlanError, QuantileOf, Source,
     TruthsOf, Written,
@@ -197,6 +198,18 @@ fn source_reads<'a>(
                     .collect())
             })
             .unwrap_or_else(|| Ok(Vec::new()))?,
+        Source::Values(rows) => {
+            let scope = Scope {
+                tables: &[],
+                reads: &[],
+            };
+            let typed = |(at, name)| {
+                let values = rows.iter().filter_map(|row| row.get(at));
+                Ok((Cow::Owned(name), scope.common(values)?))
+            };
+            let columns = value_names(rows).enumerate().map(typed);
+            columns.collect::<Result<_, PlanError>>()?
+        }
         Source::OneRow => Vec::new(),
     };
     let name = alias.unwrap_or(Ident(""));

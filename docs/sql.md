@@ -11,6 +11,7 @@ A query reads the tables that the [command](command.md#several-files) or the [jo
 Runs:
 
 - The table, a `WITH` query, or a query in brackets, `(SELECT …) AS t (a, b)`.
+- `(VALUES (1, 'a'), (2, 'b')) AS t (id, name)`, and `VALUES` wherever else a query may stand: rows written in the query, of numbers, texts, `TRUE`, `FALSE`, dates, times and `NULL`. Without names its columns are `col0`, `col1` and so on. A column of integers and decimals is a `DECIMAL`, and one of any numbers and a `DOUBLE` is a `DOUBLE`.
 - `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query. `ON` needs an equality of the two sides, of columns or of expressions such as `CAST(a.made_at AS DATE) = b.day`, and may add conditions with `AND`. With `OR`, each branch needs the equality: `(a.k = b.k AND …) OR (a.k = b.k AND …)`.
 - `USING (k)` in place of `ON a.k = b.k`, of one column or several. The query may then name `k` alone.
 - Tables separated by commas, `FROM a, b WHERE a.k = b.k`. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
@@ -30,7 +31,8 @@ Refused:
 - After a `FULL JOIN … USING (k)`, `k` alone and `SELECT *`. Write `COALESCE(a.k, b.k)`.
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
 - `t.*` under a name, as `t.* AS x`, in an expression or in an aggregate.
-- `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table named with its schema, as `sales.orders`, but [in front of Athena](athena.md#what-happens-to-a-query).
+- In `VALUES`, anything computed or read from a table, a column of any other two types, and more than 1,000,000 rows or 4 MiB of them.
+- `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table named with its schema, as `sales.orders`, but [in front of Athena](athena.md#what-happens-to-a-query).
 - A name in quotes such as `"#1"` or `"#k0"`, a `#` with a number or one of a few short words, for a column or anything else: WCOL names its own columns so. Any other name with a `#`, such as `"# of rows"`, is yours to use.
 
 ## Set operations, `WITH` and nested queries

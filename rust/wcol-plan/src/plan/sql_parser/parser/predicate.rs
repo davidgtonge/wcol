@@ -197,7 +197,7 @@ impl<'a> Parser<'a> {
         while self.eat(TokKind::LParen)? {
             leading += 1;
         }
-        if self.cur.kind != TokKind::KwSelect && !self.cur_is("with") {
+        if self.cur.kind != TokKind::KwSelect && !self.cur_is("with") && !self.at_values() {
             return Ok(false);
         }
         let mut open = leading;

@@ -136,6 +136,16 @@ describe("CTEs and derived tables on the coordinator", () => {
     assert.equal(stepKeys(bucket, "cte-json", 1, 1).length, 0);
   });
 
+  it("answers from the rows a VALUES writes, by a task that no other sends to", { timeout: 60_000 }, async () => {
+    const bucket = jobBucket(source);
+    const sql =
+      "WITH names (k, name, share) AS (VALUES (1, 'one', 0.5), (2, NULL, 1.25), (99, 'none', NULL)) SELECT names.k, name, share, COUNT(*) AS c FROM t JOIN names ON t.k = names.k GROUP BY names.k, name, share ORDER BY names.k";
+    const answer = await inProcessCluster(bucket).submit(job("values-json", sql, { format: "json" }));
+    assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
+    assert.deepEqual(answer.body.rows, [[1, "one", 0.5, 400], [2, null, 1.25, 400]]);
+    assert.equal(stepKeys(bucket, "values-json", 0, 1).length, 1);
+  });
+
   it("writes a derived table in the attempt after one that failed", { timeout: 60_000 }, async () => {
     const bucket = jobBucket(source);
     const jobs = inProcessCluster(bucket);

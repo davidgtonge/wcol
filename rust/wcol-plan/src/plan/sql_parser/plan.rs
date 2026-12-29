@@ -312,7 +312,7 @@ pub fn plan_lowered_join<'a>(
     let mut cols = Columns::new(columns);
     let on = match &query.from {
         Reads::Join(join) => join_on(join.on.as_ref(), &mut cols)?,
-        Reads::Table(_) => JoinOn::default(),
+        Reads::Table(_) | Reads::Values(_) => JoinOn::default(),
     };
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,

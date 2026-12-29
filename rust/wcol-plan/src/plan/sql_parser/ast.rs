@@ -30,19 +30,21 @@ pub struct Query<'a, From = Reads<'a>> {
     pub limit: Option<u64>,
 }
 
-/// What a query the planner plans reads: a table, or the two a JOIN reads ([`JoinReads`]).
+/// What a query the planner plans reads: a table, the two a JOIN reads ([`JoinReads`]), or the rows
+/// a VALUES writes, which its own step alone reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reads<'a> {
     Table(Ident<'a>),
     Join(Box<JoinReads<'a>>),
+    Values(Vec<Vec<Expr<'a>>>),
 }
 
 impl<'a> Reads<'a> {
-    /// Its one table; `None` for a join.
+    /// Its one table; `None` for a join, and for rows of no table.
     pub fn table(&self) -> Option<Ident<'a>> {
         match self {
             Self::Table(table) => Some(*table),
-            Self::Join(_) => None,
+            Self::Join(_) | Self::Values(_) => None,
         }
     }
 }
@@ -64,15 +66,25 @@ pub type Written<'a> = Query<'a, Scope<'a>>;
 impl<'a> Written<'a> {
     /// `SELECT exprs FROM source`.
     pub(super) fn plain(exprs: Vec<Expr<'a>>, source: Source<'a>) -> Self {
+        let with = Vec::new();
+        Self::of(exprs, Scope { with, source })
+    }
+
+    /// What it names the rows it reads: none for a join, or a nested query without an alias.
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        self.alias.or(self.from.source.name())
+    }
+}
+
+impl<'a, From> Query<'a, From> {
+    /// `SELECT exprs FROM from`.
+    pub(super) fn of(exprs: Vec<Expr<'a>>, from: From) -> Self {
         Self {
             distinct: false,
             select: (exprs.into_iter())
                 .map(|expr| SelectItem { expr, alias: None })
                 .collect(),
-            from: Scope {
-                with: Vec::new(),
-                source,
-            },
+            from,
             alias: None,
             where_: None,
             group_by: Vec::new(),
@@ -83,11 +95,6 @@ impl<'a> Written<'a> {
             offset: None,
             limit: None,
         }
-    }
-
-    /// What it names the rows it reads: none for a join, or a nested query without an alias.
-    pub(super) fn name(&self) -> Option<Ident<'a>> {
-        self.alias.or(self.from.source.name())
     }
 
     /// Whether its OFFSET or `LIMIT 0` may leave it no row where it would have one.
@@ -132,6 +139,9 @@ pub enum Source<'a> {
     /// `operand op operand ...`, read as `SELECT * FROM (operand op operand ...)`: its ORDER BY
     /// and LIMIT are its reader's.
     SetOp(SetOp<'a>),
+    /// `VALUES (value, ...), ...`: rows, each of as many values. Only `SELECT * FROM` it is
+    /// written, nested in its reader.
+    Values(Vec<Vec<Expr<'a>>>),
     /// No FROM: one row, of its SELECT list's values.
     OneRow,
 }

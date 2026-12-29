@@ -9,8 +9,8 @@ use super::lower::{lower, same_name, Nested, Read};
 use super::plan::{has_aggregate, MICROS_PER_DAY};
 use super::walk::{children, exprs, nested};
 use super::{
-    CastKind, Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, SelectItem, SetOp,
-    Source, Subquery, Written,
+    CastKind, Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, Reads, SelectItem,
+    SetOp, Source, Subquery, Written,
 };
 use wcol_data::date::civil_from_days;
 
@@ -177,13 +177,15 @@ pub fn subquery<'a>(
             let (first, count) = (operands[0].id, operands.len());
             (Nesting::Operand { first, count }, written)
         }
-        Found::Table { name, .. } if merges(&query) && !apart(name) => (Nesting::Merged, written),
+        Found::Table { name, .. } if merges_table(&query) && !apart(name) => {
+            (Nesting::Merged, written)
+        }
         Found::Table { columns, .. } => (Nesting::Table, renamed(&query, written, columns)?),
     };
     // IN reads a set: a query of one column's rows, none grouped or cut, gives each value once,
     // grouped by it as `lower` groups a DISTINCT.
     let one_column = matches!(query.select.as_slice(), [item] if !item.expr.is_star());
-    if nesting == Nesting::Listed && one_column && merges(&query) {
+    if nesting == Nesting::Listed && one_column && merges_table(&query) {
         query.group_by = vec![query.select[0].expr.clone()];
         query.order_by.clear();
     }
@@ -338,6 +340,13 @@ fn inline_in<'s, 'a>(
             return Err(PlanError::Invalid("a WITH names two queries alike"));
         }
     }
+    if let Source::Values(rows) = &query.from.source {
+        // Its step names its columns.
+        let columns = vec![Expr::Null; rows.first().map_or(0, Vec::len)];
+        let query = Query::of(columns, Reads::Values(rows.clone()));
+        let written = query.select.clone();
+        return Ok((query, written));
+    }
     let scope: Vec<&Cte<'a>> = outer.iter().copied().chain(with).collect();
     let Source::Join(join) = &query.from.source else {
         let side = side(&query.from.source, query.alias, &scope, answers)?;
@@ -397,6 +406,8 @@ fn side<'s, 'a>(
                 ))
             }
         },
+        // Always nested in its reader, whose [`inline_in`] is its step's.
+        Source::Values(_) => return Err(PlanError::Unsupported("a VALUES outside a query job")),
         Source::OneRow => {
             return Err(PlanError::Unsupported(
                 "a SELECT without FROM, but of subqueries' values in the query a job answers",
@@ -460,6 +471,12 @@ pub(super) fn merges<From>(query: &Query<'_, From>) -> bool {
     !grouped(query) && !windowed && !cut
 }
 
+/// Whether `query` [`merges`] and reads tables that its reader can read in its place: a VALUES has
+/// none until its step writes one.
+fn merges_table(query: &Query<'_>) -> bool {
+    merges(query) && !matches!(query.from, Reads::Values(_))
+}
+
 /// Whether `query` selects anything but plain columns. A JOIN that pads it gives such a value as
 /// NULL in a row of no match, where the same expression of that row's NULLs may not be: a
 /// constant, a COALESCE. So its reader reads it from a step's table.
@@ -487,7 +504,7 @@ fn merged<'a>(
     written: Vec<SelectItem<'a>>,
     columns: &[Ident<'a>],
 ) -> Result<Nested<'a>, PlanError> {
-    if !merges(&query) {
+    if !merges_table(&query) {
         return Err(PlanError::Unsupported(
             "a CTE or derived table that groups, cuts or windows its rows, outside a query job",
         ));

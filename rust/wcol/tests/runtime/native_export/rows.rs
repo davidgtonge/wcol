@@ -535,3 +535,24 @@ fn files_and_row_groups_have_the_size_asked_for() {
     assert!(plan.row_groups.iter().all(|rows| *rows <= 1000));
     assert_eq!(plan.row_groups.iter().sum::<u64>(), 6144);
 }
+
+/// Of a host that opened no table, as a query's rows are.
+#[test]
+fn a_query_that_reads_no_table_is_exported() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use wcol::query::{Limits, Query, Tables};
+
+    let folder = Folder::new("no-table");
+    let file = folder.join("made.parquet");
+    let tables = Arc::new(Tables::open(Vec::new()).unwrap());
+    let sql = "SELECT 1 AS a, 'x' AS b UNION ALL SELECT * FROM (VALUES (2, 'y')) ORDER BY a";
+    let query = Query::new(tables, sql, Limits::new(2, BUDGET));
+    let begin = |target| Unfinished::begin(target, &Progress::default());
+    let never = AtomicBool::new(false);
+    let to = Target::File(file.clone());
+    let exported = query.export(to, None, threads(), &never, begin).unwrap();
+    assert_eq!(exported.written.rows, 2);
+    let rows = read_back(&file, "SELECT * FROM t ORDER BY a");
+    assert_eq!(rows, [r#"[1,"x"]"#, r#"[2,"y"]"#]);
+}

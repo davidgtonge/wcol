@@ -1,10 +1,12 @@
 //! A Parquet export's graphs: where its files go, how they are laid out and written.
 
+use std::borrow::Cow;
+
 use super::tables::job_tables;
 use super::{next_graph, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
 use crate::plan::execution_graph::{attach_output_plan, ExecutionPlan};
 use crate::plan::iceberg_append::AppendTarget;
-use crate::plan::job::{bind_partition_columns, ExportFiles, ExportTo, JobRequest};
+use crate::plan::job::{bind_partition_columns, ExportFiles, ExportTo, JobRequest, NamedObject};
 use crate::plan::output_plan::{
     default_layout_for_parquet_job, workers_for_target_file, OutputDestination, OutputLayout,
     OutputPlan, TARGET_ROW_GROUP_ROWS,
@@ -12,7 +14,7 @@ use crate::plan::output_plan::{
 use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
 };
-use crate::plan::refusal::refused;
+use crate::plan::refusal::{bad_input, refused};
 use crate::plan::result::check_exported;
 use crate::plan::sql_parser::OutputItem;
 use wcol_data::error::WcolResult;
@@ -41,7 +43,7 @@ pub(super) fn plan_export(
     let destination = Destination::of(to, files, host.append.as_ref())?;
     let batch_rows = host.batch_rows;
     let mut sources = job_tables(host)?;
-    let sql = export_sql(sql, &request.sources()[0].table);
+    let sql = export_sql(sql, request.sources())?;
     let by = match files {
         ExportFiles::By(columns) => Some(columns),
         ExportFiles::Planned | ExportFiles::Single | ExportFiles::Partitioned => None,
@@ -216,11 +218,14 @@ fn partition_columns(by: &[String], columns: &[OutputItem]) -> WcolResult<Vec<u3
     Ok(split)
 }
 
-/// An export's SQL. No SQL is the identity transform: every column, every row. The table's name
-/// is quoted, as it may be a keyword or hold a hyphen.
-fn export_sql(sql: &Option<String>, table: &str) -> String {
-    sql.clone()
-        .unwrap_or_else(|| format!("SELECT * FROM \"{table}\""))
+/// An export's SQL. No SQL is the identity transform: every column, every row, of the first of
+/// `sources`. Its name is quoted, as it may be a keyword or hold a hyphen.
+fn export_sql<'j>(sql: &'j Option<String>, sources: &[NamedObject]) -> WcolResult<Cow<'j, str>> {
+    match (sql, sources) {
+        (Some(sql), _) => Ok(sql.into()),
+        (None, [first, ..]) => Ok(format!("SELECT * FROM \"{}\"", first.table).into()),
+        (None, []) => Err(bad_input("an export of no query and no table")),
+    }
 }
 
 /// How a job writes its files. On Workers they stay as they were. The native host writes them to a

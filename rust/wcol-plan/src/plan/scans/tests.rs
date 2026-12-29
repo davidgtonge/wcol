@@ -501,6 +501,21 @@ fn rows_go_where_the_plan_sends_them() {
         ranged.send,
         RowSend::Ranges {
             keys: vec![key(0)],
+            splits: split.clone(),
+        }
+    );
+    // A key the splits have no value of is for the sort alone.
+    let ranged = rows(Shape::RangeSort {
+        sort: vec![key(0), key(2)],
+        splits: split.clone(),
+        project: Some(vec![1]),
+        format: ExportFormat::plain(100),
+    });
+    assert_eq!(ranged.columns, [0, 1, 2]);
+    assert_eq!(
+        ranged.send,
+        RowSend::Ranges {
+            keys: vec![key(0)],
             splits: split,
         }
     );

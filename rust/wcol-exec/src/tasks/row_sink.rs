@@ -243,7 +243,7 @@ impl RowSink {
     pub(crate) fn push(&mut self, batch: OwnedWcolBatch) -> WcolResult<()> {
         match self {
             Self::Coordinator(egress) => egress.push_batch(batch),
-            Self::Ranges { plan, ports } => push_parts(ports, split_owned_batch(plan, &batch)?),
+            Self::Ranges { plan, ports } => push_parts(ports, split_owned_batch(plan, batch)?),
             Self::Hash { hashes, ports } => {
                 let parts = split_by_hash(hashes, ports.len(), &batch)?;
                 push_parts(ports, parts)

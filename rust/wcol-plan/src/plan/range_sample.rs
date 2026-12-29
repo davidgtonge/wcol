@@ -21,8 +21,8 @@ fn broken(why: &'static str) -> PlaceError {
     PlaceError::RangeSortInvariant(why)
 }
 
-/// Rows of `keys` spread evenly between their footer bounds. `None` where a number has none:
-/// a DOUBLE of a file WCOL wrote, or most computed ones.
+/// Rows of `keys` spread evenly between their footer bounds, as far as the first number that has
+/// none: a DOUBLE of a file WCOL wrote, or most computed ones. `None` where the first key is one.
 pub fn samples_from_catalog(
     keys: &[SortKey],
     metadata: &ParquetMetadataCatalog,
@@ -73,9 +73,12 @@ fn footer_composite_samples(
         let mut composite = Vec::with_capacity(keys.len());
         for key in keys {
             let Some(value) = scalar_at_quantile(key, t, metadata)? else {
-                return Ok(None);
+                break;
             };
             composite.push(value);
+        }
+        if composite.is_empty() {
+            return Ok(None);
         }
         rows.push(composite);
     }
@@ -274,6 +277,24 @@ mod tests {
         let quarters = [-1.0, 0.0, 1.0].map(|at| vec![Literal::float(at)]);
         assert_eq!(samples(Some(-2.0), Some(2.0)), Some(quarters.to_vec()));
         assert_eq!(samples(Some(-2.0), None), None);
+    }
+
+    /// A key without bounds, and those after it, are in no split: rows alike in the keys before it
+    /// go to one partition, whose sort has them all.
+    #[test]
+    fn a_key_without_bounds_ends_the_splits() {
+        let double = LeafStats::of(PhysicalType::Double);
+        let mut metadata = catalog_int(1, 4);
+        metadata
+            .leaves
+            .extend([double, LeafStats::of(PhysicalType::ByteArray)]);
+        let keys = [0, 1, 2].map(|column| SortKey {
+            target: SortTarget::Column(column),
+            order: KeyOrder::ASCENDING,
+        });
+        let halves = vec![vec![Literal::Int(3)]];
+        assert_eq!(boundaries(&keys, 2, &metadata), halves);
+        assert_eq!(samples_from_catalog(&keys[1..], &metadata), Ok(None));
     }
 
     #[test]

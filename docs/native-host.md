@@ -544,7 +544,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     its name, every file in it is whole. A sorted export has a range worker, and so a file, for
     each thread, as far as its rows and the workers' sinks fit the budget, the sinks in a quarter
     of it (`range_sort::shared_partitions`). A key of few values has fewer: a value's rows are all
-    one worker's.
+    one worker's. A number without footer bounds, as a `DOUBLE` of a file WCOL wrote, splits no
+    rows. Sorted by an integer and then by one, the rows split by the integer, if the budget has
+    room for them all in one worker beside the others' sinks, as one range may have nearly all of
+    them, and the footer tells their bytes: not those of a computed text, nor of texts in a
+    dictionary (`range_exchange_for`). Else one worker sorts them all.
   - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
     other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
     one footer places every row group, by the plan of a bucket export's concat

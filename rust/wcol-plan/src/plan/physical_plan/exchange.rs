@@ -4,6 +4,7 @@ use super::*;
 use crate::plan::{range_sample, range_sort};
 use wcol_exec::tasks::reduce::program::SpillTarget;
 use wcol_exec::tasks::scan::program::{distinct_columns, scan_computations, RowSend};
+use wcol_parquet::Encoding;
 
 /// How a hash exchange lays rows out over the tasks after it: each key of columns `keys` in
 /// one of `partitions`. The hash is the aggregate's: `wcol_aggregate`'s key hash of the key
@@ -39,6 +40,11 @@ impl Partitioning {
 /// elsewhere where its rows fit one worker. And so does one by a key of one value, and one on a
 /// host with no room for a second worker's floor.
 ///
+/// A number without bounds after a key with them leaves the split points to that key. Such an
+/// export sorts at one root too, unless the host has room for the rows, whose bytes the footer
+/// tells, and for the other workers: one range may have nearly all the rows, and what one root had
+/// the memory for is not to be refused.
+///
 /// A range worker holds all its rows, as that root does, for a sort does not spill: past what memory
 /// it is granted for them, the export is refused.
 pub(super) fn range_exchange_for(
@@ -52,13 +58,24 @@ pub(super) fn range_exchange_for(
     if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
-    let bytes = sorted_bytes(&held_columns(plan, project), rows.source, metadata);
+    let columns = held_columns(plan, project);
+    let bytes = sorted_bytes(&columns, rows.source, metadata);
     // On Workers, whose range workers each have an isolate's memory.
     let isolated = (config.cross_slot == CrossSlot::DoRpcWcs).then_some(bytes);
-    let Some(samples) = range_sample::samples_from_catalog(&plan.sort, metadata)? else {
-        return match isolated.is_none_or(range_sort::fits_one) {
-            true => Ok(None),
-            false => Err(PlaceError::Unsupported(
+    let samples = range_sample::samples_from_catalog(&plan.sort, metadata)?;
+    let of_every_key = |samples: &Vec<Vec<Literal>>| samples[0].len() == plan.sort.len();
+    let bounded = samples.as_ref().is_some_and(of_every_key);
+    let one_root = || match isolated {
+        None => !text_bytes_known(&columns, metadata),
+        Some(bytes) => range_sort::fits_one(bytes),
+    };
+    if !bounded && one_root() {
+        return Ok(None);
+    }
+    let Some(samples) = samples else {
+        return match isolated {
+            None => Ok(None),
+            Some(_) => Err(PlaceError::Unsupported(
                 "a sorted export of more rows than one worker holds, by a number whose least and \
                  greatest values the footer does not give: sort by another column, or add a LIMIT",
             )),
@@ -67,7 +84,11 @@ pub(super) fn range_exchange_for(
     let by_count = range_sort::sort_partitions(rows.source.saturating_mul(16));
     let partitions = match isolated {
         None => {
-            let workers = by_count.max(shared_workers(bytes, config, metadata));
+            let shared = shared_workers(bytes, config, metadata);
+            let workers = match bounded {
+                true => by_count.max(shared),
+                false => shared,
+            };
             workers.min(config.max_range_workers)
         }
         Some(bytes) => isolated_partitions(plan, by_count, bytes, metadata)?,
@@ -148,6 +169,23 @@ fn sorted_bytes(columns: &[u32], rows: u64, metadata: &ParquetMetadataCatalog) -
         rows.saturating_mul(window_row_bytes(columns.len(), &[])),
         |bytes, chunk| bytes.saturating_add(chunk.weight()),
     )
+}
+
+/// Whether the footer tells the bytes of every text of `columns`, as [`sorted_bytes`] counts them:
+/// none is computed, and none lies in pages that hold what texts share once, as a dictionary does.
+fn text_bytes_known(columns: &[u32], metadata: &ParquetMetadataCatalog) -> bool {
+    let shared = Encoding::Dictionary.codes() | Encoding::DeltaByteArray.codes();
+    let whole = |chunk: &ChunkMeta| {
+        chunk.uncompressed.is_some()
+            && chunk.dictionary_bytes.is_none()
+            && chunk.encodings.is_some_and(|used| used & shared == 0)
+    };
+    columns.iter().all(|&column| {
+        let number = metadata.physical(column).is_some_and(|p| !p.is_bytes());
+        let chunks = metadata.objects.iter().flat_map(|object| &object.chunks);
+        let mut own = chunks.filter(|chunk| chunk.column == column).peekable();
+        number || (own.peek().is_some() && own.all(whole))
+    })
 }
 
 /// The hash exchange of a row query's windows: the columns every one partitions by, at least

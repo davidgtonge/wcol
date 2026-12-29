@@ -30,6 +30,7 @@ mod lift;
 mod lower;
 mod names;
 mod nest_join;
+mod no_from;
 mod one_row;
 mod order_joins;
 mod over_groups;

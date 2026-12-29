@@ -214,6 +214,9 @@ impl<'a> Parser<'a> {
         let mut select = self.parse_select_list()?;
         let at = self.cur.start;
         let reads = self.eat(TokKind::KwFrom)?;
+        if !reads && select.iter().any(|item| item.expr.is_star()) {
+            return Err(ParseError::unsupported("a * without FROM", at));
+        }
         let (source, alias) = match reads {
             true => self.parse_from()?,
             false => match Series::take(&mut select) {

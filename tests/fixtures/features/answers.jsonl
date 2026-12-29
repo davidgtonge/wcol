@@ -1024,6 +1024,31 @@
 {"id":"V28","ordered":true,"rows":[[1,1],[2,4],[3,9]]}
 {"id":"V29","ordered":true,"rows":[["2024-03-01",7],["2024-02-29",7]]}
 {"id":"V30","rows":[[4,32]]}
+{"id":"NF1","rows":[[1,"x",1.5,2,1,null,"2024-02-29","2024-02-29 01:02:03",null,-7]]}
+{"id":"NF2","rows":[[29,7,3.5,"AB-c","yes",5,12,2024,2.6,"2024-02-01 00:00:00"]]}
+{"id":"NF3","rows":[[0,1,1]]}
+{"id":"NF4","rows":[[1,"2026-01-12"],[4,"2026-01-05"],[8,"2026-01-09"],[15,"2026-01-06"],[19,"2026-01-10"],[26,"2026-01-07"],[30,"2026-01-11"],[37,"2026-01-08"]]}
+{"id":"NF5","rows":[[0,"x"],[1,"x"],[2,"x"],[3,"x"],[4,"x"]]}
+{"id":"NF6","ordered":true,"rows":[[1,"a","2024-01-01"],[2,"b","2024-01-02"],[3,null,null]]}
+{"id":"NF7","ordered":true,"rows":[[-2,null],[-1,"unknown"],[0,"paid"],[1,"open"],[2,null]]}
+{"id":"NF8","rows":[[20,210]]}
+{"id":"NF9","rows":[[0,"Paid"],[1,null],[2,null],[3,null],[4,null],[5,"Paid"],[6,null],[7,"Paid"]]}
+{"id":"NF10","rows":[[1]]}
+{"id":"NF11","rows":[]}
+{"id":"NF12","rows":[[1]]}
+{"id":"NF13","rows":[[1,5,"b","2024-01-01"]]}
+{"id":"NF14","rows":[[39,"orders",39]]}
+{"id":"NF15","ordered":true,"rows":[[3],[5]]}
+{"id":"NF16","rows":[[2,"X"]]}
+{"id":"NF17","rows":[[4,1]]}
+{"id":"NF18","rows":[]}
+{"id":"NF19","error":"Binder Error: Referenced column \"id\" was not found because the FROM clause is missing"}
+{"id":"NF20","error":"Binder Error: * expression without FROM clause!"}
+{"id":"NF21","error":"Binder Error: * expression without FROM clause!"}
+{"id":"NF23","rows":[[1,1]]}
+{"id":"NF24","rows":[[1,"x",2]]}
+{"id":"NF25","rows":[[2]]}
+{"id":"NF26","rows":[[1],[2.5],[10]]}
 {"id":"V31","rows":[["9223372036854775806"],["9223372036854775807"]]}
 {"id":"V32","error":"Binder Error: interval cannot be 0!"}
 {"id":"V33","error":"Binder Error: RANGE with composite interval that has mixed signs is not supported"}

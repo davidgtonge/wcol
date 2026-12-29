@@ -6,6 +6,7 @@
 use super::fuse::conjunction;
 use super::inline::grouped;
 use super::nest_join::{named, tables};
+use super::no_from::is_made;
 use super::unnest::{keep_names, resolve, Ctes};
 use super::walk::{visit_all, visit_mut};
 use super::{
@@ -99,10 +100,11 @@ fn one_row_side<'a>(
     (!twice).then(|| (row.clone(), other.clone(), join.on.clone()))
 }
 
-/// Whether `query` gives one row whatever it reads: aggregates of all its rows.
+/// Whether `query` gives one row whatever it reads: aggregates of all its rows, or no FROM.
 fn is_one_row(query: &Written<'_>) -> bool {
     let cut = query.having.is_some() || query.may_skip_all();
-    grouped(query) && query.group_by.is_empty() && !cut
+    let made = is_made(query) && query.where_.is_none() && query.qualify.is_none();
+    (grouped(query) || made) && query.group_by.is_empty() && !cut
 }
 
 /// The names of the columns of `source`, which `query` reads, but where a table gives them.

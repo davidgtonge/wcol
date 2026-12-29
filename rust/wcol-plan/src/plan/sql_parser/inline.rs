@@ -412,11 +412,7 @@ fn side<'s, 'a>(
                 "rows of no table outside a query job",
             ))
         }
-        Source::OneRow => {
-            return Err(PlanError::Unsupported(
-                "a SELECT without FROM, but of subqueries' values in the query a job answers",
-            ))
-        }
+        Source::OneRow => return Err(PlanError::Bug("a SELECT without FROM has no row to read")),
     };
     if let Some(Answer::Table(table)) = answers.get(id) {
         let table = Ident(table);

@@ -49,6 +49,7 @@ fn reads_what_means_the_same_as_it_is() {
         "SELECT id IS DISTINCT FROM 1.5 AS a FROM t WHERE url IS NOT DISTINCT FROM 'x'",
         "SELECT round(price, 2) AS r, round(id) AS i, concat_ws('-', url, url) AS c FROM t",
         "SELECT CAST('2020-01-01 10:00:00.123' AS TIMESTAMP) AS a FROM t",
+        "SELECT 1 AS a, 'x' AS b, DATE '2024-01-01' AS c WHERE 1 < 2",
         // Numbers, though of dates.
         "SELECT SUM(CASE WHEN day > DATE '2020-01-01' THEN 1 END) - \
          MAX(CASE WHEN day IS NULL THEN 1 END) AS a FROM t",

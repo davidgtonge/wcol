@@ -35,6 +35,7 @@ stems! {
     High = "#high",
     Join = "#j",
     Key = "#k",
+    One = "#one",
     Outer = "#o",
     Qualify = "#q",
     Row = "#r",

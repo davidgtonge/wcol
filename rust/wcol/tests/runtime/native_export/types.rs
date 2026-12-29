@@ -93,6 +93,16 @@ fn a_computed_column_is_exported_as_it_prints() {
             "SELECT i, CAST(ts AS DATE) AS x FROM t UNION ALL SELECT i, d AS x FROM t",
             &[INT64, DATE],
         ),
+        // Of no table.
+        (
+            "SELECT 1 AS a, DATE '2024-03-01' - DATE '2024-02-01' AS b, \
+             CAST(NULL AS DATE) AS c, TIMESTAMP '2024-01-01 00:00:00' AS d",
+            &[INT64, INT64, DATE, micros],
+        ),
+        (
+            "SELECT DATE '2024-01-01' AS x, 1 AS n UNION ALL SELECT NULL, 2",
+            &[DATE, INT64],
+        ),
     ];
     let folder = Folder::new("computed");
     let source = fixture_path(TYPES);

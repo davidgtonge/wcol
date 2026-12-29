@@ -89,8 +89,9 @@ impl Columns<'_, '_> {
         }
     }
 
-    /// Make `ids` TIMESTAMPs of one unit where they are of several, or DATEs among them, as
-    /// DuckDB casts them. A DATE beside an instant is left: its midnight is a time zone's.
+    /// Make `ids` TIMESTAMPs of one unit, the finest of theirs, where they are of several, or
+    /// DATEs among them, as DuckDB casts them: a DATE is a whole number of any. A DATE beside an
+    /// instant is left: its midnight is a time zone's.
     pub(super) fn in_one_unit(&mut self, ids: &mut [u32]) -> Result<(), PlanError> {
         let prints: Vec<_> = ids.iter().map(|&id| self.print(id)).collect();
         let local =
@@ -100,21 +101,14 @@ impl Columns<'_, '_> {
         if same || !(prints.iter().all(local) || prints.iter().all(instant)) {
             return Ok(());
         }
-        let nanos = |print: &Print| {
-            matches!(
-                print,
-                Print::Timestamp {
-                    unit: TimeUnit::Nanos,
-                    ..
-                }
-            )
-        };
-        let unit = match prints.iter().any(nanos) {
-            true => TimeUnit::Nanos,
-            false => TimeUnit::Micros,
-        };
-        for id in ids {
-            *id = self.in_unit(*id, unit)?;
+        let units = prints.iter().filter_map(|print| match print {
+            Print::Timestamp { unit, .. } => Some(*unit),
+            _ => None,
+        });
+        if let Some(unit) = units.max_by_key(|unit| unit.digits()) {
+            for id in ids {
+                *id = self.in_unit(*id, unit)?;
+            }
         }
         Ok(())
     }

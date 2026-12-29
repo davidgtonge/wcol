@@ -175,6 +175,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - For a `TIMESTAMP` in UTC, the text may end in an offset (`Z`, `+01` or `-05:30`). Without one, it means UTC.
 - `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a `DATE`. A time in the text is left out.
 - `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a `DATE`, or with a `TIMESTAMP` that is not in UTC. `TIMESTAMPTZ '…'`, or `TIMESTAMP WITH TIME ZONE '…'`, compares with one in UTC. Each can be a column of the answer too, and a value of `CASE`, `COALESCE`, `GREATEST` or `LAG`: `COALESCE(MAX(ts), TIMESTAMP '1900-01-01')`. There, as in a comparison, a text beside a `DATE` or `TIMESTAMP` is read as one: `COALESCE(ts, '1900-01-01')`.
+- Two `TIMESTAMP`s of two units are compared in the finer one, so the query fails for a time past its range: in microseconds, after the year 294247. DuckDB cannot read such a time from a file.
 - A `DATE` beside a `TIMESTAMP` in a `CASE` or `COALESCE`, or cast to one, is its midnight. One in UTC goes with neither, as in DuckDB that depends on the session's time zone.
 - A `DATE` or `TIMESTAMP` moved by an [`INTERVAL`](#computing) compares as the `TIMESTAMP` it is: `d < DATE '2013-07-20' + INTERVAL 1 MONTH`.
 - Digits past a microsecond are dropped, as in DuckDB, except next to a column of nanoseconds.

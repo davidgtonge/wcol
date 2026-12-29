@@ -26,7 +26,7 @@
 //! graph.
 
 use crate::plan::derived_keys::derive_keys;
-use crate::plan::late_rows::{fits_row_ids, read_back_graph, LateQuery, LATE_MAX_ROWS};
+use crate::plan::late_rows::{fits_row_ids, read_back_graph, ReadBack, LATE_MAX_ROWS};
 use crate::plan::logical::{Body, Having, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     few_valued_key, rows_read, ParquetMetadataCatalog, PhysicalPlannerConfig,
@@ -318,7 +318,11 @@ impl FingerprintQuery {
             },
             CoordinatorStep::Project(columns.iter().map(|column| column.column).collect()),
         ]);
-        let text = LateQuery::of_columns(&self.pick.0.table, vec![self.text], self.row_id);
+        let text = ReadBack {
+            table: self.pick.0.table.clone(),
+            columns: vec![self.text],
+            row_id: self.row_id,
+        };
         let exec = read_back_graph(&text, table, ids, beside, then, batch_rows, config)?;
         Ok(Some((exec, columns)))
     }

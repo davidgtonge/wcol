@@ -50,18 +50,25 @@ const SCAN_GROUP_BYTES: u64 = 32 << 20;
 
 /// A limited row query whose printed columns are worth reading late.
 #[derive(Debug, PartialEq)]
-pub(crate) struct LateQuery {
-    table: String,
+struct LateQuery {
     predicates: Vec<Predicate>,
     keys: Vec<SortKey>,
     skip: u64,
     fetch: u64,
-    /// The `SELECT` list's columns, each once, in order.
-    projection: Vec<u32>,
     /// Columns the pick reads: the filter's and sort's, or the narrowest where they name none, as a
     /// scan finds its rows by a column's pages.
     narrow: Vec<u32>,
-    row_id: u32,
+    /// The `SELECT` list's columns, each once, in order.
+    read: ReadBack,
+}
+
+/// Columns of a table to read back for rows that another graph picked.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ReadBack {
+    pub table: String,
+    pub columns: Vec<u32>,
+    /// The column of the table's row ids.
+    pub row_id: u32,
 }
 
 /// The parts of a row query that keeps a few of its rows, the first by its sort or any, or
@@ -90,7 +97,7 @@ fn limited_rows(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
     }
     narrow.extend(plan.filter.iter().flat_map(Predicate::columns));
     let mut seen = BTreeSet::new();
-    let projection = project
+    let columns = project
         .as_deref()
         .unwrap_or(&plan.columns)
         .iter()
@@ -98,14 +105,16 @@ fn limited_rows(plan: &WcolLogicalPlan, row_id: u32) -> Option<LateQuery> {
         .filter(|column| seen.insert(*column))
         .collect();
     Some(LateQuery {
-        table: plan.table.clone(),
         predicates: plan.filter.clone(),
         keys: plan.sort.clone(),
         skip,
         fetch,
-        projection,
         narrow: narrow.into_iter().collect(),
-        row_id,
+        read: ReadBack {
+            table: plan.table.clone(),
+            columns,
+            row_id,
+        },
     })
 }
 
@@ -119,8 +128,7 @@ fn worth_reading_late(
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<bool> {
     let objects = table.files.objects();
-    let wide: Vec<u32> = query
-        .projection
+    let wide: Vec<u32> = (query.read.columns)
         .iter()
         .copied()
         .filter(|column| !query.narrow.contains(column))
@@ -199,31 +207,17 @@ fn scan_plan(
 }
 
 impl LateQuery {
-    /// `columns` of `table` to read back for rows another graph picked: no pick of its own.
-    pub(crate) fn of_columns(table: &str, columns: Vec<u32>, row_id: u32) -> Self {
-        Self {
-            table: table.to_string(),
-            predicates: Vec::new(),
-            keys: Vec::new(),
-            skip: 0,
-            fetch: 0,
-            projection: columns,
-            narrow: Vec::new(),
-            row_id,
-        }
-    }
-
     /// The winners' row ids, in result order. Rows tied on the query's keys go by row id, their
     /// position in the table, so the same rows win at the cut whichever scan arrives first.
     fn pick(&self) -> WcolLogicalPlan {
         let scan = scan_plan(
-            &self.table,
+            &self.read.table,
             &self.narrow,
             self.predicates.clone(),
-            vec![self.row_id],
+            vec![self.read.row_id],
         );
         let by_position = SortKey {
-            target: SortTarget::Column(self.row_id),
+            target: SortTarget::Column(self.read.row_id),
             order: KeyOrder::ASCENDING,
         };
         // Without keys any rows do, and its scans end once they have enough.
@@ -237,9 +231,11 @@ impl LateQuery {
             ..scan
         }
     }
+}
 
+impl ReadBack {
     /// `columns` and the row id of the rows `ids` names.
-    fn read_back(&self, columns: &[u32], ids: &[i64]) -> WcolLogicalPlan {
+    fn plan(&self, columns: &[u32], ids: &[i64]) -> WcolLogicalPlan {
         let filter = Predicate::In {
             column: self.row_id,
             values: ids.iter().map(|&id| Literal::Int(id)).collect(),
@@ -268,7 +264,7 @@ pub(crate) fn plan_late_pick(
     let plan = lower_rows(&query.pick(), table, config)?;
     let columns = vec![ResultColumn {
         name: "__row_id".to_string(),
-        column: query.row_id,
+        column: query.read.row_id,
         print: Print::Plain,
     }];
     let exec = scan_graph(&plan, table, batch_rows, config, &columns)?;
@@ -289,24 +285,24 @@ pub(crate) fn plan_late_read(
     config: &PhysicalPlannerConfig,
     sink: Sink,
 ) -> WcolResult<(ExecutionPlan, Vec<ResultColumn>)> {
-    let query = late_query(logical, table, batch_rows, config)?
+    let LateQuery { read, .. } = late_query(logical, table, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
     let columns = row_result_columns(items)?;
-    let ids = i64_column_values(picked, query.row_id)?;
-    let project = root_project(sink, &Some(query.projection.clone()), &columns);
+    let ids = i64_column_values(picked, read.row_id)?;
+    let project = root_project(sink, &Some(read.columns.clone()), &columns);
     let then = TailProgram {
         steps: (project.map(CoordinatorStep::Project).into_iter()).collect(),
         sink: row_sink(sink, &table.catalog, &[], &columns)?,
     };
-    let exec = read_back_graph(&query, table, ids, Vec::new(), then, batch_rows, config)?;
+    let exec = read_back_graph(&read, table, ids, Vec::new(), then, batch_rows, config)?;
     Ok((exec, columns))
 }
 
-/// A graph that reads `query`'s columns back for the rows `ids` names of `table`: scans, and a
+/// A graph that reads `read`'s columns back for the rows `ids` names of `table`: scans, and a
 /// root that puts their rows together in `ids`' order with `beside`, row frames of one more
 /// column group of those rows, then runs `then`.
 pub(crate) fn read_back_graph(
-    query: &LateQuery,
+    read: &ReadBack,
     table: &Table<'_>,
     ids: Vec<i64>,
     beside: Vec<u8>,
@@ -314,9 +310,9 @@ pub(crate) fn read_back_graph(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<ExecutionPlan> {
-    let nodes = read_back_scans(query, table, &ids, batch_rows, config)?;
+    let nodes = read_back_scans(read, table, &ids, batch_rows, config)?;
     let rows = RowsInput::ReadBack {
-        row_id: query.row_id,
+        row_id: read.row_id,
         ids,
         beside,
     };
@@ -324,10 +320,10 @@ pub(crate) fn read_back_graph(
     build_row_graph(nodes, root, config).map(ExecutionPlan::Graph)
 }
 
-/// The scans that read `query`'s `SELECT` list back for the rows `ids` names: one per column
+/// The scans that read `read`'s columns back for the rows `ids` names: one per column
 /// group and row group holding one, in slots of their own. None when `ids` is empty.
 fn read_back_scans(
-    query: &LateQuery,
+    read: &ReadBack,
     table: &Table<'_>,
     ids: &[i64],
     batch_rows: u32,
@@ -378,28 +374,28 @@ fn read_back_scans(
     let ids_of = objects.iter().map(|(id, _)| *id);
     let narrowed = TableFiles::Parquet(ids_of.zip(&narrowed).collect());
     let table = Table::new(narrowed, start)?;
-    let groups = column_groups(&query.projection, width, SCAN_GROUP_BYTES, |group| {
-        let logical = query.read_back(group, ids);
+    let groups = column_groups(&read.columns, width, SCAN_GROUP_BYTES, |group| {
+        let logical = read.plan(group, ids);
         scans_whole(&logical, &table, read_back_rows, config)
     })?;
     // The job's scan budget, shared by the column groups: each group spreads its winning row
     // groups over its share, so no scan decodes every row group holding a pick. A scan reads one
     // object, so a group takes at least one for each that holds a pick.
-    let read: BTreeSet<u16> = winners.iter().map(|(source, _)| *source).collect();
-    let read = read.len() as u32;
-    if read.saturating_mul(groups.len() as u32) > MAX_SCANS {
+    let files: BTreeSet<u16> = winners.iter().map(|(source, _)| *source).collect();
+    let files = files.len() as u32;
+    if files.saturating_mul(groups.len() as u32) > MAX_SCANS {
         return Err(refused(format!(
-            "a LIMIT of rows this wide from {read} files, read back in {} scans of each: \
+            "a LIMIT of rows this wide from {files} files, read back in {} scans of each: \
                  more than {MAX_SCANS} scans",
             groups.len()
         )));
     }
-    let share = (config.max_nodes / groups.len().max(1) as u32).max(read);
+    let share = (config.max_nodes / groups.len().max(1) as u32).max(files);
     let mut group_config = config.clone();
     group_config.max_nodes = (winners.len() as u32).clamp(1, share);
     let plans = groups
         .iter()
-        .map(|group| lower_rows(&query.read_back(group, ids), &table, &group_config))
+        .map(|group| lower_rows(&read.plan(group, ids), &table, &group_config))
         .collect::<WcolResult<Vec<_>>>()?;
     // Each scan is planned as if alone, so no page is refused for the scans beside its own.
     let planned = plans.iter().map(|plan| {
@@ -523,7 +519,7 @@ mod tests {
             ..sorted.clone()
         };
         let query = limited_rows(&topk, 3).unwrap();
-        assert_eq!(query.projection, vec![0, 1, 2]);
+        assert_eq!(query.read.columns, vec![0, 1, 2]);
         assert_eq!(query.narrow, vec![1, 2]);
         assert!(limited_rows(&sorted, 3).is_none());
         assert!(limited_rows(&scan, 3).is_none());

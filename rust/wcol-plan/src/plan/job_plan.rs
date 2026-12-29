@@ -48,10 +48,11 @@ use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery, Table,
 };
 use crate::plan::result::check_exported;
+use crate::plan::sources::{SourceTable, Sources};
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
 #[cfg(feature = "native")]
 use crate::plan::sql_parser::{result_types, ResultType};
-use crate::plan::subquery::{answer_subqueries, Answered, SourceTable, Sources};
+use crate::plan::subquery::{answer_subqueries, Answered};
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
 use wcol_data::error::{WcolError, WcolResult};

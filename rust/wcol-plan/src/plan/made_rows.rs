@@ -9,11 +9,11 @@ use crate::plan::physical_plan::PhysicalPlannerConfig;
 use crate::plan::query_dispatch::{root_project, sql_error};
 use crate::plan::refusal::refused;
 use crate::plan::result::{row_frames, row_sink};
+use crate::plan::sources::StepColumns;
 use crate::plan::sql_parser::{
     null_print, one_value, written, Answer, CastKind, Expr, MadeRows, NumberKind, SelectItem,
     Source, Value, Written,
 };
-use crate::plan::subquery::StepColumns;
 use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::date::days_from_text;
 use wcol_data::error::{WcolError, WcolResult};

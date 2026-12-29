@@ -6,7 +6,7 @@ use crate::plan::job::{NamedObject, TableLocation};
 use crate::plan::job_plan::PlanRequest;
 use crate::plan::physical_plan::ParquetMetadataCatalog;
 use crate::plan::refusal::{bad_input, refused};
-use crate::plan::subquery::Sources;
+use crate::plan::sources::Sources;
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
 use wcol_data::catalog::Logical;

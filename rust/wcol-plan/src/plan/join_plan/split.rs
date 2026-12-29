@@ -41,6 +41,15 @@ pub(super) struct Key {
     /// The columns the joined rows hold it as ([`Joining::sent`]).
     pub(super) sent: [u32; 2],
     pub(super) null_safe: bool,
+    pub(super) typed: Option<Typed>,
+}
+
+/// A computed column of a key, as the joined rows hold it, and the table's column that a
+/// comparison put in one unit with it, whose type it then has.
+#[derive(Clone, Copy)]
+pub(super) struct Typed {
+    pub(super) computed: u32,
+    pub(super) stored: u32,
 }
 
 /// Which side's columns a column of a join's plan is made of: none (a constant), one, or both.
@@ -131,6 +140,19 @@ impl Joining<'_> {
         }
     }
 
+    /// Which column of a [`Self::pair`] takes the other's type: the one that is computed.
+    fn typed(&self, pair: [u32; 2]) -> Option<Typed> {
+        let typed = |computed, stored| {
+            let computed = self.sent(computed);
+            Some(Typed { computed, stored })
+        };
+        match pair.map(|id| id < self.base()) {
+            [false, true] => typed(pair[0], pair[1]),
+            [true, false] => typed(pair[1], pair[0]),
+            [true, true] | [false, false] => None,
+        }
+    }
+
     /// The side of whose table's columns alone `predicate` tests.
     fn tests(&self, predicate: &Predicate) -> Option<usize> {
         let of = |column| match column < self.base() {
@@ -217,15 +239,16 @@ fn keys(joining: &Joining<'_>, logical: &WcolLogicalPlan, on: &JoinOn, kind: Kin
             Of::Side(0) => [a, b],
             _ => [b, a],
         };
-        (columns, key.null_safe)
+        (columns, key.null_safe, None)
     });
     let pairs = (on.predicates.iter().chain(wheres)).filter_map(|p| joining.pair(p));
     named
-        .chain(pairs.map(|columns| (columns, false)))
-        .map(|(columns, null_safe)| Key {
+        .chain(pairs.map(|columns| (columns, false, joining.typed(columns))))
+        .map(|(columns, null_safe, typed)| Key {
             columns,
             sent: columns.map(|id| joining.sent(id)),
             null_safe,
+            typed,
         })
         .collect()
 }
@@ -336,13 +359,16 @@ fn side(
 }
 
 /// The columns `logical` reads after its filter: its projection (its columns without one) and
-/// windows', or its keys and aggregates'; and those it sorts by.
+/// windows', or its keys and aggregates'; and those it sorts by. A window's own column is none: it
+/// is made of the joined rows.
 fn body_reads(logical: &WcolLogicalPlan) -> Vec<u32> {
     let mut reads = Vec::new();
+    let mut made: &[Window] = &[];
     match &logical.body {
         Body::Rows { project, windows } => {
             reads.extend(project.as_deref().unwrap_or(&logical.columns));
             reads.extend(windows.iter().flat_map(Window::inputs));
+            made = windows;
         }
         Body::Aggregate(aggregate) => {
             reads.extend(&aggregate.group_by);
@@ -353,5 +379,6 @@ fn body_reads(logical: &WcolLogicalPlan) -> Vec<u32> {
         SortTarget::Column(column) => Some(column),
         SortTarget::Aggregate(_) => None,
     }));
+    reads.retain(|id| made.iter().all(|window| window.column != *id));
     reads
 }

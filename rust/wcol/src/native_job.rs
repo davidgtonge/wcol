@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wcol_data::catalog::Logical;
-use wcol_data::error::{TooLarge, WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
@@ -22,14 +22,16 @@ use wcol_plan::plan::execution_graph::RootOutputKind;
 use wcol_plan::plan::job::{
     Dialect, Job, JobRequest, JobTime, NamedObject, PlannerHints, TableLocation,
 };
-use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage};
+use wcol_plan::plan::job_plan::{
+    plan_next, plan_next_within, JobPlan, JsonGraph, ParquetGraph, PlanRequest, Stage,
+};
 use wcol_plan::plan::{ExecutionGraph, ExecutionPlan, TaskProgram};
 
 use crate::footer::footer_bytes;
 pub use crate::footer::{footer, table_file};
 use wcol_host::file_at::{storage_failed, temp_file, write_next};
 use wcol_host::run_native::{
-    run_until_stopped, Executor, NativeError, NativeRun, SinkOutput, Source,
+    check_budget, run_until_stopped, Executor, NativeError, NativeRun, SinkOutput, Source,
 };
 
 /// The stop of a run that nothing ends early.
@@ -41,7 +43,7 @@ pub struct Runner<'a> {
     pub sources: &'a [Source<'a>],
     pub executor: Executor,
     /// The bytes each graph runs within, `u64::MAX` for no limit: one whose tasks' floors exceed
-    /// them is refused before it opens.
+    /// them is planned again with fewer tasks ([`fewer`]), or refused before it opens.
     pub memory: u64,
     /// The most bytes of rows that a graph leaves in memory, outside those: more are refused
     /// ([`TooLarge`]).
@@ -59,6 +61,14 @@ impl<'a> Runner<'a> {
             memory: u64::MAX,
             answer: u64::MAX,
             stop: &NEVER,
+        }
+    }
+
+    /// Whether the floors of `job`'s graph fit its memory: what a run of it finds first.
+    pub(crate) fn check(&self, job: &JobPlan) -> Result<(), NativeError> {
+        match self.memory {
+            u64::MAX => Ok(()),
+            memory => check_budget(job.exec(), self.executor, memory).map(drop),
         }
     }
 
@@ -94,6 +104,7 @@ impl<'a> Runner<'a> {
             kinds: (graph.tasks.iter())
                 .map(|task| task_kind(&task.program))
                 .collect(),
+            most_tasks: None,
             run,
         }))
     }
@@ -104,6 +115,8 @@ impl<'a> Runner<'a> {
 /// their files.
 pub struct GraphRun {
     pub kinds: Vec<&'static str>,
+    /// The most tasks a stage of it but its scans was planned with, where more had no room to open.
+    pub most_tasks: Option<u32>,
     pub run: NativeRun<Out>,
 }
 
@@ -307,15 +320,16 @@ pub fn plan(request: &PlanRequest) -> WcolResult<JobPlan> {
 /// Run `job`, which `request` planned, and print its last graph's rows. A failure keeps its class
 /// ([`wcol_host::run_native::NativeError::class`]).
 pub fn run_job(on: &Runner, request: &PlanRequest, job: &JobPlan) -> WcolResult<JobRun> {
-    Ok(run_job_on(request, job, |exec, tables| {
+    Ok(run_job_on(on, request, job, |exec, tables| {
         on.run_graph(exec, tables)
     })??)
 }
 
-/// Run `job`, which `request` planned, each of its graphs through `run_graph`, given the tables
-/// its steps wrote so far, and print its last one's rows. Only those are its answer: a step's that
+/// Run `job`, which `request` planned, each of its graphs through `run_graph`, which runs it as `on`
+/// does, given the tables its steps wrote so far, and print its last one's rows. Only those are its answer: a step's that
 /// are too large are an error.
 pub fn run_job_on(
+    on: &Runner,
     request: &PlanRequest,
     job: &JobPlan,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
@@ -324,7 +338,13 @@ pub fn run_job_on(
         mut tables,
         mut graphs,
         last,
-    } = run_steps(job, |steps| plan_next(request, steps), &mut run_graph)?;
+        most_tasks,
+    } = run_steps(
+        job,
+        |steps, most_tasks| plan_next_within(request, steps, most_tasks),
+        |job| on.check(job),
+        &mut run_graph,
+    )?;
     let JsonGraph {
         exec,
         columns,
@@ -338,6 +358,7 @@ pub fn run_job_on(
                 Ok(graph) => graph,
                 Err(too_large) => return Ok(Err(too_large)),
             };
+            graph.most_tasks = most_tasks;
             let json = result_json(exec, columns, graph.take_root()?, *row_cap)?;
             graphs.push(graph);
             json
@@ -358,31 +379,54 @@ pub(crate) fn last_graph(job: &JobPlan) -> WcolResult<&JsonGraph> {
     }
 }
 
-/// What a job's steps left: the tables they wrote, their graphs, and the graph planned after
-/// them, `None` where the job has no step.
+/// What a job's steps left: the tables they wrote, their graphs, and the job's last graph, `None`
+/// where that is the one it was planned with.
 pub(crate) struct Steps {
     pub tables: StepTables,
     pub graphs: Vec<GraphRun>,
     pub last: Option<JobPlan>,
+    /// The last graph's [`GraphRun::most_tasks`].
+    pub most_tasks: Option<u32>,
 }
 
 /// Run `job`'s steps, each through `run_graph`, and `plan` after each the job's next graph from
-/// the rows they printed and the tables they wrote, until the job's last is planned.
+/// the rows they printed and the tables they wrote, until the job's last is planned. Each graph,
+/// the last too, is one whose floors `check` finds room for, if one of fewer tasks has it
+/// ([`fewer`]).
 pub(crate) fn run_steps(
     job: &JobPlan,
-    plan: impl Fn(&[&[u8]]) -> WcolResult<JobPlan>,
+    plan: impl Fn(&[&[u8]], Option<u32>) -> WcolResult<JobPlan>,
+    check: impl Fn(&JobPlan) -> Result<(), NativeError>,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<Result<GraphRun, TooLarge>>,
 ) -> WcolResult<Steps> {
     let mut tables = StepTables::default();
     let mut graphs = Vec::new();
     let mut steps: Vec<Vec<u8>> = Vec::new();
-    let mut last = None;
-    while let JobPlan::Json(Stage::Step, JsonGraph { exec, .. })
-    | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. }) = last.as_ref().unwrap_or(job)
-    {
+    let mut next = None;
+    loop {
+        let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
+        let planned = next.as_ref().unwrap_or(job);
+        let most_tasks = match fewer(planned, |most| plan(&ran, Some(most)), &check)? {
+            Some((smaller, most)) => {
+                next = Some(smaller);
+                Some(most)
+            }
+            None => None,
+        };
+        let (JobPlan::Json(Stage::Step, JsonGraph { exec, .. })
+        | JobPlan::Parquet(Stage::Step, ParquetGraph { exec, .. })) = next.as_ref().unwrap_or(job)
+        else {
+            return Ok(Steps {
+                tables,
+                graphs,
+                last: next,
+                most_tasks,
+            });
+        };
         let kept = tables.files.len();
         let mut graph = run_graph(exec, &mut tables)?
             .map_err(|too_large| WcolError::from(too_large).context("a subquery"))?;
+        graph.most_tasks = most_tasks;
         steps.push(if table_graph(exec).is_some() {
             tables.footers(kept)?
         } else {
@@ -390,13 +434,79 @@ pub(crate) fn run_steps(
         });
         graphs.push(graph);
         let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
-        last = Some(plan(&ran)?);
+        next = Some(plan(&ran, None)?);
     }
-    Ok(Steps {
-        tables,
-        graphs,
-        last,
-    })
+}
+
+/// Where `check` refuses `planned` for its floors, the same graph as `plan` makes it with fewer
+/// tasks, the first that fits, and the most it was given. `None` where `planned` fits, or nothing
+/// does: it then runs, and is refused as it was here.
+fn fewer(
+    planned: &JobPlan,
+    plan: impl Fn(u32) -> WcolResult<JobPlan>,
+    check: impl Fn(&JobPlan) -> Result<(), NativeError>,
+) -> WcolResult<Option<(JobPlan, u32)>> {
+    let refusal = |job: &JobPlan| match check(job) {
+        Err(NativeError::OverBudget { floors, .. }) => Some(Refusal {
+            tasks: widest_stage(job.exec()),
+            floors,
+        }),
+        // A run says any other error itself.
+        _ => None,
+    };
+    // A graph of one task a stage beside its scans cannot shrink, so whether it fits changes nothing
+    // here. The check is worth leaving out: it is work of note beside a small query's own.
+    let can_shrink = widest_stage(planned.exec()) > 1;
+    let mut before = None;
+    let mut refused = can_shrink.then(|| refusal(planned)).flatten();
+    while let Some(now) = refused {
+        let Some(most) = fewer_tasks(now, before) else {
+            return Ok(None);
+        };
+        let smaller = match plan(most) {
+            Ok(smaller) => smaller,
+            // Some queries need more tasks than that.
+            Err(why) if why.class() == ErrorClass::Refused => return Ok(None),
+            Err(why) => return Err(why),
+        };
+        refused = refusal(&smaller);
+        if refused.is_none() {
+            return Ok(Some((smaller, most)));
+        }
+        before = Some(now);
+    }
+    Ok(None)
+}
+
+/// A graph refused for its floors: the tasks of its widest stage, and the floors' sum.
+#[derive(Clone, Copy, Debug)]
+struct Refusal {
+    tasks: u32,
+    floors: u64,
+}
+
+/// The most tasks to plan a stage with after `refused`: half as many. `None` where one task is
+/// refused, or where having fewer than `before` made the floors no lower, so that it ends.
+fn fewer_tasks(refused: Refusal, before: Option<Refusal>) -> Option<u32> {
+    let is_lower = before.is_none_or(|before| refused.floors < before.floors);
+    (is_lower && refused.tasks > 1).then_some(refused.tasks / 2)
+}
+
+/// The most tasks of one kind that `exec` has, but for its scans.
+fn widest_stage(exec: &ExecutionPlan) -> u32 {
+    let ExecutionPlan::Graph(graph) = exec else {
+        return 0;
+    };
+    let mut kinds = [0; 3];
+    for task in &graph.tasks {
+        match task.program {
+            TaskProgram::Scan(_) => {}
+            TaskProgram::Reducer(_) => kinds[0] += 1,
+            TaskProgram::Finaliser(_) => kinds[1] += 1,
+            TaskProgram::Join(_) => kinds[2] += 1,
+        }
+    }
+    kinds.into_iter().max().unwrap_or(0)
 }
 
 pub fn task_kind(program: &TaskProgram) -> &'static str {
@@ -410,7 +520,61 @@ pub fn task_kind(program: &TaskProgram) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::sync::Arc;
+
     use super::*;
+    use crate::query::{Limits, Query, Table, Tables};
+
+    /// Half as many tasks each time, while that lowers what they need.
+    #[test]
+    fn a_refused_graph_is_planned_with_fewer_tasks_while_that_helps() {
+        let refused = |tasks, floors| Refusal { tasks, floors };
+        assert_eq!(fewer_tasks(refused(32, 900), None), Some(16));
+        assert_eq!(
+            fewer_tasks(refused(16, 500), Some(refused(32, 900))),
+            Some(8)
+        );
+        assert_eq!(fewer_tasks(refused(3, 90), None), Some(1));
+        // One task is the fewest.
+        assert_eq!(fewer_tasks(refused(1, 80), Some(refused(3, 90))), None);
+        // The job fixes how many, or the scans' floors are what is over.
+        assert_eq!(fewer_tasks(refused(8, 900), Some(refused(8, 900))), None);
+        assert_eq!(fewer_tasks(refused(0, 900), None), None);
+    }
+
+    /// A graph that fits is checked once, and one that cannot shrink never: small queries are those.
+    #[test]
+    fn only_a_graph_that_can_shrink_is_checked() {
+        let hits =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+        let tables = Arc::new(Tables::open(vec![Table::new("hits", vec![hits])]).unwrap());
+        let checks = |sql: &str| {
+            let query = Query::new(Arc::clone(&tables), sql, Limits::new(4, 1 << 30));
+            let first = query.planned().unwrap().first.unwrap();
+            let checks = Cell::new(0);
+            let check = |_: &JobPlan| {
+                checks.set(checks.get() + 1);
+                Ok(())
+            };
+            let again = fewer(&first, |_| panic!("{sql} is planned again"), check).unwrap();
+            assert!(again.is_none());
+            checks.get()
+        };
+        assert_eq!(
+            checks("SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0"),
+            0
+        );
+        assert_eq!(
+            checks("SELECT RegionID, COUNT(*) FROM hits GROUP BY RegionID"),
+            0
+        );
+        assert_eq!(
+            checks("SELECT WatchID, COUNT(*) FROM hits GROUP BY WatchID"),
+            1
+        );
+    }
 
     #[test]
     fn remote_files_get_more_scans_where_the_memory_holds_them() {

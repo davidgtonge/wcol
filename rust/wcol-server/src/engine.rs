@@ -15,7 +15,7 @@ use wcol_lake::{Lake, Snapshot};
 use wcol_plan::plan::job::{
     check_table_names, Dialect, Job, JobRequest, NamedObject, PlannerHints, Sql, TableLocation,
 };
-use wcol_plan::plan::job_plan::{answer_types, JobPlan, JsonGraph, ParquetGraph, PlanRequest};
+use wcol_plan::plan::job_plan::{answer_types, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
 use crate::footers::DataFile;
@@ -280,10 +280,7 @@ impl Planned<'_> {
     /// The bytes of the tables' files that its first graph may scan: a rough measure of what it
     /// costs, known before it runs. What a step's rows let a later graph skip or read is not.
     pub fn scanned(&self) -> u64 {
-        let (JobPlan::Json(_, JsonGraph { exec, .. })
-        | JobPlan::Parquet(_, ParquetGraph { exec, .. })
-        | JobPlan::CreateModel { exec, .. }) = &self.job;
-        prefetch::scanned(exec, self.request.files.len())
+        prefetch::scanned(self.job.exec(), self.request.files.len())
     }
 
     /// Run it on `workers`.
@@ -310,7 +307,7 @@ impl Planned<'_> {
                 answer: self.limits.answer,
                 stop: self.until.flag(),
             };
-            run_job_on(&self.request, &self.job, |exec, tables| {
+            run_job_on(&on, &self.request, &self.job, |exec, tables| {
                 self.run_graph(&on, &inputs, exec, tables)
             })
         });

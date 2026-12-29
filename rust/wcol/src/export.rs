@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{Dialect, ExportFiles, ExportTo, Job, JobRequest, PlannerHints};
-use wcol_plan::plan::job_plan::{self, plan_next, JobPlan, ParquetGraph, PlanRequest};
+use wcol_plan::plan::job_plan::{self, plan_next_within, JobPlan, ParquetGraph, PlanRequest};
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
@@ -388,11 +388,13 @@ impl Written {
     }
 }
 
-/// An export's end: what it wrote, and the tasks its graphs ran.
+/// An export's end: what it wrote, and the tasks its graphs ran, at most `most_tasks` a stage in
+/// the one with the least room, if any had too little for more.
 #[derive(Clone, Copy, Debug)]
 pub struct Exported {
     pub written: Written,
     pub tasks: usize,
+    pub most_tasks: Option<u32>,
 }
 
 /// An export all of whose files are whole, and that has yet to get its target's name.
@@ -434,7 +436,8 @@ pub(crate) fn write_export(
 ) -> WcolResult<Whole> {
     let steps = run_steps(
         job,
-        |steps| plan_next(request, steps),
+        |steps, most_tasks| plan_next_within(request, steps, most_tasks),
+        |job| on.check(job),
         |exec, tables| on.run_graph(exec, tables),
     )?;
     let JobPlan::Parquet(job_plan::Stage::Last, ParquetGraph { exec, .. }) =
@@ -475,8 +478,13 @@ pub(crate) fn write_export(
     };
     let ran: usize = steps.graphs.iter().map(|graph| graph.kinds.len()).sum();
     let tasks = ran + graph.tasks.len();
+    let limits = (steps.graphs.iter().filter_map(|graph| graph.most_tasks)).chain(steps.most_tasks);
     Ok(Whole {
         to,
-        exported: Exported { written, tasks },
+        exported: Exported {
+            written,
+            tasks,
+            most_tasks: limits.min(),
+        },
     })
 }

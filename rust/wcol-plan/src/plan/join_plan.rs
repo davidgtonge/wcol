@@ -33,7 +33,7 @@ use wcol_exec::tasks::scan::program::{
 };
 
 mod split;
-use split::{split, Split};
+use split::{split, Split, Typed};
 
 /// A JOIN of two of a job's tables, planned but for where it runs and what takes its rows.
 pub(crate) struct PlannedJoin<'s> {
@@ -190,10 +190,14 @@ impl PlannedJoin<'_> {
 
     /// The joined rows' columns: each table's, those of a side the join pads with NULLs
     /// nullable, a row id's place, then each computed column, and each again, as a side that
-    /// computes it for its key sends it ([`Joining::sent`]).
+    /// computes it for its key sends it ([`Joining::sent`]): there, of the type of the file's
+    /// column it is equated with, which the comparison put in one unit with it ([`Typed`]).
     fn joined_catalog(&self) -> WcolResult<Vec<CatalogColumn>> {
         let Self {
-            tables, computed, ..
+            tables,
+            computed,
+            split,
+            ..
         } = self;
         let widths = catalog_widths(tables);
         let mut catalog = [&tables[0].catalog[..], &tables[1].catalog[..]].concat();
@@ -218,6 +222,9 @@ impl PlannedJoin<'_> {
             catalog.push(entry);
         }
         catalog.extend_from_within(catalog.len() - computed.len()..);
+        for Typed { computed, stored } in split.keys.iter().filter_map(|key| key.typed) {
+            catalog[computed as usize].logical = catalog[stored as usize].logical;
+        }
         Ok(catalog)
     }
 

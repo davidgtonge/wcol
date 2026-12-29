@@ -448,7 +448,7 @@ fn joined_rows_go_on_through_the_hash_exchange() {
 }
 
 /// The program travels as `OP_JOIN` and back unchanged. A join on keys of two types, an
-/// integer and a text, or a float, is refused as the task opens.
+/// integer and a text, or DECIMALs of two scales, or a float, is refused as the task opens.
 #[test]
 fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     let mut program = program(2, 3, 512, RowSend::Coordinator);
@@ -477,6 +477,14 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
         let (_, mut body) = plan_operator(&bytes).unwrap();
         assert_eq!(decode_join_program(&mut body).unwrap(), program);
     }
+    let decimals = |scales: [u8; 2]| {
+        let mut program = program.clone();
+        for ((column, precision), scale) in [(0, 9), (2, 15)].into_iter().zip(scales) {
+            program.catalog[column].logical = Logical::Decimal { precision, scale };
+        }
+        program
+    };
+    assert!(JoinTask::open(&decimals([2, 2]), SLOT, RunParts::Any).is_ok());
     let mut text = program.clone();
     text.catalog[2].physical = PhysicalType::ByteArray;
     let mut types = program.clone();
@@ -484,7 +492,7 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     let mut float = program.clone();
     float.catalog[0].physical = PhysicalType::Double;
     float.catalog[2].physical = PhysicalType::Double;
-    for refused in [text, types, float] {
+    for refused in [text, types, float, decimals([2, 4])] {
         let Err(error) = JoinTask::open(&refused, SLOT, RunParts::Any) else {
             panic!("opened a join on {:?}", refused.keys);
         };

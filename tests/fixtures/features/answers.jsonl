@@ -54,6 +54,9 @@
 {"id":"F44e","rows":[[19444]]}
 {"id":"F44f","rows":[[153455]]}
 {"id":"F44g","error":"Invalid Input Error: missing ): google("}
+{"id":"F44h","ordered":true,"rows":[[1],[2],[6]]}
+{"id":"F44i","ordered":true,"rows":[]}
+{"id":"F44j","ordered":true,"rows":[]}
 {"id":"F45b","error":"Invalid Input Error: Option 'g' (global replace) is only valid for regexp_replace"}
 {"id":"F45c","ordered":true,"rows":[[4],[7],[8]]}
 {"id":"F48b","ordered":true,"rows":[[1],[2],[4],[5],[6],[7],[8]]}

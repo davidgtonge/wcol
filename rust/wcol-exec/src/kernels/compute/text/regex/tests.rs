@@ -146,8 +146,7 @@ fn a_long_value_matches_as_a_short_one_does() {
 }
 
 /// A regex finds a match anywhere in a value, as `regexp_matches` does, short or past what the
-/// backtracker's visited set holds. A class this build leaves out is refused though it parses;
-/// what does not parse is no regular expression.
+/// backtracker's visited set holds. A class this build leaves out is refused though it parses.
 #[test]
 fn a_regex_finds_a_match_in_short_and_long_values() {
     let mut regex = Regex::new(r"google\.(com|ru)").unwrap();
@@ -165,7 +164,24 @@ fn a_regex_finds_a_match_in_short_and_long_values() {
     }
     assert!(Regex::new("[а-я]+").unwrap().is_match("фильм".as_bytes()));
     assert!(Regex::new(r"\B").is_err() && parses(r"\B") && parses(r"\pL"));
-    assert!(!parses("google(") && !parses("a{2,1}") && !parses("*"));
+}
+
+/// What RE2 alone reads is a regular expression too, which is not run: DuckDB 2.0.1 answers each of
+/// the first, and refuses each of the others.
+#[test]
+fn what_re2_alone_reads_is_a_regular_expression_not_run() {
+    for pattern in [
+        r#"{"id""#, "{", "a{", "a{b}", "a{1", "{,1}", "{01}", "a{01}", "a{,3}", r"\b{a}",
+        r"\Qa.\E", r"a\C", r"\0", r"\101", "[a[b]", "[[]", r"[\d-z]",
+    ] {
+        assert!(Regex::new(pattern).is_err() && parses(pattern), "{pattern}");
+    }
+    for pattern in [
+        "{1}", "{1,2}", "a{2,1}", r"\1", r"\8", r"\E", r"\h", "[", "[]", r"[a\]", "[a", r"[a-\d]",
+        "(", ")", "*", "a|*",
+    ] {
+        assert!(!parses(pattern), "{pattern}");
+    }
 }
 
 /// A Unicode class is a regular expression, which is not run, and its refusal says so; only a

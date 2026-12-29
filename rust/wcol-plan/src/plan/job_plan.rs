@@ -448,12 +448,12 @@ fn next_graph<'s>(
         }
     };
     if let Some((exec, columns)) = one_row(&written, &answers)? {
-        return Ok(Next::OneRow(exec, columns));
+        return last(Next::OneRow(exec, columns), steps);
     }
     let (query, items) = inline(&written, &answers).map_err(sql_error)?;
     if let Reads::Join(_) = query.from {
         let join = plan_join(query, &items, sources)?;
-        return Ok(Next::Query(Planned::Join(Box::new(join))));
+        return last(Next::Query(Planned::Join(Box::new(join))), steps);
     }
     let table = sources.table(one_table(&query)?)?;
     let files = table.files();
@@ -493,7 +493,14 @@ fn next_graph<'s>(
                 plan_late_read(&planned, &read, picked, batch_rows, config, sink)?;
             Ok(Next::ReadBack(exec, columns))
         }
-        (None, []) => Ok(Next::whole(planned, read, table)),
+        (_, left) => last(Next::whole(planned, read, table), left),
+    }
+}
+
+/// `next`, the job's last graph, which no result of a step is `left` for.
+fn last<'s>(next: Next<'s>, left: &[&[u8]]) -> WcolResult<Next<'s>> {
+    match left {
+        [] => Ok(next),
         _ => Err("more step results than the job has steps".into()),
     }
 }
@@ -532,7 +539,6 @@ fn next_of_top_counts<'s>(
     let query = fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)?
         .filter(|_| has_row_ids(&read));
     match (query, steps) {
-        (None, []) => Ok(Next::whole(planned, read, table)),
         (Some(query), []) => {
             // Its groups come back whole: a row cap would hide a tie past it.
             let config = &PhysicalPlannerConfig {
@@ -549,7 +555,7 @@ fn next_of_top_counts<'s>(
                 None => Ok(Next::whole(planned, read, table)),
             }
         }
-        _ => Err("more step results than the job has steps".into()),
+        (_, left) => last(Next::whole(planned, read, table), left),
     }
 }
 

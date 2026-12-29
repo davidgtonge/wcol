@@ -148,9 +148,14 @@ fn a_using_is_an_equality_of_both_sides() {
          RIGHT JOIN (SELECT ck AS both FROM c) e ON e.both = a.both",
     );
     // Either side's: DuckDB takes the one that is not NULL.
-    let mut query = parse_query("SELECT both FROM a FULL JOIN b USING (both)").unwrap();
-    let refused = qualify(&mut query, &tables(), &Names::default());
-    assert!(matches!(refused, Err(PlanError::Unsupported(_))));
+    for sql in [
+        "SELECT both FROM a FULL JOIN b USING (both)",
+        "SELECT z FROM a FULL JOIN b USING (both) JOIN (SELECT z, ck AS both FROM c) d USING (both)",
+    ] {
+        let mut query = parse_query(sql).unwrap();
+        let refused = qualify(&mut query, &tables(), &Names::default());
+        assert!(matches!(refused, Err(PlanError::Unsupported(_))), "{sql}");
+    }
     for sql in [
         "SELECT x FROM a JOIN b USING (y)",
         "SELECT z FROM a JOIN b ON ak = bk JOIN c USING (both)",

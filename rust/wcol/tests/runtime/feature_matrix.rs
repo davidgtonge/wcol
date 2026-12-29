@@ -118,6 +118,10 @@ const REFUSED: &[(&str, &[&str])] = &[
         &["F13", "F90", "F91", "F92"],
     ),
     (
+        "a pattern with braces that RE2 reads as text and WCOL's parser does not",
+        &["F44i", "F44j"],
+    ),
+    (
         "a subquery's TIMESTAMP in nanoseconds, finer than a literal's, which is in microseconds",
         &["DW5"],
     ),

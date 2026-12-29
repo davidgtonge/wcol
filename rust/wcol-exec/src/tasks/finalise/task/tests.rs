@@ -12,6 +12,7 @@ use crate::tasks::finalise::tail::Tail;
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{
     encode_finalise_program, FinaliseInput, FinaliseProgram, Groups, MergeInput, RowsInput,
+    SortRoom,
 };
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{frames, schema};

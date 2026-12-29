@@ -129,11 +129,27 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.made(MadeRows::Values(rows))
+    }
+
+    /// `(SELECT * FROM rows)`.
+    fn made(&mut self, rows: MadeRows<'a>) -> PResult<Source<'a>> {
         Ok(Source::Nested {
             id: self.close()?,
-            query: Box::new(Written::plain(vec![Expr::Star], Source::Values(rows))),
+            query: Box::new(Written::plain(vec![Expr::Star], Source::Made(rows))),
             columns: Vec::new(),
         })
+    }
+
+    /// The call of `name`, its bracket next, as a table: `generate_series(...)`, `range(...)` or
+    /// UNNEST of one.
+    fn parse_table_call(&mut self, name: Ident<'a>, at: usize) -> PResult<Source<'a>> {
+        self.expect(TokKind::LParen)?;
+        let call = self.parse_call(name)?;
+        self.expect(TokKind::RParen)?;
+        let other = "a table function but generate_series, range and UNNEST of one";
+        let series = Series::of(&call).ok_or_else(|| ParseError::unsupported(other, at))?;
+        self.made(MadeRows::Series(series))
     }
 
     /// `op [ALL | DISTINCT]`, if the token is one of `ops`; ALL but of a UNION is refused.
@@ -195,10 +211,15 @@ impl<'a> Parser<'a> {
             false => Vec::new(),
         };
         distinct &= keys.is_empty();
-        let select = self.parse_select_list()?;
-        let (source, alias) = match self.eat(TokKind::KwFrom)? {
+        let mut select = self.parse_select_list()?;
+        let at = self.cur.start;
+        let reads = self.eat(TokKind::KwFrom)?;
+        let (source, alias) = match reads {
             true => self.parse_from()?,
-            false => (Source::OneRow, None),
+            false => match Series::take(&mut select) {
+                Some(series) => (self.made(MadeRows::Series(series))?, None),
+                None => (Source::OneRow, None),
+            },
         };
         let where_ = if self.cur.kind == TokKind::KwWhere {
             self.bump()?;
@@ -231,6 +252,14 @@ impl<'a> Parser<'a> {
         };
         // As in DuckDB, an ORDER BY does not have them.
         self.windows.clear();
+        let clauses = [&where_, &having, &qualify].iter().any(|one| one.is_some())
+            || !group_by.is_empty()
+            || grouped_all.is_some();
+        if !reads && source != Source::OneRow && clauses {
+            // DuckDB runs them before it unnests, over one row.
+            let why = "UNNEST in a SELECT without FROM with WHERE, GROUP BY, HAVING or QUALIFY";
+            return Err(ParseError::unsupported(why, at));
+        }
         if let Some(at) = grouped_all {
             let all = by_all::keys(&select).map_err(|msg| ParseError::unsupported(msg, at))?;
             // Groups are distinct rows already, and so is an aggregate's one.
@@ -495,15 +524,21 @@ impl<'a> Parser<'a> {
             while self.eat(TokKind::Dot)? {
                 within.push(std::mem::replace(&mut table, self.parse_part()?));
             }
-            Source::Named(self.table_in(&within, table))
+            match within.is_empty() && self.cur.kind == TokKind::LParen {
+                true => self.parse_table_call(table.1, table.0)?,
+                false => Source::Named(self.table_in(&within, table)),
+            }
         };
         let alias = match self.eat(TokKind::KwAs)? || self.alias_follows() {
             true => Some(self.parse_ident()?),
             false => None,
         };
-        if let Source::Nested { columns, .. } = &mut source {
+        if let Source::Nested { columns, query, .. } = &mut source {
             if alias.is_some() && self.cur.kind == TokKind::LParen {
                 *columns = self.parse_names()?;
+            } else if let Source::Made(MadeRows::Series(_)) = query.from.source {
+                // Alone, it names the one column too.
+                columns.extend(alias);
             }
         }
         Ok((source, alias))

@@ -11,7 +11,9 @@ use super::inline::grouped;
 use super::lower::same_name;
 use super::nest_join::{reads_only, tables, tables_of};
 use super::walk::{children, exprs_mut, ons_mut, visit_mut};
-use super::{Expr, Ident, Join, JoinKind, Joined, SetOpKind, Source, TableShape, Written};
+use super::{
+    Expr, Ident, Join, JoinKind, Joined, MadeRows, SetOpKind, Source, TableShape, Written,
+};
 use wcol_predicate::CmpOp;
 
 /// The part of a table's rows an equality with a constant is taken to keep, and any other
@@ -195,7 +197,9 @@ fn leaves(source: &Source<'_>) -> usize {
 fn rows_of<'a: 's, 's>(source: &mut Source<'a>, known: &[Known<'s>]) -> f64 {
     match source {
         Source::OneRow => 1.0,
-        Source::Values(rows) => rows.len() as f64,
+        Source::Made(MadeRows::Values(rows)) => rows.len() as f64,
+        // Of a few years' days: its values are not counted yet.
+        Source::Made(MadeRows::Series(_)) => 1000.0,
         Source::Named(name) => find(*name, known).map_or(1.0, |table| table.rows),
         Source::Nested { query, .. } => order(query, known),
         Source::Join(join) => {

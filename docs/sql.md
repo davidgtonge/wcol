@@ -12,6 +12,7 @@ Runs:
 
 - The table, a `WITH` query, or a query in brackets, `(SELECT …) AS t (a, b)`.
 - `(VALUES (1, 'a'), (2, 'b')) AS t (id, name)`, and `VALUES` wherever else a query may stand: rows written in the query, of numbers, texts, `TRUE`, `FALSE`, dates, times and `NULL`. Without names its columns are `col0`, `col1` and so on. A column of integers and decimals is a `DECIMAL`, and one of any numbers and a `DOUBLE` is a `DOUBLE`.
+- `generate_series(1, 10)`, with its end, and `range(1, 10)`, without it: whole numbers, or dates and times by an `INTERVAL`, as `generate_series(DATE '2024-01-01', DATE '2024-12-31', INTERVAL 1 DAY) AS s (day)`. Both ends and the step are written in the query, and may go back. Days come as `TIMESTAMP`s, as in DuckDB: cast them to join them to a `DATE`. Each value is a step from the one before, so months from the 31st of January go on from the 29th of February. `UNNEST(range(3))` is the same in `FROM`, and in a `SELECT` without one: `SELECT UNNEST(range(3)) AS n`.
 - `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query. `ON` needs an equality of the two sides, of columns or of expressions such as `CAST(a.made_at AS DATE) = b.day`, and may add conditions with `AND`. With `OR`, each branch needs the equality: `(a.k = b.k AND …) OR (a.k = b.k AND …)`.
 - `USING (k)` in place of `ON a.k = b.k`, of one column or several. The query may then name `k` alone.
 - Tables separated by commas, `FROM a, b WHERE a.k = b.k`. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
@@ -31,8 +32,9 @@ Refused:
 - After a `FULL JOIN … USING (k)`, `k` alone and `SELECT *`. Write `COALESCE(a.k, b.k)`.
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
 - `t.*` under a name, as `t.* AS x`, in an expression or in an aggregate.
-- In `VALUES`, anything computed or read from a table, a column of any other two types, and more than 1,000,000 rows or 4 MiB of them.
-- `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table named with its schema, as `sales.orders`, but [in front of Athena](athena.md#what-happens-to-a-query).
+- In `VALUES`, anything computed or read from a table, a column of any other two types, and more than 1,000,000 rows or 4 MiB of them, of `VALUES` or of a series.
+- `UNNEST` of anything but a series, and one beside an aggregate, a window, `WHERE` or `GROUP BY` in a `SELECT` without `FROM`.
+- `PIVOT`, `USING SAMPLE`, table functions, and a table named with its schema, as `sales.orders`, but [in front of Athena](athena.md#what-happens-to-a-query).
 - A name in quotes such as `"#1"` or `"#k0"`, a `#` with a number or one of a few short words, for a column or anything else: WCOL names its own columns so. Any other name with a `#`, such as `"# of rows"`, is yours to use.
 
 ## Set operations, `WITH` and nested queries
@@ -48,7 +50,7 @@ Refused:
 - `INTERSECT ALL`, `EXCEPT ALL` and `BY NAME`.
 - `SELECT *` of the table, but in `UNION ALL`.
 - `WITH RECURSIVE` and `AS MATERIALIZED`.
-- A `SELECT` without `FROM`, unless each item is a subquery's value.
+- A `SELECT` without `FROM`, unless each item is a subquery's value, or one is an `UNNEST` of a series.
 
 ## Subqueries
 

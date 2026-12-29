@@ -21,7 +21,7 @@ use crate::plan::column_types::typed_step;
 use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::job_plan::{table_format, take_footers};
 use crate::plan::join_plan::plan_join;
-use crate::plan::made_rows::plan_values;
+use crate::plan::made_rows::plan_made_rows;
 use crate::plan::physical_plan::{
     GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, Sink, ESTIMATED_GROUP_BYTES,
 };
@@ -502,8 +502,8 @@ fn plan_nested(
         }
     }
     let (exec, plan, columns) = match query.from {
-        Reads::Values(rows) => {
-            let (exec, columns) = plan_values(&rows, &written, &config)?;
+        Reads::Made(rows) => {
+            let (exec, columns) = plan_made_rows(&rows, &written, &config)?;
             return Ok((exec, GroupBytes::NONE, columns));
         }
         Reads::Join(_) => plan_join(query, &written, sources)?.place(batch_rows, &config)?,

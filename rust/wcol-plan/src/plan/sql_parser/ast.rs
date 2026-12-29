@@ -3,6 +3,7 @@
 use super::lexer::number;
 use super::Function;
 use super::NumberKind;
+use super::Series;
 use std::borrow::Cow;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::KeyOrder;
@@ -31,12 +32,21 @@ pub struct Query<'a, From = Reads<'a>> {
 }
 
 /// What a query the planner plans reads: a table, the two a JOIN reads ([`JoinReads`]), or the rows
-/// a VALUES writes, which its own step alone reads.
+/// it makes itself, which its own step alone reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reads<'a> {
     Table(Ident<'a>),
     Join(Box<JoinReads<'a>>),
+    Made(MadeRows<'a>),
+}
+
+/// The rows a query makes without a table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MadeRows<'a> {
+    /// `VALUES (value, ...), ...`, each row of as many values.
     Values(Vec<Vec<Expr<'a>>>),
+    /// `generate_series(...)` or `range(...)`: one column.
+    Series(Series<'a>),
 }
 
 impl<'a> Reads<'a> {
@@ -44,7 +54,7 @@ impl<'a> Reads<'a> {
     pub fn table(&self) -> Option<Ident<'a>> {
         match self {
             Self::Table(table) => Some(*table),
-            Self::Join(_) | Self::Values(_) => None,
+            Self::Join(_) | Self::Made(_) => None,
         }
     }
 }
@@ -139,9 +149,8 @@ pub enum Source<'a> {
     /// `operand op operand ...`, read as `SELECT * FROM (operand op operand ...)`: its ORDER BY
     /// and LIMIT are its reader's.
     SetOp(SetOp<'a>),
-    /// `VALUES (value, ...), ...`: rows, each of as many values. Only `SELECT * FROM` it is
-    /// written, nested in its reader.
-    Values(Vec<Vec<Expr<'a>>>),
+    /// Rows of no table. Only `SELECT * FROM` them is written, nested in its reader.
+    Made(MadeRows<'a>),
     /// No FROM: one row, of its SELECT list's values.
     OneRow,
 }

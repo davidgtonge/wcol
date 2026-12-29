@@ -568,7 +568,7 @@ fn one_table<'a>(query: &Query<'a>) -> WcolResult<&'a str> {
     match query.from {
         Reads::Table(table) => Ok(table.0),
         Reads::Join(_) => Err(refused("a model of a JOIN")),
-        Reads::Values(_) => Err("a VALUES read by no query".into()),
+        Reads::Made(_) => Err("rows of no table read by no query".into()),
     }
 }
 

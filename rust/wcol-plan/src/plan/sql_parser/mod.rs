@@ -14,6 +14,7 @@ pub use plan::{
 mod ast;
 mod beside;
 mod calls;
+mod clock;
 mod constants;
 mod cut;
 mod exists;
@@ -52,6 +53,8 @@ use std::borrow::Cow;
 
 pub use ast::*;
 pub use beside::{excluded, set_joined};
+pub use clock::JobTime;
+pub(crate) use clock::{reads_clock, set_clock};
 pub use functions::Function;
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
@@ -76,17 +79,22 @@ pub enum Dialect {
     Trino,
 }
 
-/// A query's text.
+/// A query's text, and what says what it means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sql<'a> {
     pub text: &'a str,
     pub dialect: Dialect,
+    /// What it reads the clock as: none where it may not.
+    pub now: Option<JobTime>,
 }
 
 impl<'a> From<&'a str> for Sql<'a> {
     fn from(text: &'a str) -> Self {
-        let dialect = Dialect::default();
-        Self { text, dialect }
+        Self {
+            text,
+            dialect: Dialect::default(),
+            now: None,
+        }
     }
 }
 

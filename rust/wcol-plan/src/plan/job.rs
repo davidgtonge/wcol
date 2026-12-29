@@ -12,9 +12,11 @@ use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 
 use crate::plan::output_plan::{TARGET_FILE_BYTES, TARGET_ROW_GROUP_ROWS};
-use crate::plan::sql_parser::{inline, parse_statement, unnest, KMeansOptions, Names, Statement};
+use crate::plan::sql_parser::{
+    inline, parse_query, parse_statement, reads_clock, unnest, KMeansOptions, Names, Statement,
+};
 
-pub use crate::plan::sql_parser::{Dialect, Sql};
+pub use crate::plan::sql_parser::{Dialect, JobTime, Sql};
 
 /// One object. A prefix, a glob, and a list are not a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +115,9 @@ pub struct Job {
     pub request: JobRequest,
     /// Its SQL's.
     pub dialect: Dialect,
+    /// When it was accepted, which is what its SQL reads the clock as in every graph of every
+    /// attempt. A query that does is refused without it.
+    pub now: Option<JobTime>,
     pub hints: PlannerHints,
 }
 
@@ -153,8 +158,19 @@ impl PlannerHints {
 impl Job {
     /// `text`, SQL of its request.
     pub fn written<'a>(&self, text: &'a str) -> Sql<'a> {
-        let dialect = self.dialect;
-        Sql { text, dialect }
+        Sql {
+            text,
+            dialect: self.dialect,
+            now: self.now,
+        }
+    }
+
+    /// Whether its SQL reads the clock, or may: a column too can have such a name.
+    pub fn reads_clock(&self) -> WcolResult<bool> {
+        Ok(match self.request.sql() {
+            Some(sql) => reads_clock(&mut parse_query(sql)?),
+            None => false,
+        })
     }
 }
 
@@ -198,7 +214,19 @@ pub fn parse_job(body: &str) -> WcolResult<Job> {
     Ok(Job {
         request: parse_request(&value)?,
         dialect: Dialect::default(),
+        now: parse_now(value.get("now"))?,
         hints: parse_hints(&value)?,
+    })
+}
+
+/// The instant in a job body's `"now"`.
+fn parse_now(now: Option<&Value>) -> WcolResult<Option<JobTime>> {
+    let now = match now {
+        None | Some(Value::Null) => return Ok(None),
+        Some(now) => now.as_i64().and_then(JobTime::of_micros),
+    };
+    now.map(Some).ok_or_else(|| {
+        bad_input("now must be whole microseconds from 1970-01-01 in UTC, of the years 1 to 9999")
     })
 }
 

@@ -392,6 +392,9 @@ impl<'c, 'a> Names<'c, 'a> {
             _ => false,
         };
         match op {
+            BinOp::Add | BinOp::Sub if self.is_date(left) || self.is_date(right) => {
+                Err("arithmetic of a DATE")
+            }
             BinOp::Add | BinOp::Sub | BinOp::Neg | BinOp::Mul | BinOp::Concat => Ok(()),
             // There of integers it is an integer, and by 0 an error or an infinity.
             BinOp::Div if by_a_number && (self.is_double(left) || self.is_double(right)) => Ok(()),
@@ -599,6 +602,9 @@ fn read_cast(expr: &mut Expr<'_>, to: &str) -> Check {
         ("date" | "boolean", _) => Ok(()),
         ("timestamp", Expr::Str(text)) if fraction_digits(text) <= 3 => Ok(()),
         ("timestamp", _) => Err("a cast to TIMESTAMP, there of milliseconds"),
+        ("timestamp with time zone", _) => {
+            Err("a TIMESTAMP with a time zone, there of milliseconds")
+        }
         _ => Err("a cast but to INTEGER, BIGINT, DOUBLE, BOOLEAN, VARCHAR, DATE or TIMESTAMP"),
     }
 }

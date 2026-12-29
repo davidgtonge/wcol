@@ -117,6 +117,16 @@ export function parseJobRequest(body: string, limits: JobLimits): ParsedJobReque
   };
 }
 
+/**
+ * The request as accepted at `nowMs`, which its SQL reads as `CURRENT_TIMESTAMP` in every graph of
+ * every attempt: a request that says when is of its own time. The planner checks that one.
+ */
+export function acceptedAt(request: JobRequest, nowMs: number): JobRequest {
+  if (request.fields.now != null) return request;
+  const fields = { ...request.fields, now: nowMs * 1000 };
+  return { ...request, fields, body: JSON.stringify(fields) };
+}
+
 /** The request as the planner sees it for container reducers on `instance`. */
 export function withContainerReducers(request: JobRequest, instance: ContainerInstance): JobRequest {
   const knobs = containerPlanKnobs(request, instance);

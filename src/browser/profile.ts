@@ -101,9 +101,10 @@ export type TableLocation = { kind: "file"; name: string } | { kind: "url"; url:
 
 /**
  * The planner request for `sql` over `table`: a scan node and a hash reducer for each thread. On
- * one, that is the gather plan, its scan beside its root on the coordinator's slot.
+ * one, that is the gather plan, its scan beside its root on the coordinator's slot. Its SQL reads
+ * the clock as `nowMs`.
  */
-export function planRequestFor(profile: BrowserProfile, sql: string, table: string, location: TableLocation): Omit<JobPlanRequest, "footers"> {
+export function planRequestFor(profile: BrowserProfile, sql: string, table: string, location: TableLocation, nowMs: number): Omit<JobPlanRequest, "footers"> {
   // The planner reads only the footer handed to it; a file's "bucket" names nothing it opens.
   const source = location.kind === "url" ? { key: location.url } : { bucket: "browser", key: location.name };
   return {
@@ -112,6 +113,7 @@ export function planRequestFor(profile: BrowserProfile, sql: string, table: stri
       sql,
       output: { format: "json", rowCap: profile.rowCap },
       targetGroupBytes: groupBytesFor(profile),
+      now: nowMs * 1000,
     }),
     maxNodes: profile.threads,
     hashReducers: reducersFor(profile),

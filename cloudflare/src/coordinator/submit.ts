@@ -13,7 +13,7 @@ import { classOf, messageOf, WcolError } from "../../../src/runtime/error-class.
 import { sha256Hex } from "../digest.ts";
 import { badRequest, errorJson, failureOf, json } from "../http.ts";
 import type { R2OutputBucket } from "../r2.ts";
-import { jobLimits, refuseUrlSources, withContainerReducers, type JobRequest } from "./job-request.ts";
+import { acceptedAt, jobLimits, refuseUrlSources, withContainerReducers, type JobRequest } from "./job-request.ts";
 import {
   allowUnpinned,
   graphOf,
@@ -395,7 +395,8 @@ async function admitJob(ctx: GraphJobContext, request: JobRequest): Promise<Admi
     // Before planning: a request sent again is answered without reading its sources.
     const keyed = key ? readIdempotencyRow(await ctx.store.get(idempotencyKey(key))) : undefined;
     if (keyed) return repeatOf({ by: "idempotency key", ...keyed }, fingerprint);
-    const { prepared, reducers, planSpan } = await planSubmission(ctx, request, sources);
+    // After its fingerprint, which a request sent again must have too.
+    const { prepared, reducers, planSpan } = await planSubmission(ctx, acceptedAt(request, Date.now()), sources);
     if (prepared.plan.kind === "model" && (await ctx.env.OUTPUT.get(modelKey(prepared.plan.name)))) {
       return { kind: "conflict", error: `model ${prepared.plan.name} already exists` };
     }

@@ -363,7 +363,7 @@ test("a thread that does not start fails the query", async () => {
 
 test("the browser refuses Parquet output before it runs", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
-  const request = planRequestFor(browserProfile(), "SELECT RegionID FROM hits", "hits", { kind: "file", name: "hits.parquet" });
+  const request = planRequestFor(browserProfile(), "SELECT RegionID FROM hits", "hits", { kind: "file", name: "hits.parquet" }, 0);
   const body = { ...JSON.parse(request.body), output: { format: "parquet", bucket: "out", prefix: "x/" } };
   const footer = await readParquetFooter(source.read, source.size);
   const plan = planJob(await instantiateCoordinatorWasm(), { ...request, body: JSON.stringify(body), footers: [{ fileSize: source.size, footer }] });

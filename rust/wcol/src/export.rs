@@ -114,6 +114,7 @@ pub fn parquet_job(
             target_row_group_rows: row_group_rows.map_or(ROW_GROUP_ROWS, NonZeroU32::get),
         },
         dialect: Dialect::default(),
+        now: None,
         hints,
     }
 }

@@ -32,8 +32,8 @@ pub(in crate::plan::sql_parser) fn field(name: &str) -> Option<DateField> {
 }
 
 impl Columns<'_, '_> {
-    /// `cast`, `CAST(time AS DATE)`: of a text the query writes, the day it is; of a DATE,
-    /// itself; or of a local TIMESTAMP. An instant's day is a time zone's.
+    /// `cast`, `CAST(time AS DATE)`: of what the query writes, the day it is ([`fold::date`]); of
+    /// a DATE, itself; or of a local TIMESTAMP. An instant's day is a time zone's.
     pub(super) fn day(&mut self, cast: &Expr<'_>, time: &Expr<'_>) -> Result<u32, PlanError> {
         if let Some(days) = fold::date(cast) {
             return self.add_printed(ColumnExpr::Constant(Value::Int(days)), Some(Print::Date));
@@ -90,15 +90,21 @@ impl Columns<'_, '_> {
     }
 
     /// Make `ids` TIMESTAMPs of one unit, the finest of theirs, where they are of several, or
-    /// DATEs among them, as DuckDB casts them: a DATE is a whole number of any. A DATE beside an
-    /// instant is left: its midnight is a time zone's.
+    /// DATEs among them, as DuckDB casts them: a DATE is a whole number of any. A DATE or a local
+    /// TIMESTAMP beside an instant is one of UTC where the query writes that instant; beside a
+    /// column's it is left, as it is one of a time zone.
     pub(super) fn in_one_unit(&mut self, ids: &mut [u32]) -> Result<(), PlanError> {
         let prints: Vec<_> = ids.iter().map(|&id| self.print(id)).collect();
         let local =
             |print: &Print| matches!(print, Print::Date | Print::Timestamp { utc: false, .. });
         let instant = |print: &Print| matches!(print, Print::Timestamp { utc: true, .. });
         let same = prints.iter().all(|print| *print == prints[0]);
-        if same || !(prints.iter().all(local) || prints.iter().all(instant)) {
+        let written = |(id, print): (&u32, &Print)| match self.expr(*id) {
+            Some(ColumnExpr::Constant(_)) => instant(print),
+            _ => local(print),
+        };
+        let in_utc = prints.iter().any(instant) && ids.iter().zip(&prints).all(written);
+        if same || !(in_utc || prints.iter().all(local) || prints.iter().all(instant)) {
             return Ok(());
         }
         let units = prints.iter().filter_map(|print| match print {
@@ -108,9 +114,28 @@ impl Columns<'_, '_> {
         if let Some(unit) = units.max_by_key(|unit| unit.digits()) {
             for id in ids {
                 *id = self.in_unit(*id, unit)?;
+                if in_utc {
+                    *id = self.at_utc(*id, unit)?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// TIMESTAMP column `id`, which counts `unit`, as the instant it is in UTC.
+    fn at_utc(&mut self, id: u32, unit: TimeUnit) -> Result<u32, PlanError> {
+        let print = Print::Timestamp { unit, utc: true };
+        if self.print(id) == print {
+            return Ok(id);
+        }
+        let same = ColumnExpr::AddInterval {
+            column: id,
+            ticks: Ticks::Of(unit),
+            unit,
+            months: 0,
+            add: 0,
+        };
+        self.add_printed(same, Some(print))
     }
 
     /// DATE or TIMESTAMP column `id` as a TIMESTAMP that counts `unit`, no coarser than its own.

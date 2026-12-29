@@ -239,6 +239,7 @@ impl Engine {
                     row_cap: limits.row_cap,
                 },
                 dialect: sql.dialect,
+                now: sql.now,
                 hints: PlannerHints::native(Some(limits.memory)),
             },
             files: files.collect(),

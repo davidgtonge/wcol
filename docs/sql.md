@@ -103,7 +103,8 @@ Runs:
 - `GROUP BY ALL`: the keys are the `SELECT` items that hold no aggregate and read a column, as DuckDB takes them. A constant is no key, so `SELECT 'k' FROM t GROUP BY ALL` keeps every row. A column that `HAVING` or `ORDER BY` reads outside an aggregate must be one of the items; DuckDB groups by one `HAVING` reads too.
 - `ORDER BY ALL`: every `SELECT` item in turn, all in the one direction written after it, as `ORDER BY ALL DESC NULLS FIRST`. A column named `all` is written `"all"`, here and everywhere else.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
-- `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
+- `HAVING`, with or without `GROUP BY`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
+- `SELECT DISTINCT`, of windows and of groups' windows too. Its `ORDER BY` reads only what it selects.
 - `SELECT DISTINCT ON (g) …`: of the rows alike in `g`, the first in the query's `ORDER BY`. Without one, it is any of them. In a `UNION` it goes in brackets.
 
 NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
@@ -175,6 +176,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - For a `TIMESTAMP` in UTC, the text may end in an offset (`Z`, `+01` or `-05:30`). Without one, it means UTC.
 - `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a `DATE`. A time in the text is left out.
 - `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a `DATE`, or with a `TIMESTAMP` that is not in UTC. `TIMESTAMPTZ '…'`, or `TIMESTAMP WITH TIME ZONE '…'`, compares with one in UTC. Each can be a column of the answer too, and a value of `CASE`, `COALESCE`, `GREATEST` or `LAG`: `COALESCE(MAX(ts), TIMESTAMP '1900-01-01')`. There, as in a comparison, a text beside a `DATE` or `TIMESTAMP` is read as one: `COALESCE(ts, '1900-01-01')`.
+- Two `TIMESTAMP`s of two units are compared in the finer one, so the query fails for a time past its range: in microseconds, after the year 294247. DuckDB cannot read such a time from a file.
 - A `DATE` beside a `TIMESTAMP` in a `CASE` or `COALESCE`, or cast to one, is its midnight. One in UTC goes with neither, as in DuckDB that depends on the session's time zone.
 - A `DATE` or `TIMESTAMP` moved by an [`INTERVAL`](#computing) compares as the `TIMESTAMP` it is: `d < DATE '2013-07-20' + INTERVAL 1 MONTH`.
 - A `TIMESTAMPTZ '…'` that the query writes is taken in UTC where its time zone matters: beside a `DATE` or a `TIMESTAMP` that is not in UTC, cast to one, or moved by days or months. That is DuckDB's answer with its `TimeZone` set to `UTC`. A column in UTC is refused there.

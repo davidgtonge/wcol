@@ -550,6 +550,25 @@ fn an_interval_moves_a_date_or_a_time() {
     assert_eq!(moved(1, hour), ints(expected));
     let past = moved(0, i64::MAX).unwrap_err();
     assert!(past.contains("past the range of a TIMESTAMP"), "{past}");
+    // Milliseconds of the year 294248, and of an infinite time, as microseconds.
+    let micros = |millis: i64| {
+        let expr = ColumnExpr::AddInterval {
+            column: 0,
+            ticks: Ticks::Of(TimeUnit::Millis),
+            unit: TimeUnit::Micros,
+            months: 0,
+            add: 0,
+        };
+        let column = WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I64(&[millis]),
+            present: &[1],
+        };
+        computed(expr, (1, &[column]), &[Int64], &[], None)
+    };
+    let past = micros(9_223_372_800_000_000).unwrap_err();
+    assert!(past.contains("past the range of a TIMESTAMP"), "{past}");
+    assert_eq!(micros(i64::MAX), Ok(vec![Some(Num::Int(i64::MAX))]));
 }
 
 /// DuckDB's `infinity` and `-infinity`, of a DATE and of a TIMESTAMP, stay so cut to a field or

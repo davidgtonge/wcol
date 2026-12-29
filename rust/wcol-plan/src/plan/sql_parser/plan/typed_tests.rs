@@ -404,6 +404,67 @@ fn two_columns_compare_as_one_type() {
     }
 }
 
+/// TIMESTAMPs of two units compare in the finer, and a DATE in the TIMESTAMP's own, which leaves
+/// that column as it is stored. So does a constant, which the statistics of a file then answer.
+#[test]
+fn a_timestamp_in_milliseconds_compares_as_it_is_stored_where_it_can() {
+    let millis = Print::Timestamp {
+        unit: TimeUnit::Millis,
+        utc: false,
+    };
+    let columns = [("ms", millis), ("ts", TIMESTAMP), ("d", Print::Date)].map(|(name, print)| {
+        let one = columns().swap_remove(TS as usize);
+        Column { name, print, ..one }
+    });
+    let planned = |filter: &str| {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {filter}");
+        plan_query(&parse_query(&sql).unwrap(), &columns).unwrap().0
+    };
+    let day = 86_400_000;
+    for (filter, op, value) in [
+        ("ms >= DATE '1970-01-02'", CmpOp::GtEq, day),
+        ("ms < TIMESTAMP '1970-01-02 00:00:00'", CmpOp::Lt, day),
+        (
+            "ms < TIMESTAMP '1970-01-02 00:00:00.0005'",
+            CmpOp::LtEq,
+            day,
+        ),
+        ("'1970-01-02' > ms", CmpOp::Lt, day),
+    ] {
+        let plan = planned(filter);
+        let value = Literal::Int(value);
+        let column = 0;
+        assert_eq!(plan.filter, [Predicate::Compare { column, op, value }]);
+        assert!(plan.computed.is_empty(), "{filter}");
+    }
+    let to = |column, ticks, unit| ColumnExpr::AddInterval {
+        column,
+        ticks,
+        unit,
+        months: 0,
+        add: 0,
+    };
+    let micros = to(0, Ticks::Of(TimeUnit::Millis), TimeUnit::Micros);
+    let midnight = to(2, Ticks::Days, TimeUnit::Millis);
+    for (filter, cast, left, right) in [
+        ("ms = ts", micros.clone(), 4, 1),
+        ("ts = ms", micros, 1, 4),
+        ("ms = d", midnight, 0, 4),
+    ] {
+        let exprs: Vec<_> = planned(filter)
+            .computed
+            .into_iter()
+            .map(|c| c.expr)
+            .collect();
+        let op = CmpOp::Eq;
+        assert_eq!(
+            exprs,
+            [cast, ColumnExpr::Compare { op, left, right }],
+            "{filter}"
+        );
+    }
+}
+
 /// A `CASE` prints as its values do. An integer beside a float is cast to DOUBLE, a constant
 /// where it is written; a NULL branch is a `CASE` of none, and `ELSE NULL` is no `ELSE`.
 #[test]

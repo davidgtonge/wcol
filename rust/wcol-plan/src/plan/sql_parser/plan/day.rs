@@ -89,9 +89,10 @@ impl Columns<'_, '_> {
         }
     }
 
-    /// Make `ids` TIMESTAMPs of one unit where they are of several, or DATEs among them, as
-    /// DuckDB casts them. A DATE or a local TIMESTAMP beside an instant is one of UTC where the
-    /// query writes that instant; beside a column's it is left, as it is one of a time zone.
+    /// Make `ids` TIMESTAMPs of one unit, the finest of theirs, where they are of several, or
+    /// DATEs among them, as DuckDB casts them: a DATE is a whole number of any. A DATE or a local
+    /// TIMESTAMP beside an instant is one of UTC where the query writes that instant; beside a
+    /// column's it is left, as it is one of a time zone.
     pub(super) fn in_one_unit(&mut self, ids: &mut [u32]) -> Result<(), PlanError> {
         let prints: Vec<_> = ids.iter().map(|&id| self.print(id)).collect();
         let local =
@@ -106,23 +107,16 @@ impl Columns<'_, '_> {
         if same || !(in_utc || prints.iter().all(local) || prints.iter().all(instant)) {
             return Ok(());
         }
-        let nanos = |print: &Print| {
-            matches!(
-                print,
-                Print::Timestamp {
-                    unit: TimeUnit::Nanos,
-                    ..
+        let units = prints.iter().filter_map(|print| match print {
+            Print::Timestamp { unit, .. } => Some(*unit),
+            _ => None,
+        });
+        if let Some(unit) = units.max_by_key(|unit| unit.digits()) {
+            for id in ids {
+                *id = self.in_unit(*id, unit)?;
+                if in_utc {
+                    *id = self.at_utc(*id, unit)?;
                 }
-            )
-        };
-        let unit = match prints.iter().any(nanos) {
-            true => TimeUnit::Nanos,
-            false => TimeUnit::Micros,
-        };
-        for id in ids {
-            *id = self.in_unit(*id, unit)?;
-            if in_utc {
-                *id = self.at_utc(*id, unit)?;
             }
         }
         Ok(())

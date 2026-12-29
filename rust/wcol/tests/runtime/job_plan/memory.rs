@@ -512,9 +512,9 @@ fn run_native_grows_each_table_to_its_share_and_spills_past_it() {
     }
 }
 
-/// A sort under a cap on its rows that few groups reach runs where the budget has no room for all the
-/// groups the cap would keep: its floor then holds what there is, and the rest comes by grants.
-/// Groups that need more than there is are refused it, and never pass the budget.
+/// A sort under a cap on its rows that few groups reach runs where the budget has no room for
+/// all the groups the cap would keep: its floor then holds what there is, and the rest comes by
+/// grants. Groups that need more than there is are refused it, and never pass the budget.
 #[test]
 fn a_row_cap_few_groups_reach_needs_no_room_for_all_it_would_keep() {
     const CAP: usize = 1_000_000;

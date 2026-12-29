@@ -116,11 +116,12 @@ fn groups_schema(groups: &Groups) -> Result<Schema, FinaliseError> {
 /// ([`values::frame_bytes`]), all a merge with no sort holds of them, and its Parquet sink
 /// ([`merge_sink_bytes`]); a stream's the slots, as each frame is read where it lies in its
 /// slot; rows' the slots, the rows they decode ([`rows_held_bytes`]) and, where those may spill,
-/// what that takes ([`spill_floor`]); and a stream's or rows' sink ([`sink_held_bytes`]). A host whose slots cut frames adds up to a frame a port:
-/// the carry allocated the first time a slot's end cuts one. Native slots hold whole frames.
-/// A merge's client JSON text allocates on top of this. The final values of a merge that sorts
-/// hold groups past a frame: under a limit, room for them but for their text is in the floor
-/// ([`values::sort_room`]), as much of it as the program says ([`SortRoom`]); their text, and every group a sort without a limit holds, grow
+/// what that takes ([`spill_floor`]); and a stream's or rows' sink ([`sink_held_bytes`]). A host
+/// whose slots cut frames adds up to a frame a port: the carry allocated the first time a slot's
+/// end cuts one. Native slots hold whole frames. A merge's client JSON text allocates on top of
+/// this. The final values of a merge that sorts hold groups past a frame: under a limit, room
+/// for them but for their text is in the floor ([`values::sort_room`]), as much of it as the
+/// program says ([`SortRoom`]); their text, and every group a sort without a limit holds, grow
 /// that room by grants ([`Merge::offer`]). A stream's final values are bounded by a frame.
 pub fn task_bytes(
     program: &FinaliseProgram,

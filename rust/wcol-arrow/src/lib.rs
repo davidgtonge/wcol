@@ -49,7 +49,7 @@ fn of_answer(answer: Answer<ArrowArray>) -> WcolResult<RecordBatches> {
 /// The schema of `query`'s answer. It runs none of the query, but for a subquery that has to run
 /// before the rest is planned: that on `threads`.
 pub fn answer_schema(query: Query, threads: Threads) -> WcolResult<SchemaRef> {
-    let planned = query.planned()?;
+    let planned = query.planned(threads)?;
     match planned.columns() {
         Some(columns) => Ok(Arc::new(schema(columns)?)),
         // Its columns are known before its rows are made, and dropped it makes no more.

@@ -561,7 +561,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use wcol_host::run_native::Order;
+    use wcol_host::run_native::{Order, Threads};
     use wcol_plan::plan::TableFile;
 
     use super::*;
@@ -626,7 +626,7 @@ mod tests {
         let tables = Arc::new(Tables::open(vec![Table::new("hits", vec![hits])]).unwrap());
         let checks = |sql: &str| {
             let query = Query::new(Arc::clone(&tables), sql, Limits::new(4, 1 << 30));
-            let first = query.planned().unwrap().first.unwrap();
+            let first = query.planned(Threads::new(4)).unwrap().first.unwrap();
             let checks = Cell::new(0);
             let check = |_: &JobPlan| {
                 checks.set(checks.get() + 1);

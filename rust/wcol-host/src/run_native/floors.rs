@@ -40,10 +40,7 @@ fn io_places(executor: Executor) -> usize {
 /// The growths an executor's tasks may move at once: one a worker, as a growth's old buffer is
 /// held only within the step that grows, on the worker that runs it.
 fn movers(executor: Executor) -> u64 {
-    match executor {
-        Executor::Single(_) => 1,
-        Executor::Threads(threads) => threads.workers.max(1) as u64,
-    }
+    executor.workers() as u64
 }
 
 /// Each task's encoded program, its table sized to its share of `budget`

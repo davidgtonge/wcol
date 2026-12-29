@@ -689,6 +689,8 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
     if let Some(most) = hints.host_reducers {
         config.hash_aggregate.host_reducers = most;
     }
+    // Past the threads, a join's tasks only take turns.
+    config.hash_aggregate.join_tasks_for_speed = hints.threads;
     if let Some(memory) = hints.memory_bytes {
         config.within(memory);
     }

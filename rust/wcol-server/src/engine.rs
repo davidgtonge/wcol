@@ -243,6 +243,7 @@ impl Engine {
                 now: sql.now,
                 hints: PlannerHints {
                     graph_rows,
+                    threads: u32::try_from(limits.workers).ok(),
                     ..PlannerHints::native(Some(limits.memory))
                 },
             },

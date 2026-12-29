@@ -713,6 +713,12 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     still be refused, by a budget larger than one that answered: a page larger than the eighth,
     the copy of a batch's texts an export makes (`RowOutput::offer_from`), or a sorted export's
     rows.
+- **A join has tasks for the threads it runs on** (`join_task_count`). It needs one for each 8
+  million rows of its larger side, and gets one for each 512K, up to the threads: past them,
+  tasks only take turns. A budget that has no room for them takes fewer (above). **So a plan
+  depends on the threads too:** what the number of tasks may change (above) may differ between two
+  machines, or two `--threads`. The host says how many it has as it plans
+  (`PlannerHints::threads`), and Workers and the browser say nothing.
 - **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
   which `native_bench` and `wcol --memory` set; `PhysicalPlannerConfig::within`): no more
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as

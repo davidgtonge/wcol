@@ -224,7 +224,10 @@ impl Accelerator {
                 threads: tables.threads(workers),
                 tables,
             };
-            let planned = asked.query().planned().map_err(Left::Unplanned)?;
+            let planned = asked
+                .query()
+                .planned(asked.threads)
+                .map_err(Left::Unplanned)?;
             Ok((asked, Arc::new(planned), Arc::new(schema)))
         }))
     }

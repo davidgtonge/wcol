@@ -50,9 +50,8 @@ export function oracleFor(sql: string): Oracle {
   // ORDER BY ALL has every output column as its keys, so it needs no more of them.
   const byAll = order !== undefined && /^\s*all\b/i.test(order.keys[0]!);
   if (!byAll) oracle = withTieBreak(oracle);
-  // An order by estimates is not one DuckDB's exact counts must share, and rows tied on a
-  // key that is not an output column may come in any order, so neither is checked in place.
-  const checkOrder = order !== undefined && estimates.length === 0 && (byAll || orderKeysSelected(sql, order.keys));
+  // An order by estimates is not one DuckDB's exact counts must share, so it is not checked.
+  const checkOrder = order !== undefined && estimates.length === 0 && (byAll || ordersRows(sql, order.keys));
   return { kind: "answer", sql: oracle, ordered: checkOrder, estimates };
 }
 
@@ -125,18 +124,23 @@ function outerOrder(sql: string): { keys: string[]; end: number; cut: boolean } 
   return { keys: listed(sql, outer, end - order[1]!.length, end), end, cut: /limit|offset/i.test(order[2]!) };
 }
 
-/** Whether every key of the outer ORDER BY is an output column: an ordinal, alias or item, or any
- * column where a `*` is one. */
-function orderKeysSelected(sql: string, keys: readonly string[]): boolean {
+/** Whether the outer ORDER BY, of `keys`, leaves its rows one order. Rows tied on a key that is no
+ * output column may come in any, so each key is one: an ordinal, alias or item, or any column where
+ * a `*` is one. Or every output column is a key, so that rows still tied are alike. */
+function ordersRows(sql: string, keys: readonly string[]): boolean {
   const normal = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
-  const outputs = selectList(sql).flatMap((item) => {
+  const outputs = selectList(sql).map((item, index) => {
     const alias = /\s+as\s+(\w+)\s*$/i.exec(item);
-    return alias ? [normal(alias[1]!), normal(item.slice(0, alias.index))] : [normal(item)];
+    const named = alias ? [normal(alias[1]!), normal(item.slice(0, alias.index))] : [normal(item)];
+    return [String(index + 1), ...named];
   });
-  const all = outputs.some((output) => /^(\w+\.)?\*$/.test(output));
-  return keys
-    .map((key) => normal(key.replace(/(\s+(asc|desc))?(\s+nulls\s+(first|last))?\s*$/i, "")))
-    .every((key) => /^\d+$/.test(key) || outputs.includes(key) || (all && /^[\w.]+$/.test(key)));
+  const names = outputs.flat();
+  const all = names.some((name) => /^(\w+\.)?\*$/.test(name));
+  const by = keys.map((key) => normal(key.replace(/(\s+(asc|desc))?(\s+nulls\s+(first|last))?\s*$/i, "")));
+  return (
+    by.every((key) => /^\d+$/.test(key) || names.includes(key) || (all && /^[\w.]+$/.test(key))) ||
+    (outputs.length > 0 && outputs.every((output) => output.some((name) => by.includes(name))))
+  );
 }
 
 /** `sql`, its outer ORDER BY with every output column (`1, 2, …, n`) after its keys, where a LIMIT

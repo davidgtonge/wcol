@@ -75,12 +75,13 @@ pub fn set_clock<'a>(
     let mut given = Vec::new();
     visit_queries(query, &mut |query| names_given(query, &mut given));
     let columns = || tables.iter().flat_map(|table| &table.columns);
-    let reading = |expr: &Expr<'a>| {
-        let is_name = matches!(expr, Expr::Ident(word)
+    let is_name = |expr: &Expr<'a>| {
+        matches!(expr, Expr::Ident(word)
             if given.iter().any(|name| same_name(*name, *word))
-                || columns().any(|name| same_name(Ident(name), *word)));
-        Reading::of(expr).filter(|_| !is_name)
+                || columns().any(|name| same_name(Ident(name), *word)))
     };
+    // Few words are the clock's, and a table may have many columns to compare one with.
+    let reading = |expr: &Expr<'a>| Reading::of(expr).filter(|_| !is_name(expr));
     let mut without_clock = false;
     visit_queries(query, &mut |query| {
         for item in &mut query.select {

@@ -688,21 +688,29 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   the same checks, each at about the least budget that answers it, and to their answers with no
   budget: `cargo run --release -p wcol --example memory_fuzz --features
   native,alloc-track-native -- --seconds 60`, then `--seed N` to run a failure again.
-- **A graph whose floors do not fit is planned again with fewer tasks** (`fewer` in
+- **A graph whose floors leave too little room is planned again with fewer tasks** (`fewer` in
   `rust/wcol/src/native_job.rs`). Before each of a job's graphs runs within a budget, `check_budget`
   sums its floors, unless no stage but its scans has a second task: such a graph cannot shrink.
-  Refused, it is planned with at most half as many joins, reducers and finalisers a stage as its
-  widest had (`plan_next_within`), until one fits, one task is refused, or fewer made the sum no
-  lower. More rows then go to each task, which spills what it has no memory for; a sorted
-  export's range workers, or its root, spill nothing, and one of more rows than fit is refused
-  as it runs. A graph that fits is checked once and is the plan it always was. Where none fits,
-  the last is run: with less room for a sort under a limit if that is all it is over by (above),
-  and else refused with its own sum. A count the job fixes (`hashReducers`) stays, and so does
-  the count of scans.
+  With two tasks a stage or more, they must leave an eighth of the budget for tasks to grow in
+  (`room_to_grow`), the part scans take turns to leave. Without that rule, a join ran as one task
+  within 156 MiB and as two within 160, whose floors left 4 for a page of long texts that needed 7:
+  it was refused with more memory than answered it. Refused, a graph is planned with at most half
+  as many joins, reducers and finalisers a stage as its widest had (`plan_next_within`), until one
+  has room, one task is refused, or fewer made the sum no lower. More rows then go to each task,
+  which spills what it has no memory for; a sorted export's range workers, or its root, spill
+  nothing, and one of more rows than fit is refused as it runs. A graph with room is checked once
+  and is the plan it always was. One that fits without it still runs where fewer tasks would need
+  as much. Where none fits, the last is run: with less room for a sort under a limit if that is all
+  it is over by (above), and else refused with its own sum. A count the job fixes (`hashReducers`)
+  stays, and so does the count of scans.
   - **So a plan depends on the memory,** and with it what the number of tasks may change: which rows an
     unordered `LIMIT` keeps, the last digits of a sum of floats, and how many files an export to a
     folder has. `GraphRun::most_tasks` and the `wcol` command's last line say when it happened.
   - **Only this host does so.** Workers and the browser plan a graph once.
+  - **The eighth is no promise.** What cannot spill and needs more than is left when it asks can
+    still be refused, by a budget larger than one that answered: a page larger than the eighth,
+    the copy of a batch's texts an export makes (`RowOutput::offer_from`), or a sorted export's
+    rows.
 - **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
   which `native_bench` and `wcol --memory` set; `PhysicalPlannerConfig::within`): no more
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as

@@ -32,6 +32,11 @@ of the 32 MiB, so its reducers grow to their shares, spill and rebuild; A3's ske
 reducers' states as they grow. The gate counts their grants and refusals: no growth within a
 share may be refused.
 
+Three joins of the sample to itself run on that path too, with no hints and 40 MiB: `inner join`,
+`left join` and `semi join`. ClickBench has no join, so their SQL is in the script. The first
+pairs a few rows with all of the sample's, the second holds texts, and the third has a condition
+beside its key. The last two spill.
+
 It compares each query's values with `scripts/speed-gate-baseline.json`.
 
 ## What it compares
@@ -161,7 +166,7 @@ counts here are arm64's.
 - **Threading.** That includes contention, idle workers, scheduling and lock waits. The gate
   runs one thread.
 - **Scale.** Full hits holds 100M rows, with tables of millions of groups. Only the two shared
-  cases run within a budget, and one budget.
+  cases and the joins run within a budget, and one budget each.
 - **arm64.** Instructions are counted on x86-64. NEON paths are not counted.
 
 Wall-clock time stays a manual A/B on a quiet machine:

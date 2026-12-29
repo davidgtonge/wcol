@@ -23,6 +23,7 @@ mod functions;
 mod fuse;
 mod grouping_sets;
 mod implied;
+mod in_schema;
 mod inline;
 mod kept_rows;
 mod lexer;
@@ -57,10 +58,13 @@ use std::borrow::Cow;
 
 pub use ast::*;
 pub use beside::{excluded, set_joined};
+use clock::reads_clock;
+pub(crate) use clock::set_clock;
 pub use clock::JobTime;
-pub(crate) use clock::{reads_clock, set_clock};
 pub use functions::Function;
 pub use implied::{implied_most, left_out};
+pub use in_schema::with_schema;
+use in_schema::{is_with_schema, own_name};
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
@@ -155,12 +159,47 @@ pub fn parse_query(input: &str) -> PResult<Written<'_>> {
     Parser::new(input)?.parse_query()
 }
 
+/// `sql`, of `tables`, parsed: where any of them is named with its schema ([`with_schema`]), so may
+/// those it reads be. Such a name is kept in `names`.
+pub fn parse_of<'a>(
+    sql: &'a str,
+    tables: &[TableShape<'_>],
+    names: &'a Names,
+) -> PResult<Written<'a>> {
+    match tables.iter().any(|table| is_with_schema(table.name)) {
+        true => Parser::with_schemas(sql, names)?.parse_whole(),
+        false => parse_query(sql),
+    }
+}
+
+/// Whether `sql` reads the clock, or a column so named, whatever its tables are.
+pub fn sql_reads_clock(sql: &str) -> PResult<bool> {
+    Ok(reads_clock(&mut Parser::new(sql)?.parse_whole()?))
+}
+
 /// The names `sql` reads rows by: its tables', and those its WITH gives its own queries.
 #[cfg(feature = "iceberg")]
 pub fn names_read(sql: &str) -> PResult<Vec<Ident<'_>>> {
     let mut names = Vec::new();
     unnest::names_read(&mut parse_query(sql)?, &mut names);
     Ok(names)
+}
+
+/// The names `sql` reads rows by, as [`names_read`], each once: those of a table named with its
+/// schema as [`with_schema`] has them, by their parts.
+#[cfg(feature = "iceberg")]
+pub fn tables_read(sql: &str) -> PResult<Vec<Vec<String>>> {
+    let (kept, mut names) = (Names::default(), Vec::new());
+    let mut query = Parser::with_schemas(sql, &kept)?.parse_whole()?;
+    unnest::names_read(&mut query, &mut names);
+    let mut read: Vec<Ident<'_>> = Vec::new();
+    for name in names {
+        if !read.iter().any(|other| lower::same_name(*other, name)) {
+            read.push(name);
+        }
+    }
+    let parts = |name: Ident<'_>| in_schema::parts(name.0).map(String::from).collect();
+    Ok(read.into_iter().map(parts).collect())
 }
 
 /// `sql` with each table named alone that it names `within` a catalog and database, or the last of

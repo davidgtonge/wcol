@@ -26,7 +26,7 @@ use crate::plan::result::{
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
-    arrange, break_ties_at_limit, check_names, name_unnested, parse_query, plan_lowered, set_clock,
+    arrange, break_ties_at_limit, check_names, name_unnested, parse_of, plan_lowered, set_clock,
     unnest, Column, Dialect, Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem,
     Sql, TableShape, Written,
 };
@@ -294,7 +294,7 @@ pub(crate) fn parse_arranged<'s>(
     names: &'s Names,
     graph_rows: Option<u64>,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_query(sql.text)?;
+    let mut written = parse_of(sql.text, tables, names)?;
     check_names(sql.text)?;
     // Trino names a column without an alias by its place.
     let named = (sql.dialect == Dialect::DuckDb).then_some(names);

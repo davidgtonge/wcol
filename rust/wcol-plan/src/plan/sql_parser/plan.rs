@@ -6,7 +6,7 @@ use std::ops::Range;
 use super::fold;
 use super::inline::has_window;
 use super::walk::{visit_all, visit_mut};
-use super::{Expr, OrderItem, Query, Reads, SelectItem};
+use super::{is_with_schema, Expr, OrderItem, Query, Reads, SelectItem};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_data::catalog::{ColumnKind, PhysicalType, MAX_GROUP_KEYS};
 use wcol_exec::program::result_columns::Print;
@@ -186,6 +186,10 @@ impl fmt::Display for PlanError {
             Self::TextForNumber => f.write_str("a text literal is compared with a numeric column"),
             Self::NumberForText => f.write_str("a number literal is compared with a text column"),
             Self::LiteralType(what) => write!(f, "a literal is not of its column's type: {what}"),
+            // With its schema's, it has its quotes.
+            Self::UnknownTable(what) if is_with_schema(what) => {
+                write!(f, "the query reads no table named {what}")
+            }
             Self::UnknownTable(what) => write!(f, "the query reads no table named \"{what}\""),
             Self::AmbiguousColumn { name, could_be } => {
                 write!(f, "column \"{name}\" is ambiguous: it could be {could_be}")

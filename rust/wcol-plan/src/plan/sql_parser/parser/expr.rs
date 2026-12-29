@@ -177,6 +177,13 @@ impl<'a> Parser<'a> {
             let (mut within, mut table) = (Vec::new(), (start, id));
             let mut column = self.parse_part()?;
             while self.eat(TokKind::Dot)? {
+                if self.names.is_some() && self.eat(TokKind::Star)? {
+                    within.push(table);
+                    return Ok(Expr::StarOf {
+                        table: Some(self.table_in(&within, column)),
+                        exclude: Vec::new(),
+                    });
+                }
                 let next = self.parse_part()?;
                 within.push(std::mem::replace(
                     &mut table,

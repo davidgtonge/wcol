@@ -36,6 +36,8 @@ pub(super) struct Parser<'a> {
     set_operations: usize,
     /// The names of tables written with what they are in.
     pub(super) within: Vec<Within<'a>>,
+    /// Where the name of a table with its schema is kept: none where that is dropped.
+    names: Option<&'a Names>,
     /// The names of all WITH queries.
     pub(super) with: Vec<Ident<'a>>,
     /// The keys of a DISTINCT ON just read, whose query's ORDER BY says which rows are first.
@@ -84,9 +86,18 @@ impl<'a> Parser<'a> {
             subqueries: 0,
             set_operations: 0,
             within: Vec::new(),
+            names: None,
             with: Vec::new(),
             first_of: Vec::new(),
             windows: Vec::new(),
+        })
+    }
+
+    /// One for which a table named with its schema is called so ([`with_schema`]), in `names`.
+    pub(super) fn with_schemas(input: &'a str, names: &'a Names) -> PResult<Self> {
+        Ok(Self {
+            names: Some(names),
+            ..Self::new(input)?
         })
     }
 
@@ -176,20 +187,26 @@ impl<'a> Parser<'a> {
         Ok((self.cur.start, self.parse_ident()?))
     }
 
-    /// `table`, as `within` a database or that of a catalog, which is noted.
+    /// What the query calls `table`, `within` a database or that of a catalog, which is noted.
     fn table_in(
         &mut self,
         within: &[(usize, Ident<'a>)],
         (at, table): (usize, Ident<'a>),
     ) -> Ident<'a> {
-        if let Some((start, _)) = within.first() {
-            self.within.push(Within {
-                at: *start..at,
-                path: within.iter().map(|(_, name)| *name).collect(),
-                table,
-            });
-        }
-        table
+        let Some((start, _)) = within.first() else {
+            return table;
+        };
+        let path: Vec<_> = within.iter().map(|(_, name)| *name).collect();
+        let called = self.names.map_or(table, |names| {
+            let parts: Vec<_> = path.iter().chain([&table]).map(|name| name.0).collect();
+            names.add(with_schema(&parts))
+        });
+        self.within.push(Within {
+            at: *start..at,
+            path,
+            table,
+        });
+        called
     }
 
     /// Whether the token is a name that may alias what precedes it: not a word that goes on

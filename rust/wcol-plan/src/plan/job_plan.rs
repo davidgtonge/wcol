@@ -36,6 +36,7 @@ use crate::plan::job::{
 };
 use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
+use crate::plan::made_rows::one_row;
 use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{
     CrossSlot, FixedReducers, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig,
@@ -50,7 +51,7 @@ use crate::plan::result::check_exported;
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
 #[cfg(feature = "native")]
 use crate::plan::sql_parser::{result_types, ResultType};
-use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
+use crate::plan::subquery::{answer_subqueries, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
 use wcol_data::error::{WcolError, WcolResult};
@@ -539,6 +540,7 @@ fn one_table<'a>(query: &Query<'a>) -> WcolResult<&'a str> {
     match query.from {
         Reads::Table(table) => Ok(table.0),
         Reads::Join(_) => Err(refused("a model of a JOIN")),
+        Reads::Values(_) => Err("a VALUES read by no query".into()),
     }
 }
 

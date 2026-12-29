@@ -21,22 +21,21 @@ use crate::plan::column_types::typed_step;
 use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::job_plan::{table_format, take_footers};
 use crate::plan::join_plan::plan_join;
+use crate::plan::made_rows::plan_values;
 use crate::plan::physical_plan::{
-    GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
-    ESTIMATED_GROUP_BYTES,
+    GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, Sink, ESTIMATED_GROUP_BYTES,
 };
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error, Table};
-use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    excluded, listed, null_print, null_type, one_value, set_joined, subquery, Answer, CastKind,
-    Expr, Inlined, Nesting, NumberKind, OutputItem, Reads, Source, TableShape, Value, Written,
+    excluded, listed, null_type, set_joined, subquery, Answer, CastKind, Inlined, Nesting,
+    NumberKind, OutputItem, Reads, TableShape, Value, Written,
 };
 use crate::plan::table_files::{TableFile, TableFiles};
 use crate::plan::union_table::{cast_floats, type_nulls, union_columns, written_columns};
 use wcol_data::catalog::{CatalogColumn, TimeUnit};
-use wcol_data::date::{civil_from_days, days_from_text};
+use wcol_data::date::civil_from_days;
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_data::{Entry, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_data::{Entry, RowBatchWcsIngress};
 use wcol_exec::program::compute::{Ticks, Type};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::join::joins_on;
@@ -88,7 +87,7 @@ pub struct SourceTable {
 pub(crate) struct StepColumns {
     pub results: Vec<ResultColumn>,
     /// What DuckDB computes each as: `None` of a text.
-    numbers: Vec<Option<NumberKind>>,
+    pub numbers: Vec<Option<NumberKind>>,
 }
 
 impl StepColumns {
@@ -240,8 +239,8 @@ pub enum Answered<'s, 'a> {
     Next(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
 }
 
-/// A nested query's graph, its physical plan and the columns it gives.
-type Step = (ExecutionPlan, WcolPhysicalPlan, StepColumns);
+/// A nested query's graph, its estimated group-state bytes and the columns it gives.
+type Step = (ExecutionPlan, GroupBytes, StepColumns);
 
 /// Why no more nested queries are answered.
 enum Stop {
@@ -288,8 +287,7 @@ pub fn answer_subqueries<'s, 'a>(
     match answer_each(written, sources, &mut given, batch_rows, config) {
         Ok((written, answers)) => Ok(Answered::All(Box::new(written), answers, given.0)),
         Err(Stop::Run(step)) => {
-            let (exec, plan, columns) = *step;
-            let group_bytes = plan.estimated_group_bytes();
+            let (exec, group_bytes, columns) = *step;
             Ok(Answered::Next(exec, columns.results, group_bytes))
         }
         Err(Stop::Failed(error)) => Err(error),
@@ -329,7 +327,7 @@ fn answer_each<'a>(
             }
             _ => plan_nested(nested, sources, batch_rows, config)?,
         };
-        if nesting == Nesting::Listed && !cut && may_be_past_cap(&step.1) {
+        if nesting == Nesting::Listed && !cut && may_be_past_cap(step.1) {
             if let Some(joined) = set_joined(&written, id) {
                 let answer = answer_set(&joined, &answers, sources, given, batch_rows, config)?;
                 if matches!(answer, Answer::Table(_)) {
@@ -364,10 +362,9 @@ fn answer_each<'a>(
     }
 }
 
-/// Whether `plan`, a set's, may give more than [`MAX_VALUES`], for all the footers tell.
-fn may_be_past_cap(plan: &WcolPhysicalPlan) -> bool {
-    let (GroupBytes::Estimate(bytes) | GroupBytes::UpperBound(bytes)) =
-        plan.estimated_group_bytes();
+/// Whether a set of `group_bytes` may give more than [`MAX_VALUES`], for all the footers tell.
+fn may_be_past_cap(group_bytes: GroupBytes) -> bool {
+    let (GroupBytes::Estimate(bytes) | GroupBytes::UpperBound(bytes)) = group_bytes;
     bytes > MAX_VALUES * ESTIMATED_GROUP_BYTES
 }
 
@@ -451,7 +448,7 @@ fn plan_operand(
     let table = union_columns(&files)?;
     let operand = &mut operands[at];
     cast_floats(&mut operand.query, &files[at], &table)?;
-    let (mut exec, physical, mut columns) = plan(operand)?;
+    let (mut exec, group_bytes, mut columns) = plan(operand)?;
     for (at, number) in columns.numbers.iter_mut().enumerate() {
         let of_each = numbers
             .iter()
@@ -462,10 +459,10 @@ fn plan_operand(
     for columns in written_columns(&mut exec) {
         columns.clone_from(&table);
     }
-    Ok((exec, physical, columns))
+    Ok((exec, group_bytes, columns))
 }
 
-/// The graph of `nested`, a query of one table among `sources`, or a JOIN of two. A subquery's
+/// The graph of `nested`, a query of one table among `sources`, a JOIN of two or a VALUES. A subquery's
 /// root prints its one column, at most one row past what is taken: past [`MAX_VALUES`] for IN,
 /// past one for a value, so that more are refused. A table step's tasks write its rows as
 /// Parquet.
@@ -501,6 +498,10 @@ fn plan_nested(
         }
     }
     let (exec, plan, columns) = match query.from {
+        Reads::Values(rows) => {
+            let (exec, columns) = plan_values(&rows, &written, &config)?;
+            return Ok((exec, GroupBytes::NONE, columns));
+        }
         Reads::Join(_) => plan_join(query, &written, sources)?.place(batch_rows, &config)?,
         Reads::Table(table) => {
             let table = sources.table(table.0)?;
@@ -516,7 +517,7 @@ fn plan_nested(
     if matches!(nesting, Nesting::Listed | Nesting::Value) && width != 1 {
         return Err(bad_input(format!("a subquery of {width} columns, not one")));
     }
-    Ok((exec, plan, columns))
+    Ok((exec, plan.estimated_group_bytes(), columns))
 }
 
 /// The type of a NULL among values that print as `print`, `number`s in DuckDB if not texts.
@@ -633,84 +634,9 @@ fn integer(value: i64, print: Print) -> Option<Value> {
     })
 }
 
-/// The one row of `written` without FROM, each SELECT item a subquery's value from `answers`, as a
-/// graph of no tasks and its result columns; `None` for a query with FROM.
-pub fn one_row(
-    written: &Written<'_>,
-    answers: &[Answer],
-) -> WcolResult<Option<(ExecutionPlan, Vec<ResultColumn>)>> {
-    if written.from.source != Source::OneRow {
-        return Ok(None);
-    }
-    let clauses = written.where_.is_some() || !written.group_by.is_empty();
-    if clauses || written.having.is_some() || written.limit.is_some() || written.offset.is_some() {
-        return Err(refused(
-            "a SELECT without FROM with WHERE, GROUP BY, HAVING or LIMIT",
-        ));
-    }
-    let mut made = Vec::new();
-    let mut columns = Vec::with_capacity(written.select.len());
-    for (column, item) in (0..).zip(&written.select) {
-        let Expr::Subquery(subquery) = &item.expr else {
-            return Err(refused("a SELECT without FROM of other than subqueries"));
-        };
-        let Some(Answer::Values(values)) = answers.get(subquery.id) else {
-            return Err("a subquery used as a value has no answer".into());
-        };
-        let mut print = Print::Plain;
-        let text = |text: &str| {
-            let offsets = vec![0, text.len() as u32];
-            OwnedColumn::utf8(column, offsets, text.as_bytes().to_vec(), vec![1])
-        };
-        let int = |value: i64| OwnedColumn::i64(column, vec![value], vec![1]);
-        made.push(match one_value(values).map_err(sql_error)? {
-            Some(Value::Int(value)) => int(*value),
-            Some(&Value::Truth(truth)) => {
-                print = Print::Boolean;
-                int(truth.into())
-            }
-            Some(Value::Float(value, _)) => OwnedColumn::f64(column, vec![*value], vec![1]),
-            Some(&Value::Decimal { units, scale }) => {
-                print = Print::Decimal { scale };
-                match i64::try_from(units) {
-                    Ok(units) => int(units),
-                    Err(_) => text(&units.to_string()),
-                }
-            }
-            Some(Value::Date(date)) => {
-                print = Print::Date;
-                int(days_from_text(date.as_bytes()).ok_or("a subquery's DATE")?)
-            }
-            Some(&Value::Timestamp { micros, utc }) => {
-                print = Print::Timestamp {
-                    unit: TimeUnit::Micros,
-                    utc,
-                };
-                int(micros)
-            }
-            Some(Value::Sum(units)) => text(&units.to_string()),
-            Some(Value::Text(value)) => text(value),
-            Some(&Value::Null(of)) => {
-                print = null_print(of);
-                OwnedColumn::i64(column, vec![0], vec![0])
-            }
-            None => return Err("a subquery used as a value has no value".into()),
-        });
-        columns.push(ResultColumn {
-            name: item.alias.map_or("?column?", |alias| alias.0).to_string(),
-            column,
-            print,
-        });
-    }
-    let batch = OwnedWcolBatch::of_columns(made)?;
-    Ok(Some((ExecutionPlan::Footer(row_frames(batch)?), columns)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::sql_parser::parse_query;
-    use wcol_data::error::ErrorClass;
 
     /// In microseconds, whatever its column counts, and none outside the years a literal names.
     #[test]
@@ -726,15 +652,5 @@ mod tests {
             assert_eq!(read(past, TimeUnit::Micros), None, "{past}");
         }
         assert_eq!(integer(-719_163, Print::Date), None);
-    }
-
-    /// More than one row for a value is the request's mistake without FROM, as it is with one.
-    #[test]
-    fn a_value_of_more_than_one_row_is_bad_input() {
-        let written = parse_query("SELECT (SELECT a FROM t) AS a").unwrap();
-        let row = |values| one_row(&written, &[Answer::Values(values)]);
-        assert!(matches!(row(vec![Value::Int(1)]), Ok(Some(_))));
-        let error = row(vec![Value::Int(1), Value::Int(2)]).unwrap_err();
-        assert_eq!(error.class(), ErrorClass::BadInput, "{error}");
     }
 }

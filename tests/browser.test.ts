@@ -244,6 +244,7 @@ test("threads give the answers one gives", async () => {
     "SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID",
     "WITH a AS (SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID) SELECT c, COUNT(*) AS n FROM a GROUP BY c ORDER BY n DESC, c LIMIT 5",
     "SELECT UserID, WatchID, ROW_NUMBER() OVER (PARTITION BY UserID ORDER BY WatchID) AS r FROM hits ORDER BY r DESC, UserID, WatchID LIMIT 5",
+    "WITH r (id, name) AS (VALUES (229, 'one'), (2, 'two')) SELECT r.name, COUNT(*) AS c FROM hits JOIN r ON RegionID = r.id GROUP BY r.name ORDER BY r.name",
   ]) {
     const one = await query(sql, source);
     for (const threads of [2, 3]) assert.equal((await queryOnThreads(threads, sql, source)).text, one.text, `${threads} threads: ${sql}`);

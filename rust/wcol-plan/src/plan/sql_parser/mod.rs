@@ -45,6 +45,7 @@ mod tests;
 mod trino;
 mod union;
 mod unnest;
+mod values;
 mod walk;
 
 #[cfg(feature = "iceberg")]
@@ -65,6 +66,7 @@ pub use result_types::{result_types, ResultType};
 #[cfg(feature = "trino")]
 pub use trino::{from_trino, Alike};
 pub use unnest::unnest;
+pub use values::{value_name, written};
 
 /// Whose SQL a query is written in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

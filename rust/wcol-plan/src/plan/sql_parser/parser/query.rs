@@ -83,6 +83,10 @@ impl<'a> Parser<'a> {
     /// `select`, or `(query)`: read as `SELECT * FROM (query)` where it has clauses that a set
     /// operation, or what follows it, would take for their own.
     fn parse_operand(&mut self) -> PResult<Written<'a>> {
+        if self.at_values() {
+            let rows = self.parse_values()?;
+            return Ok(Written::plain(vec![Expr::Star], rows));
+        }
         if self.cur.kind != TokKind::LParen {
             return self.parse_select_core();
         }
@@ -99,6 +103,37 @@ impl<'a> Parser<'a> {
             columns: Vec::new(),
         };
         Ok(Written::plain(vec![Expr::Star], source))
+    }
+
+    /// Whether a `VALUES (value, ...), ...` begins here.
+    pub(super) fn at_values(&self) -> bool {
+        let opens = |next: Tok<'_>| next.kind == TokKind::LParen;
+        self.cur_is("values") && self.peek().is_some_and(opens)
+    }
+
+    /// `VALUES (value, ...), ...`, read as `(SELECT * FROM` its rows`)`.
+    fn parse_values(&mut self) -> PResult<Source<'a>> {
+        self.expect_ident_word("values")?;
+        let mut rows: Vec<Vec<Expr<'a>>> = Vec::new();
+        loop {
+            let at = self.cur.start;
+            self.expect(TokKind::LParen)?;
+            let row = self.parse_expr_list()?;
+            self.expect(TokKind::RParen)?;
+            if rows.first().is_some_and(|first| first.len() != row.len()) {
+                let why = "VALUES of rows with different numbers of values";
+                return Err(ParseError::unsupported(why, at));
+            }
+            rows.push(row);
+            if !self.eat(TokKind::Comma)? {
+                break;
+            }
+        }
+        Ok(Source::Nested {
+            id: self.close()?,
+            query: Box::new(Written::plain(vec![Expr::Star], Source::Values(rows))),
+            columns: Vec::new(),
+        })
     }
 
     /// `op [ALL | DISTINCT]`, if the token is one of `ops`; ALL but of a UNION is refused.
@@ -453,6 +488,8 @@ impl<'a> Parser<'a> {
                 query: Box::new(query),
                 columns: Vec::new(),
             }
+        } else if self.at_values() {
+            self.parse_values()?
         } else {
             let (mut within, mut table) = (Vec::new(), self.parse_part()?);
             while self.eat(TokKind::Dot)? {

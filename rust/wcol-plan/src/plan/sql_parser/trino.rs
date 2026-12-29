@@ -261,6 +261,7 @@ impl<'c, 'a> Names<'c, 'a> {
                 Source::Nested { columns, .. } if !columns.is_empty() => {
                     return Err("a list of column names");
                 }
+                Source::Values(_) => return Err("VALUES"),
                 Source::Named(_) | Source::Nested { .. } | Source::SetOp(_) | Source::OneRow => {}
             }
         }

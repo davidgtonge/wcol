@@ -9,8 +9,8 @@ use super::lower::{lower, same_name, Nested, Read};
 use super::plan::{has_aggregate, MICROS_PER_DAY};
 use super::walk::{children, exprs, nested};
 use super::{
-    CastKind, Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, SelectItem, SetOp,
-    Source, Subquery, Written,
+    CastKind, Cte, Expr, Ident, JoinKind, Number, NumberKind, PlanError, Query, Reads, SelectItem,
+    SetOp, Source, Subquery, Written,
 };
 use wcol_data::date::civil_from_days;
 
@@ -323,6 +323,13 @@ fn inline_in<'s, 'a>(
             return Err(PlanError::Invalid("a WITH names two queries alike"));
         }
     }
+    if let Source::Values(rows) = &query.from.source {
+        // Its step names its columns.
+        let columns = vec![Expr::Null; rows.first().map_or(0, Vec::len)];
+        let query = Query::of(columns, Reads::Values(rows.clone()));
+        let written = query.select.clone();
+        return Ok((query, written));
+    }
     let scope: Vec<&Cte<'a>> = outer.iter().copied().chain(with).collect();
     let Source::Join(join) = &query.from.source else {
         let side = side(&query.from.source, query.alias, &scope, answers)?;
@@ -382,6 +389,8 @@ fn side<'s, 'a>(
                 ))
             }
         },
+        // Always nested in its reader, whose [`inline_in`] is its step's.
+        Source::Values(_) => return Err(PlanError::Unsupported("a VALUES outside a query job")),
         Source::OneRow => {
             return Err(PlanError::Unsupported(
                 "a SELECT without FROM, but of subqueries' values in the query a job answers",
@@ -436,13 +445,14 @@ impl<'a> Side<'a> {
 }
 
 /// Whether `query`, lowered, is merged into its reader, a join too: not where it groups its rows,
-/// keeps some of them or computes windows over them, which would not be what the reader asked:
-/// its filter would run first. A step writes such a query's rows as a table first
-/// ([`Nesting::Table`]).
+/// keeps some of them, computes windows over them or makes them of no table, which would not be
+/// what the reader asked: its filter would run first. A step writes such a query's rows as a table
+/// first ([`Nesting::Table`]).
 fn merges(query: &Query<'_>) -> bool {
     let windowed = query.select.iter().any(|item| has_window(&item.expr));
     let cut = query.limit.is_some() || query.offset.is_some();
-    !grouped(query) && !windowed && !cut
+    let made = matches!(query.from, Reads::Values(_));
+    !grouped(query) && !windowed && !cut && !made
 }
 
 /// Whether `query` selects anything but plain columns. A JOIN that pads it gives such a value as

@@ -140,6 +140,7 @@ impl Columns<'_, '_> {
                 self.regexp_extract(text, pattern, *group, options)?
             }
             (Lower, [text]) => self.map_text(text, TextMap::Lower)?,
+            (Md5, [text]) => self.map_text(text, TextMap::Md5)?,
             (Upper, [text]) => self.map_text(text, TextMap::Upper)?,
             (Trim, args) => self.trim(Ends::Both, args)?,
             (Ltrim, args) => self.trim(Ends::Start, args)?,

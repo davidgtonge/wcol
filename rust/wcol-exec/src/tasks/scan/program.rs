@@ -272,7 +272,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
             } => a.len() + b.len(),
             TextMap::Trim { of, .. } => of.len(),
             TextMap::SplitPart { separator, .. } => separator.len(),
-            TextMap::Lower | TextMap::Upper | TextMap::Substring { .. } => 0,
+            TextMap::Lower | TextMap::Upper | TextMap::Md5 | TextMap::Substring { .. } => 0,
         },
         ColumnExpr::Case { branches, .. } => {
             let branch = |branch: &Branch| {

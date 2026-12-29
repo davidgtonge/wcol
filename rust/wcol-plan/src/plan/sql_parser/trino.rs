@@ -433,6 +433,9 @@ impl<'c, 'a> Names<'c, 'a> {
             )
             | ("round", [_] | [_, Expr::Int(0..=15)])
             | ("concat_ws", [Expr::Str(_), _, ..]) => return Ok(None),
+            ("md5", _) => {
+                return Err("Trino's MD5, of binary data: in DuckDB's SQL MD5(text) runs")
+            }
             // From 0 there is no text there, and here from 1.
             ("substring" | "substr", [_, Expr::Int(1..)] | [_, Expr::Int(1..), Expr::Int(_)]) => {
                 return Ok(None)

@@ -44,6 +44,28 @@ fn a_qualify_is_its_readers_where() {
     }
 }
 
+/// A DISTINCT of windows is that of a query that reads their rows, by what it selects alone.
+#[test]
+fn a_distinct_of_windows_is_its_readers() {
+    for (distinct, nested) in [
+        (
+            "SELECT DISTINCT a, MAX(b) OVER (PARTITION BY a) AS m FROM t \
+             ORDER BY MAX(b) OVER (PARTITION BY a), 1 LIMIT 3",
+            "SELECT DISTINCT a, m FROM (SELECT a, MAX(b) OVER (PARTITION BY a) AS m FROM t) \
+             ORDER BY m, a LIMIT 3",
+        ),
+        (
+            "SELECT DISTINCT RANK() OVER (ORDER BY COUNT(*)) + 1 AS r FROM t GROUP BY a",
+            "SELECT DISTINCT r FROM (SELECT RANK() OVER (ORDER BY COUNT(*)) + 1 AS r FROM t \
+             GROUP BY a)",
+        ),
+    ] {
+        assert_eq!(rewritten(distinct), rewritten(nested), "{distinct}");
+    }
+    let plain = "SELECT DISTINCT a FROM t";
+    assert_eq!(rewritten(plain), Ok(parse_query(plain).expect("parses")));
+}
+
 /// Over a `*`, the reader's leaves out what the QUALIFY added, and only that; the rank is cut.
 #[test]
 fn a_star_leaves_out_the_columns_a_qualify_added() {

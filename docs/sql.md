@@ -103,7 +103,8 @@ Runs:
 - `GROUP BY ALL`: the keys are the `SELECT` items that hold no aggregate and read a column, as DuckDB takes them. A constant is no key, so `SELECT 'k' FROM t GROUP BY ALL` keeps every row. A column that `HAVING` or `ORDER BY` reads outside an aggregate must be one of the items; DuckDB groups by one `HAVING` reads too.
 - `ORDER BY ALL`: every `SELECT` item in turn, all in the one direction written after it, as `ORDER BY ALL DESC NULLS FIRST`. A column named `all` is written `"all"`, here and everywhere else.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
-- `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
+- `HAVING`, with or without `GROUP BY`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
+- `SELECT DISTINCT`, of windows and of groups' windows too. Its `ORDER BY` reads only what it selects.
 - `SELECT DISTINCT ON (g) …`: of the rows alike in `g`, the first in the query's `ORDER BY`. Without one, it is any of them. In a `UNION` it goes in brackets.
 
 NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.

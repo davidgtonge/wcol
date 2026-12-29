@@ -6,7 +6,7 @@ export type GraphJobEnv = GraphTaskEnv & {
   WCOL_JOB_SYNC_MS?: string;
   /** Upper bound on scan nodes per job (default 32); a request's `maxNodes` is clamped to it. */
   WCOL_MAX_NODES?: string;
-  /** Largest explicit `hashReducers` a job may ask for (default 128). */
+  /** The most hash reducers of one graph of a job, whoever counts them (default 128). */
   WCOL_MAX_REDUCERS?: string;
   /** Largest container instance a job may ask for (default `standard-3`). */
   WCOL_MAX_CONTAINER_INSTANCE?: string;

@@ -254,7 +254,7 @@ export async function loadPrepared(ctx: GraphJobContext, jobId: string, descript
 
 /** The planner request for a job: the same for each of its graphs. */
 export function planRequest(
-  request: Pick<JobRequest, "body" | "maxNodes" | "minBytesPerNode" | "hashReducers" | "preferredReducers">,
+  request: Pick<JobRequest, "body" | "maxNodes" | "minBytesPerNode" | "hashReducers" | "preferredReducers" | "maxReducers">,
   footers: { fileSize: number; footer: Uint8Array }[],
   icebergTables: readonly string[] | undefined,
   append: IcebergAppend | undefined,
@@ -268,6 +268,7 @@ export function planRequest(
     minBytesPerNode: request.minBytesPerNode,
     hashReducers: request.hashReducers,
     preferredReducers: request.preferredReducers,
+    maxReducers: request.maxReducers,
   };
 }
 

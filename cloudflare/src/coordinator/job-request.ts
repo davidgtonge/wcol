@@ -28,6 +28,8 @@ export type JobRequest = {
   readonly hashReducers?: number;
   /** The reducers this deployment would run where the request gives no count. Not the caller's to say. */
   readonly preferredReducers?: number;
+  /** The most reducers to plan in all: `WCOL_MAX_REDUCERS`. */
+  readonly maxReducers: number;
   readonly targetGroupBytes?: number;
   /** Concurrent streams a reducer may hold; omitted uses `WCOL_MAX_ACTIVE_INGRESS`. */
   readonly maxActiveIngress?: number;
@@ -114,6 +116,7 @@ export function parseJobRequest(body: string, limits: JobLimits): ParsedJobReque
       ...counts,
       // `WCOL_MAX_NODES` is the bound: a request may ask for fewer scans, not more.
       maxNodes: Math.min(counts.maxNodes ?? limits.maxNodes, limits.maxNodes),
+      maxReducers: limits.maxReducers,
       reducers,
     },
   };

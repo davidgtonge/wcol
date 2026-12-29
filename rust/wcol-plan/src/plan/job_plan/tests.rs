@@ -104,16 +104,16 @@ fn zero_bytes_per_node_is_refused_but_of_the_wire_that_omits_it() {
         .concat();
     wire.extend_from_slice(body.as_bytes());
     wire.extend_from_slice(&[0; 12]);
-    let planned = |last: [u32; 3]| {
+    let planned = |last: [u32; 4]| {
         let wire = [&wire[..], &last.map(u32::to_le_bytes).concat()].concat();
         plan_job_wire(&wire).map(drop).unwrap_err()
     };
     let no_files = "fewer files than the job has source objects";
-    assert_eq!(planned([0, 0, 0]).as_str(), no_files);
-    // The last two are the reducers the host fixes, and those it prefers.
+    assert_eq!(planned([0, 0, 0, 0]).as_str(), no_files);
+    // The last three are the reducers the host fixes, those it prefers and the most it runs.
     let odd = "hash reducer override must be a power of two";
-    assert_eq!(planned([0, 3, 0]).as_str(), odd);
-    assert_eq!(planned([0, 0, 3]).as_str(), odd);
+    assert_eq!(planned([0, 3, 0, 5]).as_str(), odd);
+    assert_eq!(planned([0, 0, 3, 5]).as_str(), odd);
 }
 
 #[test]
@@ -181,8 +181,11 @@ fn a_hosts_preferred_reducers_are_no_field_of_a_job() {
     assert_eq!(preferred("{}"), Reducers::preferred(64).unwrap());
     let fixed = preferred(r#"{"hashReducers":2}"#);
     assert_eq!(fixed, Reducers::fixed(2).unwrap());
-    let said = hinted(r#"{"preferredReducers":64}"#).unwrap();
-    assert_eq!(said.reducers, Reducers::Planned);
+    let said = hinted(r#"{"preferredReducers":64,"hostReducers":2}"#).unwrap();
+    assert_eq!(
+        (said.reducers, said.host_reducers),
+        (Reducers::Planned, u32::MAX)
+    );
 }
 
 #[test]

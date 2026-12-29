@@ -311,7 +311,10 @@ pub(super) fn hash_exchange_for(
     let families = scan_computations(&agg.group_by, &agg.aggregates)
         .len()
         .max(1) as u32;
+    // Each family has reducers of its own: a scan's streams, and the host's reducers, are shared
+    // between them.
     let port_cap = (wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32 / families).max(1);
+    let most = port_cap.min(hash.host_reducers / families).max(1);
     // COUNT(DISTINCT) beside SUM/COUNT/AVG is summable once each (group, value) is on one
     // reducer. The estimate then includes the distinct column, so a value with no footer
     // bound cannot stay on the gather plan. Every aggregate partitions: an approximate
@@ -335,7 +338,7 @@ pub(super) fn hash_exchange_for(
             ));
         }
         Reducers::Fixed(count) => count.get(),
-        Reducers::Preferred(count) => preferred_reducers(count, port_cap),
+        Reducers::Preferred(count) => preferred_reducers(count, most),
         Reducers::Planned => {
             // Each family has its own reducers: the most in all are shared between them. A
             // partition written as a shard is one shard whatever its families.
@@ -344,9 +347,7 @@ pub(super) fn hash_exchange_for(
                 Writers::EachPartition => hash.max_shards,
                 Writers::One => u32::MAX,
             };
-            hash.max_reducers = (hash.max_reducers / families)
-                .min(shards)
-                .clamp(1, port_cap);
+            hash.max_reducers = (hash.max_reducers / families).min(shards).clamp(1, most);
             auto_reducer_count(rows.groups, rows.source, &hash)
         }
     };
@@ -356,6 +357,13 @@ pub(super) fn hash_exchange_for(
     };
     if reducers <= 1 {
         return Ok(None);
+    }
+    if reducers.saturating_mul(families) > hash.host_reducers {
+        return Err(PlaceError::ReducersPastHost {
+            reducers,
+            families,
+            most: hash.host_reducers,
+        });
     }
     // Few-valued keys (Q10/Q11 by MobilePhoneModel) keep the value in the keys: grouping
     // alone would put each large model's users on one reducer.

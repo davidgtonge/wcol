@@ -138,6 +138,9 @@ pub struct PlannerHints {
     pub group_spill: Option<bool>,
     pub target_group_bytes: Option<u64>,
     pub hash_reducers: Option<u32>,
+    /// The reducers the host would run where the job fixes none, or fewer where a scan has too few
+    /// output streams for as many. No field of a job's body: a host says it.
+    pub preferred_reducers: Option<u32>,
     /// The memory the host runs each graph within, every task's floor reserved at once.
     pub memory_bytes: Option<u64>,
     /// What waiting for one more graph is worth to the host, in rows sent to a join: unset, more
@@ -260,6 +263,7 @@ pub fn parse_hints(value: &Value) -> WcolResult<PlannerHints> {
             .map(u32::try_from)
             .transpose()
             .map_err(|_| bad_input("hashReducers does not fit"))?,
+        preferred_reducers: None,
         memory_bytes: count("memoryBytes")?,
         graph_rows: None,
         fingerprint_rows: count("fingerprintRows")?,

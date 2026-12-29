@@ -188,6 +188,8 @@ export type JobPlanRequest = {
   minBytesPerNode?: number;
   /** Power-of-two hash-reducer override. `1` keeps the gather plan. Omitted uses the cardinality estimate. */
   hashReducers?: number;
+  /** The reducers the host would run where the job fixes none: fewer where a scan has too few output streams. */
+  preferredReducers?: number;
 };
 
 /** Rows a scan decodes at a time unless the request says: `BATCH_ROWS` in `rust/wcol/src/query.rs`. */
@@ -201,12 +203,11 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
   const body = encoder.encode(options.body);
   const tables = (options.icebergTables ?? []).map((table) => encoder.encode(table));
   const append = encoder.encode(options.appendTarget ?? "");
-  const extra = options.hashReducers != null ? 8 : options.minBytesPerNode != null ? 4 : 0;
   const size =
     4 + steps.reduce((n, step) => n + 4 + step.byteLength, 0) +
     12 + body.byteLength + 4 + options.footers.reduce((n, f) => n + 12 + f.footer.byteLength, 0) +
     4 + tables.reduce((n, table) => n + 4 + table.byteLength, 0) +
-    4 + append.byteLength + extra;
+    4 + append.byteLength + 12;
   const input = new Uint8Array(size);
   const view = new DataView(input.buffer);
   let at = 0;
@@ -233,10 +234,10 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
   u32(tables.length);
   for (const table of tables) bytes(table);
   bytes(append);
-  if (options.minBytesPerNode != null || options.hashReducers != null) {
-    u32(options.minBytesPerNode ?? 0);
-  }
-  if (options.hashReducers != null) u32(options.hashReducers);
+  // 0 is none of each.
+  u32(options.minBytesPerNode ?? 0);
+  u32(options.hashReducers ?? 0);
+  u32(options.preferredReducers ?? 0);
   return input;
 }
 

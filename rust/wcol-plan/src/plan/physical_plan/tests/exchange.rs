@@ -393,7 +393,7 @@ fn native_fixed() -> PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
         ..PhysicalPlannerConfig::default()
     };
-    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(4).unwrap();
     config
 }
 
@@ -421,7 +421,7 @@ fn windows_with_partition_keys_in_common_exchange_on_them() {
     workers.cross_slot = CrossSlot::DoRpcWcs;
     assert!(gathered(shared.clone(), &workers));
     let mut one = native_fixed();
-    one.hash_aggregate.reducers = Some(FixedReducers::new(1).unwrap());
+    one.hash_aggregate.reducers = Reducers::fixed(1).unwrap();
     assert!(gathered(shared, &one));
 }
 

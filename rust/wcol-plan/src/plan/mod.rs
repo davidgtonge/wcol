@@ -43,9 +43,8 @@ pub use execution_graph::{
 };
 pub use parquet_concat::{chunk_stats, concat_program, concat_program_from_footers};
 pub use physical_plan::{
-    lower_to_physical, CrossSlot, FixedReducers, HashKeys, LeafStats, Merge,
-    ParquetMetadataCatalog, Partitioning, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
-    WcolPhysicalPlan,
+    lower_to_physical, CrossSlot, HashKeys, LeafStats, Merge, ParquetMetadataCatalog, Partitioning,
+    PhysicalPlannerConfig, Reducers, ScanPlan, Shape, Sink, WcolPhysicalPlan,
 };
 #[cfg(feature = "native")]
 pub use sql_parser::ResultType;

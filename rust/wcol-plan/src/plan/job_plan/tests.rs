@@ -1,7 +1,7 @@
 use super::wire::encode_job_plan;
 use super::*;
 use crate::plan::execution_graph::ExecutionGraph;
-use crate::plan::job::parse_hints;
+use crate::plan::job::{parse_hints, PlannerHints};
 use std::sync::Arc;
 use wcol_data::error::ErrorClass;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -34,7 +34,7 @@ fn request(job: Job, footers: Vec<Arc<Plan>>, max_nodes: u32) -> PlanRequest {
 }
 
 /// The reducers of a job with `hints` whose host asks for `count` of them.
-fn reducers_of(hints: &str, count: u32) -> WcolResult<Option<u32>> {
+fn reducers_of(hints: &str, count: u32) -> WcolResult<Reducers> {
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT 1 FROM t","output":{"format":"json"}}"#;
     let mut job = job_sources(body).unwrap().0;
     job.hints = parse_hints(&serde_json::from_str(hints).unwrap())?;
@@ -43,7 +43,7 @@ fn reducers_of(hints: &str, count: u32) -> WcolResult<Option<u32>> {
         ..request(job, Vec::new(), 1)
     };
     let config = job_config(&host)?;
-    Ok(config.hash_aggregate.reducers.map(FixedReducers::get))
+    Ok(config.hash_aggregate.reducers)
 }
 
 fn spill_after(body: &str) -> bool {
@@ -85,40 +85,35 @@ fn a_hosts_own_files_have_no_location() {
     );
 }
 
-/// A host's zero bytes per node is refused, whether the wire or a caller hands it over; before a
-/// hash-reducer override the wire's zero leaves it out.
+/// A host's zero bytes per node is refused of a caller; on the wire a zero leaves its field out.
 #[test]
-fn zero_bytes_per_node_is_refused_unless_the_wire_omits_it() {
+fn zero_bytes_per_node_is_refused_but_of_the_wire_that_omits_it() {
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT 1 FROM t","output":{"format":"json"}}"#;
     let (job, _) = job_sources(body).unwrap();
-    let refused = |planned: WcolResult<()>| {
-        let error = planned.unwrap_err();
-        assert_eq!(error.class(), ErrorClass::BadInput);
-        assert_eq!(error.as_str(), "min_bytes_per_node must be at least 1");
-    };
     let zero = PlanRequest {
         min_bytes_per_node: Some(0),
         ..request(job, Vec::new(), 4)
     };
-    refused(plan_next(&zero, &[]).map(drop));
+    let error = plan_next(&zero, &[]).map(drop).unwrap_err();
+    assert_eq!(error.class(), ErrorClass::BadInput);
+    assert_eq!(error.as_str(), "min_bytes_per_node must be at least 1");
 
     // No steps; 4 nodes, 1024 rows a batch, the job; no footers, Iceberg tables or append.
-    let mut request = [0u32, 4, 1024, body.len() as u32]
+    let mut wire = [0u32, 4, 1024, body.len() as u32]
         .map(u32::to_le_bytes)
         .concat();
-    request.extend_from_slice(body.as_bytes());
-    request.extend_from_slice(&[0; 12]);
-    let with = |trailer: &[u32]| {
-        let trailer = trailer.iter().flat_map(|field| field.to_le_bytes());
-        let request: Vec<u8> = request.iter().copied().chain(trailer).collect();
-        plan_job_wire(&request).map(drop)
+    wire.extend_from_slice(body.as_bytes());
+    wire.extend_from_slice(&[0; 12]);
+    let planned = |last: [u32; 3]| {
+        let wire = [&wire[..], &last.map(u32::to_le_bytes).concat()].concat();
+        plan_job_wire(&wire).map(drop).unwrap_err()
     };
-    refused(with(&[0]));
-    let omitted = with(&[0, 2]).unwrap_err();
-    assert_eq!(
-        omitted.as_str(),
-        "fewer files than the job has source objects"
-    );
+    let no_files = "fewer files than the job has source objects";
+    assert_eq!(planned([0, 0, 0]).as_str(), no_files);
+    // The last two are the reducers the host fixes, and those it prefers.
+    let odd = "hash reducer override must be a power of two";
+    assert_eq!(planned([0, 3, 0]).as_str(), odd);
+    assert_eq!(planned([0, 0, 3]).as_str(), odd);
 }
 
 #[test]
@@ -164,10 +159,30 @@ fn a_reducer_count_no_exchange_takes_is_bad_input_from_the_request_or_the_host()
     }
     for count in [1, 2, 128] {
         let fixed = hinted(&format!(r#"{{"hashReducers":{count}}}"#)).unwrap();
-        assert_eq!(fixed.reducers.map(FixedReducers::get), Some(count));
+        assert_eq!(fixed.reducers, Reducers::fixed(count).unwrap());
     }
     // The host's count is the job's, where both give one.
-    assert_eq!(reducers_of(r#"{"hashReducers":2}"#, 8).unwrap(), Some(8));
+    let host = reducers_of(r#"{"hashReducers":2}"#, 8).unwrap();
+    assert_eq!(host, Reducers::fixed(8).unwrap());
+}
+
+/// What a host prefers gives way to a count the job fixes, and is not the job's to say.
+#[test]
+fn a_hosts_preferred_reducers_are_no_field_of_a_job() {
+    let preferred = |body: &str| {
+        let hints = PlannerHints {
+            preferred_reducers: Some(64),
+            ..parse_hints(&serde_json::from_str(body).unwrap()).unwrap()
+        };
+        let mut config = PhysicalPlannerConfig::default();
+        apply_planner_hints(&mut config, &hints).unwrap();
+        config.hash_aggregate.reducers
+    };
+    assert_eq!(preferred("{}"), Reducers::preferred(64).unwrap());
+    let fixed = preferred(r#"{"hashReducers":2}"#);
+    assert_eq!(fixed, Reducers::fixed(2).unwrap());
+    let said = hinted(r#"{"preferredReducers":64}"#).unwrap();
+    assert_eq!(said.reducers, Reducers::Planned);
 }
 
 #[test]

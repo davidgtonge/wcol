@@ -154,8 +154,8 @@ fn sorted_bytes(columns: &[u32], rows: u64, metadata: &ParquetMetadataCatalog) -
 /// one, and its window tasks, at least two; `None` keeps them at one root, as a window with no
 /// PARTITION BY, windows partitioned by no column in common, and a host other than the native
 /// one do. A window task holds its rows until they have all come, with no spill: its tasks are
-/// counted as an aggregate's reducers are ([`window_task_count`]), or fixed by the job's
-/// reducer count. `row_bytes`: what a row held takes ([`window_row_bytes`]).
+/// counted as an aggregate's reducers are ([`window_task_count`]), or given by the job's
+/// reducer count or its host's. `row_bytes`: what a row held takes ([`window_row_bytes`]).
 pub(super) fn window_exchange_for(
     windows: &[Window],
     source_rows: u64,
@@ -171,8 +171,8 @@ pub(super) fn window_exchange_for(
     }
     let hash = &config.hash_aggregate;
     let partitions = match hash.reducers {
-        Some(fixed) => fixed.get(),
-        None => window_task_count(source_rows, row_bytes, hash),
+        Reducers::Fixed(count) | Reducers::Preferred(count) => count.get(),
+        Reducers::Planned => window_task_count(source_rows, row_bytes, hash),
     };
     Ok((partitions > 1).then(|| Partitioning::by(keys, partitions)))
 }
@@ -324,18 +324,19 @@ pub(super) fn hash_exchange_for(
             return gather();
         }
     }
-    let reducers = match hash.reducers.map(FixedReducers::get) {
-        Some(fixed) if fixed <= 1 && !several => return Ok(None),
+    let reducers = match hash.reducers {
+        Reducers::Fixed(count) if count.get() <= 1 && !several => return Ok(None),
         // An explicit count is the caller's choice: only the stream limit bounds it, not
         // the ceiling the planner keeps for its own choice. Each family takes that many of a
         // scan's streams, which a count valid alone may so pass.
-        Some(fixed) if fixed > port_cap => {
+        Reducers::Fixed(count) if count.get() > port_cap => {
             return Err(PlaceError::Unsupported(
                 "hash reducer count exceeds the per-node output stream limit",
             ));
         }
-        Some(fixed) => fixed,
-        None => {
+        Reducers::Fixed(count) => count.get(),
+        Reducers::Preferred(count) => preferred_reducers(count, port_cap),
+        Reducers::Planned => {
             // Each family has its own reducers: the most in all are shared between them. A
             // partition written as a shard is one shard whatever its families.
             let mut hash = hash.clone();

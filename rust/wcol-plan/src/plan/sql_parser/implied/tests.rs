@@ -1,0 +1,111 @@
+use super::super::order_joins::tests::arranged;
+use super::super::{parse_query, Names};
+use super::*;
+
+/// The tests the WHERE of `sql` gains, `sql` a query of TPC-H's shapes: each as SQL of its own.
+fn implies(sql: &str, tests: &[&str]) {
+    let names = Names::default();
+    let query = arranged(sql, &names);
+    let mut found = query.where_.map_or_else(Vec::new, conjuncts);
+    found.retain(|one| matches!(one, Expr::InQuery { query, .. } if query.most.is_some()));
+    let sqls: Vec<_> = (tests.iter())
+        .map(|test| format!("SELECT 1 FROM t WHERE {test}"))
+        .collect();
+    let mut expected: Vec<_> = (sqls.iter())
+        .filter_map(|sql| parse_query(sql).expect(sql).where_)
+        .collect();
+    for test in found.iter_mut().chain(&mut expected) {
+        plain(test);
+    }
+    assert_eq!(found, expected, "{sql}");
+}
+
+/// `test` as if no join implied it, and unnumbered.
+fn plain(test: &mut Expr<'_>) {
+    if let Expr::InQuery { query, .. } = test {
+        (query.id, query.most) = (0, None);
+        query.query.where_.iter_mut().for_each(|where_| {
+            visit_mut(where_, &mut |expr| {
+                plain(expr);
+                true
+            })
+        });
+    }
+}
+
+#[test]
+fn a_large_tables_rows_are_tested_for_a_small_ones_keys() {
+    let test = "lineitem.ls IN (SELECT supplier.sk FROM supplier WHERE supplier.sn = 7)";
+    for from in [
+        "lineitem JOIN supplier ON ls = sk WHERE sn = 7",
+        "supplier JOIN lineitem ON sk = ls WHERE sn = 7",
+        "lineitem, supplier WHERE sn = 7 AND ls = sk",
+        "lineitem JOIN supplier ON ls = sk AND sn = 7",
+    ] {
+        implies(&format!("SELECT COUNT(*) FROM {from}"), &[test]);
+    }
+    implies(
+        "SELECT COUNT(*) FROM lineitem AS l JOIN supplier AS s ON l.ls = s.sk WHERE s.sn = 7",
+        &["l.ls IN (SELECT s.sk FROM supplier AS s WHERE s.sn = 7)"],
+    );
+}
+
+/// TPC-H's query 5: suppliers are of the region's nations. So are customers, but testing every
+/// order for theirs would keep too few of its rows from the join.
+#[test]
+fn a_small_table_has_sets_of_its_own() {
+    implies(
+        "SELECT COUNT(*) FROM lineitem, supplier, nation, region \
+         WHERE ls = sk AND sn = nk AND nr = rk AND rname = 1",
+        &[
+            "lineitem.ls IN (SELECT supplier.sk FROM supplier WHERE supplier.sn IN \
+           (SELECT nation.nk FROM nation WHERE nation.nr IN \
+           (SELECT region.rk FROM region WHERE region.rname = 1)))",
+        ],
+    );
+}
+
+#[test]
+fn no_set_is_tested_for_that_would_not_pay() {
+    for from in [
+        // Every supplier.
+        "lineitem JOIN supplier ON ls = sk",
+        // The set would read a quarter as many rows as the join does.
+        "lineitem JOIN orders ON lo = ok WHERE od = 1",
+        // The large table's own predicates leave few rows.
+        "lineitem JOIN supplier ON ls = sk WHERE sn = 7 AND lp = 3 AND lo = 5",
+        // Both tables are small.
+        "supplier JOIN nation ON sn = nk WHERE nr = 1",
+    ] {
+        implies(&format!("SELECT COUNT(*) FROM {from}"), &[]);
+    }
+}
+
+/// A row that an outer join, or an ANTI JOIN, keeps for its lack of a match must reach the join.
+#[test]
+fn only_an_inner_join_implies_a_set() {
+    for join in ["LEFT", "RIGHT", "FULL", "ANTI", "SEMI"] {
+        let sql = format!(
+            "SELECT COUNT(*) FROM lineitem {join} JOIN \
+             (SELECT * FROM supplier WHERE sn = 7) AS s ON ls = s.sk"
+        );
+        implies(&sql, &[]);
+    }
+    for on in ["ls + 0 = sk", "ls IS NOT DISTINCT FROM sk", "ls < sk"] {
+        let sql = format!("SELECT COUNT(*) FROM lineitem JOIN supplier ON {on} WHERE sn = 7");
+        implies(&sql, &[]);
+    }
+}
+
+#[test]
+fn a_set_left_out_leaves_the_rest_as_it_was() {
+    let sql = "SELECT COUNT(*) FROM lineitem JOIN supplier ON ls = sk WHERE sn = 7 AND lp <> 3";
+    let names = Names::default();
+    let mut query = arranged(sql, &names);
+    let with = query.where_.clone().map_or_else(Vec::new, conjuncts);
+    assert_eq!(implied_most(&query, 0), Some(5_000));
+    left_out(&mut query, 0);
+    assert_eq!(implied_most(&query, 0), None);
+    let without = query.where_.map_or_else(Vec::new, conjuncts);
+    assert_eq!(without, with[..with.len() - 1]);
+}

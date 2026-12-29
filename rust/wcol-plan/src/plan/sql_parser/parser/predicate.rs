@@ -221,6 +221,7 @@ impl<'a> Parser<'a> {
         Ok(Subquery {
             id: self.close()?,
             query: Box::new(query),
+            most: None,
         })
     }
 }

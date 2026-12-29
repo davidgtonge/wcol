@@ -7,6 +7,7 @@
 //! inner join a step.
 
 use super::fuse::{conjunction, conjuncts};
+use super::implied::implied;
 use super::inline::grouped;
 use super::lower::same_name;
 use super::nest_join::{reads_only, tables, tables_of};
@@ -66,11 +67,16 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> f64 {
         let ons = ons_mut(&mut query.from.source);
         (ons.into_iter().chain(&mut query.where_)).for_each(|on| ask_each_table(on, &joined));
     }
-    let several = leaves(&query.from.source) > 2;
-    let reordered = several.then(|| reorder(query, &known)).flatten();
+    let joined = leaves(&query.from.source);
+    let sets = (joined > 1).then(|| implied(&JoinGraph::of(query, &known)));
+    let reordered = (joined > 2).then(|| reorder(query, &known)).flatten();
     let rows = reordered.unwrap_or_else(|| {
         rows_of(&mut query.from.source, &known) * filter.iter().map(keeps).product::<f64>()
     });
+    // No fewer rows are estimated for them: the joins drop as many.
+    if let Some(sets) = sets.filter(|sets| !sets.is_empty()) {
+        query.where_ = conjunction(query.where_.take().into_iter().chain(sets).collect());
+    }
     let rows = match (grouped(query), query.group_by.is_empty()) {
         (true, true) => 1.0,
         (true, false) => rows * GROUPS,
@@ -165,7 +171,7 @@ fn asked_of<'a>(table: Ident<'a>, either: &Expr<'a>) -> Option<Expr<'a>> {
 
 /// Whether `test` computes nothing of the columns it compares: it can't fail on a row, which it
 /// is now asked of before a join that may drop that row, and a scan can run it.
-fn is_plain(test: &Expr<'_>) -> bool {
+pub(super) fn is_plain(test: &Expr<'_>) -> bool {
     match test {
         Expr::Qualified { .. } | Expr::Int(_) | Expr::Number(_) | Expr::Str(_) => true,
         Expr::Compare { .. }
@@ -217,7 +223,7 @@ fn find<'s>(name: Ident<'_>, known: &[Known<'s>]) -> Option<Known<'s>> {
 }
 
 /// The part of its rows `predicate` is taken to keep.
-fn keeps(predicate: &Expr<'_>) -> f64 {
+pub(super) fn keeps(predicate: &Expr<'_>) -> f64 {
     match predicate {
         Expr::Compare { op: CmpOp::Eq, .. } => EQUAL_KEEPS,
         _ => FILTER_KEEPS,
@@ -225,22 +231,62 @@ fn keeps(predicate: &Expr<'_>) -> f64 {
 }
 
 /// A table or query the INNER JOINs of a query join.
-struct Leaf<'a, 's> {
-    joined: Joined<'a>,
+pub(super) struct Leaf<'a, 's> {
+    pub joined: Joined<'a>,
     /// The names that qualify its columns: several of an outer join's.
-    names: Vec<Ident<'a>>,
-    shape: Option<&'s TableShape<'s>>,
+    pub names: Vec<Ident<'a>>,
+    pub shape: Option<&'s TableShape<'s>>,
     /// Its rows, and those its own predicates are taken to keep.
-    rows: f64,
-    kept: f64,
+    pub rows: f64,
+    pub kept: f64,
 }
 
 /// An equality of a column or expression of one leaf with one of another.
-struct Link<'a> {
-    leaves: [usize; 2],
+pub(super) struct Link<'a> {
+    pub leaves: [usize; 2],
     /// At most how many values the side of fewer has, each taken to be among the other's.
     values: f64,
-    on: Expr<'a>,
+    pub on: Expr<'a>,
+}
+
+/// The INNER JOINs at the top of a query: what they join, the equalities of two of those, and
+/// every other predicate.
+pub(super) struct JoinGraph<'a, 's> {
+    pub leaves: Vec<Leaf<'a, 's>>,
+    pub links: Vec<Link<'a>>,
+    pub rest: Vec<Expr<'a>>,
+}
+
+impl<'a: 's, 's> JoinGraph<'a, 's> {
+    fn of(query: &Written<'a>, known: &[Known<'s>]) -> Self {
+        let mut predicates = query.where_.clone().map_or_else(Vec::new, conjuncts);
+        let mut leaves = Vec::new();
+        let joined = Joined {
+            source: query.from.source.clone(),
+            alias: query.alias,
+        };
+        flatten(joined, known, &mut leaves, &mut predicates);
+        for leaf in &mut leaves {
+            let own = predicates.iter().filter(|p| reads_only(p, &leaf.names));
+            leaf.kept = (leaf.rows * own.map(keeps).product::<f64>()).max(1.0);
+        }
+        let (mut links, mut rest) = (Vec::new(), Vec::new());
+        for predicate in predicates {
+            match link(&predicate, &leaves) {
+                Some((at, values)) => links.push(Link {
+                    leaves: at,
+                    values,
+                    on: predicate,
+                }),
+                None => rest.push(predicate),
+            }
+        }
+        Self {
+            leaves,
+            links,
+            rest,
+        }
+    }
 }
 
 /// `query`'s INNER JOINs, three or more leaves, as one after another, in the order whose joins make
@@ -251,28 +297,11 @@ struct Link<'a> {
 /// `None` then, and `query` as it was. The rows it is estimated to have.
 fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f64> {
     let on_each = on_each(&query.from.source);
-    let mut predicates = query.where_.clone().map_or_else(Vec::new, conjuncts);
-    let mut leaves = Vec::new();
-    let joined = Joined {
-        source: query.from.source.clone(),
-        alias: None,
-    };
-    flatten(joined, known, &mut leaves, &mut predicates);
-    for leaf in &mut leaves {
-        let own = predicates.iter().filter(|p| reads_only(p, &leaf.names));
-        leaf.kept = (leaf.rows * own.map(keeps).product::<f64>()).max(1.0);
-    }
-    let (mut links, mut rest) = (Vec::new(), Vec::new());
-    for predicate in predicates {
-        match link(&predicate, &leaves) {
-            Some((at, values)) => links.push(Link {
-                leaves: at,
-                values,
-                on: predicate,
-            }),
-            None => rest.push(predicate),
-        }
-    }
+    let JoinGraph {
+        leaves,
+        links,
+        rest,
+    } = JoinGraph::of(query, known);
 
     let (sequence, rows) = sequence(&leaves, &links, on_each)?;
     if let Some(joined) = joined_in(&sequence, leaves, links) {
@@ -476,4 +505,4 @@ fn values(expr: &Expr<'_>, leaf: &Leaf<'_, '_>) -> f64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

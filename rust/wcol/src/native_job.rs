@@ -391,10 +391,10 @@ pub(crate) fn run_steps(
     loop {
         let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
         let planned = next.as_ref().unwrap_or(job);
-        let most_tasks = match fewer(planned, |most| plan(&ran, Some(most)), &check)? {
+        let most_tasks = match fewer(planned, &ran, |most| plan(&ran, Some(most)), &check)? {
             Some((smaller, most)) => {
                 next = Some(smaller);
-                Some(most)
+                Some(most.max(1))
             }
             None => None,
         };
@@ -423,11 +423,13 @@ pub(crate) fn run_steps(
     }
 }
 
-/// Where `check` refuses `planned` for its floors, the same graph as `plan` makes it with fewer
-/// tasks, the first that fits, and the most it was given. `None` where `planned` fits, or nothing
-/// does: it then runs, and is refused as it was here.
+/// Where `check` refuses `planned`, the graph after `steps`, for its floors, the same graph as
+/// `plan` makes it with fewer tasks, and at last without the sets its joins imply, which steps
+/// gave: the first that fits, and the most tasks it was given. `None` where `planned` fits, or
+/// nothing does: it then runs, and is refused as it was here.
 fn fewer(
     planned: &JobPlan,
+    steps: &[&[u8]],
     plan: impl Fn(u32) -> WcolResult<JobPlan>,
     check: impl Fn(&JobPlan) -> Result<(), NativeError>,
 ) -> WcolResult<Option<(JobPlan, u32)>> {
@@ -439,15 +441,21 @@ fn fewer(
         // A run says any other error itself.
         _ => None,
     };
-    // A graph of one task a stage beside its scans cannot shrink, so whether it fits changes nothing
-    // here. The check is worth leaving out: it is work of note beside a small query's own.
-    let can_shrink = widest_stage(planned.exec()) > 1;
+    // A job's first graph of one task a stage beside its scans cannot shrink, so whether it fits
+    // changes nothing here. The check is worth leaving out: it is work of note beside a small
+    // query's own.
+    let may_test_sets = !steps.is_empty();
+    let can_shrink = may_test_sets || widest_stage(planned.exec()) > 1;
+    let mut last = None;
     let mut before = None;
     let mut refused = can_shrink.then(|| refusal(planned)).flatten();
     while let Some(now) = refused {
-        let Some(most) = fewer_tasks(now, before) else {
-            return Ok(None);
+        let most = match fewer_tasks(now, before) {
+            Some(most) => most,
+            None if may_test_sets && last != Some(0) => 0,
+            None => return Ok(None),
         };
+        last = Some(most);
         let smaller = match plan(most) {
             Ok(smaller) => smaller,
             // Some queries need more tasks than that.
@@ -509,6 +517,9 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    use wcol_host::run_native::Order;
+    use wcol_plan::plan::TableFile;
+
     use super::*;
     use crate::query::{Limits, Query, Table, Tables};
 
@@ -543,7 +554,7 @@ mod tests {
                 checks.set(checks.get() + 1);
                 Ok(())
             };
-            let again = fewer(&first, |_| panic!("{sql} is planned again"), check).unwrap();
+            let again = fewer(&first, &[], |_| panic!("{sql} is planned again"), check).unwrap();
             assert!(again.is_none());
             checks.get()
         };
@@ -559,6 +570,56 @@ mod tests {
             checks("SELECT WatchID, COUNT(*) FROM hits GROUP BY WatchID"),
             1
         );
+    }
+
+    /// After a step, whose values its scans may hold, a graph refused with one task a stage is
+    /// planned once more, for no set that a join implies.
+    #[test]
+    fn a_refused_graph_gives_up_its_implied_sets_last() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let [hits, tiny] = [
+            "data/hits_subset_500k.parquet",
+            "tests/fixtures/features/tiny.parquet",
+        ]
+        .map(|file| File::open(root.join(file)).unwrap());
+        let tables = [NativeTable::one("hits"), NativeTable::one("tiny")];
+        let sql = "SELECT COUNT(*) FROM hits JOIN tiny ON RegionID = id WHERE n = 70";
+        let request = PlanRequest {
+            max_nodes: 4,
+            batch_rows: 1024,
+            job: json_job(&tables, sql, 10, PlannerHints::native(None)),
+            files: [&hits, &tiny]
+                .map(|file| TableFile::Parquet(footer(file).unwrap()))
+                .into(),
+            iceberg: Vec::new(),
+            append: None,
+            statistics: Vec::new(),
+            min_bytes_per_node: None,
+            hash_reducers: None,
+        };
+        let sources = [Source::File(&hits), Source::File(&tiny)];
+        let on = Runner::new(&sources, Order::Tiers.into());
+        let JobPlan::Json(Stage::Step, step) = plan(&request).unwrap() else {
+            panic!("no step finds the set");
+        };
+        let ran = on.run_graph(&step.exec, &mut StepTables::default());
+        let given = ran.unwrap().ok().unwrap().take_root().unwrap();
+        let steps = [given.as_slice()];
+        let tested = plan_next(&request, &steps).unwrap();
+        let least = plan_next_within(&request, &steps, Some(0)).unwrap();
+        assert_ne!(least.exec(), tested.exec());
+
+        // Room for the graph without the set alone.
+        let check = |job: &JobPlan| match job.exec() == least.exec() {
+            true => Ok(()),
+            false => Err(NativeError::OverBudget {
+                floors: 2,
+                budget: 1,
+            }),
+        };
+        let plan = |most| plan_next_within(&request, &steps, Some(most));
+        let (found, most) = fewer(&tested, &steps, plan, check).unwrap().unwrap();
+        assert_eq!((found.exec(), most), (least.exec(), 0));
     }
 
     #[test]

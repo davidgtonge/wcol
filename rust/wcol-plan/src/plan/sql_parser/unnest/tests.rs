@@ -1,8 +1,8 @@
 use super::super::plan::output_name;
 use super::super::walk::nested;
 use super::super::{
-    parse_query, unnest, Expr, Ident, Join, Joined, PlanError, SelectItem, SetOpKind, Source,
-    TableShape, Written,
+    parse_query, unnest, Expr, Ident, Join, Joined, KeyKind, PlanError, SelectItem, SetOpKind,
+    Source, TableShape, Written,
 };
 
 /// `sql` of a table `t`, parsed and rewritten, no name a rewrite makes up among its result's
@@ -14,7 +14,7 @@ pub fn unnested(sql: &str) -> Result<Written<'_>, PlanError> {
         columns: vec!["k", "f", "s"],
         #[cfg(feature = "trino")]
         alike: Vec::new(),
-        joins_on: vec![true, false, true],
+        key: Box::new(|at| [Some(KeyKind::Integer), None, Some(KeyKind::Text)][at]),
         is_bytes: vec![false, false, true],
         rows: 1,
         values: Box::new(|_| None),

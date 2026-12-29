@@ -693,6 +693,9 @@ pub enum FrameBound {
 pub struct Subquery<'a> {
     pub id: usize,
     pub query: Box<Written<'a>>,
+    /// Of a set a join implies ([`super::implied`]), whose rows the query would have without it:
+    /// the most values it is worth testing for.
+    pub most: Option<u64>,
 }
 
 impl<'a> Subquery<'a> {
@@ -701,6 +704,7 @@ impl<'a> Subquery<'a> {
         Self {
             id: 0,
             query: Box::new(query),
+            most: None,
         }
     }
 }

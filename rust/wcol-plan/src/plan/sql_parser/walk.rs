@@ -294,14 +294,14 @@ fn sourced<'s, 'a>(source: &'s mut Source<'a>, found: &mut Vec<Nested<'s, 'a>>) 
 /// The queries `expr` nests, in order, onto `found`.
 fn subqueries<'s, 'a>(expr: &'s mut Expr<'a>, found: &mut Vec<Nested<'s, 'a>>) {
     match expr {
-        Expr::Subquery(Subquery { id, query })
+        Expr::Subquery(Subquery { id, query, .. })
         | Expr::Exists {
-            query: Subquery { id, query },
+            query: Subquery { id, query, .. },
             ..
         } => found.push((Some(id), query)),
         Expr::InQuery {
             left,
-            query: Subquery { id, query },
+            query: Subquery { id, query, .. },
             ..
         } => {
             subqueries(left, found);

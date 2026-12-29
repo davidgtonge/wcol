@@ -183,6 +183,11 @@ fn a_host_asks_for_at_most_so_many_tasks() {
     let hash = &config.hash_aggregate;
     assert_eq!((hash.max_reducers, hash.max_shards), (1, 1));
     assert_eq!(join_task_count(u64::MAX, 1, hash), 1);
+    assert!(config.implied_sets);
+    config.at_most(0);
+    let hash = &config.hash_aggregate;
+    assert_eq!((hash.max_reducers, hash.max_shards), (1, 1));
+    assert!(!config.implied_sets);
 }
 
 #[test]

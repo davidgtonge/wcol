@@ -10,11 +10,13 @@ use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
+use wcol_exec::tasks::join::joins_on;
 use wcol_parquet::footer_plan::{Leaf, Plan};
 
 use crate::plan::refusal::{Refusal, Unread};
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::Alike;
+use crate::plan::sql_parser::KeyKind;
 #[cfg(feature = "native")]
 use crate::plan::sql_parser::ResultType;
 use crate::plan::table_files::TableFiles;
@@ -180,6 +182,19 @@ pub(crate) fn stored_type(leaf: &Leaf) -> ResultType {
         (Logical::String | Logical::Enum | Logical::Json, _) => ResultType::Text,
         _ => ResultType::Bytes,
     }
+}
+
+/// What `leaf`'s column is as a join's key: `None` where a join takes it as none.
+pub(crate) fn key_kind(leaf: &Leaf) -> Option<KeyKind> {
+    joins_on(leaf.physical).then_some(match (leaf.logical, leaf.physical) {
+        (
+            Logical::None | Logical::Integer { signed: true, .. },
+            PhysicalType::Int32 | PhysicalType::Int64,
+        ) => KeyKind::Integer,
+        (Logical::String, _) => KeyKind::Text,
+        (Logical::Date, _) => KeyKind::Date,
+        _ => KeyKind::Other,
+    })
 }
 
 /// How Trino differs in the type of `leaf`'s values.

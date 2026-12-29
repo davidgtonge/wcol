@@ -47,9 +47,11 @@ use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery, Table,
 };
 use crate::plan::result::check_exported;
-use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
 #[cfg(feature = "native")]
-use crate::plan::sql_parser::{result_types, ResultType};
+use crate::plan::sql_parser::{all_left_out, result_types, ResultType};
+use crate::plan::sql_parser::{
+    inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql, Written,
+};
 use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
@@ -164,7 +166,8 @@ pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
 }
 
 /// [`plan_next`], with at most `most_tasks` tasks in each stage of that graph but its scans, for a
-/// host without the memory to open more. A count that the job fixes stays.
+/// host without the memory to open more, or with one and no set that a join implies where that is
+/// none. A count that the job fixes stays.
 pub fn plan_next_within(
     host: &PlanRequest,
     steps: &[&[u8]],
@@ -237,8 +240,11 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
     let batch_rows = host.batch_rows;
     let config = job_config(host)?;
     let mut sources = job_tables(host)?;
-    let sql = job.written(sql);
-    match next_graph(sql, &mut sources, &[], batch_rows, &config, None)? {
+    let names = Names::default();
+    let mut written = parse_sql(job.written(sql), &sources.shapes(), &names)?;
+    // What a join implies changes no column.
+    all_left_out(&mut written);
+    match next_of(written, &mut sources, &[], batch_rows, &config, None)? {
         Next::Subquery(..) => Ok(None),
         Next::OneRow(_, columns) => Ok(Some(columns)),
         Next::Query(planned) => Ok(Some(planned.columns(batch_rows, &config)?)),
@@ -433,6 +439,18 @@ fn next_graph<'s>(
 ) -> WcolResult<Next<'s>> {
     let names = Names::default();
     let written = parse_sql(sql, &sources.shapes(), &names)?;
+    next_of(written, sources, steps, batch_rows, config, late)
+}
+
+/// [`next_graph`] of `written`, a job's query as it is planned.
+fn next_of<'s>(
+    written: Written<'_>,
+    sources: &'s mut Sources,
+    steps: &[&[u8]],
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+    late: Option<Sink>,
+) -> WcolResult<Next<'s>> {
     let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
     let (written, answers, steps) = match answered {
         Answered::All(written, answers, steps) => (written, answers, steps),

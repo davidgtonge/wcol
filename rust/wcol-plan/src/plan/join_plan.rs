@@ -1,8 +1,8 @@
 //! A JOIN's graph: each side's scans send the
 //! columns the join reads by their key's hash to the join's tasks, which join each partition
 //! and run the rest of the query over the joined rows through a scan's output stage, into the
-//! shape a scan's rows would feed. An INNER or FULL JOIN builds its smaller side; a LEFT, SEMI
-//! or ANTI JOIN its right side, and probes with the left, whose rows it keeps.
+//! shape a scan's rows would feed. An INNER, FULL or LEFT JOIN builds its smaller side; a SEMI or
+//! ANTI JOIN its right side, and probes with the left, whose rows it keeps.
 
 use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::WcolLogicalPlan;
@@ -27,7 +27,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::NodeId;
-use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair, Sides};
+use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair, Side, Sides};
 use wcol_exec::tasks::scan::program::{
     Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram, ScanSource,
 };
@@ -100,13 +100,16 @@ struct Roles {
 }
 
 impl Roles {
-    /// The join holds its build side's rows: the smaller side of an INNER or a FULL JOIN, which
-    /// treat both alike, else the right, whose rows match or not, while the left's are kept
-    /// either way. `sent_bytes` is what each side's scans send.
+    /// The join holds its build side's rows: the smaller by `sent_bytes`, what each side's scans
+    /// send. Of a SEMI or ANTI JOIN they are the right's: it stops at a left row's first match,
+    /// where with the left's held it would look for the rows of every right one. So are those of a
+    /// LEFT JOIN of equal sides, whose right side's filter these bytes leave out.
     fn of(kind: Kind, sent_bytes: [u64; 2]) -> Self {
+        let [left, right] = sent_bytes;
         let build = match kind {
-            Kind::Inner | Kind::Full => usize::from(sent_bytes[1] < sent_bytes[0]),
-            Kind::Left | Kind::Semi | Kind::Anti => 1,
+            Kind::Inner | Kind::Full => usize::from(right < left),
+            Kind::Left => usize::from(right <= left),
+            Kind::Semi | Kind::Anti => 1,
         };
         Self {
             build,
@@ -115,10 +118,14 @@ impl Roles {
     }
 }
 
-fn join_kind(kind: Kind) -> JoinKind {
+fn join_kind(kind: Kind, roles: Roles) -> JoinKind {
+    let left = match roles.build {
+        0 => Side::Build,
+        _ => Side::Probe,
+    };
     match kind {
         Kind::Inner => JoinKind::Inner,
-        Kind::Left => JoinKind::Left,
+        Kind::Left => JoinKind::Outer(left),
         Kind::Full => JoinKind::Full,
         Kind::Semi => JoinKind::Semi,
         Kind::Anti => JoinKind::Anti,
@@ -270,7 +277,7 @@ impl PlannedJoin<'_> {
         let split = &self.split;
         let sent = |at: usize| split.sides[at].renamed.clone();
         JoinProgram {
-            kind: join_kind(self.kind),
+            kind: join_kind(self.kind, roles),
             build_ports: ports[0],
             probe_ports: ports[1],
             sides: Sides {

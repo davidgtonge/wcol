@@ -14,26 +14,33 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType, MAX_G
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
-const JOIN_WIRE_VERSION: u8 = 9;
+const JOIN_WIRE_VERSION: u8 = 10;
+
+/// A side of a join: the one whose rows a table holds, or the one that probes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Build,
+    Probe,
+}
 
 /// Which rows a join keeps, of the pairs of a build row and a probe row whose keys are equal
-/// and that its residual keeps: those pairs (`Inner`); those, and each probe row of none with
-/// its build columns NULL (`Left`); those of `Left`, and each build row of none with its probe
-/// columns NULL (`Full`); each probe row of at least one, once (`Semi`); each probe row of none
-/// (`Anti`).
+/// and that its residual keeps: those pairs (`Inner`); those, and each row of one side that is in
+/// none, the other side's columns NULL (`Outer`), or of either side (`Full`); each probe row that
+/// is in at least one, once (`Semi`); each probe row that is in none (`Anti`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
-    Left,
     Full,
+    Outer(Side),
     Semi,
     Anti,
 }
 
-const KINDS: [JoinKind; 5] = [
+pub(super) const KINDS: [JoinKind; 6] = [
     JoinKind::Inner,
-    JoinKind::Left,
     JoinKind::Full,
+    JoinKind::Outer(Side::Build),
+    JoinKind::Outer(Side::Probe),
     JoinKind::Semi,
     JoinKind::Anti,
 ];
@@ -136,14 +143,33 @@ pub fn joins_on(physical: PhysicalType) -> bool {
     matches!(physical, Boolean | Int32 | Int64) || physical.is_bytes()
 }
 
+impl JoinKind {
+    /// The kind that keeps the same rows once the table holds the other side's, if one does: a
+    /// SEMI or ANTI join keeps probe rows alone.
+    pub(super) fn sides_swapped(self) -> Option<Self> {
+        match self {
+            Self::Inner | Self::Full => Some(self),
+            Self::Outer(Side::Build) => Some(Self::Outer(Side::Probe)),
+            Self::Outer(Side::Probe) => Some(Self::Outer(Side::Build)),
+            Self::Semi | Self::Anti => None,
+        }
+    }
+
+    /// Whether it keeps the build rows of no match.
+    pub(super) fn keeps_build(self) -> bool {
+        matches!(self, Self::Full | Self::Outer(Side::Build))
+    }
+}
+
 /// The place of `kind` in [`KINDS`].
 fn kind_tag(kind: JoinKind) -> u8 {
     match kind {
         JoinKind::Inner => 0,
-        JoinKind::Left => 1,
-        JoinKind::Full => 2,
-        JoinKind::Semi => 3,
-        JoinKind::Anti => 4,
+        JoinKind::Full => 1,
+        JoinKind::Outer(Side::Build) => 2,
+        JoinKind::Outer(Side::Probe) => 3,
+        JoinKind::Semi => 4,
+        JoinKind::Anti => 5,
     }
 }
 

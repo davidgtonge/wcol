@@ -562,6 +562,42 @@ fn a_row_cap_few_groups_reach_needs_no_room_for_all_it_would_keep() {
     assert_eq!(refused.class(), ErrorClass::Refused, "{refused}");
 }
 
+/// An export's merge gives up none of the room its sort needs, which its row group is held in
+/// beside: over the budget, it is refused with its own floors and opens no sink.
+#[test]
+fn an_export_that_sorts_under_a_limit_keeps_all_the_room_it_needs() {
+    let file = big_fixture(1_000);
+    let sql = "SELECT v % 5 AS k, SUM(v) AS s FROM t GROUP BY k ORDER BY s DESC LIMIT 1000000";
+    let body = format!(
+        r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#
+    );
+    let JobPlan::Parquet(Stage::Last, ParquetGraph { exec, .. }) = job(&body, &[&file], 1) else {
+        panic!("expected parquet");
+    };
+    let floors = check_budget(&exec, Order::Tiers, u64::MAX).unwrap();
+    // Each row the limit keeps takes at least its sum, an `i128`, twice.
+    let room = (2 * 2 * size_of::<i128>() * 1_000_000) as u64;
+    assert!(floors > room, "{floors}");
+    for budget in [floors - 1, floors - room] {
+        let mut asked = false;
+        let refused = run_native(
+            &exec,
+            &[Source::Memory(&file)],
+            Order::Tiers,
+            budget,
+            |_| {
+                asked = true;
+                Vec::new()
+            },
+        );
+        assert!(
+            matches!(refused, Err(NativeError::OverBudget { floors: sum, .. }) if sum == floors),
+            "within {budget} of {floors}"
+        );
+        assert!(!asked, "a refused graph opened a sink");
+    }
+}
+
 /// A hash job whose reducers spill runs longer than one run read gives the right rows.
 #[test]
 fn run_native_reads_long_spill_runs_back() {

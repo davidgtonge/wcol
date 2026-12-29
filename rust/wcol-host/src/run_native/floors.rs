@@ -149,6 +149,10 @@ fn with_less_sort_room(
         let room = finalise::sort_room(program, ports[at].sizes.budget_share)
             .map_err(|error| opened(&tasks, at, error.into()))?;
         let less = room.min(over);
+        // A merge into Parquet has none to give: its program stays as planned.
+        if less == 0 {
+            continue;
+        }
         over -= less;
         if let TaskProgram::Finaliser(program) = &mut tasks[at].program {
             if let finalise::FinaliseInput::Merge(merge) = &mut program.input {

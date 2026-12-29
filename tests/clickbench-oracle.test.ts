@@ -19,10 +19,14 @@ it("marks a query as ordered by its own ORDER BY, on its own columns", () => {
     "SELECT * FROM hits ORDER BY id",
     "(SELECT id FROM hits ORDER BY g LIMIT 2) UNION ALL (SELECT 1) ORDER BY id",
     "SELECT ' order by ' AS s, id FROM hits ORDER BY id",
+    // Rows tied on both are alike, so the first key need not be a column of theirs.
+    "SELECT g, MAX(n) AS m FROM hits GROUP BY g ORDER BY COUNT(*) DESC, m, 1",
   ]) assert.equal(ordered(sql), true, sql);
   for (const sql of [
     "SELECT id FROM hits",
     "SELECT g FROM hits ORDER BY id",
+    "SELECT g, n FROM hits ORDER BY id, g",
+    "PIVOT (SELECT g, b FROM hits) ON b USING COUNT(*) ORDER BY g",
     "WITH w AS (SELECT id FROM hits) SELECT g FROM hits ORDER BY id",
     "WITH w AS (SELECT id FROM hits ORDER BY id LIMIT 3) SELECT id FROM w",
     "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM hits",

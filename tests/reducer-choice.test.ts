@@ -44,10 +44,8 @@ describe("reducer choice", () => {
   it("plans container reducers with the instance's budget and the measured count", () => {
     const planned = containerPlanKnobs({}, "basic");
     assert.equal(planned.targetGroupBytes, 896 * MIB);
-    assert.equal(planned.hashReducers, CONTAINER_REDUCERS);
-    const own = containerPlanKnobs({ targetGroupBytes: 1024, hashReducers: 8 }, "basic");
-    assert.equal(own.targetGroupBytes, 1024);
-    assert.equal(own.hashReducers, 8);
+    assert.equal(planned.preferredReducers, CONTAINER_REDUCERS);
+    assert.equal(containerPlanKnobs({ targetGroupBytes: 1024 }, "basic").targetGroupBytes, 1024);
   });
 
   it("sizes a container's budget as its memory less 128 MiB", () => {

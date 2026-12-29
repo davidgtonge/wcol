@@ -26,6 +26,8 @@ export type JobRequest = {
   readonly maxNodes: number;
   readonly minBytesPerNode?: number;
   readonly hashReducers?: number;
+  /** The reducers this deployment would run where the request gives no count. Not the caller's to say. */
+  readonly preferredReducers?: number;
   readonly targetGroupBytes?: number;
   /** Concurrent streams a reducer may hold; omitted uses `WCOL_MAX_ACTIVE_INGRESS`. */
   readonly maxActiveIngress?: number;
@@ -129,9 +131,9 @@ export function acceptedAt(request: JobRequest, nowMs: number): JobRequest {
 
 /** The request as the planner sees it for container reducers on `instance`. */
 export function withContainerReducers(request: JobRequest, instance: ContainerInstance): JobRequest {
-  const knobs = containerPlanKnobs(request, instance);
-  const fields = { ...request.fields, ...knobs };
-  return { ...request, ...knobs, fields, body: JSON.stringify(fields) };
+  const { targetGroupBytes, preferredReducers } = containerPlanKnobs(request, instance);
+  const fields = { ...request.fields, targetGroupBytes };
+  return { ...request, targetGroupBytes, preferredReducers, fields, body: JSON.stringify(fields) };
 }
 
 /** Why `sources` may not be read here, or null. Checked before any source is fetched. */

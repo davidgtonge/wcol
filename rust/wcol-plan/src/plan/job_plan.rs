@@ -39,8 +39,8 @@ use crate::plan::late_rows::{plan_late_pick, plan_late_read};
 use crate::plan::made_rows::one_row;
 use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{
-    CrossSlot, FixedReducers, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig,
-    ReadWindow, Sink, WcolPhysicalPlan, NATIVE_GATHER_GROUP_BYTES,
+    CrossSlot, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, ReadWindow, Reducers,
+    Sink, WcolPhysicalPlan, NATIVE_GATHER_GROUP_BYTES,
 };
 #[cfg(feature = "native")]
 use crate::plan::query_dispatch::{parse_arranged, place_logical_job};
@@ -564,7 +564,7 @@ fn job_config(host: &PlanRequest) -> WcolResult<PhysicalPlannerConfig> {
         config.min_bytes_per_node = bytes;
     }
     if let Some(reducers) = host.hash_reducers {
-        config.hash_aggregate.reducers = Some(FixedReducers::new(reducers)?);
+        config.hash_aggregate.reducers = Reducers::fixed(reducers)?;
     }
     Ok(config)
 }
@@ -675,9 +675,11 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
             *gathered = bytes.max(*gathered);
         }
     }
-    if let Some(reducers) = hints.hash_reducers {
-        config.hash_aggregate.reducers = Some(FixedReducers::new(reducers)?);
-    }
+    config.hash_aggregate.reducers = match (hints.hash_reducers, hints.preferred_reducers) {
+        (Some(count), _) => Reducers::fixed(count)?,
+        (None, Some(count)) => Reducers::preferred(count)?,
+        (None, None) => Reducers::Planned,
+    };
     if let Some(memory) = hints.memory_bytes {
         config.within(memory);
     }

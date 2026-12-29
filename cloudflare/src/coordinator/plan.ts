@@ -16,10 +16,10 @@ import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { sha256Hex } from "../digest.ts";
 import { sourceBucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
-import { jobLimits, parseJobRequest, type JobRequest } from "./job-request.ts";
+import { jobLimits, parseJobRequest, withContainerReducers, type JobRequest } from "./job-request.ts";
 import type { GraphJobContext } from "./context.ts";
 import type { GraphJobEnv } from "./env.ts";
-import { descriptorKey, type DescriptorFacts, graphObjectKey, type IcebergAppend, type JobDescriptor, type PinnedSource, readDescriptor } from "./record.ts";
+import { descriptorKey, type DescriptorFacts, graphObjectKey, type GraphJobRecord, type IcebergAppend, type JobDescriptor, type PinnedSource, readDescriptor } from "./record.ts";
 import type { JobSettings } from "./settings.ts";
 
 /**
@@ -254,7 +254,7 @@ export async function loadPrepared(ctx: GraphJobContext, jobId: string, descript
 
 /** The planner request for a job: the same for each of its graphs. */
 export function planRequest(
-  request: Pick<JobRequest, "body" | "maxNodes" | "minBytesPerNode" | "hashReducers">,
+  request: Pick<JobRequest, "body" | "maxNodes" | "minBytesPerNode" | "hashReducers" | "preferredReducers">,
   footers: { fileSize: number; footer: Uint8Array }[],
   icebergTables: readonly string[] | undefined,
   append: IcebergAppend | undefined,
@@ -267,6 +267,7 @@ export function planRequest(
     maxNodes: request.maxNodes,
     minBytesPerNode: request.minBytesPerNode,
     hashReducers: request.hashReducers,
+    preferredReducers: request.preferredReducers,
   };
 }
 
@@ -282,15 +283,21 @@ export async function pinnedFooters(
   });
 }
 
-/** The next graph of a job of steps, planned from `steps`, what its steps run so far gave. */
-export async function planNext(ctx: GraphJobContext, prepared: Prepared, steps: readonly Uint8Array[]): Promise<QueryPlan> {
+/** The next graph of `record`'s job of steps, planned as its first was from `steps`, what its steps run so far gave. */
+export async function planNext(
+  ctx: GraphJobContext,
+  record: GraphJobRecord,
+  prepared: Prepared,
+  steps: readonly Uint8Array[],
+): Promise<QueryPlan> {
   const { descriptor } = prepared;
   if (descriptor.kind === "model" || descriptor.stepBody === undefined) throw new WcolError("bug", "not a job of steps");
   const job = parseJobRequest(descriptor.stepBody, jobLimits(ctx.env));
   if (job.kind === "invalid") throw new WcolError("bug", `stored job request is invalid: ${job.error}`);
+  const request = record.reducerRuntime === "container" ? withContainerReducers(job.request, record.reducerInstance) : job.request;
   const footers = await pinnedFooters(ctx.env, descriptor.sources);
   const append = descriptor.kind === "parquet" ? descriptor.append : undefined;
-  const plan = planJob(await ctx.wasm.load(), planRequest(job.request, footers, descriptor.icebergTables, append), steps);
+  const plan = planJob(await ctx.wasm.load(), planRequest(request, footers, descriptor.icebergTables, append), steps);
   if (plan.kind !== descriptor.kind) throw new WcolError("bug", `a ${descriptor.kind} job planned a ${plan.kind} graph`);
   const graph = graphOf(plan);
   if (graph) assertNoStreamFanOut(graph);

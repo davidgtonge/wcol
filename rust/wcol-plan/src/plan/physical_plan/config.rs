@@ -117,23 +117,44 @@ pub struct HashAggregateConfig {
     /// The most partitions the planner picks on its own for an aggregate written as one
     /// Parquet shard a partition, each shard's sink beside its reducers. At least 1.
     pub max_shards: u32,
-    /// The count a job fixes. `None` uses the memory estimate. One stays on gather, but for
-    /// `COUNT(DISTINCT)`s of several columns, which need two.
-    pub reducers: Option<FixedReducers>,
+    pub reducers: Reducers,
     /// Whether reducers may spill groups past their target, as they may unless a job says not: no
     /// group is then written to R2, and a plan with reducers is refused.
     pub group_spill_enabled: bool,
 }
 
-/// The reducers of an aggregate's hash exchange, or the tasks of a window's, as a job fixes
-/// them: one, which keeps the gather plan, or a power of two a scan has output streams for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FixedReducers(u32);
+/// Who counts the reducers of an aggregate's hash exchange, or the tasks of a window's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reducers {
+    /// The planner, from its memory estimate.
+    #[default]
+    Planned,
+    /// The host, which knows what it runs them on: the count, or the most below it that a scan
+    /// has output streams for.
+    Preferred(ReducerCount),
+    /// The job. One stays on gather, but for `COUNT(DISTINCT)`s of several columns, which need
+    /// two; one a scan has too few output streams for is refused.
+    Fixed(ReducerCount),
+}
 
-impl FixedReducers {
-    /// `count` as a job gives it, in its request's `hashReducers` or its host's override: the
-    /// one check of either, so no exchange meets a count it must refuse or cut down.
-    pub fn new(count: u32) -> WcolResult<Self> {
+impl Reducers {
+    pub fn preferred(count: u32) -> WcolResult<Self> {
+        ReducerCount::new(count).map(Self::Preferred)
+    }
+
+    pub fn fixed(count: u32) -> WcolResult<Self> {
+        ReducerCount::new(count).map(Self::Fixed)
+    }
+}
+
+/// One, which keeps the gather plan, or a power of two a scan has output streams for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReducerCount(u32);
+
+impl ReducerCount {
+    /// `count` as a job gives it, in its request's `hashReducers`, or its host: the one check of
+    /// any, so no exchange meets a count that no query could have.
+    fn new(count: u32) -> WcolResult<Self> {
         let cap = wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32;
         if count > cap {
             return Err(bad_input(format!(
@@ -181,7 +202,7 @@ impl Default for HashAggregateConfig {
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
             max_reducers: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
             max_shards: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
-            reducers: None,
+            reducers: Reducers::Planned,
             group_spill_enabled: true,
         }
     }
@@ -418,7 +439,14 @@ pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
     1 << (31 - cap.leading_zeros())
 }
 
-/// Reducer count when the request does not fix one: a power of two, or one, the gather plan.
+/// The reducers of each of an aggregate's families where its host prefers `count`: as many as
+/// that, while a scan has `ports` output streams for each family.
+pub(super) fn preferred_reducers(count: ReducerCount, ports: u32) -> u32 {
+    count.get().min(largest_reducer_count(ports))
+}
+
+/// Reducer count when neither the job nor its host gives one: a power of two, or one, the gather
+/// plan.
 ///
 /// Memory decides *whether* to hash-partition: groups within
 /// [`HashAggregateConfig::gather_bytes`] stay on the gather plan, where scans pre-aggregate, and

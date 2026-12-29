@@ -346,3 +346,14 @@ fn a_bad_setting_is_a_bug_that_names_it() {
     assert_eq!(said(&config), past);
     assert_eq!(PhysicalPlannerConfig::default().validate(), Ok(()));
 }
+
+/// A scan's 128 output streams are shared by an aggregate's families: a count for containers, 64
+/// of them, stands for one family and for two, which it was measured with.
+#[test]
+fn what_a_host_prefers_is_cut_to_the_streams_of_each_family() {
+    let Reducers::Preferred(count) = Reducers::preferred(64).unwrap() else {
+        panic!("not preferred");
+    };
+    let within = [1, 2, 3, 4, 5, 128].map(|families| preferred_reducers(count, 128 / families));
+    assert_eq!(within, [64, 64, 32, 32, 16, 1]);
+}

@@ -294,7 +294,7 @@ WCOL decides all of this by itself. These fields of the request overrule it:
 | `maxNodes` | The most scans at once (32) |
 | `minBytesPerNode` | The least that a scan should read. A small file then stays on few scans (64 KiB) |
 | `hashReducers` | How many reducers, in place of WCOL's estimate |
-| `reducers` | Where reducers run: `"auto"`, `"node"` for Durable Objects or `"container"`. With `"auto"`, WCOL starts 64 containers if it expects more groups than Durable Objects can hold |
+| `reducers` | Where reducers run: `"auto"`, `"node"` for Durable Objects or `"container"`. With `"auto"`, WCOL starts 64 to 128 containers if it expects more groups than Durable Objects can hold |
 | `reducerInstance` | The size of those containers: `lite`, `basic` (the default), or `standard-1` to `standard-4` |
 | `targetGroupBytes` | How large a reducer's table of groups may grow before it writes some of them to R2 |
 | `groupSpill` | `false` refuses a query that groups on reducers, which write groups to R2 when their memory is full |

@@ -681,7 +681,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   sums its floors, unless no stage but its scans has a second task: such a graph cannot shrink.
   Refused, it is planned with at most half as many joins, reducers and finalisers a stage as its
   widest had (`plan_next_within`), until one fits, one task is refused, or fewer made the sum no
-  lower. More rows then go to each task, which spills what it has no memory for. A graph that fits
+  lower. More rows then go to each task, which spills what it has no memory for; a sorted export's
+  range workers, or its root, spill nothing, and one of more rows than fit is refused as it runs. A graph that fits
   is checked once and is the plan it always was. Where none fits, the first is run, and refused
   with its own sum. A count the job fixes (`hashReducers`) stays, and so does the count of scans.
   - **So a plan depends on the memory,** and with it what the number of tasks may change: which rows an

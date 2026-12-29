@@ -1,6 +1,7 @@
 //! Planner configuration and the reducer and node-count heuristics.
 
 use super::*;
+use crate::plan::range_sort;
 use crate::plan::refusal::bad_input;
 use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
@@ -38,6 +39,9 @@ pub struct PhysicalPlannerConfig {
     pub max_nodes: u32,
     /// When a grouped aggregate's estimated state exceeds one reducer, partition it.
     pub hash_aggregate: HashAggregateConfig,
+    /// The most range workers that share their host's memory: of one, a sorted export sorts at its
+    /// root.
+    pub max_range_workers: u32,
     /// The fewest rows a query reads, once its filter has ruled out row groups by their footer
     /// bounds, for a text key to be grouped by its fingerprint
     /// ([`crate::plan::fingerprint_keys`]).
@@ -159,6 +163,7 @@ impl Default for PhysicalPlannerConfig {
             // Each scan is one input stream on a reducer, so this is also the scan ceiling.
             max_nodes: wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
+            max_range_workers: range_sort::MOST,
             fingerprint_rows: FINGERPRINT_ROWS,
             graph_rows: None,
             implied_sets: true,
@@ -282,6 +287,7 @@ impl PhysicalPlannerConfig {
         let hash = &mut self.hash_aggregate;
         hash.max_reducers = hash.max_reducers.min(tasks);
         hash.max_shards = hash.max_shards.min(tasks);
+        self.max_range_workers = self.max_range_workers.min(tasks);
     }
 
     /// Size the plan to write its share of one table's files, `plans` writing it in turn: a graph

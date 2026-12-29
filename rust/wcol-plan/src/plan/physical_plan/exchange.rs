@@ -36,9 +36,11 @@ impl Partitioning {
 /// OFFSET, which counts rows from the start of the whole answer, which no range worker sees:
 /// such an export sorts at one root, as a row top-k does. So does one by a number without footer
 /// bounds, which has no split points: on the native host, whose tasks share its memory, and
-/// elsewhere where its rows fit one worker. And so does one by a key of one value.
+/// elsewhere where its rows fit one worker. And so does one by a key of one value, and one on a
+/// host with no room for a second worker's floor.
 ///
-/// A range worker holds all its rows, for a sort does not spill.
+/// A range worker holds all its rows, as that root does, for a sort does not spill: past what memory
+/// it is granted for them, the export is refused.
 pub(super) fn range_exchange_for(
     plan: &WcolLogicalPlan,
     project: Option<&[u32]>,
@@ -64,9 +66,15 @@ pub(super) fn range_exchange_for(
     };
     let by_count = range_sort::sort_partitions(rows.source.saturating_mul(16));
     let partitions = match isolated {
-        None => by_count.max(shared_workers(bytes, config, metadata)),
+        None => {
+            let workers = by_count.max(shared_workers(bytes, config, metadata));
+            workers.min(config.max_range_workers)
+        }
         Some(bytes) => isolated_partitions(plan, by_count, bytes, metadata)?,
     };
+    if partitions < 2 {
+        return Ok(None);
+    }
     let splits = range_sample::boundaries_from_samples(&plan.sort, partitions, samples)?;
     Ok((!splits.is_empty()).then_some(splits))
 }

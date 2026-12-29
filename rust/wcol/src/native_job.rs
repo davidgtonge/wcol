@@ -281,6 +281,12 @@ pub fn default_scans(threads: usize) -> u32 {
     threads.clamp(1, MAX_STREAM_INPUT_PORTS) as u32
 }
 
+/// What one more graph is worth where every file is on this machine, in rows sent to a join
+/// ([`PlannerHints::graph_rows`]): a few milliseconds. A host with a file elsewhere says nothing: a
+/// graph waits for several requests in turn, and with each 100 ms away, steps that spared a join
+/// 5 million rows took longer than those would have.
+pub const LOCAL_GRAPH_ROWS: u64 = 100_000;
+
 /// A scan of remote files mostly waits for their server, so each worker has several to run. On four
 /// cores, with the server 10 ms away, four took 16 to 32% off four of five queries of ten million
 /// rows. Eight were 2 to 11% slower than four there, and took 18 to 27% off three of five queries
@@ -584,10 +590,14 @@ mod tests {
         .map(|file| File::open(root.join(file)).unwrap());
         let tables = [NativeTable::one("hits"), NativeTable::one("tiny")];
         let sql = "SELECT COUNT(*) FROM hits JOIN tiny ON RegionID = id WHERE n = 70";
+        let hints = PlannerHints {
+            graph_rows: Some(LOCAL_GRAPH_ROWS),
+            ..PlannerHints::native(None)
+        };
         let request = PlanRequest {
             max_nodes: 4,
             batch_rows: 1024,
-            job: json_job(&tables, sql, 10, PlannerHints::native(None)),
+            job: json_job(&tables, sql, 10, hints),
             files: [&hits, &tiny]
                 .map(|file| TableFile::Parquet(footer(file).unwrap()))
                 .into(),

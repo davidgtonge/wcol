@@ -24,7 +24,8 @@ use crate::arrow_c::ArrowTable;
 use crate::export::{self, parquet_job, write_export, Exported, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
-    default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner, NEVER,
+    default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner,
+    LOCAL_GRAPH_ROWS, NEVER,
 };
 pub use crate::open_file::{check_written_here, is_elsewhere};
 #[doc(hidden)]
@@ -286,7 +287,10 @@ impl Tables {
 impl Query {
     /// The hints of its jobs: planned for this host, within its memory.
     fn hints(&self) -> PlannerHints {
-        PlannerHints::native(Some(self.limits.memory))
+        PlannerHints {
+            graph_rows: (!self.tables.any_elsewhere()).then_some(LOCAL_GRAPH_ROWS),
+            ..PlannerHints::native(Some(self.limits.memory))
+        }
     }
 
     /// The job whose answer is its rows, at most `row_cap` of them (0: all).

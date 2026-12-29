@@ -12,31 +12,33 @@ use super::walk::{children, exprs, exprs_mut, nested, nested_mut, visit_mut};
 use super::{Expr, Ident, KeyKind, Source, Subquery, Written, MAX_LISTED};
 use wcol_predicate::CmpOp;
 
-/// The rows a set has to keep from the join for each row its steps read, and in all: a row sent to
-/// a join costs a few times one read, and a step has a cost of its own.
+/// The rows a set has to keep from the join for each row its steps read, beside what waiting for
+/// those steps is worth: a row sent to a join costs a few times one read.
 const SAVED_FOR_EACH_READ: f64 = 4.0;
-const LEAST_SAVED: f64 = 100_000.0;
 /// The part of a column's values past which testing for them drops too few rows to be worth it.
 const MOST_OF_VALUES: f64 = 0.5;
 /// The most sets one in another, each a step that waits for the last: a sale's supplier, by its
 /// nation, by its region. It also bounds the paths tried through tables all joined to each other.
 const MOST_NESTED: usize = 3;
 
-/// A test of a leaf's rows for a set, the part of them it is taken to keep, and the rows that its
-/// step reads, and those of the sets in it.
+/// A test of a leaf's rows for a set, the part of them it is taken to keep, the steps it takes, its
+/// own and those of the sets in it, and the rows they read.
 struct Set<'a> {
     test: Expr<'a>,
     keeps: f64,
+    steps: u32,
     reads: f64,
 }
 
-/// The tests worth making of each leaf's rows for the sets that `joins` imply.
-pub(super) fn implied<'a>(joins: &JoinGraph<'a, '_>) -> Vec<Expr<'a>> {
+/// The tests worth making of each leaf's rows for the sets that `joins` imply, where waiting for one
+/// more graph is worth `graph_rows` rows sent to a join.
+pub(super) fn implied<'a>(joins: &JoinGraph<'a, '_>, graph_rows: u64) -> Vec<Expr<'a>> {
     let of_leaf = |at: usize| {
         let sets = sets(at, &[], joins);
         let pays = move |set: &Set<'_>| {
             let saved = joins.leaves[at].kept * (1.0 - set.keeps);
-            saved >= LEAST_SAVED.max(SAVED_FOR_EACH_READ * set.reads)
+            let waited = graph_rows as f64 * f64::from(set.steps);
+            saved >= waited.max(SAVED_FOR_EACH_READ * set.reads)
         };
         sets.into_iter().filter(pays).map(|set| set.test)
     };
@@ -81,9 +83,10 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
             .cloned()
             .collect();
         let mut kept = small.rows * tests.iter().map(keeps).product::<f64>();
-        let mut reads = small.rows;
+        let (mut steps, mut reads) = (1, small.rows);
         for set in sets(other, &around, joins) {
             kept *= set.keeps;
+            steps += set.steps;
             reads += set.reads;
             tests.push(set.test);
         }
@@ -108,6 +111,7 @@ fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'
         Some(Set {
             test,
             keeps: keys / values,
+            steps,
             reads,
         })
     };
@@ -145,13 +149,6 @@ pub fn implied_most(query: &Written<'_>, id: usize) -> Option<u64> {
 /// keeps its number.
 pub fn left_out(query: &mut Written<'_>, id: usize) {
     leave_out(query, &|set| set.id == id);
-}
-
-/// `query` without any set a join implies.
-#[cfg(feature = "native")]
-pub fn all_left_out(query: &mut Written<'_>) {
-    leave_out(query, &|set| set.most.is_some());
-    super::unnest::renumber(query, &mut 0);
 }
 
 fn leave_out(query: &mut Written<'_>, of: &impl Fn(&Subquery<'_>) -> bool) {

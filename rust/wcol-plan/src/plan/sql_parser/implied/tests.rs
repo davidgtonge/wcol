@@ -1,4 +1,4 @@
-use super::super::order_joins::tests::arranged;
+use super::super::order_joins::tests::{arranged, arranged_with};
 use super::super::{parse_query, Names};
 use super::*;
 
@@ -78,6 +78,29 @@ fn no_set_is_tested_for_that_would_not_pay() {
         "supplier JOIN nation ON sn = nk WHERE nr = 1",
     ] {
         implies(&format!("SELECT COUNT(*) FROM {from}"), &[]);
+    }
+}
+
+/// What waiting for a graph is worth is the host's to say, and a set of three steps waits thrice.
+/// A host that says nothing waits for none.
+#[test]
+fn a_set_repays_each_graph_it_waits_for() {
+    let one = "SELECT COUNT(*) FROM lineitem JOIN supplier ON ls = sk WHERE sn = 7";
+    let three = "SELECT COUNT(*) FROM lineitem, supplier, nation, region \
+                 WHERE ls = sk AND sn = nk AND nr = rk AND rname = 1";
+    let tested = |sql: &str, graph_rows| {
+        let names = Names::default();
+        implied_most(&arranged_with(sql, &names, graph_rows), 0).is_some()
+    };
+    // Each spares the join most of lineitem's 6,000,000 rows.
+    for (graph_rows, repays) in [
+        (Some(100_000), (true, true)),
+        (Some(4_000_000), (true, false)),
+        (Some(7_000_000), (false, false)),
+        (None, (false, false)),
+    ] {
+        let found = (tested(one, graph_rows), tested(three, graph_rows));
+        assert_eq!(found, repays, "{graph_rows:?}");
     }
 }
 

@@ -42,8 +42,11 @@ pub struct PhysicalPlannerConfig {
     /// bounds, for a text key to be grouped by its fingerprint
     /// ([`crate::plan::fingerprint_keys`]).
     pub fingerprint_rows: u64,
-    /// Whether its scans test for the sets that joins imply ([`crate::plan::sql_parser`]), whose
-    /// values each holds: not on a host without the memory for them ([`Self::at_most`]).
+    /// What one more graph is worth, in rows sent to a join
+    /// ([`PlannerHints::graph_rows`](crate::plan::job::PlannerHints)).
+    pub graph_rows: Option<u64>,
+    /// Whether scans test for the sets that joins imply once steps have found them, whose values
+    /// each holds: not on a host without the memory for them ([`Self::at_most`]).
     pub implied_sets: bool,
 }
 
@@ -157,6 +160,7 @@ impl Default for PhysicalPlannerConfig {
             max_nodes: wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
             fingerprint_rows: FINGERPRINT_ROWS,
+            graph_rows: None,
             implied_sets: true,
         }
     }

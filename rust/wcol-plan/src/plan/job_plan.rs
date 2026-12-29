@@ -47,11 +47,9 @@ use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery, Table,
 };
 use crate::plan::result::check_exported;
+use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
 #[cfg(feature = "native")]
-use crate::plan::sql_parser::{all_left_out, result_types, ResultType};
-use crate::plan::sql_parser::{
-    inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql, Written,
-};
+use crate::plan::sql_parser::{result_types, ResultType};
 use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
@@ -202,7 +200,7 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
         tables.push((table.as_str(), columns.collect()));
     }
     let names = Names::default();
-    let written = parse_arranged(host.job.written(sql), &sources.shapes(), &names)?;
+    let written = parse_arranged(host.job.written(sql), &sources.shapes(), &names, None)?;
     let types = result_types(&written, tables).map_err(sql_error)?;
     if types.len() != columns.len() {
         return Err(format!("{} types for {} columns", types.len(), columns.len()).into());
@@ -238,13 +236,14 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
         return Err("only a JSON job's answer has columns".into());
     };
     let batch_rows = host.batch_rows;
-    let config = job_config(host)?;
-    let mut sources = job_tables(host)?;
-    let names = Names::default();
-    let mut written = parse_sql(job.written(sql), &sources.shapes(), &names)?;
     // What a join implies changes no column.
-    all_left_out(&mut written);
-    match next_of(written, &mut sources, &[], batch_rows, &config, None)? {
+    let config = PhysicalPlannerConfig {
+        graph_rows: None,
+        ..job_config(host)?
+    };
+    let mut sources = job_tables(host)?;
+    let sql = job.written(sql);
+    match next_graph(sql, &mut sources, &[], batch_rows, &config, None)? {
         Next::Subquery(..) => Ok(None),
         Next::OneRow(_, columns) => Ok(Some(columns)),
         Next::Query(planned) => Ok(Some(planned.columns(batch_rows, &config)?)),
@@ -438,19 +437,7 @@ fn next_graph<'s>(
     late: Option<Sink>,
 ) -> WcolResult<Next<'s>> {
     let names = Names::default();
-    let written = parse_sql(sql, &sources.shapes(), &names)?;
-    next_of(written, sources, steps, batch_rows, config, late)
-}
-
-/// [`next_graph`] of `written`, a job's query as it is planned.
-fn next_of<'s>(
-    written: Written<'_>,
-    sources: &'s mut Sources,
-    steps: &[&[u8]],
-    batch_rows: u32,
-    config: &PhysicalPlannerConfig,
-    late: Option<Sink>,
-) -> WcolResult<Next<'s>> {
+    let written = parse_sql(sql, &sources.shapes(), &names, config.graph_rows)?;
     let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
     let (written, answers, steps) = match answered {
         Answered::All(written, answers, steps) => (written, answers, steps),
@@ -691,6 +678,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
     if let Some(memory) = hints.memory_bytes {
         config.within(memory);
     }
+    config.graph_rows = hints.graph_rows;
     if let Some(rows) = hints.fingerprint_rows {
         config.fingerprint_rows = rows;
     }

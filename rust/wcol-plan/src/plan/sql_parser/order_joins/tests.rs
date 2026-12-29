@@ -35,8 +35,17 @@ fn tables() -> Vec<TableShape<'static>> {
 }
 
 pub(in super::super) fn arranged<'a>(sql: &'a str, names: &'a Names) -> Written<'a> {
+    arranged_with(sql, names, Some(100_000))
+}
+
+/// [`arranged`] for a host to which one more graph is worth `graph_rows`.
+pub(in super::super) fn arranged_with<'a>(
+    sql: &'a str,
+    names: &'a Names,
+    graph_rows: Option<u64>,
+) -> Written<'a> {
     let mut query = parse_query(sql).unwrap();
-    arrange(&mut query, &tables(), names).expect(sql);
+    arrange(&mut query, &tables(), names, graph_rows).expect(sql);
     query
 }
 
@@ -295,7 +304,7 @@ fn what_an_or_asks_of_each_table_leaves_the_estimate() {
                 shape: Some(table),
             })
             .collect();
-        order(&mut parse_query(&sql).unwrap(), &known)
+        order(&mut parse_query(&sql).unwrap(), &known, None)
     };
     let asked = "(lineitem.ls = 1 AND orders.od = 2) OR (lineitem.ls = 3 AND orders.od = 4)";
     let not_asked = "(lineitem.ls = 1 AND orders.od = 2) OR lineitem.lp = orders.oc";

@@ -272,8 +272,14 @@ pub(crate) fn parse_sql<'s>(
     sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
+    graph_rows: Option<u64>,
 ) -> WcolResult<Written<'s>> {
-    unnest(parse_arranged(sql, tables, names)?, tables, names).map_err(sql_error)
+    unnest(
+        parse_arranged(sql, tables, names, graph_rows)?,
+        tables,
+        names,
+    )
+    .map_err(sql_error)
 }
 
 /// `sql`, of `tables`, parsed, of either dialect one tree, its columns named and joins ordered
@@ -282,6 +288,7 @@ pub(crate) fn parse_arranged<'s>(
     sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
+    graph_rows: Option<u64>,
 ) -> WcolResult<Written<'s>> {
     let mut written = parse_query(sql.text)?;
     check_names(sql.text)?;
@@ -291,7 +298,7 @@ pub(crate) fn parse_arranged<'s>(
         Dialect::Trino => from_trino(&mut written, sql.text, tables, names)
             .map_err(|err| sql_error(err).context("Trino's SQL may mean another thing here"))?,
     }
-    arrange(&mut written, tables, names).map_err(sql_error)?;
+    arrange(&mut written, tables, names, graph_rows).map_err(sql_error)?;
     Ok(written)
 }
 
@@ -587,7 +594,7 @@ mod tests {
                 text: sql,
                 dialect: Dialect::DuckDb,
             };
-            parse_arranged(sql, &[], &Names::default()).map(drop)
+            parse_arranged(sql, &[], &Names::default(), None).map(drop)
         };
         for name in [
             "#0", "#k0", "#K12", "#s1.2", "#side", "#between", "#high", "#v",

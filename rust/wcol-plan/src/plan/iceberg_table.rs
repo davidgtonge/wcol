@@ -179,7 +179,7 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
         values: Box::new(|_| None),
     };
     let names = Names::default();
-    let Ok(written) = parse_sql(sql, &[shape], &names) else {
+    let Ok(written) = parse_sql(sql, &[shape], &names, None) else {
         return Vec::new();
     };
     let mut filters = Vec::new();

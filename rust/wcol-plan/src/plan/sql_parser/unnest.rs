@@ -524,7 +524,7 @@ fn prune<'a>(query: &mut Written<'a>, read: &[Ident<'a>]) -> bool {
 /// Numbers the queries nested in `query` from `next` on, each after those in it, in the order
 /// the parser closes them; a set operation's operands, whose rows are one table, one after
 /// another, after all those in them.
-pub(super) fn renumber(query: &mut Written<'_>, next: &mut usize) {
+fn renumber(query: &mut Written<'_>, next: &mut usize) {
     for (id, nested) in nested_mut(query) {
         renumber(nested, next);
         if let Some(id) = id {

@@ -54,8 +54,6 @@ use std::borrow::Cow;
 pub use ast::*;
 pub use beside::{excluded, set_joined};
 pub use functions::Function;
-#[cfg(feature = "native")]
-pub use implied::all_left_out;
 pub use implied::{implied_most, left_out};
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
@@ -126,14 +124,17 @@ pub enum KeyKind {
 }
 
 /// `query`, as parsed, of `tables`: each column named with its table ([`qualify`]) and its JOINs
-/// in the order they run ([`order_joins`]). The names it makes up are kept in `names`.
+/// in the order they run ([`order_joins`]), and tested for the sets they imply where that repays
+/// the graphs it takes, each worth `graph_rows` rows ([`implied`]). The names it makes up are kept
+/// in `names`.
 pub fn arrange<'a>(
     query: &mut Written<'a>,
     tables: &[TableShape<'_>],
     names: &'a Names,
+    graph_rows: Option<u64>,
 ) -> Result<(), PlanError> {
     qualify::qualify(query, tables, names)?;
-    order_joins::order_joins(query, tables);
+    order_joins::order_joins(query, tables, graph_rows);
     Ok(())
 }
 

@@ -177,7 +177,10 @@ pub fn staged_tables_answer<'a>(
             .collect(),
     };
     let tables: Vec<_> = tables.iter().map(named).collect();
-    let hints = PlannerHints::native(run.budget);
+    let hints = PlannerHints {
+        graph_rows: Some(native_job::LOCAL_GRAPH_ROWS),
+        ..PlannerHints::native(run.budget)
+    };
     let job = native_job::json_job(&tables, sql, 100_000, hints);
     let request = PlanRequest {
         max_nodes: run.nodes,

@@ -186,6 +186,29 @@ fn several_files_and_a_join_with_one_here_read_as_files_here() {
     assert_eq!(turned.0, expected.0);
 }
 
+/// A join of files here finds the small side's keys in a graph of their own. With either file
+/// elsewhere, where a graph waits for requests, it runs as one.
+#[test]
+fn a_join_waits_for_no_other_graph_where_a_file_is_elsewhere() {
+    let tiny = hits().with_file_name("../tests/fixtures/features/tiny.parquet");
+    let served = |file: &Path| PathBuf::from(serve_file(file, |_| "\"1\"".into()) + "/x.parquet");
+    let graphs = |big: &Path, small: &Path| {
+        let tables = [("big", big), ("small", small)];
+        let tables = tables.map(|(name, file)| Table::new(name, vec![file.to_path_buf()]));
+        let never = Until::from(Arc::new(AtomicBool::new(false)));
+        let tables = Stores::default().open(tables.into(), &never).unwrap();
+        let sql = "SELECT COUNT(*) AS n FROM big JOIN small ON RegionID = id WHERE small.n = 70";
+        let query = Query::new(Arc::new(tables), sql, Limits::new(2, 1 << 30));
+        let ran = query.json(0, Threads::new(2).into()).unwrap();
+        assert_eq!(ran.json, r#"{"columns":["n"],"rows":[[10021]]}"#);
+        ran.graphs.len()
+    };
+    let hits = hits();
+    assert_eq!(graphs(&hits, &tiny), 2);
+    assert_eq!(graphs(&hits, &served(&tiny)), 1);
+    assert_eq!(graphs(&served(&hits), &tiny), 1);
+}
+
 #[test]
 fn a_file_elsewhere_that_is_not_parquet_is_named() {
     let words = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");

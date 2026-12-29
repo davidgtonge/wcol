@@ -190,6 +190,8 @@ export type JobPlanRequest = {
   hashReducers?: number;
   /** The reducers the host would run where the job fixes none: fewer where a scan has too few output streams. */
   preferredReducers?: number;
+  /** The most reducers the host runs for one query, whoever counts them: a query that needs more is refused. */
+  maxReducers?: number;
 };
 
 /** Rows a scan decodes at a time unless the request says: `BATCH_ROWS` in `rust/wcol/src/query.rs`. */
@@ -207,7 +209,7 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
     4 + steps.reduce((n, step) => n + 4 + step.byteLength, 0) +
     12 + body.byteLength + 4 + options.footers.reduce((n, f) => n + 12 + f.footer.byteLength, 0) +
     4 + tables.reduce((n, table) => n + 4 + table.byteLength, 0) +
-    4 + append.byteLength + 12;
+    4 + append.byteLength + 16;
   const input = new Uint8Array(size);
   const view = new DataView(input.buffer);
   let at = 0;
@@ -238,6 +240,7 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
   u32(options.minBytesPerNode ?? 0);
   u32(options.hashReducers ?? 0);
   u32(options.preferredReducers ?? 0);
+  u32(options.maxReducers ?? 0);
   return input;
 }
 

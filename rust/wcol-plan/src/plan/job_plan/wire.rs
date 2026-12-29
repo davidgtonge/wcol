@@ -102,8 +102,9 @@ pub(super) fn encode_job_plan(plan: &JobPlan) -> WcolResult<Vec<u8>> {
 /// per footer `u64` file size and bytes footer (each table's in the job's order), then `u32`
 /// table count and bytes per table: its Iceberg ones, as
 /// `iceberg_table` gave them, then bytes: the table it appends to, as `iceberg_append` gave it,
-/// or none; then `u32` min bytes per node, `u32` the hash reducers the host fixes and `u32` those
-/// it prefers ([`PlannerHints::preferred_reducers`]), each 0 where the host says none.
+/// or none; then `u32` min bytes per node, `u32` the hash reducers the host fixes, `u32` those it
+/// prefers ([`PlannerHints::preferred_reducers`]) and `u32` the most it runs
+/// ([`PlannerHints::host_reducers`]), each 0 where the host says none.
 fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let mut cur = input;
     let max_nodes = take_u32(&mut cur)?;
@@ -122,6 +123,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let min_bytes_per_node = count()?.map(u64::from);
     let hash_reducers = count()?;
     job.hints.preferred_reducers = count()?;
+    job.hints.host_reducers = count()?;
     if !cur.is_empty() {
         return Err("trailing bytes after job plan request".into());
     }

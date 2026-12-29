@@ -680,6 +680,9 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
         (None, Some(count)) => Reducers::preferred(count)?,
         (None, None) => Reducers::Planned,
     };
+    if let Some(most) = hints.host_reducers {
+        config.hash_aggregate.host_reducers = most;
+    }
     if let Some(memory) = hints.memory_bytes {
         config.within(memory);
     }

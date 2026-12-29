@@ -141,6 +141,8 @@ pub struct PlannerHints {
     /// The reducers the host would run where the job fixes none, or fewer where a scan has too few
     /// output streams for as many. No field of a job's body: a host says it.
     pub preferred_reducers: Option<u32>,
+    /// The most reducers the host runs for one aggregate, whoever counts them. A host's too.
+    pub host_reducers: Option<u32>,
     /// The memory the host runs each graph within, every task's floor reserved at once.
     pub memory_bytes: Option<u64>,
     /// What waiting for one more graph is worth to the host, in rows sent to a join: unset, more
@@ -264,6 +266,7 @@ pub fn parse_hints(value: &Value) -> WcolResult<PlannerHints> {
             .transpose()
             .map_err(|_| bad_input("hashReducers does not fit"))?,
         preferred_reducers: None,
+        host_reducers: None,
         memory_bytes: count("memoryBytes")?,
         graph_rows: None,
         fingerprint_rows: count("fingerprintRows")?,

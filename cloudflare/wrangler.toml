@@ -67,8 +67,9 @@ WCOL_MAX_ACTIVE_INGRESS = "32"
 WCOL_DISPATCH_CONCURRENCY = "32"
 # High-cardinality spill can go minutes between task progress records.
 WCOL_STALL_MS = "300000"
-# Explicit `hashReducers` above this are refused. It is also the only cap on one job's
-# reducer containers: the `durable_object` container app in wrangler.node.toml has none.
+# The most hash reducers of one query. A query that needs more, or whose `hashReducers` for
+# each of its tables come to more, is refused. It is also the only cap on one job's reducer
+# containers: the `durable_object` container app in wrangler.node.toml has none.
 WCOL_MAX_REDUCERS = "128"
 # Largest container instance a job may ask for (`reducerInstance`); `standard-4` only if set.
 WCOL_MAX_CONTAINER_INSTANCE = "standard-3"

@@ -118,6 +118,9 @@ pub struct HashAggregateConfig {
     /// Parquet shard a partition, each shard's sink beside its reducers. At least 1.
     pub max_shards: u32,
     pub reducers: Reducers,
+    /// The most reducers the host runs for one aggregate, in all its families, whoever counts
+    /// them: one that needs more is refused. As many as there may be, unless the host says.
+    pub host_reducers: u32,
     /// Whether reducers may spill groups past their target, as they may unless a job says not: no
     /// group is then written to R2, and a plan with reducers is refused.
     pub group_spill_enabled: bool,
@@ -203,6 +206,7 @@ impl Default for HashAggregateConfig {
             max_reducers: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
             max_shards: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
             reducers: Reducers::Planned,
+            host_reducers: u32::MAX,
             group_spill_enabled: true,
         }
     }
@@ -440,9 +444,9 @@ pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
 }
 
 /// The reducers of each of an aggregate's families where its host prefers `count`: as many as
-/// that, while a scan has `ports` output streams for each family.
-pub(super) fn preferred_reducers(count: ReducerCount, ports: u32) -> u32 {
-    count.get().min(largest_reducer_count(ports))
+/// that, or the most below it within `most`, what each family may have.
+pub(super) fn preferred_reducers(count: ReducerCount, most: u32) -> u32 {
+    count.get().min(largest_reducer_count(most))
 }
 
 /// Reducer count when neither the job nor its host gives one: a power of two, or one, the gather

@@ -323,6 +323,59 @@ fn preferred_reducers_are_cut_where_a_fixed_count_is_refused() {
     assert!(matches!(refused, Err(PlaceError::Unsupported(_))));
 }
 
+/// What a host runs in all is shared between the families, whoever counts their reducers.
+#[test]
+fn no_more_reducers_are_planned_than_the_host_runs() {
+    let one = || vec![distinct(0)];
+    let two = || vec![distinct(0), distinct(1)];
+    let three = || vec![distinct(0), distinct(1), AggExpr::CountStar];
+    // Rows that want more reducers than there may be.
+    let mut meta = million_row_keys();
+    meta.objects[0].rows = 2_000_000_000;
+    for chunk in &mut meta.objects[0].chunks {
+        chunk.rows = 2_000_000_000;
+    }
+    let reducers = |aggregates: Vec<AggExpr>, most, reducers| {
+        let plan = grouped(vec![0, 1], vec![], aggregates);
+        let mut config = PhysicalPlannerConfig::default();
+        config.hash_aggregate.reducers = reducers;
+        config.hash_aggregate.host_reducers = most;
+        let plan = lower_on(&plan, &meta, 1, &config)?;
+        Ok(hash(&placed(plan)).map_or(1, |(_, partitions)| partitions))
+    };
+    let (planned, preferred) = (Reducers::Planned, Reducers::preferred(64).unwrap());
+    // Workers' 128 is what a scan has streams for: it changes nothing.
+    for families in [one, two, three] {
+        for count in [planned, preferred] {
+            let unbound = reducers(families(), u32::MAX, count);
+            assert_eq!(reducers(families(), 128, count), unbound);
+        }
+    }
+    for (families, each) in [(one(), 32), (two(), 16), (three(), 8)] {
+        for count in [planned, preferred] {
+            assert_eq!(reducers(families.clone(), 32, count), Ok(each));
+        }
+    }
+    let fixed = |count| Reducers::fixed(count).unwrap();
+    let past = |reducers, families, most| {
+        Err(PlaceError::ReducersPastHost {
+            reducers,
+            families,
+            most,
+        })
+    };
+    assert_eq!(reducers(three(), 32, fixed(8)), Ok(8));
+    assert_eq!(reducers(three(), 32, fixed(16)), past(16, 3, 32));
+    // Distincts of two columns need two reducers each. Those of one are gathered.
+    assert_eq!(reducers(three(), 6, planned), Ok(2));
+    assert_eq!(reducers(three(), 2, planned), past(2, 3, 2));
+    assert_eq!(reducers(one(), 1, planned), Ok(1));
+    assert_eq!(
+        reducers(three(), 4, planned).unwrap_err().to_string(),
+        "a query that groups in 3 tables with 2 hash reducers each needs 6, where at most 4 may run"
+    );
+}
+
 #[test]
 fn a_distinct_of_a_group_key_adds_no_exchange_key() {
     assert_eq!(exchange_keys(&[0], &[distinct(0)]), [0]);

@@ -33,7 +33,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       ["<code>WHERE</code>, <code>GROUP BY</code>, <code>GROUP BY ALL</code>, <code>HAVING</code>, <code>ORDER BY</code> and <code>ORDER BY ALL</code> with <code>NULLS FIRST</code> or <code>LAST</code>, <code>LIMIT</code>, <code>OFFSET</code>, <code>DISTINCT</code>, <code>DISTINCT ON</code>", EVERYWHERE],
       ["<code>WITH</code>, queries in <code>FROM</code>, <code>UNION</code>, <code>INTERSECT</code>, <code>EXCEPT</code>, <code>IN (SELECT …)</code>, and subqueries of one value", EVERYWHERE],
-      ["Rows written in the query with <code>VALUES</code>, and series with <code>generate_series</code> and <code>range</code>", EVERYWHERE],
+      ["Rows written in the query with <code>VALUES</code> or a <code>SELECT</code> without <code>FROM</code>, and series with <code>generate_series</code> and <code>range</code>", EVERYWHERE],
       ["<code>EXISTS</code>, and subqueries that refer to the outer row", EVERYWHERE],
       ["<code>SELECT *</code>, <code>SELECT t.*</code> and <code>* EXCLUDE (…)</code>, of a join too", EVERYWHERE],
       ["More groups than fit in memory", EVERYWHERE, "They go to disk: in the browser to its private storage, on Cloudflare to R2."],
@@ -84,7 +84,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
       ["Conditions as values, as <code>a &gt; b AS over</code>, and <code>IS DISTINCT FROM</code>", EVERYWHERE],
       ["<code>SQRT</code>, <code>LN</code>, <code>LOG</code>, <code>EXP</code>, <code>POWER</code>", EVERYWHERE],
       ["<code>LIKE</code>, regular expressions and common text functions, <code>REGEXP_EXTRACT</code>, <code>SPLIT_PART</code> and <code>MD5</code> among them", EVERYWHERE, "Without <code>\\B</code> and <code>\\p</code>."],
-      ["<code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>DATE_DIFF</code>, <code>STRFTIME</code>, adding an <code>INTERVAL</code>, the days from one <code>DATE</code> to another, <code>CURRENT_DATE</code>, <code>NOW()</code>, and comparing dates", EVERYWHERE],
+      ["<code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>DATE_DIFF</code>, <code>STRFTIME</code>, adding an <code>INTERVAL</code>, a <code>DATE</code> with a number of days added or taken away, the days from one <code>DATE</code> to another, <code>CURRENT_DATE</code>, <code>NOW()</code>, and comparing dates", EVERYWHERE],
       ["Functions of JSON and of lists", NOWHERE],
     ],
   },

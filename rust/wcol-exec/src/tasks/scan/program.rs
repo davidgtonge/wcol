@@ -295,6 +295,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }
         | ColumnExpr::DateSub { .. }
+        | ColumnExpr::AddDays { .. }
         | ColumnExpr::Printed { .. }
         | ColumnExpr::AddInterval { .. }
         | ColumnExpr::ByteLength { .. }

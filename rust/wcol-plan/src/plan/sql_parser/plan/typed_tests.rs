@@ -226,8 +226,12 @@ fn what_a_typed_value_does_not_mean_is_refused() {
     for sql in [
         "SELECT SUM(d) FROM t",
         "SELECT AVG(ts) FROM t",
-        "SELECT MIN(d + 1) FROM t",
-        "SELECT d + 1, COUNT(*) FROM t GROUP BY d + 1",
+        "SELECT MIN(ts + 1) FROM t",
+        "SELECT d * 2, COUNT(*) FROM t GROUP BY d * 2",
+        "SELECT 1 - d FROM t",
+        "SELECT d + d FROM t",
+        "SELECT 1 - MAX(d) FROM t",
+        "SELECT (MAX(d) + 1) * 2 FROM t",
         "SELECT LENGTH(u), COUNT(*) FROM t GROUP BY LENGTH(u)",
         "SELECT DATE_TRUNC('minute', ts) + 1, COUNT(*) FROM t GROUP BY 1",
         "SELECT COUNT(*) FROM t WHERE u LIKE 'a%'",
@@ -237,7 +241,6 @@ fn what_a_typed_value_does_not_mean_is_refused() {
         "SELECT COUNT(*) FROM t WHERE NOT regexp_matches(u, 'a')",
         "SELECT COUNT(*) FROM t WHERE n = 1 OR u ~ 'a'",
         "SELECT MAX(d) + MIN(d) FROM t",
-        "SELECT MAX(d) - MIN(n) FROM t",
         "SELECT MAX(ts) - MIN(ts) FROM t",
         "SELECT d, COUNT(*) FROM t GROUP BY d HAVING d > 3",
         "SELECT n, MAX(d) FROM t GROUP BY n HAVING MAX(d) > 1",
@@ -263,6 +266,58 @@ fn what_a_typed_value_does_not_mean_is_refused() {
          SUM(n) > 2 ORDER BY MAX(d)",
     )
     .unwrap();
+}
+
+/// What DuckDB has as an INTEGER moves a DATE, in a row or a group: a whole number of 32 bits, a cast
+/// to one, or arithmetic or a CASE of them. Column `n` is a BIGINT.
+#[test]
+fn an_integer_of_days_moves_a_date() {
+    let constant = |value| ColumnExpr::Constant(Value::Int(value));
+    let moved = |days| ColumnExpr::AddDays { column: D, days };
+    for (value, exprs) in [
+        ("d + 7", vec![constant(7), moved(8)]),
+        ("7 + d", vec![constant(7), moved(8)]),
+        ("d - 7", vec![constant(7), constant(-7), moved(9)]),
+    ] {
+        let (planned, output) = plan(&format!("SELECT {value} AS v FROM t")).expect(value);
+        let computed = planned.computed.into_iter().map(|column| column.expr);
+        assert_eq!(
+            (output[0].print, computed.collect::<Vec<_>>()),
+            (Print::Date, exprs),
+            "{value}"
+        );
+    }
+    for value in [
+        "d - CAST(n AS INTEGER)",
+        "d + CAST(n AS INTEGER) * 2",
+        "d + CASE WHEN n > 1 THEN 1 ELSE CAST(n AS INTEGER) END",
+        "d - 1 + 2",
+        "MAX(d) - 1",
+        "7 + MAX(d)",
+        "MAX(d) - MIN(CAST(n AS INTEGER))",
+        "MAX(d - 1) + 2 - 1",
+    ] {
+        let (_, output) = plan(&format!("SELECT {value} AS v FROM t")).expect(value);
+        assert_eq!(output[0].print, Print::Date, "{value}");
+    }
+    let (_, output) = plan("SELECT MAX(d) - 1 - MIN(d) AS v FROM t").unwrap();
+    assert_eq!(output[0].print, Print::Plain);
+    for refused in [
+        "d + n",
+        "d - n * 2",
+        "d + 2147483648",
+        "d + 1.5",
+        "MAX(d) - MAX(n)",
+        "MAX(d) - COUNT(*)",
+        "MAX(d) - SUM(CAST(n AS INTEGER))",
+        "MAX(d) - 0.5",
+    ] {
+        assert_eq!(
+            plan(&format!("SELECT {refused} AS v FROM t")).err(),
+            Some(PlanError::Unsupported(day::DAYS)),
+            "{refused}"
+        );
+    }
 }
 
 /// EXTRACT gives a date's or time's field as an integer, and DATE_TRUNC its start as a

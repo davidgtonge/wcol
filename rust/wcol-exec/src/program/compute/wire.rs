@@ -35,6 +35,7 @@ const STRFTIME: u8 = 19;
 const MATH: u8 = 20;
 const DATE_SUB: u8 = 21;
 const PRINTED: u8 = 22;
+const ADD_DAYS: u8 = 23;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -366,6 +367,11 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             push_var_signed(out, i64::from(months));
             push_var_signed(out, add);
         }
+        &ColumnExpr::AddDays { column, days } => {
+            out.push(ADD_DAYS);
+            push_var(out, u64::from(column));
+            push_var(out, u64::from(days));
+        }
         ColumnExpr::Strftime {
             column,
             ticks,
@@ -545,6 +551,10 @@ pub fn decode_computed(cur: &mut Cursor<'_>) -> Result<Computed, Malformed> {
             months: i32::try_from(cur.var_signed()?)
                 .map_err(|_| Malformed::Invalid("an interval's months past 32 bits"))?,
             add: cur.var_signed()?,
+        },
+        ADD_DAYS => ColumnExpr::AddDays {
+            column: cur.var_u32()?,
+            days: cur.var_u32()?,
         },
         STRFTIME => ColumnExpr::Strftime {
             column: cur.var_u32()?,

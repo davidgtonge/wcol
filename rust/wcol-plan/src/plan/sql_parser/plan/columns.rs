@@ -420,7 +420,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 unit,
                 utc: matches!(self.print(column), Print::Timestamp { utc: true, .. }),
             },
-            Some(ColumnExpr::Day { .. }) => Print::Date,
+            Some(ColumnExpr::Day { .. } | ColumnExpr::AddDays { .. }) => Print::Date,
             Some(ColumnExpr::Compare { .. }) => Print::Boolean,
             Some(ColumnExpr::Case {
                 branches,

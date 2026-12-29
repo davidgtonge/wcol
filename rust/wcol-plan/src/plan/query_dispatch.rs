@@ -159,9 +159,12 @@ pub(crate) fn computed_catalog_column(
         | ColumnExpr::Arith {
             of: Type::Float, ..
         } => true,
-        ColumnExpr::Arith { left, right, .. } | ColumnExpr::Compare { left, right, .. } => {
-            read(left)?.may_be_null() || read(right)?.may_be_null()
-        }
+        ColumnExpr::Arith { left, right, .. }
+        | ColumnExpr::Compare { left, right, .. }
+        | ColumnExpr::AddDays {
+            column: left,
+            days: right,
+        } => read(left)?.may_be_null() || read(right)?.may_be_null(),
         ColumnExpr::DateSub {
             from, to, ticks, ..
         } => {

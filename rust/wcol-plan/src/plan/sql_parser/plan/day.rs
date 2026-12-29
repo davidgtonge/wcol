@@ -4,13 +4,33 @@ use super::{fold, interval, Columns, Interval, PlanError, TYPED};
 use crate::plan::sql_parser::{CastKind, Expr};
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::kernels::compute::Format;
-use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type, Value};
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type, Value};
 use wcol_exec::program::result_columns::Print;
 
 pub(super) const FIELD: PlanError = PlanError::Unsupported(
     "a date field but year, quarter, month, week, day, a day's number, hour, minute, second, \
      millisecond and epoch",
 );
+
+/// The refusal of a DATE and a number that DuckDB does not add to one.
+pub(super) const DAYS: &str =
+    "a DATE and a number of days that is not an INTEGER, as in DuckDB: write CAST(n AS INTEGER)";
+
+/// Whether `left op right` may be of DATEs. DuckDB reads a text, or another type's NULL, beside one
+/// as something else: but the first of two DATEs may be a text.
+pub(super) fn takes_dates(op: ArithOp, left: &Expr<'_>, right: &Expr<'_>) -> bool {
+    let is_text = |expr: &Expr<'_>| matches!(expr, Expr::Str(_));
+    let is_no_null = |expr: &Expr<'_>| match expr.written_null() {
+        Some(of) => of == CastKind::Date,
+        None => *expr != Expr::Null,
+    };
+    let texts = match op {
+        ArithOp::Add => is_text(left) || is_text(right),
+        ArithOp::Sub => is_text(right),
+        _ => return false,
+    };
+    !texts && is_no_null(left) && is_no_null(right)
+}
 
 /// The field DuckDB's date functions name `name`, in lower case.
 pub(in crate::plan::sql_parser) fn field(name: &str) -> Option<DateField> {
@@ -317,5 +337,82 @@ impl Columns<'_, '_> {
             right,
             of: Type::Float,
         })
+    }
+
+    /// `left op right` where either is a DATE: the days from one to another, or a DATE so many days
+    /// on or back. `None` where neither is.
+    pub(super) fn of_dates(
+        &mut self,
+        op: ArithOp,
+        left: u32,
+        right: u32,
+    ) -> Result<Option<u32>, PlanError> {
+        let (column, days) = match (op, [left, right].map(|id| self.print(id) == Print::Date)) {
+            (_, [false, false]) => return Ok(None),
+            (ArithOp::Sub, [true, true]) => return self.days(left, right).map(Some),
+            (ArithOp::Add, [true, false]) => (left, right),
+            (ArithOp::Add, [false, true]) => (right, left),
+            (ArithOp::Sub, [true, false]) => (left, right),
+            _ => return Err(PlanError::Unsupported(TYPED)),
+        };
+        if !self.is_integer(days) {
+            return Err(PlanError::Unsupported(DAYS));
+        }
+        let days = match op {
+            ArithOp::Sub => self.negated(days)?,
+            _ => days,
+        };
+        self.add(ColumnExpr::AddDays { column, days }).map(Some)
+    }
+
+    /// DATE `left` less DATE `right`, in days: of 64 bits, as two infinite ones are further apart
+    /// than 32 hold.
+    fn days(&mut self, left: u32, right: u32) -> Result<u32, PlanError> {
+        let to = CastTo::Int64;
+        let left = self.add(ColumnExpr::Cast { column: left, to })?;
+        self.add(ColumnExpr::Arith {
+            op: ArithOp::Sub,
+            left,
+            right,
+            of: Type::Int,
+        })
+    }
+
+    /// Integer `id` of 32 bits, less than none where it is more.
+    fn negated(&mut self, id: u32) -> Result<u32, PlanError> {
+        if let Some(value) = self.constant(id) {
+            return self.add(ColumnExpr::Constant(Value::Int(-value)));
+        }
+        let left = self.add(ColumnExpr::Constant(Value::Int(0)))?;
+        self.add(ColumnExpr::Arith {
+            op: ArithOp::Sub,
+            left,
+            right: id,
+            of: Type::Int,
+        })
+    }
+
+    /// Whether DuckDB has column `id` as an INTEGER or a narrower type.
+    pub(super) fn is_integer(&self, id: u32) -> bool {
+        self.print(id) == Print::Plain
+            && match self.expr(id) {
+                Some(&ColumnExpr::Cast { to, .. }) => {
+                    matches!(to, CastTo::Int32 | CastTo::TryInt32)
+                }
+                Some(&ColumnExpr::Arith {
+                    left,
+                    right,
+                    of: Type::Int,
+                    ..
+                }) => self.is_integer(left) && self.is_integer(right),
+                Some(ColumnExpr::Case {
+                    branches,
+                    otherwise,
+                    of: Type::Int,
+                }) => (branches.iter().map(|branch| branch.then))
+                    .chain(*otherwise)
+                    .all(|value| self.is_integer(value)),
+                _ => self.narrow(id),
+            }
     }
 }

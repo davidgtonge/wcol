@@ -54,6 +54,10 @@ pub enum DateField {
     DayOfYear,
     /// Of a minute, its seconds' among them.
     Millisecond,
+    /// The number of its month or quarter, counted on through the years: how many of either lie
+    /// between two dates is one such number less the other.
+    MonthNumber,
+    QuarterNumber,
 }
 
 /// What a date or time column counts since 1970-01-01: a DATE's days, or a TIMESTAMP's unit.

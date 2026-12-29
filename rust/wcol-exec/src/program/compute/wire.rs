@@ -78,7 +78,7 @@ const CASTS: [Cast; 10] = [
 const DIGIT_CASTS: [fn(u8) -> CastTo; 3] = [CastTo::Digits, CastTo::TryDigits, CastTo::Shortened];
 /// The most digits an integer is sure to have room for.
 const MAX_DIGITS: u8 = 18;
-const FIELDS: [DateField; 12] = [
+const FIELDS: [DateField; 14] = [
     DateField::Year,
     DateField::Month,
     DateField::Day,
@@ -91,6 +91,8 @@ const FIELDS: [DateField; 12] = [
     DateField::IsoDayOfWeek,
     DateField::DayOfYear,
     DateField::Millisecond,
+    DateField::MonthNumber,
+    DateField::QuarterNumber,
 ];
 const MATCHES: [Matches; 2] = [Matches::First, Matches::All];
 const ENDS: [Ends; 3] = [Ends::Both, Ends::Start, Ends::End];
@@ -213,6 +215,8 @@ fn field_tag(field: DateField) -> u8 {
         DateField::IsoDayOfWeek => 9,
         DateField::DayOfYear => 10,
         DateField::Millisecond => 11,
+        DateField::MonthNumber => 12,
+        DateField::QuarterNumber => 13,
     }
 }
 

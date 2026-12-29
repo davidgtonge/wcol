@@ -629,12 +629,7 @@ fn date_part(
         DateField::Hour => (3600, 24),
         DateField::Minute => (60, 60),
         DateField::Second => (1, 60),
-        // One loop for the fields of a day: which of them it is costs a row little.
-        _ => {
-            return checked(one, out, present, kept, |x, _| {
-                Some(day_part(field, x.div_euclid(per_day)))
-            })
-        }
+        _ => return day_part(one, out, present, kept, field, per_day),
     };
     if per_second == 0 {
         return checked(one, out, present, kept, |_, _| Some(0));
@@ -645,23 +640,53 @@ fn date_part(
     })
 }
 
-/// The `field` of `day`, counted from 1970-01-01, that its time does not change.
-fn day_part(field: DateField, day: i64) -> i64 {
+/// [`date_part`] of a `field` that its time does not change. Each has [`checked`]'s loop to
+/// itself: asking on every row which of them it is costs a tenth of the conversion.
+fn day_part(
+    one: Both<'_, i64>,
+    out: &mut [i64],
+    present: &mut [u8],
+    kept: impl Fn(usize) -> bool,
+    field: DateField,
+    per_day: i64,
+) -> Option<usize> {
+    let day = |x: i64| x.div_euclid(per_day);
+    let civil = |x: i64| civil_from_days(day(x));
     match field {
-        DateField::Week => (day_of_year(monday(day) + 3) - 1) / 7 + 1,
-        DateField::DayOfWeek => days_since_monday(day + 1),
-        DateField::IsoDayOfWeek => days_since_monday(day) + 1,
-        DateField::DayOfYear => day_of_year(day),
-        _ => {
-            let (year, month, day) = civil_from_days(day);
-            match field {
-                DateField::Year => year,
-                DateField::Quarter => (month - 1) / 3 + 1,
-                DateField::Month => month,
-                _ => day,
-            }
+        DateField::Year => checked(one, out, present, kept, |x, _| Some(civil(x).0)),
+        DateField::Quarter => checked(one, out, present, kept, |x, _| Some(quarter(civil(x).1))),
+        DateField::Month => checked(one, out, present, kept, |x, _| Some(civil(x).1)),
+        DateField::MonthNumber => checked(one, out, present, kept, |x, _| {
+            let (year, month, _) = civil(x);
+            Some(year * 12 + month)
+        }),
+        DateField::QuarterNumber => checked(one, out, present, kept, |x, _| {
+            let (year, month, _) = civil(x);
+            // Toward zero, as DuckDB counts them: before year 1 a quarter's months are not alike.
+            Some((year * 12 + month - 1) / 3)
+        }),
+        DateField::Week => checked(one, out, present, kept, |x, _| {
+            Some((day_of_year(monday(day(x)) + 3) - 1) / 7 + 1)
+        }),
+        DateField::DayOfYear => checked(one, out, present, kept, |x, _| Some(day_of_year(day(x)))),
+        DateField::DayOfWeek | DateField::IsoDayOfWeek => {
+            // From a Sunday's 0, or from a Monday's 1.
+            let (ahead, first) = if field == DateField::DayOfWeek {
+                (1, 0)
+            } else {
+                (0, 1)
+            };
+            checked(one, out, present, kept, |x, _| {
+                Some(days_since_monday(day(x) + ahead) + first)
+            })
         }
+        _ => checked(one, out, present, kept, |x, _| Some(civil(x).2)),
     }
+}
+
+/// The quarter that `month` of a year is in, both counted from 1.
+fn quarter(month: i64) -> i64 {
+    (month - 1) / 3 + 1
 }
 
 /// Each row's date or time, counting `ticks`, down to the start of its `field`, as DuckDB's
@@ -760,8 +785,8 @@ fn whole_fields(field: DateField, from: (i64, i64), to: (i64, i64)) -> Option<i6
         |per_day: i64| (days.checked_mul(per_day)?).checked_add(time / (NANOS_A_DAY / per_day));
     match field {
         DateField::Year => Some(whole_months(from, to) / 12),
-        DateField::Quarter => Some(whole_months(from, to) / 3),
-        DateField::Month => Some(whole_months(from, to)),
+        DateField::Quarter | DateField::QuarterNumber => Some(whole_months(from, to) / 3),
+        DateField::Month | DateField::MonthNumber => Some(whole_months(from, to)),
         DateField::Week => Some(days / 7),
         DateField::Hour => of_a_day(24),
         DateField::Minute => of_a_day(1440),
@@ -793,8 +818,8 @@ fn whole_months(from: (i64, i64), to: (i64, i64)) -> i64 {
 fn first_day(field: DateField, day: i64) -> i64 {
     let months = match field {
         DateField::Year => 12,
-        DateField::Quarter => 3,
-        DateField::Month => 1,
+        DateField::Quarter | DateField::QuarterNumber => 3,
+        DateField::Month | DateField::MonthNumber => 1,
         DateField::Week => return monday(day),
         _ => return day,
     };

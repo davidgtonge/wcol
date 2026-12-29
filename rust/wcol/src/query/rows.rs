@@ -38,9 +38,9 @@ impl Planned {
 }
 
 impl Query {
-    /// Plan it, but run none of it.
-    pub fn planned(self) -> WcolResult<Planned> {
-        let request = self.request(self.rows_job(0), BATCH_ROWS);
+    /// Plan it to run on `threads`, but run none of it.
+    pub fn planned(self, threads: Threads) -> WcolResult<Planned> {
+        let request = self.request(self.rows_job(0, threads.into()), BATCH_ROWS);
         let first = plan_rows(&request, &[], None)?;
         let other;
         let columns = match last_graph(&first) {
@@ -86,7 +86,7 @@ impl Query {
         stop: &AtomicBool,
         begin: impl FnOnce(Vec<Column>, usize) -> WcolResult<To>,
     ) -> WcolResult<()> {
-        let request = self.request(self.rows_job(0), BATCH_ROWS);
+        let request = self.request(self.rows_job(0, threads.into()), BATCH_ROWS);
         let next = |steps: &[&[u8]], most_tasks| plan_rows(&request, steps, most_tasks);
         self.run(threads.into(), stop, |on| {
             let planned;
@@ -362,7 +362,7 @@ mod tests {
                 ..Runner::new(&[], threads.into())
             };
             let query = query(*memory);
-            let request = query.request(query.rows_job(0), BATCH_ROWS);
+            let request = query.request(query.rows_job(0, threads.into()), BATCH_ROWS);
             let fits = |most_tasks| {
                 let job = plan_rows(&request, &[], most_tasks).unwrap();
                 let room = Room::of(*memory, job.exec());

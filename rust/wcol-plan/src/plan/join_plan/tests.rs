@@ -7,7 +7,9 @@ use super::*;
 use crate::plan::execution_graph::{
     EdgeStream, EdgeTransport, ExecutionGraph, ExecutionTask, SlotId, TaskProgram,
 };
-use crate::plan::physical_plan::{CrossSlot, HashAggregateConfig, ROWS_PER_REDUCER};
+use crate::plan::physical_plan::{
+    CrossSlot, HashAggregateConfig, ROWS_FOR_SPEED, ROWS_PER_REDUCER,
+};
 use crate::plan::query_dispatch::parse_sql;
 use crate::plan::sql_parser::{inline, Names};
 use crate::plan::subquery::{answer_subqueries, Answered};
@@ -265,6 +267,38 @@ fn the_join_task_count_is_a_power_of_two_within_the_reducer_cap() {
     assert_eq!(join_task_count(0, 3 * ROWS_PER_REDUCER, &hash), 4.min(most));
     let target = hash.table_bytes();
     assert_eq!(join_task_count(3 * target, 0, &hash), 4.min(most));
+}
+
+/// A join of rows enough for more tasks has one for each thread, and no more until a task would
+/// join more than the most: past the threads, tasks only take turns.
+#[test]
+fn a_joins_tasks_fill_the_threads_and_do_not_pass_them() {
+    let on = |threads, max_reducers| HashAggregateConfig {
+        join_tasks_for_speed: threads,
+        max_reducers,
+        ..HashAggregateConfig::default()
+    };
+    let most = HashAggregateConfig::default().max_reducers;
+    let tasks = |rows, threads| join_task_count(0, rows, &on(Some(threads), most));
+    assert_eq!(tasks(ROWS_FOR_SPEED, 4), 1);
+    assert_eq!(tasks(ROWS_FOR_SPEED + 1, 4), 2);
+    assert_eq!(tasks(2 * ROWS_FOR_SPEED + 1, 4), 4);
+    assert_eq!(tasks(4 * ROWS_FOR_SPEED + 1, 4), 4);
+    assert_eq!(tasks(4 * ROWS_FOR_SPEED + 1, 8), 8);
+    // Six threads have four tasks: a count is a power of two.
+    assert_eq!(tasks(4 * ROWS_FOR_SPEED, 6), 4);
+    // Whatever the threads, a task joins no more than its most.
+    assert_eq!(tasks(4 * ROWS_PER_REDUCER + 1, 4), 8);
+    // On one thread, or where the host does not say, a join has as many as its rows need.
+    for threads in [None, Some(1)] {
+        let tasks = |rows| join_task_count(0, rows, &on(threads, most));
+        assert_eq!(
+            (tasks(ROWS_PER_REDUCER), tasks(ROWS_PER_REDUCER + 1)),
+            (1, 2)
+        );
+    }
+    // A graph planned with fewer tasks has no more for its threads.
+    assert_eq!(join_task_count(0, ROWS_PER_REDUCER, &on(Some(8), 2)), 2);
 }
 
 /// On Workers a small join runs whole on the coordinator; a larger one's joins and scans each on a

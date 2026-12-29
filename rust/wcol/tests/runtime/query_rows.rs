@@ -233,7 +233,7 @@ fn run(asked: &Asked) -> Ended {
     if let Some(odd) = odd {
         return Wrong(format!("a value that is not of {odd}"));
     }
-    let planned = match query.planned() {
+    let planned = match query.planned(Threads::new(2)) {
         Ok(planned) => Arc::new(planned),
         Err(why) => return Wrong(format!("not planned: {why}")),
     };

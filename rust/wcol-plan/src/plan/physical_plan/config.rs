@@ -114,6 +114,10 @@ pub struct HashAggregateConfig {
     /// combine it in several families; it refuses the plan instead of going past this. An
     /// explicit `reducers` is bounded only by the stream limit. At least 1.
     pub max_reducers: u32,
+    /// The most tasks a join gets to be faster, where its rows need no more than fewer: one for
+    /// each [`ROWS_FOR_SPEED`] of them. `None` where the host says nothing of its threads, as
+    /// Workers and the browser do not: a join then has the tasks its rows need.
+    pub join_tasks_for_speed: Option<u32>,
     /// The most partitions the planner picks on its own for an aggregate written as one
     /// Parquet shard a partition, each shard's sink beside its reducers. At least 1.
     pub max_shards: u32,
@@ -204,6 +208,7 @@ impl Default for HashAggregateConfig {
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
             max_reducers: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
+            join_tasks_for_speed: None,
             max_shards: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
             reducers: Reducers::Planned,
             host_reducers: u32::MAX,
@@ -435,6 +440,9 @@ pub(crate) const NATIVE_GATHER_GROUP_BYTES: u64 = 8 * 1024 * 1024;
 /// ~6M rows per reducer kept full-hits RegionID ingest to ~4s.
 pub(crate) const ROWS_PER_REDUCER: u64 = 8 * 1024 * 1024;
 
+/// The probe rows worth a join task of their own while a thread has none.
+pub(crate) const ROWS_FOR_SPEED: u64 = 512 * 1024;
+
 /// Largest power of two the host can fan out to (reducers are a scan's output stream ports).
 pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
     let cap = max_reducers
@@ -481,7 +489,8 @@ pub(crate) fn auto_reducer_count(
 
 /// How many tasks a hash join runs: enough that each holds at most
 /// [`HashAggregateConfig::table_bytes`] of the build side's `build_bytes`, and joins at most
-/// [`ROWS_PER_REDUCER`] of the probe side's `probe_rows`, as a power of two the host fans out
+/// [`ROWS_PER_REDUCER`] of the probe side's `probe_rows`; or one for each [`ROWS_FOR_SPEED`] of
+/// them, within [`HashAggregateConfig::join_tasks_for_speed`]. A power of two the host fans out
 /// to, at most `max_reducers`: a task spills what it has no memory for.
 pub(crate) fn join_task_count(
     build_bytes: u64,
@@ -490,7 +499,9 @@ pub(crate) fn join_task_count(
 ) -> u32 {
     let memory = build_bytes.div_ceil(hash.table_bytes().max(1));
     let input = probe_rows.div_ceil(ROWS_PER_REDUCER);
-    let need = memory.max(input).max(1).next_power_of_two();
+    let quick = u64::from(hash.join_tasks_for_speed.map_or(1, largest_reducer_count));
+    let speed = probe_rows.div_ceil(ROWS_FOR_SPEED).min(quick);
+    let need = memory.max(input).max(speed).max(1).next_power_of_two();
     let largest = largest_reducer_count(hash.max_reducers);
     u32::try_from(need).map_or(largest, |need| need.min(largest))
 }

@@ -2,6 +2,7 @@ use super::wire::encode_job_plan;
 use super::*;
 use crate::plan::execution_graph::ExecutionGraph;
 use crate::plan::job::{parse_hints, PlannerHints};
+use crate::plan::physical_plan::join_task_count;
 use std::sync::Arc;
 use wcol_data::error::ErrorClass;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -207,6 +208,27 @@ fn a_native_host_gathers_fewer_groups_whatever_its_tables_hold() {
     assert_eq!(gathered(r#"{"host":"native"}"#), 8);
     let fixed = r#"{"host":"native","targetGroupBytes":268435456}"#;
     assert_eq!(gathered(fixed), 8);
+}
+
+/// One join of 16 million rows has a task for each of the threads its host says it has. Where a
+/// host says nothing, it is planned as on one thread.
+#[test]
+fn a_join_has_tasks_for_the_threads_its_host_says_it_has() {
+    let tasks = |threads| {
+        let mut config = PhysicalPlannerConfig::default();
+        let hints = PlannerHints {
+            threads,
+            ..PlannerHints::native(None)
+        };
+        apply_planner_hints(&mut config, &hints).unwrap();
+        join_task_count(0, 16 << 20, &config.hash_aggregate)
+    };
+    assert_eq!([None, Some(1), Some(4), Some(8)].map(tasks), [2, 2, 4, 8]);
+    // Workers and the browser plan from a job's body, which has no threads.
+    assert_eq!(
+        hinted(r#"{"threads":8}"#).unwrap().join_tasks_for_speed,
+        None
+    );
 }
 
 #[test]

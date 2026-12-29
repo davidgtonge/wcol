@@ -148,6 +148,8 @@ pub struct PlannerHints {
     /// What waiting for one more graph is worth to the host, in rows sent to a join: unset, more
     /// than any it would spare. A host says it where nothing its graphs read is over a network.
     pub graph_rows: Option<u64>,
+    /// The threads the host runs a graph's tasks on together (none: it does not say).
+    pub threads: Option<u32>,
     /// The fewest rows a query reads for a text key to be grouped by its fingerprint.
     pub fingerprint_rows: Option<u64>,
 }
@@ -269,6 +271,7 @@ pub fn parse_hints(value: &Value) -> WcolResult<PlannerHints> {
         host_reducers: None,
         memory_bytes: count("memoryBytes")?,
         graph_rows: None,
+        threads: None,
         fingerprint_rows: count("fingerprintRows")?,
     })
 }

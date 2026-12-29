@@ -179,6 +179,7 @@ fn parse_args() -> Result<Args, String> {
         hints: PlannerHints {
             host: Host::Native,
             graph_rows: Some(LOCAL_GRAPH_ROWS),
+            threads: u32::try_from(executor.workers()).ok(),
             memory_bytes: budget.or(hints.memory_bytes).filter(|&bytes| bytes > 0),
             ..hints
         },

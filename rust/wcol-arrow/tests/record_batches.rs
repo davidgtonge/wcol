@@ -321,7 +321,7 @@ fn a_computed_date_or_timestamp_is_one() {
 fn a_kept_plan_reads_the_clock_as_it_runs() {
     let orders = "tests/fixtures/features/orders.parquet";
     let sql = "SELECT NOW() AS at FROM t LIMIT 1";
-    let planned = Arc::new(open(orders, sql).unwrap().planned().unwrap());
+    let planned = Arc::new(open(orders, sql).unwrap().planned(Threads::new(1)).unwrap());
     let run = || {
         let rows = planned_batches(planned.clone(), Threads::new(1), Arc::default()).unwrap();
         let rows: Vec<_> = rows.map(Result::unwrap).collect();

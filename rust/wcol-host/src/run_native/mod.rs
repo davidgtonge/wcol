@@ -85,6 +85,16 @@ pub enum Executor {
     Threads(Threads),
 }
 
+impl Executor {
+    /// How many tasks it runs at once.
+    pub fn workers(self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Threads(threads) => threads.workers.max(1),
+        }
+    }
+}
+
 impl From<Order> for Executor {
     fn from(order: Order) -> Self {
         Self::Single(order)

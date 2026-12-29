@@ -294,10 +294,11 @@ impl Tables {
 }
 
 impl Query {
-    /// The hints of its jobs: planned for this host, within its memory.
-    fn hints(&self) -> PlannerHints {
+    /// The hints of its jobs: planned for this host, to run on `executor` within its memory.
+    fn hints(&self, executor: Executor) -> PlannerHints {
         PlannerHints {
             graph_rows: (!self.tables.any_elsewhere()).then_some(LOCAL_GRAPH_ROWS),
+            threads: u32::try_from(executor.workers()).ok(),
             ..PlannerHints::native(Some(self.memory()))
         }
     }
@@ -307,9 +308,14 @@ impl Query {
         self.tables.memory_beside(self.limits.memory)
     }
 
-    /// The job whose answer is its rows, at most `row_cap` of them (0: all).
-    fn rows_job(&self, row_cap: u32) -> Job {
-        json_job(&self.tables.named(), &self.sql, row_cap, self.hints())
+    /// The job whose answer is its rows, at most `row_cap` of them (0: all), to run on `executor`.
+    fn rows_job(&self, row_cap: u32, executor: Executor) -> Job {
+        json_job(
+            &self.tables.named(),
+            &self.sql,
+            row_cap,
+            self.hints(executor),
+        )
     }
 
     /// `job` as it is asked for now: each run is of its own time.
@@ -354,7 +360,7 @@ impl Query {
     /// the `wcol` command, which prints it: programs take rows ([`Query::answer`]).
     #[doc(hidden)]
     pub fn json(&self, row_cap: u32, executor: Executor) -> WcolResult<JobRun> {
-        let request = self.request(self.rows_job(row_cap), BATCH_ROWS);
+        let request = self.request(self.rows_job(row_cap, executor), BATCH_ROWS);
         self.run(executor, &NEVER, |on| {
             run_job(on, &request, &plan(&request)?)
         })
@@ -377,7 +383,7 @@ impl Query {
             &self.sql,
             &target,
             row_group_rows,
-            self.hints(),
+            self.hints(executor),
         );
         let request = self.request(job, export::BATCH_ROWS);
         let whole = self.run(executor, stop, |on| {

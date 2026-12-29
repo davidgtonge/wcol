@@ -42,7 +42,8 @@ impl Footers {
         let objects: Vec<&Object> = tables.iter().flatten().collect();
         let files = concurrent::map(&objects, REQUESTS, |object| {
             self.0.get(object.to_string(), || {
-                let (file, plan) = open_parquet(s3, Object::clone(object), until)?;
+                // Its end is not kept: the cache has a small file whole from the first read of it.
+                let (file, plan) = open_parquet(s3, Object::clone(object), false, until)?;
                 let bytes = plan_bytes(&plan);
                 let plan = Arc::new(plan);
                 Ok((bytes, Arc::new(DataFile { file, plan })))

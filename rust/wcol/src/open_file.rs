@@ -37,7 +37,8 @@ pub(crate) enum Place {
         /// The version that was opened.
         version: FileVersion,
     },
-    /// A read of it fails if it is no longer the version that was opened.
+    /// A read of it, but for what is kept of the version that was opened, fails if its server no
+    /// longer has that version.
     #[cfg_attr(
         not(feature = "remote"),
         expect(dead_code, reason = "only the `remote` feature opens a file elsewhere")
@@ -58,6 +59,8 @@ pub trait RemoteVersion: RangeRead {
     fn size(&self) -> u64;
     /// Whether its server, which is asked `until` then, has this version still.
     fn is_current(&self, until: &Until) -> WcolResult<bool>;
+    /// The bytes of it that are kept in memory.
+    fn held_bytes(&self) -> u64;
     /// [`RangeRead::read_exact_at`], waited for `until` then.
     fn read_until(&self, buf: &mut [u8], offset: u64, until: &Until) -> WcolResult<()>;
 }

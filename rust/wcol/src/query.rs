@@ -229,6 +229,15 @@ impl Tables {
             .any(|open| matches!(open.from, Place::Elsewhere { .. }))
     }
 
+    /// What a query of them has left of `memory` bytes, beside what is kept there of files elsewhere.
+    pub fn memory_beside(&self, memory: u64) -> u64 {
+        let held = self.open_files().map(|open| match &open.from {
+            Place::Elsewhere { file, .. } => file.held_bytes(),
+            Place::Here { .. } | Place::Memory(_) => 0,
+        });
+        memory.saturating_sub(held.sum())
+    }
+
     /// The scans of a query on `workers` within `memory` bytes, if it is not told.
     pub fn scans(&self, workers: usize, memory: u64) -> u32 {
         match self.any_elsewhere() {
@@ -286,7 +295,12 @@ impl Tables {
 impl Query {
     /// The hints of its jobs: planned for this host, within its memory.
     fn hints(&self) -> PlannerHints {
-        PlannerHints::native(Some(self.limits.memory))
+        PlannerHints::native(Some(self.memory()))
+    }
+
+    /// What each of its graphs runs within.
+    fn memory(&self) -> u64 {
+        self.tables.memory_beside(self.limits.memory)
     }
 
     /// The job whose answer is its rows, at most `row_cap` of them (0: all).
@@ -319,7 +333,7 @@ impl Query {
         let ran = read(&[&self.tables], |files| {
             let sources: Vec<Source> = files.iter().map(|file| file.source()).collect();
             run(&Runner {
-                memory: self.limits.memory,
+                memory: self.memory(),
                 stop,
                 ..Runner::new(&sources, executor)
             })

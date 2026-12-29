@@ -1,8 +1,26 @@
-use super::super::{parse_query, unnest, Written};
+use super::super::{parse_query, unnest, TableShape, Written};
+use super::FEW_ROWS;
+use wcol_data::catalog::MAX_GROUP_KEYS;
 
+/// `sql` rewritten, of a table of more than a few rows.
 fn rewritten(sql: &str) -> Written<'_> {
+    rewritten_of(sql, FEW_ROWS + 1)
+}
+
+fn rewritten_of(sql: &str, rows: u64) -> Written<'_> {
     let query = parse_query(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-    unnest(query, &[], Box::leak(Box::default())).unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    let table = TableShape {
+        name: "t",
+        columns: vec!["a", "b", "c", "d"],
+        #[cfg(feature = "trino")]
+        alike: Vec::new(),
+        joins_on: vec![true; 4],
+        is_bytes: vec![false; 4],
+        rows,
+        values: Box::new(|_| None),
+    };
+    let names = Box::leak(Box::default());
+    unnest(query, &[table], names).unwrap_or_else(|err| panic!("{sql}: {err:?}"))
 }
 
 fn unions(query: &Written<'_>) -> usize {
@@ -64,5 +82,28 @@ fn a_query_that_several_groupings_read_runs_once() {
     ] {
         let query = rewritten(query);
         assert_eq!((unions(&query), query.from.with.len()), (1, 1), "{query:?}");
+    }
+}
+
+/// A few rows are grouped by several values at once, unless that cannot compute an aggregate.
+#[test]
+fn a_few_rows_have_one_grouping_if_it_can() {
+    let medians = |count| {
+        let medians: Vec<_> = (0..count).map(|at| format!("MEDIAN(b + {at})")).collect();
+        format!("SELECT a, {} FROM t GROUP BY a", medians.join(", "))
+    };
+    let (most, more) = (medians(MAX_GROUP_KEYS - 1), medians(MAX_GROUP_KEYS));
+    for (sql, few) in [
+        (
+            "SELECT a, MEDIAN(b), MEDIAN(c), COUNT(DISTINCT d) FROM t GROUP BY a",
+            0,
+        ),
+        (&most, 0),
+        (&more, 1),
+        ("SELECT MEDIAN(b), STDDEV(c) FROM t", 1),
+        ("SELECT MEDIAN(b), COUNT(DISTINCT 1) FROM t", 1),
+    ] {
+        assert_eq!(unions(&rewritten_of(sql, FEW_ROWS)), few, "{sql}");
+        assert_eq!(unions(&rewritten(sql)), 1, "{sql}");
     }
 }

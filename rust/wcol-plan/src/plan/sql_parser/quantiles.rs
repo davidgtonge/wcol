@@ -20,9 +20,10 @@ use super::unnest::{derived, nests, reads};
 use super::walk::{children, children_mut, exprs, nested_mut};
 use super::{
     AggFn, BinOp, Expr, Fraction, Function, Ident, Names, Number, NumberKind, OrderItem, PlanError,
-    Quantile, QuantileOf, Query, SelectItem, SetOp, SetOpKind, Source, Stem, Subquery, TruthsOf,
-    Window, Written,
+    Quantile, QuantileOf, Query, SelectItem, SetOp, SetOpKind, Source, Stem, Subquery, TableShape,
+    TruthsOf, Window, Written,
 };
+use wcol_data::catalog::MAX_GROUP_KEYS;
 use wcol_exec::program::types::KeyOrder;
 use wcol_predicate::CmpOp;
 
@@ -54,30 +55,38 @@ pub(super) fn is_high(expr: &Expr<'_>) -> bool {
 /// The WITH queries in scope, by name, and whether each [`joins`].
 type Scope<'a> = Vec<(Ident<'a>, bool)>;
 
+/// The most rows of a job's tables that are grouped by several values at once. Of so few, a
+/// grouping for each value ([`apart`]) costs more in planning and steps than it can save.
+const FEW_ROWS: u64 = 100_000;
+
 /// `query`, and each query nested in it, with its quantiles [`counted`], [`apart`] where they are
-/// of several values.
+/// of several values. `tables` are those of the job.
 pub(super) fn quantiles_counted<'a>(
     query: &mut Written<'a>,
+    tables: &[TableShape<'_>],
     names: &'a Names,
 ) -> Result<(), PlanError> {
-    counted_within(query, &Vec::new(), names)
+    let rows = (tables.iter()).fold(0u64, |rows, table| rows.saturating_add(table.rows));
+    counted_within(query, &Vec::new(), rows <= FEW_ROWS, names)
 }
 
-/// [`quantiles_counted`] of `query`, `outer` the WITH queries around it.
+/// [`quantiles_counted`] of `query`, `outer` the WITH queries around it, `few` if the job's tables
+/// have [`FEW_ROWS`].
 fn counted_within<'a>(
     query: &mut Written<'a>,
     outer: &Scope<'a>,
+    few: bool,
     names: &'a Names,
 ) -> Result<(), PlanError> {
     let scope = scope(query, outer);
     if exprs(query).into_iter().any(has_quantile) {
-        *query = match apart(query, &scope, names)? {
+        *query = match apart(query, &scope, few, names)? {
             Some(apart) => apart,
             None => counted(query, names)?,
         };
     }
     for (_, nested) in nested_mut(query) {
-        counted_within(nested, &scope, names)?;
+        counted_within(nested, &scope, few, names)?;
     }
     Ok(())
 }
@@ -145,11 +154,12 @@ fn counted<'a>(query: &Written<'a>, names: &'a Names) -> Result<Written<'a>, Pla
 /// `query` over a UNION ALL of a grouping for each value its quantiles are of, which are then of
 /// one value each, and a grouping for its other aggregates, the rows of each NULL in the others'
 /// columns: a key's rows come together again as GROUP BY has them. `None` where one grouping
-/// will do, and where each would run a join or a subquery again: they read the source again, but
-/// for a query there ([`share_source`]).
+/// will do, as it does for `few` rows if it can compute them all, and where each would run a join
+/// or a subquery again: they read the source again, but for a query there ([`share_source`]).
 fn apart<'a>(
     query: &Written<'a>,
     scope: &Scope<'a>,
+    few: bool,
     names: &'a Names,
 ) -> Result<Option<Written<'a>>, PlanError> {
     let source = &query.from.source;
@@ -186,6 +196,9 @@ fn apart<'a>(
         .filter(|(_, at)| *at == Some(values.len()))
         .collect();
     if values.len() == 1 && others.iter().all(|(item, _)| folds(&item.expr)) {
+        return Ok(None);
+    }
+    if few && one_grouping_can(parts.group_by.len(), inner) {
         return Ok(None);
     }
 
@@ -234,6 +247,16 @@ fn value_of<'e, 'a>(aggregate: &'e Expr<'a>) -> Option<&'e Expr<'a>> {
         } => Some(arg),
         _ => None,
     }
+}
+
+/// Whether rows grouped by `keys` keys and every value that `aggregates` are computed from have
+/// all of those ([`Parts::aggregate`]).
+fn one_grouping_can(keys: usize, aggregates: &[SelectItem<'_>]) -> bool {
+    let values = || aggregates.iter().filter_map(|item| value_of(&item.expr));
+    let spread = |item: &SelectItem<'_>| has_spread(&item.expr);
+    keys + values().count() <= MAX_GROUP_KEYS
+        && !values().any(is_value)
+        && !aggregates.iter().any(spread)
 }
 
 /// Whether `aggregate` of the rows is one of the same of any parts of them.

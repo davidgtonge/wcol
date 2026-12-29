@@ -462,7 +462,7 @@ impl JoinTask {
         // The NULL row goes with the last chunk: pushed to them all in one batch, it would
         // double that batch's vectors.
         if let Some(last) = chunks.last_mut() {
-            last.push_null_row()?;
+            last.push_null_row();
         }
         let rows = OwnedWcolBatch::concat(&chunks.iter().collect::<Vec<_>>())?;
         drop(chunks);

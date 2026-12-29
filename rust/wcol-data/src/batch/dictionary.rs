@@ -188,6 +188,7 @@ impl DictEntries {
     }
 
     /// INT64 entries.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn int64(values: &[i64]) -> Self {
         Self::Int64(Arc::new(
             values.iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -195,6 +196,7 @@ impl DictEntries {
     }
 
     /// DOUBLE entries.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn double(values: &[f64]) -> Self {
         Self::Double(Arc::new(
             values.iter().flat_map(|v| v.to_le_bytes()).collect(),

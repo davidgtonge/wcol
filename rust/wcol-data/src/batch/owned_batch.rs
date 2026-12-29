@@ -130,7 +130,7 @@ impl OwnedWcolBatch {
 
     /// One more row, NULL in every column: a value of zero (an empty string, id 0), not
     /// present.
-    pub fn push_null_row(&mut self) -> WcolResult<()> {
+    pub fn push_null_row(&mut self) {
         for col in &mut self.columns {
             match &mut col.data {
                 OwnedData::I64(IntVec::I64(v)) => v.push(0),
@@ -147,7 +147,6 @@ impl OwnedWcolBatch {
             col.present.push(0);
         }
         self.row_count += 1;
-        Ok(())
     }
 }
 

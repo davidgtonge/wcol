@@ -236,7 +236,7 @@ impl JoinTask {
             return self.next_rows();
         };
         let mut present = self.no_rows.probe.clone();
-        present.push_null_row()?;
+        present.push_null_row();
         let mut views = Vec::new();
         let mut rows = OwnedWcolBatch::empty();
         rows.refill_from(&present.view_with(&mut views), &vec![0; unmatched.len()])?;

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use wcol_data::catalog::Logical;
 use wcol_data::error::ErrorClass;
 
 use super::*;
@@ -17,9 +18,12 @@ use wcol_predicate::Predicate;
 
 /// The feature matrix's `tiny.parquet`: eight rows, `n` repeated and NULL.
 fn tiny() -> Plan {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/features/tiny.parquet");
-    open_plan(&path).unwrap().1
+    fixture("tiny.parquet")
+}
+
+fn fixture(name: &str) -> Plan {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/features");
+    open_plan(&folder.join(name)).unwrap().1
 }
 
 /// The graph of `sql`, a JOIN of table `hits`, `footer`, by a host of 4 nodes whose slots
@@ -385,15 +389,60 @@ fn a_full_join_drops_no_row_of_a_side() {
     }
 }
 
-/// After a SEMI or ANTI JOIN its right side's columns are gone, as DuckDB has them.
+/// After a SEMI or ANTI JOIN its right side's columns are gone, as DuckDB has them, for a window
+/// too.
 #[test]
 fn a_semi_join_s_right_columns_are_refused_after_it() {
     for sql in [
         "SELECT b.id FROM hits a SEMI JOIN hits b ON a.n = b.n",
         "SELECT a.id FROM hits a ANTI JOIN hits b ON a.n = b.n WHERE b.id > 1",
+        "SELECT a.id, RANK() OVER (ORDER BY b.id) AS r FROM hits a SEMI JOIN hits b ON a.n = b.n",
+        "SELECT b.id, RANK() OVER (ORDER BY a.id) AS r FROM hits a ANTI JOIN hits b ON a.n = b.n",
     ] {
         let refused = plan(sql, tiny(), CrossSlot::Thread).unwrap_err();
         assert_eq!(refused.class(), ErrorClass::Refused, "{sql}: {refused}");
+        assert_eq!(
+            refused.to_string(),
+            "a column of a SEMI or ANTI JOIN's right side after the join",
+            "{sql}"
+        );
+    }
+}
+
+/// A window's own column is made of the joined rows, of no side.
+#[test]
+fn a_window_runs_over_a_semi_join_s_rows() {
+    for join in ["SEMI", "ANTI"] {
+        let sql = format!(
+            "SELECT a.id, RANK() OVER (PARTITION BY a.g ORDER BY a.n + 1) AS r \
+             FROM hits a {join} JOIN hits b ON a.n = b.n ORDER BY r"
+        );
+        let planned = plan(&sql, tiny(), CrossSlot::Thread);
+        assert!(planned.is_ok(), "{join}: {:?}", planned.err());
+    }
+}
+
+/// The key a side computes is sent as the type of the file's column beside it, in one unit with
+/// it. A day beside an instant is refused: its midnight is a time zone's.
+#[test]
+fn a_computed_key_has_the_type_of_the_column_beside_it() {
+    let times = |on: &str| {
+        let sql = format!("SELECT a.id FROM hits a JOIN hits b ON {on}");
+        plan(&sql, fixture("times.parquet"), CrossSlot::Thread)
+    };
+    for (on, logical) in [
+        ("CAST(a.ts AS DATE) = b.d", Logical::Date),
+        ("b.d = CAST(a.ts AS DATE)", Logical::Date),
+        ("a.d = b.ts", fixture("times.parquet").leaves[3].logical),
+    ] {
+        let exec = times(on).unwrap();
+        let (_, program) = joins(&exec)[0];
+        let of = |column: u32| program.catalog[column as usize].logical;
+        assert_eq!(of(program.keys[0].build), logical, "{on}");
+        assert_eq!(of(program.keys[0].probe), logical, "{on}");
+    }
+    for on in ["CAST(a.tz AS DATE) = b.d", "a.d = b.tz", "a.ts = b.tz"] {
+        assert_eq!(times(on).unwrap_err().class(), ErrorClass::Refused, "{on}");
     }
 }
 

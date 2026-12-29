@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_host::run_native::{Executor, Threads};
+use wcol_host::run_native::{Executor, Order, Threads};
 
 const PEOPLE: &str = "tests/fixtures/features/people.parquet";
 const CITIES: &str = "tests/fixtures/features/cities.parquet";
@@ -18,14 +18,14 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The answer to `sql` over `tables`, each by its name and files, on one thread, so that rows
-/// that tie are the same ones each time.
+/// The answer to `sql` over `tables`, each by its name and files. Its tasks run in one order, so
+/// that rows in any order, and those that tie, are the same each time.
 fn answer(tables: &[(&str, &[&str])], sql: &str) -> WcolResult<String> {
     let files = |files: &[&str]| files.iter().map(|file| root().join(file)).collect();
     let tables = tables.iter().map(|(name, of)| Table::new(*name, files(of)));
     let tables = Arc::new(Tables::open(tables.collect())?);
     let query = Query::new(tables, sql, Limits::new(2, 1 << 30));
-    let ran = query.json(0, Executor::Threads(Threads::new(1)))?;
+    let ran = query.json(0, Executor::Single(Order::Tiers))?;
     Ok(ran.json)
 }
 

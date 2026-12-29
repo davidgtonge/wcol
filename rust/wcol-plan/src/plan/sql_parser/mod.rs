@@ -40,6 +40,7 @@ mod ranks;
 #[cfg(feature = "native")]
 mod result_types;
 mod scalar;
+mod series;
 mod split;
 #[cfg(test)]
 mod tests;
@@ -68,10 +69,11 @@ pub(crate) use nest_join::UNEQUATED;
 use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
+pub use series::Series;
 #[cfg(feature = "trino")]
 pub use trino::{from_trino, Alike};
 pub use unnest::unnest;
-pub use values::{value_name, written};
+pub use values::written;
 
 /// The most values a set is listed as, for an IN to test.
 pub const MAX_LISTED: u64 = 65_536;

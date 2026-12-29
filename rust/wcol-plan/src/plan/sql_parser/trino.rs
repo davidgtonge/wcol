@@ -8,8 +8,8 @@
 use super::lexer::{Lexer, TokKind};
 use super::walk::{children, children_mut, exprs_mut, has_query, size, visit_queries};
 use super::{
-    AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, Names as MadeUp, PlanError,
-    Query, SelectItem, Source, TableShape, TruthsOf, Written,
+    AggFn, BinOp, CastType, Expr, Function, Ident, Join, JoinKind, MadeRows, Names as MadeUp,
+    PlanError, Query, SelectItem, Source, TableShape, TruthsOf, Written,
 };
 use regex::Pattern;
 
@@ -261,7 +261,8 @@ impl<'c, 'a> Names<'c, 'a> {
                 Source::Nested { columns, .. } if !columns.is_empty() => {
                     return Err("a list of column names");
                 }
-                Source::Values(_) => return Err("VALUES"),
+                Source::Made(MadeRows::Values(_)) => return Err("VALUES"),
+                Source::Made(MadeRows::Series(_)) => return Err("a generate_series or range"),
                 Source::Named(_) | Source::Nested { .. } | Source::SetOp(_) | Source::OneRow => {}
             }
         }

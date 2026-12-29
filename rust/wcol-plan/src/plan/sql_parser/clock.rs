@@ -135,7 +135,7 @@ fn names_given<'a>(query: &Written<'a>, given: &mut Vec<Ident<'a>>) {
         match source {
             Source::Join(join) => sources.extend([&join.left.source, &join.right.source]),
             Source::Nested { columns, .. } => given.extend(columns),
-            Source::Named(_) | Source::SetOp(_) | Source::Values(_) | Source::OneRow => {}
+            Source::Named(_) | Source::SetOp(_) | Source::Made(_) | Source::OneRow => {}
         }
     }
 }

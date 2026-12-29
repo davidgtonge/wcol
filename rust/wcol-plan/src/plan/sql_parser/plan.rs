@@ -51,7 +51,9 @@ pub use columns::{null_print, null_type};
 pub(super) use day::field as date_field;
 pub use decimal::NumberKind;
 pub(super) use exact::{exact_number, timestamp, Exact};
-pub(super) use interval::{moved, unit as interval_unit, Interval, DAY as MICROS_PER_DAY};
+pub(super) use interval::{
+    moved, unit as interval_unit, written as interval, Interval, DAY as MICROS_PER_DAY,
+};
 pub(super) use literal::expr_to_literal;
 pub(super) use output::{output_name, unfiltered};
 #[cfg(feature = "trino")]
@@ -312,7 +314,7 @@ pub fn plan_lowered_join<'a>(
     let mut cols = Columns::new(columns);
     let on = match &query.from {
         Reads::Join(join) => join_on(join.on.as_ref(), &mut cols)?,
-        Reads::Table(_) | Reads::Values(_) => JoinOn::default(),
+        Reads::Table(_) | Reads::Made(_) => JoinOn::default(),
     };
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,

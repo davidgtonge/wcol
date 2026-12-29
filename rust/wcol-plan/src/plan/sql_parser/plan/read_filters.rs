@@ -35,7 +35,7 @@ pub fn read_filters<'a>(
                 query.where_.iter().flat_map(terms).cloned().collect(),
             )];
         }
-        Reads::Table(_) | Reads::Values(_) => return Vec::new(),
+        Reads::Table(_) | Reads::Made(_) => return Vec::new(),
         Reads::Join(join) => join,
     };
     let sides = (0..2).filter(|&at| same_name(join.sides[at].0, table));

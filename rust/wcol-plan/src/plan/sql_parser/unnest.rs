@@ -14,7 +14,7 @@
 use super::beside::{exists_joins, joins_apart};
 use super::constants::constant_keys;
 use super::cut::cut_ranks;
-use super::exists::{exists_to_in, semi_join};
+use super::exists::{exists_alone, exists_to_in, semi_join};
 use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
 };
@@ -54,6 +54,7 @@ pub fn unnest<'a>(
     names: &'a Names,
 ) -> Result<Written<'a>, PlanError> {
     no_from(&mut query);
+    exists_alone(&mut query);
     rewrite(&mut query, &Vec::new(), tables, names)?;
     check_equated(&query)?;
     quantiles_counted(&mut query, tables, names)?;

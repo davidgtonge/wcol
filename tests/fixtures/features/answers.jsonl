@@ -1081,6 +1081,26 @@
 {"id":"S116","rows":[[0]]}
 {"id":"S117","rows":[[5]]}
 {"id":"S118","rows":[[0]]}
+{"id":"EA1","ordered":true,"rows":[[0],[1],[2]]}
+{"id":"EA2","rows":[]}
+{"id":"EA3","rows":[[40,0]]}
+{"id":"EA4","ordered":true,"rows":[[1]]}
+{"id":"EA5","rows":[[1,0,"some",40]]}
+{"id":"EA6","rows":[[0,1,0,1,0,1]]}
+{"id":"EA7","ordered":true,"rows":[[1,1,0,0,0]]}
+{"id":"EA8","rows":[[1,0,0,1]]}
+{"id":"EA9","rows":[[1,0,1,0]]}
+{"id":"EA10","rows":[[1,0,0,1]]}
+{"id":"EA11","rows":[[40]]}
+{"id":"EA12","ordered":true,"rows":[["open",12],["paid",11],["void",11],[null,6]]}
+{"id":"EA13","rows":[[40]]}
+{"id":"EA14","rows":[[40]]}
+{"id":"EA15","error":"Binder Error: Referenced column \"nope\" not found in FROM clause!"}
+{"id":"EA16","rows":[["full"]]}
+{"id":"EA17","rows":[[40,0,40]]}
+{"id":"EA18","rows":[[38,0],[39,0]]}
+{"id":"EA19","rows":[[1,40]]}
+{"id":"EA20","rows":[[7]]}
 {"id":"S119","rows":[[4]]}
 {"id":"S301","ordered":true,"rows":[["a",3,1,10,8,8,10],["b",2,0,null,null,null,null],["c",1,1,60,6,6,60],[null,2,0,null,null,null,null]]}
 {"id":"S302","rows":[["a",3,2],["b",2,0],[null,2,0]]}

@@ -1593,6 +1593,29 @@ fn names_every_table_a_query_reads() {
     assert_eq!(named(sql), "a b w");
 }
 
+/// Each once, however it is written, and one quoted name with a point in it apart from both.
+#[test]
+#[cfg(feature = "iceberg")]
+fn names_every_table_with_its_schema() {
+    let read = |sql| {
+        let read = super::tables_read(sql).unwrap().into_iter();
+        let mut read: Vec<_> = read
+            .map(|parts| parts.join("|").to_ascii_lowercase())
+            .collect();
+        read.sort_unstable();
+        read
+    };
+    let sql = r#"WITH orders AS (SELECT staging.orders.a FROM staging.orders)
+                 SELECT * FROM orders JOIN "Staging"."Orders" AS s ON s.a = orders.a
+                 JOIN cat . marts . b ON b.a > (SELECT MIN(a) FROM "staging.orders")"#;
+    assert_eq!(
+        read(sql),
+        ["cat|marts|b", "orders", "staging.orders", "staging|orders"]
+    );
+    assert_eq!(read("SELECT 'a.b', c.d FROM c"), ["c"]);
+    assert!(super::tables_read("SELECT a FROM b.").is_err());
+}
+
 #[test]
 #[cfg(feature = "iceberg")]
 fn a_table_may_be_named_with_its_database() {

@@ -10,8 +10,8 @@ use super::quantiles::has_quantile;
 use super::unnest::nests;
 use super::walk::{children, exprs, visit_mut};
 use super::{
-    Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem, Source, Stem, TableShape,
-    Written,
+    is_with_schema, own_name, Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem,
+    Source, Stem, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -48,6 +48,11 @@ impl<'a, 't> Side<'a, 't> {
             columns,
             shared: Vec::new(),
         }
+    }
+
+    /// Whether the query may call it `table`: one in a schema by its own name too.
+    fn is(&self, table: Ident<'_>) -> bool {
+        (self.name).is_some_and(|name| same_name(name, table) || same_name(own_name(name), table))
     }
 
     fn has(&self, column: Ident<'_>) -> bool {
@@ -293,8 +298,7 @@ fn side_named<'s, 'a, 't>(
     scope: &'s Scope<'_, 'a, 't>,
     table: Ident<'_>,
 ) -> Result<&'s Side<'a, 't>, PlanError> {
-    let own = |side: &&Side<'a, 't>| side.name.is_some_and(|name| same_name(name, table));
-    let mut sides = scope.sides.iter().filter(own);
+    let mut sides = scope.sides.iter().filter(|side| side.is(table));
     match (sides.next(), sides.next()) {
         (Some(side), None) => Ok(side),
         (None, _) => Err(PlanError::UnknownTable(table.0.into())),
@@ -593,6 +597,13 @@ impl<'a: 't, 't> Naming<'_, 'a, 't> {
                     }
                     false
                 }
+                Expr::Qualified { table, column } => {
+                    match called(self.scope, *table, *column) {
+                        Ok(name) => *table = name,
+                        Err(err) => named = Err(err),
+                    }
+                    false
+                }
                 Expr::Agg { arg, .. } if !aliases.is_empty() => {
                     named = self.name(arg, &[], false);
                     false
@@ -608,6 +619,35 @@ impl<'a: 't, 't> Naming<'_, 'a, 't> {
             }
         });
         named
+    }
+}
+
+/// What names the table that `column` is said to be of: the nearest that the query may call
+/// `table`, if either has a schema's name, and else `table`.
+fn called<'a>(
+    scope: &Scope<'_, 'a, '_>,
+    table: Ident<'a>,
+    column: Ident<'a>,
+) -> Result<Ident<'a>, PlanError> {
+    let mut next = Some(scope);
+    while let Some(scope) = next {
+        let mut names = (scope.sides.iter().filter(|side| side.is(table))).filter_map(|s| s.name);
+        let in_schema = |name: &Ident<'_>| is_with_schema(name.0);
+        match (names.next(), names.next()) {
+            (None, _) => next = scope.outer,
+            (Some(name), None) => return Ok(Some(name).filter(in_schema).unwrap_or(table)),
+            (Some(name), Some(other)) if in_schema(&name) || in_schema(&other) => {
+                return Err(PlanError::AmbiguousColumn {
+                    name: format!("{}.{}", table.0, column.0).into(),
+                    could_be: format!("of {} or {}", name.0, other.0).into(),
+                });
+            }
+            (Some(_), Some(_)) => return Ok(table),
+        }
+    }
+    match is_with_schema(table.0) {
+        true => Err(PlanError::UnknownTable(table.0.into())),
+        false => Ok(table),
     }
 }
 

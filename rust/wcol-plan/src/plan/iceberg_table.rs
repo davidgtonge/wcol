@@ -25,7 +25,8 @@ use crate::plan::job_plan::{take_byte_list, take_job, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
 use crate::plan::query_dispatch::{leaf_columns, parse_sql};
 use crate::plan::sql_parser::{
-    inline, names_read, read_filters, subquery, Answer, Ident, Names, Nesting, Sql, TableShape,
+    inline, names_read, read_filters, subquery, with_schema, Answer, Ident, Names, Nesting, Sql,
+    TableShape,
 };
 use crate::plan::TableFile;
 
@@ -154,6 +155,38 @@ fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
 pub fn tables_named(sql: &str) -> WcolResult<Vec<&str>> {
     let names = names_read(sql)?;
     Ok(names.into_iter().map(|name| name.0).collect())
+}
+
+/// A table as a query names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedTable {
+    /// The schema it is in, after the catalog that is in: none of one named alone.
+    pub within: Vec<String>,
+    pub name: String,
+}
+
+impl NamedTable {
+    /// What its host calls it, for the query to find it.
+    pub fn called(&self) -> String {
+        match self.within.is_empty() {
+            true => self.name.clone(),
+            false => {
+                let parts = self.within.iter().chain([&self.name]);
+                with_schema(&parts.map(String::as_str).collect::<Vec<_>>())
+            }
+        }
+    }
+}
+
+/// As [`tables_named`], for a host whose tables are in schemas: each once, however often `sql`
+/// names it.
+pub fn tables_read(sql: &str) -> WcolResult<Vec<NamedTable>> {
+    let read = crate::plan::sql_parser::tables_read(sql)?.into_iter();
+    let table = |mut within: Vec<String>| {
+        let name = within.pop()?;
+        Some(NamedTable { within, name })
+    };
+    Ok(read.filter_map(table).collect())
 }
 
 /// `sql` with the tables that it names `within` a catalog and database named alone

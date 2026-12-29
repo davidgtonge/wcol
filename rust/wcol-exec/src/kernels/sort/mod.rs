@@ -161,11 +161,11 @@ impl GatheredRows {
         !(self.columns.iter()).any(|col| matches!(col.data, ColData::Picked { .. }))
     }
 
-    /// Put the rows in `order`, which names each of them, their columns too: one is copied at a
-    /// time and let go before the next, and none if the rows lie in that order.
+    /// Put the rows in `order`, which names each that goes on, their columns too: one is copied at
+    /// a time and let go before the next. None is copied if the rows lie in that order. A sorted
+    /// `order` says so only where no earlier step gave them one, which may have dropped some.
     pub(crate) fn arrange(&mut self, order: &[usize]) -> WcolResult<()> {
-        self.order = None;
-        if order.is_sorted() {
+        if self.order.take().is_none() && order.is_sorted() {
             return Ok(());
         }
         for at in 0..self.columns.len() {

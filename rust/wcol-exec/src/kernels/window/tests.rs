@@ -778,6 +778,16 @@ fn rows_that_leave_are_put_in_the_first_windows_order_once() {
     assert_eq!(by_id(&cut, 0..5), kept);
 }
 
+#[test]
+fn rows_kept_are_arranged_though_they_lie_in_order() {
+    let mut rows = GatheredRows::gather(vec![batch(&[P, O])], &[]).unwrap();
+    rows.keep(vec![0, 2, 5]);
+    rows.arrange(&rows.order()).unwrap();
+    let out = rows.next_batch(usize::MAX).unwrap().unwrap();
+    assert_eq!(cells(&out, 0), strings(&["1", "1", "2"]));
+    assert_eq!(cells(&out, 1), strings(&["5", "7", "NULL"]));
+}
+
 /// The bounds of ROWS frames before, around and after a row, and past its partition's edges.
 const BOUNDS: [Option<i64>; 8] = [
     None,

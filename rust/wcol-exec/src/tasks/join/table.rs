@@ -159,7 +159,9 @@ impl BuildTable {
 
 /// The most distinct texts a build column may have to be held as ids of them, and the most bytes
 /// of them. Finding them takes less than [`JOINED_TEXT_BYTES`], the task's room for a joined
-/// batch's text, which it has none of yet; and a column that has more is soon given up.
+/// batch's text, which it has none of yet; the ids, 4 bytes a build row, take the room of the
+/// batches the rows were copied from, so those must be dropped first. A column that has more is
+/// soon given up.
 const MOST_ENTRIES: usize = 1 << 13;
 const MOST_ENTRY_BYTES: usize = 256 << 10;
 

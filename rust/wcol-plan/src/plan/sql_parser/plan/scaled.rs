@@ -24,10 +24,10 @@ pub(super) const ROUNDED: &str =
     "ROUND of a DECIMAL to fewer places than it has: write ROUND(CAST(x AS DOUBLE), 1)";
 
 /// The most digits after its point a DECIMAL of 64 bits has.
-const MAX_SCALE: u8 = 18;
+pub(super) const MAX_SCALE: u8 = 18;
 
 /// 10^`scale`.
-fn units(scale: u8) -> Result<i64, PlanError> {
+pub(super) fn units(scale: u8) -> Result<i64, PlanError> {
     10i64.checked_pow(scale.into()).ok_or(PAST)
 }
 
@@ -43,7 +43,7 @@ pub(in crate::plan::sql_parser) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)>
     Some((i64::try_from(exact.digits).ok()?, scale))
 }
 
-fn is_written(expr: &Expr<'_>) -> bool {
+pub(super) fn is_written(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Int(_) => true,
         Expr::Number(number) => matches!(number, Number::Written(_)) && !number.is_double(),
@@ -347,7 +347,7 @@ impl Columns<'_, '_> {
     }
 
     /// [`Self::rescaled`], a column that prints as the DECIMAL it is.
-    fn printed(&mut self, id: u32, from: u8, to: u8) -> Result<u32, PlanError> {
+    pub(super) fn printed(&mut self, id: u32, from: u8, to: u8) -> Result<u32, PlanError> {
         let id = self.rescaled(id, from, to)?;
         let print = Some(Print::Decimal { scale: to });
         match (self.scale(id), self.constant(id)) {

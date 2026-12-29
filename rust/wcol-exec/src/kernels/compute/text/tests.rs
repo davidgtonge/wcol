@@ -351,6 +351,8 @@ fn maps_give_what_duckdb_does() {
             "HELLO, ΩΜΈΓΑ ẞ ᾼ ᾈ ŉ ǰ ﬃ Ȿ I",
         ),
         (TextMap::Upper, "", ""),
+        (TextMap::Md5, "", "d41d8cd98f00b204e9800998ecf8427e"),
+        (TextMap::Md5, "é", "66ddcd97cfdeabb2f6fb8a999b4bc76f"),
         (
             trim(Ends::Both, " é\u{3000}"),
             "\u{3000} éa éb\u{3000}é ",
@@ -407,6 +409,7 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
     let maps = [
         TextMap::Lower,
         TextMap::Upper,
+        TextMap::Md5,
         trim(Ends::Both, " \u{3000}"),
         trim(Ends::Start, " a"),
         trim(Ends::End, "Ωß"),

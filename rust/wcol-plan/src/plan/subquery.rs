@@ -40,6 +40,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::compute::{Ticks, Type};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
+use wcol_exec::tasks::finalise::coordinator::ExportColumn;
 use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
@@ -326,19 +327,23 @@ fn answer_each<'a>(
             );
             continue;
         }
-        let cut = nested.query.limit.is_some_and(|rows| rows <= MAX_LISTED);
-        let step = match nesting {
-            Nesting::Operand { first, count } => {
-                let operand = |id| {
-                    let found = subquery(&written, id, &answers).map_err(sql_error)?;
-                    found.ok_or_else(|| WcolError::from("a UNION's operands are not numbered"))
-                };
-                let operands = (first..first + count).map(operand);
-                let operands = operands.collect::<WcolResult<_>>()?;
-                plan_operand(operands, id - first, sources, batch_rows, config)?
+        if let Nesting::Operand { first, count } = nesting {
+            let operand = |id| {
+                let found = subquery(&written, id, &answers).map_err(sql_error)?;
+                found.ok_or_else(|| WcolError::from("a UNION's operands are not numbered"))
+            };
+            let operands = (first..first + count).map(operand);
+            let operands = operands.collect::<WcolResult<_>>()?;
+            for (id, step) in (first..).zip(plan_union(operands, sources, batch_rows, config)?) {
+                let (footers, columns) = given.take(step)?;
+                let table = sources.add(first, &footers, columns)?;
+                check_excluded(&written, id, sources.table(&table)?)?;
+                answers.push(Answer::Table(table));
             }
-            _ => plan_nested(nested, sources, batch_rows, config)?,
-        };
+            continue;
+        }
+        let cut = nested.query.limit.is_some_and(|rows| rows <= MAX_LISTED);
+        let step = plan_nested(nested, sources, batch_rows, config)?;
         if nesting == Nesting::Listed && !cut && may_be_past_cap(&step.1) {
             if let Some(joined) = set_joined(&written, id) {
                 let answer = answer_set(&joined, &answers, sources, given, batch_rows, config)?;
@@ -350,13 +355,8 @@ fn answer_each<'a>(
             }
         }
         let (rows, columns) = given.take(step)?;
-        let table = match nesting {
-            Nesting::Table => Some(id),
-            Nesting::Operand { first, .. } => Some(first),
-            _ => None,
-        };
-        if let Some(table) = table {
-            let table = sources.add(table, &rows, columns)?;
+        if nesting == Nesting::Table {
+            let table = sources.add(id, &rows, columns)?;
             check_excluded(&written, id, sources.table(&table)?)?;
             answers.push(Answer::Table(table));
             continue;
@@ -435,7 +435,9 @@ fn answer_set(
 /// and that has a NULL.
 fn check_excluded(written: &Written<'_>, id: usize, table: &SourceTable) -> WcolResult<()> {
     let null = |column: &CatalogColumn| column.may_be_null();
-    if excluded(written, id) && table.files().catalog()?.iter().any(null) {
+    // A set has one column, which spares a look through the whole query for any other table.
+    let one = table.files().leaves()?.len() == 1;
+    if one && excluded(written, id) && table.files().catalog()?.iter().any(null) {
         return Err(refused(
             "NOT IN of a set past an IN list's cap that has a NULL, which keeps no row",
         ));
@@ -443,33 +445,32 @@ fn check_excluded(written: &Written<'_>, id: usize, table: &SourceTable) -> Wcol
     Ok(())
 }
 
-/// The graph of operand `at` of a UNION ALL's `operands`, which writes its rows as they all write
-/// theirs, to one table ([`union_columns`]).
-fn plan_operand(
+/// The step of each of a UNION ALL's `operands`, which write their rows to one table
+/// ([`union_columns`]). Each is planned to learn what it writes, and again where that makes its
+/// query another: its NULLs typed, or its integers cast to the table's floats.
+/// A job's steps keep no plan, so this runs again for each of them.
+fn plan_union(
     mut operands: Vec<Inlined<'_>>,
-    at: usize,
     sources: &Sources,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<Step> {
-    let plan = |operand: &Inlined<'_>| plan_nested(operand.clone(), sources, batch_rows, config);
-    let written = |operands: &[Inlined<'_>]| -> WcolResult<(Vec<_>, Vec<_>)> {
-        let mut files = Vec::with_capacity(operands.len());
-        let mut numbers = Vec::with_capacity(operands.len());
-        for operand in operands {
-            let (mut exec, _, columns) = plan(operand)?;
-            numbers.push(columns.numbers);
-            let written = written_columns(&mut exec).into_iter().next();
-            let written = std::mem::take(written.ok_or("an operand of a UNION writes no file")?);
-            let prints = columns.results.into_iter().map(|column| column.print);
-            files.push(written.into_iter().zip(prints).collect::<Vec<_>>());
-        }
-        Ok((files, numbers))
+) -> WcolResult<Vec<Step>> {
+    let plan = |operand: &Inlined<'_>| -> WcolResult<(Step, Vec<(ExportColumn, Print)>)> {
+        let mut step = plan_nested(operand.clone(), sources, batch_rows, config)?;
+        let written = written_columns(&mut step.0).into_iter().next();
+        let written = written.ok_or("an operand of a UNION writes no file")?;
+        let prints = step.2.results.iter().map(|column| column.print);
+        let file = written.iter().cloned().zip(prints).collect();
+        Ok((step, file))
     };
-    let (mut files, mut numbers) = written(&operands)?;
-    let types: Vec<Vec<_>> = (files.iter().zip(&numbers))
-        .map(|(file, numbers)| {
-            let columns = file.iter().zip(numbers);
+    let plan_all = |operands: &[Inlined<'_>]| -> WcolResult<(Vec<_>, Vec<_>)> {
+        let planned: Vec<_> = operands.iter().map(plan).collect::<WcolResult<_>>()?;
+        Ok(planned.into_iter().unzip())
+    };
+    let (mut steps, mut files) = plan_all(&operands)?;
+    let types: Vec<Vec<_>> = (files.iter().zip(&steps))
+        .map(|(file, (_, _, columns))| {
+            let columns = file.iter().zip(&columns.numbers);
             columns
                 .map(|((_, print), number)| null_among(*print, *number))
                 .collect()
@@ -480,23 +481,27 @@ fn plan_operand(
         .map(|operand| &mut operand.query)
         .collect();
     if type_nulls(&mut queries, &types) {
-        (files, numbers) = written(&operands)?;
+        (steps, files) = plan_all(&operands)?;
     }
     let table = union_columns(&files)?;
-    let operand = &mut operands[at];
-    cast_floats(&mut operand.query, &files[at], &table)?;
-    let (mut exec, physical, mut columns) = plan(operand)?;
-    for (at, number) in columns.numbers.iter_mut().enumerate() {
-        let of_each = numbers
-            .iter()
-            .filter_map(|numbers| numbers.get(at).copied());
-        *number = of_each.max().unwrap_or(*number);
+    let numbers: Vec<_> = (0..table.len())
+        .map(|at| {
+            let of_each = steps.iter().filter_map(|step| step.2.numbers.get(at));
+            of_each.max().copied()
+        })
+        .collect();
+    for ((operand, step), file) in operands.iter_mut().zip(&mut steps).zip(&files) {
+        if cast_floats(&mut operand.query, file, &table)? {
+            (*step, _) = plan(operand)?;
+        }
+        for (number, widest) in step.2.numbers.iter_mut().zip(&numbers) {
+            *number = widest.unwrap_or(*number);
+        }
+        for columns in written_columns(&mut step.0) {
+            *columns = table.iter().map(|(column, _)| column.clone()).collect();
+        }
     }
-    let table: Vec<_> = table.into_iter().map(|(column, _)| column).collect();
-    for columns in written_columns(&mut exec) {
-        columns.clone_from(&table);
-    }
-    Ok((exec, physical, columns))
+    Ok(steps)
 }
 
 /// The graph of `nested`, a query of one table among `sources`, or a JOIN of two. A subquery's

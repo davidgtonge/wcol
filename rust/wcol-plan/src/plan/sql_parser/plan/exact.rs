@@ -33,6 +33,21 @@ impl Exact {
         self.at(6).value()
     }
 
+    /// In units of 10^-`scale`, half away from zero; `None` past `i128`.
+    pub(super) fn rounded(self, scale: u8) -> Option<i128> {
+        let power = |n: i32| u32::try_from(n).ok().and_then(|n| 10i128.checked_pow(n));
+        let fewer = self.frac - i32::from(scale);
+        if fewer <= 0 {
+            return self.digits.checked_mul(power(-fewer)?);
+        }
+        // Past 10^38, more than twice its digits: nearer zero than half a unit.
+        let Some(power) = power(fewer) else {
+            return Some(0);
+        };
+        let half = power / 2 * self.digits.signum();
+        Some(self.digits.checked_add(half)? / power)
+    }
+
     /// In units of 10^-`scale`. Past `i128` it saturates, far past any column's values.
     pub(super) fn at(self, scale: u8) -> Scaled {
         let power = |n: i64| u32::try_from(n).ok().and_then(|n| 10i128.checked_pow(n));

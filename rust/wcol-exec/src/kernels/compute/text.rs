@@ -1,10 +1,10 @@
 //! Text computed columns, each value mapped ([`TextMap`]): `REGEXP_REPLACE`, compiled once when
-//! its scan opens, `LOWER`, `UPPER`, `TRIM`, `REPLACE` and `SUBSTRING`. A dictionary column's
-//! rows keep a dictionary: a map is applied once an entry, the rows keeping their ids. Plain
-//! rows are written, a batch at a time, into buffers that are sized once a batch for the most
+//! its scan opens, `LOWER`, `UPPER`, `TRIM`, `REPLACE`, `SUBSTRING` and `MD5`. A dictionary
+//! column's rows keep a dictionary: a map is applied once an entry, the rows keeping their ids.
+//! Plain rows are written, a batch at a time, into buffers that are sized once a batch for the most
 //! it can write, so no row grows them; a replacement the automata run runs once on each value a
 //! batch's plain rows repeat, and the later rows copy what it wrote. A replacement and a regex
-//! search bytes, UTF-8 or not, as LIKE does; the other maps need UTF-8 text.
+//! search bytes, UTF-8 or not, as LIKE does, and MD5 is of bytes; the other maps need UTF-8 text.
 
 use std::sync::Arc;
 
@@ -33,7 +33,8 @@ impl Growth {
     /// backslash as a group, so it holds whether or not the rewrite parses. Of all matches, there
     /// is at most one for each byte and one more, each writing the rewrite's bytes. A code point's
     /// other case is at most half again as long, two bytes for three, `REPLACE` writes at most
-    /// `to` for each `from` of a value, and an affix its own bytes once a value.
+    /// `to` for each `from` of a value, an affix its own bytes once a value, and MD5 its digits
+    /// alone.
     pub fn of(map: &TextMap) -> Self {
         let times = |times, per| Self {
             times,
@@ -60,6 +61,10 @@ impl Growth {
             TextMap::Replace { from, to } if to.len() > from.len() && !from.is_empty() => {
                 times(to.len(), from.len())
             }
+            TextMap::Md5 => Self {
+                text: md5::DIGITS,
+                ..times(0, 1)
+            },
             TextMap::Trim { .. }
             | TextMap::Replace { .. }
             | TextMap::Substring { .. }
@@ -98,6 +103,7 @@ enum Map {
     ReplaceAll(Box<Replace>),
     Lower,
     Upper,
+    Md5,
     Trim {
         ends: Ends,
         of: CharSet,
@@ -136,6 +142,7 @@ impl Map {
             }
             TextMap::Lower => Self::Lower,
             TextMap::Upper => Self::Upper,
+            TextMap::Md5 => Self::Md5,
             TextMap::Trim { ends, of } => Self::Trim {
                 ends: *ends,
                 of: CharSet::new(of),
@@ -169,13 +176,14 @@ impl Map {
     }
 
     /// `value` mapped, onto `out`: the map is matched once a value, and its loop over the
-    /// value's bytes is its own. A replacement takes any bytes; the others need UTF-8.
+    /// value's bytes is its own. A replacement and MD5 take any bytes; the others need UTF-8.
     fn map_into(&mut self, value: &[u8], out: &mut Vec<u8>) -> WcolResult<()> {
         match self {
             Self::ReplaceFirst(replace) => replace.replace_first(value, out),
             Self::ReplaceAll(replace) => replace.replace_all(value, out),
             Self::Lower => cased_into(utf8(value)?, out, u8::to_ascii_lowercase, lower),
             Self::Upper => cased_into(utf8(value)?, out, u8::to_ascii_uppercase, upper),
+            Self::Md5 => out.extend_from_slice(&md5::hex(value)),
             Self::Trim { ends, of } => {
                 let (value, stripped) = (utf8(value)?, |c| of.contains(c));
                 let kept = match ends {
@@ -551,6 +559,7 @@ fn mapped(map: &mut Map, growth: Growth, entries: Entries<'_>) -> WcolResult<Dic
     })
 }
 
+mod md5;
 mod plan;
 mod regex;
 #[cfg(test)]

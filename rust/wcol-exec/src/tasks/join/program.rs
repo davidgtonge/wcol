@@ -14,7 +14,7 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType, MAX_G
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
-const JOIN_WIRE_VERSION: u8 = 7;
+const JOIN_WIRE_VERSION: u8 = 8;
 
 /// Which rows a join keeps, of the pairs of a build row and a probe row whose keys are equal
 /// and that its residual keeps: those pairs (`Inner`); those, and each probe row of none with

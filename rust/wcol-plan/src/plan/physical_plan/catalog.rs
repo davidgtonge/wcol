@@ -219,10 +219,10 @@ fn trunc_minute_statistics(
     (min_known(distinct, minutes), range)
 }
 
-/// The least and greatest values a date's `field` may have: a year has neither.
+/// The least and greatest values a date's `field` may have: none of one that counts on.
 fn date_part_range(field: DateField) -> Option<IntRange> {
     match field {
-        DateField::Year => None,
+        DateField::Year | DateField::MonthNumber | DateField::QuarterNumber => None,
         DateField::Month => Some((1, 12)),
         DateField::Day => Some((1, 31)),
         DateField::Week => Some((1, 53)),

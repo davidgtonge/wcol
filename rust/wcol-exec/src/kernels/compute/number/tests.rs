@@ -434,6 +434,8 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(time(part!(Day)), [15, 31]);
     assert_eq!(time(part!(Week)), [29, 1]);
     assert_eq!(time(part!(Quarter)), [3, 4]);
+    assert_eq!(time(part!(MonthNumber)), [2013 * 12 + 7, 1969 * 12 + 12]);
+    assert_eq!(time(part!(QuarterNumber)), [2013 * 4 + 2, 1969 * 4 + 3]);
     assert_eq!(time(part!(DayOfWeek)), [1, 3]);
     assert_eq!(time(part!(IsoDayOfWeek)), [1, 3]);
     assert_eq!(time(part!(DayOfYear)), [196, 365]);
@@ -445,6 +447,7 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(time(trunc!(Week)), [1_373_846_400, -259_200]);
     let date = of(1, Ticks::Days);
     assert_eq!(date(part!(Day)), [15, 31]);
+    assert_eq!(date(part!(MonthNumber)), time(part!(MonthNumber)));
     assert_eq!(date(part!(Hour)), [0, 0]);
     assert_eq!(date(trunc!(Day)), [1_373_846_400, -86_400]);
     assert_eq!(date(trunc!(Week)), [1_373_846_400, -259_200]);
@@ -463,6 +466,35 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(date(trunc!(Millisecond)), [1_373_846_400, -86_400]);
     assert_eq!(time(day), [15_901, -1]);
     assert_eq!(micros(day), [15_901, -1]);
+}
+
+/// From 0001-01-01, DuckDB's `DATE_DIFF` counts 0 quarters to itself, -1 to the day before, and
+/// -4 to the first day of 1 BC, to the day before that one and to the November of 2 BC.
+#[test]
+fn quarters_before_year_1_round_toward_it() {
+    use crate::program::compute::{DateField, Ticks};
+    let days = [-719_162, -719_163, -719_528, -719_529, -719_560];
+    let column = [WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I32(&days),
+        present: &[1; 5],
+    }];
+    let number = |field| {
+        let part = ColumnExpr::DatePart {
+            column: 0,
+            field,
+            ticks: Ticks::Days,
+        };
+        computed(part, (5, &column), &[Int32], &[], None).unwrap()
+    };
+    assert_eq!(
+        number(DateField::QuarterNumber),
+        [4, 3, 0, 0, 0].map(|n| Some(Num::Int(n)))
+    );
+    assert_eq!(
+        number(DateField::MonthNumber),
+        [13, 12, 1, 0, -1].map(|n| Some(Num::Int(n)))
+    );
 }
 
 /// DuckDB's answers, checked by running it: a unit is counted once it is whole, either way round.

@@ -475,10 +475,10 @@ impl Columns<'_, '_> {
         from: &Expr<'_>,
         to: &Expr<'_>,
     ) -> Result<u32, PlanError> {
-        let per_year = match field.to_ascii_lowercase().as_str() {
-            "year" => 1,
-            "quarter" => 4,
-            "month" => 12,
+        let number = match field.to_ascii_lowercase().as_str() {
+            "year" => DateField::Year,
+            "quarter" => DateField::QuarterNumber,
+            "month" => DateField::MonthNumber,
             "day" => {
                 let mut day = |time: &Expr<'_>| self.resolve(&Expr::cast(time.clone(), "date"));
                 let (from, to) = (day(from)?, day(to)?);
@@ -500,9 +500,17 @@ impl Columns<'_, '_> {
                 ))
             }
         };
-        let to = counted(field, per_year, &self.once(to)?);
-        let from = counted(field, per_year, &self.once(from)?);
-        self.resolve(&Expr::binary(BinOp::Sub, to, from))
+        let mut number_of = |time: &Expr<'_>| {
+            let part = self.date_part(number, time)?;
+            self.add(part)
+        };
+        let (left, right) = (number_of(to)?, number_of(from)?);
+        self.add(ColumnExpr::Arith {
+            op: ArithOp::Sub,
+            left,
+            right,
+            of: Type::Int,
+        })
     }
 }
 
@@ -512,23 +520,6 @@ fn compare(column: u32, op: CmpOp, value: Literal) -> Predicate {
 
 fn text<'a>(text: &str) -> Expr<'a> {
     Expr::Str(text.to_string().into())
-}
-
-fn extract<'a>(field: &str, time: &Expr<'a>) -> Expr<'a> {
-    Expr::extract(field.to_string(), time.clone())
-}
-
-/// The number of `time`'s `field`, of which a year has `per_year`, counted from the year 0.
-fn counted<'a>(field: &str, per_year: i64, time: &Expr<'a>) -> Expr<'a> {
-    let year = extract("year", time);
-    match per_year {
-        1 => year,
-        _ => Expr::binary(
-            BinOp::Add,
-            Expr::binary(BinOp::Mul, year, Expr::Int(per_year)),
-            extract(field, time),
-        ),
-    }
 }
 
 fn replaced<'a>(value: &Expr<'a>, pattern: &str, by: &str) -> Expr<'a> {

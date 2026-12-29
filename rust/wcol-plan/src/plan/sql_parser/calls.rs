@@ -39,10 +39,6 @@ impl<'a> Expr<'a> {
         made("dense_rank", Function::DenseRank, [])
     }
 
-    pub(super) fn extract(field: impl Into<Cow<'a, str>>, time: Self) -> Self {
-        made("extract", Function::Extract, [text(field), time])
-    }
-
     pub(super) fn floor(value: Self) -> Self {
         made("floor", Function::Floor, [value])
     }
@@ -91,6 +87,10 @@ impl<'a> Expr<'a> {
 impl<'a> Expr<'a> {
     pub(super) fn epoch(time: Self) -> Self {
         made("epoch", Function::Epoch, [time])
+    }
+
+    pub(super) fn extract(field: impl Into<Cow<'a, str>>, time: Self) -> Self {
+        made("extract", Function::Extract, [text(field), time])
     }
 
     pub(super) fn greatest(values: impl Into<Vec<Self>>) -> Self {

@@ -291,7 +291,7 @@ pub enum CastKind {
     Timestamp {
         utc: bool,
     },
-    /// Of so many digits, `scale` of them after its point: a subquery's NULL alone is cast to one.
+    /// Of up to 38 digits, `scale` of them after its point.
     Decimal {
         digits: u8,
         scale: u8,
@@ -341,6 +341,11 @@ impl<'a> CastType<'a> {
             "date" => CastKind::Date,
             "timestamp" | "datetime" | "timestamp_us" => CastKind::Timestamp { utc: false },
             "timestamptz" | "timestamp with time zone" => CastKind::Timestamp { utc: true },
+            // As DuckDB has it where the name says no more.
+            "decimal" | "numeric" | "dec" => CastKind::Decimal {
+                digits: 18,
+                scale: 3,
+            },
             "interval" => CastKind::Interval,
             _ => CastKind::Other,
         };

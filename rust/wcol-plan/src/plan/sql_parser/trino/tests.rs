@@ -209,6 +209,7 @@ fn a_cast_names_its_type_as_trino_does() {
         "datetime",
         "timestamptz",
         "TIMESTAMP WITH TIME ZONE",
+        "DECIMAL(10, 2)",
     ] {
         let sql = format!("SELECT CAST('2020-01-01' AS {to}) AS c FROM t");
         let why = "a cast but to INTEGER, BIGINT, DOUBLE, BOOLEAN, VARCHAR, DATE or TIMESTAMP";
@@ -261,6 +262,7 @@ fn says_what_may_differ() {
             "of a subquery",
         ),
         ("SELECT regexp_split(url, 'x') AS r FROM t", "a function"),
+        ("SELECT md5(url) AS h FROM t", "MD5(text) runs"),
         ("SELECT TRIM(url, url) AS c FROM t", "a function"),
         ("SELECT date_diff('dow', at, at) AS d FROM t", "a function"),
         ("SELECT date_sub('day', at, at) AS d FROM t", "a function"),

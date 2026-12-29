@@ -63,7 +63,8 @@ fn tiny_chunks_cost_their_requests_not_just_their_bytes() {
 
 /// The reducers of `groups` groups of `bytes` each, among `rows` rows.
 fn reducers(groups: u64, rows: u64, bytes: u64) -> u32 {
-    auto_reducer_count(groups, rows, bytes, &HashAggregateConfig::default())
+    let groups = GroupBytes::of(groups, rows, bytes);
+    auto_reducer_count(groups, rows, &HashAggregateConfig::default())
 }
 
 #[test]
@@ -80,7 +81,8 @@ fn few_groups_stay_on_gather_whatever_the_input_size() {
 /// The reducers of `kib` KiB of groups, at 1 KiB each: as an estimate over 1, 10 and 100 million
 /// rows, and as an upper bound, of a group for every row.
 fn reducers_by_rows(kib: u64, hash: &HashAggregateConfig) -> [u32; 4] {
-    [1_000_000, 10_000_000, 100_000_000, kib].map(|rows| auto_reducer_count(kib, rows, 1024, hash))
+    [1_000_000, 10_000_000, 100_000_000, kib]
+        .map(|rows| auto_reducer_count(GroupBytes::of(kib, rows, 1024), rows, hash))
 }
 
 #[test]

@@ -221,19 +221,23 @@ pub(crate) fn exchange_keys(group_by: &[u32], aggregates: &[AggExpr]) -> Vec<u32
     group_by.iter().copied().chain(value).collect()
 }
 
-/// The most keys any computation of an aggregate groups by, as the footer bounds them: a
-/// `COUNT(DISTINCT)`'s are its (group, value) pairs. 0 without keys.
-pub(super) fn estimated_keys(
+/// What the groups of `aggregate` take, as the footers bound them: those of its computation that
+/// needs most, as each has tables of its own. A `COUNT(DISTINCT)`'s groups are its (group, value)
+/// pairs. Nothing without keys.
+pub(super) fn group_bytes(
     aggregate: &Aggregate,
     metadata: &ParquetMetadataCatalog,
     source_rows: u64,
-) -> u64 {
+) -> GroupBytes {
     scan_computations(&aggregate.group_by, &aggregate.aggregates)
         .iter()
-        .map(|(group_by, aggregates)| exchange_keys(group_by, aggregates))
-        .map(|keys| estimated_distinct_groups(&keys, metadata, source_rows))
-        .max()
-        .unwrap_or(0)
+        .map(|(group_by, aggregates)| {
+            let keys = exchange_keys(group_by, aggregates);
+            let groups = estimated_distinct_groups(&keys, metadata, source_rows);
+            GroupBytes::of(groups, source_rows, group_state_bytes(aggregates))
+        })
+        .max_by_key(|need| need.bytes())
+        .unwrap_or(GroupBytes::NONE)
 }
 
 /// Groups a reducer must own on average before a `COUNT(DISTINCT)` partitions on the group
@@ -257,7 +261,7 @@ pub(crate) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> 
 
 /// Planned state of one group: the fixed estimate, plus a dense sketch's registers for each
 /// approximate distinct. On the gather plan every scan holds every group's sketches.
-pub(super) fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
+fn group_state_bytes(aggregates: &[AggExpr]) -> u64 {
     let sketches = aggregates
         .iter()
         .filter(|agg| agg.kind() == Some(AggKind::ApproxDistinct))
@@ -342,12 +346,7 @@ pub(super) fn hash_exchange_for(
             hash.max_reducers = (hash.max_reducers / families)
                 .min(shards)
                 .clamp(1, port_cap);
-            auto_reducer_count(
-                rows.groups,
-                rows.source,
-                group_state_bytes(&agg.aggregates),
-                &hash,
-            )
+            auto_reducer_count(rows.groups, rows.source, &hash)
         }
     };
     let reducers = match several {

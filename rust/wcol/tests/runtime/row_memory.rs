@@ -773,7 +773,7 @@ fn a_sorted_export_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
 
 /// More memory never refuses what less answered: a graph of more tasks a stage is taken only once it
 /// leaves room past its floors for a page of long texts, which its scan has no other place for.
-/// With floors that only fit, this was refused within 88 to 108 MiB and 140 to 144.
+/// With floors that only fit, this was refused at 132 and 136 MiB, 160 and 164, and 208 and 212.
 #[test]
 fn more_memory_does_not_refuse_a_join_of_long_texts() {
     let folder = std::env::temp_dir().join(format!("wcol-long-texts-{}", std::process::id()));
@@ -797,9 +797,10 @@ fn more_memory_does_not_refuse_a_join_of_long_texts() {
     let texts = "SELECT WatchID, CONCAT(URL, URL, URL, URL, URL, URL, URL, URL) AS s FROM hits \
                  WHERE WatchID % 4 = 0";
     write(vec![hits()], texts, &long, 4 << 30).unwrap();
-    let join = "SELECT a.WatchID, COUNT(*) AS n, MAX(b.s) AS s FROM hits a \
-                LEFT JOIN long b ON a.WatchID = b.WatchID GROUP BY a.WatchID";
-    for (mib, most) in [(80, 1), (88, 1), (108, 1), (140, 2), (144, 2), (168, 4)] {
+    // A SEMI JOIN builds its right side, so the join's tasks hold the long texts.
+    let join = "SELECT a.WatchID, COUNT(*) AS n FROM hits a \
+                SEMI JOIN long b ON a.WatchID = b.WatchID AND a.URL <= b.s GROUP BY a.WatchID";
+    for (mib, most) in [(120, 1), (132, 1), (136, 1), (160, 2), (164, 2), (212, 4)] {
         let tables = vec![hits(), Table::new("long", vec![long.clone()])];
         let ran = write(tables, join, &joined, mib << 20)
             .unwrap_or_else(|why| panic!("{mib} MiB: {why}"));

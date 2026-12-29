@@ -202,7 +202,7 @@ fn names_columns_by_their_places() {
 
 #[test]
 fn a_cast_names_its_type_as_trino_does() {
-    for to in ["float8", "int4", "text", "datetime"] {
+    for to in ["float8", "int4", "text", "datetime", "DECIMAL(10, 2)"] {
         let sql = format!("SELECT CAST('2020-01-01' AS {to}) AS c FROM t");
         let why = "a cast but to INTEGER, BIGINT, DOUBLE, BOOLEAN, VARCHAR, DATE or TIMESTAMP";
         assert_eq!(refused(&sql, &COLUMNS), Err(why), "{to}");
@@ -258,6 +258,7 @@ fn says_what_may_differ() {
             "of a subquery",
         ),
         ("SELECT regexp_split(url, 'x') AS r FROM t", "a function"),
+        ("SELECT md5(url) AS h FROM t", "MD5(text) runs"),
         ("SELECT TRIM(url, url) AS c FROM t", "a function"),
         ("SELECT date_diff('dow', at, at) AS d FROM t", "a function"),
         ("SELECT date_sub('day', at, at) AS d FROM t", "a function"),

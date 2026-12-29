@@ -337,8 +337,8 @@ impl<'a> Scope<'_, 'a> {
         let first = || args.first().map_or(Ok(None), |value| self.of(value));
         Ok(Some(match function {
             Some(
-                Lower | Upper | Trim | Ltrim | Rtrim | Replace | RegexpExtract | RegexpReplace
-                | Substring | Right | SplitPart | Strftime,
+                Lower | Upper | Md5 | Trim | Ltrim | Rtrim | Replace | RegexpExtract
+                | RegexpReplace | Substring | Right | SplitPart | Strftime,
             ) => Text,
             // Milliseconds between two times of 64 bits may pass 2^53.
             Some(DateDiff | DateSub)

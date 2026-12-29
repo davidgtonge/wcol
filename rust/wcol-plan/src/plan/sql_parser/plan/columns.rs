@@ -4,6 +4,7 @@ use super::case::null_if;
 use super::exact::exact_number;
 use super::guard::Rows;
 use super::literal::expr_to_literal;
+use super::to_decimal::Decimal;
 use super::truth::NO_NUMBER;
 use super::{interval, scaled, Column, Miss, NumberKind, Numbers, PlanError, TYPED};
 use crate::plan::sql_parser::fold::{self, is_constant};
@@ -237,8 +238,12 @@ impl<'q, 'a> Columns<'q, 'a> {
         if to == CastKind::Boolean {
             return self.cast_to_truth(cast, value);
         }
+        if let CastKind::Decimal { digits, scale } = to {
+            return self.cast_to_decimal(value, Decimal { digits, scale }, failing);
+        }
         let to = cast_to(to).ok_or(PlanError::Unsupported(
-            "a cast to a type but VARCHAR, INTEGER, BIGINT, DOUBLE, BOOLEAN, DATE or TIMESTAMP",
+            "a cast to a type but VARCHAR, INTEGER, BIGINT, DOUBLE, DECIMAL, BOOLEAN, DATE or \
+             TIMESTAMP",
         ))?;
         let resolved = self.resolve(value)?;
         let resolved = self.truth_number(resolved)?;

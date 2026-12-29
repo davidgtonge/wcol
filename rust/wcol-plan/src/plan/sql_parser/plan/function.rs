@@ -8,7 +8,7 @@ use super::guard::Rows;
 use super::literal::expr_to_literal;
 use super::pattern::{escaped, regex_options, whole_text};
 use super::{scaled, Columns, PlanError, Print};
-use crate::plan::sql_parser::{BinOp, Expr, Function, Ident};
+use crate::plan::sql_parser::{BinOp, CastKind, Expr, Function, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
 use wcol_exec::program::compute::{
@@ -32,7 +32,11 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
     Some(match (function?, args) {
         (TryCast, [null]) if null.is_null_literal() => null.clone(),
         // A cast that never fails, whatever it is of, is its own TRY_CAST.
-        (TryCast, [cast @ Expr::Cast { to, .. }]) if cast_to(to.kind).is_none() => cast.clone(),
+        (TryCast, [cast @ Expr::Cast { to, .. }])
+            if cast_to(to.kind).is_none() && !matches!(to.kind, CastKind::Decimal { .. }) =>
+        {
+            cast.clone()
+        }
         (Extract, [Expr::Str(field), time]) => Expr::Call {
             name: Ident("extract"),
             function: Some(Function::extracting(field)?),
@@ -140,6 +144,7 @@ impl Columns<'_, '_> {
                 self.regexp_extract(text, pattern, *group, options)?
             }
             (Lower, [text]) => self.map_text(text, TextMap::Lower)?,
+            (Md5, [text]) => self.map_text(text, TextMap::Md5)?,
             (Upper, [text]) => self.map_text(text, TextMap::Upper)?,
             (Trim, args) => self.trim(Ends::Both, args)?,
             (Ltrim, args) => self.trim(Ends::Start, args)?,

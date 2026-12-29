@@ -41,6 +41,9 @@ impl ReadNumber {
             CastTo::Int32 | CastTo::TryInt32 => ("INTEGER", int32),
             CastTo::Int64 | CastTo::TryInt64 => ("BIGINT", integer),
             CastTo::Float | CastTo::TryFloat => ("DOUBLE", bits),
+            CastTo::Digits(_) | CastTo::TryDigits(_) | CastTo::Shortened(_) => {
+                return Err("not a cast of text: the digits of an integer".into())
+            }
         };
         let rows = match to {
             CastTo::Float | CastTo::TryFloat => Rows::Floats(vec![0.0; batch_rows]),

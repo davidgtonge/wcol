@@ -612,7 +612,7 @@ impl<'a> Parser<'a> {
     /// `position(found IN text)` as `strpos(text, found)`, `substring(text FROM start FOR length)`
     /// as with commas, `trim(LEADING found FROM text)` as `ltrim(text, found)`, `ifnull(a, b)` as
     /// `coalesce(a, b)`, and `if(predicate, then, otherwise)` as the `CASE` it is.
-    fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
+    pub(super) fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
         let is = |function: &str| name.0.eq_ignore_ascii_case(function);
         if is("if") {
             let when = self.parse_value()?;

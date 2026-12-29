@@ -1,21 +1,41 @@
-//! The rows a VALUES writes: its columns' names, and what each value is without a table to read.
+//! The rows a query makes without a table: their columns' names, and what each value a VALUES
+//! writes is.
 
 use super::plan::{decimal_literal, expr_to_literal};
-use super::{fold, CastKind, Expr, NumberKind, PlanError, Value};
+use super::{fold, CastKind, Expr, MadeRows, NumberKind, PlanError, Value};
 use wcol_data::date::civil_from_days;
 use wcol_predicate::Literal;
 
 const UNWRITTEN: PlanError =
     PlanError::Unsupported("a VALUES of anything but values written in the query");
 
-/// The name DuckDB gives a VALUES' column `at`.
-pub fn value_name(at: usize) -> String {
-    format!("col{at}")
-}
+impl<'a> MadeRows<'a> {
+    /// What DuckDB names their columns.
+    pub fn names(&self) -> Vec<String> {
+        match self {
+            Self::Values(rows) => {
+                let columns = rows.first().map_or(0, Vec::len);
+                (0..columns).map(|at| format!("col{at}")).collect()
+            }
+            Self::Series(series) => vec![series.name.0.to_string()],
+        }
+    }
 
-/// The names of the columns of `rows`, each as long as the first.
-pub(super) fn value_names(rows: &[Vec<Expr<'_>>]) -> impl Iterator<Item = String> {
-    (0..rows.first().map_or(0, Vec::len)).map(value_name)
+    /// The expressions they are written with.
+    pub(super) fn exprs(&self) -> Vec<&Expr<'a>> {
+        match self {
+            Self::Values(rows) => rows.iter().flatten().collect(),
+            Self::Series(series) => series.exprs().collect(),
+        }
+    }
+
+    /// [`Self::exprs`], to change in place.
+    pub(super) fn exprs_mut(&mut self) -> Vec<&mut Expr<'a>> {
+        match self {
+            Self::Values(rows) => rows.iter_mut().flatten().collect(),
+            Self::Series(series) => series.exprs_mut().collect(),
+        }
+    }
 }
 
 /// The value `expr` writes: a number, a text, a truth, a DATE, a TIMESTAMP or a NULL, or such a

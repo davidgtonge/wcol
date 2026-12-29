@@ -340,10 +340,10 @@ fn inline_in<'s, 'a>(
             return Err(PlanError::Invalid("a WITH names two queries alike"));
         }
     }
-    if let Source::Values(rows) = &query.from.source {
-        // Its step names its columns.
-        let columns = vec![Expr::Null; rows.first().map_or(0, Vec::len)];
-        let query = Query::of(columns, Reads::Values(rows.clone()));
+    if let Source::Made(made) = &query.from.source {
+        // Their step names their columns.
+        let columns = vec![Expr::Null; made.names().len()];
+        let query = Query::of(columns, Reads::Made(made.clone()));
         let written = query.select.clone();
         return Ok((query, written));
     }
@@ -407,7 +407,11 @@ fn side<'s, 'a>(
             }
         },
         // Always nested in its reader, whose [`inline_in`] is its step's.
-        Source::Values(_) => return Err(PlanError::Unsupported("a VALUES outside a query job")),
+        Source::Made(_) => {
+            return Err(PlanError::Unsupported(
+                "rows of no table outside a query job",
+            ))
+        }
         Source::OneRow => {
             return Err(PlanError::Unsupported(
                 "a SELECT without FROM, but of subqueries' values in the query a job answers",
@@ -471,10 +475,10 @@ pub(super) fn merges<From>(query: &Query<'_, From>) -> bool {
     !grouped(query) && !windowed && !cut
 }
 
-/// Whether `query` [`merges`] and reads tables that its reader can read in its place: a VALUES has
-/// none until its step writes one.
+/// Whether `query` [`merges`] and reads tables that its reader can read in its place: rows of no
+/// table have none until their step writes one.
 fn merges_table(query: &Query<'_>) -> bool {
-    merges(query) && !matches!(query.from, Reads::Values(_))
+    merges(query) && !matches!(query.from, Reads::Made(_))
 }
 
 /// Whether `query` selects anything but plain columns. A JOIN that pads it gives such a value as

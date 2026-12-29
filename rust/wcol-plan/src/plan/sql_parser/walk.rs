@@ -29,11 +29,11 @@ pub(super) fn visit_all<'a, From>(
     }
 }
 
-/// The expressions of `query`'s own clauses, the ON of each of its JOINs and the values of a VALUES
-/// among them, to change in place.
+/// The expressions of `query`'s own clauses, the ON of each of its JOINs and those of the rows it
+/// makes among them, to change in place.
 pub(super) fn exprs_mut<'q, 'a>(query: &'q mut Written<'a>) -> Vec<&'q mut Expr<'a>> {
     let sourced = match &mut query.from.source {
-        Source::Values(rows) => rows.iter_mut().flatten().collect(),
+        Source::Made(made) => made.exprs_mut(),
         source => ons_mut(source),
     };
     (sourced.into_iter())
@@ -76,7 +76,7 @@ fn ons<'q, 'a>(source: &'q Source<'a>) -> Vec<&'q Expr<'a>> {
 /// apart ([`super::nest_join`]), and a rewrite before that reads it too.
 pub(super) fn exprs<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Expr<'a>> {
     let sourced = match &query.from.source {
-        Source::Values(rows) => rows.iter().flatten().collect(),
+        Source::Made(made) => made.exprs(),
         source => ons(source),
     };
     (query.select.iter().map(|item| &item.expr))
@@ -216,7 +216,7 @@ pub(super) fn nested<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Written<'a>> {
             Source::Nested { query, .. } => found.push(query),
             Source::SetOp(set_op) => found.extend(set_op.operands.iter().map(|one| &*one.query)),
             Source::Join(join) => sources.extend([&join.left.source, &join.right.source]),
-            Source::Named(_) | Source::Values(_) | Source::OneRow => {}
+            Source::Named(_) | Source::Made(_) | Source::OneRow => {}
         }
     }
     let mut exprs = exprs(query);
@@ -282,7 +282,7 @@ pub(super) fn visit_queries<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(
 fn sourced<'s, 'a>(source: &'s mut Source<'a>, found: &mut Vec<Nested<'s, 'a>>) {
     match source {
         Source::Named(_) | Source::OneRow => {}
-        Source::Values(rows) => (rows.iter_mut().flatten()).for_each(|one| subqueries(one, found)),
+        Source::Made(made) => (made.exprs_mut().into_iter()).for_each(|one| subqueries(one, found)),
         Source::Nested { id, query, .. } => found.push((Some(id), query)),
         Source::Join(join) => {
             let Join {

@@ -1,4 +1,5 @@
-//! Rows a query makes without a table: those a VALUES writes, and the one of a SELECT without FROM.
+//! Rows a query makes without a table: those a VALUES writes, those a
+//! series counts, and the one of a SELECT without FROM.
 //! The planner makes them, as columns ([`column`]). A VALUES is a step of its job as any query
 //! nested in another is ([`crate::plan::subquery`]), a graph of one task: it reads nothing, and
 //! writes the rows its plan came with as a table, which its reader reads as any other.
@@ -9,7 +10,7 @@ use crate::plan::query_dispatch::{root_project, sql_error};
 use crate::plan::refusal::refused;
 use crate::plan::result::{row_frames, row_sink};
 use crate::plan::sql_parser::{
-    null_print, one_value, value_name, written, Answer, CastKind, Expr, NumberKind, SelectItem,
+    null_print, one_value, written, Answer, CastKind, Expr, MadeRows, NumberKind, SelectItem,
     Source, Value, Written,
 };
 use crate::plan::subquery::StepColumns;
@@ -213,27 +214,44 @@ pub fn one_row(
     Ok(Some((ExecutionPlan::Footer(row_frames(batch)?), columns)))
 }
 
-/// The step of a VALUES of `rows`, whose columns are named as `items` are, else as DuckDB does.
-pub(crate) fn plan_values(
-    rows: &[Vec<Expr<'_>>],
+/// The step of the rows `made`, their columns named as `items` are, else as DuckDB does.
+pub(crate) fn plan_made_rows(
+    made: &MadeRows<'_>,
     items: &[SelectItem<'_>],
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<(ExecutionPlan, StepColumns)> {
+    let (rows, columns) = match made {
+        MadeRows::Values(rows) => (rows.len(), values(rows, items.len())?),
+        MadeRows::Series(series) => {
+            let (kind, values) = series.values().map_err(sql_error)?;
+            // Counted before any is held, and no further than the cap.
+            let rows = values.clone().take(MAX_ROWS + 1).count();
+            check_size(rows, 1, 0)?;
+            let column = Made {
+                column: OwnedColumn::i64(0, values.collect(), vec![1; rows]),
+                print: null_print(kind),
+                number: Some(NumberKind::Integer),
+            };
+            (rows, vec![column])
+        }
+    };
+    let names = (items.iter().zip(made.names()))
+        .map(|(item, name)| item.alias.map_or(name, |alias| alias.0.to_string()));
+    plan_made(columns, names.collect(), rows, config)
+}
+
+/// The columns of the `rows` a VALUES writes, `count` of them.
+fn values(rows: &[Vec<Expr<'_>>], count: usize) -> WcolResult<Vec<Made>> {
     let texts = rows.iter().flatten().map(|value| match value {
         Expr::Str(text) => text.len(),
         _ => 0,
     });
-    check_size(rows.len(), items.len(), texts.sum())?;
-    let made = (0..items.len()).map(|at| {
+    check_size(rows.len(), count, texts.sum())?;
+    let columns = (0..count).map(|at| {
         let values = rows.iter().map(|row| written(&row[at]).map_err(sql_error));
         column(at as u32, &values.collect::<WcolResult<Vec<_>>>()?)
     });
-    let made = made.collect::<WcolResult<Vec<_>>>()?;
-    let names = items.iter().enumerate().map(|(at, item)| {
-        let name = item.alias.map(|alias| alias.0.to_string());
-        name.unwrap_or_else(|| value_name(at))
-    });
-    plan_made(made, names.collect(), rows.len(), config)
+    columns.collect()
 }
 
 /// Refuses `rows` rows of `columns` columns and `texts` bytes of text, past what a plan holds.
@@ -243,8 +261,8 @@ fn check_size(rows: usize, columns: usize, texts: usize) -> WcolResult<()> {
     let bytes = rows.saturating_mul(row).saturating_add(texts);
     if rows > MAX_ROWS || bytes > MAX_BYTES {
         return Err(refused(format!(
-            "{rows} rows of {bytes} bytes written by the query, past its cap of {MAX_ROWS} rows \
-             and {MAX_BYTES} bytes"
+            "{rows} rows or more, of {bytes} bytes, that the query itself makes, past its cap of \
+             {MAX_ROWS} rows and {MAX_BYTES} bytes"
         )));
     }
     Ok(())

@@ -8,7 +8,6 @@ use super::lower::same_name;
 use super::plan::output_name;
 use super::quantiles::has_quantile;
 use super::unnest::nests;
-use super::values::value_names;
 use super::walk::{children, exprs, visit_mut};
 use super::{
     Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem, Source, Stem, TableShape,
@@ -205,7 +204,7 @@ fn spell_out<'a: 't, 't>(
     let counted = |item: &OrderItem<'a>| matches!(item.expr, Expr::Int(_));
     // Their reader may rename them.
     let written = matches!(&query.from.source, Source::Nested { query, .. }
-        if matches!(query.from.source, Source::Values(_)));
+        if matches!(query.from.source, Source::Made(_)));
     let told = written
         || scope.joined
         || query.distinct
@@ -419,8 +418,9 @@ fn sides<'a: 't, 't>(
 ) -> Result<Vec<Side<'a, 't>>, PlanError> {
     let side = match source {
         Source::OneRow => return Ok(Vec::new()),
-        Source::Values(rows) => {
-            let columns = value_names(rows).map(|name| names.add(name)).collect();
+        Source::Made(made) => {
+            let columns = made.names().into_iter().map(|name| names.add(name));
+            let columns = columns.collect();
             Side::new(alias, Some(columns))
         }
         Source::Named(name) => {

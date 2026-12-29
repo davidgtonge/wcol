@@ -116,7 +116,7 @@ fn source_joins<'a>(source: &Source<'a>, scope: &Scope<'a>) -> bool {
         }
         Source::Nested { query, .. } => joins(query, scope),
         Source::Join(_) => true,
-        Source::SetOp(_) | Source::Values(_) | Source::OneRow => false,
+        Source::SetOp(_) | Source::Made(_) | Source::OneRow => false,
     }
 }
 

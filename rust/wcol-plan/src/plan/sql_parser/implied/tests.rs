@@ -88,6 +88,7 @@ fn a_values_implies_no_set() {
     for from in [
         "lineitem JOIN (VALUES (1), (2)) AS v (k) ON ls = k WHERE k < 2",
         "lineitem JOIN supplier ON ls = sk JOIN (VALUES (1), (2)) AS v (k) ON sk = k WHERE k < 2",
+        "lineitem JOIN range(1, 3) AS v (k) ON ls = k WHERE k < 2",
     ] {
         implies(&format!("SELECT COUNT(*) FROM {from}"), &[]);
     }

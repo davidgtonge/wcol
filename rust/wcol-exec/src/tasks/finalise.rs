@@ -15,7 +15,7 @@ mod values;
 
 pub(crate) use tail::Tail;
 pub(crate) use task::Scopes;
-pub use task::{config, run_bytes, task_bytes, FinaliseError};
+pub use task::{config, run_bytes, sort_room, task_bytes, FinaliseError};
 pub(crate) use task::{FinaliseAction, FinaliseTask, Input, Rows};
 pub use values::ValuesError;
 
@@ -92,6 +92,43 @@ pub struct MergeInput {
     pub spill_target: SpillTarget,
     pub partition: u32,
     pub having: Option<CountBound>,
+    pub sort_room: SortRoom,
+}
+
+/// How much of the room its groups need, sorted under a limit, a merge's floor holds
+/// ([`sort_room`]). The rest comes by grants, and a merge refused one fails, as it cannot spill
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortRoom {
+    /// All of it, as planned: the groups the limit keeps then always fit.
+    Whole,
+    /// At most these bytes: what a host's budget had left, where it is less.
+    Bytes(u64),
+}
+
+const ROOM_WHOLE: u8 = 0;
+const ROOM_BYTES: u8 = 1;
+
+/// Its tag and 8 bytes, zero for the whole: a program its host cuts encodes as long as its
+/// planned one, as a spill target does.
+fn encode_sort_room(out: &mut Vec<u8>, room: SortRoom) {
+    let (tag, bytes) = match room {
+        SortRoom::Whole => (ROOM_WHOLE, 0),
+        SortRoom::Bytes(bytes) => (ROOM_BYTES, bytes),
+    };
+    out.push(tag);
+    push_u64(out, bytes);
+}
+
+fn decode_sort_room(cur: &mut Cursor<'_>) -> Result<SortRoom, Malformed> {
+    match (cur.u8()?, cur.u64()?) {
+        (ROOM_WHOLE, 0) => Ok(SortRoom::Whole),
+        (ROOM_WHOLE, _) => Err(Malformed::Invalid(
+            "a sort's whole room with bytes of its own",
+        )),
+        (ROOM_BYTES, bytes) => Ok(SortRoom::Bytes(bytes)),
+        (tag, _) => unknown("sort room", tag),
+    }
 }
 
 /// The groups that partials hold.
@@ -108,7 +145,7 @@ pub struct Groups {
 }
 
 /// The version of a finaliser's program, its input's and its tail's bytes.
-const FINALISE_WIRE_VERSION: u8 = 13;
+const FINALISE_WIRE_VERSION: u8 = 14;
 
 const ADD_MULTIPLE: u8 = 0;
 const KEY_PLUS: u8 = 1;
@@ -261,6 +298,7 @@ fn read_program(op: u8, cur: &mut Cursor<'_>) -> Result<FinaliseProgram, Malform
             spill_target: decode_target(cur)?,
             partition: cur.u32()?,
             having: decode_count_bound(cur)?,
+            sort_room: decode_sort_room(cur)?,
             groups: decode_groups(cur)?,
         }),
         STREAM if producer_count == 1 => FinaliseInput::Stream(decode_groups(cur)?),
@@ -295,6 +333,7 @@ fn encode_input(out: &mut Vec<u8>, input: &FinaliseInput) {
             encode_target(out, merge.spill_target);
             out.extend_from_slice(&merge.partition.to_le_bytes());
             encode_count_bound(out, merge.having);
+            encode_sort_room(out, merge.sort_room);
             encode_groups(out, &merge.groups);
         }
         FinaliseInput::Stream(groups) => {

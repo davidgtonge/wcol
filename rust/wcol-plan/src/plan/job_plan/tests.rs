@@ -453,6 +453,28 @@ fn kept_statistics_plan_as_derived_ones_do() {
     }
 }
 
+/// A step's result that no graph of the job reads is the host's mistake, for a join and one row as
+/// for a table.
+#[test]
+fn a_result_of_more_steps_than_a_job_has_is_a_bug() {
+    for sql in [
+        "SELECT a.n FROM t a JOIN t b ON a.id = b.id",
+        "SELECT (SELECT COUNT(*) FROM t) AS counted",
+    ] {
+        let body = format!(
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json"}}}}"#
+        );
+        let host = request(job_sources(&body).unwrap().0, vec![tiny()], 1);
+        assert!(plan_next(&host, &[]).is_ok(), "{sql}");
+        let error = plan_next(&host, &[&[]]).map(drop).unwrap_err();
+        assert_eq!(
+            (error.class(), error.as_str()),
+            (ErrorClass::Bug, "more step results than the job has steps"),
+            "{sql}"
+        );
+    }
+}
+
 /// Only a table of Parquet has several files: another's rows would be left out of the answer.
 #[cfg(feature = "native")]
 #[test]

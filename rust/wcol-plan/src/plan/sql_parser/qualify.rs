@@ -522,6 +522,9 @@ fn joined_by<'a: 't, 't>(
         [Side {
             name: Some(table), ..
         }] => Ok(*table),
+        ref sides if sides.iter().any(|side| side.is_either(column)) => Err(
+            PlanError::Unsupported("USING a column that a FULL JOIN with USING before it joins by"),
+        ),
         _ => Err(PlanError::Invalid(
             "USING a column that not just one table on each side of its JOIN has",
         )),

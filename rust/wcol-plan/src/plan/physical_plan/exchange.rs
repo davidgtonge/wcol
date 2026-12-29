@@ -153,8 +153,8 @@ fn sorted_bytes(columns: &[u32], rows: u64, metadata: &ParquetMetadataCatalog) -
 /// The hash exchange of a row query's windows: the columns every one partitions by, at least
 /// one, and its window tasks, at least two; `None` keeps them at one root, as a window with no
 /// PARTITION BY, windows partitioned by no column in common, and a host other than the native
-/// one do. A window task holds its rows until they have all come, with no spill: its tasks are
-/// counted as an aggregate's reducers are ([`window_task_count`]), or given by the job's
+/// one do. A window task holds its rows until they have all come, or spills them by partition: its
+/// tasks are counted as an aggregate's reducers are ([`window_task_count`]), or given by the job's
 /// reducer count or its host's. `row_bytes`: what a row held takes ([`window_row_bytes`]).
 pub(super) fn window_exchange_for(
     windows: &[Window],

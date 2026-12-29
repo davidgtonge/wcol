@@ -374,6 +374,11 @@ impl GroupBytes {
             Self::UpperBound(bytes)
         }
     }
+
+    pub(super) fn bytes(self) -> u64 {
+        let (Self::Estimate(bytes) | Self::UpperBound(bytes)) = self;
+        bytes
+    }
 }
 
 /// The most scans of a table: a task takes an input stream from each.
@@ -419,19 +424,18 @@ pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
 /// have smaller tables, and fewer were no faster
 /// (`docs/diary/experiments/reducer-count-and-port-costs.md`).
 pub(crate) fn auto_reducer_count(
-    groups: u64,
+    groups: GroupBytes,
     source_rows: u64,
-    bytes_per_group: u64,
     hash: &HashAggregateConfig,
 ) -> u32 {
-    let (bytes, is_gathered) = match GroupBytes::of(groups, source_rows, bytes_per_group) {
-        GroupBytes::Estimate(bytes) => (bytes, bytes <= hash.gather_bytes),
-        GroupBytes::UpperBound(bytes) => (bytes, bytes <= hash.table_bytes()),
+    let gathered = match groups {
+        GroupBytes::Estimate(_) => hash.gather_bytes,
+        GroupBytes::UpperBound(_) => hash.table_bytes(),
     };
-    if is_gathered {
+    if groups.bytes() <= gathered {
         return 1;
     }
-    let memory = bytes.div_ceil(hash.table_bytes().max(1));
+    let memory = groups.bytes().div_ceil(hash.table_bytes().max(1));
     let need = memory.max(source_rows.div_ceil(ROWS_PER_REDUCER)).max(2);
     let largest = largest_reducer_count(hash.max_reducers);
     u32::try_from(need).map_or(largest, |need| need.min(largest).next_power_of_two())

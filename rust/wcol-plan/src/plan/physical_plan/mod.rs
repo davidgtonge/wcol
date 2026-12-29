@@ -345,20 +345,13 @@ fn shape_after(
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<(Shape, GroupBytes), PlaceError> {
-    let estimated_groups = logical
-        .aggregate()
-        .map_or(0, |agg| estimated_keys(agg, metadata, source_rows));
+    let groups = (logical.aggregate()).map_or(GroupBytes::NONE, |agg| {
+        group_bytes(agg, metadata, source_rows)
+    });
     let rows = Rows {
         source: source_rows,
-        groups: estimated_groups,
+        groups,
     };
     let shape = plan_shape(logical, producers, rows, config, metadata)?;
-    let bytes = match logical.aggregate() {
-        Some(agg) => {
-            let bytes_per_group = group_state_bytes(&agg.aggregates);
-            GroupBytes::of(estimated_groups, source_rows, bytes_per_group)
-        }
-        None => GroupBytes::NONE,
-    };
-    Ok((shape, bytes))
+    Ok((shape, groups))
 }

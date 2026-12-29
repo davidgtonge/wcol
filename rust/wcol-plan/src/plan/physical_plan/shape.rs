@@ -369,11 +369,11 @@ fn check_partitioned(
     Ok(())
 }
 
-/// The rows a plan's scans read, and the bound on the groups its aggregate makes of them.
+/// The rows a plan's scans read, and what the groups its aggregate makes of them take.
 #[derive(Clone, Copy)]
 pub(super) struct Rows {
     pub source: u64,
-    pub groups: u64,
+    pub groups: GroupBytes,
 }
 
 /// The shape of `plan`, which groups by `aggregate`: a hash exchange where one is worth its

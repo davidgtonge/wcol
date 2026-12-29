@@ -298,6 +298,9 @@ fn distincts_of_two_columns_are_sized_by_the_one_with_most_values() {
     let most = sized(vec![distinct(1)]);
     assert_ne!(sized(vec![distinct(0)]), most);
     assert_eq!(sized(vec![distinct(0), distinct(1)]), most);
+    // A sketch of the whole table is in none of their pairs.
+    let sketch = AggExpr::of(AggKind::ApproxDistinct, 1);
+    assert_eq!(sized(vec![distinct(0), distinct(1), sketch]), most);
 }
 
 #[test]

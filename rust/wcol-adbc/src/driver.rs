@@ -1,5 +1,6 @@
 //! ADBC's objects over a [`Folder`]: a database, its connections, their statements. A connection
-//! holds nothing but the folder, so any number run at once, each query within its own memory.
+//! holds nothing but the folder and the name of a schema, so any number run at once, each query
+//! within its own memory.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,9 +16,12 @@ use arrow_schema::{ArrowError, Schema};
 use wcol_arrow::{answer_schema, record_batches};
 use wcol_data::error::{ErrorClass, WcolError};
 
-use crate::folder::{Folder, Unchanged};
+use crate::change::{dropped, Unchanged};
+use crate::folder::Folder;
+use crate::names::SchemaName;
 use crate::objects::{self, Asked};
-use crate::statement::{self, Missing};
+use crate::session::Session;
+use crate::statement;
 
 type Reader = Box<dyn RecordBatchReader + Send>;
 
@@ -48,35 +52,32 @@ fn unsupported(what: &str) -> Error {
     Error::with_message_and_status(why, Status::NotImplemented)
 }
 
-fn no_table(name: &str) -> Error {
-    Error::with_message_and_status(format!("there is no table {name}"), Status::NotFound)
+/// Why a statement changed nothing.
+fn unchanged(why: Unchanged) -> Error {
+    let (why, status) = match why {
+        Unchanged::Exists(what) => (format!("there is a {what} already"), Status::AlreadyExists),
+        Unchanged::Missing(what) => (format!("there is no {what}"), Status::NotFound),
+        Unchanged::InUse(why) => (why, Status::InvalidState),
+        Unchanged::Failed(why) => return failed(why),
+    };
+    Error::with_message_and_status(why, status)
 }
 
-/// Why the table `name` was not made or dropped.
-fn unchanged(why: Unchanged, name: &str) -> Error {
-    match why {
-        Unchanged::Exists => {
-            let why = format!("there is a table {name} already");
-            Error::with_message_and_status(why, Status::AlreadyExists)
-        }
-        Unchanged::Missing => no_table(name),
-        Unchanged::Failed(why) => failed(why),
-    }
-}
-
-/// Make `$object` one of ADBC's that takes options by `$set`, and tells none.
+/// Make `$object` one of ADBC's that takes options by `$set`, and tells those that are text by
+/// `$get`.
 macro_rules! options {
-    ($object:ty, $option:ty, $set:expr) => {
+    ($object:ty, $option:ty, $set:expr, $get:expr) => {
         impl Optionable for $object {
             type Option = $option;
 
             fn set_option(&mut self, key: $option, value: OptionValue) -> Result<()> {
-                let set: fn($option, OptionValue) -> Result<()> = $set;
-                set(key, value)
+                let set: fn(&mut Self, $option, OptionValue) -> Result<()> = $set;
+                set(self, key, value)
             }
 
             fn get_option_string(&self, key: $option) -> Result<String> {
-                Err(untold(key.as_ref()))
+                let get: fn(&Self, &$option) -> Option<String> = $get;
+                get(self, &key).ok_or_else(|| untold(key.as_ref()))
             }
 
             fn get_option_bytes(&self, key: $option) -> Result<Vec<u8>> {
@@ -135,13 +136,21 @@ impl adbc_core::Driver for Driver {
 
 pub struct Database(Folder);
 
-options!(Database, OptionDatabase, |key, _| Err(no_option(key)));
+options!(
+    Database,
+    OptionDatabase,
+    |_, key, _| Err(no_option(key)),
+    |_, _| None
+);
 
 impl adbc_core::Database for Database {
     type ConnectionType = Connection;
 
     fn new_connection(&self) -> Result<Connection> {
-        Ok(Connection(self.0.clone()))
+        Ok(Connection(Session {
+            folder: self.0.clone(),
+            schema: SchemaName::default(),
+        }))
     }
 
     fn new_connection_with_opts(
@@ -156,15 +165,25 @@ impl adbc_core::Database for Database {
     }
 }
 
-pub struct Connection(Folder);
+pub struct Connection(Session);
 
 options!(
     Connection,
     OptionConnection,
-    |key, value| match (&key, value) {
+    |connection, key, value| match (&key, value) {
         // Each statement is by itself, so a client that asks for that has it.
         (OptionConnection::AutoCommit, OptionValue::String(on)) if on == "true" => Ok(()),
+        // One that is not there yet may be made.
+        (OptionConnection::CurrentSchema, OptionValue::String(name)) => {
+            connection.0.schema = SchemaName::new(&name).map_err(failed)?;
+            Ok(())
+        }
         _ => Err(no_option(key)),
+    },
+    |connection, key| match key {
+        OptionConnection::AutoCommit => Some("true".into()),
+        OptionConnection::CurrentSchema => Some(connection.0.schema.as_str().into()),
+        _ => None,
     }
 );
 
@@ -180,7 +199,7 @@ impl adbc_core::Connection for Connection {
 
     fn new_statement(&mut self) -> Result<Statement> {
         Ok(Statement {
-            folder: self.0.clone(),
+            session: self.0.clone(),
             sql: None,
             latest: Latest::default(),
         })
@@ -207,7 +226,7 @@ impl adbc_core::Connection for Connection {
             table_types,
             column,
         };
-        let listed = objects::list(&self.0, &asked).map_err(failed)?;
+        let listed = objects::list(&self.0.folder, &asked).map_err(failed)?;
         Ok(one(listed))
     }
 
@@ -217,13 +236,12 @@ impl adbc_core::Connection for Connection {
         db_schema: Option<&str>,
         name: &str,
     ) -> Result<Schema> {
-        let is_unnamed = |of: Option<&str>| of.is_none_or(str::is_empty);
-        let table = match is_unnamed(catalog) && is_unnamed(db_schema) {
-            true => self.0.table(name).map_err(failed)?,
+        let table = match catalog.is_none_or(str::is_empty) {
+            true => self.0.table(db_schema, name).map_err(failed)?,
             false => None,
         };
-        let table = table.ok_or_else(|| no_table(name))?;
-        objects::columns(&self.0, &table).map_err(failed)
+        let missing = || unchanged(Unchanged::Missing(format!("table {name}")));
+        objects::columns(table.ok_or_else(missing)?).map_err(failed)
     }
 
     fn get_table_types(&self) -> Result<Reader> {
@@ -264,12 +282,17 @@ fn one(batch: RecordBatch) -> Reader {
 }
 
 pub struct Statement {
-    folder: Folder,
+    session: Session,
     sql: Option<String>,
     latest: Latest,
 }
 
-options!(Statement, OptionStatement, |key, _| Err(no_option(key)));
+options!(
+    Statement,
+    OptionStatement,
+    |_, key, _| Err(no_option(key)),
+    |_, _| None
+);
 
 /// What stops the latest run of a statement. Each has a flag of its own, as an answer that its
 /// reader lets go of sets it.
@@ -298,7 +321,7 @@ impl CancelHandle for Latest {
 /// What a statement came to.
 enum Ran {
     Answer(Reader),
-    /// It changed a table: the rows it wrote.
+    /// It changed a table or a schema: the rows it wrote.
     Changed(Option<u64>),
 }
 
@@ -319,33 +342,31 @@ impl Statement {
     }
 
     fn run_until(&self, stop: &Arc<AtomicBool>) -> Result<Ran> {
-        let sql = self.sql()?;
-        match statement::Statement::read(sql).map_err(failed)? {
-            statement::Statement::Query(sql) => self.answer(sql, stop).map(Ran::Answer),
-            statement::Statement::Create {
-                table,
+        use statement::Statement::{CreateSchema, CreateTable, DropSchema, DropTable, Query};
+        let (session, folder) = (&self.session, &self.session.folder);
+        let changed = match statement::Statement::read(self.sql()?).map_err(failed)? {
+            Query(sql) => return self.answer(sql, stop).map(Ran::Answer),
+            CreateTable {
+                at,
                 existing,
                 query,
-            } => {
-                let rows = self.folder.create(table, existing, &query, stop);
-                let rows = rows.map_err(|why| unchanged(why, table))?;
-                Ok(Ran::Changed(Some(rows)))
+            } => (session.create_table(&at, existing, &query, stop)).map(Some),
+            DropTable { at, missing } => dropped(session.drop_table(&at), missing).map(|()| None),
+            CreateSchema { schema, existing } => {
+                folder.make_schema(&schema, existing).map(|()| None)
             }
-            statement::Statement::Drop { table, missing } => {
-                match (self.folder.remove(table), missing) {
-                    (Ok(()), _) | (Err(Unchanged::Missing), Missing::Fine) => {
-                        Ok(Ran::Changed(None))
-                    }
-                    (Err(why), _) => Err(unchanged(why, table)),
-                }
+            DropSchema { schema, missing } => {
+                let schema = folder.schema(&schema);
+                dropped(schema.and_then(|schema| schema.drop()), missing).map(|()| None)
             }
-        }
+        };
+        changed.map(Ran::Changed).map_err(unchanged)
     }
 
     /// The answer of `sql`, which runs as it is read. Its first batch is waited for: most of what
     /// can fail has failed by then, and can still be told by its status, which a stream has not.
     fn answer(&self, sql: &str, stop: &Arc<AtomicBool>) -> Result<Reader> {
-        let (query, threads) = self.folder.query(sql).map_err(failed)?;
+        let (query, threads) = self.session.query(sql).map_err(failed)?;
         let mut batches = record_batches(query, threads, Arc::clone(stop)).map_err(failed)?;
         let schema = batches.schema();
         let first = batches.next().transpose().map_err(unread)?;
@@ -382,7 +403,7 @@ impl adbc_core::Statement for Statement {
     }
 
     fn execute_schema(&mut self) -> Result<Schema> {
-        let (query, threads) = self.folder.query(self.sql()?).map_err(failed)?;
+        let (query, threads) = self.session.query(self.sql()?).map_err(failed)?;
         let schema = answer_schema(query, threads).map_err(failed)?;
         Ok(Schema::clone(&schema))
     }

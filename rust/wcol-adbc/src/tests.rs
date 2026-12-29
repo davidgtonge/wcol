@@ -54,7 +54,12 @@ impl Folder {
 
     /// What is in it, hidden or not.
     fn files(&self) -> Vec<String> {
-        let files = fs::read_dir(&self.0).unwrap();
+        self.files_of("")
+    }
+
+    /// [`Self::files`], of the folder `of` in it.
+    fn files_of(&self, of: &str) -> Vec<String> {
+        let files = fs::read_dir(self.0.join(of)).unwrap();
         let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
         let mut names: Vec<String> = names.collect();
         names.sort();
@@ -251,19 +256,18 @@ fn a_failure_has_wcols_words_and_its_class() {
         ),
         (
             "SELECT a FROM main.flat",
-            Status::NotImplemented,
-            "not supported",
+            Status::InvalidArguments,
+            "there is no table \"main\".\"flat\"",
+        ),
+        (
+            "SELECT a FROM db.main.flat",
+            Status::InvalidArguments,
+            "there is no table \"db\".\"main\".\"flat\"",
         ),
         (
             "CREATE VIEW v AS SELECT a FROM flat",
             Status::NotImplemented,
-            "CREATE [OR REPLACE] TABLE name AS query",
-        ),
-        // Where it is wrong is told of the whole statement, not of its query.
-        (
-            "CREATE TABLE t AS WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x",
-            Status::NotImplemented,
-            "WITH RECURSIVE is not supported at 23",
+            "CREATE [OR REPLACE] TABLE [schema.]name AS query",
         ),
     ] {
         for ran in [
@@ -278,6 +282,17 @@ fn a_failure_has_wcols_words_and_its_class() {
     let mut unset = connection.new_statement().unwrap();
     assert_eq!(why(unset.execute()).0, Status::InvalidState);
     assert_eq!(folder.files(), ["flat.parquet"]);
+
+    // Where it is wrong is told of the whole statement, not of its query.
+    update(&mut connection, "CREATE SCHEMA main").unwrap();
+    let sql = "CREATE TABLE t AS WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x";
+    let (status, message) = why(update(&mut connection, sql));
+    assert_eq!(status, Status::NotImplemented);
+    assert!(
+        message.contains("WITH RECURSIVE is not supported at 23"),
+        "{message}"
+    );
+    assert_eq!(folder.files_of("main"), [".wcol-schema"]);
 }
 
 #[test]
@@ -305,19 +320,26 @@ fn a_database_is_one_folder_and_has_no_other_option() {
 
 #[test]
 fn a_table_is_made_replaced_and_dropped() {
-    let folder = Folder::new(
-        "changes",
-        &[("flat.parquet", FLAT), ("parts/1.parquet", FLAT)],
-    );
+    let folder = Folder::new("changes", &[("flat.parquet", FLAT)]);
     let mut connection = folder.connection();
     let rows = number(&mut connection, "SELECT COUNT(*) FROM flat");
     let made = "CREATE TABLE made AS (SELECT a, b FROM flat);";
+    let (status, message) = why(update(&mut connection, made));
+    assert_eq!(
+        (status, &message[..]),
+        (Status::NotFound, "there is no schema main")
+    );
+    assert_eq!(update(&mut connection, "CREATE SCHEMA main").unwrap(), None);
     assert_eq!(update(&mut connection, made).unwrap(), Some(rows));
-    assert_eq!(number(&mut connection, "SELECT COUNT(*) FROM made"), rows);
-    assert_eq!(why(update(&mut connection, made)).0, Status::AlreadyExists);
+    for name in ["made", "main.made", "\"MAIN\".Made"] {
+        let sql = format!("SELECT COUNT(*) FROM {name}");
+        assert_eq!(number(&mut connection, &sql), rows);
+        let made = format!("CREATE TABLE {name} AS SELECT 1 AS a");
+        assert_eq!(why(update(&mut connection, &made)).0, Status::AlreadyExists);
+    }
 
     // Of itself, by another spelling, and by a client that reads what every statement gives.
-    let replaced = "create or replace table MADE as select a from made where a = 3";
+    let replaced = "create or replace table main.MADE as select a from made where a = 3";
     let nothing = ask(&mut connection, replaced).unwrap();
     assert_eq!(nothing.schema().fields().len(), 0);
     assert_eq!(nothing.count(), 1);
@@ -329,26 +351,254 @@ fn a_table_is_made_replaced_and_dropped() {
         Status::InvalidArguments
     );
     assert_eq!(number(&mut connection, "SELECT a FROM made LIMIT 1"), 3);
-    assert_eq!(folder.files(), ["flat.parquet", "made.parquet", "parts"]);
+    assert_eq!(folder.files_of("main"), [".wcol-schema", "made.parquet"]);
+
+    let (status, message) = why(update(&mut connection, "DROP SCHEMA main"));
+    assert_eq!(status, Status::InvalidState);
+    assert!(
+        message.contains("schema main has made.parquet in it"),
+        "{message}"
+    );
+    assert_eq!(update(&mut connection, "DROP TABLE made").unwrap(), None);
+    for (sql, missing) in [
+        ("DROP TABLE made", "there is no table made"),
+        ("DROP TABLE main.made", "there is no table main.made"),
+        ("DROP TABLE other.made", "there is no schema other"),
+        ("DROP SCHEMA other", "there is no schema other"),
+    ] {
+        let told = (Status::NotFound, missing.to_string());
+        assert_eq!(why(update(&mut connection, sql)), told);
+        let fine = sql.replacen("DROP TABLE", "DROP TABLE IF EXISTS", 1);
+        let fine = fine.replacen("DROP SCHEMA", "DROP SCHEMA IF EXISTS", 1);
+        assert_eq!(update(&mut connection, &fine).unwrap(), None);
+    }
+    let again = why(update(&mut connection, "CREATE SCHEMA Main"));
+    assert_eq!(
+        again,
+        (
+            Status::AlreadyExists,
+            "there is a schema main already".into()
+        )
+    );
+    update(&mut connection, "CREATE SCHEMA IF NOT EXISTS main").unwrap();
+    update(&mut connection, "DROP SCHEMA main").unwrap();
+    assert_eq!(folder.files(), ["flat.parquet"]);
+}
+
+#[test]
+fn a_query_reads_tables_of_several_schemas() {
+    let folder = Folder::new("schemas", &[("flat.parquet", FLAT)]);
+    let mut connection = folder.connection();
+    for sql in [
+        "CREATE SCHEMA staging",
+        "CREATE SCHEMA marts",
+        "CREATE TABLE staging.orders AS SELECT a, e FROM flat",
+        "CREATE TABLE marts.lines AS SELECT e, big FROM staging.orders JOIN flat USING (e)",
+        "CREATE TABLE marts.orders AS WITH orders AS (SELECT * FROM staging.orders) \
+         SELECT * FROM orders WHERE a = 3",
+    ] {
+        update(&mut connection, sql).expect(sql);
+    }
+    let all = number(&mut connection, "SELECT COUNT(*) FROM flat");
+    let sql = "SELECT COUNT(*) FROM staging.orders o JOIN \"marts\".\"lines\" l ON o.e = l.e";
+    assert_eq!(number(&mut connection, sql), all);
+    let sql = "SELECT MAX(marts.orders.a) FROM staging.orders JOIN marts.orders \
+               ON staging.orders.e = marts.orders.e";
+    assert_eq!(number(&mut connection, sql), 3);
+
+    // A table named alone is the current schema's, and then the database's own.
+    assert_eq!(
+        why(ask(&mut connection, "SELECT a FROM orders")).0,
+        Status::InvalidArguments
+    );
+    let current = |connection: &ManagedConnection| {
+        connection
+            .get_option_string(OptionConnection::CurrentSchema)
+            .unwrap()
+    };
+    assert_eq!(current(&connection), "main");
+    let set = |connection: &mut ManagedConnection, name: &str| {
+        connection.set_option(OptionConnection::CurrentSchema, name.into())
+    };
+    set(&mut connection, "Marts").unwrap();
+    assert_eq!(current(&connection), "marts");
+    assert_eq!(number(&mut connection, "SELECT MIN(a) FROM orders"), 3);
+    assert_eq!(number(&mut connection, "SELECT COUNT(*) FROM flat"), all);
+    update(&mut connection, "CREATE TABLE flat AS SELECT 7 AS a").unwrap();
+    assert_eq!(number(&mut connection, "SELECT MAX(a) FROM flat"), 7);
+    update(&mut connection, "DROP TABLE flat").unwrap();
+    assert_eq!(number(&mut connection, "SELECT COUNT(*) FROM flat"), all);
+    assert_eq!(
+        why(set(&mut connection, "../marts")).0,
+        Status::NotImplemented
+    );
+    assert_eq!(current(&connection), "marts");
+}
+
+/// What a person has in the database's folder, by its path there.
+fn persons(folder: &Folder) -> Vec<(PathBuf, Vec<u8>)> {
+    let (mut files, mut folders) = (Vec::new(), vec![folder.0.clone()]);
+    while let Some(of) = folders.pop() {
+        for entry in fs::read_dir(of).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => folders.push(path),
+                false => files.push((path.clone(), fs::read(path).unwrap())),
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn what_the_driver_did_not_make_it_does_not_change() {
+    let files = [
+        ("flat.parquet", FLAT),
+        ("parts/1.parquet", FLAT),
+        ("mine/orders.parquet", FLAT),
+    ];
+    let folder = Folder::new("persons", &files);
+    fs::write(folder.0.join("mine/notes.txt"), "mine").unwrap();
+    fs::create_dir(folder.0.join("hidden")).unwrap();
+    fs::write(folder.0.join("hidden/.keep"), "").unwrap();
+    fs::write(folder.0.join("file"), "mine").unwrap();
+    let before = persons(&folder);
+    let mut connection = folder.connection();
+    update(&mut connection, "CREATE SCHEMA main").unwrap();
 
     for sql in [
-        "CREATE OR REPLACE TABLE parts AS SELECT a FROM flat",
+        // In the database's own folder, as a table named alone may be.
+        "DROP TABLE flat",
+        "DROP TABLE IF EXISTS flat",
         "DROP TABLE parts",
-        "CREATE TABLE \"../out\" AS SELECT a FROM flat",
+        // In a folder that the driver did not make, which no statement makes a schema.
+        "CREATE TABLE mine.orders AS SELECT a FROM flat",
+        "CREATE OR REPLACE TABLE mine.orders AS SELECT a FROM flat",
+        "CREATE TABLE mine.new AS SELECT a FROM flat",
+        "DROP TABLE mine.orders",
+        "DROP TABLE IF EXISTS mine.orders",
+        "CREATE SCHEMA mine",
+        "CREATE SCHEMA IF NOT EXISTS mine",
+        "DROP SCHEMA mine",
+        "DROP SCHEMA IF EXISTS mine",
+        "CREATE SCHEMA hidden",
+        "CREATE SCHEMA file",
+        "DROP SCHEMA file",
+        // By names that lead out of a schema.
+        "CREATE OR REPLACE TABLE \"../flat\" AS SELECT a FROM flat",
+        "CREATE OR REPLACE TABLE main.\"../flat\" AS SELECT a FROM flat",
+        "CREATE OR REPLACE TABLE \"..\".flat AS SELECT a FROM flat",
+        "CREATE OR REPLACE TABLE \".\".flat AS SELECT a FROM flat",
+        "CREATE OR REPLACE TABLE \"main/../mine\".orders AS SELECT a FROM flat",
+        "DROP TABLE main.\"../flat\"",
+        "DROP TABLE \"..\".flat",
+        "DROP SCHEMA \".\"",
+        "DROP SCHEMA \"..\"",
     ] {
-        assert_eq!(
-            why(update(&mut connection, sql)).0,
-            Status::NotImplemented,
-            "{sql}"
-        );
+        let (status, message) = why(update(&mut connection, sql));
+        assert_eq!(status, Status::NotImplemented, "{sql}: {message}");
     }
-    assert_eq!(update(&mut connection, "DROP TABLE made").unwrap(), None);
+    update(&mut connection, "DROP SCHEMA main").unwrap();
+    assert_eq!(persons(&folder), before);
     assert_eq!(
-        why(update(&mut connection, "DROP TABLE made")).0,
-        Status::NotFound
+        folder.files(),
+        ["file", "flat.parquet", "hidden", "mine", "parts"]
     );
-    assert!(update(&mut connection, "DROP TABLE IF EXISTS made").is_ok());
-    assert_eq!(folder.files(), ["flat.parquet", "parts"]);
+
+    // Named alone, a new table is in the current schema, and a person's of its name stays.
+    update(&mut connection, "CREATE SCHEMA main").unwrap();
+    let sql = "CREATE OR REPLACE TABLE flat AS SELECT a FROM flat";
+    update(&mut connection, sql).unwrap();
+    update(&mut connection, sql).unwrap();
+    update(&mut connection, "DROP TABLE flat").unwrap();
+    update(&mut connection, "DROP SCHEMA main").unwrap();
+    assert_eq!(persons(&folder), before);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_link_leads_the_driver_to_no_change_elsewhere() {
+    use std::os::unix::fs::symlink;
+    let other = Folder::new("links-other", &[("orders.parquet", FLAT)]);
+    // A schema of another database, and so with a mark.
+    update(&mut other.connection(), "CREATE SCHEMA main").unwrap();
+    update(
+        &mut other.connection(),
+        "CREATE TABLE t AS SELECT a FROM orders",
+    )
+    .unwrap();
+    let before = persons(&other);
+
+    let folder = Folder::new("links", &[]);
+    symlink(other.0.join("main"), folder.0.join("linked")).unwrap();
+    symlink(other.0.join("nowhere"), folder.0.join("broken")).unwrap();
+    let mut connection = folder.connection();
+    for sql in [
+        "DROP TABLE linked.t",
+        "CREATE OR REPLACE TABLE linked.t AS SELECT 1 AS a",
+        "CREATE SCHEMA linked",
+        "DROP SCHEMA linked",
+        "CREATE SCHEMA broken",
+    ] {
+        let (status, message) = why(update(&mut connection, sql));
+        assert_eq!(status, Status::NotImplemented, "{sql}: {message}");
+    }
+    // A folder is no schema by a link to a mark.
+    fs::create_dir(folder.0.join("marked")).unwrap();
+    symlink(
+        other.0.join("main/.wcol-schema"),
+        folder.0.join("marked/.wcol-schema"),
+    )
+    .unwrap();
+    let sql = "CREATE TABLE marked.t AS SELECT 1 AS a";
+    assert_eq!(why(update(&mut connection, sql)).0, Status::NotImplemented);
+
+    // In a schema, the link goes, and never what it leads to.
+    update(&mut connection, "CREATE SCHEMA main").unwrap();
+    let link = folder.0.join("main/t.parquet");
+    for sql in ["CREATE OR REPLACE TABLE t AS SELECT 1 AS a", "DROP TABLE t"] {
+        symlink(other.0.join("orders.parquet"), &link).unwrap();
+        assert!(number(&mut connection, "SELECT COUNT(*) FROM t") > 1);
+        update(&mut connection, sql).unwrap();
+        assert!(!link.is_symlink());
+        let _ = fs::remove_file(&link);
+    }
+    assert_eq!(persons(&other), before);
+}
+
+/// Each of several connections makes one schema and one table at once, as programs that start
+/// together do.
+#[test]
+fn connections_that_make_one_schema_and_table_at_once_agree() {
+    let folder = Folder::new("at-once", &[("flat.parquet", FLAT)]);
+    let run = |sql: &'static str| {
+        let ran: Vec<_> = (0..4)
+            .map(|_| {
+                let mut connection = folder.connection();
+                spawn(move || update(&mut connection, sql).map_err(|why| why.status))
+            })
+            .collect();
+        ran.into_iter()
+            .map(|ran| ran.join().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let once = |ran: Vec<Result<Option<i64>, Status>>| {
+        let exists = |ran: &&_| **ran == Err(Status::AlreadyExists);
+        assert_eq!(ran.iter().filter(exists).count(), 3, "{ran:?}");
+        assert_eq!(ran.iter().flatten().count(), 1, "{ran:?}");
+    };
+    for _ in 0..10 {
+        once(run("CREATE SCHEMA main"));
+        let fine = run("CREATE SCHEMA IF NOT EXISTS main");
+        assert!(fine.iter().all(Result::is_ok), "{fine:?}");
+        once(run("CREATE TABLE t AS SELECT a FROM flat"));
+        let replaced = run("CREATE OR REPLACE TABLE t AS SELECT a FROM flat");
+        assert!(replaced.iter().all(Result::is_ok), "{replaced:?}");
+        assert_eq!(folder.files_of("main"), [".wcol-schema", "t.parquet"]);
+        update(&mut folder.connection(), "DROP TABLE t").unwrap();
+        update(&mut folder.connection(), "DROP SCHEMA main").unwrap();
+    }
 }
 
 /// More rows than an answer has made ahead of its reader.
@@ -356,6 +606,7 @@ const MANY: i64 = 40_000_000;
 
 fn many(folder: &Folder) -> ManagedConnection {
     let mut connection = folder.connection();
+    update(&mut connection, "CREATE SCHEMA IF NOT EXISTS main").unwrap();
     let sql = format!("CREATE OR REPLACE TABLE t AS SELECT v FROM endless LIMIT {MANY}");
     assert_eq!(update(&mut connection, &sql).unwrap(), Some(MANY));
     connection
@@ -384,7 +635,7 @@ fn a_table_replaced_while_it_is_read_is_read_as_it_was() {
     changed.next().unwrap().unwrap();
     let mut file = fs::File::options()
         .append(true)
-        .open(folder.0.join("t.parquet"));
+        .open(folder.0.join("main/t.parquet"));
     file.as_mut().unwrap().write_all(b"more").unwrap();
     let why: ArrowError = changed.find_map(Result::err).expect("a failure");
     assert!(
@@ -458,8 +709,10 @@ fn objects_are_listed_as_deep_and_as_named_as_they_are_asked_for() {
     assert_eq!(schema.field(4), &Field::new("e", DataType::Int32, true));
     let missing = connection.get_table_schema(None, None, "missing");
     assert_eq!(why(missing).0, Status::NotFound);
-    let elsewhere = connection.get_table_schema(None, Some("main"), "flat");
-    assert_eq!(why(elsewhere).0, Status::NotFound);
+    for elsewhere in ["main", "..", "a b"] {
+        let elsewhere = connection.get_table_schema(None, Some(elsewhere), "flat");
+        assert_eq!(why(elsewhere).0, Status::NotFound);
+    }
 
     // One that cannot be read fails what reads it.
     fs::write(folder.0.join("bad.parquet"), "no Parquet").unwrap();
@@ -468,4 +721,58 @@ fn objects_are_listed_as_deep_and_as_named_as_they_are_asked_for() {
     let (status, message) = why(unread);
     assert_eq!(status, Status::InvalidArguments);
     assert!(message.contains("bad.parquet"), "{message}");
+}
+
+#[test]
+fn schemas_are_listed_by_name_beside_what_is_in_none() {
+    let folder = Folder::new(
+        "listed",
+        &[("flat.parquet", FLAT), ("parts/1.parquet", FLAT)],
+    );
+    let mut connection = folder.connection();
+    for sql in [
+        "CREATE SCHEMA marts",
+        "CREATE SCHEMA empty",
+        "CREATE TABLE marts.flat AS SELECT big FROM flat",
+        "CREATE TABLE marts.lines AS SELECT e FROM flat",
+    ] {
+        update(&mut connection, sql).unwrap();
+    }
+    // Each schema's name, with its tables and their columns.
+    let list = |schema: Option<&str>, table: Option<&str>| {
+        let listed = connection.get_objects(ObjectDepth::All, None, schema, table, None, None);
+        let listed = arrow_array::StructArray::from(only(listed.unwrap()));
+        let schemas = within(&listed, "catalog_db_schemas").unwrap();
+        let schemas = schemas.as_struct();
+        let names = schemas.column_by_name("db_schema_name").unwrap();
+        let tables = schemas.column_by_name("db_schema_tables").unwrap();
+        let each = |at: usize| {
+            let name = names
+                .is_valid(at)
+                .then(|| names.as_string::<i32>().value(at));
+            let tables = tables.as_list::<i32>().value(at);
+            format!(
+                "{}: {}",
+                name.unwrap_or("-"),
+                texts(&*tables, "table_name").join(" ")
+            )
+        };
+        (0..schemas.len()).map(each).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        list(None, None),
+        ["-: flat parts", "empty: ", "marts: flat lines"]
+    );
+    assert_eq!(list(Some("mar%"), Some("l%")), ["marts: lines"]);
+    assert_eq!(list(Some(""), None), ["-: flat parts"]);
+    let columns = |schema, table| {
+        let schema = connection.get_table_schema(None, schema, table).unwrap();
+        let names = schema.fields().iter().map(|field| field.name().clone());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(columns(Some("marts"), "flat"), ["big"]);
+    assert_eq!(columns(None, "FLAT").len(), 6);
+    assert_eq!(columns(Some(""), "flat").len(), 6);
+    let missing = connection.get_table_schema(None, Some("marts"), "parts");
+    assert_eq!(why(missing).0, Status::NotFound);
 }

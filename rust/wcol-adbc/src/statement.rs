@@ -1,52 +1,63 @@
-//! The statements that make and drop tables. The engine reads queries alone, and its lexer is its
-//! own, so what comes before a query is read here, by the same rules for names and comments.
+//! The statements that make and drop tables and schemas. The engine reads queries alone, and its
+//! lexer is its own, so what comes before a query is read here, by the same rules for names and
+//! comments.
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+
+use crate::change::{Existing, NothingToDo};
+use crate::names::{SchemaName, TableName};
+
+/// A table to make or drop.
+#[derive(Debug, PartialEq, Eq)]
+pub struct At {
+    /// The connection's, if it is not said.
+    pub schema: Option<SchemaName>,
+    pub table: TableName,
+}
 
 /// What a client asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Statement<'a> {
     /// Anything that is not the others: the engine reads it, and says what is wrong with it.
     Query(&'a str),
-    Create {
-        table: &'a str,
+    CreateTable {
+        at: At,
         existing: Existing,
         /// Its query, after as many blanks as there were bytes before it, so that where the engine
         /// says an error is, it is in the whole statement.
         query: String,
     },
-    Drop {
-        table: &'a str,
-        missing: Missing,
+    DropTable {
+        at: At,
+        missing: NothingToDo,
+    },
+    CreateSchema {
+        schema: SchemaName,
+        existing: NothingToDo,
+    },
+    DropSchema {
+        schema: SchemaName,
+        missing: NothingToDo,
     },
 }
 
-/// What becomes of a table that has the new one's name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Existing {
-    Refused,
-    Replaced,
-}
+const SHAPES: &str = "of statements that change tables, WCOL runs CREATE [OR REPLACE] TABLE \
+                      [schema.]name AS query, DROP TABLE [IF EXISTS] [schema.]name, CREATE SCHEMA \
+                      [IF NOT EXISTS] name, and DROP SCHEMA [IF EXISTS] name";
 
-/// What a table to drop that is not there is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Missing {
-    Failure,
-    Fine,
+/// A statement of a shape that is not known.
+fn unknown() -> WcolError {
+    WcolError::new(ErrorClass::Refused, SHAPES)
 }
-
-const SHAPES: &str = "of statements that change tables, WCOL runs CREATE [OR REPLACE] TABLE name \
-                      AS query, and DROP TABLE [IF EXISTS] name";
 
 impl<'a> Statement<'a> {
     pub fn read(sql: &'a str) -> WcolResult<Self> {
         let mut head = Head { sql, at: 0 };
-        let read = match head.next() {
+        match head.next() {
             Token::Word(word) if word.eq_ignore_ascii_case("create") => head.create(),
             Token::Word(word) if word.eq_ignore_ascii_case("drop") => head.dropped(),
-            _ => return Ok(Self::Query(sql)),
-        };
-        read.ok_or_else(|| WcolError::new(ErrorClass::Refused, SHAPES))
+            _ => Ok(Self::Query(sql)),
+        }
     }
 }
 
@@ -68,47 +79,98 @@ struct Head<'a> {
 }
 
 impl<'a> Head<'a> {
-    /// What follows `CREATE`: `None` if it is of no shape that is known.
-    fn create(mut self) -> Option<Statement<'a>> {
+    /// What follows `CREATE`.
+    fn create(mut self) -> WcolResult<Statement<'a>> {
+        if self.eat("schema") {
+            let existing = self.nothing_to_do(&["if", "not", "exists"]);
+            let schema = SchemaName::new(self.name()?)?;
+            self.end()?;
+            return Ok(Statement::CreateSchema { schema, existing });
+        }
         let existing = match self.eat("or") {
-            true => self.eat("replace").then_some(Existing::Replaced)?,
+            true => {
+                self.expect("replace")?;
+                Existing::Replaced
+            }
             false => Existing::Refused,
         };
-        self.eat("table").then_some(())?;
-        let table = self.name()?;
-        self.eat("as").then_some(())?;
-        Some(Statement::Create {
-            table,
+        self.expect("table")?;
+        let at = self.table()?;
+        self.expect("as")?;
+        Ok(Statement::CreateTable {
+            at,
             existing,
             query: format!("{:at$}{}", "", &self.sql[self.at..], at = self.at),
         })
     }
 
-    /// What follows `DROP`, likewise.
-    fn dropped(mut self) -> Option<Statement<'a>> {
-        self.eat("table").then_some(())?;
-        // Two words, as a table may be called `if`.
-        let mut after = self;
-        let missing = match after.eat("if") && after.eat("exists") {
-            true => {
-                self = after;
-                Missing::Fine
-            }
-            false => Missing::Failure,
+    /// What follows `DROP`.
+    fn dropped(mut self) -> WcolResult<Statement<'a>> {
+        let is_schema = self.eat("schema");
+        if !is_schema {
+            self.expect("table")?;
+        }
+        let missing = self.nothing_to_do(&["if", "exists"]);
+        let dropped = match is_schema {
+            true => Statement::DropSchema {
+                schema: SchemaName::new(self.name()?)?,
+                missing,
+            },
+            false => Statement::DropTable {
+                at: self.table()?,
+                missing,
+            },
         };
-        let table = self.name()?;
+        self.end()?;
+        Ok(dropped)
+    }
+
+    /// Whether `words`, all of them, are next, which say that nothing to do is fine: a table may be
+    /// called `if`.
+    fn nothing_to_do(&mut self, words: &[&str]) -> NothingToDo {
+        let mut after = *self;
+        match words.iter().all(|word| after.eat(word)) {
+            true => {
+                *self = after;
+                NothingToDo::Fine
+            }
+            false => NothingToDo::Failure,
+        }
+    }
+
+    /// `[schema.]name`.
+    fn table(&mut self) -> WcolResult<At> {
+        let first = self.name()?;
+        let mut after = *self;
+        let (schema, table) = match after.next() {
+            Token::Other('.') => {
+                *self = after;
+                (Some(SchemaName::new(first)?), self.name()?)
+            }
+            _ => (None, first),
+        };
+        let table = TableName::new(table)?;
+        Ok(At { schema, table })
+    }
+
+    fn name(&mut self) -> WcolResult<&'a str> {
+        match self.next() {
+            Token::Word(name) | Token::Quoted(name) => Ok(name),
+            Token::Other(_) | Token::End => Err(unknown()),
+        }
+    }
+
+    /// The end of the statement, after a `;` or without.
+    fn end(&mut self) -> WcolResult<()> {
         let end = match self.next() {
             Token::Other(';') => self.next(),
             other => other,
         };
-        (end == Token::End).then_some(Statement::Drop { table, missing })
+        (end == Token::End).then_some(()).ok_or_else(unknown)
     }
 
-    fn name(&mut self) -> Option<&'a str> {
-        match self.next() {
-            Token::Word(name) | Token::Quoted(name) => Some(name),
-            Token::Other(_) | Token::End => None,
-        }
+    fn expect(&mut self, word: &str) -> WcolResult<()> {
+        self.eat(word).then_some(()).ok_or_else(unknown)
     }
 
     /// Go past `word` if it is next.
@@ -167,61 +229,98 @@ fn past_blanks(mut sql: &str) -> &str {
 mod tests {
     use super::*;
 
-    fn create(table: &str, existing: Existing, query: &str) -> Option<(String, Existing, String)> {
-        Some((table.into(), existing, query.into()))
-    }
-
-    fn created(sql: &str) -> Option<(String, Existing, String)> {
-        match Statement::read(sql) {
-            Ok(Statement::Create {
-                table,
-                existing,
-                query,
-            }) => {
-                assert_eq!(query.len(), sql.len(), "{sql}: every byte keeps its place");
-                Some((table.into(), existing, query.trim_start().into()))
-            }
-            _ => None,
+    fn at(schema: Option<&str>, table: &str) -> At {
+        At {
+            schema: schema.map(|name| SchemaName::new(name).unwrap()),
+            table: TableName::new(table).unwrap(),
         }
     }
 
     #[test]
     fn a_table_is_made_of_whatever_follows_as() {
         use Existing::{Refused, Replaced};
-        for (sql, made) in [
+        for (sql, made, how, of) in [
             (
                 "CREATE TABLE t AS SELECT 1",
-                create("t", Refused, "SELECT 1"),
+                at(None, "t"),
+                Refused,
+                "SELECT 1",
             ),
             (
-                "create or replace table t as (select 1);",
-                create("t", Replaced, "(select 1);"),
+                "create or replace table S . T as (select 1);",
+                at(Some("s"), "t"),
+                Replaced,
+                "(select 1);",
             ),
             (
-                "/* a */ -- CREATE\n CREATE/**/TABLE \"as é\"AS\nWITH x AS (SELECT 1) SELECT 2",
-                create("as é", Refused, "WITH x AS (SELECT 1) SELECT 2"),
+                "/* a */ -- CREATE\n CREATE/**/TABLE \"s\".\"as-1\"AS\nWITH x AS (SELECT 1) SELECT 2",
+                at(Some("s"), "as-1"),
+                Refused,
+                "WITH x AS (SELECT 1) SELECT 2",
             ),
-            // The second name is a keyword only without quotes.
-            ("CREATE TABLE \"or\" \"as\" SELECT 1", None),
-            ("CREATE \"TABLE\" t AS SELECT 1", None),
         ] {
-            assert_eq!(created(sql), made, "{sql}");
+            let Ok(Statement::CreateTable {
+                at,
+                existing,
+                query,
+            }) = Statement::read(sql)
+            else {
+                panic!("{sql}");
+            };
+            assert_eq!(query.len(), sql.len(), "{sql}: every byte keeps its place");
+            assert_eq!((at, existing, query.trim_start()), (made, how, of), "{sql}");
         }
     }
 
     #[test]
-    fn a_table_is_dropped_by_its_name_alone() {
-        use Missing::{Failure, Fine};
-        for (sql, table, missing) in [
-            ("DROP TABLE t", "t", Failure),
-            ("drop table if exists \"a b\" ; -- gone", "a b", Fine),
-            ("DROP TABLE if", "if", Failure),
+    fn a_schema_is_made_and_dropped_and_a_table_dropped_by_name_alone() {
+        use NothingToDo::{Failure, Fine};
+        let schema = |name| SchemaName::new(name).unwrap();
+        for (sql, read) in [
+            (
+                "DROP TABLE t",
+                Statement::DropTable {
+                    at: at(None, "t"),
+                    missing: Failure,
+                },
+            ),
+            (
+                "drop table if exists s.\"a-b\" ; -- gone",
+                Statement::DropTable {
+                    at: at(Some("s"), "a-b"),
+                    missing: Fine,
+                },
+            ),
+            (
+                "DROP TABLE if",
+                Statement::DropTable {
+                    at: at(None, "if"),
+                    missing: Failure,
+                },
+            ),
+            (
+                "CREATE SCHEMA Main;",
+                Statement::CreateSchema {
+                    schema: schema("main"),
+                    existing: Failure,
+                },
+            ),
+            (
+                "create schema if not exists \"main\"",
+                Statement::CreateSchema {
+                    schema: schema("main"),
+                    existing: Fine,
+                },
+            ),
+            (
+                "DROP SCHEMA IF EXISTS main",
+                Statement::DropSchema {
+                    schema: schema("main"),
+                    missing: Fine,
+                },
+            ),
         ] {
-            assert_eq!(
-                Statement::read(sql),
-                Ok(Statement::Drop { table, missing }),
-                "{sql}"
-            );
+            assert_eq!(Statement::read(sql), Ok(read), "{sql}");
         }
     }
 
@@ -247,23 +346,44 @@ mod tests {
             "CREATE VIEW v AS SELECT 1",
             "CREATE TEMP TABLE t AS SELECT 1",
             "CREATE TABLE IF NOT EXISTS t AS SELECT 1",
-            "CREATE TABLE s.t AS SELECT 1",
+            "CREATE TABLE db.s.t AS SELECT 1",
+            "CREATE TABLE s. AS SELECT 1",
             "CREATE TABLE \"a\"\"b\" AS SELECT 1",
+            "CREATE TABLE \"or\" \"as\" SELECT 1",
+            "CREATE \"TABLE\" t AS SELECT 1",
             "CREATE OR TABLE t AS SELECT 1",
+            "CREATE OR REPLACE SCHEMA s",
+            "CREATE SCHEMA s.t",
+            "CREATE SCHEMA IF EXISTS s",
             "DROP TABLE t, u",
             "DROP TABLE t; DROP TABLE u",
             "DROP TABLE t CASCADE",
-            "DROP TABLE s.t",
+            "DROP TABLE db.s.t",
+            "DROP SCHEMA s CASCADE",
             "DROP VIEW v",
             "DROP TABLE t /* not closed",
             "DROP",
         ] {
-            let why = Statement::read(sql).unwrap_err();
-            assert_eq!(
-                (why.class(), why.as_str()),
-                (ErrorClass::Refused, SHAPES),
-                "{sql}"
-            );
+            assert_eq!(Statement::read(sql), Err(unknown()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_leads_elsewhere_is_refused_wherever_it_is() {
+        for name in ["..", "../t", "a/b", "/etc", ".wcol-schema", "a b"] {
+            for sql in [
+                format!("CREATE TABLE \"{name}\" AS SELECT 1"),
+                format!("CREATE OR REPLACE TABLE s.\"{name}\" AS SELECT 1"),
+                format!("CREATE TABLE \"{name}\".t AS SELECT 1"),
+                format!("DROP TABLE \"{name}\".t"),
+                format!("DROP TABLE IF EXISTS s.\"{name}\""),
+                format!("CREATE SCHEMA \"{name}\""),
+                format!("DROP SCHEMA \"{name}\""),
+            ] {
+                let why = Statement::read(&sql).unwrap_err();
+                assert_eq!(why.class(), ErrorClass::Refused, "{sql}");
+                assert!(why.as_str().contains(&format!("{name:?}")), "{why}");
+            }
         }
     }
 }

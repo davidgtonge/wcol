@@ -19,7 +19,7 @@ doctest = false
 wcol = { path = "../wcol", default-features = false, features = ["native"] }
 wcol-arrow = { path = "../wcol-arrow" }
 wcol-data = { path = "../wcol-data" }
-# `iceberg` for `tables_named` alone, which says what tables a query reads.
+# `iceberg` for `tables_read` alone, which says what tables a query names, and in what schemas.
 wcol-plan = { path = "../wcol-plan", features = ["iceberg"] }
 # ADBC's C structs and functions over a driver written as Rust traits. They take these `arrow`s.
 adbc_core = "0.25"

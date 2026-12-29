@@ -1,5 +1,5 @@
-//! The tables as ADBC's metadata functions tell them. The database has no catalogs or schemas, so
-//! all are in one of each that have no name.
+//! The tables as ADBC's metadata functions tell them. The database has no catalogs, so all are in
+//! one that has no name, and those in no schema in one that has none either.
 
 use std::sync::Arc;
 
@@ -17,6 +17,7 @@ use wcol_arrow::answer_schema;
 use wcol_data::error::{WcolError, WcolResult};
 
 use crate::folder::{Folder, Table};
+use crate::session::whole;
 
 const TABLE: &str = "table";
 
@@ -37,8 +38,8 @@ pub fn table_types() -> WcolResult<RecordBatch> {
 }
 
 /// The columns of `table`, as a query of them all gives them.
-pub fn columns(folder: &Folder, table: &Table) -> WcolResult<Schema> {
-    let (query, threads) = folder.query(&format!("SELECT * FROM \"{}\"", table.name))?;
+pub fn columns(table: Table) -> WcolResult<Schema> {
+    let (query, threads) = whole(table)?;
     Ok(Schema::clone(&*answer_schema(query, threads)?))
 }
 
@@ -58,23 +59,31 @@ pub fn list(folder: &Folder, asked: &Asked<'_>) -> WcolResult<RecordBatch> {
 }
 
 fn db_schemas(folder: &Folder, asked: &Asked<'_>) -> WcolResult<StructArray> {
-    let rows = usize::from(passes(asked.db_schema, ""));
-    let mut known = Vec::new();
-    if rows > 0 && asked.depth != ObjectDepth::Schemas {
-        let tables = tables(folder, asked)?;
-        known.push(("db_schema_tables", lists([tables.len()], tables)));
+    let mut all = vec![(None, folder.tables()?)];
+    for schema in folder.schemas()? {
+        all.push((Some(schema.name().to_string()), schema.tables()?));
+    }
+    all.retain(|(name, _)| passes(asked.db_schema, name.as_deref().unwrap_or_default()));
+    let rows = all.len();
+    let (names, each): (Vec<_>, Vec<_>) = all.into_iter().unzip();
+    let mut known: Vec<(&str, ArrayRef)> =
+        vec![("db_schema_name", Arc::new(StringArray::from(names)))];
+    if asked.depth != ObjectDepth::Schemas {
+        known.push(("db_schema_tables", tables(each, asked)?));
     }
     rows_of(&OBJECTS_DB_SCHEMA_SCHEMA, rows, &known)
 }
 
-fn tables(folder: &Folder, asked: &Asked<'_>) -> WcolResult<StructArray> {
-    let is_asked = |table: &Table| passes(asked.table, &table.name);
-    let mut tables = folder.tables()?;
-    tables.retain(is_asked);
+/// Those tables of `each` schema that are asked for, as a list for each.
+fn tables(mut each: Vec<Vec<Table>>, asked: &Asked<'_>) -> WcolResult<ArrayRef> {
     let types = asked.table_types.as_ref();
-    if types.is_some_and(|types| !types.contains(&TABLE)) {
-        tables.clear();
+    let is_kind_asked = types.is_none_or(|types| types.contains(&TABLE));
+    for tables in &mut each {
+        tables.retain(|table| is_kind_asked && passes(asked.table, &table.name));
     }
+    let lengths: Vec<_> = each.iter().map(Vec::len).collect();
+    let tables: Vec<Table> = each.into_iter().flatten().collect();
+    let rows = tables.len();
     let names = StringArray::from_iter_values(tables.iter().map(|table| &table.name));
     let types = StringArray::from_iter_values(tables.iter().map(|_| TABLE));
     let mut known: Vec<(&str, ArrayRef)> = vec![
@@ -82,17 +91,17 @@ fn tables(folder: &Folder, asked: &Asked<'_>) -> WcolResult<StructArray> {
         ("table_type", Arc::new(types)),
     ];
     if matches!(asked.depth, ObjectDepth::All | ObjectDepth::Columns) {
-        known.push(("table_columns", columns_of(folder, &tables, asked.column)?));
+        known.push(("table_columns", columns_of(tables, asked.column)?));
     }
-    rows_of(&TABLE_SCHEMA, tables.len(), &known)
+    Ok(lists(lengths, rows_of(&TABLE_SCHEMA, rows, &known)?))
 }
 
 /// The columns of each of `tables` whose names pass `asked`, as a list for each table.
-fn columns_of(folder: &Folder, tables: &[Table], asked: Option<&str>) -> WcolResult<ArrayRef> {
+fn columns_of(tables: Vec<Table>, asked: Option<&str>) -> WcolResult<ArrayRef> {
     let (mut lengths, mut names, mut places) = (Vec::new(), Vec::new(), Vec::new());
     for table in tables {
         let before = names.len();
-        for (place, field) in (1..).zip(columns(folder, table)?.fields()) {
+        for (place, field) in (1..).zip(columns(table)?.fields()) {
             if passes(asked, field.name()) {
                 names.push(field.name().clone());
                 places.push(place);

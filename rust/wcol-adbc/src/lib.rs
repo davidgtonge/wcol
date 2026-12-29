@@ -3,7 +3,10 @@
 //! prototype.
 //!
 //! - [`driver`]: ADBC's objects, and what a failure is to its client.
-//! - [`folder`]: the database, a folder whose Parquet files are tables, one replaced in one step.
+//! - [`session`]: what a connection's statements do, by the names of tables.
+//! - [`folder`]: the database, a folder whose Parquet files are tables, which is only read.
+//! - [`schema`]: a folder in it that the driver made, the one place where it changes anything.
+//! - [`change`]: whether it may, without a look at the disk, and [`names`], which lead nowhere else.
 //! - [`statement`]: the statements that make and drop tables, which the engine does not read.
 //! - [`objects`]: the tables as `GetObjects` lists them.
 //!
@@ -14,9 +17,13 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::unwrap_used)]
 
+mod change;
 mod driver;
 mod folder;
+mod names;
 mod objects;
+mod schema;
+mod session;
 mod statement;
 #[cfg(test)]
 mod tests;

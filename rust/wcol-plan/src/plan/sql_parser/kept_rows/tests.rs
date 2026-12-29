@@ -62,6 +62,14 @@ fn a_distinct_of_windows_is_its_readers() {
     ] {
         assert_eq!(rewritten(distinct), rewritten(nested), "{distinct}");
     }
+    // One inside an expression over rows is lifted, in as many steps as before.
+    assert_eq!(
+        rewritten("SELECT DISTINCT RANK() OVER (ORDER BY b) + 1 AS r FROM t"),
+        rewritten(
+            "SELECT DISTINCT \"#w0\" + 1 AS r FROM (SELECT RANK() OVER (ORDER BY b) AS \"#w0\" \
+             FROM t)"
+        ),
+    );
     let plain = "SELECT DISTINCT a FROM t";
     assert_eq!(rewritten(plain), Ok(parse_query(plain).expect("parses")));
 }

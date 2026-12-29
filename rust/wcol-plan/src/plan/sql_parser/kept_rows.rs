@@ -6,6 +6,7 @@
 //! ([`super::split`], [`super::lift`]) and its ranks cut to what `p` keeps ([`super::cut`]).
 
 use super::inline::{grouped, has_window};
+use super::lift::window_inside;
 use super::lower::same_name;
 use super::nest_join::{nests_reader, tables_of};
 use super::plan::output_name;
@@ -21,7 +22,7 @@ pub(super) fn kept_rows<'a>(
 ) -> Result<Option<Written<'a>>, PlanError> {
     let mut keep = query.qualify.clone();
     let windowed = query.select.iter().any(|item| has_window(&item.expr));
-    if keep.is_none() && !(query.distinct && windowed) {
+    if keep.is_none() && !(windowed && distinct_apart(query)) {
         return Ok(None);
     }
     if !windowed && !keep.as_ref().is_some_and(has_window) {
@@ -100,6 +101,13 @@ pub(super) fn kept_rows<'a>(
     let mut reader = nest(query.clone(), inner, outer, order);
     reader.where_ = keep;
     Ok(Some(reader))
+}
+
+/// Whether `query`, which selects a window, is a DISTINCT that nothing else nests its windows
+/// for: [`super::lift`] does where one stands inside an expression over a table's rows.
+fn distinct_apart(query: &Written<'_>) -> bool {
+    let inside = query.select.iter().any(|item| window_inside(&item.expr));
+    query.distinct && (grouped(query) || !inside)
 }
 
 /// The rows a QUALIFY's reader reads: the SELECT list of `query`, each item named, then each

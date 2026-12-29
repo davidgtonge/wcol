@@ -27,7 +27,7 @@ pub(super) fn grouping_sets<'a>(
     }
     if query.select.iter().any(|item| has_window(&item.expr)) {
         return Err(PlanError::Unsupported(
-            "a window over GROUPING SETS, ROLLUP or CUBE without an alias, or beside DISTINCT",
+            "a window over GROUPING SETS, ROLLUP or CUBE without an alias",
         ));
     }
     keep_names(&mut query.select, names);

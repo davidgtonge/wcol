@@ -1047,8 +1047,8 @@
 {"id":"NF21","error":"Binder Error: * expression without FROM clause!"}
 {"id":"NF23","rows":[[1,1]]}
 {"id":"NF24","rows":[[1,"x",2]]}
-{"id":"NF25","rows":[[2]]}
-{"id":"NF26","rows":[[1],[2.5],[10]]}
+{"id":"NF25","ordered":true,"rows":[[2]]}
+{"id":"NF26","ordered":true,"rows":[[1],[2.5],[10]]}
 {"id":"V31","rows":[["9223372036854775806"],["9223372036854775807"]]}
 {"id":"V32","error":"Binder Error: interval cannot be 0!"}
 {"id":"V33","error":"Binder Error: RANGE with composite interval that has mixed signs is not supported"}

@@ -59,7 +59,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Runner};
+use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Runner, LOCAL_GRAPH_ROWS};
 use wcol::query::BATCH_ROWS;
 use wcol_data::error::ErrorClass;
 use wcol_host::alloc_track;
@@ -178,6 +178,7 @@ fn parse_args() -> Result<Args, String> {
         executor,
         hints: PlannerHints {
             host: Host::Native,
+            graph_rows: Some(LOCAL_GRAPH_ROWS),
             memory_bytes: budget.or(hints.memory_bytes).filter(|&bytes| bytes > 0),
             ..hints
         },

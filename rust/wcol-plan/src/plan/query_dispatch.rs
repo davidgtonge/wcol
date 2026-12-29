@@ -273,8 +273,14 @@ pub(crate) fn parse_sql<'s>(
     sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
+    graph_rows: Option<u64>,
 ) -> WcolResult<Written<'s>> {
-    unnest(parse_arranged(sql, tables, names)?, tables, names).map_err(sql_error)
+    unnest(
+        parse_arranged(sql, tables, names, graph_rows)?,
+        tables,
+        names,
+    )
+    .map_err(sql_error)
 }
 
 /// `sql`, of `tables`, parsed, of either dialect one tree, its columns named and joins ordered
@@ -283,6 +289,7 @@ pub(crate) fn parse_arranged<'s>(
     sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
+    graph_rows: Option<u64>,
 ) -> WcolResult<Written<'s>> {
     let mut written = parse_query(sql.text)?;
     check_names(sql.text)?;
@@ -295,7 +302,7 @@ pub(crate) fn parse_arranged<'s>(
         Dialect::Trino => from_trino(&mut written, sql.text, tables, names)
             .map_err(|err| sql_error(err).context("Trino's SQL may mean another thing here"))?,
     }
-    arrange(&mut written, tables, names).map_err(sql_error)?;
+    arrange(&mut written, tables, names, graph_rows).map_err(sql_error)?;
     Ok(written)
 }
 
@@ -594,7 +601,7 @@ mod tests {
                 now: crate::plan::job::JobTime::of_micros(1_798_478_022_194_122),
             };
             let names = Names::default();
-            parse_arranged(sql, &[], &names)
+            parse_arranged(sql, &[], &names, None)
                 .map(|query| query.select[0].alias.map(|name| name.0.to_owned()))
         };
         assert_eq!(
@@ -613,7 +620,7 @@ mod tests {
     /// It would read what a rewrite holds under that name. Another of `#` is a query's to write.
     #[test]
     fn a_name_the_rewrites_make_up_is_refused_in_a_query() {
-        let parsed = |sql: &str| parse_arranged(sql.into(), &[], &Names::default()).map(drop);
+        let parsed = |sql: &str| parse_arranged(sql.into(), &[], &Names::default(), None).map(drop);
         for name in [
             "#0", "#k0", "#K12", "#s1.2", "#side", "#between", "#high", "#v",
         ] {

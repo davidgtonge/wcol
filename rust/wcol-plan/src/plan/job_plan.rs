@@ -165,7 +165,8 @@ pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
 }
 
 /// [`plan_next`], with at most `most_tasks` tasks in each stage of that graph but its scans, for a
-/// host without the memory to open more. A count that the job fixes stays.
+/// host without the memory to open more, or with one and no set that a join implies where that is
+/// none. A count that the job fixes stays.
 pub fn plan_next_within(
     host: &PlanRequest,
     steps: &[&[u8]],
@@ -200,7 +201,7 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
         tables.push((table.as_str(), columns.collect()));
     }
     let names = Names::default();
-    let written = parse_arranged(host.job.written(sql), &sources.shapes(), &names)?;
+    let written = parse_arranged(host.job.written(sql), &sources.shapes(), &names, None)?;
     let types = result_types(&written, tables).map_err(sql_error)?;
     if types.len() != columns.len() {
         return Err(format!("{} types for {} columns", types.len(), columns.len()).into());
@@ -236,7 +237,11 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
         return Err("only a JSON job's answer has columns".into());
     };
     let batch_rows = host.batch_rows;
-    let config = job_config(host)?;
+    // What a join implies changes no column.
+    let config = PhysicalPlannerConfig {
+        graph_rows: None,
+        ..job_config(host)?
+    };
     let mut sources = job_tables(host)?;
     let sql = job.written(sql);
     match next_graph(sql, &mut sources, &[], batch_rows, &config, None)? {
@@ -433,7 +438,7 @@ fn next_graph<'s>(
     late: Option<Sink>,
 ) -> WcolResult<Next<'s>> {
     let names = Names::default();
-    let written = parse_sql(sql, &sources.shapes(), &names)?;
+    let written = parse_sql(sql, &sources.shapes(), &names, config.graph_rows)?;
     let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
     let (written, answers, steps) = match answered {
         Answered::All(written, answers, steps) => (written, answers, steps),
@@ -675,6 +680,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
     if let Some(memory) = hints.memory_bytes {
         config.within(memory);
     }
+    config.graph_rows = hints.graph_rows;
     if let Some(rows) = hints.fingerprint_rows {
         config.fingerprint_rows = rows;
     }

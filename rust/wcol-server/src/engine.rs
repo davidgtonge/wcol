@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol::native_job::{
-    default_scans, plan, remote_scans, run_job_on, GraphRun, Runner, StepTables,
+    default_scans, plan, remote_scans, run_job_on, GraphRun, Runner, StepTables, LOCAL_GRAPH_ROWS,
 };
 use wcol::query::{self, Lent, RemoteVersion};
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
@@ -225,11 +225,12 @@ impl Engine {
             Open::Files(files) => files.statistics().collect(),
             Open::Lake(_) => vec![None],
         });
+        let (scans, graph_rows) = match tables.iter().any(Open::any_elsewhere) {
+            true => (remote_scans(limits.workers, limits.memory), None),
+            false => (default_scans(limits.workers), Some(LOCAL_GRAPH_ROWS)),
+        };
         let request = PlanRequest {
-            max_nodes: match tables.iter().any(Open::any_elsewhere) {
-                true => remote_scans(limits.workers, limits.memory),
-                false => default_scans(limits.workers),
-            },
+            max_nodes: scans,
             batch_rows: query::BATCH_ROWS,
             job: Job {
                 request: JobRequest::Json {
@@ -240,7 +241,10 @@ impl Engine {
                 },
                 dialect: sql.dialect,
                 now: sql.now,
-                hints: PlannerHints::native(Some(limits.memory)),
+                hints: PlannerHints {
+                    graph_rows,
+                    ..PlannerHints::native(Some(limits.memory))
+                },
             },
             files: files.collect(),
             iceberg,

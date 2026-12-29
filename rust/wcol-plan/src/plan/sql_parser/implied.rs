@@ -1,0 +1,173 @@
+//! Sets that joins imply. Of `big JOIN small ON big.k = small.k WHERE small.x = 1`, big's rows
+//! match only where `big.k IN (SELECT small.k FROM small WHERE small.x = 1)`, and a scan that
+//! tests that sends the join no others. The set runs as a step, as any other does, before its
+//! reader is planned. The join still decides which rows match, so a set of more values than are
+//! worth testing for is left out again ([`left_out`]): a wrong estimate costs the step alone.
+
+use super::fuse::{conjunction, conjuncts};
+use super::lower::same_name;
+use super::nest_join::reads_only;
+use super::order_joins::{is_plain, keeps, JoinGraph, Leaf, Link};
+use super::walk::{children, exprs, exprs_mut, nested, nested_mut, visit_mut};
+use super::{Expr, Ident, KeyKind, Source, Subquery, Written, MAX_LISTED};
+use wcol_predicate::CmpOp;
+
+/// The rows a set has to keep from the join for each row its steps read, beside what waiting for
+/// those steps is worth: a row sent to a join costs a few times one read.
+const SAVED_FOR_EACH_READ: f64 = 4.0;
+/// The part of a column's values past which testing for them drops too few rows to be worth it.
+const MOST_OF_VALUES: f64 = 0.5;
+/// The most sets one in another, each a step that waits for the last: a sale's supplier, by its
+/// nation, by its region. It also bounds the paths tried through tables all joined to each other.
+const MOST_NESTED: usize = 3;
+
+/// A test of a leaf's rows for a set, the part of them it is taken to keep, the steps it takes, its
+/// own and those of the sets in it, and the rows they read.
+struct Set<'a> {
+    test: Expr<'a>,
+    keeps: f64,
+    steps: u32,
+    reads: f64,
+}
+
+/// The tests worth making of each leaf's rows for the sets that `joins` imply, where waiting for one
+/// more graph is worth `graph_rows` rows sent to a join.
+pub(super) fn implied<'a>(joins: &JoinGraph<'a, '_>, graph_rows: u64) -> Vec<Expr<'a>> {
+    let of_leaf = |at: usize| {
+        let sets = sets(at, &[], joins);
+        let pays = move |set: &Set<'_>| {
+            let saved = joins.leaves[at].kept * (1.0 - set.keeps);
+            let waited = graph_rows as f64 * f64::from(set.steps);
+            saved >= waited.max(SAVED_FOR_EACH_READ * set.reads)
+        };
+        sets.into_iter().filter(pays).map(|set| set.test)
+    };
+    (0..joins.leaves.len()).flat_map(of_leaf).collect()
+}
+
+/// The sets of the keys that leaf `at` is joined on to each leaf but those `before`, of that leaf's
+/// rows that its own predicates and such sets of its own keep. None of a leaf that keeps them all,
+/// or whose keys an IN may compare otherwise than the join does.
+fn sets<'a>(at: usize, before: &[usize], joins: &JoinGraph<'a, '_>) -> Vec<Set<'a>> {
+    if before.len() == MOST_NESTED {
+        return Vec::new();
+    }
+    let leaves = &joins.leaves;
+    let around = [before, &[at]].concat();
+    let set = |link: &Link<'a>| -> Option<Set<'a>> {
+        let Expr::Compare {
+            op: CmpOp::Eq,
+            left,
+            right,
+        } = &link.on
+        else {
+            return None;
+        };
+        let (own, key, other) = match link.leaves {
+            [a, b] if a == at => (left, right, b),
+            [a, b] if b == at => (right, left, a),
+            _ => return None,
+        };
+        let small = leaves.get(other).filter(|_| !around.contains(&other))?;
+        let Source::Named(table) = small.joined.source else {
+            return None;
+        };
+        let (kind, values) = column(own, &leaves[at])?;
+        let (key_kind, keys) = column(key, small)?;
+        if kind != key_kind || kind == KeyKind::Other {
+            return None;
+        }
+
+        let mut tests: Vec<_> = (joins.rest.iter())
+            .filter(|one| is_plain(one) && reads_only(one, &small.names))
+            .cloned()
+            .collect();
+        let mut kept = small.rows * tests.iter().map(keeps).product::<f64>();
+        let (mut steps, mut reads) = (1, small.rows);
+        for set in sets(other, &around, joins) {
+            kept *= set.keeps;
+            steps += set.steps;
+            reads += set.reads;
+            tests.push(set.test);
+        }
+        let most = (values * MOST_OF_VALUES).min(MAX_LISTED as f64);
+        let keys = kept.min(keys).max(1.0);
+        if tests.is_empty() || keys > most {
+            return None;
+        }
+        let rows = Written {
+            alias: small.joined.alias,
+            where_: conjunction(tests),
+            ..Written::plain(vec![(**key).clone()], Source::Named(table))
+        };
+        let test = Expr::InQuery {
+            left: own.clone(),
+            query: Subquery {
+                most: Some(most as u64),
+                ..Subquery::made(rows)
+            },
+            negated: false,
+        };
+        Some(Set {
+            test,
+            keeps: keys / values,
+            steps,
+            reads,
+        })
+    };
+    joins.links.iter().filter_map(set).collect()
+}
+
+/// What `expr` is as a join's key, and at most how many values it has, where it is a column of the
+/// table that `leaf` is.
+fn column(expr: &Expr<'_>, leaf: &Leaf<'_, '_>) -> Option<(KeyKind, f64)> {
+    let (Expr::Qualified { column, .. }, Some(shape)) = (expr, leaf.shape) else {
+        return None;
+    };
+    let named = |name: &&str| same_name(Ident(name), *column);
+    let at = shape.columns.iter().position(named)?;
+    let bound = (shape.values)(at).map_or(leaf.rows, |bound| leaf.rows.min(bound as f64));
+    Some(((shape.key)(at)?, bound))
+}
+
+/// [`Subquery::most`] of nested query `id` of `query`: `None` of one that no join implies.
+pub fn implied_most(query: &Written<'_>, id: usize) -> Option<u64> {
+    fn of(expr: &Expr<'_>, id: usize) -> Option<u64> {
+        match expr {
+            Expr::InQuery { query, .. } if query.id == id => query.most,
+            _ => children(expr).into_iter().find_map(|child| of(child, id)),
+        }
+    }
+    let own = exprs(query).into_iter().find_map(|expr| of(expr, id));
+    own.or_else(|| {
+        let nested = nested(query).into_iter();
+        nested.fold(None, |found, one| found.or_else(|| implied_most(one, id)))
+    })
+}
+
+/// `query` without the test for nested query `id`, a set a join implies; every other nested query
+/// keeps its number.
+pub fn left_out(query: &mut Written<'_>, id: usize) {
+    leave_out(query, &|set| set.id == id);
+}
+
+fn leave_out(query: &mut Written<'_>, of: &impl Fn(&Subquery<'_>) -> bool) {
+    let tests = |expr: &Expr<'_>| matches!(expr, Expr::InQuery { query, .. } if of(query));
+    let all = query.where_.take().map_or_else(Vec::new, conjuncts);
+    query.where_ = conjunction(all.into_iter().filter(|one| !tests(one)).collect());
+    // A rewrite may have moved it into another condition, where nothing is dropped for it.
+    for expr in exprs_mut(query) {
+        visit_mut(expr, &mut |expr| {
+            if tests(expr) {
+                *expr = Expr::truth(true);
+            }
+            true
+        });
+    }
+    for (_, nested) in nested_mut(query) {
+        leave_out(nested, of);
+    }
+}
+
+#[cfg(test)]
+mod tests;

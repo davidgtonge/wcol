@@ -1,4 +1,4 @@
-use super::super::{parse_query, unnest, TableShape, Written};
+use super::super::{parse_query, unnest, KeyKind, TableShape, Written};
 use super::FEW_ROWS;
 use wcol_data::catalog::MAX_GROUP_KEYS;
 
@@ -14,7 +14,7 @@ fn rewritten_of(sql: &str, rows: u64) -> Written<'_> {
         columns: vec!["a", "b", "c", "d"],
         #[cfg(feature = "trino")]
         alike: Vec::new(),
-        joins_on: vec![true; 4],
+        key: Box::new(|_| Some(KeyKind::Integer)),
         is_bytes: vec![false; 4],
         rows,
         values: Box::new(|_| None),

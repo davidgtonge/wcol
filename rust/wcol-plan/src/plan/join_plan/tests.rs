@@ -46,7 +46,7 @@ fn plan_on(
     cross_slot: CrossSlot,
 ) -> WcolResult<ExecutionPlan> {
     let names = Names::default();
-    let written = parse_sql(sql.into(), &[], &names).unwrap();
+    let written = parse_sql(sql.into(), &[], &names, None).unwrap();
     let (query, written) = inline(&written, &[]).unwrap();
     let sources = hits(footer);
     let config = PhysicalPlannerConfig {
@@ -118,7 +118,7 @@ fn each_side_scan_sends_each_join_task_its_partition() {
 #[test]
 fn each_sides_scans_read_their_tables_objects_and_claim_apart() {
     let names = Names::default();
-    let written = parse_sql(SELF_JOIN.into(), &[], &names).unwrap();
+    let written = parse_sql(SELF_JOIN.into(), &[], &names, None).unwrap();
     let (query, written) = inline(&written, &[]).unwrap();
     let file = |footer| TableFile::Parquet(Arc::new(footer));
     let mut sources = Sources::default();
@@ -187,7 +187,7 @@ fn a_step_writes_no_more_files_than_a_side_has_scans() {
         max_nodes: 128,
         ..PhysicalPlannerConfig::default()
     };
-    let written = parse_sql(sql.into(), &[], &names).unwrap();
+    let written = parse_sql(sql.into(), &[], &names, None).unwrap();
     let step = answer_subqueries(written, &mut sources, &[], 8192, &config).unwrap();
     let Answered::Next(ExecutionPlan::Graph(ExecutionGraph { tasks, .. }), ..) = step else {
         panic!("the derived table is a step");
@@ -203,7 +203,7 @@ fn a_set_that_may_be_past_a_lists_cap_is_written_as_a_table() {
     let writes_table = |set: &str, footer: Plan| {
         let names = Names::default();
         let sql = format!("SELECT COUNT(*) FROM hits WHERE n IN ({set})");
-        let written = parse_sql(sql.as_str().into(), &[], &names).unwrap();
+        let written = parse_sql(sql.as_str().into(), &[], &names, None).unwrap();
         let config = PhysicalPlannerConfig::default();
         let step = answer_subqueries(written, &mut hits(footer), &[], 8192, &config).unwrap();
         let Answered::Next(mut exec, ..) = step else {

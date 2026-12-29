@@ -113,8 +113,8 @@ fn may_join(
         .find(|table| same_name(Ident(table.name), source));
     let joins = |table: &TableShape<'_>| {
         let joins_on = |column| {
-            let mut named = table.columns.iter().zip(&table.joins_on);
-            named.any(|(&name, &joins)| joins && same_name(Ident(name), column))
+            let mut named = table.columns.iter().enumerate();
+            named.any(|(at, &name)| same_name(Ident(name), column) && (table.key)(at).is_some())
         };
         columns.iter().all(|&column| joins_on(column))
     };

@@ -339,3 +339,41 @@ fn the_narrowest_column_is_the_first_of_the_fewest_bytes_that_is_read() {
     let refused = narrowest(vec![("a", &first), ("b", &unread)]).unwrap_err();
     assert!(refused.as_str().contains("does not match its first"));
 }
+
+/// A set of one column's values is tested among another's only where both are of a kind whose
+/// equality the join and IN share.
+#[test]
+fn a_joins_key_is_of_a_kind_only_where_in_compares_it_as_the_join_does() {
+    use Physical as P;
+    let kind = |physical, logical| key_kind(&leaf(physical, logical));
+    let signed = Logical::Integer {
+        bits: 16,
+        signed: true,
+    };
+    assert_eq!(kind(P::Int32, signed), Some(KeyKind::Integer));
+    assert_eq!(kind(P::Int64, Logical::None), Some(KeyKind::Integer));
+    assert_eq!(kind(P::ByteArray, Logical::String), Some(KeyKind::Text));
+    assert_eq!(kind(P::Int32, Logical::Date), Some(KeyKind::Date));
+    let timestamp = Logical::Timestamp {
+        unit: TimeUnit::Micros,
+        utc: false,
+    };
+    let decimal = Logical::Decimal {
+        precision: 9,
+        scale: 2,
+    };
+    let unsigned = Logical::Integer {
+        bits: 64,
+        signed: false,
+    };
+    for (physical, logical) in [
+        (P::Int64, timestamp),
+        (P::Int32, decimal),
+        (P::Int64, unsigned),
+        (P::ByteArray, Logical::None),
+        (P::Double, Logical::None),
+    ] {
+        let kind = kind(physical, logical);
+        assert!(matches!(kind, None | Some(KeyKind::Other)), "{logical}");
+    }
+}

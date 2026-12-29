@@ -8,7 +8,6 @@ use super::fuse::{conjunction, conjuncts};
 use super::lower::same_name;
 use super::nest_join::reads_only;
 use super::order_joins::{is_plain, keeps, JoinGraph, Leaf, Link};
-use super::unnest::renumber;
 use super::walk::{children, exprs, exprs_mut, nested, nested_mut, visit_mut};
 use super::{Expr, Ident, KeyKind, Source, Subquery, Written, MAX_LISTED};
 use wcol_predicate::CmpOp;
@@ -152,7 +151,7 @@ pub fn left_out(query: &mut Written<'_>, id: usize) {
 #[cfg(feature = "native")]
 pub fn all_left_out(query: &mut Written<'_>) {
     leave_out(query, &|set| set.most.is_some());
-    renumber(query, &mut 0);
+    super::unnest::renumber(query, &mut 0);
 }
 
 fn leave_out(query: &mut Written<'_>, of: &impl Fn(&Subquery<'_>) -> bool) {

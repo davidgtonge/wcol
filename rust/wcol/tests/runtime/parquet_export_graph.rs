@@ -51,6 +51,7 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
     let job = Job {
         request,
         dialect: Dialect::default(),
+        now: None,
         hints,
     };
     let host = PlanRequest {

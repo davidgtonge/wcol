@@ -13,14 +13,14 @@ use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
-use arrow_array::types::Decimal128Type;
+use arrow_array::types::{Decimal128Type, TimestampMicrosecondType};
 use arrow_array::{Array, RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, SchemaRef, TimeUnit as ArrowUnit};
 use serde_json::{json, Value};
 use temp::TempPath;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol::{Executor, Threads};
-use wcol_arrow::{record_batches, RecordBatches};
+use wcol_arrow::{planned_batches, record_batches, RecordBatches};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::Entry;
@@ -314,6 +314,25 @@ fn a_computed_date_or_timestamp_is_one() {
         ]
     );
     assert_eq!(compare(&tables, sql), Ok(true));
+}
+
+/// Each run of a query planned once is of its own time, and not of the plan's.
+#[test]
+fn a_kept_plan_reads_the_clock_as_it_runs() {
+    let orders = "tests/fixtures/features/orders.parquet";
+    let sql = "SELECT NOW() AS at FROM t LIMIT 1";
+    let planned = Arc::new(open(orders, sql).unwrap().planned().unwrap());
+    let run = || {
+        let rows = planned_batches(planned.clone(), Threads::new(1), Arc::default()).unwrap();
+        let rows: Vec<_> = rows.map(Result::unwrap).collect();
+        rows[0]
+            .column(0)
+            .as_primitive::<TimestampMicrosecondType>()
+            .value(0)
+    };
+    let first = run();
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(first < run());
 }
 
 /// A CSV file of each type that one has, and a NULL of each.

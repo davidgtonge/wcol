@@ -171,10 +171,10 @@ const countJob = (jobId: string, fields: Record<string, unknown> = {}) =>
   new Request("http://coordinator/jobs", {
     method: "POST",
     body: JSON.stringify({
+      sql: "SELECT COUNT(*) FROM t",
       ...fields,
       jobId,
       sources: { t: { bucket: "output", key: "flat.parquet" } },
-      sql: "SELECT COUNT(*) FROM t",
       output: { format: "json" },
     }),
   });
@@ -228,6 +228,8 @@ describe("job submission", () => {
     ["reducers", "containers"],
     ["reducerInstance", "standard1"],
     ["failFirstAttemptTaskId", 2],
+    ["now", "2026-01-01"],
+    ["now", 2 ** 60],
   ];
   it("refuses a request to fail a task unless the deployment allows fault injection", async () => {
     const refused = await coordinator({}).fetch(countJob("injected", { failFirstAttemptTaskId: "n2" }));
@@ -345,6 +347,24 @@ describe("job submission", () => {
       assert.equal(second.jobId, jobId);
       assert.deepEqual(second.result?.rows, first.rows);
     }
+  });
+
+  it("reads the clock once for a job: when it was accepted, unless the request says when", async () => {
+    const jobs = coordinator({});
+    const ask = async (jobId: string, fields: Record<string, unknown>) => {
+      const sql = "SELECT CURRENT_TIMESTAMP AS at FROM t LIMIT 1";
+      const response = await jobs.fetch(countJob(jobId, { sql, ...fields }));
+      const answer = (await response.json()) as { idempotent?: boolean; rows?: string[][]; result?: { rows: string[][] } };
+      return { idempotent: answer.idempotent, at: (answer.rows ?? answer.result?.rows)?.[0]?.[0] };
+    };
+    const before = Date.now();
+    const first = await ask("clock", { idempotencyKey: "clock" });
+    const at = Date.parse(`${first.at?.replace(" ", "T").replace("+00", "")}Z`);
+    assert.ok(before <= at && at <= Date.now(), first.at);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    assert.deepEqual(await ask("clock", { idempotencyKey: "clock" }), { idempotent: true, at: first.at });
+    assert.notEqual((await ask("later", {})).at, first.at);
+    assert.equal((await ask("told", { now: 1_500_000 })).at, "1970-01-01 00:00:01.5+00");
   });
 
   it("answers a job id used before, sent again with an idempotency key, with 409", async () => {

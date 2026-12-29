@@ -1472,6 +1472,17 @@ fn parse_exists_and_one_row() {
     assert_eq!(q.select[0].alias, Some(Ident("n")));
 }
 
+/// After an expression, NOT takes only what is spelt in words: `~` and `=` have negations of their
+/// own.
+#[test]
+fn a_not_before_an_operator_is_refused() {
+    for operator in ["=", "<", "~", "!~", "IS NULL"] {
+        let error = parse_query(&format!("SELECT a FROM t WHERE a NOT {operator} b")).unwrap_err();
+        let msg = "expected LIKE, ILIKE, GLOB, SIMILAR TO, IN or BETWEEN after NOT";
+        assert_eq!((error.msg, error.at), (msg, 28), "{operator}");
+    }
+}
+
 /// `CASE x WHEN v` and `FILTER (WHERE p)` are other spellings of `CASE WHEN`.
 #[test]
 fn simple_case_and_filter_read_as_case_when() {

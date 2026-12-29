@@ -4,6 +4,7 @@ use super::lexer::number;
 use super::Function;
 use super::NumberKind;
 use std::borrow::Cow;
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::KeyOrder;
 
 /// A SELECT over `From`: what the query the planner plans reads ([`Reads`]), or a [`Scope`] in
@@ -306,6 +307,9 @@ pub enum CastKind {
         scale: u8,
     },
     Interval,
+    /// Of a column whose values print so, which no cast makes: a TIME, or a TIMESTAMP in other
+    /// units than microseconds. A NULL beside them alone is cast to one.
+    Printed(Print),
     /// Any other, or no type at all.
     Other,
 }

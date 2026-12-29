@@ -99,13 +99,14 @@ Runs:
 - `ANY_VALUE(x)`: the least of a group's values, and `NULL` only where all are. DuckDB gives the first it reads, which is not the same one every time. At most three of texts run in one `GROUP BY`, counting its `MIN` and `MAX` of texts too.
 - `COUNT_IF(x > 1)`, `BOOL_OR` and `BOOL_AND` of a condition or a `BOOLEAN`. Of no rows, or of NULLs alone, each is NULL, `COUNT_IF` too, as in DuckDB; Trino's, in its dialect, is 0.
 - `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`, `VAR_SAMP`, `VAR_POP`, `COVAR_SAMP`, `COVAR_POP` and `CORR` of numbers, computed in `DOUBLE`.
-- `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same.
+- `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same. WCOL reads the table once for each different value that a query has medians or quantiles of, and once more for the other aggregates beside several, or beside one a `COUNT(DISTINCT y)` or a `STDDEV`: `MEDIAN(a), MEDIAN(b), COUNT(DISTINCT c)` is three reads. `MEDIAN(a), QUANTILE_CONT(a, 0.9), COUNT(DISTINCT a), SUM(b)` is one. A nested query in `FROM` runs once. Where the query's tables have at most 100,000 rows together, one read does for all of them, but beside a `STDDEV`.
 - Each of these with a `FILTER (WHERE …)`.
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
 - `GROUP BY ALL`: the keys are the `SELECT` items that hold no aggregate and read a column, as DuckDB takes them. A constant is no key, so `SELECT 'k' FROM t GROUP BY ALL` keeps every row. A column that `HAVING` or `ORDER BY` reads outside an aggregate must be one of the items; DuckDB groups by one `HAVING` reads too.
 - `ORDER BY ALL`: every `SELECT` item in turn, all in the one direction written after it, as `ORDER BY ALL DESC NULLS FIRST`. A column named `all` is written `"all"`, here and everywhere else.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
-- `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
+- `HAVING`, with or without `GROUP BY`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
+- `SELECT DISTINCT`, of windows and of groups' windows too. Its `ORDER BY` reads only what it selects.
 - `SELECT DISTINCT ON (g) …`: of the rows alike in `g`, the first in the query's `ORDER BY`. Without one, it is any of them. In a `UNION` it goes in brackets.
 
 NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
@@ -118,7 +119,7 @@ Refused:
 - `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `STDDEV(DISTINCT x)`, `MEDIAN(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
 - `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
 - A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.
-- A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT`.
+- A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT` over a `JOIN` or with a subquery outside `FROM`.
 - `DISTINCT ON` of a subquery, beside `QUALIFY`, of a place after a `*`, or of an expression that reads a `SELECT` item by its name.
 - `GROUP BY ALL` of a `*`; of a `SELECT` item with both an aggregate and a column outside one, such as `a + COUNT(*)`; of a window over columns without an aggregate, such as `RANK() OVER (ORDER BY g)`; and of subqueries and constants alone.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` by a column that `SELECT` writes in another case.
@@ -177,8 +178,10 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - For a `TIMESTAMP` in UTC, the text may end in an offset (`Z`, `+01` or `-05:30`). Without one, it means UTC.
 - `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a `DATE`. A time in the text is left out.
 - `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a `DATE`, or with a `TIMESTAMP` that is not in UTC. `TIMESTAMPTZ '…'`, or `TIMESTAMP WITH TIME ZONE '…'`, compares with one in UTC. Each can be a column of the answer too, and a value of `CASE`, `COALESCE`, `GREATEST` or `LAG`: `COALESCE(MAX(ts), TIMESTAMP '1900-01-01')`. There, as in a comparison, a text beside a `DATE` or `TIMESTAMP` is read as one: `COALESCE(ts, '1900-01-01')`.
+- Two `TIMESTAMP`s of two units are compared in the finer one, so the query fails for a time past its range: in microseconds, after the year 294247. DuckDB cannot read such a time from a file.
 - A `DATE` beside a `TIMESTAMP` in a `CASE` or `COALESCE`, or cast to one, is its midnight. One in UTC goes with neither, as in DuckDB that depends on the session's time zone.
 - A `DATE` or `TIMESTAMP` moved by an [`INTERVAL`](#computing) compares as the `TIMESTAMP` it is: `d < DATE '2013-07-20' + INTERVAL 1 MONTH`.
+- A `TIMESTAMPTZ '…'` that the query writes is taken in UTC where its time zone matters: beside a `DATE` or a `TIMESTAMP` that is not in UTC, cast to one, or moved by days or months. That is DuckDB's answer with its `TimeZone` set to `UTC`. A column in UTC is refused there.
 - Digits past a microsecond are dropped, as in DuckDB, except next to a column of nanoseconds.
 - A column of plain whole numbers next to `'2020-01-02'` is read as days since 1970.
 - A number next to a `FLOAT`, as in `f = 0.1`, is the `FLOAT` nearest it, as in DuckDB. One with an exponent, such as `1e-1`, is a `DOUBLE`, and no `FLOAT` is equal to 0.1 as a `DOUBLE`.
@@ -199,13 +202,14 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - `CAST(x AS DECIMAL(p, s))` takes a number, a `DECIMAL` or a `BOOLEAN`, and rounds half away from zero. Past `p` digits it fails the query, and `TRY_CAST` gives `NULL`. `p` may be up to 38, but a value past 64 bits fails the query under either. A number written with a point, and its products and sums with whole numbers, are cast by their digits: `CAST(n * 0.35 AS DECIMAL(10, 1))` is exact.
 - An integer `SUM` past 64 bits that a subquery gives is exact as a result column and in a comparison. In arithmetic, `CASE`, `COALESCE`, `GREATEST` or `LEAST` of a row it is the float nearest it.
 - `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE`, `SECOND` or `MILLISECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
+- `CURRENT_DATE` and `today()` are the `DATE`, `CURRENT_TIMESTAMP` and `now()` the `TIMESTAMP` in UTC, and `LOCALTIMESTAMP` the `TIMESTAMP` when WCOL accepted the query, by the clock in UTC: one time for all of the query. `CURRENT_TIMESTAMP - INTERVAL 1 DAY` works beside any `TIMESTAMP`, and `CURRENT_DATE - 7`, like any constant `DATE` and a whole number of days, is a `DATE`. A query run again reads the clock again. `CURRENT_TIME` is refused.
 - `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'millisecond'`, is a `TIMESTAMP`.
 - `DATE_DIFF` counts the boundaries crossed, and `DATE_SUB` the whole units, from `'year'` to `'millisecond'`, `DATE_DIFF` not in weeks: from 23:00 to 01:00 is a day by the first and none by the second. Between two `TIMESTAMP`s in UTC with microseconds `DATE_SUB` is exact, and DuckDB's may differ.
 - `CAST(x AS DATE)` of a `TIMESTAMP` that is not in UTC is its day. A text column cannot be cast to a `DATE`.
 - `INTERVAL '1 year'`, `INTERVAL '3' MONTH`, `INTERVAL 5 DAY` and `'1 day'::INTERVAL` can be added to or taken from a `DATE` or `TIMESTAMP`, a literal or a column, which gives a `TIMESTAMP`, as in DuckDB: in microseconds, or in nanoseconds of a `TIMESTAMP` in nanoseconds. An interval is one constant: whole numbers of `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century` or `millennium`, singular or plural. Months are added first, and a day past the end of the new month becomes its last day: `DATE '2020-01-31' + INTERVAL 1 MONTH` is `2020-02-29 00:00:00`. A result past the range of a `TIMESTAMP` fails the query.
 - An infinite date or time in a file prints as `infinity`, and stays infinite in `DATE_TRUNC`, moved by an `INTERVAL` and cast to a `TIMESTAMP` or `DATE`. Its `EXTRACT`, `DATE_DIFF` and `DATE_SUB` are `NULL`.
 - A `DATE` past what a `TIMESTAMP` holds, the years 290309 BC to 294247, fails the query in `DATE_TRUNC`, moved by an `INTERVAL` or cast to a `TIMESTAMP`, as in DuckDB.
-- A `TIMESTAMP` in UTC takes hours and shorter units only: DuckDB moves one by days and months in its time zone. A column, a result or a sum of intervals cannot itself be an `INTERVAL`.
+- A column of `TIMESTAMP` in UTC takes hours and shorter units only: DuckDB moves one by days and months in its time zone. A column, a result or a sum of intervals cannot itself be an `INTERVAL`.
 - `CAST(x AS VARCHAR)` of a `DATE` or `TIMESTAMP` is DuckDB's text, a `TIMESTAMP` in UTC with `+00` after it: `2020-01-02`, `2020-01-02 03:04:05.12`, and `0044-03-15 (BC)`.
 - `STRFTIME(x, format)` of a `DATE` or `TIMESTAMP` is DuckDB's text, of one format for every row: `%Y`, `%y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%b`, `%B`, `%a`, `%A`, `%j` and `%%`, and any other text as it stands. Other codes, an empty format and one that writes more than 256 bytes are refused. A fraction of a second is dropped. A `TIMESTAMP` in UTC is written in UTC, as `EXTRACT` reads it, which is DuckDB's answer with its `TimeZone` set to `UTC`.
 - Other arithmetic, `LIKE` and other functions of a date, time or `UUID` are errors.
@@ -248,6 +252,7 @@ Refused, as the answer would differ or might:
 - A comparison, `MIN`, `MAX`, `GREATEST` or `LEAST` of a `DOUBLE` column, for its `NaN`.
 - Arithmetic of a number with a point, such as `x * 0.35`, which Trino does in decimal digits. Write `x * 35e-2`.
 - `DECIMAL`, `REAL`, `BOOLEAN`, `TIME` and `UUID` columns, and a `TIMESTAMP` in UTC or of nanoseconds.
+- `CURRENT_TIMESTAMP`, `now()` and `LOCALTIMESTAMP`, which hold milliseconds there. `CURRENT_DATE` runs: it is the day in UTC, as in Athena.
 - `CAST(x AS VARCHAR)` of a `DATE` or `TIMESTAMP`, whose fraction keeps its zeros there.
 - `CAST(x AS TIMESTAMP)`, which rounds to milliseconds there, but of a text of at most three digits after the second.
 - A regular expression but of characters, `.`, `^`, a `$` at the end, sets such as `[a-z0-9]`, groups, `|`, repeats, and `(?i)` at the start. So `\d`, `\w` and `\s`, which by its source take digits, letters and spaces past ASCII in Trino, `\b`, `\p`, `(?s)`, lookaheads, `\1` and `a*+` are refused, and a repeat of what may be empty, as `(a*)+`.

@@ -352,8 +352,7 @@ fn answer_each<'a>(
         match values(&rows, &columns)? {
             Ok(mut values) => {
                 if nesting == Nesting::Value && values.is_empty() {
-                    let null = null_among(columns.results[0].print, columns.numbers[0]);
-                    values.push(Value::Null(null));
+                    values.push(null_value(&columns));
                 }
                 answers.push(Answer::Values(values));
             }
@@ -525,7 +524,9 @@ fn plan_nested(
     Ok((exec, plan.estimated_group_bytes(), columns))
 }
 
-/// The type of a NULL among values that print as `print`, `number`s in DuckDB if not texts.
+/// The type of a NULL among values that print as `print`, `number`s in DuckDB if not texts. How
+/// they are held only tells apart those that print plain, and a DECIMAL held as an integer of its
+/// digits prints as a DECIMAL: every other number but an integer is held in a double.
 fn null_among(print: Print, number: Option<NumberKind>) -> CastKind {
     let held = match number {
         None => Type::Text,
@@ -533,6 +534,19 @@ fn null_among(print: Print, number: Option<NumberKind>) -> CastKind {
         Some(_) => Type::Float,
     };
     null_type(print, held)
+}
+
+/// A NULL of the first of `columns` as a literal, of the type its values' literals have: a
+/// TIMESTAMP's is in microseconds ([`integer`]).
+fn null_value(columns: &StepColumns) -> Value {
+    let print = match columns.results[0].print {
+        Print::Timestamp { utc, .. } => Print::Timestamp {
+            unit: TimeUnit::Micros,
+            utc,
+        },
+        print => print,
+    };
+    Value::Null(null_among(print, columns.numbers[0]))
 }
 
 /// The values of the first of `columns` in row frames `rows`, as literals, or why no list has
@@ -554,7 +568,6 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
     ingress.finish_feed()?;
-    let null = || Value::Null(null_among(column.print, number));
     let (mut values, mut listed) = (Vec::new(), 0usize);
     for batch in ingress.take_batches() {
         let mut storage = Vec::new();
@@ -564,7 +577,7 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, W
             .ok_or("a subquery's rows lack its column")?;
         for row in 0..view.row_count {
             let value = match found.entry(row)? {
-                None => null(),
+                None => null_value(columns),
                 Some(Entry::Int(value)) => match integer(value, column.print) {
                     Some(value) => value,
                     None => {

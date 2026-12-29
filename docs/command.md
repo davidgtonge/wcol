@@ -41,7 +41,7 @@ A Parquet file can be somewhere else:
 wcol https://datasets.clickhouse.com/hits_compatible/hits.parquet "SELECT COUNT(*) FROM hits"
 ```
 
-That file has 14.8 GB, and WCOL counts its 99,997,497 rows by reading 2.4 MB of it. It asks for the end of the file, which says where everything is, and then only for the parts that the query needs. When the query is done, the requests and bytes go to standard error with the time.
+That file has 14.8 GB, and WCOL counts its 99,997,497 rows by reading 2.4 MB of it. It asks for the end of the file, which says where everything is, and then only for the parts that the query needs. Of a file of up to 64 KB, that first request brings all, so WCOL makes no other. A query of more than 64 files makes them. When the query is done, the requests and bytes go to standard error with the time.
 
 These names work wherever a file's name does, so `--source` can take several, and join them with files on your machine:
 

@@ -22,10 +22,11 @@ const ANSWER_BYTES: u64 = 4 << 20;
 /// The most of its memory that all of an answer's batches take, as one part of so many.
 const ANSWER_PART: u64 = 8;
 
-/// A query with its first graph planned, which each of its runs starts from.
+/// A query with its first graph planned, which each of its runs starts from: none of one that
+/// reads the clock, as a run is of its own time.
 pub struct Planned {
     pub(crate) query: Query,
-    pub(crate) first: JobPlan,
+    pub(crate) first: Option<JobPlan>,
     columns: Option<Vec<Column>>,
 }
 
@@ -56,7 +57,7 @@ impl Query {
         };
         Ok(Planned {
             columns,
-            first,
+            first: (!request.job.reads_clock()?).then_some(first),
             query: self,
         })
     }

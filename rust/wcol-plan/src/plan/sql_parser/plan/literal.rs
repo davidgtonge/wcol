@@ -81,7 +81,7 @@ pub(super) fn column_literal(
         Print::Decimal { scale } => typed(exact_number(value), scale, "a DECIMAL takes a number"),
         Print::Date => {
             const EXPECTED: &str = "a DATE takes 'YYYY-MM-DD'";
-            if let Some(time) = fold::time(value, false) {
+            if let Some(time) = fold::local(value) {
                 return Ok(ColumnLiteral::Scaled(time.days()));
             }
             let days = match date {
@@ -100,7 +100,11 @@ pub(super) fn column_literal(
                 "a TIMESTAMP takes 'YYYY-MM-DD HH:MM:SS', any fraction of a second, and an offset from UTC only if adjusted to UTC";
             let naive =
                 date.is_some() || (moved(value).is_some() && fold::time(value, false).is_some());
-            let time = match (date, fold::time(value, utc)) {
+            let written = match utc {
+                true => fold::time(value, true),
+                false => fold::local(value),
+            };
+            let time = match (date, written) {
                 (_, None) | (Some(_), _) if utc && naive => {
                     return Err(PlanError::Unsupported(TYPED))
                 }

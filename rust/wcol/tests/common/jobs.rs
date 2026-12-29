@@ -24,7 +24,7 @@ use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{HostAnswer, HostOp, RunParts};
 use wcol_host::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_plan::plan::execution_graph::result_json;
-use wcol_plan::plan::job::{source_type, PlannerHints};
+use wcol_plan::plan::job::{source_type, Job, PlannerHints};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, JsonGraph, PlanRequest, Stage};
 use wcol_plan::plan::ExecutionPlan;
 
@@ -178,7 +178,10 @@ pub fn staged_tables_answer<'a>(
     };
     let tables: Vec<_> = tables.iter().map(named).collect();
     let hints = PlannerHints::native(run.budget);
-    let job = native_job::json_job(&tables, sql, 100_000, hints);
+    let job = Job {
+        now: native_job::clock(),
+        ..native_job::json_job(&tables, sql, 100_000, hints)
+    };
     let request = PlanRequest {
         max_nodes: run.nodes,
         batch_rows: run.batch_rows,

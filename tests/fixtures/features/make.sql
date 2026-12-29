@@ -36,6 +36,18 @@ COPY (SELECT id::INTEGER AS id, name, d::DATE AS d, ts::TIMESTAMP AS ts, tz::TIM
   (11, 'last', '5881580-07-10', '294247-01-10 04:00:54.775806', '294247-01-10 04:00:54.775806+00', '294247-01-10 04:00:54.775', NULL),
   (12, 'greatest', 'infinity', 'infinity', 'infinity', NULL, NULL))
   t(id, name, d, ts, tz, ms, ns)) TO 'times.parquet' (FORMAT parquet);
+-- One moment in milliseconds and in microseconds, a microsecond apart in one row, and as a day:
+-- infinite and NULL ones too.
+COPY (SELECT id::INTEGER AS id, ms::TIMESTAMP_MS AS ms, ts::TIMESTAMP AS ts, d::DATE AS d FROM (VALUES
+  (1, 'infinity', 'infinity', 'infinity'),
+  (2, '-infinity', '-infinity', '-infinity'),
+  (3, NULL, NULL, NULL),
+  (4, '2026-01-02 00:00:00', '2026-01-02 00:00:00', '2026-01-02'),
+  (5, '2026-01-02 03:04:05.006', '2026-01-02 03:04:05.006001', '2026-01-02'),
+  (6, NULL, '2026-01-02 00:00:00', NULL),
+  (7, '1969-12-31 23:59:59.999', NULL, '1970-01-01'),
+  (8, '294247-01-10 04:00:54.775', '294247-01-10 04:00:54.775', '294247-01-10'))
+  t(id, ms, ts, d)) TO 'millis.parquet' (FORMAT parquet);
 COPY (SELECT * FROM (VALUES
  (1, [1,2,3], {'a': 1, 'b': 'x'}, MAP {'k': 1}),
  (2, [], {'a': 2, 'b': NULL}, MAP {}),

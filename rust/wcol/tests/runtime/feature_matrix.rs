@@ -56,10 +56,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "a MEDIAN of a date, a text or a BOOLEAN, of a constant, of distinct values or over a \
          window; several quantiles in a list, one from the greatest value down, a QUANTILE_DISC of \
-         more than 9 digits, or one beside a key that is a whole number or a STDDEV",
+         more than 9 digits, or one beside a key that is a whole number",
         &[
-            "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746", "A765", "A767", "A775",
-            "A778", "DW131",
+            "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746", "A765", "A775", "DW131",
         ],
     ),
     (
@@ -125,7 +124,7 @@ const REFUSED: &[(&str, &[&str])] = &[
     (
         "a TIMESTAMPTZ made a TIMESTAMP, or beside one: DuckDB's answer depends on the session's \
          time zone",
-        &["DW75", "DW76"],
+        &["DW75", "DW76", "CK10"],
     ),
     (
         "a CAST to DOUBLE of a grouped text: the finaliser computes one of numbers alone. TRY_CAST runs",

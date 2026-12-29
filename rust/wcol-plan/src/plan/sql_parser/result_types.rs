@@ -450,7 +450,7 @@ fn cast(to: CastKind) -> Result<ResultType, PlanError> {
             unit: TimeUnit::Micros,
             utc,
         },
-        CastKind::Interval | CastKind::Other => {
+        CastKind::Interval | CastKind::Printed(_) | CastKind::Other => {
             return Err(PlanError::Unsupported(
                 "the type of a cast WCOL does not make",
             ))

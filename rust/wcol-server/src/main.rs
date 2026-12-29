@@ -59,6 +59,7 @@ use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
 use wcol::command::{parse_source, parse_types};
+use wcol::native_job::clock;
 use wcol::query::{self, is_elsewhere};
 use wcol_athena::Athena;
 use wcol_cache::Blocks;
@@ -273,6 +274,7 @@ fn run() -> Result<(), String> {
             let sql = Sql {
                 text: &sql,
                 dialect: args.dialect,
+                now: clock(),
             };
             one(&engine, &tables, sql, args.limits, args.time)
         }

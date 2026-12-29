@@ -159,6 +159,13 @@ impl<'c, 'a> Names<'c, 'a> {
             | Expr::Call {
                 name: Ident(name), ..
             } if kind == Alike::Date && name.eq_ignore_ascii_case("date") => true,
+            Expr::Case {
+                branches,
+                otherwise,
+            } if kind == Alike::Date => (branches.iter().map(|(_, value)| value))
+                .chain(otherwise.as_deref())
+                .any(|value| self.may_be(value, kind)),
+            _ if kind == Alike::Date && is_no_date(expr) => false,
             _ => children(expr)
                 .into_iter()
                 .any(|child| self.may_be(child, kind)),
@@ -397,6 +404,14 @@ impl<'c, 'a> Names<'c, 'a> {
             BinOp::Add | BinOp::Sub if self.is_date(left) || self.is_date(right) => {
                 Err("arithmetic of a DATE")
             }
+            // There the days between two are an INTERVAL.
+            BinOp::Sub
+                if [left, right]
+                    .iter()
+                    .all(|side| self.may_be(side, Alike::Date)) =>
+            {
+                Err("arithmetic of what may be a DATE")
+            }
             BinOp::Add | BinOp::Sub | BinOp::Neg | BinOp::Mul | BinOp::Concat => Ok(()),
             // There of integers it is an integer, and by 0 an error or an infinity.
             BinOp::Div if by_a_number && (self.is_double(left) || self.is_double(right)) => Ok(()),
@@ -548,6 +563,31 @@ impl<'c, 'a> Names<'c, 'a> {
 const SPACES: &str = "\t\n\u{B}\u{C}\r\u{1C}\u{1D}\u{1E}\u{1F} \u{1680}\u{2000}\u{2001}\u{2002}\
                       \u{2003}\u{2004}\u{2005}\u{2006}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\
                       \u{205F}\u{3000}";
+
+/// Whether `expr` is a number or a truth, whatever dates it is computed from.
+fn is_no_date(expr: &Expr<'_>) -> bool {
+    match expr {
+        Expr::Agg { func, .. } => matches!(func, AggFn::Sum | AggFn::Avg | AggFn::ApproxDistinct),
+        Expr::Call { name, .. } => {
+            const NUMBERS: [&str; 6] = [
+                "date_diff",
+                "date_sub",
+                "epoch",
+                "extract",
+                "length",
+                "to_unixtime",
+            ];
+            field(name.0).is_some() || (NUMBERS.iter()).any(|own| own.eq_ignore_ascii_case(name.0))
+        }
+        Expr::Binary { .. }
+        | Expr::Compare { .. }
+        | Expr::And(..)
+        | Expr::Or(..)
+        | Expr::Not(_)
+        | Expr::IsNull { .. } => true,
+        _ => false,
+    }
+}
 
 /// The units of Trino's DATE_DIFF.
 const UNITS: [&str; 9] = [

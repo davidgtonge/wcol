@@ -490,6 +490,8 @@ fn computed(op: BinOp, mut sides: [(&Expr<'_>, Typed); 2]) -> Result<Typed, Plan
     let both = common(sides[0], sides[1]);
     Ok(match (op, both) {
         (BinOp::Concat | BinOp::Pair, _) => Some(Text),
+        // The days between two DATEs, the first of which may be a text.
+        (BinOp::Sub, _) if sides[1] == Some(ResultType::Date) => Some(Int53),
         (_, None) => None,
         (BinOp::Div, _) | (_, Some(Float32 | Float64)) => Some(Float64),
         (_, Some(Decimal { precision, .. })) => {

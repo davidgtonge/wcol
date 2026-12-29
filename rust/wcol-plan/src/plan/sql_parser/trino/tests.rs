@@ -209,6 +209,7 @@ fn a_cast_names_its_type_as_trino_does() {
         "datetime",
         "timestamptz",
         "TIMESTAMP WITH TIME ZONE",
+        "DECIMAL(10, 2)",
     ] {
         let sql = format!("SELECT CAST('2020-01-01' AS {to}) AS c FROM t");
         let why = "a cast but to INTEGER, BIGINT, DOUBLE, BOOLEAN, VARCHAR, DATE or TIMESTAMP";

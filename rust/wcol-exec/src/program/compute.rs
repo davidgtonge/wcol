@@ -96,7 +96,8 @@ pub enum PrintedTime {
     Timestamp { unit: TimeUnit, utc: bool },
 }
 
-/// The type a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE.
+/// What a [`ColumnExpr::Cast`] makes: DuckDB's INTEGER, BIGINT or DOUBLE, or, of an integer
+/// counting a DECIMAL's units, one that a shorter DECIMAL holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CastTo {
     Int32,
@@ -107,6 +108,13 @@ pub enum CastTo {
     TryInt32,
     TryInt64,
     TryFloat,
+    /// The integer, if it has no more than this many digits, up to 18.
+    Digits(u8),
+    /// [`Self::Digits`], NULL where it has more.
+    TryDigits(u8),
+    /// The integer without its last digits, this many, up to 18: rounded half away from zero, as
+    /// DuckDB casts a DECIMAL to one of fewer places. It never fails.
+    Shortened(u8),
 }
 
 impl CastTo {
@@ -116,7 +124,12 @@ impl CastTo {
             Self::Int32 => Self::TryInt32,
             Self::Int64 => Self::TryInt64,
             Self::Float => Self::TryFloat,
-            Self::TryInt32 | Self::TryInt64 | Self::TryFloat => self,
+            Self::Digits(digits) => Self::TryDigits(digits),
+            Self::TryInt32
+            | Self::TryInt64
+            | Self::TryFloat
+            | Self::TryDigits(_)
+            | Self::Shortened(_) => self,
         }
     }
 }

@@ -3,8 +3,10 @@
 use super::lexer::number;
 use super::Function;
 use super::NumberKind;
+use super::Series;
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use wcol_exec::program::result_columns::Print;
+use wcol_exec::program::types::KeyOrder;
 
 /// A SELECT over `From`: what the query the planner plans reads ([`Reads`]), or a [`Scope`] in
 /// a query as written, which [`super::inline`] makes a query of one table or of an INNER JOIN.
@@ -29,19 +31,30 @@ pub struct Query<'a, From = Reads<'a>> {
     pub limit: Option<u64>,
 }
 
-/// What a query the planner plans reads: a table, or the two a JOIN reads ([`JoinReads`]).
+/// What a query the planner plans reads: a table, the two a JOIN reads ([`JoinReads`]), or the rows
+/// it makes itself, which its own step alone reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reads<'a> {
     Table(Ident<'a>),
     Join(Box<JoinReads<'a>>),
+    Made(MadeRows<'a>),
+}
+
+/// The rows a query makes without a table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MadeRows<'a> {
+    /// `VALUES (value, ...), ...`, each row of as many values.
+    Values(Vec<Vec<Expr<'a>>>),
+    /// `generate_series(...)` or `range(...)`: one column.
+    Series(Series<'a>),
 }
 
 impl<'a> Reads<'a> {
-    /// Its one table; `None` for a join.
+    /// Its one table; `None` for a join, and for rows of no table.
     pub fn table(&self) -> Option<Ident<'a>> {
         match self {
             Self::Table(table) => Some(*table),
-            Self::Join(_) => None,
+            Self::Join(_) | Self::Made(_) => None,
         }
     }
 }
@@ -63,15 +76,25 @@ pub type Written<'a> = Query<'a, Scope<'a>>;
 impl<'a> Written<'a> {
     /// `SELECT exprs FROM source`.
     pub(super) fn plain(exprs: Vec<Expr<'a>>, source: Source<'a>) -> Self {
+        let with = Vec::new();
+        Self::of(exprs, Scope { with, source })
+    }
+
+    /// What it names the rows it reads: none for a join, or a nested query without an alias.
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        self.alias.or(self.from.source.name())
+    }
+}
+
+impl<'a, From> Query<'a, From> {
+    /// `SELECT exprs FROM from`.
+    pub(super) fn of(exprs: Vec<Expr<'a>>, from: From) -> Self {
         Self {
             distinct: false,
             select: (exprs.into_iter())
                 .map(|expr| SelectItem { expr, alias: None })
                 .collect(),
-            from: Scope {
-                with: Vec::new(),
-                source,
-            },
+            from,
             alias: None,
             where_: None,
             group_by: Vec::new(),
@@ -82,6 +105,11 @@ impl<'a> Written<'a> {
             offset: None,
             limit: None,
         }
+    }
+
+    /// Whether its OFFSET or `LIMIT 0` may leave it no row where it would have one.
+    pub(super) fn may_skip_all(&self) -> bool {
+        self.offset.is_some_and(|rows| rows > 0) || self.limit == Some(0)
     }
 }
 
@@ -121,8 +149,20 @@ pub enum Source<'a> {
     /// `operand op operand ...`, read as `SELECT * FROM (operand op operand ...)`: its ORDER BY
     /// and LIMIT are its reader's.
     SetOp(SetOp<'a>),
+    /// Rows of no table. Only `SELECT * FROM` them is written, nested in its reader.
+    Made(MadeRows<'a>),
     /// No FROM: one row, of its SELECT list's values.
     OneRow,
+}
+
+impl<'a> Source<'a> {
+    /// What it is named without an alias: a table's or WITH query's name.
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        match self {
+            Self::Named(name) => Some(*name),
+            _ => None,
+        }
+    }
 }
 
 /// A join of two sources, each named by its alias, else by its table's or query's name.
@@ -144,6 +184,12 @@ pub struct Join<'a> {
 pub struct Joined<'a> {
     pub source: Source<'a>,
     pub alias: Option<Ident<'a>>,
+}
+
+impl<'a> Joined<'a> {
+    pub(super) fn name(&self) -> Option<Ident<'a>> {
+        self.alias.or(self.source.name())
+    }
 }
 
 /// Which rows a join keeps: `Inner` the pairs of a match, `Left` those and every left row of
@@ -236,87 +282,19 @@ impl<'a> SelectItem<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderItem<'a> {
     pub expr: Expr<'a>,
-    pub desc: bool,
-    /// `NULLS FIRST`: NULLs sort last without it, `DESC` too.
-    pub nulls_first: bool,
+    /// NULLs sort last without `NULLS FIRST`, `DESC` too.
+    pub order: KeyOrder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ident<'a>(pub &'a str);
 
-/// Names the rewrites make up (`#g0`, `#w0`, `#0`), kept beside the SQL so that a syntax tree
-/// borrows them as it borrows the SQL: a list of cells, as a name handed out must stay put
-/// while the next is added.
-#[derive(Default)]
-pub struct Names {
-    name: OnceCell<Box<str>>,
-    rest: OnceCell<Box<Names>>,
-}
-
-impl Names {
-    /// `names`, kept so too, as one: a table may have thousands.
-    pub(super) fn add_all(&self, names: &[Ident<'_>]) -> impl Iterator<Item = Ident<'_>> {
-        let mut rest = self.add(names.iter().map(|name| name.0).collect()).0;
-        let lengths: Vec<_> = names.iter().map(|name| name.0.len()).collect();
-        lengths.into_iter().map(move |length| {
-            let (name, after) = rest.split_at(length);
-            rest = after;
-            Ident(name)
-        })
-    }
-
-    /// `name`, kept as long as these names are.
-    pub(super) fn add(&self, name: String) -> Ident<'_> {
-        if self.name.get().is_some() {
-            return self.rest.get_or_init(Box::default).add(name);
-        }
-        Ident(self.name.get_or_init(|| name.into()))
-    }
-
-    /// [`Self::add`] of a `name` the rewrites make up, which a query may not write
-    /// ([`is_made_up`]).
-    pub(super) fn made_up(&self, name: String) -> Ident<'_> {
-        debug_assert!(is_made_up(&name), "{name} is not one of MADE_UP");
-        self.add(name)
-    }
-
-    /// A name no other here is: `stem` and how many names there are. No name [`Self::add`]ed is
-    /// such a stem and a number, so a table or column named so is told from any other.
-    pub(super) fn fresh(&self, stem: &str) -> Ident<'_> {
-        self.made_up(format!("{stem}{}", self.len()))
-    }
-
-    fn len(&self) -> usize {
-        let rest = self.rest.get().map_or(0, |rest| rest.len());
-        usize::from(self.name.get().is_some()) + rest
-    }
-}
-
-/// What the names the rewrites make up begin with, past their `#`: most then have a number, or
-/// two with a point between them.
-const MADE_UP: [&str; 18] = [
-    "", "a", "all", "between", "g", "high", "j", "k", "o", "q", "r", "s", "side", "t", "u", "upto",
-    "v", "w",
-];
-
-/// Whether `name`, in either case, is one that the rewrites make up. Any other of `#`, such as
-/// `# of rows`, is a query's to write.
-pub(super) fn is_made_up(name: &str) -> bool {
-    name.strip_prefix('#').is_some_and(|name| {
-        let stem = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-        !name.is_empty() && MADE_UP.iter().any(|own| own.eq_ignore_ascii_case(stem))
-    })
-}
-
 /// The type a CAST names.
 #[derive(Debug, Clone, Copy)]
 pub struct CastType<'a> {
     pub kind: CastKind,
-    /// As written, which Trino's SQL is read by: it has fewer names for a type than DuckDB.
-    #[cfg_attr(
-        not(feature = "trino"),
-        expect(dead_code, reason = "only Trino's SQL is read by it")
-    )]
+    /// As written, which Trino's SQL is read by: it has fewer names for a type than DuckDB. Empty
+    /// of a type the query does not write, a subquery's NULL's.
     pub name: &'a str,
 }
 
@@ -332,9 +310,34 @@ pub enum CastKind {
     Timestamp {
         utc: bool,
     },
+    /// Of up to 38 digits, `scale` of them after its point.
+    Decimal {
+        digits: u8,
+        scale: u8,
+    },
     Interval,
+    /// Of a column whose values print so, which no cast makes: a TIME, or a TIMESTAMP in other
+    /// units than microseconds. A NULL beside them alone is cast to one.
+    Printed(Print),
     /// Any other, or no type at all.
     Other,
+}
+
+impl CastKind {
+    /// Whether DuckDB casts a value of type `beside` to this one next to it, and WCOL does too.
+    pub(in crate::plan) fn widens(self, beside: Self) -> bool {
+        use CastKind::{Date, Decimal, Double, Int32, Int64, Timestamp};
+        match self {
+            Timestamp { utc: false } => beside == Date,
+            Double => matches!(beside, Int32 | Int64 | Decimal { .. }),
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_number(self) -> bool {
+        use CastKind::{Decimal, Double, Int32, Int64};
+        matches!(self, Int32 | Int64 | Double | Decimal { .. })
+    }
 }
 
 /// By any of its names a type is one, so `CAST(x AS INT)` is a key's `CAST(x AS integer)`. A cast
@@ -357,6 +360,11 @@ impl<'a> CastType<'a> {
             "date" => CastKind::Date,
             "timestamp" | "datetime" | "timestamp_us" => CastKind::Timestamp { utc: false },
             "timestamptz" | "timestamp with time zone" => CastKind::Timestamp { utc: true },
+            // As DuckDB has it where the name says no more.
+            "decimal" | "numeric" | "dec" => CastKind::Decimal {
+                digits: 18,
+                scale: 3,
+            },
             "interval" => CastKind::Interval,
             _ => CastKind::Other,
         };
@@ -410,7 +418,8 @@ pub enum Expr<'a> {
     /// only a SELECT item.
     StarBut(usize),
     /// `t.*`, each column of `t`, or `*`, each of every table, without those `EXCLUDE` names: only
-    /// a SELECT item, and none after [`super::qualify`], which spells it out.
+    /// a SELECT item, and none after [`super::qualify`], which spells it out. A `*` without EXCLUDE
+    /// is read as [`Expr::Star`].
     StarOf {
         table: Option<Ident<'a>>,
         exclude: Vec<Ident<'a>>,
@@ -431,7 +440,8 @@ pub enum Expr<'a> {
     Agg {
         func: AggFn,
         distinct: bool,
-        arg: Box<Expr<'a>>, // Star or Ident (strict)
+        /// `*`, or any expression.
+        arg: Box<Expr<'a>>,
     },
 
     // Minimal arithmetic (optional, but cheap)
@@ -449,7 +459,8 @@ pub enum Expr<'a> {
     },
     Like {
         left: Box<Expr<'a>>,
-        pattern: Box<Expr<'a>>, // must be Str
+        /// A text, or what gives one once its subqueries and calls are.
+        pattern: Box<Expr<'a>>,
         negated: bool,
     },
     And(Box<Expr<'a>>, Box<Expr<'a>>),
@@ -472,11 +483,12 @@ pub enum Expr<'a> {
         negated: bool,
     },
 
-    /// `left IS NOT DISTINCT FROM right`: equal, or both NULL. Only a JOIN's key, of a
-    /// column of each side, is planned.
-    NotDistinct {
+    /// `left IS DISTINCT FROM right`: unlike, a NULL like another alone, or `IS NOT DISTINCT FROM`
+    /// when negated. It is never NULL.
+    Distinct {
         left: Box<Expr<'a>>,
         right: Box<Expr<'a>>,
+        negated: bool,
     },
 
     /// `left [NOT] BETWEEN low AND high`, which lowering makes comparisons where it is a
@@ -580,6 +592,55 @@ impl<'a> Expr<'a> {
         }
     }
 
+    /// NULL of type `kind`, which the query does not write: [`Self::null_as`].
+    pub(in crate::plan) fn null_of(kind: CastKind) -> Self {
+        Self::null_as(CastType { kind, name: "" })
+    }
+
+    /// NULL of type `to`: not cast, of one WCOL has no column of.
+    pub(super) fn null_as(to: CastType<'a>) -> Self {
+        match to.kind {
+            CastKind::Interval | CastKind::Other => Self::Null,
+            _ => Self::Cast {
+                expr: Box::new(Self::Null),
+                to,
+            },
+        }
+    }
+
+    /// The type the query itself casts NULL to, if this is such a cast. dbt's models write one
+    /// for any column, so it gives way: beside a value it is of the value's type, unless its own
+    /// is the wider ([`CastKind::widens`]), and as an argument of the type that is read. A
+    /// subquery's NULL does not, as its values would be refused there.
+    pub(in crate::plan) fn written_null(&self) -> Option<CastKind> {
+        match self {
+            Self::Cast { expr, to } if **expr == Self::Null && !to.name.is_empty() => Some(to.kind),
+            _ => None,
+        }
+    }
+
+    /// Whether it is NULL, as written or cast to a type.
+    pub(super) fn is_null_literal(&self) -> bool {
+        match self {
+            Self::Null => true,
+            Self::Cast { expr, .. } => matches!(**expr, Self::Null),
+            _ => false,
+        }
+    }
+
+    /// TRUE or FALSE: its number cast, which `fold` reads.
+    pub(super) fn truth(truth: bool) -> Self {
+        Self::cast(Self::Int(truth.into()), "BOOLEAN")
+    }
+
+    pub(super) fn distinct(left: Self, right: Self, negated: bool) -> Self {
+        Self::Distinct {
+            left: Box::new(left),
+            right: Box::new(right),
+            negated,
+        }
+    }
+
     pub(super) fn is_null(expr: Self) -> Self {
         Self::IsNull {
             left: Box::new(expr),
@@ -660,6 +721,9 @@ pub enum FrameBound {
 pub struct Subquery<'a> {
     pub id: usize,
     pub query: Box<Written<'a>>,
+    /// Of a set a join implies ([`super::implied`]), whose rows the query would have without it:
+    /// the most values it is worth testing for.
+    pub most: Option<u64>,
 }
 
 impl<'a> Subquery<'a> {
@@ -668,6 +732,7 @@ impl<'a> Subquery<'a> {
         Self {
             id: 0,
             query: Box::new(query),
+            most: None,
         }
     }
 }
@@ -680,25 +745,68 @@ pub enum AggFn {
     Min,
     Max,
     ApproxDistinct,
+    /// One of a group's values, whichever, but NULL only where all are.
+    AnyValue,
     Spread(Spread),
     Quantile(Quantile),
+    Truths(Truths),
 }
 
 impl AggFn {
     /// The one a call of `name` is, if any but a quantile, which takes other arguments.
     pub(super) fn named(name: &str) -> Option<Self> {
-        const ALL: [(&str, AggFn); 6] = [
+        const ALL: [(&str, AggFn); 7] = [
             ("count", AggFn::Count),
             ("sum", AggFn::Sum),
             ("avg", AggFn::Avg),
             ("min", AggFn::Min),
             ("max", AggFn::Max),
             ("approx_count_distinct", AggFn::ApproxDistinct),
+            ("any_value", AggFn::AnyValue),
         ];
         (ALL.into_iter())
             .find(|(own, _)| own.eq_ignore_ascii_case(name))
             .map(|(_, func)| func)
             .or_else(|| Spread::named(name).map(Self::Spread))
+            .or_else(|| Truths::named(name).map(Self::Truths))
+    }
+}
+
+/// An aggregate of conditions alone, each NULL left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Truths {
+    /// The query's name for it, in lower case, as DuckDB names its column.
+    pub name: &'static str,
+    pub of: TruthsOf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TruthsOf {
+    Any,
+    All,
+    Count,
+}
+
+impl Truths {
+    fn named(name: &str) -> Option<Self> {
+        const ALL: [(&str, TruthsOf); 4] = [
+            ("bool_or", TruthsOf::Any),
+            ("bool_and", TruthsOf::All),
+            ("count_if", TruthsOf::Count),
+            ("countif", TruthsOf::Count),
+        ];
+        (ALL.into_iter())
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .map(|(name, of)| Self { name, of })
+    }
+
+    /// The aggregate it is of a truth's 1s and 0s. A count of no row is NULL, as DuckDB's is.
+    pub(super) fn of_numbers(self) -> AggFn {
+        match self.of {
+            TruthsOf::Any => AggFn::Max,
+            TruthsOf::All => AggFn::Min,
+            TruthsOf::Count => AggFn::Sum,
+        }
     }
 }
 

@@ -483,7 +483,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **Files elsewhere** (2026-12-24): a file in S3 or at a URL is a `Source::Remote`, whose bytes a
   `RangeRead` gets, `wcol-remote`'s `RemoteFile` for the `wcol` command. Its reads are the ones a
   local file would have, on the same I/O threads and into the same buffers, so they count in the
-  same floors and nothing is kept beside them. Two numbers differ, as such a read waits for a
+  same floors. Two numbers differ, as such a read waits for a
   server and not for this machine:
   - up to `REMOTE_READS` (64) I/O threads, started when a read finds none idle, and no more than
     `IO_PLACES`;
@@ -491,7 +491,14 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     has two reads of its window in flight, and more scans are how more are.
 
   Without a file elsewhere the command makes no client, reads no setting and starts no thread
-  for them. Every read of a file asks for the version that its footer came from, and a file with
+  for them.
+
+  A file is opened by its last 64 KiB, in one request. Where a whole column chunk lies in those, as
+  all of a small file does, the command and the library keep them, and a read inside them asks for
+  nothing. They count in the query's memory, and a query of over 64 files keeps none. The server
+  keeps none either: its cache has a small file whole from the first read of it.
+
+  Every request for a file's bytes asks for the version that its footer came from, and a file with
   neither a strong ETag nor a time is refused, as nothing could tell that it changed. Where it has
   both an ETag and a time, both must stay the same.
 
@@ -536,7 +543,12 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     in a folder for each `partitionBy` value (`export/split.rs`). It has no manifest: once it has
     its name, every file in it is whole. A sorted export has a range worker, and so a file, for
     each thread, as far as its rows and the workers' sinks fit the budget, the sinks in a quarter
-    of it (`range_sort::shared_partitions`).
+    of it (`range_sort::shared_partitions`). A key of few values has fewer: a value's rows are all
+    one worker's. A number without footer bounds, as a `DOUBLE` of a file WCOL wrote, splits no
+    rows. Sorted by an integer and then by one, the rows split by the integer, if the budget has
+    room for them all in one worker beside the others' sinks, as one range may have nearly all of
+    them, and the footer tells their bytes: not those of a computed text, nor of texts in a
+    dictionary (`range_exchange_for`). Else one worker sorts them all.
   - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
     other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
     one footer places every row group, by the plan of a bucket export's concat
@@ -545,10 +557,13 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - **Dictionaries** (`wcol-parquet/src/writer/dictionary.rs`): rows that gather in a row group go
     to a dictionary a column, a run of held rows at a time, for as long as it and its ids take
     less than half the plain values, and it no more than a quarter of the row group's bytes. The
-    chunk then goes on in plain pages. A column that reaches the sink as ids keeps its own.
+    chunk then goes on in plain pages. A column that reaches the sink as ids keeps its own
+    dictionary; where the next rows come with another, as each batch of a join's does, a row group
+    of under 8,192 rows goes on with plain values, and a longer one ends.
   - **Memory:** a scan's sink holds at most a row group's encoded pages and dictionaries, 16 MiB,
     and a quarter as much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
-    export 16 MiB of rows. So an unordered export needs no more memory for more rows, but for the
+    export 16 MiB of rows. A task that writes a step's table holds a quarter as much of rows too
+    (`table_format`), so at most 4 MiB, and starts a row group each time. So an unordered export needs no more memory for more rows, but for the
     file's footer, which grows with each row group's columns and is held until the end, uncounted.
     Its scans take turns where they do not fit together, and wait for room for a large page or
     long text, which a small budget may still refuse
@@ -626,11 +641,24 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     width nor its producers' dictionaries, so the rows a sort or a late read's join holds past
     those, the two copies it makes of them and its order of them at the end, and twice the
     dictionaries its ports keep for rows to come (a table's room, `dictionary_bytes`), are
-    granted as they arrive (`Rows::held`): it reads on only once they fit.
+    granted as they arrive (`Rows::held`): it reads on only once they fit. A merging one that
+    sorts under a limit cannot spill the groups it keeps, so its floor holds room for all the
+    limit would keep (`values::sort_room`). The limit is often a cap on an answer's rows, which
+    few answers fill, so a graph that only this room puts over the budget still runs, with what
+    the budget has left as the room, and asks a grant for each group past it
+    (`floors::reserve_to_run`, `SortRoom`). The groups' tables are left no share then, as they
+    can spill. `check_budget`, which decides whether to plan fewer tasks, counts the whole room:
+    a graph is cut only where no plan has room for all of it. A merge into Parquet is never cut,
+    as its floor also holds a row group;
   Refused a grant, a window's rows spill (`RowSpill`): those held go to a run in 16 parts by a
   hash of the columns every one of its windows partitions by, and once its producers have ended,
   each part is read back, its windows computed and its rows sent before the next. A part refused
-  room is split again by the hash's next digit. A join task's rows spill the same way by its
+  room is split again by the hash's next digit. Those rows ask for room for all of their copy too
+  (`Tail::copied`), though the task allocates one column of it at a time: gathered from thousands
+  of small batches, they stay resident until the last column has gone and mimalloc gives its pages
+  back. Uncounted, 7 million rows of a 1.5 GiB budget passed a 2 GiB cgroup, which stopped the
+  run. Gathering a few batches at a time and giving pages back after each holds the rows once,
+  but it takes both, and the engine does not know its host's allocator. A join task's rows spill the same way by its
   key's hash: refused room for its build rows or their table, it writes those, the build rows
   still to come and then all its probe rows to the same 16 parts, and joins a part at a time,
   build rows first. One that is granted its room spills nothing. Its blocks are in the task's
@@ -662,6 +690,35 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   the same checks, each at about the least budget that answers it, and to their answers with no
   budget: `cargo run --release -p wcol --example memory_fuzz --features
   native,alloc-track-native -- --seconds 60`, then `--seed N` to run a failure again.
+- **A graph whose floors leave too little room is planned again with fewer tasks** (`fewer` in
+  `rust/wcol/src/native_job.rs`). Before each of a job's graphs runs within a budget, `check_budget`
+  sums its floors, unless no stage but its scans has a second task: such a graph cannot shrink.
+  With two tasks a stage or more, they must leave an eighth of the budget for tasks to grow in
+  (`room_to_grow`), the part scans take turns to leave. Without that rule, a join ran as one task
+  within 156 MiB and as two within 160, whose floors left 4 for a page of long texts that needed 7:
+  it was refused with more memory than answered it. Refused, a graph is planned with at most half
+  as many joins, reducers and finalisers a stage as its widest had (`plan_next_within`), until one
+  has room, one task is refused, or fewer made the sum no lower. More rows then go to each task,
+  which spills what it has no memory for; a sorted export's range workers, or its root, spill
+  nothing, and one of more rows than fit is refused as it runs. A graph with room is checked once
+  and is the plan it always was. One that fits without it still runs where fewer tasks would need
+  as much. Where none fits, the last is run: with less room for a sort under a limit if that is all
+  it is over by (above), and else refused with its own sum. A count the job fixes (`hashReducers`)
+  stays, and so does the count of scans.
+  - **So a plan depends on the memory,** and with it what the number of tasks may change: which rows an
+    unordered `LIMIT` keeps, the last digits of a sum of floats, and how many files an export to a
+    folder has. `GraphRun::most_tasks` and the `wcol` command's last line say when it happened.
+  - **Only this host does so.** Workers and the browser plan a graph once.
+  - **The eighth is no promise.** What cannot spill and needs more than is left when it asks can
+    still be refused, by a budget larger than one that answered: a page larger than the eighth,
+    the copy of a batch's texts an export makes (`RowOutput::offer_from`), or a sorted export's
+    rows.
+- **A join has tasks for the threads it runs on** (`join_task_count`). It needs one for each 8
+  million rows of its larger side, and gets one for each 512K, up to the threads: past them,
+  tasks only take turns. A budget that has no room for them takes fewer (above). **So a plan
+  depends on the threads too:** what the number of tasks may change (above) may differ between two
+  machines, or two `--threads`. The host says how many it has as it plans
+  (`PlannerHints::threads`), and Workers and the browser say nothing.
 - **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
   which `native_bench` and `wcol --memory` set; `PhysicalPlannerConfig::within`): no more
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as
@@ -1109,8 +1166,8 @@ finished scans have released.
   sums are the exception: they depend on the order they add in (one-host.md decision 6).
 - **Built:** `run_native(exec, sources, executor)` takes `Executor::Single(Order::Tiers)`,
   `Executor::Single(Order::Seeded(seed))` (reads and spill complete after a seeded delay of up
-  to `MAX_IO_DELAY` steps), or `Executor::Threads(Threads { workers, io, io_places,
-  io_jitter })`.
+  to `MAX_IO_DELAY` steps), or `Executor::Threads(threads)`, whose `Threads` has
+  `workers`, `io`, `io_places` and `io_jitter`.
 - **Tested:** `executors()` (`wcol/tests/common/jobs.rs`) is tier order, 20 seeds, and the
   threaded executor at 1, 2, 4 and 8 workers, with read jitter, and with a one-place
   submission queue. Row, aggregate, hash, export and failure jobs run on all of them

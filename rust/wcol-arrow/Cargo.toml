@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "WCOL's answers as record batches of the `arrow` crates"
 license = "MIT"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
+keywords = ["arrow", "sql", "query-engine", "parquet", "analytics"]
+categories = ["database-implementations"]
 
 [lints]
 workspace = true

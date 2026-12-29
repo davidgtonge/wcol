@@ -26,7 +26,7 @@
 //! graph.
 
 use crate::plan::derived_keys::derive_keys;
-use crate::plan::late_rows::{fits_row_ids, read_back_graph, LateQuery, LATE_MAX_ROWS};
+use crate::plan::late_rows::{fits_row_ids, read_back_graph, ReadBack, LATE_MAX_ROWS};
 use crate::plan::logical::{Body, Having, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     few_valued_key, rows_read, ParquetMetadataCatalog, PhysicalPlannerConfig,
@@ -41,7 +41,6 @@ use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
-use wcol_parquet::Plan;
 
 use crate::plan::execution_graph::ExecutionPlan;
 
@@ -181,7 +180,7 @@ fn by_fingerprint(
         .map(|item| match item.source {
             OutputSource::Key(0) => Some(Carried::Text),
             OutputSource::Aggregate(index) if index < aggregates => {
-                (item.print == Print::Plain).then_some(Carried::Aggregate(index))
+                item.print.is_stored().then_some(Carried::Aggregate(index))
             }
             OutputSource::Aggregate(index) => {
                 match agg.computed.get((index - aggregates) as usize)? {
@@ -243,12 +242,10 @@ fn by_fingerprint(
 impl FingerprintQuery {
     /// The second graph and its result columns: the text read back for the groups in `picked`,
     /// the first graph's row frames, beside their values, in the query's order. The pick read
-    /// `objects` as the job's sources from `start` on, which its row ids name. None where
-    /// the cut falls between groups tied on the query's keys.
+    /// the same `table`. None where the cut falls between groups tied on the query's keys.
     pub(crate) fn read_back(
         &self,
-        objects: &[(&str, &Plan)],
-        start: usize,
+        table: &Table<'_>,
         picked: &[u8],
         batch_rows: u32,
         config: &PhysicalPlannerConfig,
@@ -321,9 +318,12 @@ impl FingerprintQuery {
             },
             CoordinatorStep::Project(columns.iter().map(|column| column.column).collect()),
         ]);
-        let text = LateQuery::of_columns(&self.pick.0.table, vec![self.text], self.row_id);
-        let sources = (objects, start);
-        let exec = read_back_graph(&text, sources, ids, beside, then, batch_rows, config)?;
+        let text = ReadBack {
+            table: self.pick.0.table.clone(),
+            columns: vec![self.text],
+            row_id: self.row_id,
+        };
+        let exec = read_back_graph(&text, table, ids, beside, then, batch_rows, config)?;
         Ok(Some((exec, columns)))
     }
 }

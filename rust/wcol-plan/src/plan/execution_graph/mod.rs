@@ -3,7 +3,7 @@
 //! The host runs this graph; it does not re-derive placement or HTTP vs RPC.
 
 use crate::plan::job::Host;
-use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
+use crate::plan::output_plan::{OutputLayout, OutputPlan};
 use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::NodeProgram;
 use crate::plan::refusal::refused;
@@ -13,6 +13,7 @@ use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, FinaliseSink, Tai
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::finalise::{
     encode_finalise_program, FinaliseInput, FinaliseProgram, Groups, MergeInput, RowsInput,
+    SortRoom,
 };
 use wcol_exec::tasks::join::{encode_join_program, JoinProgram};
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
@@ -246,7 +247,6 @@ pub struct ExecutionGraph {
     pub root_task_id: u32,
     /// Where an export's files go ([`attach_output_plan`]).
     pub output: Option<OutputPlan>,
-    pub finalizer: OutputFinalizer,
 }
 
 impl ExecutionGraph {
@@ -257,7 +257,6 @@ impl ExecutionGraph {
             edges,
             root_task_id,
             output: None,
-            finalizer: OutputFinalizer::None,
         }
     }
 
@@ -273,20 +272,33 @@ impl ExecutionGraph {
         let leaves = |id: u32| self.edges.iter().any(|edge| edge.from == id);
         self.tasks.iter().filter(move |task| !leaves(task.id))
     }
+
+    /// The writers whose files, in this order, are joined into the one object the output plan asks
+    /// for: none where it asks for no such thing, or one writes it.
+    pub fn joined_shards(&self) -> Vec<u32> {
+        let one_file = |output: &OutputPlan| output.layout == OutputLayout::SingleFile;
+        if !self.output.as_ref().is_some_and(one_file) {
+            return Vec::new();
+        }
+        let shards = parquet_export_shard_task_ids(self);
+        if shards.len() > 1 {
+            shards
+        } else {
+            Vec::new()
+        }
+    }
 }
 
-/// Attach output layout and optional concat finaliser to a planned graph.
+/// Attach the output plan to a planned graph.
 pub(crate) fn attach_output_plan(
     exec: ExecutionPlan,
     output: OutputPlan,
-    finalizer: OutputFinalizer,
 ) -> WcolResult<ExecutionPlan> {
     let ExecutionPlan::Graph(graph) = exec else {
         return Err("a footer answer has no output plan".into());
     };
     Ok(ExecutionPlan::Graph(ExecutionGraph {
         output: Some(output),
-        finalizer,
         ..graph
     }))
 }

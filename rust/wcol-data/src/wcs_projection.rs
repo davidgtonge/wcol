@@ -18,9 +18,12 @@ pub(crate) fn owned_batch_from_projection_body_with_dicts(
     }
     let word = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|byte| prefix[at + byte]));
     let (scope, body_len) = (word(1), word(9) as usize);
-    let Some(body) = body.get(..body_len) else {
-        return Err(WcolError::from("truncated projection body"));
-    };
+    let (body, past) = body
+        .split_at_checked(body_len)
+        .ok_or("truncated projection body")?;
+    if !past.is_empty() {
+        return Err(WcolError::from("a data batch past its projection body"));
+    }
     let mut batch = decode_projection(body, |column| {
         let dictionary = dicts.get(&ScopedColumn { scope, column }).cloned();
         dictionary.ok_or_else(|| {

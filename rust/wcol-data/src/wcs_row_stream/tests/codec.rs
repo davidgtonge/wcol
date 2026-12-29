@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use super::egress::{Sent, SentDictionaries};
 use super::*;
 use crate::dictionary_frame::ScopedColumn;
-use crate::wcs::FRAME_DICTIONARY;
+use crate::error::ErrorClass;
+use crate::wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_DICTIONARY};
 
 #[test]
 fn a_partition_stream_sends_only_the_entries_its_rows_reference() {
     let scan_dict = dict_bytes(&[b"a", b"bb", b"ccc", b"dddd", b"eeeee", b"ffffff"]);
     let batch = |scope: u32, ids: Vec<u32>, present: Vec<u8>| {
-        let _rows = ids.len();
         let mut batch = OwnedWcolBatch::of_columns(vec![OwnedColumn::dict_id(
             3,
             ids,
@@ -429,7 +429,7 @@ fn interleaved_frames_passed_on_keep_each_source_s_dictionaries() {
         pass(source, &wire, &mut out);
         ingress.feed(&out.drain_to_vec().unwrap()).unwrap();
         assert_eq!(ingress.dicts.len(), left);
-        assert!(!ingress.stream_complete());
+        assert!(ingress.finish_feed().is_err(), "no END yet");
     }
     out.push_end().unwrap();
     ingress.feed(&out.drain_to_vec().unwrap()).unwrap();
@@ -485,5 +485,34 @@ fn dictionaries_of_one_column_number_stay_apart_on_a_stream() {
     assert_eq!(back.len(), sent.len());
     for (sent, back) in sent.iter().zip(&back) {
         assert_eq!(dict_values(back), dict_values(sent));
+    }
+}
+
+/// A data batch's payload is its prefix and its projection body, whole and no more: a frame of
+/// another length was not written by an egress.
+#[test]
+fn a_data_batch_is_all_of_its_frames_payload() {
+    let rows = OwnedWcolBatch::of_columns(vec![OwnedColumn::i64(0, vec![1, 2], vec![1; 2])]);
+    let mut egress = partition_egress(0);
+    egress.push_batch(rows.unwrap()).unwrap();
+    let mut frame = vec![0; WCS_HEADER_BYTES + WCS_MAX_PAYLOAD];
+    let len = egress.poll_write(&mut frame).unwrap();
+    let payload = &frame[WCS_HEADER_BYTES..len];
+    let decode = |payload: &[u8]| {
+        let mut wire = vec![0; WCS_HEADER_BYTES + payload.len()];
+        encode_frame(FRAME_DATA_BATCH, 0, payload, &mut wire).unwrap();
+        let mut ingress = RowBatchWcsIngress::new();
+        ingress.feed(&wire).map(|()| ingress.take_batches().len())
+    };
+    assert_eq!(decode(payload), Ok(1));
+    for (payload, said) in [
+        (
+            &[payload, &[0]].concat()[..],
+            "a data batch past its projection body",
+        ),
+        (&payload[..payload.len() - 1], "truncated projection body"),
+    ] {
+        let err = decode(payload).unwrap_err();
+        assert_eq!((err.class(), err.as_str()), (ErrorClass::Bug, said));
     }
 }

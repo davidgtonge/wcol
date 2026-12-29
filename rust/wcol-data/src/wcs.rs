@@ -22,6 +22,9 @@ pub(crate) const DATA_BATCH_PREFIX: usize = 13;
 /// The kind of a `DATA_BATCH` that holds a projection body, the only one.
 pub(crate) const BATCH_KIND_PROJECTION: u8 = 2;
 
+/// Write a frame of `payload` at the start of `out`, and return its length: `None` where no frame
+/// holds the payload, or `out` the frame.
+#[cfg(any(test, feature = "test-support"))]
 pub fn encode_frame(
     frame_type: u8,
     sequence: u32,
@@ -37,19 +40,21 @@ pub fn encode_frame(
         frame_type,
         partition: 0,
         payload: payload.len(),
+        sequence,
     };
-    write_header(out, sequence, header);
+    write_header(out, header);
     out[WCS_HEADER_BYTES..].copy_from_slice(payload);
     Some(total)
 }
 
 /// Write `header`, a frame's of a payload of at most [`WCS_MAX_PAYLOAD`] bytes, at the start of
-/// `out`, stamped with its sequence.
-pub fn write_header(out: &mut [u8], sequence: u32, header: Header) {
+/// `out`.
+pub fn write_header(out: &mut [u8], header: Header) {
     let Header {
         frame_type,
         partition,
         payload,
+        sequence,
     } = header;
     debug_assert!(payload <= WCS_MAX_PAYLOAD);
     let header = &mut out[..WCS_HEADER_BYTES];

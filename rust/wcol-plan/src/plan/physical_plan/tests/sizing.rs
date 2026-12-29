@@ -63,7 +63,8 @@ fn tiny_chunks_cost_their_requests_not_just_their_bytes() {
 
 /// The reducers of `groups` groups of `bytes` each, among `rows` rows.
 fn reducers(groups: u64, rows: u64, bytes: u64) -> u32 {
-    auto_reducer_count(groups, rows, bytes, &HashAggregateConfig::default())
+    let groups = GroupBytes::of(groups, rows, bytes);
+    auto_reducer_count(groups, rows, &HashAggregateConfig::default())
 }
 
 #[test]
@@ -80,7 +81,8 @@ fn few_groups_stay_on_gather_whatever_the_input_size() {
 /// The reducers of `kib` KiB of groups, at 1 KiB each: as an estimate over 1, 10 and 100 million
 /// rows, and as an upper bound, of a group for every row.
 fn reducers_by_rows(kib: u64, hash: &HashAggregateConfig) -> [u32; 4] {
-    [1_000_000, 10_000_000, 100_000_000, kib].map(|rows| auto_reducer_count(kib, rows, 1024, hash))
+    [1_000_000, 10_000_000, 100_000_000, kib]
+        .map(|rows| auto_reducer_count(GroupBytes::of(kib, rows, 1024), rows, hash))
 }
 
 #[test]
@@ -168,6 +170,26 @@ fn a_memory_budget_bounds_the_reducers_and_shares_the_scans_part() {
         PhysicalPlannerConfig::default().hash_aggregate.max_shards,
         128
     );
+}
+
+/// A host with no room for a stage's tasks asks for fewer: it never gets more than it had.
+#[test]
+fn a_host_asks_for_at_most_so_many_tasks() {
+    let mut config = PhysicalPlannerConfig::for_coordinator(4);
+    config.within(1 << 30);
+    config.at_most(8);
+    let hash = &config.hash_aggregate;
+    assert_eq!((hash.max_reducers, hash.max_shards), (8, 4));
+    assert_eq!(join_task_count(u64::MAX, 1, hash), 8);
+    config.at_most(1);
+    let hash = &config.hash_aggregate;
+    assert_eq!((hash.max_reducers, hash.max_shards), (1, 1));
+    assert_eq!(join_task_count(u64::MAX, 1, hash), 1);
+    assert!(config.implied_sets);
+    config.at_most(0);
+    let hash = &config.hash_aggregate;
+    assert_eq!((hash.max_reducers, hash.max_shards), (1, 1));
+    assert!(!config.implied_sets);
 }
 
 #[test]
@@ -323,4 +345,15 @@ fn a_bad_setting_is_a_bug_that_names_it() {
     let past = "planner config: max_nodes exceeds per-node input stream limit";
     assert_eq!(said(&config), past);
     assert_eq!(PhysicalPlannerConfig::default().validate(), Ok(()));
+}
+
+/// A scan's 128 output streams are shared by an aggregate's families: a count for containers, 64
+/// of them, stands for one family and for two, which it was measured with.
+#[test]
+fn what_a_host_prefers_is_cut_to_the_streams_of_each_family() {
+    let Reducers::Preferred(count) = Reducers::preferred(64).unwrap() else {
+        panic!("not preferred");
+    };
+    let within = [1, 2, 3, 4, 5, 128].map(|families| preferred_reducers(count, 128 / families));
+    assert_eq!(within, [64, 64, 32, 32, 16, 1]);
 }

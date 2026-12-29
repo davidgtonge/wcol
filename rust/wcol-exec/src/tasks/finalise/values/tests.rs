@@ -71,6 +71,52 @@ fn rows_are_in_key_order_however_the_groups_were_split_across_frames() {
     assert!(urls.windows(2).all(|pair| pair[0] <= pair[1]));
 }
 
+/// A free order leaves a frame's groups as they landed; under a sort of the plan's it changes
+/// nothing, so ties are in key order there.
+#[test]
+fn a_free_order_leaves_groups_as_they_landed_unless_the_plan_sorts_them() {
+    let query = Query {
+        group_by: &[USER],
+        aggregates: || vec![AggExpr::CountStar],
+    };
+    let schema = schema(query.group_by, &(query.aggregates)(), &catalog()).unwrap();
+    let stream = scan(query, 0, 1, 500);
+    let mut partials = wcs_frames(&stream).filter(|(kind, _)| *kind == FrameKind::Partial);
+    let (_, payload) = partials.next().unwrap();
+    let users = |order: GroupOrder| {
+        let mut values = FinalValues::new(schema.clone(), Vec::new(), order).unwrap();
+        values.push(payload, Origin::Outside).unwrap();
+        let mut storage = Vec::new();
+        let batch = values.take().unwrap();
+        let view = batch.view_with(&mut storage);
+        let WcolColumn::I64 {
+            values, present, ..
+        } = &view.columns[0]
+        else {
+            panic!("a user is an integer");
+        };
+        (0..view.row_count)
+            .map(|row| (present[row] != 0).then(|| values.get(row)))
+            .collect::<Vec<_>>()
+    };
+    let (by_key, mut landed) = (users(GroupOrder::KEYS), users(GroupOrder::KEYS.free()));
+    assert!(by_key.is_sorted());
+    assert!(!landed.is_sorted());
+    landed.sort_unstable();
+    assert_eq!(landed, by_key);
+
+    let by_count = || {
+        let key = SortKey {
+            target: SortTarget::Column(1),
+            order: KeyOrder::DESCENDING,
+        };
+        GroupOrder::split(&[CoordinatorStep::Sort(vec![key])])
+            .unwrap()
+            .0
+    };
+    assert_eq!(users(by_count().free()), users(by_count()));
+}
+
 /// One frame's final values, held and then taken, stay within [`frame_bytes`] at both of its
 /// edges: the most groups a frame holds, each with the shortest key, and one group whose text
 /// fills the frame.
@@ -252,6 +298,7 @@ fn capacity_bytes(column: &PlainCol) -> usize {
             ColData::Bytes { offsets, bytes } => {
                 offsets.capacity() * size_of::<u32>() + bytes.capacity()
             }
+            ColData::Picked { rows, .. } => rows.capacity() * size_of::<u32>(),
         }
 }
 

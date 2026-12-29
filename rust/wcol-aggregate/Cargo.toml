@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Aggregation: the group table, aggregates and sketches, the combiner, partial frames, spill and merge"
-publish = false
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+include.workspace = true
 
 [lints]
 workspace = true
@@ -30,3 +33,5 @@ lz4_flex = { version = "0.11.7", default-features = false }
 [dev-dependencies]
 # The crate's own tests and examples, with what they call of it (`test-support`).
 wcol-aggregate = { path = ".", features = ["test-support"] }
+# They make WCS1 frames (`test-support`).
+wcol-data = { path = "../wcol-data", features = ["test-support"] }

@@ -2,14 +2,50 @@
 //! what is ASCII's in RE2 alone written so ([`as_ascii`]).
 
 use regex_syntax::ast::{
-    AssertionKind, Ast, ClassSet, ClassSetItem, Flag, Flags, FlagsItemKind, GroupKind,
-    HexLiteralKind, Literal, LiteralKind, RepetitionKind,
+    AssertionKind, Ast, ClassSet, ClassSetItem, Error, ErrorKind, Flag, Flags, FlagsItemKind,
+    GroupKind, HexLiteralKind, Literal, LiteralKind, RepetitionKind,
 };
 
 type Read = Result<(), &'static str>;
 
 const UNREAD: &str = "RE2 does not read it so";
 const SETS: &str = "a set within a class is not run";
+
+/// Whether RE2 reads on where `regex-syntax` stops at `err`: past a `{` that begins no count and a
+/// `[` within a class, both text to it, a `-` after a set, `\Q`, `\C` and an octal number. It may
+/// yet stop at what follows, which is not looked at.
+pub(super) fn reads_on(err: &Error) -> bool {
+    let (pattern, span) = (err.pattern(), err.span());
+    let (at, past) = (&pattern[span.start.offset..], &pattern[span.end.offset..]);
+    let is_octal = |c: char| matches!(c, '0'..='7');
+    match err.kind() {
+        ErrorKind::RepetitionCountUnclosed
+        | ErrorKind::RepetitionCountDecimalEmpty
+        | ErrorKind::SpecialWordOrRepetitionUnexpectedEof
+        | ErrorKind::SpecialWordBoundaryUnclosed
+        | ErrorKind::SpecialWordBoundaryUnrecognized => true,
+        ErrorKind::RepetitionMissing => at.starts_with('{') && !is_count(at),
+        ErrorKind::ClassUnclosed => at.contains(']') && pattern.matches('[').count() > 1,
+        ErrorKind::ClassRangeLiteral => past.starts_with('-'),
+        ErrorKind::EscapeUnrecognized => at.starts_with(r"\Q") || at.starts_with(r"\C"),
+        ErrorKind::UnsupportedBackreference => at.starts_with(r"\0") || past.starts_with(is_octal),
+        _ => false,
+    }
+}
+
+/// Whether RE2 counts by the braces `at` begins with, and does not read them as text: `{2}`, `{2,}`
+/// or `{2,3}`, no number with a zero before it.
+fn is_count(at: &str) -> bool {
+    let is_number = |digits: &str| {
+        digits.bytes().all(|digit| digit.is_ascii_digit())
+            && (digits == "0" || !digits.starts_with('0'))
+    };
+    let braced = at.strip_prefix('{').and_then(|at| at.split_once('}'));
+    braced.is_some_and(|(count, _)| {
+        let (least, most) = count.split_once(',').unwrap_or((count, ""));
+        !least.is_empty() && is_number(least) && is_number(most)
+    })
+}
 
 /// Why `ast`, which `pattern` parses as, is refused, if it is: RE2 reads it otherwise, or not at
 /// all. That is told by the pattern and not by the compiler, which knows Unicode's tables or not
@@ -44,10 +80,10 @@ pub(super) fn unlike(pattern: &str, ast: &Ast) -> Read {
             }
         }
         Ast::Repetition(repeated) => {
-            // `a**` is an error, and braces with a space or without a least number are text.
+            // `a**` is an error.
             let op = &pattern[repeated.op.span.start.offset..repeated.op.span.end.offset];
             let is_counted = matches!(repeated.op.kind, RepetitionKind::Range(_));
-            let is_text = is_counted && (op.starts_with("{,") || op.contains(char::is_whitespace));
+            let is_text = is_counted && !is_count(op);
             if is_text || matches!(*repeated.ast, Ast::Repetition(_)) {
                 return Err(UNREAD);
             }

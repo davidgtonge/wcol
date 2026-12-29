@@ -2,14 +2,12 @@
 
 use super::tables::job_tables;
 use super::{next_graph, JobPlan, Next, ParquetGraph, PlanRequest, Planned, Stage};
-use crate::plan::execution_graph::{
-    attach_output_plan, parquet_export_shard_task_ids, ExecutionPlan,
-};
+use crate::plan::execution_graph::{attach_output_plan, ExecutionPlan};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::job::{bind_partition_columns, ExportFiles, ExportTo, JobRequest};
 use crate::plan::output_plan::{
-    concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, workers_for_target_file,
-    OutputDestination, OutputFinalizer, OutputLayout, OutputPlan,
+    default_layout_for_parquet_job, workers_for_target_file, OutputDestination, OutputLayout,
+    OutputPlan, TARGET_ROW_GROUP_ROWS,
 };
 use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
@@ -18,7 +16,7 @@ use crate::plan::refusal::refused;
 use crate::plan::result::check_exported;
 use crate::plan::sql_parser::OutputItem;
 use wcol_data::error::WcolResult;
-use wcol_exec::program::result_columns::{Print, ResultColumn};
+use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_parquet::Codec;
 
@@ -106,8 +104,7 @@ pub(super) fn plan_export(
     let layout = destination.layout.clone().unwrap_or_else(|| {
         default_layout_for_parquet_job(&plan.shape, estimated, *target_file_bytes)
     });
-    let finalizer = finalizer_for_single_file_layout(&exec, &layout);
-    let mut exec = attach_output_plan(exec, destination.output(layout), finalizer)?;
+    let mut exec = attach_output_plan(exec, destination.output(layout))?;
     destination.written_as(&mut exec)?;
     let last = destination.graph(exec, columns, plan.estimated_group_bytes);
     Ok(JobPlan::Parquet(Stage::Last, last))
@@ -174,7 +171,7 @@ impl<'h> Destination<'h> {
     /// object laid out as the job asks, else as a single file, as an ordered export's is.
     fn late(&self, exec: ExecutionPlan) -> WcolResult<ExecutionPlan> {
         let layout = self.layout.clone().unwrap_or(OutputLayout::SingleFile);
-        attach_output_plan(exec, self.output(layout), OutputFinalizer::None)
+        attach_output_plan(exec, self.output(layout))
     }
 
     /// Make the files `exec` writes the table's, of an append.
@@ -208,7 +205,7 @@ fn partition_columns(by: &[String], columns: &[OutputItem]) -> WcolResult<Vec<u3
     // A path holds a stored integer or text, not a typed column's printed value.
     let typed = (split.iter())
         .filter_map(|&index| columns.get(index as usize))
-        .find(|column| column.print != Print::Plain);
+        .find(|column| !column.print.is_stored());
     if let Some(typed) = typed {
         return Err(refused(format!(
                 "partitionBy {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID, which a path does not print",
@@ -226,23 +223,6 @@ fn export_sql(sql: &Option<String>, table: &str) -> String {
         .unwrap_or_else(|| format!("SELECT * FROM \"{table}\""))
 }
 
-fn finalizer_for_single_file_layout(
-    exec: &ExecutionPlan,
-    layout: &OutputLayout,
-) -> OutputFinalizer {
-    if !matches!(layout, OutputLayout::SingleFile) {
-        return OutputFinalizer::None;
-    }
-    let ExecutionPlan::Graph(graph) = exec else {
-        return OutputFinalizer::None;
-    };
-    let shard_ids = parquet_export_shard_task_ids(graph);
-    if shard_ids.len() > 1 {
-        return concat_finalizer_for_graph_tasks(&shard_ids);
-    }
-    OutputFinalizer::None
-}
-
 /// How a job writes its files. On Workers they stay as they were. The native host writes them to a
 /// disk, where Snappy makes ClickBench's hits a third of the size or less, and in fewer row groups:
 /// the file's footer grows by each of them, and is held until the end. A row group gathers there,
@@ -250,21 +230,40 @@ fn finalizer_for_single_file_layout(
 /// several files open, so theirs end with each write.
 fn export_format(rows: u32, partitioned: bool, config: &PhysicalPlannerConfig) -> ExportFormat {
     let plain = ExportFormat::plain(rows);
-    match config.cross_slot {
-        CrossSlot::DoRpcWcs => plain,
-        CrossSlot::Thread if partitioned => ExportFormat {
+    match gathered_bytes(config) {
+        None => plain,
+        Some(_) if partitioned => ExportFormat {
             codec: Codec::Snappy,
             ..plain
         },
+        Some(row_group_bytes) => ExportFormat {
+            row_group_rows: rows,
+            row_group_bytes,
+            held_bytes: row_group_bytes / 4,
+            codec: Codec::Snappy,
+        },
+    }
+}
+
+/// How a step writes the table the next one reads: uncompressed, a page a column, as it is read
+/// once. The native host opens each task that writes one with room for all it may hold, so there it
+/// holds no more rows than an export does.
+pub(crate) fn table_format(config: &PhysicalPlannerConfig) -> ExportFormat {
+    let plain = ExportFormat::plain(TARGET_ROW_GROUP_ROWS);
+    ExportFormat {
+        held_bytes: gathered_bytes(config).map_or(plain.held_bytes, |bytes| bytes / 4),
+        ..plain
+    }
+}
+
+/// The bytes a row group gathers on the native host: an eighth of the memory, within bounds.
+/// `None` on Workers, where none gathers.
+fn gathered_bytes(config: &PhysicalPlannerConfig) -> Option<u32> {
+    match config.cross_slot {
+        CrossSlot::DoRpcWcs => None,
         CrossSlot::Thread => {
             let share = config.memory.map_or(usize::MAX, |memory| memory.graph) / 8;
-            let row_group_bytes = share.clamp(2 << 20, 16 << 20) as u32;
-            ExportFormat {
-                row_group_rows: rows,
-                row_group_bytes,
-                held_bytes: row_group_bytes / 4,
-                codec: Codec::Snappy,
-            }
+            Some(share.clamp(2 << 20, 16 << 20) as u32)
         }
     }
 }
@@ -294,6 +293,29 @@ mod tests {
         };
         let unknown = Destination::of(&ExportTo::Append(table), &files, None);
         assert!(unknown.is_err(), "an append the host gave no table for");
+    }
+
+    /// A step's table is written within the memory its host has: what an export's sink holds
+    /// there, and what it always did on Workers.
+    #[test]
+    fn a_steps_table_holds_no_more_rows_than_an_export() {
+        let held = |body: &str| {
+            let mut config = PhysicalPlannerConfig::default();
+            hint(&mut config, body).unwrap();
+            let format = table_format(&config);
+            assert_eq!(
+                (format.row_group_bytes, format.codec),
+                (0, Codec::Uncompressed)
+            );
+            format.held_bytes
+        };
+        assert_eq!(held("{}"), 16 << 20);
+        assert_eq!(held(r#"{"host":"native"}"#), 4 << 20);
+        assert_eq!(held(r#"{"host":"native","memoryBytes":67108864}"#), 2 << 20);
+        assert_eq!(
+            held(r#"{"host":"native","memoryBytes":1048576}"#),
+            512 << 10
+        );
     }
 
     /// Workers' files stay as they are, uncompressed.

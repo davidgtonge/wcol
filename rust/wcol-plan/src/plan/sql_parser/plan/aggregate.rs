@@ -5,14 +5,13 @@ use super::columns::find_column;
 use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::output::{output_name, unfiltered};
-use super::scaled::{literal, Groups, Held};
-use super::{Column, Columns, NotNumbers, NumberKind, Numbers, PlanError, TYPED};
+use super::scaled::{exact_constant, literal, Groups, Held};
+use super::truth::NO_NUMBER;
+use super::{Column, Columns, NotNumbers, Numbers, PlanError, TYPED};
 use crate::plan::logical::Having;
 use crate::plan::sql_parser::unnest::reads;
 use crate::plan::sql_parser::walk::{children, visit_mut};
-use crate::plan::sql_parser::{
-    AggFn, BinOp, CastKind, Expr, Function, Ident, Number, Over, SpreadOf,
-};
+use crate::plan::sql_parser::{AggFn, BinOp, CastKind, Expr, Function, Ident, Over, SpreadOf};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::result_columns::Print;
@@ -172,13 +171,8 @@ pub(super) fn group_operand(
     {
         return Ok(Operand::Key(key as u32));
     }
-    if let Expr::Number(number) = expr {
-        if let Some((units, scale)) = number.scaled() {
-            return Ok(groups.add(GroupValue::Constant(units), Held::Decimal(scale)));
-        }
-        if let &Number::Scaled { units, scale: 0 } = number {
-            return Ok(groups.integer(units));
-        }
+    if let Some((units, held)) = exact_constant(expr) {
+        return Ok(groups.constant(units, held));
     }
     match expr_to_literal(expr) {
         Some(Literal::Int(value)) => return Ok(Operand::Int(value)),
@@ -191,11 +185,25 @@ pub(super) fn group_operand(
         None => {}
     }
     let (op, left, right) = match expr {
+        // NULL where 0 is 0.
+        null if null.is_null_literal() => {
+            let of = match null {
+                Expr::Cast { to, .. } => to.kind,
+                _ => CastKind::Int64,
+            };
+            let (zero, held) = match of {
+                CastKind::Double => (Operand::Float(0), Held::Float),
+                CastKind::Boolean => (Operand::Int(0), Held::Truth),
+                CastKind::Decimal { scale, .. } => (Operand::Int(0), Held::Decimal(scale)),
+                _ => (Operand::Int(0), Held::Int),
+            };
+            return Ok(groups.apply(ValueOp::NullIf, zero, zero, held));
+        }
         Expr::Binary {
             op: BinOp::Neg,
             right,
             ..
-        } if cols.number_kind(right) == NumberKind::Double => {
+        } if cols.number_kind(right).has_signed_zero() => {
             return groups.compute(ValueOp::Mul, right, &Expr::Int(-1), cols);
         }
         Expr::Binary { op, left, right } => {
@@ -211,6 +219,7 @@ pub(super) fn group_operand(
             };
             (op, left, right)
         }
+        Expr::Cast { to, .. } if to.kind == CastKind::Boolean => return Err(NO_NUMBER),
         Expr::Cast { expr: value, to } => {
             if to.kind != CastKind::Double {
                 return Err(PlanError::Unsupported(
@@ -241,7 +250,12 @@ pub(super) fn reads_numbers(
     cols: &Columns<'_, '_>,
 ) -> Result<(), PlanError> {
     let read = match func {
-        AggFn::Count | AggFn::Min | AggFn::Max | AggFn::Quantile(_) => return Ok(()),
+        AggFn::Count
+        | AggFn::Min
+        | AggFn::Max
+        | AggFn::AnyValue
+        | AggFn::Quantile(_)
+        | AggFn::Truths(_) => return Ok(()),
         AggFn::Spread(spread) if spread.of_pairs() => sides(arg).to_vec(),
         AggFn::Sum | AggFn::Avg | AggFn::ApproxDistinct | AggFn::Spread(_) => vec![arg.clone()],
     };
@@ -270,6 +284,7 @@ fn no_number(id: u32, cols: &Columns<'_, '_>) -> &'static str {
         Print::Time { .. } => "a TIME",
         Print::Timestamp { .. } => "a TIMESTAMP",
         Print::Uuid => "a UUID",
+        Print::Boolean => "a BOOLEAN",
         Print::Plain | Print::Decimal { .. } => "text",
     }
 }
@@ -309,6 +324,7 @@ fn aggregate_operand(
     if let AggFn::Spread(spread) = func {
         return spread_operand(spread.of, arg, cols, groups);
     }
+    let func = cols.of_numbers(func, arg)?;
     if let Some((column, offset)) = sum_plus(func, arg, cols.table) {
         let [base, times] = sum_and_count(column).map(|a| add_new(&mut groups.agg.aggregates, a));
         let value = GroupValue::AddMultiple(AddMultiple {
@@ -461,23 +477,22 @@ fn between(
     groups: &mut Groups,
 ) -> Result<Operand, PlanError> {
     let [first, second, past, Expr::Str(quantile), Expr::Str(value)] = args else {
-        return Err(PlanError::Invalid(
-            "a quantile between other than two values",
-        ));
+        return Err(PlanError::Bug("a quantile between other than two values"));
     };
     let operands = [
         group_operand(first, cols, groups)?,
         group_operand(second, cols, groups)?,
     ];
     let past = group_operand(past, cols, groups)?;
+    let column = match operands[0] {
+        Operand::Aggregate(at) => groups.agg.aggregates[at as usize].column(),
+        _ => None,
+    };
+    let truth = column.is_some_and(|id| cols.print(id) == Print::Boolean);
     let decimal = match groups.held(operands[0], cols) {
         Ok(held @ Held::Decimal(_)) => Some(held),
-        Ok(Held::Int | Held::Float) => None,
-        Err(_) => {
-            let column = match operands[0] {
-                Operand::Aggregate(at) => groups.agg.aggregates[at as usize].column(),
-                _ => None,
-            };
+        Ok(Held::Int | Held::Float) if !truth => None,
+        _ => {
             return Err(PlanError::NotNumbers(Box::new(NotNumbers {
                 aggregate: quantile.to_string(),
                 value: value.to_string(),
@@ -517,7 +532,7 @@ fn high(
     groups: &mut Groups,
 ) -> Result<Operand, PlanError> {
     let [sum] = args else {
-        return Err(PlanError::Invalid("a part of other than one SUM"));
+        return Err(PlanError::Bug("a part of other than one SUM"));
     };
     let sum = group_operand(sum, cols, groups)?;
     let held = groups.held(sum, cols)?;
@@ -538,6 +553,9 @@ fn aggregate_of(
     if matches!((func, arg), (AggFn::Count, Expr::Star)) {
         return Ok(AggExpr::CountStar);
     }
+    // DuckDB's mean of a DATE is a TIMESTAMP, and so NULL's is NULL.
+    let mean_of_null = func == AggFn::Avg && arg.written_null().is_some();
+    let arg = if mean_of_null { &Expr::Null } else { arg };
     let (column, offset) =
         agg_arg(arg, cols)?.ok_or(PlanError::Unsupported("aggregate argument is not a column"))?;
     let kind = if distinct && matches!(func, AggFn::Count) {
@@ -547,7 +565,7 @@ fn aggregate_of(
     };
     // A sum of dates means nothing its integer does.
     match (cols.print(column), kind) {
-        (Print::Plain, _) => {}
+        (Print::Plain | Print::Boolean, _) => {}
         (Print::Decimal { .. }, _) | (_, AggKind::Min | AggKind::Max) => {}
         (_, AggKind::Sum | AggKind::Avg) => return Err(PlanError::Unsupported(TYPED)),
         (_, AggKind::Count | AggKind::CountDistinct) => {}
@@ -566,11 +584,13 @@ fn agg_kind(func: AggFn) -> Result<AggKind, PlanError> {
         AggFn::Count => AggKind::Count,
         AggFn::Sum => AggKind::Sum,
         AggFn::Avg => AggKind::Avg,
-        AggFn::Min => AggKind::Min,
+        // The least is one of them.
+        AggFn::Min | AggFn::AnyValue => AggKind::Min,
         AggFn::Max => AggKind::Max,
         AggFn::ApproxDistinct => AggKind::ApproxDistinct,
         AggFn::Quantile(_) => return Err(PlanError::Unsupported("a quantile as one aggregate")),
         AggFn::Spread(_) => return Err(PlanError::Unsupported("a spread as one aggregate")),
+        AggFn::Truths(truths) => agg_kind(truths.of_numbers())?,
     })
 }
 
@@ -607,7 +627,7 @@ fn sum_and_count(column: u32) -> [AggExpr; 2] {
 /// would not): a computed column, added if new, when it is any other expression.
 fn agg_arg(expr: &Expr, cols: &mut Columns<'_, '_>) -> Result<Option<(u32, i8)>, PlanError> {
     if let Some((column, offset)) = offset_arg(expr, cols.table) {
-        if offset == 0 || cols.print(column) == Print::Plain {
+        if offset == 0 || cols.print(column).is_stored() {
             return Ok(Some((column, offset)));
         }
     }

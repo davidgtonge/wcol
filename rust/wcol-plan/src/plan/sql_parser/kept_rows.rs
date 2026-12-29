@@ -1,32 +1,37 @@
 //! `QUALIFY p`, which keeps rows once their windows are computed, as if written so: a query
 //! nested in the one that has it computes its SELECT list and what `p` and the ORDER BY read
-//! besides, and `p` is its reader's WHERE. A pure rewrite of the syntax tree, which
+//! besides, and `p` is its reader's WHERE. The rows a `SELECT DISTINCT` tells apart are kept so
+//! too, by its reader, which groups by its windows' values. A pure rewrite of the syntax tree, which
 //! [`super::unnest`] applies first, so that the nested query's windows are nested apart in turn
 //! ([`super::split`], [`super::lift`]) and its ranks cut to what `p` keeps ([`super::cut`]).
 
 use super::inline::{grouped, has_window};
+use super::lift::window_inside;
 use super::lower::same_name;
 use super::nest_join::{nests_reader, tables_of};
 use super::plan::output_name;
 use super::split::{is_alias, nest};
 use super::walk::{children_mut, visit_mut};
-use super::{Expr, Ident, Names, PlanError, SelectItem, Written};
+use super::{Expr, Ident, Names, PlanError, SelectItem, Stem, Written};
 
-/// `query` with its QUALIFY the WHERE of a reader of its rows; `None` where it has none.
+/// `query` with its QUALIFY the WHERE of a reader of its rows, whose DISTINCT is its own; `None`
+/// where it has no QUALIFY, and no DISTINCT of a window.
 pub(super) fn kept_rows<'a>(
     query: &Written<'a>,
     names: &'a Names,
 ) -> Result<Option<Written<'a>>, PlanError> {
-    let Some(mut keep) = query.qualify.clone() else {
+    let mut keep = query.qualify.clone();
+    let windowed = query.select.iter().any(|item| has_window(&item.expr));
+    if keep.is_none() && !(windowed && distinct_apart(query)) {
         return Ok(None);
-    };
-    if !has_window(&keep) && !query.select.iter().any(|item| has_window(&item.expr)) {
+    }
+    if !windowed && !keep.as_ref().is_some_and(has_window) {
         return Err(PlanError::Invalid("a QUALIFY without a window function"));
     }
     // What they read of the row would be the reader's columns, not the table's.
     let tables = tables_of(&query.from.source, query.alias);
     let ordered = query.order_by.iter().map(|item| &item.expr);
-    if (ordered.chain([&keep])).any(|expr| nests_reader(expr, &tables)) {
+    if (ordered.chain(&keep)).any(|expr| nests_reader(expr, &tables)) {
         return Err(PlanError::Unsupported(
             "an EXISTS, or a subquery that reads the outer row, in QUALIFY or in the ORDER BY \
              beside one",
@@ -47,7 +52,7 @@ pub(super) fn kept_rows<'a>(
         // The reader tells two of one name apart, and its ORDER BY too, which reads an alias first.
         let alike = written.iter().filter(|other| same_name(**other, *name));
         if !star && alike.count() > 1 {
-            item.alias = Some(names.made_up(format!("#s{at}")));
+            item.alias = Some(names.made_up(Stem::Subquery, at));
         } else if item.name().is_none() {
             item.alias = Some(*name);
         }
@@ -58,7 +63,9 @@ pub(super) fn kept_rows<'a>(
         windows: Vec::new(),
         names,
     };
-    rows.read(&mut keep)?;
+    if let Some(keep) = &mut keep {
+        rows.read(keep)?;
+    }
     let mut order = query.order_by.clone();
     for item in &mut order {
         match item.expr {
@@ -92,8 +99,15 @@ pub(super) fn kept_rows<'a>(
             .collect(),
     };
     let mut reader = nest(query.clone(), inner, outer, order);
-    reader.where_ = Some(keep);
+    reader.where_ = keep;
     Ok(Some(reader))
+}
+
+/// Whether `query`, which selects a window, is a DISTINCT that nothing else nests its windows
+/// for: [`super::lift`] does where one stands inside an expression over a table's rows.
+fn distinct_apart(query: &Written<'_>) -> bool {
+    let inside = query.select.iter().any(|item| window_inside(&item.expr));
+    query.distinct && (grouped(query) || !inside)
 }
 
 /// The rows a QUALIFY's reader reads: the SELECT list of `query`, each item named, then each
@@ -159,7 +173,7 @@ impl<'a> Rows<'_, 'a> {
             return name;
         }
         let added = self.select.len() - self.query.select.len();
-        let name = self.names.made_up(format!("#q{added}"));
+        let name = self.names.made_up(Stem::Qualify, added);
         self.select.push(SelectItem {
             expr: expr.clone(),
             alias: Some(name),

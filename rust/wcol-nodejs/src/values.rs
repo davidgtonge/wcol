@@ -62,7 +62,7 @@ pub fn describe(columns: &[Column]) -> String {
 /// row's part begins and the last one ends, in UTF-16 units.
 pub fn column(column: OwnedColumn, ty: ResultType, form: Form) -> WcolResult<[Js; 3]> {
     match (ty.print(), form) {
-        (Print::Plain, _) => {}
+        (Print::Plain | Print::Boolean, _) => {}
         (print, Form::Rows) | (print @ Print::Uuid, Form::Columns) => {
             return printed(column, print)
         }

@@ -29,10 +29,14 @@ pub(super) fn visit_all<'a, From>(
     }
 }
 
-/// The expressions of `query`'s own clauses, the ON of each of its JOINs among them, to change in
-/// place.
+/// The expressions of `query`'s own clauses, the ON of each of its JOINs and those of the rows it
+/// makes among them, to change in place.
 pub(super) fn exprs_mut<'q, 'a>(query: &'q mut Written<'a>) -> Vec<&'q mut Expr<'a>> {
-    (ons_mut(&mut query.from.source).into_iter())
+    let sourced = match &mut query.from.source {
+        Source::Made(made) => made.exprs_mut(),
+        source => ons_mut(source),
+    };
+    (sourced.into_iter())
         .chain(query.select.iter_mut().map(|item| &mut item.expr))
         .chain(&mut query.where_)
         .chain(&mut query.group_by)
@@ -71,8 +75,12 @@ fn ons<'q, 'a>(source: &'q Source<'a>) -> Vec<&'q Expr<'a>> {
 /// [`exprs_mut`] gives them: a JOIN that is a side of another has its ON until it is nested
 /// apart ([`super::nest_join`]), and a rewrite before that reads it too.
 pub(super) fn exprs<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Expr<'a>> {
+    let sourced = match &query.from.source {
+        Source::Made(made) => made.exprs(),
+        source => ons(source),
+    };
     (query.select.iter().map(|item| &item.expr))
-        .chain(ons(&query.from.source))
+        .chain(sourced)
         .chain(&query.where_)
         .chain(&query.group_by)
         .chain(&query.having)
@@ -86,7 +94,7 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
     match expr {
         Expr::Binary { left, right, .. }
         | Expr::Compare { left, right, .. }
-        | Expr::NotDistinct { left, right }
+        | Expr::Distinct { left, right, .. }
         | Expr::Like {
             left,
             pattern: right,
@@ -133,6 +141,15 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
     }
 }
 
+/// Whether `expr` holds a subquery.
+pub(super) fn has_query(expr: &Expr<'_>) -> bool {
+    let is_one = matches!(
+        expr,
+        Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists { .. }
+    );
+    is_one || children(expr).into_iter().any(has_query)
+}
+
 /// How many expressions `expr` is, itself among them.
 pub(super) fn size(expr: &Expr<'_>) -> usize {
     1 + children(expr).into_iter().map(size).sum::<usize>()
@@ -143,7 +160,7 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
     match expr {
         Expr::Binary { left, right, .. }
         | Expr::Compare { left, right, .. }
-        | Expr::NotDistinct { left, right }
+        | Expr::Distinct { left, right, .. }
         | Expr::Like {
             left,
             pattern: right,
@@ -199,7 +216,7 @@ pub(super) fn nested<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Written<'a>> {
             Source::Nested { query, .. } => found.push(query),
             Source::SetOp(set_op) => found.extend(set_op.operands.iter().map(|one| &*one.query)),
             Source::Join(join) => sources.extend([&join.left.source, &join.right.source]),
-            Source::Named(_) | Source::OneRow => {}
+            Source::Named(_) | Source::Made(_) | Source::OneRow => {}
         }
     }
     let mut exprs = exprs(query);
@@ -253,7 +270,6 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
 }
 
 /// Calls `visit` on `query`, as parsed, and on every query nested in it, at any depth.
-#[cfg(feature = "trino")]
 pub(super) fn visit_queries<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(&mut Written<'a>)) {
     visit(query);
     for (_, nested) in nested_mut(query) {
@@ -266,6 +282,7 @@ pub(super) fn visit_queries<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(
 fn sourced<'s, 'a>(source: &'s mut Source<'a>, found: &mut Vec<Nested<'s, 'a>>) {
     match source {
         Source::Named(_) | Source::OneRow => {}
+        Source::Made(made) => (made.exprs_mut().into_iter()).for_each(|one| subqueries(one, found)),
         Source::Nested { id, query, .. } => found.push((Some(id), query)),
         Source::Join(join) => {
             let Join {
@@ -285,14 +302,14 @@ fn sourced<'s, 'a>(source: &'s mut Source<'a>, found: &mut Vec<Nested<'s, 'a>>) 
 /// The queries `expr` nests, in order, onto `found`.
 fn subqueries<'s, 'a>(expr: &'s mut Expr<'a>, found: &mut Vec<Nested<'s, 'a>>) {
     match expr {
-        Expr::Subquery(Subquery { id, query })
+        Expr::Subquery(Subquery { id, query, .. })
         | Expr::Exists {
-            query: Subquery { id, query },
+            query: Subquery { id, query, .. },
             ..
         } => found.push((Some(id), query)),
         Expr::InQuery {
             left,
-            query: Subquery { id, query },
+            query: Subquery { id, query, .. },
             ..
         } => {
             subqueries(left, found);

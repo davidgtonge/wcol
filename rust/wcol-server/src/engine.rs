@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol::native_job::{
-    default_scans, plan, remote_scans, run_job_on, GraphRun, Runner, StepTables,
+    default_scans, plan, remote_scans, run_job_on, GraphRun, Runner, StepTables, LOCAL_GRAPH_ROWS,
 };
 use wcol::query::{self, Lent, RemoteVersion};
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
@@ -15,7 +15,7 @@ use wcol_lake::{Lake, Snapshot};
 use wcol_plan::plan::job::{
     check_table_names, Dialect, Job, JobRequest, NamedObject, PlannerHints, Sql, TableLocation,
 };
-use wcol_plan::plan::job_plan::{answer_types, JobPlan, JsonGraph, ParquetGraph, PlanRequest};
+use wcol_plan::plan::job_plan::{answer_types, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
 use crate::footers::DataFile;
@@ -225,11 +225,12 @@ impl Engine {
             Open::Files(files) => files.statistics().collect(),
             Open::Lake(_) => vec![None],
         });
+        let (scans, graph_rows) = match tables.iter().any(Open::any_elsewhere) {
+            true => (remote_scans(limits.workers, limits.memory), None),
+            false => (default_scans(limits.workers), Some(LOCAL_GRAPH_ROWS)),
+        };
         let request = PlanRequest {
-            max_nodes: match tables.iter().any(Open::any_elsewhere) {
-                true => remote_scans(limits.workers, limits.memory),
-                false => default_scans(limits.workers),
-            },
+            max_nodes: scans,
             batch_rows: query::BATCH_ROWS,
             job: Job {
                 request: JobRequest::Json {
@@ -239,7 +240,12 @@ impl Engine {
                     row_cap: limits.row_cap,
                 },
                 dialect: sql.dialect,
-                hints: PlannerHints::native(Some(limits.memory)),
+                now: sql.now,
+                hints: PlannerHints {
+                    graph_rows,
+                    threads: u32::try_from(limits.workers).ok(),
+                    ..PlannerHints::native(Some(limits.memory))
+                },
             },
             files: files.collect(),
             iceberg,
@@ -279,23 +285,17 @@ impl Planned<'_> {
     /// The bytes of the tables' files that its first graph may scan: a rough measure of what it
     /// costs, known before it runs. What a step's rows let a later graph skip or read is not.
     pub fn scanned(&self) -> u64 {
-        let (JobPlan::Json(_, JsonGraph { exec, .. })
-        | JobPlan::Parquet(_, ParquetGraph { exec, .. })
-        | JobPlan::CreateModel { exec, .. }) = &self.job;
-        prefetch::scanned(exec, self.request.files.len())
+        prefetch::scanned(self.job.exec(), self.request.files.len())
     }
 
     /// Run it on `workers`.
     pub fn run(&self, workers: usize) -> WcolResult<Result<Answer, TooLarge>> {
         let started = Instant::now();
-        let threads = match self.tables.iter().any(Open::any_elsewhere) {
-            true => Threads {
-                io: REQUESTS,
-                io_places: REQUESTS,
-                ..Threads::new(workers)
-            },
-            false => Threads::new(workers),
-        };
+        let mut threads = Threads::new(workers);
+        if self.tables.iter().any(Open::any_elsewhere) {
+            threads.io = REQUESTS;
+            threads.io_places = REQUESTS;
+        }
         let files: Vec<&query::Tables> = (self.tables.iter())
             .filter_map(|open| match open {
                 Open::Files(files) => Some(&**files),
@@ -312,7 +312,7 @@ impl Planned<'_> {
                 answer: self.limits.answer,
                 stop: self.until.flag(),
             };
-            run_job_on(&self.request, &self.job, |exec, tables| {
+            run_job_on(&on, &self.request, &self.job, |exec, tables| {
                 self.run_graph(&on, &inputs, exec, tables)
             })
         });
@@ -444,12 +444,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/flat.parquet"
         );
-        let table = Table::Files(query::Table {
-            name: "t".into(),
-            files: vec![path.into()],
-            types: Vec::new(),
-            uncut: false,
-        });
+        let table = Table::Files(query::Table::new("t", vec![path.into()]));
         let limits = Limits {
             workers: 1,
             memory: 1 << 30,

@@ -12,6 +12,7 @@ use crate::tasks::finalise::tail::Tail;
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{
     encode_finalise_program, FinaliseInput, FinaliseProgram, Groups, MergeInput, RowsInput,
+    SortRoom,
 };
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{frames, schema};
@@ -29,8 +30,8 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::types::{
-    AggExpr, AggKind, Apply, GroupValue, KeyOrder, Operand, Rank, SortKey, SortTarget, ValueOp,
-    Window, WindowAggregate, WindowFunction,
+    AggExpr, AggKind, Apply, Frame, GroupValue, KeyOrder, Operand, Pick, Rank, SortKey, SortTarget,
+    ValueOp, Window, WindowAggregate, WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{
     CoordinatorStep, ExportColumn, ExportFormat, FinaliseSink, TailProgram,
@@ -81,6 +82,7 @@ fn program(query: Query) -> FinaliseProgram {
             spill_target: SpillTarget::Bytes(TARGET),
             partition: INPUTS as u32,
             having: None,
+            sort_room: SortRoom::Whole,
         }),
         tail: TailProgram::default(),
     }
@@ -881,6 +883,7 @@ fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
             spill_target: SpillTarget::Bytes(1 << 20),
             partition: INPUTS as u32,
             having: None,
+            sort_room: SortRoom::Whole,
         }),
         ..program(q)
     };
@@ -1568,7 +1571,17 @@ fn a_window_refused_room_spills_its_rows_by_partition() {
     let rank = |rank, at_most| WindowFunction::Rank { rank, at_most };
     let sum = WindowFunction::Aggregate {
         of: WindowAggregate::Sum(USER),
-        frame: crate::program::types::Frame::Peers,
+        frame: Frame::Peers,
+    };
+    let before = WindowFunction::Shift {
+        column: URL,
+        by: -1,
+        default: Some(URL),
+    };
+    let greatest = WindowFunction::Pick {
+        column: URL,
+        row: Pick::Greatest,
+        frame: Frame::Peers,
     };
     let cases = [
         vec![window_over(20, rank(Rank::RowNumber, None), &[USER])],
@@ -1579,6 +1592,11 @@ fn a_window_refused_room_spills_its_rows_by_partition() {
             window_over(21, rank(Rank::Rank, None), &[USER]),
         ],
         vec![window_over(20, rank(Rank::DenseRank, None), &[URL])],
+        // Each holds which row's text a row has: one of its part, once it is read back.
+        vec![
+            window_over(20, before, &[USER]),
+            window_over(21, greatest, &[USER]),
+        ],
     ];
     let input = (60_000, 7000);
     for windows in cases {
@@ -1620,6 +1638,30 @@ fn a_window_whose_partition_does_not_fit_is_refused() {
     assert_eq!(refused(&ranked(&[]), 7000, 2 << 20), 0);
     let [by_user, by_url] = [&[USER], &[URL]].map(|key| ranked(key)[0].clone());
     assert_eq!(refused(&[by_user, by_url], 7000, 2 << 20), 0);
+}
+
+/// Gathering a window's rows may hold them all twice, so those that part spill where there is no
+/// room for their copy. Rows that do not part, of one partition or in one order, would fail
+/// instead, so they ask for no more than the task allocates.
+#[test]
+fn a_window_with_no_room_for_its_rows_copy_spills_them_if_they_part() {
+    let rank = WindowFunction::Rank {
+        rank: Rank::RowNumber,
+        at_most: None,
+    };
+    let ran = |partition: &[u32], users, room| {
+        let windows = [window_over(20, rank, partition)];
+        let (ran, host) = windowed(&windows, (60_000, users), RunParts::Any, room);
+        ran.map(|_| host.commits)
+    };
+    // The least room for the rows of a window that no spill parts.
+    let room = (1..)
+        .map(|step| step * (512 << 10))
+        .find(|&room| ran(&[], 7000, room).is_ok())
+        .unwrap();
+    assert_eq!(ran(&[], 7000, room).unwrap(), 0);
+    assert!(ran(&[USER], 7000, room).unwrap() > 0);
+    assert!(ran(&[USER], 1, room).is_ok());
 }
 
 /// Sorted rows go to the sink a slot's worth at a time, each written before the next, and only

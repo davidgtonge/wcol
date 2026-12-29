@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::tasks::join::joins_on;
 use wcol_iceberg::{
     manifests, vector_rows, Bounds, Column, Content, Deletes, Error, Ranges, Room, Table,
     TableFiles,
@@ -18,6 +17,7 @@ use wcol_predicate::Predicate;
 
 #[cfg(feature = "trino")]
 use crate::plan::column_types::alike;
+use crate::plan::column_types::key_kind;
 use crate::plan::iceberg_deletes::position_rows;
 use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::job::TableLocation;
@@ -173,16 +173,13 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
         columns: columns.iter().map(|column| column.name).collect(),
         #[cfg(feature = "trino")]
         alike: footer.leaves.iter().map(alike).collect(),
-        joins_on: footer
-            .leaves
-            .iter()
-            .map(|leaf| joins_on(leaf.physical))
-            .collect(),
+        key: Box::new(|at| key_kind(&footer.leaves[at])),
+        is_bytes: (footer.leaves.iter().map(|leaf| leaf.physical.is_bytes())).collect(),
         rows: 0,
         values: Box::new(|_| None),
     };
     let names = Names::default();
-    let Ok(written) = parse_sql(sql, &[shape], &names) else {
+    let Ok(written) = parse_sql(sql, &[shape], &names, None) else {
         return Vec::new();
     };
     let mut filters = Vec::new();

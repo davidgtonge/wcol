@@ -1,15 +1,19 @@
-//! A join task's build table: the build side's rows, held plain in one batch, and a chained
-//! hash table over their key. Each row's key ([`Keys`]) and its aggregate key hash (the
-//! exchange's, so a row is in the table of the partition it was sent to) are kept beside a link
-//! to the row before it in its bucket. A probe walks its bucket's chain and emits every row of an equal
-//! key: a key of several build rows is no special case. After the build rows the table holds
-//! one row NULL in every column, in no chain: the build columns of a probe row with no match.
+//! A join task's build table: the build side's rows, held in one batch, and a chained hash table
+//! over their key. The rows are plain, but for texts of few values that only the output reads,
+//! which are ids of them ([`with_text_ids`]). Each row's key ([`Keys`]) and its aggregate key hash
+//! (the exchange's, so a row is in the table of the partition it was sent to) are kept beside a
+//! link to the row before it in its bucket. A probe walks its bucket's chain and emits every row
+//! of an equal key: a key of several build rows is no special case. After the build rows the table
+//! holds one row NULL in every column, in no chain: the build columns of a probe row with no match.
 //! It keeps which rows a pair has matched, for a FULL JOIN to send the others once every probe
 //! row is joined.
 
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{OwnedColumn, OwnedWcolBatch, WcolBatch, WcolColumn};
+use wcol_data::{DictEntries, OwnedColumn, OwnedData, OwnedWcolBatch, WcolBatch, WcolColumn};
 
 use super::program::{KeyPair, Renamed};
 use crate::tasks::output::combine::RowHashes;
@@ -59,7 +63,7 @@ pub(super) fn check_rows(n: usize) -> WcolResult<()> {
 }
 
 impl BuildTable {
-    /// The table of `rows`, plain, by their columns of `key`'s build side, the last of them the
+    /// The table of `rows` by their columns of `key`'s build side, plain, the last of them the
     /// NULL row; a row that matches nothing ([`Keys::present`]) has no place in a chain.
     /// `hashes` hashes those columns.
     pub(crate) fn new(
@@ -153,6 +157,65 @@ impl BuildTable {
     }
 }
 
+/// The most distinct texts a build column may have to be held as ids of them, and the most bytes
+/// of them. Finding them takes less than [`JOINED_TEXT_BYTES`], the task's room for a joined
+/// batch's text, which it has none of yet; the ids, 4 bytes a build row, take the room of the
+/// batches the rows were copied from, so those must be dropped first. A column that has more is
+/// soon given up.
+const MOST_ENTRIES: usize = 1 << 13;
+const MOST_ENTRY_BYTES: usize = 256 << 10;
+
+/// `rows` with its text `columns` as ids of their distinct texts, those that have few. A joined
+/// row then copies an id, and what writes it need not find the repeats again. All of the task's
+/// rows must be joined with this one table: its dictionaries are then a column's in every scope.
+pub(super) fn with_text_ids(rows: OwnedWcolBatch, columns: &[u32]) -> WcolResult<OwnedWcolBatch> {
+    let count = rows.row_count();
+    let coded = rows.into_columns().into_iter().map(|column| {
+        let coded = (columns.contains(&column.column))
+            .then(|| text_ids(&column))
+            .flatten();
+        match coded {
+            Some((ids, dict)) => OwnedColumn::dict_id(column.column, ids, column.present, dict),
+            None => column,
+        }
+    });
+    OwnedWcolBatch::of_rows(count, coded.collect())
+}
+
+/// Each row's id among the distinct texts of `column`, in the order they come, and those; none
+/// for a column of no text or of too many.
+fn text_ids(column: &OwnedColumn) -> Option<(Vec<u32>, DictEntries)> {
+    let OwnedData::Utf8 { offsets, bytes } = &column.data else {
+        return None;
+    };
+    let mut ids = Vec::with_capacity(column.present.len());
+    let (mut ends, mut entries) = (Vec::new(), Vec::new());
+    let mut found: FxHashMap<&[u8], u32> = FxHashMap::default();
+    for (span, &present) in offsets.windows(2).zip(&column.present) {
+        if present == 0 {
+            ids.push(0);
+            continue;
+        }
+        let text = &bytes[span[0] as usize..span[1] as usize];
+        let new = ends.len() as u32;
+        let id = *found.entry(text).or_insert(new);
+        if id == new {
+            if ends.len() == MOST_ENTRIES || entries.len() + text.len() > MOST_ENTRY_BYTES {
+                return None;
+            }
+            entries.extend_from_slice(text);
+            ends.push(entries.len() as u32);
+        }
+        ids.push(id);
+    }
+    // A Parquet dictionary has an entry at least.
+    (!ends.is_empty()).then(|| {
+        entries.shrink_to_fit();
+        let (ends, bytes) = (Arc::new(ends), Arc::new(entries));
+        (ids, DictEntries::Bytes { ends, bytes })
+    })
+}
+
 /// A batch of no rows of the build side's `columns`, typed by `catalog`, as its rows would be
 /// held plain: for a table no build row reached, which still has its NULL row.
 pub(crate) fn no_rows(
@@ -210,7 +273,7 @@ pub(crate) fn fitting(sides: &[(&WcolBatch<'_>, &[usize])]) -> usize {
     };
     let joined = sides.first().map_or(0, |(_, rows)| rows.len());
     let all = columns().map(|(column, rows)| column.text_len(rows));
-    if all.sum::<usize>() <= JOINED_TEXT_BYTES {
+    if all.sum::<u64>() <= JOINED_TEXT_BYTES as u64 {
         return joined;
     }
     let mut held = 0;

@@ -1,6 +1,6 @@
 use super::*;
 use crate::plan::logical::{Aggregate, Having};
-use crate::plan::sql_parser::parse_query;
+use crate::plan::sql_parser::{parse_query, CastKind};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError};
@@ -65,14 +65,14 @@ fn a_subquery_answer_holds_sql_null_rules() {
         let not = if negated { "NOT " } else { "" };
         format!("SELECT COUNT(*) FROM hits WHERE Income {not}IN (SELECT Income FROM hits)")
     };
-    let one_null = || vec![Value::Int(1), Value::Null];
+    let one_null = || vec![Value::Int(1), Value::Null(CastKind::Int64)];
     assert_eq!(filter(&listed(false), vec![]), none);
     assert_eq!(filter(&listed(true), vec![]), every);
     assert_eq!(filter(&listed(true), one_null()), none);
     let one = plan("SELECT COUNT(*) FROM hits WHERE Income IN (1)").unwrap();
     assert_eq!(filter(&listed(false), one_null()), one.filter);
     let compared = "SELECT COUNT(*) FROM hits WHERE (SELECT MAX(Income) FROM hits) < Income";
-    assert_eq!(filter(compared, vec![Value::Null]), none);
+    assert_eq!(filter(compared, vec![Value::Null(CastKind::Int64)]), none);
     assert!(matches!(
         plan(&listed(false)),
         Err(PlanError::Unsupported(_))
@@ -515,6 +515,7 @@ fn a_case_becomes_a_column_of_its_values() {
         "SELECT CASE WHEN CounterID = 1 THEN URL END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN CounterID = 1 THEN CASE WHEN Income = 1 THEN URL END END AS s \
          FROM hits GROUP BY s",
+        "SELECT CASE WHEN CounterID = 1 THEN NULL END AS s FROM hits GROUP BY s",
     ] {
         assert!(plan(sql).is_ok(), "{sql}");
     }
@@ -523,7 +524,6 @@ fn a_case_becomes_a_column_of_its_values() {
         "SELECT CASE WHEN CounterID = 1 THEN Income ELSE '' END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN CounterID = 1 THEN URL ELSE 0 END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN CounterID = 1 THEN 1.5 ELSE URL END AS s FROM hits GROUP BY s",
-        "SELECT CASE WHEN CounterID = 1 THEN NULL END AS s FROM hits GROUP BY s",
         "SELECT CASE WHEN Nope = 1 THEN URL END AS s FROM hits GROUP BY s",
     ] {
         assert!(plan(sql).is_err(), "{sql}");
@@ -826,7 +826,7 @@ fn a_text_function_becomes_a_text_column() {
     assert_eq!(texts.aggregate().unwrap().group_by, vec![4]);
     let chained = plan(
         "SELECT LOWER(TRIM(URL, ' ')) AS k, SUBSTRING(UPPER(URL), 2, 3), SUBSTR(URL, 2), \
-         REPLACE(URL, 'a', 'bc') FROM hits GROUP BY 1, 2, 3, 4",
+         REPLACE(URL, 'a', 'bc'), MD5(URL) FROM hits GROUP BY 1, 2, 3, 4, 5",
     )
     .unwrap();
     let map = |text, map| ColumnExpr::MapText { text, map };
@@ -859,11 +859,14 @@ fn a_text_function_becomes_a_text_column() {
                 }
             ),
             map(2, TextMap::Replace { from, to }),
+            map(2, TextMap::Md5),
         ]
     );
     for sql in [
         "SELECT REGEXP_REPLACE(Income, 'a', 'b') AS k FROM hits GROUP BY k",
         "SELECT LOWER(Income) AS k FROM hits GROUP BY k",
+        "SELECT MD5(Income) AS k FROM hits GROUP BY k",
+        "SELECT MD5(URL, URL) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, 0, 2) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, -2, 2) AS k FROM hits GROUP BY k",
         "SELECT SUBSTRING(URL, 1, 0 - 1) AS k FROM hits GROUP BY k",
@@ -1096,7 +1099,8 @@ fn other_text_functions_are_refused() {
         "octet_length(URL)",
         "ltrim(URL, Title)",
         "split_part(URL, Title, 1)",
-        "regexp_extract(URL, '.', 0)",
+        "regexp_extract(URL, Title)",
+        "regexp_extract_all(URL, '.')",
         "concat_ws(Title, URL, 'a')",
     ] {
         for sql in [
@@ -1108,6 +1112,23 @@ fn other_text_functions_are_refused() {
                 matches!(plan(&sql), Err(PlanError::Unsupported(_))),
                 "{sql}"
             );
+        }
+    }
+}
+
+/// RE2 has no `(?x)`, by which spaces and comments are no part of a pattern: refused, not read as
+/// one that has them.
+#[test]
+fn a_pattern_with_comments_is_refused() {
+    for pattern in [
+        "(?x)(a) # the first (group)\n b",
+        "(?x) (a) b",
+        "(?ix:a (b))",
+    ] {
+        for group in [0, 1] {
+            let sql = format!("SELECT MAX(regexp_extract(URL, '{pattern}', {group})) FROM hits");
+            let refused = plan(&sql).unwrap_err();
+            assert!(matches!(refused, PlanError::UnsupportedFor(..)), "{sql}");
         }
     }
 }
@@ -1207,7 +1228,15 @@ fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
         assert!(matches!(filter(sql), Err(PlanError::Invalid(_))), "{sql}");
     }
     // A pattern the scan cannot run as RE2 does is refused with why.
-    for sql in [r"regexp_matches(URL, '\B1')", r"regexp_matches(URL, '\pL')"] {
+    for sql in [
+        r"regexp_matches(URL, '\B1')",
+        r"regexp_matches(URL, '\pL')",
+        r#"URL ~ '{"id"'"#,
+        "URL SIMILAR TO 'a{b}'",
+        "regexp_matches(URL, 'a{01}')",
+        "regexp_replace(URL, 'a{01}', '') = 'b'",
+        "regexp_extract(URL, 'a{01}') = 'b'",
+    ] {
         assert!(
             matches!(filter(sql), Err(PlanError::UnsupportedFor(..))),
             "{sql}"
@@ -1216,8 +1245,8 @@ fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
     for sql in [
         "URL GLOB 'a?b'",
         "regexp_matches(URL, 'a', URL)",
-        "strpos(URL, 'a')",
-        "NOT length(URL)",
+        "'a'",
+        "NOT 'a'",
     ] {
         assert!(
             matches!(filter(sql), Err(PlanError::Unsupported(_))),

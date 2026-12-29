@@ -39,6 +39,13 @@ pub enum PlaceError {
     },
     Overflow,
     Unsupported(&'static str),
+    /// An aggregate of `families` tables a scan, each with `reducers` of its own, on a host that
+    /// runs `most` in all.
+    ReducersPastHost {
+        reducers: u32,
+        families: u32,
+        most: u32,
+    },
     /// A logical plan that does not hold together (`check`): only the SQL planner
     /// builds one, so the planner's own mistake.
     Invariant(&'static str),
@@ -76,6 +83,15 @@ impl fmt::Display for PlaceError {
             ),
             Self::Overflow => f.write_str("byte range overflows"),
             Self::Unsupported(what) => write!(f, "{what}"),
+            Self::ReducersPastHost {
+                reducers,
+                families,
+                most,
+            } => write!(
+                f,
+                "a query that groups in {families} tables with {reducers} hash reducers each needs {}, where at most {most} may run",
+                families.saturating_mul(*reducers)
+            ),
             Self::Invariant(what) => write!(f, "{what}"),
             Self::RangeSort(what) => write!(f, "range sort boundary planning failed: {what}"),
             Self::RangeSortInvariant(what) => {
@@ -345,20 +361,13 @@ fn shape_after(
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<(Shape, GroupBytes), PlaceError> {
-    let estimated_groups = logical
-        .aggregate()
-        .map_or(0, |agg| estimated_keys(agg, metadata, source_rows));
+    let groups = (logical.aggregate()).map_or(GroupBytes::NONE, |agg| {
+        group_bytes(agg, metadata, source_rows)
+    });
     let rows = Rows {
         source: source_rows,
-        groups: estimated_groups,
+        groups,
     };
     let shape = plan_shape(logical, producers, rows, config, metadata)?;
-    let bytes = match logical.aggregate() {
-        Some(agg) => {
-            let bytes_per_group = group_state_bytes(&agg.aggregates);
-            GroupBytes::of(estimated_groups, source_rows, bytes_per_group)
-        }
-        None => GroupBytes::NONE,
-    };
-    Ok((shape, bytes))
+    Ok((shape, groups))
 }

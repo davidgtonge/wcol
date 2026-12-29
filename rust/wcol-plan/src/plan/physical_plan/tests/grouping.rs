@@ -254,14 +254,14 @@ fn string_group_key_uses_hash_exchange() {
     let mut meta = million_row_keys();
     meta.leaves[0].physical = Some(PhysicalType::ByteArray);
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(2).unwrap();
     let plan = placed(lower_on(&grouped_count(vec![0]), &meta, 1, &config).unwrap());
     assert_eq!(hash(&plan).map(|(_, partitions)| partitions), Some(2));
 }
 
 fn four_reducers() -> PhysicalPlannerConfig {
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(4).unwrap();
     config
 }
 
@@ -279,7 +279,7 @@ fn distincts_of_two_columns_hash_however_few_their_groups() {
     let lower = |config| lower_on(&plan, &meta, 1, &config);
     // A host of one reducer, as a browser's one thread is, gets the two they need.
     let mut one = PhysicalPlannerConfig::default();
-    one.hash_aggregate.reducers = Some(FixedReducers::new(1).unwrap());
+    one.hash_aggregate.reducers = Reducers::fixed(1).unwrap();
     for config in [PhysicalPlannerConfig::default(), one] {
         let hashed = placed(lower(config).unwrap());
         assert_eq!(hash(&hashed).map(|(_, partitions)| partitions), Some(2));
@@ -298,6 +298,82 @@ fn distincts_of_two_columns_are_sized_by_the_one_with_most_values() {
     let most = sized(vec![distinct(1)]);
     assert_ne!(sized(vec![distinct(0)]), most);
     assert_eq!(sized(vec![distinct(0), distinct(1)]), most);
+    // A sketch of the whole table is in none of their pairs.
+    let sketch = AggExpr::of(AggKind::ApproxDistinct, 1);
+    assert_eq!(sized(vec![distinct(0), distinct(1), sketch]), most);
+}
+
+/// Two distinct columns beside a count are three families: 42 of a scan's streams each.
+#[test]
+fn preferred_reducers_are_cut_where_a_fixed_count_is_refused() {
+    let partitions = |aggregates, reducers| {
+        let plan = grouped(vec![0, 1], vec![], aggregates);
+        let mut config = PhysicalPlannerConfig::default();
+        config.hash_aggregate.reducers = reducers;
+        let plan = lower_on(&plan, &million_row_keys(), 1, &config)?;
+        Ok(hash(&placed(plan)).map(|(_, partitions)| partitions))
+    };
+    let preferred = Reducers::preferred(64).unwrap();
+    let three = || vec![distinct(0), distinct(1), AggExpr::CountStar];
+    assert_eq!(partitions(three(), preferred), Ok(Some(32)));
+    for families in [vec![distinct(0)], vec![distinct(0), distinct(1)]] {
+        assert_eq!(partitions(families, preferred), Ok(Some(64)));
+    }
+    let refused = partitions(three(), Reducers::fixed(64).unwrap());
+    assert!(matches!(refused, Err(PlaceError::Unsupported(_))));
+}
+
+/// What a host runs in all is shared between the families, whoever counts their reducers.
+#[test]
+fn no_more_reducers_are_planned_than_the_host_runs() {
+    let one = || vec![distinct(0)];
+    let two = || vec![distinct(0), distinct(1)];
+    let three = || vec![distinct(0), distinct(1), AggExpr::CountStar];
+    // Rows that want more reducers than there may be.
+    let mut meta = million_row_keys();
+    meta.objects[0].rows = 2_000_000_000;
+    for chunk in &mut meta.objects[0].chunks {
+        chunk.rows = 2_000_000_000;
+    }
+    let reducers = |aggregates: Vec<AggExpr>, most, reducers| {
+        let plan = grouped(vec![0, 1], vec![], aggregates);
+        let mut config = PhysicalPlannerConfig::default();
+        config.hash_aggregate.reducers = reducers;
+        config.hash_aggregate.host_reducers = most;
+        let plan = lower_on(&plan, &meta, 1, &config)?;
+        Ok(hash(&placed(plan)).map_or(1, |(_, partitions)| partitions))
+    };
+    let (planned, preferred) = (Reducers::Planned, Reducers::preferred(64).unwrap());
+    // Workers' 128 is what a scan has streams for: it changes nothing.
+    for families in [one, two, three] {
+        for count in [planned, preferred] {
+            let unbound = reducers(families(), u32::MAX, count);
+            assert_eq!(reducers(families(), 128, count), unbound);
+        }
+    }
+    for (families, each) in [(one(), 32), (two(), 16), (three(), 8)] {
+        for count in [planned, preferred] {
+            assert_eq!(reducers(families.clone(), 32, count), Ok(each));
+        }
+    }
+    let fixed = |count| Reducers::fixed(count).unwrap();
+    let past = |reducers, families, most| {
+        Err(PlaceError::ReducersPastHost {
+            reducers,
+            families,
+            most,
+        })
+    };
+    assert_eq!(reducers(three(), 32, fixed(8)), Ok(8));
+    assert_eq!(reducers(three(), 32, fixed(16)), past(16, 3, 32));
+    // Distincts of two columns need two reducers each. Those of one are gathered.
+    assert_eq!(reducers(three(), 6, planned), Ok(2));
+    assert_eq!(reducers(three(), 2, planned), past(2, 3, 2));
+    assert_eq!(reducers(one(), 1, planned), Ok(1));
+    assert_eq!(
+        reducers(three(), 4, planned).unwrap_err().to_string(),
+        "a query that groups in 3 tables with 2 hash reducers each needs 6, where at most 4 may run"
+    );
 }
 
 #[test]

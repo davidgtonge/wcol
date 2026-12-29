@@ -6,10 +6,12 @@
 use super::fuse::conjunction;
 use super::inline::grouped;
 use super::nest_join::{named, tables};
-use super::unnest::{keep_names, resolve, source_name, Ctes};
+use super::no_from::is_made;
+use super::unnest::{keep_names, resolve, Ctes};
 use super::walk::{visit_all, visit_mut};
 use super::{
-    Cte, Expr, Ident, JoinKind, Joined, Names, PlanError, SelectItem, Source, Subquery, Written,
+    Cte, Expr, Ident, JoinKind, Joined, Names, PlanError, SelectItem, Source, Stem, Subquery,
+    Written,
 };
 
 /// `query`, while its FROM is an INNER or CROSS JOIN with a side of one row, reading the other
@@ -24,12 +26,12 @@ pub(super) fn one_row<'a>(
     names: &'a Names,
 ) -> Result<(), PlanError> {
     while let Some((row, other, on)) = one_row_side(query, outer) {
-        let table = row.alias.or(source_name(&row.source));
+        let table = row.name();
         let columns = columns(&row.source, query, outer).unwrap_or_default();
         let others = self::columns(&other.source, query, outer);
         let source = match row.source {
             Source::Nested { query: nested, .. } => {
-                let name = names.made_up(format!("#r{}", query.from.with.len()));
+                let name = names.made_up(Stem::Row, query.from.with.len());
                 query.from.with.push(Cte {
                     id: 0,
                     name,
@@ -98,10 +100,11 @@ fn one_row_side<'a>(
     (!twice).then(|| (row.clone(), other.clone(), join.on.clone()))
 }
 
-/// Whether `query` gives one row whatever it reads: aggregates of all its rows.
+/// Whether `query` gives one row whatever it reads: aggregates of all its rows, or no FROM.
 fn is_one_row(query: &Written<'_>) -> bool {
-    let cut = query.having.is_some() || query.offset.is_some() || query.limit == Some(0);
-    grouped(query) && query.group_by.is_empty() && !cut
+    let cut = query.having.is_some() || query.may_skip_all();
+    let made = is_made(query) && query.where_.is_none() && query.qualify.is_none();
+    (grouped(query) || made) && query.group_by.is_empty() && !cut
 }
 
 /// The names of the columns of `source`, which `query` reads, but where a table gives them.

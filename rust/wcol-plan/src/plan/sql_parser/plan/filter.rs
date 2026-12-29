@@ -4,8 +4,9 @@ use super::guard::Rows;
 use super::literal::{column_literal, ColumnLiteral};
 use super::pattern::{like, matching};
 use super::{Columns, PlanError};
+use crate::plan::sql_parser::fold::is_constant;
 use crate::plan::sql_parser::lower::between;
-use crate::plan::sql_parser::Expr;
+use crate::plan::sql_parser::{Expr, Function};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// The conditions `pred` is an AND of.
@@ -58,13 +59,6 @@ pub(super) fn collect_filter(
 ) -> Result<(), PlanError> {
     match pred {
         Expr::And(..) => out.extend(collect_filters(pred, cols)?),
-        // NULL, a subquery's answer without a row, compares as NULL: so does its negation.
-        Expr::Compare { left, right, .. } if matches!(**right, Expr::Null) => {
-            out.extend(no_row(cols.resolve(left)?))
-        }
-        Expr::Compare { left, right, .. } if matches!(**left, Expr::Null) => {
-            out.extend(no_row(cols.resolve(right)?))
-        }
         Expr::Between {
             left,
             low,
@@ -75,6 +69,14 @@ pub(super) fn collect_filter(
             collect_filter(&between(cols.once(left)?, low, high, *negated), cols, out)?
         }
         Expr::Compare { op, left, right } => out.extend(cols.comparison(*op, left, right)?),
+        Expr::Distinct {
+            left,
+            right,
+            negated,
+        } => {
+            let (left, right) = (cols.once(left)?, cols.once(right)?);
+            collect_filter(&distinct(left, right, *negated), cols, out)?
+        }
         Expr::In {
             left,
             values,
@@ -84,8 +86,10 @@ pub(super) fn collect_filter(
             // A subquery's rows may be none or hold a NULL. As SQL has it, IN of none holds for
             // no row and NOT IN of none for every row, NULL's too; with a NULL among them, IN
             // holds only where a value matches, and NOT IN for no row.
-            let null = values.iter().any(|value| matches!(value, Expr::Null));
-            match (values.is_empty(), null, *negated) {
+            // Nor is NULL itself in any, or not in it.
+            let of_null = left.is_null_literal() && !values.is_empty();
+            let null = of_null || values.iter().any(Expr::is_null_literal);
+            match (values.is_empty(), null, *negated || of_null) {
                 (true, _, false) | (_, true, true) => {
                     out.extend(no_row(column));
                     return Ok(());
@@ -99,7 +103,7 @@ pub(super) fn collect_filter(
             }
             // A value the column cannot hold matches no row.
             let values = (values.iter())
-                .filter(|value| !matches!(value, Expr::Null))
+                .filter(|value| !value.is_null_literal())
                 .map(|value| match column_literal(value, column, cols)? {
                     ColumnLiteral::Plain(value) => Ok(Some(value)),
                     ColumnLiteral::Scaled(value) => Ok(value.value().map(Literal::Int)),
@@ -124,14 +128,63 @@ pub(super) fn collect_filter(
             });
         }
         Expr::Or(..) => out.extend(disjunction(pred, cols)?),
-        Expr::Call { .. } => out.push(matching(pred, false, cols)?),
-        // NOT of a pattern's match, NULL on NULL as the match is.
-        Expr::Not(call) => out.push(matching(call, true, cols)?),
+        Expr::Call { function, .. } if function.is_some_and(Function::matches) => {
+            out.push(matching(pred, false, cols)?);
+        }
+        // Any other function's number or truth, true where it is not 0.
+        Expr::Call { .. } => out.extend(cols.comparison(CmpOp::NotEq, pred, &Expr::Int(0))?),
+        // NOT of a function, NULL on NULL as the function is.
+        Expr::Not(call) => match call.as_ref() {
+            Expr::Call { function, .. } if !function.is_some_and(Function::matches) => {
+                out.extend(cols.comparison(CmpOp::Eq, call, &Expr::Int(0))?);
+            }
+            call => out.push(matching(call, true, cols)?),
+        },
         // Anything else (functions, arithmetic, bare columns) is not a predicate we can run;
         // dropping it would silently widen the result.
         _ => return Err(PlanError::Unsupported("predicate")),
     }
     Ok(())
+}
+
+/// What holds where `left IS DISTINCT FROM right` does, or its opposite if `negated`: a comparison,
+/// and where NULLs settle it, those of the sides that may be one.
+fn distinct<'a>(left: Expr<'a>, right: Expr<'a>, negated: bool) -> Expr<'a> {
+    let null = |expr: &Expr<'a>, negated: bool| Expr::IsNull {
+        left: Box::new(expr.clone()),
+        negated,
+    };
+    let (column, other) = match (&left, &right) {
+        (one, other) | (other, one) if one.is_null_literal() => return null(other, !negated),
+        (left, right) if is_constant(left) => (right, None),
+        (left, right) => (left, Some(right).filter(|right| !is_constant(right))),
+    };
+    let op = match negated {
+        true => CmpOp::Eq,
+        false => CmpOp::NotEq,
+    };
+    let settled = match (other, negated) {
+        (None, true) => None,
+        (None, false) => Some(null(column, false)),
+        (Some(other), true) => Some(both(null(column, false), null(other, false))),
+        (Some(other), false) => Some(either(
+            both(null(column, false), null(other, true)),
+            both(null(column, true), null(other, false)),
+        )),
+    };
+    let compared = Expr::compare(op, left.clone(), right.clone());
+    match settled {
+        Some(settled) => either(compared, settled),
+        None => compared,
+    }
+}
+
+fn both<'a>(left: Expr<'a>, right: Expr<'a>) -> Expr<'a> {
+    Expr::And(Box::new(left), Box::new(right))
+}
+
+fn either<'a>(left: Expr<'a>, right: Expr<'a>) -> Expr<'a> {
+    Expr::Or(Box::new(left), Box::new(right))
 }
 
 /// The two predicates of `column` no row passes together: it is NULL, and it is not. Each

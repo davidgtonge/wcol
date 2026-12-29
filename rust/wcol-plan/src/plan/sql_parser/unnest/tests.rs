@@ -1,8 +1,8 @@
 use super::super::plan::output_name;
 use super::super::walk::nested;
 use super::super::{
-    parse_query, unnest, Expr, Ident, Join, Joined, PlanError, SelectItem, SetOpKind, Source,
-    TableShape, Written,
+    parse_query, unnest, Expr, Ident, Join, Joined, KeyKind, PlanError, SelectItem, SetOpKind,
+    Source, TableShape, Written,
 };
 
 /// `sql` of a table `t`, parsed and rewritten, no name a rewrite makes up among its result's
@@ -11,10 +11,11 @@ pub fn unnested(sql: &str) -> Result<Written<'_>, PlanError> {
     let names = Box::leak(Box::default());
     let table = TableShape {
         name: "t",
-        columns: vec!["k", "f"],
+        columns: vec!["k", "f", "s"],
         #[cfg(feature = "trino")]
         alike: Vec::new(),
-        joins_on: vec![true, false],
+        key: Box::new(|at| [Some(KeyKind::Integer), None, Some(KeyKind::Text)][at]),
+        is_bytes: vec![false, false, true],
         rows: 1,
         values: Box::new(|_| None),
     };
@@ -404,10 +405,6 @@ fn rewrites_a_join_to_a_query_of_one_key_as_in() {
 
 #[test]
 fn refuses_what_it_does_not_rewrite_by_name() {
-    refuses(
-        "SELECT k FROM t WHERE EXISTS (SELECT 1 FROM t WHERE a = 1)",
-        "but on an equality",
-    );
     for (clauses, refused) in [
         (
             "SELECT COUNT(*) FROM t e WHERE e.k = h.k",
@@ -440,13 +437,44 @@ fn refuses_what_it_does_not_rewrite_by_name() {
         }
     }
     refuses(
-        "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.k <> h.k) GROUP BY k",
+        "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.s <> h.s) GROUP BY k",
         "but on an equality",
     );
     refuses(
         "SELECT * FROM t EXCEPT SELECT * FROM t",
         "INTERSECT or EXCEPT",
     );
+}
+
+/// One whose query reads nothing of the queries around it is one value, wherever it stands; one that
+/// does, however far out, is not.
+#[test]
+fn an_exists_of_its_own_tables_alone_is_whether_its_first_row_is() {
+    let value = |rows: &str| format!("(SELECT 1 FROM ({rows}) LIMIT 1) IS");
+    for rows in [
+        "SELECT 1 FROM t WHERE a = 1",
+        "SELECT COUNT(*) FROM t e LIMIT 0",
+        "SELECT e.k FROM t e WHERE e.a = 1 GROUP BY e.k HAVING MAX(e.b) > 2 OFFSET 2",
+    ] {
+        let is = value(rows);
+        for (exists, there) in [("EXISTS", "NOT NULL"), ("NOT EXISTS", "NULL")] {
+            rewrites(
+                &format!(
+                    "SELECT k, {exists} ({rows}) AS e FROM t h WHERE a = 1 OR {exists} ({rows})"
+                ),
+                &format!("SELECT k, {is} {there} AS e FROM t h WHERE a = 1 OR {is} {there}"),
+            );
+        }
+    }
+    for outer in [
+        "SELECT 1 FROM t e WHERE e.k > 1 OR e.a = h.a",
+        "SELECT 1 FROM t e WHERE e.k IN (SELECT u.k FROM u WHERE u.a = h.a)",
+    ] {
+        refuses(
+            &format!("SELECT k FROM t h WHERE EXISTS ({outer})"),
+            "but on an equality",
+        );
+    }
 }
 
 /// A WITH query's body stays where its table is not another WITH query: a JOIN reads it by name.
@@ -596,6 +624,11 @@ fn a_constant_beside_keys_is_a_key() {
         "SELECT (SELECT MAX(a) FROM t) AS top, a FROM t GROUP BY 2",
         "SELECT (SELECT MAX(a) FROM t) AS top, a FROM t GROUP BY 2, 1",
     );
+    // Else a second graph would select the typed NULL.
+    rewrites(
+        "SELECT a, CAST(NULL AS VARCHAR) AS b, NULL AS c, COUNT(*) FROM t GROUP BY a",
+        "SELECT a, CAST(NULL AS VARCHAR) AS b, NULL AS c, COUNT(*) FROM t GROUP BY a, 2, 3",
+    );
     // Of the table's column `a`, if it has one, else of the constant.
     rewrites(
         "SELECT 1 AS a, COUNT(*) AS c FROM t GROUP BY a",
@@ -648,6 +681,38 @@ fn nests_a_join_of_a_join() {
         "SELECT \"#j0\".\"#j1\" AS x FROM (SELECT a.x AS \"#j1\", a.w AS \"#j2\" FROM t a JOIN u b \
          ON a.k = b.k) \"#j0\" RIGHT JOIN v c ON c.x = \"#j0\".\"#j1\" WHERE \"#j0\".\"#j2\" = 1",
     );
+}
+
+/// An IN of a query that reads no table around it goes with the JOIN whose tables it tests, NOT IN
+/// and one in it too; one of the other side's column stays.
+#[test]
+fn nests_an_in_with_the_join_it_tests() {
+    let nested_with = |within: &str, after: &str| {
+        let sql = format!(
+            "SELECT a.x FROM t a JOIN u b ON a.k = b.k JOIN v c ON c.k = b.k WHERE {within}{after}"
+        );
+        let query = unnested(&sql).expect("rewrites");
+        let Source::Join(join) = &query.from.source else {
+            panic!("{sql}: no JOIN");
+        };
+        let Source::Nested { query: inner, .. } = &join.left.source else {
+            panic!("{sql}: no nested JOIN");
+        };
+        (inner.where_.is_some(), query.where_.is_some())
+    };
+    for within in [
+        "a.x IN (SELECT y FROM w)",
+        "b.x NOT IN (SELECT y FROM w GROUP BY y HAVING COUNT(*) > 1)",
+        "a.x IN (SELECT d.y FROM w d WHERE d.z IN (SELECT e.z FROM w e))",
+    ] {
+        assert_eq!(nested_with(within, ""), (true, false), "{within}");
+        assert_eq!(
+            nested_with(within, " AND c.x = 1"),
+            (true, true),
+            "{within}"
+        );
+    }
+    assert_eq!(nested_with("c.x IN (SELECT y FROM w)", ""), (false, true));
 }
 
 /// Where both sides of a JOIN are JOINs, each is nested, the WHERE's conjuncts of its tables with it.

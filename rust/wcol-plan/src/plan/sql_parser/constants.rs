@@ -3,17 +3,19 @@
 //! the syntax tree, which [`super::unnest`] applies once queries are fused by their keys. Beside
 //! aggregates alone, a constant is selected apart from their one group ([`super::over_groups`]).
 
-use super::plan::expr_to_literal;
 use super::walk::nested_mut;
 use super::{fold, Expr, Written};
 
-/// Whether `expr` is a literal, a negative number's and a DATE's too, or a value subquery.
+/// Whether `expr` is a literal, a negative number's, a DATE's or TIMESTAMP's and NULL too, or a
+/// value subquery. The finaliser computes no NULL cast to a type: where that is no key,
+/// a second graph selects it from the groups.
 pub(super) fn constant(expr: &Expr<'_>) -> bool {
     matches!(
         expr,
         Expr::Int(_) | Expr::Number(_) | Expr::Str(_) | Expr::Subquery(_)
-    ) || expr_to_literal(expr).is_some()
-        || fold::date(expr).is_some()
+    ) || expr.is_null_literal()
+        || fold::is_constant(expr)
+        || matches!(expr, Expr::Cast { .. } if matches!(fold::operand(expr.clone()), Expr::Int(_)))
 }
 
 /// `query`, and each query in it, with each constant beside its keys one key more, by its place in

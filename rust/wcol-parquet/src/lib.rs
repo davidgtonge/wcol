@@ -133,9 +133,12 @@ pub enum Setting {
     ReadBytes,
     /// No room for a page header.
     HeaderBytes,
+    /// More than a `u32` counts, as the ends of the values packed in it are.
+    StringBytes,
     QueuedRowGroups,
-    /// A fused predicate is one the scanner cannot evaluate, or the rows to keep are not a list
-    /// of rows ascending within each of the footer's row groups.
+    /// A fused predicate is one the scanner cannot evaluate, the roles are neither none nor one
+    /// for each planned column, or the rows to keep are not a list of rows ascending within each
+    /// of the footer's row groups.
     Fusion,
 }
 

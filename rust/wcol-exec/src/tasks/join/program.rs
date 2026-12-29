@@ -14,7 +14,7 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType, MAX_G
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
-const JOIN_WIRE_VERSION: u8 = 7;
+const JOIN_WIRE_VERSION: u8 = 9;
 
 /// Which rows a join keeps, of the pairs of a build row and a probe row whose keys are equal
 /// and that its residual keeps: those pairs (`Inner`); those, and each probe row of none with
@@ -104,13 +104,22 @@ impl JoinProgram {
             match (column.kind(), column.logical) {
                 (ColumnKind::Text, _) => Some((ColumnKind::Text, Logical::None)),
                 (ColumnKind::Number, _) if !joins_on(column.physical) => None,
-                // Plain integers of any width are one type: each is its stored value.
-                (ColumnKind::Number, Logical::Integer { .. }) => {
-                    Some((ColumnKind::Number, Logical::None))
+                // Plain integers of any width are one type: each is its stored value. So is a
+                // DECIMAL of no digits after the point, and those of one scale, of any precision:
+                // the planner's comparison (`Columns::comparands`) puts two scales in one.
+                (
+                    ColumnKind::Number,
+                    Logical::Integer { .. } | Logical::Decimal { scale: 0, .. },
+                ) => Some((ColumnKind::Number, Logical::None)),
+                (ColumnKind::Number, Logical::Decimal { scale, .. }) => {
+                    let precision = 0;
+                    Some((ColumnKind::Number, Logical::Decimal { precision, scale }))
                 }
                 (ColumnKind::Number, logical) => Some((ColumnKind::Number, logical)),
             }
         };
+        // A computed column has the type the planner gave it, of the file's column it is compared
+        // with: this guards two files' columns, and the planner's comparison that one.
         for pair in &self.keys {
             match (kind(pair.build), kind(pair.probe)) {
                 (Some(build), Some(probe)) if build == probe => {}

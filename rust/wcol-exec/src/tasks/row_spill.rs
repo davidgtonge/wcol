@@ -363,6 +363,11 @@ impl RowSpill {
         self.side
     }
 
+    /// Whether it has written any rows: its task then works a part at a time.
+    pub(crate) fn any(&self) -> bool {
+        self.runs > 0
+    }
+
     /// Whether a spill would part the rows coming now.
     pub(crate) fn splits(&self) -> bool {
         self.state.source().splits()

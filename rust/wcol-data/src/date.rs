@@ -64,6 +64,17 @@ pub fn shift(time: i64, per_day: i64, months: i32, add: i64) -> Option<i64> {
         .checked_add(add)
 }
 
+/// The DATE `days` after `day`, both in days, as DuckDB adds an INTEGER to a DATE: an infinite one,
+/// the greatest an `i32` holds or that negated, stays as it is. `None` past the finite ones.
+#[inline]
+pub fn add_days(day: i64, days: i64) -> Option<i64> {
+    const INFINITY: i64 = i32::MAX as i64;
+    if day == INFINITY || day == -INFINITY {
+        return Some(day);
+    }
+    (day.checked_add(days)).filter(|day| (1 - INFINITY..INFINITY).contains(day))
+}
+
 /// The number that `text`'s digits write, at most 18 of them, if they are all digits.
 #[inline]
 pub fn digits(text: &[u8]) -> Option<i64> {
@@ -123,6 +134,23 @@ mod tests {
         assert_eq!(shift(time, 86_400, 1, 0), Some(moved));
         assert_eq!(shift(i64::MAX, 86_400, 0, 1), None);
         assert_eq!(shift(i64::MAX, 86_400, 1, 0), None);
+    }
+
+    /// DuckDB's answers: an infinite DATE stays, and a finite one never becomes infinite.
+    #[test]
+    fn days_are_added_within_the_finite_dates() {
+        const INFINITY: i64 = i32::MAX as i64;
+        for (day, days, sum) in [
+            (0, -7, Some(-7)),
+            (INFINITY, -1, Some(INFINITY)),
+            (-INFINITY, i64::MAX, Some(-INFINITY)),
+            (INFINITY - 2, 1, Some(INFINITY - 1)),
+            (INFINITY - 1, 1, None),
+            (1 - INFINITY, -1, None),
+            (1, i64::MAX, None),
+        ] {
+            assert_eq!(add_days(day, days), sum, "{day} {days}");
+        }
     }
 
     /// Each day from 2000 BC to AD 3000 names the date that names it, one after the other.

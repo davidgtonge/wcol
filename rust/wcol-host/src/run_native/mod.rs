@@ -65,12 +65,12 @@ use edge::{In, Out, Outs};
 pub use edge::{Item, Receiving, Ring, Sending};
 pub use error::{NativeError, Wait};
 pub use events::{outside, Event, Events, Outside};
-use floors::reserve;
+use floors::{reserve, reserve_to_run};
 pub use io::{RangeRead, Source};
 use measure::{finish_run, Waited};
 pub use measure::{NativeRun, SinkOutput, TaskRun};
-pub use memory::Memory;
 use memory::Pool;
+pub use memory::{room_to_grow, Memory};
 pub use run::{Asked, BadTransition, Life, State};
 pub use single::Order;
 use spill::Spill;
@@ -83,6 +83,16 @@ use wiring::{wire, TaskPorts};
 pub enum Executor {
     Single(Order),
     Threads(Threads),
+}
+
+impl Executor {
+    /// How many tasks it runs at once.
+    pub fn workers(self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Threads(threads) => threads.workers.max(1),
+        }
+    }
 }
 
 impl From<Order> for Executor {
@@ -161,8 +171,11 @@ fn run_prepared<W: Write + Send>(
 
 /// `exec`'s tasks' floors, or the room its scans take turns in, and the host's own structures,
 /// summed, if within `budget`: what the host reserves before it opens any task on `executor`
-/// (`docs/native-host.md` section 6), its I/O queue's places included. Each floor counts its task's slots, so an edge, its producer's
-/// output slot and its consumer's input slot, is not counted again.
+/// (`docs/native-host.md` section 6), its I/O queue's places included. Each floor counts its
+/// task's slots, so an edge, its producer's output slot and its consumer's input slot, is not
+/// counted again. A merge's floor counts all the room its groups need sorted under a limit: a
+/// graph over `budget` for that alone still runs, but groups past what it has left may then be
+/// refused room ([`reserve_to_run`]).
 pub fn check_budget(
     exec: &ExecutionPlan,
     executor: impl Into<Executor>,
@@ -200,9 +213,9 @@ pub enum Here {
 }
 
 /// Reserve the host's structures, `executor`'s I/O submission queue among them, and every task's
-/// floor from `budget` ([`reserve`]), so a graph refused opens nothing, then make each task, its
-/// ports the size of its edges and a sink with its writer, and give each edge's ends to its
-/// tasks. A task opens on the thread that first runs it ([`task::Unopened::session`]).
+/// floor from `budget` ([`reserve_to_run`]), so a graph refused opens nothing, then make each
+/// task, its ports the size of its edges and a sink with its writer, and give each edge's ends
+/// to its tasks. A task opens on the thread that first runs it ([`task::Unopened::session`]).
 fn prepare<W: Write, E: Copy + Into<Executor>>(
     exec: &ExecutionPlan,
     sources: &[Source<'_>],
@@ -214,7 +227,7 @@ fn prepare<W: Write, E: Copy + Into<Executor>>(
         return Err(NativeError::Graph("a metadata answer runs no task".into()));
     };
     let wiring = wire(tasks, edges).map_err(NativeError::Graph)?;
-    let reserved = reserve(
+    let reserved = reserve_to_run(
         tasks,
         &wiring.tasks,
         wiring.wires.len(),
@@ -238,9 +251,10 @@ struct Ends {
     ins: Vec<In>,
 }
 
-/// `tasks`, none open yet, to run on `executor`: each with what [`reserve`] and `wired` have for
-/// it, in the graph's order, and a sink with its writer. The one place that joins the lists made
-/// of a graph's tasks, so that a task has one index in the executor's table, the pool and the edges.
+/// `tasks`, none open yet, to run on `executor`: each with what [`reserve_to_run`] and `wired`
+/// have for it, in the graph's order, and a sink with its writer. The one place that joins the
+/// lists made of a graph's tasks, so that a task has one index in the executor's table, the pool
+/// and the edges.
 fn assemble<W: Write, E>(
     tasks: &[ExecutionTask],
     (programs, pool): (Vec<Vec<u8>>, Pool),
@@ -338,7 +352,7 @@ pub fn alone(
     let tasks = std::slice::from_ref(&task);
     let ports = TaskPorts::new(inputs, outputs, 0);
     let edges = (inputs + outputs) as usize;
-    let reserved = reserve(tasks, &[ports], edges, threads.into(), budget)?;
+    let reserved = reserve_to_run(tasks, &[ports], edges, threads.into(), budget)?;
     let (far_inputs, ins) = (0..inputs)
         .map(|port| edge::receiving(port, ring(Here::Consumer, port)))
         .unzip();

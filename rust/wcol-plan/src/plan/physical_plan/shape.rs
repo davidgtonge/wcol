@@ -46,7 +46,7 @@ pub enum Shape {
         writers: u32,
     },
     /// A sorted export without LIMIT or OFFSET on two or more nodes: the scans split their rows
-    /// by `sort` at `splits`, and each of `splits.len() + 1` range workers sorts its range,
+    /// by `sort` at `splits`, which may have values of its first keys alone, and each of `splits.len() + 1` range workers sorts its range,
     /// projects it and writes it.
     RangeSort {
         sort: Vec<SortKey>,
@@ -290,14 +290,18 @@ pub(crate) fn smallest_groups(limit: Limit) -> Option<u64> {
     (n <= SMALLEST_GROUPS).then_some(n)
 }
 
-/// The rows of a scan that the root of a row query needs, to compute `windows`, sort and limit
-/// them: `skip + fetch` of them, the first by `sort` or, with no order, any. A window reads
-/// every row.
+/// The rows of a scan that the tasks after it need, to compute `windows`, sort and limit them:
+/// `skip + fetch` of them, the first by `sort` or, with no order, any. A window reads every row,
+/// but for those past a rank's limit, which no window beside it reads ([`Window::at_most`]).
 pub(crate) fn rows_kept(windows: &[Window], sort: &[SortKey], limit: Option<Limit>) -> Keep {
+    if !windows.is_empty() {
+        let limited = windows.iter().find(|window| window.at_most().is_some());
+        return limited.cloned().map_or(Keep::All, Keep::First);
+    }
     let Some(Limit {
         skip,
         fetch: Some(fetch),
-    }) = limit.filter(|_| windows.is_empty())
+    }) = limit
     else {
         return Keep::All;
     };
@@ -365,11 +369,11 @@ fn check_partitioned(
     Ok(())
 }
 
-/// The rows a plan's scans read, and the bound on the groups its aggregate makes of them.
+/// The rows a plan's scans read, and what the groups its aggregate makes of them take.
 #[derive(Clone, Copy)]
 pub(super) struct Rows {
     pub source: u64,
-    pub groups: u64,
+    pub groups: GroupBytes,
 }
 
 /// The shape of `plan`, which groups by `aggregate`: a hash exchange where one is worth its

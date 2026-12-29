@@ -7,8 +7,9 @@
 use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
-    join_shape, join_task_count, row_id_column, GraphMemory, LeafStats, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, MAX_SIDE_SCANS,
+    join_shape, join_task_count, may_be_infinite, row_id_column, GraphMemory, LeafStats,
+    ParquetMetadataCatalog, PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan,
+    MAX_SIDE_SCANS,
 };
 use crate::plan::query_dispatch::{
     computed_catalog_column, leaf_columns, lower_rows, node_programs, row_id_catalog_column,
@@ -16,11 +17,11 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::result_columns;
 use crate::plan::scans::scan_output;
+use crate::plan::sources::{SourceTable, Sources, StepColumns};
 use crate::plan::sql_parser::{
     break_ties_at_limit, plan_lowered_join, Column, JoinKind as Kind, OutputItem, Query, Reads,
     SelectItem,
 };
-use crate::plan::subquery::{SourceTable, Sources, StepColumns};
 use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
@@ -32,7 +33,7 @@ use wcol_exec::tasks::scan::program::{
 };
 
 mod split;
-use split::{split, Split};
+use split::{split, Split, Typed};
 
 /// A JOIN of two of a job's tables, planned but for where it runs and what takes its rows.
 pub(crate) struct PlannedJoin<'s> {
@@ -189,10 +190,14 @@ impl PlannedJoin<'_> {
 
     /// The joined rows' columns: each table's, those of a side the join pads with NULLs
     /// nullable, a row id's place, then each computed column, and each again, as a side that
-    /// computes it for its key sends it ([`Joining::sent`]).
+    /// computes it for its key sends it ([`Joining::sent`]): there, of the type of the file's
+    /// column it is equated with, which the comparison put in one unit with it ([`Typed`]).
     fn joined_catalog(&self) -> WcolResult<Vec<CatalogColumn>> {
         let Self {
-            tables, computed, ..
+            tables,
+            computed,
+            split,
+            ..
         } = self;
         let widths = catalog_widths(tables);
         let mut catalog = [&tables[0].catalog[..], &tables[1].catalog[..]].concat();
@@ -204,11 +209,22 @@ impl PlannedJoin<'_> {
             }
         }
         catalog.push(row_id_catalog_column());
+        let range = |id: u32| {
+            let (table, leaf) = match id.checked_sub(widths[0]) {
+                None => (&tables[0], id),
+                Some(leaf) => (&tables[1], leaf),
+            };
+            table.metadata.leaf(leaf)?.int_range
+        };
+        let infinite = |id, ticks| may_be_infinite(id, ticks, computed, &range);
         for column in computed {
-            let entry = computed_catalog_column(column, &catalog)?;
+            let entry = computed_catalog_column(column, &catalog, infinite)?;
             catalog.push(entry);
         }
         catalog.extend_from_within(catalog.len() - computed.len()..);
+        for Typed { computed, stored } in split.keys.iter().filter_map(|key| key.typed) {
+            catalog[computed as usize].logical = catalog[stored as usize].logical;
+        }
         Ok(catalog)
     }
 

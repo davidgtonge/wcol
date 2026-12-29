@@ -21,10 +21,7 @@ use common::{answer, rows};
 
 mod common;
 
-const LIMITS: Limits = Limits {
-    scans: 2,
-    memory: 1 << 30,
-};
+const LIMITS: Limits = Limits::new(2, 1 << 30);
 
 fn wcol_table(tables: &Arc<Tables>, sql: &str) -> datafusion_common::Result<WcolTable> {
     WcolTable::new(Arc::clone(tables), sql, LIMITS, Threads::new(2))
@@ -32,12 +29,7 @@ fn wcol_table(tables: &Arc<Tables>, sql: &str) -> datafusion_common::Result<Wcol
 
 fn hits() -> Arc<Tables> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let hits = Table {
-        name: "hits".into(),
-        files: vec![root.join("data/hits_subset_500k.parquet")],
-        types: Vec::new(),
-        uncut: false,
-    };
+    let hits = Table::new("hits", vec![root.join("data/hits_subset_500k.parquet")]);
     Arc::new(Tables::open(vec![hits]).unwrap())
 }
 

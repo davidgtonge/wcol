@@ -2,11 +2,19 @@
 
 use super::super::lower::same_name;
 use super::*;
+use wcol_exec::program::types::KeyOrder;
 
 impl<'a> Parser<'a> {
     /// `[WITH ...] select [op select ...] [ORDER BY ...] [LIMIT ...]`: a query, INTERSECT binding
     /// tighter than UNION and EXCEPT, and its ORDER BY and LIMIT the whole set operation's.
     pub(super) fn parse_select(&mut self) -> PResult<Written<'a>> {
+        let outer = std::mem::take(&mut self.windows);
+        let query = self.parse_own_select()?;
+        self.windows = outer;
+        Ok(query)
+    }
+
+    fn parse_own_select(&mut self) -> PResult<Written<'a>> {
         let with = self.parse_with()?;
         let mut query = self.parse_intersection()?;
         while let Some(op) = self.parse_set_op(&[SetOpKind::Union, SetOpKind::Except])? {
@@ -14,19 +22,20 @@ impl<'a> Parser<'a> {
             query = self.set_operation(op, query, right)?;
         }
         query.from.with = with;
+        let keys = std::mem::take(&mut self.first_of);
         if self.cur.kind == TokKind::KwOrder {
             self.bump()?;
             self.expect(TokKind::KwBy)?;
             let at = self.cur.start;
             query.order_by = match self.eat_ident_word("all")? {
                 true => {
-                    let (desc, nulls_first) = self.parse_direction()?;
-                    by_all::order(&query, desc, nulls_first)
-                        .map_err(|msg| ParseError::unsupported(msg, at))?
+                    let order = self.parse_direction()?;
+                    by_all::order(&query, order).map_err(|msg| ParseError::unsupported(msg, at))?
                 }
                 false => self.parse_order_list()?,
             };
         }
+        self.keep_first_of(&mut query, keys)?;
         // `LIMIT n OFFSET m` or `OFFSET m LIMIT n`, each at most once, or in the standard's words
         // `OFFSET m ROWS FETCH FIRST n ROWS ONLY`.
         loop {
@@ -74,6 +83,10 @@ impl<'a> Parser<'a> {
     /// `select`, or `(query)`: read as `SELECT * FROM (query)` where it has clauses that a set
     /// operation, or what follows it, would take for their own.
     fn parse_operand(&mut self) -> PResult<Written<'a>> {
+        if self.at_values() {
+            let rows = self.parse_values()?;
+            return Ok(Written::plain(vec![Expr::Star], rows));
+        }
         if self.cur.kind != TokKind::LParen {
             return self.parse_select_core();
         }
@@ -92,6 +105,53 @@ impl<'a> Parser<'a> {
         Ok(Written::plain(vec![Expr::Star], source))
     }
 
+    /// Whether a `VALUES (value, ...), ...` begins here.
+    pub(super) fn at_values(&self) -> bool {
+        let opens = |next: Tok<'_>| next.kind == TokKind::LParen;
+        self.cur_is("values") && self.peek().is_some_and(opens)
+    }
+
+    /// `VALUES (value, ...), ...`, read as `(SELECT * FROM` its rows`)`.
+    fn parse_values(&mut self) -> PResult<Source<'a>> {
+        self.expect_ident_word("values")?;
+        let mut rows: Vec<Vec<Expr<'a>>> = Vec::new();
+        loop {
+            let at = self.cur.start;
+            self.expect(TokKind::LParen)?;
+            let row = self.parse_expr_list()?;
+            self.expect(TokKind::RParen)?;
+            if rows.first().is_some_and(|first| first.len() != row.len()) {
+                let why = "VALUES of rows with different numbers of values";
+                return Err(ParseError::unsupported(why, at));
+            }
+            rows.push(row);
+            if !self.eat(TokKind::Comma)? {
+                break;
+            }
+        }
+        self.made(MadeRows::Values(rows))
+    }
+
+    /// `(SELECT * FROM rows)`.
+    fn made(&mut self, rows: MadeRows<'a>) -> PResult<Source<'a>> {
+        Ok(Source::Nested {
+            id: self.close()?,
+            query: Box::new(Written::plain(vec![Expr::Star], Source::Made(rows))),
+            columns: Vec::new(),
+        })
+    }
+
+    /// The call of `name`, its bracket next, as a table: `generate_series(...)`, `range(...)` or
+    /// UNNEST of one.
+    fn parse_table_call(&mut self, name: Ident<'a>, at: usize) -> PResult<Source<'a>> {
+        self.expect(TokKind::LParen)?;
+        let call = self.parse_call(name)?;
+        self.expect(TokKind::RParen)?;
+        let other = "a table function but generate_series, range and UNNEST of one";
+        let series = Series::of(&call).ok_or_else(|| ParseError::unsupported(other, at))?;
+        self.made(MadeRows::Series(series))
+    }
+
     /// `op [ALL | DISTINCT]`, if the token is one of `ops`; ALL but of a UNION is refused.
     fn parse_set_op(&mut self, ops: &[SetOpKind]) -> PResult<Option<SetOpKind>> {
         let word = |op: &SetOpKind| match op {
@@ -102,6 +162,9 @@ impl<'a> Parser<'a> {
         let Some(&op) = ops.iter().find(|op| self.cur_is(word(op))) else {
             return Ok(None);
         };
+        if !self.first_of.is_empty() {
+            return Err(self.first_of_operand());
+        }
         self.bump()?;
         let at = self.cur.start;
         if !self.eat_ident_word("all")? {
@@ -137,19 +200,33 @@ impl<'a> Parser<'a> {
         Ok(Written::plain(vec![Expr::Star], source))
     }
 
-    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [QUALIFY ...]`, its
-    /// source a name, a nested query or a join of them; one row without FROM.
+    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [WINDOW ...]
+    /// [QUALIFY ...]`, its source a name, a nested query or a join of them; one row without FROM.
     fn parse_select_core(&mut self) -> PResult<Written<'a>> {
         self.expect(TokKind::KwSelect)?;
-        let distinct = self.eat_distinct()?;
-        let select = self.parse_select_list()?;
-        let (source, alias) = match self.eat(TokKind::KwFrom)? {
+        self.windows = self.windows_ahead()?;
+        let mut distinct = self.eat_distinct()?;
+        let keys = match distinct {
+            true => self.parse_distinct_on()?,
+            false => Vec::new(),
+        };
+        distinct &= keys.is_empty();
+        let mut select = self.parse_select_list()?;
+        let at = self.cur.start;
+        let reads = self.eat(TokKind::KwFrom)?;
+        if !reads && select.iter().any(|item| item.expr.is_star()) {
+            return Err(ParseError::unsupported("a * without FROM", at));
+        }
+        let (source, alias) = match reads {
             true => self.parse_from()?,
-            false => (Source::OneRow, None),
+            false => match Series::take(&mut select) {
+                Some(series) => (self.made(MadeRows::Series(series))?, None),
+                None => (Source::OneRow, None),
+            },
         };
         let where_ = if self.cur.kind == TokKind::KwWhere {
             self.bump()?;
-            Some(self.parse_or_predicate()?)
+            Some(self.parse_value()?)
         } else {
             None
         };
@@ -167,21 +244,32 @@ impl<'a> Parser<'a> {
         }
         let having = if self.cur.kind == TokKind::KwHaving {
             self.bump()?;
-            Some(self.parse_or_predicate()?)
+            Some(self.parse_value()?)
         } else {
             None
         };
+        self.parse_windows()?;
         let qualify = match self.eat_ident_word("QUALIFY")? {
-            true => Some(self.parse_or_predicate()?),
+            true => Some(self.parse_value()?),
             false => None,
         };
-        let mut distinct = distinct;
+        // As in DuckDB, an ORDER BY does not have them.
+        self.windows.clear();
+        let clauses = [&where_, &having, &qualify].iter().any(|one| one.is_some())
+            || !group_by.is_empty()
+            || grouped_all.is_some();
+        if !reads && source != Source::OneRow && clauses {
+            // DuckDB runs them before it unnests, over one row.
+            let why = "UNNEST in a SELECT without FROM with WHERE, GROUP BY, HAVING or QUALIFY";
+            return Err(ParseError::unsupported(why, at));
+        }
         if let Some(at) = grouped_all {
             let all = by_all::keys(&select).map_err(|msg| ParseError::unsupported(msg, at))?;
             // Groups are distinct rows already, and so is an aggregate's one.
             distinct &= !all.grouped;
             group_by = all.keys;
         }
+        self.first_of = keys;
         Ok(Query {
             distinct,
             select,
@@ -208,7 +296,7 @@ impl<'a> Parser<'a> {
                     each
                 }
                 None => {
-                    keys.push(self.parse_expr_bp(0)?);
+                    keys.push(self.parse_value()?);
                     vec![vec![keys.len() - 1]]
                 }
             };
@@ -308,7 +396,7 @@ impl<'a> Parser<'a> {
             // The bracket opened an expression, `(a + 1) * 2`.
             *self = before;
         }
-        keys.push(self.parse_expr_bp(0)?);
+        keys.push(self.parse_value()?);
         Ok(vec![from])
     }
 
@@ -354,7 +442,7 @@ impl<'a> Parser<'a> {
                 if self.eat_ident_word("using")? {
                     using = self.parse_names()?;
                 } else if self.eat_ident_word("on")? {
-                    on = Some(self.parse_or_predicate()?);
+                    on = Some(self.parse_value()?);
                 } else {
                     return Err(ParseError::unsupported(
                         "a JOIN without ON or USING",
@@ -432,20 +520,28 @@ impl<'a> Parser<'a> {
                 query: Box::new(query),
                 columns: Vec::new(),
             }
+        } else if self.at_values() {
+            self.parse_values()?
         } else {
             let (mut within, mut table) = (Vec::new(), self.parse_part()?);
             while self.eat(TokKind::Dot)? {
                 within.push(std::mem::replace(&mut table, self.parse_part()?));
             }
-            Source::Named(self.table_in(&within, table))
+            match within.is_empty() && self.cur.kind == TokKind::LParen {
+                true => self.parse_table_call(table.1, table.0)?,
+                false => Source::Named(self.table_in(&within, table)),
+            }
         };
         let alias = match self.eat(TokKind::KwAs)? || self.alias_follows() {
             true => Some(self.parse_ident()?),
             false => None,
         };
-        if let Source::Nested { columns, .. } = &mut source {
+        if let Source::Nested { columns, query, .. } = &mut source {
             if alias.is_some() && self.cur.kind == TokKind::LParen {
                 *columns = self.parse_names()?;
+            } else if let Source::Made(MadeRows::Series(_)) = query.from.source {
+                // Alone, it names the one column too.
+                columns.extend(alias);
             }
         }
         Ok((source, alias))
@@ -530,7 +626,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_select_list(&mut self) -> PResult<Vec<SelectItem<'a>>> {
         let mut items = Vec::new();
         loop {
-            let expr = self.parse_expr_bp(0)?;
+            let expr = self.parse_value()?;
             let expr = self.parse_exclude(expr)?;
             let alias = if self.eat(TokKind::KwAs)? {
                 Some(self.parse_alias()?)
@@ -556,13 +652,9 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_order_list(&mut self) -> PResult<Vec<OrderItem<'a>>> {
         let mut items = Vec::new();
         loop {
-            let expr = self.parse_expr_bp(0)?;
-            let (desc, nulls_first) = self.parse_direction()?;
-            items.push(OrderItem {
-                expr,
-                desc,
-                nulls_first,
-            });
+            let expr = self.parse_value()?;
+            let order = self.parse_direction()?;
+            items.push(OrderItem { expr, order });
             if !self.eat(TokKind::Comma)? {
                 break;
             }
@@ -570,10 +662,10 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
-    /// `[ASC | DESC] [NULLS FIRST | NULLS LAST]`: whether it is DESC, and whether NULLs are first.
-    fn parse_direction(&mut self) -> PResult<(bool, bool)> {
-        let desc = self.eat(TokKind::KwDesc)?;
-        if !desc {
+    /// `[ASC | DESC] [NULLS FIRST | NULLS LAST]`.
+    fn parse_direction(&mut self) -> PResult<KeyOrder> {
+        let descending = self.eat(TokKind::KwDesc)?;
+        if !descending {
             self.eat(TokKind::KwAsc)?;
         }
         let nulls_first = match self.eat_ident_word("NULLS")? {
@@ -584,7 +676,10 @@ impl<'a> Parser<'a> {
             }
             false => false,
         };
-        Ok((desc, nulls_first))
+        Ok(KeyOrder {
+            descending,
+            nulls_first,
+        })
     }
 }
 

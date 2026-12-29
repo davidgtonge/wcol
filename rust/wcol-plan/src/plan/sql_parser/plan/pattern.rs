@@ -5,7 +5,6 @@ use super::{Columns, PlanError, TYPED};
 use crate::plan::sql_parser::{Expr, Function};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::{parses, Regex};
-use wcol_exec::program::result_columns::Print;
 use wcol_predicate::Predicate;
 
 /// `text [NOT] LIKE pattern`, of a pattern that is one text for every row, or NULL.
@@ -16,7 +15,7 @@ pub(super) fn like(
     cols: &mut Columns<'_, '_>,
 ) -> Result<Vec<Predicate>, PlanError> {
     let column = text_column(text, cols)?;
-    if matches!(pattern, Expr::Null) {
+    if pattern.is_null_literal() {
         return Ok(no_row(column).into());
     }
     let pattern = cols.constant_text(pattern).ok_or(PlanError::Unsupported(
@@ -33,8 +32,8 @@ pub(super) fn like(
 /// runs one. Nor does it test a column printing its own way, whose stored integer or bytes
 /// are not the text it prints.
 fn text_column(expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
-    let column = cols.resolve(expr)?;
-    if cols.print(column) != Print::Plain {
+    let column = cols.resolve_as(expr, ColumnKind::Text)?;
+    if !cols.print(column).is_stored() {
         return Err(PlanError::Unsupported(TYPED));
     }
     match cols.kind(column) {
@@ -151,6 +150,17 @@ pub(super) fn regex_options(
         false => pattern.to_string(),
     };
     Ok((pattern, flags))
+}
+
+/// A pattern that takes the whole of a text `pattern` finds a match in, and the replacement that
+/// leaves the first match's `group`, 0 the match itself.
+pub(in crate::plan::sql_parser) fn whole_text(pattern: &str, group: usize) -> (String, String) {
+    let (found, group) = match group {
+        0 => (format!("({pattern})"), 1),
+        group => (format!("(?:{pattern})"), group),
+    };
+    let whole = format!("(?s:^.*?){found}(?s:.*$)");
+    (whole, format!(r"\{group}"))
 }
 
 /// `text` as a regular expression matching itself: each character one gives a meaning escaped.

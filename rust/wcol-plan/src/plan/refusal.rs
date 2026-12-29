@@ -153,7 +153,10 @@ impl From<physical_plan::PlaceError> for WcolError {
         use physical_plan::PlaceError as E;
         let class = match error {
             // Chunks that overlap past the fetch limit: WCOL cannot fetch them, however often.
-            E::Unsupported(_) | E::OverlappingChunks | E::RangeSort(_) => ErrorClass::Refused,
+            E::Unsupported(_)
+            | E::ReducersPastHost { .. }
+            | E::OverlappingChunks
+            | E::RangeSort(_) => ErrorClass::Refused,
             E::DuplicateObject(_)
             | E::MissingColumn { .. }
             | E::DuplicateColumn { .. }

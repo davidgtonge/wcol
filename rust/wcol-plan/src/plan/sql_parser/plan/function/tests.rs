@@ -2,6 +2,7 @@ use super::super::{plan_query, Column, NumberKind, Numbers, PlanError};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::sql_parser::parse_query;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
+use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type};
 use wcol_exec::program::result_columns::Print;
 
 /// The plan of `SELECT expr` over an integer `n`, a float `f`, two texts, a DATE and a TIMESTAMP.
@@ -68,14 +69,42 @@ fn a_function_plans_as_the_expression_it_is() {
         ("TRIM(FROM a)", "TRIM(a)"),
         ("DATESUB('Month', d, ts)", "DATE_SUB('month', d, ts)"),
         (
-            "DATE_DIFF('month', d, ts)",
-            "(EXTRACT(YEAR FROM ts) * 12 + EXTRACT(MONTH FROM ts)) \
-             - (EXTRACT(YEAR FROM d) * 12 + EXTRACT(MONTH FROM d))",
+            "DATE_DIFF('Second', d, ts)",
+            "DATE_SUB('second', d, DATE_TRUNC('second', ts))",
         ),
     ] {
         let (function_plan, expected) = (plan(function), plan(expression));
         assert!(expected.is_ok(), "{expression}: {expected:?}");
         assert_eq!(function_plan, expected, "{function}");
+    }
+}
+
+/// The starts of a month, quarter or year between two times are one number less another, each of
+/// one part of its time.
+#[test]
+fn a_date_diff_reads_one_part_of_each_side() {
+    for (unit, field) in [
+        ("month", DateField::MonthNumber),
+        ("Quarter", DateField::QuarterNumber),
+        ("year", DateField::Year),
+    ] {
+        let part = |column, ticks| ColumnExpr::DatePart {
+            column,
+            field,
+            ticks,
+        };
+        let less = ColumnExpr::Arith {
+            op: ArithOp::Sub,
+            left: 7,
+            right: 8,
+            of: Type::Int,
+        };
+        let computed = plan(&format!("DATE_DIFF('{unit}', d, ts)"))
+            .unwrap()
+            .computed;
+        let exprs: Vec<_> = computed.into_iter().map(|column| column.expr).collect();
+        let (to, from) = (part(5, Ticks::Of(TimeUnit::Micros)), part(4, Ticks::Days));
+        assert_eq!(exprs, [to, from, less], "{unit}");
     }
 }
 
@@ -89,7 +118,7 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         "GREATEST(n, a)",
         "GREATEST(n, d)",
         "CONCAT(f, 'x')",
-        "CONCAT(d, 'x')",
+        "d || 'x'",
         "CONCAT_WS(a, b)",
         "LEFT(a, 0 - 1)",
         "RIGHT(a, 100000)",

@@ -57,15 +57,6 @@ pub(crate) fn zeroed<T: Zeroable>(len: usize) -> Result<Vec<T>, Error> {
     Ok(unsafe { Vec::from_raw_parts(ptr, len, len) })
 }
 
-/// `window` buffers of `read_bytes` each, and the list of them, allocated exactly.
-pub(crate) fn read_buffers(window: usize, read_bytes: usize) -> Result<Vec<Box<[u8]>>, Error> {
-    let mut buffers = room(window)?;
-    for _ in 0..window {
-        buffers.push(zeroed(read_bytes)?.into_boxed_slice());
-    }
-    Ok(buffers)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

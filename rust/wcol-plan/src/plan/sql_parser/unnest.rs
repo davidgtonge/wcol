@@ -14,7 +14,7 @@
 use super::beside::{exists_joins, joins_apart};
 use super::constants::constant_keys;
 use super::cut::cut_ranks;
-use super::exists::{exists_to_in, semi_join};
+use super::exists::{exists_alone, exists_to_in, semi_join};
 use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
 };
@@ -23,6 +23,7 @@ use super::kept_rows::kept_rows;
 use super::lift::lift;
 use super::lower::same_name;
 use super::nest_join::{check_equated, nest_join, rows_apart};
+use super::no_from::no_from;
 use super::one_row::one_row;
 use super::over_groups::expressions_apart;
 use super::plan::output_name;
@@ -34,7 +35,7 @@ use super::union::{each_once, sides, union, unwrap};
 use super::walk::{children, nested_mut, visit_all, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, SelectItem, SetOpKind,
-    Source, Subquery, TableShape, Written,
+    Source, Stem, Subquery, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -42,19 +43,21 @@ use wcol_predicate::CmpOp;
 /// which no rewrite reads through.
 pub(super) type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
-/// `query` with its windows nested apart, and each join, set operation, EXISTS, IN and correlated
-/// subquery fused where it can be, else joined or refused, its expressions over groups that the
-/// finaliser does not compute apart from them, a constant beside its keys one of them, and its
-/// ranks cut to what their readers keep; the names of the columns it makes up kept in `names`.
-/// `tables` are those of the job.
+/// `query` with a row to read where it has no FROM, its windows nested apart, and each join, set
+/// operation, EXISTS, IN and correlated subquery fused where it can be, else joined or refused, its
+/// expressions over groups that the finaliser does not compute apart from them, a constant beside
+/// its keys one of them, and its ranks cut to what their readers keep; the names of the columns it
+/// makes up kept in `names`. `tables` are those of the job.
 pub fn unnest<'a>(
     mut query: Written<'a>,
     tables: &[TableShape<'_>],
     names: &'a Names,
 ) -> Result<Written<'a>, PlanError> {
+    no_from(&mut query);
+    exists_alone(&mut query);
     rewrite(&mut query, &Vec::new(), tables, names)?;
     check_equated(&query)?;
-    quantiles_counted(&mut query, names)?;
+    quantiles_counted(&mut query, tables, names)?;
     expressions_apart(&mut query, names);
     constant_keys(&mut query);
     loop {
@@ -104,7 +107,7 @@ fn rewrite<'a>(
     set_operation(query, &ctes, names)?;
     join(query, &ctes, names);
     sets_as_exists(query);
-    extremes(query);
+    extremes(query, &ctes, tables);
     semi_join(query, &ctes, tables)?;
     exists_to_in(query, &ctes)?;
     ranks(query, &ctes, names);
@@ -193,7 +196,7 @@ fn fused_join<'a>(
     };
     /// A joined side's name and branch.
     fn side<'a>(joined: &Joined<'a>, ctes: &Ctes<'a>) -> Option<(Ident<'a>, Branch<'a>)> {
-        let name = joined.alias.or(source_name(&joined.source))?;
+        let name = joined.name()?;
         Some((name, branch_read(&joined.source, ctes)?))
     }
     let (Some((left_name, left)), Some((right_name, mut right))) =
@@ -238,7 +241,7 @@ fn fused_join<'a>(
     let sides = [left_name, right_name].into_iter().zip(selects);
     for ((side, items), given) in sides.zip(given) {
         for (item, given) in items.into_iter().zip(given) {
-            let joined = names.made_up(format!("#{}", select.len()));
+            let joined = names.made_up(Stem::Column, select.len());
             renamed.push((side, item.name(), given.then_some(joined)));
             select.push(SelectItem {
                 expr: item.expr,
@@ -321,8 +324,8 @@ fn key_join<'a>(query: &mut Written<'a>, join: &Join<'a>, ctes: &Ctes<'a>) -> bo
     };
     let sides = [(&join.left, &join.right), (&join.right, &join.left)];
     let found = sides.into_iter().find_map(|(rows, side)| {
-        let rows_name = rows.alias.or(source_name(&rows.source))?;
-        let name = side.alias.or(source_name(&side.source))?;
+        let rows_name = rows.name()?;
+        let name = side.name()?;
         let read = resolve(&side.source, ctes)?;
         let [item] = read.select.as_slice() else {
             return None;
@@ -417,7 +420,7 @@ pub(super) fn branch_through<'a>(query: &Written<'a>, ctes: &Ctes<'a>) -> Option
         return None;
     }
     let mut branch = branch_read(&from.source, ctes)?;
-    let name = alias.or(source_name(&from.source))?;
+    let name = alias.or(from.source.name())?;
     let select = (select.iter())
         .map(|item| {
             let column = column_of(&item.expr, name)?;
@@ -463,20 +466,12 @@ pub(super) fn branch_read<'a>(source: &Source<'a>, ctes: &Ctes<'a>) -> Option<Br
 /// Whether `source` is a WITH query that reads a name no longer what it was there: its own, or
 /// that of a WITH query after it.
 pub(super) fn hidden<'a>(source: &Source<'a>, ctes: &Ctes<'a>) -> bool {
-    let read = resolve(source, ctes).and_then(|query| source_name(&query.from.source));
-    let Some((name, read)) = source_name(source).zip(read) else {
+    let read = resolve(source, ctes).and_then(|query| query.from.source.name());
+    let Some((name, read)) = source.name().zip(read) else {
         return false;
     };
     let mut after = (ctes.iter().rev()).take_while(|(cte, _)| !same_name(*cte, name));
     same_name(name, read) || after.any(|(cte, _)| same_name(*cte, read))
-}
-
-/// What a source is named when it has no alias: a table's or WITH query's name.
-pub(super) fn source_name<'a>(source: &Source<'a>) -> Option<Ident<'a>> {
-    match source {
-        Source::Named(name) => Some(*name),
-        _ => None,
-    }
 }
 
 /// The column `expr` names, unqualified or qualified by `table`.
@@ -507,7 +502,7 @@ pub(super) fn reads<'a>(expr: &Expr<'a>, found: &impl Fn(&Expr<'a>) -> bool) -> 
 pub(super) fn names_read<'a>(query: &mut Written<'a>, names: &mut Vec<Ident<'a>>) {
     let mut sources = vec![&query.from.source];
     while let Some(source) = sources.pop() {
-        names.extend(source_name(source));
+        names.extend(source.name());
         if let Source::Join(join) = source {
             sources.extend([&join.left.source, &join.right.source]);
         }

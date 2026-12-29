@@ -1295,6 +1295,7 @@ dependencies = [
  "memchr",
  "regex-automata",
  "regex-syntax",
+ "rustc-hash",
  "wcol-aggregate",
  "wcol-data",
  "wcol-parquet",

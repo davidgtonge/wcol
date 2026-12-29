@@ -292,7 +292,11 @@ fn a_subquerys_integer_sum_past_64_bits_is_a_number() {
     assert!(planned(&format!("SELECT n FROM t WHERE n < {sum}")).is_ok());
 
     let plan = planned(&format!("SELECT SUM(n) - {sum} FROM t")).unwrap();
-    let agg = plan.aggregate().unwrap();
+    assert_eq!(of_zeros(plan.aggregate().unwrap()), -past);
+}
+
+/// The last value `agg` computes of a group whose keys and aggregates are 0, an integer.
+fn of_zeros(agg: &Aggregate) -> i128 {
     let mut values: Vec<i128> = Vec::new();
     for value in &agg.computed {
         let int = |value| Some(types::Num::Int(value));
@@ -309,7 +313,33 @@ fn a_subquerys_integer_sum_past_64_bits_is_a_number() {
             other => panic!("{other:?}"),
         });
     }
-    assert_eq!(values.last(), Some(&-past));
+    values.pop().unwrap()
+}
+
+/// A group's DECIMAL is computed exactly with another past 64 bits, a subquery's or one written, in
+/// the smaller of their units; with more than 18 digits after its point it is refused.
+#[test]
+fn a_groups_decimal_is_exact_beside_one_past_64_bits() {
+    let past = i128::from(i64::MAX) + 5;
+    let computed = |sql: &str, scale| {
+        let answers = [Answer::Values(vec![sql_parser::Value::Decimal {
+            units: past,
+            scale,
+        }])];
+        let (query, items) = inline(&parse_query(sql).unwrap(), &answers).unwrap();
+        let (plan, _) = plan_lowered(query, &items, &columns())?;
+        Ok::<_, PlanError>(of_zeros(plan.aggregate().unwrap()))
+    };
+    let subquery = "SELECT SUM(m) - (SELECT SUM(m) FROM t) FROM t";
+    assert_eq!(computed(subquery, 2), Ok(-past));
+    assert_eq!(computed(subquery, 0), Ok(-past * 100));
+    assert_eq!(computed(subquery, 4), Ok(-past));
+    let written = "SELECT SUM(m) - 92233720368547758.12 FROM t";
+    assert_eq!(computed(written, 2), Ok(-past));
+    let fits = "SELECT SUM(m) - 92233720368547758 FROM t";
+    assert_eq!(computed(fits, 2), Ok(-9_223_372_036_854_775_800));
+    let product = "SELECT SUM(m) * (SELECT SUM(m) FROM t) FROM t";
+    assert_eq!(computed(product, 17), Err(PAST));
 }
 
 /// `-x` gives a DOUBLE's zero the other sign, which `0 - x` does not; no other number's has one.
@@ -378,4 +408,34 @@ fn an_operand_without_a_column_is_the_planners_bug() {
         error.as_str(),
         "the planner: a group's operand has no column"
     );
+}
+
+/// One DATE less another is their days, in 64 bits, and of nothing else is a DATE a number.
+#[test]
+fn the_days_between_two_dates_are_computed_in_64_bits() {
+    let days = |first| {
+        let wide = ColumnExpr::Cast {
+            column: 5,
+            to: CastTo::Int64,
+        };
+        let less = arith(ArithOp::Sub, 7, 6, Type::Int);
+        (Print::Plain, vec![int(first), int(0), wide, less])
+    };
+    assert_eq!(value("DATE '1970-01-03' - DATE '1970-01-01'"), days(2));
+    for refused in [
+        "DATE '1970-01-03' - '1970-01-01'",
+        "DATE '1970-01-03' - NULL",
+        "DATE '1970-01-03' - CAST(NULL AS INTEGER)",
+        "DATE '1970-01-03' - n",
+        "DATE '1970-01-03' + DATE '1970-01-01'",
+        "TIMESTAMP '1970-01-03' - TIMESTAMP '1970-01-01'",
+        "TIMESTAMP '1970-01-03' - DATE '1970-01-01'",
+        "DATE '1970-01-03' - TIMESTAMP '1970-01-01'",
+    ] {
+        let planned = plan(&format!("SELECT {refused} AS v FROM t"));
+        assert!(
+            matches!(planned, Err(PlanError::Unsupported(_))),
+            "{refused}"
+        );
+    }
 }

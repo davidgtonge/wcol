@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use wcol_data::catalog::{PhysicalType, TimeUnit};
+use wcol_data::date::add_days;
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
@@ -184,6 +185,9 @@ fn cast_statistics(
         }
         CastTo::Int64 | CastTo::TryInt64 => (distinct, range),
         CastTo::Float | CastTo::TryFloat => (distinct, None),
+        // Those it keeps are the column's own.
+        CastTo::Digits(_) | CastTo::TryDigits(_) => (distinct, range),
+        CastTo::Shortened(_) => (distinct, None),
     }
 }
 
@@ -193,7 +197,11 @@ fn day_statistics(
     distinct: Option<u64>,
     range: Option<IntRange>,
 ) -> (Option<u64>, Option<IntRange>) {
-    let day = |value: i64| value.div_euclid(Ticks::Of(unit).per_day());
+    let ticks = Ticks::Of(unit);
+    let day = |value: i64| match ticks.is_infinite(value) {
+        true => value.signum() * Ticks::Days.infinity(),
+        false => value.div_euclid(ticks.per_day()),
+    };
     let range = range.map(|(min, max)| (day(min), day(max)));
     let days = range.and_then(|(min, max)| u64::try_from(max - min + 1).ok());
     (min_known(distinct, days), range)
@@ -212,10 +220,10 @@ fn trunc_minute_statistics(
     (min_known(distinct, minutes), range)
 }
 
-/// The least and greatest values a date's `field` may have: a year has neither.
+/// The least and greatest values a date's `field` may have: none of one that counts on.
 fn date_part_range(field: DateField) -> Option<IntRange> {
     match field {
-        DateField::Year => None,
+        DateField::Year | DateField::MonthNumber | DateField::QuarterNumber => None,
         DateField::Month => Some((1, 12)),
         DateField::Day => Some((1, 31)),
         DateField::Week => Some((1, 53)),
@@ -226,6 +234,33 @@ fn date_part_range(field: DateField) -> Option<IntRange> {
         DateField::Hour => Some((0, 23)),
         DateField::Minute | DateField::Second => Some((0, 59)),
         DateField::Millisecond => Some((0, 59_999)),
+    }
+}
+
+/// Whether column `id`, which counts `ticks`, may hold an infinite date or time: one of `computed`
+/// may if what it is made of may, and a file's unless its `range` rules them out.
+pub(crate) fn may_be_infinite(
+    id: u32,
+    ticks: Ticks,
+    computed: &[Computed],
+    range: &impl Fn(u32) -> Option<IntRange>,
+) -> bool {
+    match computed.iter().find(|column| column.id == id) {
+        None => {
+            range(id).is_none_or(|(min, max)| min <= -ticks.infinity() || max >= ticks.infinity())
+        }
+        Some(column) => match column.expr {
+            ColumnExpr::Constant(Value::Int(value)) => ticks.is_infinite(value),
+            ColumnExpr::DateTrunc { column, ticks, .. }
+            | ColumnExpr::AddInterval { column, ticks, .. } => {
+                may_be_infinite(column, ticks, computed, range)
+            }
+            ColumnExpr::AddDays { column, .. } => may_be_infinite(column, ticks, computed, range),
+            ColumnExpr::Day { column, unit } => {
+                may_be_infinite(column, Ticks::Of(unit), computed, range)
+            }
+            _ => true,
+        },
     }
 }
 
@@ -346,10 +381,26 @@ impl ParquetMetadataCatalog {
             }
             ColumnExpr::DateTrunc { column: id, .. }
             | ColumnExpr::AddInterval { column: id, .. }
-            | ColumnExpr::Strftime { column: id, .. } => (distinct(id), None),
-            ColumnExpr::DateSub { from, to, .. } => {
+            | ColumnExpr::Strftime { column: id, .. }
+            | ColumnExpr::Printed { column: id, .. } => (distinct(id), None),
+            ColumnExpr::DateSub {
+                from,
+                to,
+                field,
+                ticks,
+            } => {
                 let pairs = distinct(from).zip(distinct(to));
-                (pairs.and_then(|(from, to)| from.checked_mul(to)), None)
+                let days = (range(to).zip(range(from)))
+                    .filter(|_| field == DateField::Day && ticks == [Ticks::Days; 2])
+                    .and_then(|(to, from)| arith_range(ArithOp::Sub, to, from, IntWidth::Int64));
+                (pairs.and_then(|(from, to)| from.checked_mul(to)), days)
+            }
+            ColumnExpr::AddDays { column: id, days } => {
+                let pairs = distinct(id).zip(distinct(days));
+                let range = (range(id).zip(range(days))).and_then(|((min, max), (less, more))| {
+                    Some((add_days(min, less)?, add_days(max, more)?))
+                });
+                (pairs.and_then(|(day, days)| day.checked_mul(days)), range)
             }
             ColumnExpr::ByteLength { text }
             | ColumnExpr::CharLength { text }
@@ -519,6 +570,52 @@ mod tests {
             ticks: Ticks::Of(TimeUnit::Seconds),
         };
         assert_eq!(range(minute), None);
+    }
+
+    /// A file's range rules an infinite date out, for what is cut or moved of it too.
+    #[test]
+    fn a_range_rules_an_infinite_date_out() {
+        let micros = Ticks::Of(TimeUnit::Micros);
+        let start = |column, ticks| ColumnExpr::DateTrunc {
+            column,
+            field: DateField::Hour,
+            ticks,
+        };
+        let day_of = |column| ColumnExpr::Day {
+            column,
+            unit: TimeUnit::Micros,
+        };
+        let computed = [
+            (10, start(0, Ticks::Days)),
+            (11, start(3, micros)),
+            (12, ColumnExpr::Constant(Value::Int(i64::MAX))),
+            (13, day_of(4)),
+            (14, day_of(3)),
+        ]
+        .map(|(id, expr)| Computed { id, expr });
+        let last = i64::from(i32::MAX);
+        let ranges = [
+            Some((-5, last - 1)),
+            Some((-5, last)),
+            Some((-last, 5)),
+            None,
+            Some((0, last)),
+        ];
+        let infinite =
+            |id, ticks| may_be_infinite(id, ticks, &computed, &|id: u32| ranges[id as usize]);
+        for (id, expected) in [
+            (0, false),
+            (1, true),
+            (2, true),
+            (3, true),
+            (13, false),
+            (14, true),
+        ] {
+            assert_eq!(infinite(id, Ticks::Days), expected, "{id}");
+        }
+        for (id, expected) in [(4, false), (3, true), (10, false), (11, true), (12, true)] {
+            assert_eq!(infinite(id, micros), expected, "{id}");
+        }
     }
 
     #[test]

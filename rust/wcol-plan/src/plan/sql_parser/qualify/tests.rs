@@ -1,4 +1,4 @@
-use super::super::{parse_query, Names, TableShape};
+use super::super::{parse_query, KeyKind, Names, TableShape};
 use super::*;
 
 fn tables() -> Vec<TableShape<'static>> {
@@ -7,7 +7,8 @@ fn tables() -> Vec<TableShape<'static>> {
         columns: columns.to_vec(),
         #[cfg(feature = "trino")]
         alike: Vec::new(),
-        joins_on: vec![true; columns.len()],
+        key: Box::new(|_| Some(KeyKind::Integer)),
+        is_bytes: vec![false; columns.len()],
         rows: 1,
         values: Box::new(|_| None),
     };
@@ -116,11 +117,51 @@ fn a_using_is_an_equality_of_both_sides() {
         "SELECT b.y FROM a JOIN b ON a.both = b.both \
          JOIN (SELECT z AS both, ck FROM c) d ON a.both = d.both",
     );
+    // Beside another table that has it, it is still the one the USING joins.
+    let on = "SELECT both FROM a JOIN b ON a.both = b.both JOIN (SELECT z AS both FROM c) d";
+    for (using, named) in [
+        (
+            "SELECT both FROM a JOIN b USING (both) JOIN (SELECT z AS both FROM c) d \
+             ON d.both = both ORDER BY both",
+            format!("{on} ON d.both = a.both ORDER BY both"),
+        ),
+        (
+            "SELECT both FROM a JOIN b USING (both) JOIN (SELECT z AS both FROM c) d ON x = 1 \
+             JOIN (SELECT ck AS both FROM c) e USING (both)",
+            format!("{on} ON a.x = 1 JOIN (SELECT ck AS both FROM c) e ON a.both = e.both"),
+        ),
+        (
+            "SELECT both FROM a SEMI JOIN b USING (both) JOIN (SELECT z AS both FROM c) d ON x = 1",
+            on.replacen("JOIN", "SEMI JOIN", 1) + " ON a.x = 1",
+        ),
+    ] {
+        let named = named.replacen("SELECT both", "SELECT a.both", 1);
+        let named = named.replace("ORDER BY both", "ORDER BY a.both");
+        qualifies(using, &named);
+    }
+    // A later USING takes it over from those the first joined, and not from the other table.
+    qualifies(
+        "SELECT * FROM a JOIN b USING (both) JOIN (SELECT z AS both FROM c) d ON x = 1 \
+         RIGHT JOIN (SELECT ck AS both FROM c) e USING (both)",
+        "SELECT a.ak, a.x, e.both, b.bk, b.y, d.both FROM a JOIN b ON a.both = b.both \
+         JOIN (SELECT z AS both FROM c) d ON a.x = 1 \
+         RIGHT JOIN (SELECT ck AS both FROM c) e ON e.both = a.both",
+    );
+    // Either side's: DuckDB takes the one that is not NULL.
     for sql in [
-        // Either side's: DuckDB takes the one that is not NULL.
         "SELECT both FROM a FULL JOIN b USING (both)",
+        "SELECT z FROM a FULL JOIN b USING (both) JOIN (SELECT z, ck AS both FROM c) d USING (both)",
+    ] {
+        let mut query = parse_query(sql).unwrap();
+        let refused = qualify(&mut query, &tables(), &Names::default());
+        assert!(matches!(refused, Err(PlanError::Unsupported(_))), "{sql}");
+    }
+    for sql in [
         "SELECT x FROM a JOIN b USING (y)",
         "SELECT z FROM a JOIN b ON ak = bk JOIN c USING (both)",
+        // Two USINGs that join it, and one after a table that has it.
+        "SELECT both FROM a JOIN b USING (both), a c JOIN b d USING (both)",
+        "SELECT both FROM a JOIN (SELECT z AS both FROM c) d ON x = 1 JOIN b USING (both)",
     ] {
         let mut query = parse_query(sql).unwrap();
         let refused = qualify(&mut query, &tables(), &Names::default());

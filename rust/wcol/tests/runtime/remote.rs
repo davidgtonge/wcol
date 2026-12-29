@@ -153,6 +153,40 @@ fn a_file_elsewhere_answers_as_one_here_in_few_requests() {
     }
 }
 
+/// The request that opens a small file brings all of it, so no other is made; nor does a join with
+/// one ask more than the other side alone does.
+#[test]
+fn a_small_file_elsewhere_is_read_as_it_is_opened() {
+    let tiny = hits().with_file_name("../tests/fixtures/features/tiny.parquet");
+    let size = tiny.metadata().unwrap().len();
+    let server = serve_file(&tiny, |_| "\"1\"".into());
+    let sql = "SELECT g, COUNT(*) AS c, SUM(n) AS s, MAX(s) AS m FROM t WHERE id > 1 GROUP BY g ORDER BY g";
+    let here = answer(wcol(&["--source", &format!("t={}", tiny.display()), sql]));
+    let there = answer(wcol(&["--source", &format!("t={server}/t.parquet"), sql]));
+    assert_eq!(there, (here.0, Some((1, size))));
+
+    // What is kept of it is memory that the query lacks.
+    let table = Table::new("t", vec![format!("{server}/t.parquet").into()]);
+    let tables = Stores::default().open(vec![table], &Until::Never).unwrap();
+    assert_eq!(tables.memory_beside(1 << 20), (1 << 20) - size);
+
+    // Past so many files none is kept: each then takes requests of its own.
+    let many = |files: usize| {
+        let names: Vec<_> = (0..files)
+            .map(|at| format!("{server}/{at}.parquet"))
+            .collect();
+        let source = format!("t={}", names.join(","));
+        let ran = wcol(&[
+            "--source",
+            &source,
+            "SELECT COUNT(*) AS c, SUM(id) AS s FROM t",
+        ]);
+        answer(ran).1.unwrap().0
+    };
+    assert_eq!(many(64), 64);
+    assert_eq!(many(65), 130);
+}
+
 #[test]
 fn several_files_and_a_join_with_one_here_read_as_files_here() {
     let hits = hits();
@@ -184,6 +218,29 @@ fn several_files_and_a_join_with_one_here_read_as_files_here() {
     assert!(mixed.1.is_some());
     let turned = run(format!("{server}/a.parquet,{here}"), to.into());
     assert_eq!(turned.0, expected.0);
+}
+
+/// A join of files here finds the small side's keys in a graph of their own. With either file
+/// elsewhere, where a graph waits for requests, it runs as one.
+#[test]
+fn a_join_waits_for_no_other_graph_where_a_file_is_elsewhere() {
+    let tiny = hits().with_file_name("../tests/fixtures/features/tiny.parquet");
+    let served = |file: &Path| PathBuf::from(serve_file(file, |_| "\"1\"".into()) + "/x.parquet");
+    let graphs = |big: &Path, small: &Path| {
+        let tables = [("big", big), ("small", small)];
+        let tables = tables.map(|(name, file)| Table::new(name, vec![file.to_path_buf()]));
+        let never = Until::from(Arc::new(AtomicBool::new(false)));
+        let tables = Stores::default().open(tables.into(), &never).unwrap();
+        let sql = "SELECT COUNT(*) AS n FROM big JOIN small ON RegionID = id WHERE small.n = 70";
+        let query = Query::new(Arc::new(tables), sql, Limits::new(2, 1 << 30));
+        let ran = query.json(0, Threads::new(2).into()).unwrap();
+        assert_eq!(ran.json, r#"{"columns":["n"],"rows":[[10021]]}"#);
+        ran.graphs.len()
+    };
+    let hits = hits();
+    assert_eq!(graphs(&hits, &tiny), 2);
+    assert_eq!(graphs(&hits, &served(&tiny)), 1);
+    assert_eq!(graphs(&served(&hits), &tiny), 1);
 }
 
 #[test]
@@ -309,12 +366,7 @@ fn what_is_not_read_from_elsewhere_is_refused() {
 }
 
 fn table(file: &str) -> Table {
-    Table {
-        name: "hits".into(),
-        files: vec![file.into()],
-        types: Vec::new(),
-        uncut: false,
-    }
+    Table::new("hits", vec![file.into()])
 }
 
 /// A program may be given names by those it answers, whom it does not let use its credentials or
@@ -355,14 +407,11 @@ fn a_query_that_is_stopped_waits_for_no_server() {
     }));
     let file = table(&format!("{server}/hits.parquet"));
     let tables = Stores::default().open(vec![file], &Until::from(Arc::clone(&stop)));
-    let query = Query {
-        tables: Arc::new(tables.unwrap()),
-        sql: "SELECT MAX(URL) FROM hits".into(),
-        limits: Limits {
-            scans: 1,
-            memory: 256 << 20,
-        },
-    };
+    let query = Query::new(
+        Arc::new(tables.unwrap()),
+        "SELECT MAX(URL) FROM hits",
+        Limits::new(1, 256 << 20),
+    );
     let began = Instant::now();
     let ran = query.rows(Threads::new(1), &stop, |_| Ok(|_| Ok(())));
     assert_eq!(ran.unwrap_err().class(), ErrorClass::Retryable);

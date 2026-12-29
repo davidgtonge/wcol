@@ -102,13 +102,14 @@ pub(super) fn encode_job_plan(plan: &JobPlan) -> WcolResult<Vec<u8>> {
 /// per footer `u64` file size and bytes footer (each table's in the job's order), then `u32`
 /// table count and bytes per table: its Iceberg ones, as
 /// `iceberg_table` gave them, then bytes: the table it appends to, as `iceberg_append` gave it,
-/// or none. Optional trailing `u32` min
-/// bytes per node; a second trailing `u32` is a hash-reducer override (`0` omits).
+/// or none; then `u32` min bytes per node, `u32` the hash reducers the host fixes, `u32` those it
+/// prefers ([`PlannerHints::preferred_reducers`]) and `u32` the most it runs
+/// ([`PlannerHints::host_reducers`]), each 0 where the host says none.
 fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let mut cur = input;
     let max_nodes = take_u32(&mut cur)?;
     let batch_rows = take_u32(&mut cur)?;
-    let job = take_job(&mut cur)?;
+    let mut job = take_job(&mut cur)?;
     let files = take_footers(&mut cur)?.into_iter().map(TableFile::Parquet);
     let files = files.collect();
     let iceberg = (take_byte_list(&mut cur)?.into_iter())
@@ -118,25 +119,14 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let append = (!append.is_empty())
         .then(|| AppendTarget::parse(append))
         .transpose()?;
-    let min_raw = if cur.is_empty() {
-        None
-    } else {
-        Some(take_u32(&mut cur)?)
-    };
-    let hash_raw = if cur.is_empty() {
-        None
-    } else {
-        Some(take_u32(&mut cur)?)
-    };
+    let mut count = || take_u32(&mut cur).map(|count| Some(count).filter(|&count| count > 0));
+    let min_bytes_per_node = count()?.map(u64::from);
+    let hash_reducers = count()?;
+    job.hints.preferred_reducers = count()?;
+    job.hints.host_reducers = count()?;
     if !cur.is_empty() {
         return Err("trailing bytes after job plan request".into());
     }
-    // A zero before a hash-reducer override omits it; alone it is refused, as planning refuses
-    // any (`job_config`).
-    let min_bytes_per_node = match (min_raw, hash_raw) {
-        (None, _) | (Some(0), Some(_)) => None,
-        (Some(bytes), _) => Some(u64::from(bytes)),
-    };
     Ok(PlanRequest {
         max_nodes,
         batch_rows,
@@ -147,7 +137,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
         // What a request brings is planned over once.
         statistics: Vec::new(),
         min_bytes_per_node,
-        hash_reducers: hash_raw.filter(|&count| count > 0),
+        hash_reducers,
     })
 }
 

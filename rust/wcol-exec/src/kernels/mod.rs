@@ -5,6 +5,7 @@ pub mod compute;
 pub mod filter;
 #[cfg(feature = "kmeans")]
 pub mod kmeans;
+pub(crate) mod print_time;
 pub mod project;
 pub mod range;
 pub mod sort;

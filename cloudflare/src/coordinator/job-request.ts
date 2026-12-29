@@ -26,6 +26,10 @@ export type JobRequest = {
   readonly maxNodes: number;
   readonly minBytesPerNode?: number;
   readonly hashReducers?: number;
+  /** The reducers this deployment would run where the request gives no count. Not the caller's to say. */
+  readonly preferredReducers?: number;
+  /** The most reducers to plan in all: `WCOL_MAX_REDUCERS`. */
+  readonly maxReducers: number;
   readonly targetGroupBytes?: number;
   /** Concurrent streams a reducer may hold; omitted uses `WCOL_MAX_ACTIVE_INGRESS`. */
   readonly maxActiveIngress?: number;
@@ -112,16 +116,27 @@ export function parseJobRequest(body: string, limits: JobLimits): ParsedJobReque
       ...counts,
       // `WCOL_MAX_NODES` is the bound: a request may ask for fewer scans, not more.
       maxNodes: Math.min(counts.maxNodes ?? limits.maxNodes, limits.maxNodes),
+      maxReducers: limits.maxReducers,
       reducers,
     },
   };
 }
 
+/**
+ * The request as accepted at `nowMs`, which its SQL reads as `CURRENT_TIMESTAMP` in every graph of
+ * every attempt: a request that says when is of its own time. The planner checks that one.
+ */
+export function acceptedAt(request: JobRequest, nowMs: number): JobRequest {
+  if (request.fields.now != null) return request;
+  const fields = { ...request.fields, now: nowMs * 1000 };
+  return { ...request, fields, body: JSON.stringify(fields) };
+}
+
 /** The request as the planner sees it for container reducers on `instance`. */
 export function withContainerReducers(request: JobRequest, instance: ContainerInstance): JobRequest {
-  const knobs = containerPlanKnobs(request, instance);
-  const fields = { ...request.fields, ...knobs };
-  return { ...request, ...knobs, fields, body: JSON.stringify(fields) };
+  const { targetGroupBytes, preferredReducers } = containerPlanKnobs(request, instance);
+  const fields = { ...request.fields, targetGroupBytes };
+  return { ...request, targetGroupBytes, preferredReducers, fields, body: JSON.stringify(fields) };
 }
 
 /** Why `sources` may not be read here, or null. Checked before any source is fetched. */

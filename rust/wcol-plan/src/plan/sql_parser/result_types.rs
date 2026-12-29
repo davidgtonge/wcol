@@ -9,7 +9,8 @@ use std::borrow::Cow;
 use super::lower::same_name;
 use super::plan::{decimal_literal, expr_to_literal, expression, output_name, result_scale};
 use super::{
-    AggFn, BinOp, CastKind, Expr, Function, Ident, JoinKind, PlanError, QuantileOf, Source, Written,
+    AggFn, BinOp, CastKind, Expr, Function, Ident, JoinKind, MadeRows, PlanError, QuantileOf,
+    Source, TruthsOf, Written,
 };
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::result_columns::Print;
@@ -65,9 +66,8 @@ impl ResultType {
             Self::Date => Print::Date,
             Self::Time { unit, utc } => Print::Time { unit, utc },
             Self::Timestamp { unit, utc } => Print::Timestamp { unit, utc },
-            Boolean | Int32 | Int53 | Int64 | IntegerSum | Float32 | Float64 | Text | Bytes => {
-                Print::Plain
-            }
+            Boolean => Print::Boolean,
+            Int32 | Int53 | Int64 | IntegerSum | Float32 | Float64 | Text | Bytes => Print::Plain,
         }
     }
 
@@ -76,6 +76,7 @@ impl ResultType {
     pub fn printed(self, print: Print) -> Self {
         match (print, self) {
             (Print::Plain, _) => self,
+            (Print::Boolean, _) => Boolean,
             (Print::Decimal { scale }, Decimal { precision, .. }) => Decimal { precision, scale },
             (Print::Decimal { scale }, _) => Decimal {
                 precision: SUM_DIGITS,
@@ -196,6 +197,29 @@ fn source_reads<'a>(
                     .collect())
             })
             .unwrap_or_else(|| Ok(Vec::new()))?,
+        Source::Made(made) => {
+            let scope = Scope {
+                tables: &[],
+                reads: &[],
+            };
+            let typed = |(at, name)| {
+                let ty = match made {
+                    MadeRows::Values(rows) => {
+                        scope.common(rows.iter().filter_map(|row| row.get(at)))?
+                    }
+                    MadeRows::Series(series) if series.is_of_times() => {
+                        Some(ResultType::Timestamp {
+                            unit: TimeUnit::Micros,
+                            utc: false,
+                        })
+                    }
+                    MadeRows::Series(_) => Some(Int64),
+                };
+                Ok((Cow::Owned(name), ty))
+            };
+            let columns = made.names().into_iter().enumerate().map(typed);
+            columns.collect::<Result<_, PlanError>>()?
+        }
         Source::OneRow => Vec::new(),
     };
     let name = alias.unwrap_or(Ident(""));
@@ -234,7 +258,7 @@ impl<'a> Scope<'_, 'a> {
             | Expr::Or(..)
             | Expr::Not(_)
             | Expr::IsNull { .. }
-            | Expr::NotDistinct { .. }
+            | Expr::Distinct { .. }
             | Expr::Between { .. }
             | Expr::In { .. }
             | Expr::InQuery { .. }
@@ -243,7 +267,9 @@ impl<'a> Scope<'_, 'a> {
                 AggFn::Count | AggFn::ApproxDistinct => Int53,
                 AggFn::Sum => return Ok(self.of(arg)?.map(sum)),
                 AggFn::Avg | AggFn::Spread(_) => Float64,
-                AggFn::Min | AggFn::Max => return self.of(arg),
+                AggFn::Min | AggFn::Max | AggFn::AnyValue => return self.of(arg),
+                AggFn::Truths(truths) if truths.of == TruthsOf::Count => IntegerSum,
+                AggFn::Truths(_) => Boolean,
                 AggFn::Quantile(quantile) => match (quantile.of, self.of(arg)?) {
                     (QuantileOf::Discrete, of) => return Ok(of),
                     (QuantileOf::Continuous, Some(of @ (Decimal { .. } | Float32))) => of,
@@ -260,6 +286,9 @@ impl<'a> Scope<'_, 'a> {
             }
             // An INTERVAL adds no type to the time it moves, whose TIMESTAMP the plan prints.
             Expr::Cast { to, .. } if to.kind == CastKind::Interval => return Ok(None),
+            Expr::Cast { to, .. } if to.kind == CastKind::Other && expr.is_null_literal() => {
+                return Ok(None)
+            }
             Expr::Cast { to, .. } => cast(to.kind)?,
             Expr::Subquery(subquery) => {
                 let columns = query_columns(&subquery.query, self.tables, self.reads)?;
@@ -331,9 +360,16 @@ impl<'a> Scope<'_, 'a> {
         let first = || args.first().map_or(Ok(None), |value| self.of(value));
         Ok(Some(match function {
             Some(
-                Lower | Upper | Trim | Ltrim | Rtrim | Replace | RegexpReplace | Substring | Right
-                | SplitPart | Strftime,
+                Lower | Upper | Md5 | Trim | Ltrim | Rtrim | Replace | RegexpExtract
+                | RegexpReplace | Substring | Right | SplitPart | Strftime,
             ) => Text,
+            // Milliseconds between two times of 64 bits may pass 2^53.
+            Some(DateDiff | DateSub)
+                if matches!(args, [Expr::Str(unit), ..]
+                    if unit.eq_ignore_ascii_case("millisecond")) =>
+            {
+                Int64
+            }
             Some(
                 Length | ByteLength | DateDiff | DateSub | Extract | Field(_) | RowNumber | Rank
                 | DenseRank | Ntile | Grouping,
@@ -342,7 +378,7 @@ impl<'a> Scope<'_, 'a> {
             // seconds, and its minute's start may lie below 32 bits.
             Some(DateTrunc) => match args.get(1).map_or(Ok(None), |time| self.of(time))? {
                 Some(ResultType::Date) => ResultType::Timestamp {
-                    unit: TimeUnit::Seconds,
+                    unit: TimeUnit::Micros,
                     utc: false,
                 },
                 Some(Int32) => Int53,
@@ -370,16 +406,17 @@ impl<'a> Scope<'_, 'a> {
                 _ => return Err(PlanError::Invalid("MOD of other than two numbers")),
             },
             Some(Coalesce | Greatest | Least) => return self.common(args),
-            Some(TryCast | ToDateTime | NullIf | Lag | Lead | FirstValue | LastValue) => {
-                return first()
-            }
-            // A pattern's match is a condition, not a value; an expression above, of other
-            // arguments, is none; and only a rewrite, after this, writes the last two.
+            Some(
+                TryCast | ToDateTime | NullIf | Lag | Lead | FirstPresent | FirstValue
+                | LastPresent | LastValue,
+            ) => return first(),
             Some(
                 Contains | EndsWith | Glob | ILike | LikeEscape | RegexpFullMatch | RegexpMatches
-                | StartsWith | Concat | ConcatWs | Left | Log | Strpos | Between | High,
-            )
-            | None => {
+                | StartsWith,
+            ) => Boolean,
+            // An expression above, of other arguments, is none; and only a rewrite, after this,
+            // writes the last two.
+            Some(Concat | ConcatWs | Left | Log | Strpos | Between | High) | None => {
                 return Err(PlanError::Unsupported(
                     "the type of a function WCOL does not compute",
                 ))
@@ -415,7 +452,15 @@ fn cast(to: CastKind) -> Result<ResultType, PlanError> {
         CastKind::Text => Text,
         CastKind::Date => ResultType::Date,
         CastKind::Boolean => Boolean,
-        CastKind::Timestamp { .. } | CastKind::Interval | CastKind::Other => {
+        CastKind::Decimal { digits, scale } => Decimal {
+            precision: digits,
+            scale,
+        },
+        CastKind::Timestamp { utc } => ResultType::Timestamp {
+            unit: TimeUnit::Micros,
+            utc,
+        },
+        CastKind::Interval | CastKind::Printed(_) | CastKind::Other => {
             return Err(PlanError::Unsupported(
                 "the type of a cast WCOL does not make",
             ))
@@ -445,6 +490,12 @@ fn computed(op: BinOp, mut sides: [(&Expr<'_>, Typed); 2]) -> Result<Typed, Plan
     let both = common(sides[0], sides[1]);
     Ok(match (op, both) {
         (BinOp::Concat | BinOp::Pair, _) => Some(Text),
+        // The days between two DATEs, the first of which may be a text.
+        (BinOp::Sub, _) if sides[1] == Some(ResultType::Date) => Some(Int53),
+        // So many days from one.
+        (BinOp::Add | BinOp::Sub, _) if sides.contains(&Some(ResultType::Date)) => {
+            Some(ResultType::Date)
+        }
         (_, None) => None,
         (BinOp::Div, _) | (_, Some(Float32 | Float64)) => Some(Float64),
         (_, Some(Decimal { precision, .. })) => {

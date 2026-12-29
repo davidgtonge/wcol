@@ -12,9 +12,11 @@ use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 
 use crate::plan::output_plan::{TARGET_FILE_BYTES, TARGET_ROW_GROUP_ROWS};
-use crate::plan::sql_parser::{inline, parse_statement, unnest, KMeansOptions, Names, Statement};
+use crate::plan::sql_parser::{
+    inline, parse_query, parse_statement, reads_clock, unnest, KMeansOptions, Names, Statement,
+};
 
-pub use crate::plan::sql_parser::{Dialect, Sql};
+pub use crate::plan::sql_parser::{Dialect, JobTime, Sql};
 
 /// One object. A prefix, a glob, and a list are not a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +115,9 @@ pub struct Job {
     pub request: JobRequest,
     /// Its SQL's.
     pub dialect: Dialect,
+    /// When it was accepted, which is what its SQL reads the clock as in every graph of every
+    /// attempt. A query that does is refused without it.
+    pub now: Option<JobTime>,
     pub hints: PlannerHints,
 }
 
@@ -133,8 +138,18 @@ pub struct PlannerHints {
     pub group_spill: Option<bool>,
     pub target_group_bytes: Option<u64>,
     pub hash_reducers: Option<u32>,
+    /// The reducers the host would run where the job fixes none, or fewer where a scan has too few
+    /// output streams for as many. No field of a job's body: a host says it.
+    pub preferred_reducers: Option<u32>,
+    /// The most reducers the host runs for one aggregate, whoever counts them. A host's too.
+    pub host_reducers: Option<u32>,
     /// The memory the host runs each graph within, every task's floor reserved at once.
     pub memory_bytes: Option<u64>,
+    /// What waiting for one more graph is worth to the host, in rows sent to a join: unset, more
+    /// than any it would spare. A host says it where nothing its graphs read is over a network.
+    pub graph_rows: Option<u64>,
+    /// The threads the host runs a graph's tasks on together (none: it does not say).
+    pub threads: Option<u32>,
     /// The fewest rows a query reads for a text key to be grouped by its fingerprint.
     pub fingerprint_rows: Option<u64>,
 }
@@ -153,8 +168,19 @@ impl PlannerHints {
 impl Job {
     /// `text`, SQL of its request.
     pub fn written<'a>(&self, text: &'a str) -> Sql<'a> {
-        let dialect = self.dialect;
-        Sql { text, dialect }
+        Sql {
+            text,
+            dialect: self.dialect,
+            now: self.now,
+        }
+    }
+
+    /// Whether its SQL reads the clock, or may: a column too can have such a name.
+    pub fn reads_clock(&self) -> WcolResult<bool> {
+        Ok(match self.request.sql() {
+            Some(sql) => reads_clock(&mut parse_query(sql)?),
+            None => false,
+        })
     }
 }
 
@@ -198,7 +224,19 @@ pub fn parse_job(body: &str) -> WcolResult<Job> {
     Ok(Job {
         request: parse_request(&value)?,
         dialect: Dialect::default(),
+        now: parse_now(value.get("now"))?,
         hints: parse_hints(&value)?,
+    })
+}
+
+/// The instant in a job body's `"now"`.
+fn parse_now(now: Option<&Value>) -> WcolResult<Option<JobTime>> {
+    let now = match now {
+        None | Some(Value::Null) => return Ok(None),
+        Some(now) => now.as_i64().and_then(JobTime::of_micros),
+    };
+    now.map(Some).ok_or_else(|| {
+        bad_input("now must be whole microseconds from 1970-01-01 in UTC, of the years 1 to 9999")
     })
 }
 
@@ -229,7 +267,11 @@ pub fn parse_hints(value: &Value) -> WcolResult<PlannerHints> {
             .map(u32::try_from)
             .transpose()
             .map_err(|_| bad_input("hashReducers does not fit"))?,
+        preferred_reducers: None,
+        host_reducers: None,
         memory_bytes: count("memoryBytes")?,
+        graph_rows: None,
+        threads: None,
         fingerprint_rows: count("fingerprintRows")?,
     })
 }
@@ -619,13 +661,14 @@ fn parse_table_objects(value: &Value, what: &str) -> WcolResult<Vec<ObjectLocati
         .filter(|keys| !keys.is_empty())
         .ok_or_else(|| bad_input(format!("{what}.keys must be a non-empty list")))?;
     let mut locations = Vec::with_capacity(keys.len());
+    let mut listed = BTreeSet::new();
     for key in keys {
         let object = match value.get("bucket") {
             Some(bucket) => serde_json::json!({ "bucket": bucket, "key": key }),
             None => serde_json::json!({ "key": key }),
         };
         let location = parse_object(&object, &format!("{what}.keys"))?;
-        if locations.contains(&location) {
+        if !listed.insert(key.as_str()) {
             return Err(bad_input(format!("{what}.keys lists {key} twice")));
         }
         locations.push(location);

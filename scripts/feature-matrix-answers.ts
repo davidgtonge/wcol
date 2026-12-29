@@ -30,25 +30,11 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { oracleFor } from "./clickbench-oracle.ts";
+import { asked, cases, FEATURES, type Marks } from "./feature-matrix-cases.ts";
 import { assert, ROOT } from "./harness.ts";
-
-type Case = {
-  id: string;
-  /** The file of its one table, `hits`, where `tables` names none. */
-  file?: string;
-  /** Its tables' files, by name. */
-  tables?: Record<string, string[]>;
-  sql: string;
-  /** DuckDB's own spelling, run as written. */
-  duckdb?: string;
-  /** "count": only the row count is checked (an unordered LIMIT has many right answers). */
-  check?: "count";
-};
 
 type Cell = number | string | null;
 
-const DIR = path.join(ROOT, "tests/fixtures/features");
 const MAX_FILE_BYTES = 100 << 20;
 /** The DuckDB whose times ClickBench publishes. */
 const VERSION = "v2.0.1";
@@ -107,51 +93,17 @@ function fixture(file: string): string {
   return full;
 }
 
-const read = (name: string) =>
-  fs
-    .readFileSync(path.join(DIR, name), "utf8")
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as Case);
-const randomized = new Set(read("random-clickbench.jsonl").map((c) => c.id));
-const cases = [...read("cases.jsonl"), ...read("random-clickbench.jsonl")];
-
 /** ClickBench's DuckDB table types its times and days; the sample stores seconds and day numbers. */
 const CLICKBENCH_TYPES =
   "* REPLACE (make_timestamp(EventTime * 1000000) AS EventTime, make_timestamp(ClientEventTime * 1000000) AS ClientEventTime, " +
   "make_timestamp(LocalEventTime * 1000000) AS LocalEventTime, DATE '1970-01-01' + EventDate::INTEGER AS EventDate)";
 
-/** How many items the last SELECT at the top of `sql` lists, and where its ORDER BY list ends
- * if a LIMIT or OFFSET follows it. Quotes and parentheses hide what is in them. */
-function topLevel(sql: string): { items: number; orderEnd?: number } {
-  const words: { word: string; at: number }[] = [];
-  let depth = 0;
-  for (let at = 0; at < sql.length; at++) {
-    const char = sql[at]!;
-    if (char === "'") at = sql.indexOf("'", at + 1);
-    else if (char === "(") depth += 1;
-    else if (char === ")") depth -= 1;
-    else if (depth === 0 && (char === "," || /\w/.test(char))) {
-      const word = char === "," ? "," : /^\w+/.exec(sql.slice(at))![0]!;
-      words.push({ word: word.toUpperCase(), at });
-      at += word.length - 1;
-    }
-  }
-  const after = (from: number, ...wanted: string[]) =>
-    words.findIndex((w, index) => index > from && wanted.includes(w.word));
-  const select = words.map((w) => w.word).lastIndexOf("SELECT");
-  const items = words.slice(select, after(select, "FROM")).filter((w) => w.word === ",").length + 1;
-  const order = after(select, "ORDER");
-  const limit = order < 0 ? -1 : after(order, "LIMIT", "OFFSET");
-  return { items, orderEnd: limit < 0 ? undefined : words[limit]!.at };
-}
-
 const running = duckdb("", "SELECT version()");
 assert("rows" in running && running.rows[0]![0] === VERSION, `the answers are DuckDB ${VERSION}'s, not ${JSON.stringify(running)}`);
 
 const lines = [JSON.stringify({ duckdb: VERSION })];
-for (const c of cases) {
-  const columns = randomized.has(c.id) ? CLICKBENCH_TYPES : "*";
+for (const c of cases()) {
+  const columns = c.randomized ? CLICKBENCH_TYPES : "*";
   assert(c.tables || c.file, `${c.id} names no file`);
   const tables = c.tables ?? { hits: [c.file!] };
   const view = Object.entries(tables)
@@ -160,36 +112,15 @@ for (const c of cases) {
       return `CREATE VIEW ${name} AS SELECT ${columns} FROM read_parquet([${list}]);`;
     })
     .join("\n");
-  if (randomized.has(c.id)) {
-    const written = c.duckdb ?? c.sql;
-    const { items, orderEnd } = topLevel(written);
-    const ties = Array.from({ length: items }, (_, index) => index + 1).join(", ");
-    const sql = orderEnd === undefined ? written : `${written.slice(0, orderEnd).trimEnd()}, ${ties} ${written.slice(orderEnd)}`;
-    lines.push(answerOf(c.id, view, sql, { ordered: orderEnd !== undefined || undefined }));
-    continue;
-  }
-  // A grouped LIMIT without ORDER BY has no one answer (the oracle checks it by members, or
-  // refuses one whose keys are not output columns): only its row count is checked.
-  const oracle = (() => {
-    try {
-      return oracleFor(c.sql);
-    } catch {
-      return undefined;
-    }
-  })();
-  const answer = oracle?.kind === "answer" ? oracle : undefined;
-  const sql = c.duckdb ?? answer?.sql ?? c.sql;
-  const check = c.check ?? (answer ? undefined : "count");
-  const ordered = answer?.ordered || undefined;
-  const estimates = answer && answer.estimates.length > 0 ? answer.estimates : undefined;
-  lines.push(answerOf(c.id, view, sql, { ordered, estimates, check }));
+  const { sql, marks } = asked(c);
+  lines.push(answerOf(c.id, view, sql, marks));
 }
 
 /** DuckDB's rows for `sql` over `view` as an answer line, with how they compare, or its error. */
-function answerOf(id: string, view: string, sql: string, compare: object): string {
+function answerOf(id: string, view: string, sql: string, marks: Marks): string {
   const answer = duckdb(view, sql);
-  return JSON.stringify("rows" in answer ? { id, ...compare, ...answer } : { id, ...answer });
+  return JSON.stringify("rows" in answer ? { id, ...marks, ...answer } : { id, ...answer });
 }
 
-fs.writeFileSync(path.join(DIR, "answers.jsonl"), lines.join("\n") + "\n");
-console.log(`${cases.length} answers from DuckDB ${VERSION}`);
+fs.writeFileSync(path.join(FEATURES, "answers.jsonl"), lines.join("\n") + "\n");
+console.log(`${lines.length - 1} answers from DuckDB ${VERSION}`);

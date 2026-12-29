@@ -7,7 +7,7 @@ use regex_automata::nfa::thompson::{self, WhichCaptures, NFA};
 use regex_automata::util::primitives::NonMaxUsize;
 use regex_automata::util::syntax;
 use regex_automata::{Input, PatternID};
-use regex_syntax::ast::{parse::Parser, Ast};
+use regex_syntax::ast::parse::Parser;
 use regex_syntax::hir::{Dot, Hir, HirKind, Look, Repetition};
 
 use super::plan::{plan_bytes, Plan};
@@ -121,7 +121,7 @@ impl Regex {
         let unparsed = || RegexError::NotARegex {
             pattern: pattern.into(),
         };
-        let ast = parsed(pattern).ok_or_else(unparsed)?;
+        let ast = Parser::new().parse(pattern).map_err(|_| unparsed())?;
         re2::unlike(pattern, &ast).map_err(|why| error(&why))?;
         let hir = syntax::parse(&re2::as_ascii(pattern)).map_err(|_| unparsed())?;
         let config = (thompson::Config::new())
@@ -222,14 +222,12 @@ fn before_dot_star_end(hir: &Hir) -> Option<Hir> {
 }
 
 /// Whether `pattern` is a regular expression, which one that [`Regex::new`] refuses may be, as
-/// `\B` and `\pL` are. DuckDB refuses one that is not too, but for some of RE2's own: `\Q..\E`,
-/// `\C`, octal numbers, and a `{` or a `[` that it reads as text.
+/// `\B` and `\pL` are, and what RE2 alone reads ([`re2::reads_on`]). DuckDB refuses one that is
+/// not too.
 pub fn parses(pattern: &str) -> bool {
-    parsed(pattern).is_some()
-}
-
-fn parsed(pattern: &str) -> Option<Ast> {
-    Parser::new().parse(pattern).ok()
+    Parser::new()
+        .parse(pattern)
+        .map_or_else(|err| re2::reads_on(&err), |_| true)
 }
 
 /// `REGEXP_REPLACE(text, pattern, replacement)`: matches replaced, as RE2 rewrites them.

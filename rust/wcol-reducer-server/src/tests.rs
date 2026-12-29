@@ -2,7 +2,7 @@ use super::*;
 use wcol_aggregate::{canonical_key_hash, frame, pack, schema, table};
 use wcol_data::catalog::{CatalogColumn, PhysicalType};
 use wcol_data::error::ErrorClass;
-use wcol_data::{encode_frame, FRAME_END};
+use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_exec::program::types::AggExpr;
 use wcol_exec::tasks::reduce::encode_program;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};

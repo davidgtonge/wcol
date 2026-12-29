@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use wcol::native_job::clock;
 use wcol_athena::{Athena, Beside, Here, Times};
 use wcol_data::error::{ErrorClass, TooLarge, WcolError, WcolResult};
 use wcol_http::{Connections, Method, Reply, Request};
@@ -325,6 +326,7 @@ impl Server {
             let sql = Sql {
                 text: &alone,
                 dialect: self.settings.dialect,
+                now: clock(),
             };
             self.engine.plan(&versions, sql, limits, until)
         })?;
@@ -532,12 +534,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../tests/fixtures/ranges/duckdb_ranges.parquet"
         );
-        let table = Table::Files(query::Table {
-            name: "t".into(),
-            files: vec![file.into()],
-            types: Vec::new(),
-            uncut: false,
-        });
+        let table = Table::Files(query::Table::new("t", vec![file.into()]));
         Server::new(Engine { remote: None }, Mode::Alone(vec![table]), settings).unwrap()
     }
 

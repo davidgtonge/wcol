@@ -448,7 +448,7 @@ fn joined_rows_go_on_through_the_hash_exchange() {
 }
 
 /// The program travels as `OP_JOIN` and back unchanged. A join on keys of two types, an
-/// integer and a text, or a float, is refused as the task opens.
+/// integer and a text, or DECIMALs of two scales, or a float, is refused as the task opens.
 #[test]
 fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     let mut program = program(2, 3, 512, RowSend::Coordinator);
@@ -477,6 +477,14 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
         let (_, mut body) = plan_operator(&bytes).unwrap();
         assert_eq!(decode_join_program(&mut body).unwrap(), program);
     }
+    let decimals = |scales: [u8; 2]| {
+        let mut program = program.clone();
+        for ((column, precision), scale) in [(0, 9), (2, 15)].into_iter().zip(scales) {
+            program.catalog[column].logical = Logical::Decimal { precision, scale };
+        }
+        program
+    };
+    assert!(JoinTask::open(&decimals([2, 2]), SLOT, RunParts::Any).is_ok());
     let mut text = program.clone();
     text.catalog[2].physical = PhysicalType::ByteArray;
     let mut types = program.clone();
@@ -484,7 +492,7 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     let mut float = program.clone();
     float.catalog[0].physical = PhysicalType::Double;
     float.catalog[2].physical = PhysicalType::Double;
-    for refused in [text, types, float] {
+    for refused in [text, types, float, decimals([2, 4])] {
         let Err(error) = JoinTask::open(&refused, SLOT, RunParts::Any) else {
             panic!("opened a join on {:?}", refused.keys);
         };
@@ -730,6 +738,115 @@ fn a_join_with_no_room_spills_and_sends_the_same_rows() {
             }
         }
     }
+}
+
+/// A build side's text that only the output reads comes to each joined row as its own: of few
+/// texts, sent as ids of one dictionary, and of more than a table makes ids of; NULL in some
+/// build rows, and in a row no build row matches; its producers' batches plain; and the join a
+/// part at a time once it spills, whose tables would each number the texts anew.
+#[test]
+fn a_build_side_s_texts_reach_the_rows_they_join() {
+    const ROWS: i64 = 20_000;
+    let side =
+        |n: i64, step: i64| -> Side { (0..n).map(|i| (Some(i * step % 24_001), i)).collect() };
+    let (build, probe) = (side(ROWS, 3), side(ROWS, 5));
+    let mut catalog = catalog();
+    let mut column = catalog[0].clone();
+    (column.name, column.physical) = ("text".into(), PhysicalType::ByteArray);
+    catalog.push(column);
+    for texts in [7, ROWS] {
+        // A build row's text, by its payload.
+        let text = |payload: i64| (payload % 11 != 0).then(|| format!("text {}", payload % texts));
+        let build_streams = (0..2).map(|port| {
+            let mine: Side = build.iter().copied().skip(port).step_by(2).collect();
+            let mut egress = RowBatchWcsEgress::new();
+            for chunk in mine.chunks(500) {
+                let of: Vec<Option<String>> = chunk.iter().map(|&(_, v)| text(v)).collect();
+                let (mut offsets, mut bytes) = (vec![0], Vec::new());
+                for text in &of {
+                    bytes.extend_from_slice(text.as_deref().unwrap_or("").as_bytes());
+                    offsets.push(bytes.len() as u32);
+                }
+                let present = of.iter().map(|text| u8::from(text.is_some())).collect();
+                let mut rows = batch(chunk, 5);
+                let column = OwnedColumn::utf8(7, offsets, bytes, present);
+                rows.append_columns(OwnedWcolBatch::of_columns(vec![column]).unwrap())
+                    .unwrap();
+                egress.push_batch(rows).unwrap();
+            }
+            egress.push_end().unwrap();
+            egress.drain_to_vec().unwrap()
+        });
+        let inputs: Vec<_> = build_streams.chain(streams(&probe, 2, 0)).collect();
+        for kind in [JoinKind::Inner, JoinKind::Left, JoinKind::Full] {
+            let mut program = program(2, 2, 1024, RowSend::Coordinator);
+            program.kind = kind;
+            program.catalog = catalog.clone();
+            program.sides.build.push(Renamed { from: 7, to: 5 });
+            program.output = ScanOutput::Rows(Rows {
+                columns: vec![3, 5],
+                keep: Keep::All,
+                send: RowSend::Coordinator,
+            });
+            let mut want: Vec<_> = oracle_by_key(kind, &build, &probe)
+                .map(|payload| (payload, payload.and_then(text)))
+                .collect();
+            want.sort_unstable();
+            for room in [u64::MAX, 0] {
+                let at = format!("{texts} texts, {kind:?}, {room} bytes");
+                let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
+                let (out, spilled) = run_within(&mut task, &inputs, 1, room).unwrap();
+                assert_eq!(spilled > 0, room == 0, "{at}");
+                let (mut got, ids) = payloads_and_texts(&out[0]);
+                got.sort_unstable();
+                assert!(got == want, "{at}");
+                assert_eq!(ids, texts == 7 && room > 0, "{at}: sent as ids");
+            }
+        }
+    }
+}
+
+/// The build payload of each row of a join of `kind`, by a map of the build rows' keys, each of
+/// one row; `None` for a probe row of no match.
+fn oracle_by_key(kind: JoinKind, build: &Side, probe: &Side) -> impl Iterator<Item = Option<i64>> {
+    let mut left: HashMap<Option<i64>, i64> = build.iter().copied().collect();
+    assert_eq!(left.len(), build.len(), "a build key of one row");
+    let mut rows: Vec<_> = probe.iter().map(|(key, _)| left.remove(key)).collect();
+    match kind {
+        JoinKind::Full => rows.extend(left.into_values().map(Some)),
+        _ => rows.retain(|row| row.is_some() || kind == JoinKind::Left),
+    }
+    rows.into_iter()
+}
+
+type PayloadAndText = (Option<i64>, Option<String>);
+
+/// Columns 3 and 5 of the rows of row frames `bytes`, and whether any texts came as ids: a
+/// stream sends rows plain until they are as many as their dictionary's entries.
+fn payloads_and_texts(bytes: &[u8]) -> (Vec<PayloadAndText>, bool) {
+    let mut ingress = RowBatchWcsIngress::new();
+    ingress.feed(bytes).unwrap();
+    ingress.finish_feed().unwrap();
+    let (mut rows, mut ids) = (Vec::new(), false);
+    for batch in ingress.take_batches() {
+        let mut views = Vec::new();
+        let view = batch.view_with(&mut views);
+        let column = |id: u32| view.columns.iter().find(|c| c.column() == id).unwrap();
+        let WcolColumn::I64 {
+            values, present, ..
+        } = *column(3)
+        else {
+            panic!("payloads are integers");
+        };
+        let texts = column(5);
+        ids |= matches!(texts, WcolColumn::DictId { .. });
+        rows.extend((0..view.row_count).map(|row| {
+            let text = (texts.present()[row] != 0)
+                .then(|| String::from_utf8(texts.text(row).to_vec()).unwrap());
+            ((present[row] != 0).then(|| values.get(row)), text)
+        }));
+    }
+    (rows, ids)
 }
 
 /// Build rows of one key have nowhere to go: with no room for them the join is refused, though

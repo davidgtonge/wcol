@@ -285,15 +285,14 @@ fn row_frames_decode_to_at_most_nine_times_their_bytes() {
     let entries = vec![&b"a"[..]; 200];
     let ids = (0..ROWS as u32).map(|row| row % 200).collect();
     let ids = OwnedColumn::dict_id(0, ids, vec![1; ROWS], dict_bytes(&entries));
-    for (name, columns, _rows) in [
+    for (name, columns) in [
         (
             "integers",
             vec![OwnedColumn::i64(0, small(), vec![1; ROWS])],
-            ROWS,
         ),
-        ("a wide row", wide.collect(), 1),
-        ("empty strings", vec![empty], ROWS),
-        ("dictionary ids", vec![ids], ROWS),
+        ("a wide row", wide.collect()),
+        ("empty strings", vec![empty]),
+        ("dictionary ids", vec![ids]),
     ] {
         let batch = OwnedWcolBatch::of_columns(columns).unwrap();
         let (wire, heap) = decoded_from(batch, 16 << 10);

@@ -4,7 +4,7 @@ use crate::plan::output_plan::{OutputDestination, OutputLayout};
 use crate::plan::refusal::Refusal;
 use crate::plan::table_files::TableFiles;
 use crate::plan::{
-    CrossSlot, FixedReducers, Merge, PhysicalPlannerConfig, Shape, Sink, WcolPhysicalPlan,
+    CrossSlot, Merge, PhysicalPlannerConfig, Reducers, Shape, Sink, WcolPhysicalPlan,
 };
 use std::path::PathBuf;
 use wcol_aggregate::Cut;
@@ -224,6 +224,19 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         partitions,
         "expected one parquet shard writer per range partition"
     );
+    // They are joined where the output plan asks for one file, and only there.
+    assert!(partitions > 1 && graph.joined_shards().is_empty());
+    for (layout, joined) in [
+        (OutputLayout::SingleFile, &shards[..]),
+        (OutputLayout::Partitioned, &[]),
+        (OutputLayout::Hive, &[]),
+    ] {
+        graph.output = Some(OutputPlan {
+            destination: under_a_prefix(),
+            layout,
+        });
+        assert_eq!(graph.joined_shards(), joined);
+    }
     // A writer that sends on is not a sink, so not a shard: no planned graph has one today.
     let sends_on = shards[0];
     graph.edges.push(ExecutionEdge {
@@ -253,7 +266,7 @@ fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
         cross_slot: CrossSlot::Thread,
         ..PhysicalPlannerConfig::for_coordinator(2)
     };
-    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(4).unwrap();
     let (exec, plan, _) = plan_with(
         "SELECT d, row_number() OVER (PARTITION BY p ORDER BY d) AS r FROM t ORDER BY r LIMIT 3",
         ("t", &footer),
@@ -322,7 +335,7 @@ fn a_partitioned_window_in_no_order_has_several_writers() {
             sink: Sink::Parquet(ExportFormat::plain(1024)),
             ..PhysicalPlannerConfig::for_coordinator(2)
         };
-        config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
+        config.hash_aggregate.reducers = Reducers::fixed(4).unwrap();
         config.hash_aggregate.max_shards = room;
         let (exec, ..) = plan_with(sql, ("t", &footer), 1024, &config).unwrap();
         let ExecutionPlan::Graph(graph) = exec else {
@@ -407,7 +420,7 @@ fn clickbench_plans(cross_slot: CrossSlot) -> Option<Vec<(String, ExecutionPlan)
         max_nodes: 4,
         ..PhysicalPlannerConfig::default()
     };
-    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(4).unwrap();
     let queries = include_str!("../../../../../scripts/clickbench-queries.tsv");
     let plans = queries
         .lines()
@@ -496,7 +509,7 @@ fn a_reducer_v2_cannot_run_is_refused() {
 #[test]
 fn a_job_whose_reducers_may_not_spill_is_refused_as_it_is_planned() {
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(2).unwrap();
     let mut plan = |spills| {
         config.hash_aggregate.group_spill_enabled = spills;
         let sql = "SELECT a, COUNT(*) FROM flat GROUP BY a";
@@ -612,7 +625,7 @@ fn scans_keep_only_the_smallest_groups_under_a_limit_by_key() {
 fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
     use wcol_exec::program::types::{AggExpr, AggKind};
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(2).unwrap();
     let (exec, _, _) = plan_with(
         "SELECT a, COUNT(*), COUNT(DISTINCT b) FROM flat GROUP BY a",
         ("flat", &flat_footer()),
@@ -724,7 +737,7 @@ fn built(
     Vec<wcol_exec::tasks::finalise::coordinator::CoordinatorStep>,
 ) {
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(FixedReducers::new(reducers).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(reducers).unwrap();
     config.sink = export_rows.map_or(Sink::ROWS, |rows| Sink::Parquet(ExportFormat::plain(rows)));
     let (exec, plan, _) = plan_with(sql, ("flat", &flat_footer()), 8, &config).unwrap();
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
@@ -778,7 +791,7 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
 fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(2).unwrap();
     config.hash_aggregate.spill_target = SpillTarget::HostShare;
     let (exec, _, _) = plan_with(sql, ("flat", &flat_footer()), 8, &config).unwrap();
     // No target of the plan's own: the host sizes each table to its share.
@@ -806,7 +819,7 @@ fn a_job_whose_groups_may_not_spill_is_refused_its_reducers() {
     let planned = |reducers| {
         let mut config = PhysicalPlannerConfig::default();
         config.hash_aggregate.group_spill_enabled = false;
-        config.hash_aggregate.reducers = FixedReducers::new(reducers).ok();
+        config.hash_aggregate.reducers = Reducers::fixed(reducers).unwrap();
         plan_with(sql, ("flat", &flat_footer()), 8, &config).map(drop)
     };
     planned(1).unwrap();
@@ -1097,7 +1110,7 @@ fn a_native_host_joins_complementary_families_a_partition_at_a_time() {
     let footer = open_plan(&path).unwrap().1;
     let planned = |sql: &str, cross_slot| {
         let mut config = PhysicalPlannerConfig::for_coordinator(32);
-        config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
+        config.hash_aggregate.reducers = Reducers::fixed(4).unwrap();
         config.cross_slot = cross_slot;
         let exec = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
         (scans(&exec.0).len() as u32, exec.0)
@@ -1187,7 +1200,7 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_grou
         max_nodes: 1,
         ..Default::default()
     };
-    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(2).unwrap();
     let planned = |key: &str| {
         let sql =
             format!("SELECT {key}, COUNT(DISTINCT URLHash), COUNT(*) FROM hits GROUP BY {key}");
@@ -1224,7 +1237,7 @@ fn whole_group_distinct_is_ranked_on_reducers() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let footer = open_plan(&path).unwrap().1;
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(4).unwrap();
     // The reducers' rank, and how every scan routes its pairs.
     let plan = |sql: &str| {
         let (exec, plan, _) = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
@@ -1260,7 +1273,7 @@ fn a_count_is_ranked_when_its_limits_ties_go_by_group_keys() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let footer = open_plan(&path).unwrap().1;
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(4).unwrap();
     let ranked = |sql: &str| {
         let (_, plan, _) = plan_with(sql, ("hits", &footer), 1024, &config).unwrap();
         rank(&plan)
@@ -1421,7 +1434,7 @@ fn under_a_prefix() -> OutputDestination {
 fn an_export_to_its_hosts_own_place_does_not_encode() {
     let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
     let output = one_file(OutputDestination::Host);
-    let export = attach_output_plan(exec, output, OutputFinalizer::None).unwrap();
+    let export = attach_output_plan(exec, output).unwrap();
     let error = encode_execution_plan_wire(&export).unwrap_err();
     assert_eq!(error.class(), wcol_data::error::ErrorClass::Bug);
 }
@@ -1430,23 +1443,20 @@ fn an_export_to_its_hosts_own_place_does_not_encode() {
 fn an_export_encodes_with_its_output_trailer() {
     let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
     let output = one_file(under_a_prefix());
-    let finalizer = OutputFinalizer::ConcatParquet {
-        partition_order: vec![3, 1, 2],
+    let trailer = |joined: &[u32]| {
+        let mut trailer = Vec::new();
+        encode_output_trailer(&mut trailer, Some(&output), joined).unwrap();
+        trailer
     };
-    let mut trailer = Vec::new();
-    encode_output_trailer(&mut trailer, Some(&output), &finalizer).unwrap();
-    // An output, single file, its bucket and prefix, then concat and its order.
-    let written = [
-        &[1, 0][..],
-        b"\x06\0\0\0bucket",
-        b"\x07\0\0\0jobs/1/",
-        &[1],
-        &[3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
-    ];
-    assert_eq!(trailer, written.concat());
-    let export = attach_output_plan(exec, output, finalizer).unwrap();
+    // An output, single file, its bucket and prefix, then whether shards are joined, and which.
+    let to = [&[1, 0][..], b"\x06\0\0\0bucket", b"\x07\0\0\0jobs/1/"].concat();
+    let joined = [1, 3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+    assert_eq!(trailer(&[3, 1, 2]), [&to[..], &joined].concat());
+    assert_eq!(trailer(&[]), [&to[..], &[0]].concat());
+    // Its one writer's file is the object.
+    let export = attach_output_plan(exec, output.clone()).unwrap();
     let wire = encode_execution_plan_wire(&export).unwrap();
-    assert!(wire.ends_with(&trailer));
+    assert!(wire.ends_with(&trailer(&[])));
 }
 
 /// An export is planned as scans; a footer's answer reaching its output plan is a bug.
@@ -1455,7 +1465,7 @@ fn a_footer_answer_given_an_output_plan_is_the_planners_bug() {
     use wcol_data::error::ErrorClass;
     let output = one_file(under_a_prefix());
     let footer = ExecutionPlan::Footer(Vec::new());
-    let error = attach_output_plan(footer, output, OutputFinalizer::None).unwrap_err();
+    let error = attach_output_plan(footer, output).unwrap_err();
     assert_eq!(
         (error.class(), error.as_str()),
         (ErrorClass::Bug, "a footer answer has no output plan")

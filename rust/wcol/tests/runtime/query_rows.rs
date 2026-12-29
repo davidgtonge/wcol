@@ -28,11 +28,9 @@ use wcol_plan::plan::ResultType;
 
 /// One, so that of rows that tie, a query's two runs keep the same.
 const THREADS: usize = 1;
-const LIMITS: Limits = Limits {
-    scans: 2,
-    memory: 1 << 30,
-};
+const LIMITS: Limits = Limits::new(2, 1 << 30);
 const HITS: &str = "data/hits_subset_500k.parquet";
+const ORDERS: &str = "tests/fixtures/features/orders.parquet";
 const DECIMALS: &str = "tests/fixtures/features/decimals.parquet";
 const BIGINTS: &str = "tests/fixtures/limits/duckdb_limits.parquet";
 /// Two hundred rows of hits, every column in dictionary ids, no page compressed.
@@ -44,21 +42,12 @@ fn root() -> PathBuf {
 
 /// Table `name` of `files` under the repository's root.
 fn table(name: &str, files: &[&str]) -> Table {
-    Table {
-        name: name.into(),
-        files: files.iter().map(|file| root().join(file)).collect(),
-        types: Vec::new(),
-        uncut: false,
-    }
+    Table::new(name, files.iter().map(|file| root().join(file)).collect())
 }
 
 /// `sql` over `tables`.
 fn query(tables: Vec<Table>, sql: &str) -> WcolResult<Query> {
-    Ok(Query {
-        tables: Arc::new(Tables::open(tables)?),
-        sql: sql.into(),
-        limits: LIMITS,
-    })
+    Ok(Query::new(Arc::new(Tables::open(tables)?), sql, LIMITS))
 }
 
 /// `sql` over table `hits`, one file.
@@ -244,7 +233,7 @@ fn run(asked: &Asked) -> Ended {
     if let Some(odd) = odd {
         return Wrong(format!("a value that is not of {odd}"));
     }
-    let planned = match query.planned() {
+    let planned = match query.planned(Threads::new(2)) {
         Ok(planned) => Arc::new(planned),
         Err(why) => return Wrong(format!("not planned: {why}")),
     };
@@ -341,6 +330,37 @@ fn a_value_beside_an_empty_subquery_is_of_its_columns_type() {
         let (columns, rows, odd) = rows(&open(DECIMALS, &sql).unwrap()).unwrap();
         assert_eq!((columns[0].ty.print(), odd), (print, None), "{sql}");
         assert_eq!(rows[0][0].as_f64(), Some(7.0), "{sql}");
+    }
+}
+
+/// An answer's columns are of one type whether a subquery of it has a value, has NULL or has no
+/// row.
+#[test]
+fn an_answers_types_do_not_depend_on_a_subquerys_rows() {
+    let columns = "id customer status day created_at seen_at sent_ms gift amount";
+    let ordered = columns.split(' ').map(|value| (ORDERS, value));
+    let decimals = ["m", "r * 2", "w", "x", "FLOOR(x)", "id"].map(|value| (DECIMALS, value));
+    for (file, value) in ordered.chain(decimals) {
+        let greatest = format!("(SELECT MAX({value}) FROM hits WHERE id < BOUND)");
+        let one = format!("(SELECT {value} FROM hits WHERE id = BOUND - 1)");
+        for sql in [
+            format!("SELECT id, {greatest} AS v FROM hits LIMIT 1"),
+            format!("SELECT id, {one} AS v FROM hits LIMIT 1"),
+            format!("SELECT id, COALESCE({greatest}, {one}) AS v FROM hits LIMIT 1"),
+            format!("SELECT COUNT(*) AS n, {greatest} AS v FROM hits"),
+            format!("SELECT {greatest} AS v"),
+            format!("SELECT {one} AS v"),
+        ] {
+            let [some, none] = [2, 0].map(|bound| {
+                let sql = sql.replace("BOUND", &bound.to_string());
+                let (columns, _, odd) = rows(&open(file, &sql).unwrap()).unwrap();
+                assert_eq!(odd, None, "{sql}");
+                columns.last().unwrap().ty
+            });
+            assert_eq!(some, none, "{sql}");
+            let boolean = some.print() == Print::Boolean;
+            assert_eq!(boolean, value == "gift", "{sql}");
+        }
     }
 }
 

@@ -12,6 +12,17 @@ fn expressions_round_trip() {
         ColumnExpr::Constant(Value::Float((-0.5f64).to_bits())),
         ColumnExpr::CharLength { text: 3 },
         ColumnExpr::Fingerprint { text: 3 },
+        ColumnExpr::Printed {
+            column: 3,
+            print: PrintedTime::Date,
+        },
+        ColumnExpr::Printed {
+            column: 300,
+            print: PrintedTime::Timestamp {
+                unit: TimeUnit::Nanos,
+                utc: true,
+            },
+        },
         ColumnExpr::FingerprintHigh { low: 4 },
         ColumnExpr::DatePart {
             column: 3,
@@ -32,6 +43,10 @@ fn expressions_round_trip() {
         ColumnExpr::Round {
             column: 3,
             places: -2,
+        },
+        ColumnExpr::AddDays {
+            column: 3,
+            days: 300,
         },
         ColumnExpr::Strftime {
             column: 3,
@@ -79,6 +94,10 @@ fn expressions_round_trip() {
             map: TextMap::Upper,
         },
         ColumnExpr::MapText {
+            text: 3,
+            map: TextMap::Md5,
+        },
+        ColumnExpr::MapText {
             text: 9,
             map: TextMap::Trim {
                 ends: Ends::End,
@@ -117,6 +136,18 @@ fn expressions_round_trip() {
         ColumnExpr::Cast {
             column: 4,
             to: CastTo::Float,
+        },
+        ColumnExpr::Cast {
+            column: 4,
+            to: CastTo::Digits(18),
+        },
+        ColumnExpr::Cast {
+            column: 4,
+            to: CastTo::TryDigits(0),
+        },
+        ColumnExpr::Cast {
+            column: 4,
+            to: CastTo::Shortened(3),
         },
         ColumnExpr::Day {
             column: 4,
@@ -196,4 +227,17 @@ fn a_day_is_a_cast_on_the_wire() {
     for (to, tag) in casts {
         assert_eq!(wire(ColumnExpr::Cast { column: 4, to }), [7, 9, 4, tag]);
     }
+    // One of an integer's digits is followed by how many.
+    let casts = [
+        (CastTo::Digits(18), [10, 18]),
+        (CastTo::TryDigits(0), [11, 0]),
+        (CastTo::Shortened(3), [12, 3]),
+    ];
+    for (to, [tag, digits]) in casts {
+        let wired = wire(ColumnExpr::Cast { column: 4, to });
+        assert_eq!(wired, [7, 9, 4, tag, digits]);
+    }
+    // 10^19 is past 64 bits.
+    let past = [7, 9, 4, 10, 19];
+    assert!(decode_computed(&mut Cursor::new(&past)).is_err());
 }

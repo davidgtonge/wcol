@@ -1,6 +1,7 @@
 use super::*;
 use wcol_exec::program::types::{KeyOrder, Rank, WindowFunction};
 use wcol_exec::tasks::reduce::program::SpillTarget;
+use wcol_parquet::Encoding;
 
 #[test]
 fn sort_and_limit_run_after_the_final_aggregate() {
@@ -199,34 +200,58 @@ fn sorted_export(
     filter: Vec<Predicate>,
     config: &PhysicalPlannerConfig,
 ) -> Result<Shape, PlaceError> {
-    let logical = WcolLogicalPlan {
-        sort: vec![SortKey {
-            target: SortTarget::Column(0),
-            order: KeyOrder::ASCENDING,
-        }],
-        filter,
-        ..scan(vec![0, 1])
+    let key = LeafStats {
+        int_range: bounds,
+        ..LeafStats::of(physical)
     };
+    export_sorted_by(vec![key], rows, &text_of(text_bytes), filter, config)
+}
+
+/// One of two chunks of plain texts, of `bytes` in both.
+fn text_of(bytes: u64) -> ChunkMeta {
+    ChunkMeta {
+        uncompressed: NonZeroU64::new(bytes / 2),
+        encodings: Some(Encoding::Plain.codes()),
+        ..chunk(0, 0, 0, 100)
+    }
+}
+
+/// The shape of an export of the columns `keys` tells of, sorted by each in turn, and of one of
+/// text after them, in chunks like `texts`: `rows` rows on two nodes that pass `filter`.
+fn export_sorted_by(
+    keys: Vec<LeafStats>,
+    rows: u64,
+    texts: &ChunkMeta,
+    filter: Vec<Predicate>,
+    config: &PhysicalPlannerConfig,
+) -> Result<Shape, PlaceError> {
+    let text = keys.len() as u32;
+    let key = |column| SortKey {
+        target: SortTarget::Column(column),
+        order: KeyOrder::ASCENDING,
+    };
+    let logical = WcolLogicalPlan {
+        sort: (0..text).map(key).collect(),
+        filter,
+        ..scan((0..=text).collect())
+    };
+    let columns = text + 1;
     let chunks = (0..2).flat_map(|row_group| {
-        [0, 1].map(|column| ChunkMeta {
-            rows: rows / 2,
-            uncompressed: NonZeroU64::new(if column == 1 { text_bytes / 2 } else { 4_000 }),
-            ..chunk(
+        (0..columns).map(move |column| {
+            let numbers = chunk(column, row_group, 0, 4_000);
+            let of = if column == text { texts } else { &numbers };
+            ChunkMeta {
                 column,
                 row_group,
-                u64::from(row_group * 2 + column) * 8_000,
-                100,
-            )
+                offset: u64::from(row_group * columns + column) * 8_000,
+                rows: rows / 2,
+                ..of.clone()
+            }
         })
     });
+    let text = LeafStats::of(PhysicalType::ByteArray);
     let meta = ParquetMetadataCatalog {
-        leaves: vec![
-            LeafStats {
-                int_range: bounds,
-                ..LeafStats::of(physical)
-            },
-            LeafStats::of(PhysicalType::ByteArray),
-        ],
+        leaves: keys.into_iter().chain([text]).collect(),
         ..catalog(chunks.collect())
     };
     lower_to_physical(&logical, &meta, config).map(|plan| placed(plan).shape)
@@ -287,6 +312,26 @@ fn range_workers_scale_with_the_rows_width_on_workers() {
     assert_eq!(native(1_000_000_000, 0), Ok(128));
 }
 
+/// A key of few values has a range worker for each of them, on each host, and one of one value
+/// has no ranges.
+#[test]
+fn a_key_of_few_values_has_fewer_range_workers() {
+    for cross_slot in [CrossSlot::DoRpcWcs, CrossSlot::Thread] {
+        let splits = |max| {
+            let key = (PhysicalType::Int64, Some((1, max)));
+            let exporting = exporting(cross_slot);
+            match sorted_export(key, 100_000_000, 0, Vec::new(), &exporting) {
+                Ok(Shape::RangeSort { splits, .. }) => Some(splits.concat()),
+                Ok(_) => None,
+                Err(error) => panic!("{error:?}"),
+            }
+        };
+        assert_eq!(splits(1), None);
+        assert_eq!(splits(2), Some(vec![Literal::Int(2)]));
+        assert_eq!(splits(3), Some(vec![Literal::Int(2), Literal::Int(3)]));
+    }
+}
+
 /// The native host has a range worker for each of its threads while its budget has room for them
 /// and the rows, and never fewer than the rows' count asks.
 #[test]
@@ -311,6 +356,95 @@ fn native_range_workers_are_one_a_thread_where_the_budget_has_room() {
     assert_eq!(workers(16, 1_000, 12 * worker, 32 * worker), 7);
     assert_eq!(workers(16, 1_000, 16 * worker, 32 * worker), 2);
     assert_eq!(workers(2, 100_000_000, 0, 32 * worker), 27);
+}
+
+/// An integer and then a number without bounds splits by the integer, but only where there is room
+/// for the workers beside all the rows, whose bytes the footer must tell: else one root sorts, as
+/// it has always had the memory for. Where one worker does not hold the rows, there is no root.
+#[test]
+fn a_key_without_bounds_splits_by_those_before_it_where_the_host_has_room() {
+    let worker = shard_bytes();
+    let keys = || {
+        let integer = LeafStats {
+            int_range: Some((0, 1 << 40)),
+            ..LeafStats::of(PhysicalType::Int64)
+        };
+        vec![integer, LeafStats::of(PhysicalType::Double)]
+    };
+    let workers = |rows, texts: &ChunkMeta, config: &PhysicalPlannerConfig| match export_sorted_by(
+        keys(),
+        rows,
+        texts,
+        Vec::new(),
+        config,
+    ) {
+        Ok(Shape::RangeSort { splits, .. }) => {
+            assert!(splits.iter().all(|split| split.len() == 1), "{splits:?}");
+            splits.len() + 1
+        }
+        Ok(Shape::Rows { .. }) => 1,
+        shape => panic!("{shape:?}"),
+    };
+    let native = |rows, texts: &ChunkMeta| {
+        let mut config = PhysicalPlannerConfig {
+            max_nodes: 5,
+            ..exporting(CrossSlot::Thread)
+        };
+        config.within(32 * worker);
+        workers(rows, texts, &config)
+    };
+    let few = text_of(worker);
+    assert_eq!(native(1_000, &few), 5);
+    // Twice the rows leave room for one, and the most rows split by their count alone have none.
+    assert_eq!(native(1_000, &text_of(16 * worker - 64_000)), 1);
+    assert_eq!(native(100_000_000, &few), 1);
+    // Texts that share bytes may take many times their pages', and the last has no size.
+    let encoded = |encodings| ChunkMeta {
+        encodings,
+        ..few.clone()
+    };
+    let shared = [
+        encoded(Some(Encoding::Dictionary.codes())),
+        encoded(Some(Encoding::DeltaByteArray.codes())),
+        encoded(None),
+        ChunkMeta {
+            dictionary_bytes: Some(100),
+            ..few.clone()
+        },
+        text_of(0),
+    ];
+    for texts in shared {
+        assert_eq!(native(1_000, &texts), 1, "{texts:?}");
+    }
+    // With no budget, no room is known.
+    assert_eq!(workers(1_000, &few, &exporting(CrossSlot::Thread)), 1);
+    let isolates = exporting(CrossSlot::DoRpcWcs);
+    assert_eq!(workers(1_000, &text_of(1 << 20), &isolates), 1);
+    assert_eq!(workers(1_000, &text_of(1 << 30), &isolates), 18);
+}
+
+/// A host with no room for so many asks for fewer, down to a sort at the root.
+#[test]
+fn native_range_workers_are_at_most_as_many_as_the_host_asks_for() {
+    let shape = |tasks| {
+        let mut config = exporting(CrossSlot::Thread);
+        config.at_most(tasks);
+        let integer = (PhysicalType::Int64, Some((0, 1 << 40)));
+        sorted_export(integer, 100_000_000, 0, Vec::new(), &config)
+    };
+    for tasks in [13, 2] {
+        let Ok(Shape::RangeSort { splits, .. }) = shape(tasks) else {
+            panic!("{tasks}: {:?}", shape(tasks));
+        };
+        assert_eq!(splits.len() + 1, tasks as usize);
+    }
+    for tasks in [1, 0] {
+        assert!(
+            matches!(shape(tasks), Ok(Shape::Rows { .. })),
+            "{:?}",
+            shape(tasks)
+        );
+    }
 }
 
 /// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.
@@ -349,7 +483,7 @@ fn native_fixed() -> PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
         ..PhysicalPlannerConfig::default()
     };
-    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
+    config.hash_aggregate.reducers = Reducers::fixed(4).unwrap();
     config
 }
 
@@ -377,7 +511,7 @@ fn windows_with_partition_keys_in_common_exchange_on_them() {
     workers.cross_slot = CrossSlot::DoRpcWcs;
     assert!(gathered(shared.clone(), &workers));
     let mut one = native_fixed();
-    one.hash_aggregate.reducers = Some(FixedReducers::new(1).unwrap());
+    one.hash_aggregate.reducers = Reducers::fixed(1).unwrap();
     assert!(gathered(shared, &one));
 }
 

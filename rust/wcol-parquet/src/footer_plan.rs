@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 pub use crate::footer::Leaf;
-use crate::footer::{self, PageRanges};
+use crate::footer::{self, FooterError, PageRanges};
 use compact_parquet_thrift::parquet::ColumnChunkInfo;
 use wcol_data::catalog::PhysicalType;
 
@@ -58,11 +58,11 @@ impl Plan {
 
 /// The plan of the metadata of a file of `file_size` bytes, checked as the scanner reads it. The
 /// metadata ends where the file's last 8 bytes, its length and magic, start.
-pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, FooterPlanError> {
+pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, FooterError> {
     let data_end = file_size
         .checked_sub(8)
         .and_then(|end| end.checked_sub(metadata.len() as u64))
-        .ok_or(footer::FooterError::Trailer)?;
+        .ok_or(FooterError::Trailer)?;
     let mut split_hints = Vec::new();
     let mut footer = footer::map_chunks(metadata, data_end, |info, pages| {
         let leaf = info.index as usize;
@@ -360,117 +360,9 @@ pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64
         .collect()
 }
 
-/// Why a file has no footer plan.
-#[derive(Debug)]
-pub enum FooterPlanError {
-    Footer(crate::footer::FooterError),
-}
-
-impl std::fmt::Display for FooterPlanError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Footer(err) => write!(f, "Parquet footer: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for FooterPlanError {}
-
-impl From<FooterPlanError> for wcol_data::error::WcolError {
-    fn from(value: FooterPlanError) -> Self {
-        use wcol_data::error::ErrorClass;
-        let class = match value {
-            // A valid file, which WCOL does not read.
-            FooterPlanError::Footer(footer::FooterError::ExternalFile) => ErrorClass::Refused,
-            FooterPlanError::Footer(_) => ErrorClass::BadInput,
-        };
-        Self::new(class, value.to_string())
-    }
-}
-
-impl From<crate::footer::FooterError> for FooterPlanError {
-    fn from(err: crate::footer::FooterError) -> Self {
-        Self::Footer(err)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::footer::FooterError;
-    use wcol_data::error::{ErrorClass, WcolError};
-
-    fn classed(error: FooterPlanError) -> (ErrorClass, String) {
-        let error = WcolError::from(error);
-        (error.class(), error.to_string())
-    }
-
-    #[test]
-    fn chunks_in_another_file_are_refused() {
-        assert_eq!(
-            classed(FooterError::ExternalFile.into()),
-            (
-                ErrorClass::Refused,
-                "Parquet footer: column chunks are stored in another file".into()
-            )
-        );
-    }
-
-    #[test]
-    fn a_damaged_footer_is_bad_input() {
-        assert_eq!(
-            classed(FooterError::Trailer.into()),
-            (
-                ErrorClass::BadInput,
-                "Parquet footer: the file does not end in PAR1 after a footer length that fits the file"
-                    .into()
-            )
-        );
-    }
-
-    /// The words are for the file's sender: none is a Rust name of ours, as `Footer(Thrift(..))`.
-    #[test]
-    fn every_failure_says_what_is_wrong_in_words() {
-        let thrift = compact_parquet_thrift::Error::EndOfInput;
-        let told = [
-            (
-                FooterError::Thrift(thrift),
-                "its Thrift is not well-formed: unexpected end of Thrift input",
-            ),
-            (
-                FooterError::RowGroup(2),
-                "row group 2 has a missing or negative row count, or not one chunk for each column",
-            ),
-            (
-                FooterError::Chunk {
-                    row_group: 1,
-                    column: 3,
-                },
-                "the chunk of column 3 in row group 1 has an offset, size, codec or type that is \
-                 missing or wrong, or lies outside the file's data",
-            ),
-            (
-                FooterError::Rows,
-                "the file's rows are not the sum of its row groups' rows",
-            ),
-        ];
-        for (error, words) in told {
-            let told = (ErrorClass::BadInput, format!("Parquet footer: {words}"));
-            assert_eq!(classed(error.into()), told);
-        }
-    }
-
-    /// As `footer::read` gives a physical type of a code the format does not define.
-    #[test]
-    fn a_physical_type_the_format_does_not_define_is_bad_input() {
-        assert_eq!(
-            classed(FooterError::Schema.into()),
-            (
-                ErrorClass::BadInput,
-                "Parquet footer: the schema is missing or not one WCOL can read".into()
-            )
-        );
-    }
 
     /// A row group of an INT32 leaf: its rows, and its footer's least, greatest and NULLs.
     type Group = (u64, Option<i64>, Option<i64>, Option<u64>);

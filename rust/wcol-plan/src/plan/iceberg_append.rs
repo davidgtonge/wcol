@@ -180,7 +180,7 @@ fn type_name(column_type: ColumnType) -> String {
 
 /// The data file of `length` bytes at `path`, as its footer describes it.
 fn new_file(path: String, length: u64, footer: &[u8], columns: &[Column]) -> WcolResult<NewFile> {
-    let plan = plan_footer(footer, length).map_err(|err| err.to_string())?;
+    let plan = plan_footer(footer, length).map_err(|err| format!("Parquet footer: {err}"))?;
     let ranges = leaf_int_ranges(plan.leaves.len(), &[&plan]);
     let leaves = plan.leaves.iter().zip(&plan.field_ids).enumerate();
     let columns = leaves

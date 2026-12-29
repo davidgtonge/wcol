@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "WCOL as a Python extension module: the native half of the `wcol` Python package (python/)"
 license = "MIT"
+publish = false
 
 [lints]
 workspace = true

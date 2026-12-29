@@ -8,9 +8,12 @@ use wcol_data::WcolColumn;
 use super::combine::{self, RowHashes};
 use super::topk::TopKOp;
 use super::{top_k_room, OpenError};
+use crate::kernels::sort::SORT_ROW_BYTES;
+use crate::kernels::window::window_row_bytes;
+use crate::program::types::Window;
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
-use crate::tasks::scan::program::{RowSend, Rows, ScanOutput};
+use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
 use crate::transport::port_budget::Slots;
 
 /// What a scan's or a join's output stage holds, `string_bytes` of room for a rows output's
@@ -111,9 +114,26 @@ fn row_output_bytes(
         #[cfg(feature = "kmeans")]
         RowSend::Resident(_) => 0,
     };
-    held.checked_add(SINK_BYTES)?
-        .checked_add(send)?
+    // A batch is ranked, and that let go, before the rows it keeps are copied.
+    let ranked = match &rows.keep {
+        Keep::First(window) => ranked_bytes(window, batch_rows)?.checked_add(string_bytes)?,
+        Keep::All | Keep::Any(_) | Keep::Top(_) => 0,
+    };
+    held.checked_add(send)?
+        .max(ranked)
+        .checked_add(SINK_BYTES)?
         .checked_add(views_bytes(columns))
+}
+
+/// What ranking a batch of `batch_rows` rows by `window` holds, besides its keys' text
+/// ([`first_rows`]): its keys, one of them twice as its column is gathered, their order and ranks,
+/// and the rows ranked and those kept.
+///
+/// [`first_rows`]: crate::kernels::window::first_rows
+fn ranked_bytes(window: &Window, batch_rows: usize) -> Option<usize> {
+    let row = SORT_ROW_BYTES + window_row_bytes(window) + 2 * size_of::<usize>();
+    let keys = rows_bytes(1, batch_rows, window.inputs().count() + 1)?;
+    keys.checked_add(batch_rows.checked_mul(row)?)
 }
 
 /// What splitting a batch of `batch_rows` rows of `columns` columns holds besides the batch

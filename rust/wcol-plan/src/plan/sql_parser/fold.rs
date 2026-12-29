@@ -5,11 +5,11 @@
 use super::plan::{
     exact_number, expr_to_literal, moved, timestamp, Exact, Interval, MICROS_PER_DAY,
 };
-use super::{CastKind, CastType, Expr, PlanError};
+use super::{BinOp, CastKind, CastType, Expr, PlanError};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use wcol_data::catalog::TimeUnit;
-use wcol_data::date::{days_from_text, shift};
+use wcol_data::date::{add_days, days_from_text, shift};
 use wcol_predicate::{CmpOp, Literal};
 
 /// `left || right` of two texts, or NULL beside one or another NULL.
@@ -18,15 +18,17 @@ pub(super) fn joined<'a>(left: &Expr<'a>, right: &Expr<'a>) -> Option<Expr<'a>> 
         (Expr::Str(left), Expr::Str(right)) => {
             Some(Expr::Str(Cow::Owned(format!("{left}{right}"))))
         }
-        (Expr::Null, Expr::Str(_) | Expr::Null) | (Expr::Str(_), Expr::Null) => Some(Expr::Null),
+        (Expr::Str(_), null) | (null, Expr::Str(_)) if null.is_null_literal() => Some(Expr::Null),
+        (left, right) if left.is_null_literal() && right.is_null_literal() => Some(Expr::Null),
         _ => None,
     }
 }
 
-/// `expr AS to`: itself where it is NULL, or a text cast to text.
+/// `expr AS to`: a text cast to text is itself, and NULL is of the last type it is cast to that
+/// WCOL has a column of.
 pub(super) fn cast<'a>(expr: Expr<'a>, to: CastType<'a>) -> Expr<'a> {
     match expr {
-        Expr::Null => expr,
+        null if null.is_null_literal() => Expr::null_as(to),
         Expr::Str(_) if to.kind == CastKind::Text => expr,
         _ => Expr::Cast {
             expr: Box::new(expr),
@@ -35,19 +37,39 @@ pub(super) fn cast<'a>(expr: Expr<'a>, to: CastType<'a>) -> Expr<'a> {
     }
 }
 
-/// The day `expr` is, counted from 1970-01-01: `DATE '2020-01-02'`, or a text cast to a DATE.
+/// The day `expr` is, counted from 1970-01-01: `DATE '2020-01-02'`, a text or a time ([`local`])
+/// cast to a DATE, or such a day and a whole number of days added to it or taken from it.
 pub(super) fn date(expr: &Expr<'_>) -> Option<i64> {
     match expr {
         Expr::Cast { expr, to } if to.kind == CastKind::Date => match expr.as_ref() {
             Expr::Str(text) => day(text),
+            time => Some(local(time)?.micros()?.div_euclid(MICROS_PER_DAY)),
+        },
+        Expr::Binary { op, left, right } => match (op, date(left), date(right)) {
+            (BinOp::Add, Some(day), None) => add_days(day, whole(right)?),
+            (BinOp::Add, None, Some(day)) => add_days(day, whole(left)?),
+            (BinOp::Sub, Some(day), None) => add_days(day, whole(right)?.checked_neg()?),
             _ => None,
         },
         _ => None,
     }
 }
 
+fn whole(expr: &Expr<'_>) -> Option<i64> {
+    match expr_to_literal(expr)? {
+        Literal::Int(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// The time `expr` is beside one without a time zone ([`time`]): a TIMESTAMPTZ's is that in UTC.
+pub(super) fn local(expr: &Expr<'_>) -> Option<Exact> {
+    time(expr, false).or_else(|| time(expr, true))
+}
+
 /// The seconds from 1970-01-01 that `expr` is: a text cast to a TIMESTAMPTZ if `utc`, and to a
-/// TIMESTAMP if not; or such a time, or a DATE, moved by an INTERVAL.
+/// TIMESTAMP if not; a TIMESTAMPTZ cast to a TIMESTAMP; or such a time, or a DATE, moved by an
+/// INTERVAL.
 pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
     if let Some((from, by)) = moved(expr) {
         return later(from, by, utc);
@@ -56,6 +78,7 @@ pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
         Expr::Cast { expr, to } if to.kind == (CastKind::Timestamp { utc }) => {
             match expr.as_ref() {
                 Expr::Str(text) => Some(timestamp(text, utc)?.read_in(TimeUnit::Micros)),
+                time if !utc => local(time),
                 _ => None,
             }
         }
@@ -63,12 +86,9 @@ pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
     }
 }
 
-/// `from` moved `by`. A DATE's midnight makes a TIMESTAMP without a time zone, as does none
-/// with one: the days and months an instant moves by are a time zone's.
+/// `from` moved `by`, a TIMESTAMPTZ by days and months of UTC. A DATE's midnight makes a TIMESTAMP
+/// without a time zone.
 fn later(from: &Expr<'_>, by: Interval, utc: bool) -> Option<Exact> {
-    if utc && (by.months != 0 || by.days != 0) {
-        return None;
-    }
     let micros = match date(from) {
         Some(days) if !utc => days.checked_mul(MICROS_PER_DAY)?,
         _ => time(from, utc)?.micros()?,
@@ -133,7 +153,17 @@ pub(super) fn holds(op: CmpOp, left: &Expr<'_>, right: &Expr<'_>) -> Result<bool
         Expr::Str(text) => day(text),
         expr => date(expr),
     };
-    let order = if date(left).is_some() || date(right).is_some() {
+    let zoned = [left, right].iter().any(|expr| time(expr, true).is_some());
+    let instant = |expr: &Expr<'_>| match expr {
+        Expr::Str(text) => timestamp(text, zoned)?.read_in(TimeUnit::Micros).micros(),
+        expr => date(expr).map_or_else(
+            || local(expr)?.micros(),
+            |days| days.checked_mul(MICROS_PER_DAY),
+        ),
+    };
+    let order = if local(left).is_some() || local(right).is_some() {
+        (instant(left).ok_or(TYPES)?).cmp(&instant(right).ok_or(TYPES)?)
+    } else if date(left).is_some() || date(right).is_some() {
         as_day(left).ok_or(TYPES)?.cmp(&as_day(right).ok_or(TYPES)?)
     } else {
         match (expr_to_literal(left), expr_to_literal(right)) {
@@ -187,9 +217,23 @@ mod tests {
         Expr::cast(text(day), "DATE")
     }
 
+    fn local(time: &str) -> Expr<'_> {
+        Expr::cast(text(time), "TIMESTAMP")
+    }
+
+    fn instant(time: &str) -> Expr<'_> {
+        Expr::cast(text(time), "TIMESTAMPTZ")
+    }
+
     #[test]
     fn a_text_cast_to_a_date_is_its_day() {
         assert_eq!(date(&date_of("1970-01-02")), Some(1));
+        let moved = |op, by| date(&Expr::binary(op, date_of("1970-01-02"), by));
+        assert_eq!(moved(BinOp::Add, Expr::Int(7)), Some(8));
+        assert_eq!(moved(BinOp::Sub, Expr::Int(7)), Some(-6));
+        assert_eq!(moved(BinOp::Sub, Expr::Int(1 << 31)), None);
+        assert_eq!(moved(BinOp::Mul, Expr::Int(7)), None);
+        assert_eq!(moved(BinOp::Sub, date_of("1970-01-02")), None);
         assert_eq!(date(&date_of("1969-12-31 23:59:59")), Some(-1));
         for other in ["1970-13-01", "1970-1-2", "1970-01-02x", ""] {
             assert_eq!(date(&date_of(other)), None, "{other:?}");
@@ -222,6 +266,25 @@ mod tests {
             (text("a"), Gt, text("B"), true),
             (date_of("2020-01-02"), LtEq, date_of("2020-01-01"), false),
             (date_of("2020-01-02"), Eq, text("2020-01-02 00:00:00"), true),
+            // A DATE and a TIMESTAMP beside a TIMESTAMPTZ are times of UTC.
+            (
+                date_of("2020-01-02"),
+                Eq,
+                instant("2020-01-02 01:00:00+01"),
+                true,
+            ),
+            (
+                local("2020-01-02 00:00:01"),
+                Gt,
+                instant("2020-01-02"),
+                true,
+            ),
+            (
+                instant("2020-01-02"),
+                Lt,
+                text("2020-01-02 00:00:00-01"),
+                true,
+            ),
         ] {
             let found = holds(op, &left, &right);
             assert_eq!(found, Ok(expected), "{left:?} {op:?} {right:?}");
@@ -240,7 +303,9 @@ mod tests {
         assert_eq!(joined(&text("a"), &text("%")), Some(text("a%")));
         assert_eq!(joined(&text("a"), &Expr::Null), Some(Expr::Null));
         assert_eq!(joined(&text("a"), &Expr::Int(1)), None);
-        assert_eq!(cast(Expr::Null, CastType::named("DATE")), Expr::Null);
+        let [day, words] = ["DATE", "VARCHAR"].map(|to| cast(Expr::Null, CastType::named(to)));
+        assert_eq!(cast(words, CastType::named("DATE")), day);
+        assert_eq!(day, Expr::cast(Expr::Null, "DATE"));
         assert_eq!(cast(text("a"), CastType::named("VARCHAR")), text("a"));
     }
 }

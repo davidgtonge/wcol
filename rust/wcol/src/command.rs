@@ -1,3 +1,5 @@
+//! For WCOL's own crates, and hidden from the docs: programs ask a [`query`](crate::query).
+//!
 //! The `wcol` command: one SQL query over Parquet or CSV files on the native host. What it takes,
 //! what it prints and how it exits are in `docs/command.md`. The binary and the npm package's
 //! `wcol` both call [`run`].
@@ -40,27 +42,22 @@ fn answer(
     let started = Instant::now();
     let (tables, asked) = open(args.tables.clone())?;
     let scans = || tables.scans(takes.on.workers(), takes.budget);
-    let limits = Limits {
-        scans: args.settings.nodes.map_or_else(scans, NonZeroU32::get),
-        memory: takes.budget,
-    };
+    let scans = args.settings.nodes.map_or_else(scans, NonZeroU32::get);
+    let limits = Limits::new(scans, takes.budget);
     let executor = match takes.on {
         On::Own => Executor::Single(Order::Tiers),
         On::Workers(workers) => Executor::Threads(tables.threads(workers.get())),
     };
-    let query = Query {
-        tables: Arc::new(tables),
-        sql: args.sql.clone(),
-        limits,
-    };
-    let (tasks, wrote) = match &args.output {
+    let query = Query::new(Arc::new(tables), &args.sql, limits);
+    let (tasks, most_tasks, wrote) = match &args.output {
         None => {
             let ran = query.json(args.settings.row_cap, executor)?;
             writeln!(out, "{}", ran.json)
                 .and_then(|()| out.flush())
                 .map_err(|err| unprinted("writing the answer", err))?;
             let tasks = ran.graphs.iter().map(|graph| graph.kinds.len()).sum();
-            (tasks, String::new())
+            let most_tasks = (ran.graphs.iter().filter_map(|graph| graph.most_tasks)).min();
+            (tasks, most_tasks, String::new())
         }
         Some(Output {
             target,
@@ -74,12 +71,17 @@ fn answer(
                 ", {} rows, {} bytes, {} file{s}",
                 wrote.rows, wrote.bytes, wrote.files
             );
-            (ran.tasks, wrote)
+            (ran.tasks, ran.most_tasks, wrote)
         }
     };
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let (on, asked) = (takes.on, asked());
-    Ok(format!("{ms:.1} ms, {tasks} tasks on {on}{wrote}{asked}"))
+    let fewer = most_tasks.map_or(String::new(), |most| {
+        format!(", at most {most} at a stage to fit the memory")
+    });
+    Ok(format!(
+        "{ms:.1} ms, {tasks} tasks on {on}{fewer}{wrote}{asked}"
+    ))
 }
 
 /// Open `tables`, and what then says how much was asked of servers for them, if anything.

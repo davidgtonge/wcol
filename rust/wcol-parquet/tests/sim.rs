@@ -114,7 +114,7 @@ fn scan_bounded(
     mut to: impl FnMut(&Batch) -> Option<Predicate>,
 ) -> Result<Counters, Error> {
     let (window, batch_rows, columns) = (config.window, config.batch_rows, config.columns.len());
-    let rows_of = footer.row_groups.clone();
+    let rows_of = footer.row_groups().to_vec();
     let mut scanner = Scanner::new(footer, config, fusion)?;
     let (mut in_flight, mut finished) = (Vec::new(), Vec::new());
     let (mut asked, mut given, mut answer) = (None, 0, Vec::new());
@@ -370,7 +370,7 @@ fn synthetic_files_decode_to_what_was_written() {
 fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
     let (bytes, footer) = read_file(path);
     let mut goldens = oracle::Goldens::of(path);
-    let order: Vec<usize> = (0..footer.row_groups.len()).collect();
+    let order: Vec<usize> = (0..footer.row_groups().len()).collect();
     for leaf in 0..footer.leaves().len() {
         let longest = goldens.longest(leaf);
         let largest = order
@@ -450,7 +450,7 @@ fn truncated_files_end_in_rows_or_an_error() {
     let (mut scans, mut errors) = (0, 0);
     for path in fixtures() {
         let (file, footer) = read_file(&path);
-        let (columns, groups) = (footer.leaves().len(), footer.row_groups.len());
+        let (columns, groups) = (footer.leaves().len(), footer.row_groups().len());
         let chunks = || (0..groups).flat_map(|g| (0..columns).map(move |c| (g, c)));
         let end = |(g, c)| footer.chunk(g, c).start + footer.chunk(g, c).len;
         let data_end = chunks().map(end).max().unwrap();
@@ -520,14 +520,15 @@ fn rows_the_pages_do_not_hold_are_errors() {
     let (mut more, mut fewer, mut empty) = (0, 0, 0);
     for _ in 0..300 {
         let (file, config, order) = synthetic(&mut rng);
-        let mut footer = file.footer;
         let g = order[rng.below(order.len() as u64) as usize];
-        let written = footer.row_groups[g];
+        let (leaves, mut rows, chunks) = file.footer.into_parts();
+        let written = rows[g];
         let fewer_rows = written > 1 && rng.one_in(2);
-        footer.row_groups[g] = match fewer_rows {
+        rows[g] = match fewer_rows {
             true => written - 1,
             false => written + 1,
         };
+        let footer = Footer::new(leaves, rows, chunks).unwrap();
         let expected = |problem| match (written, fewer_rows) {
             (0, _) => true,
             (_, true) => matches!(problem, Problem::Rows | Problem::Bytes),
@@ -578,8 +579,8 @@ fn a_page_past_the_rows_after_lent_values_is_an_error() {
         file.dictionary_bytes(),
         file.string_bytes(&[0], 0),
     );
-    let mut footer = file.footer.clone();
-    footer.row_groups[0] = 39;
+    let (leaves, _, chunks) = file.footer.clone().into_parts();
+    let footer = Footer::new(leaves, vec![39], chunks).unwrap();
     let config = Config {
         batch_rows: 1000,
         ..config(&mut rng, vec![0], budgets)
@@ -834,6 +835,13 @@ fn settings_that_cannot_work_are_errors() {
         ),
         (
             Config {
+                string_bytes: u32::MAX as usize + 1,
+                ..config.clone()
+            },
+            Setting::StringBytes,
+        ),
+        (
+            Config {
                 queued_row_groups: 0,
                 ..config.clone()
             },
@@ -915,6 +923,26 @@ fn predicates_the_scanner_cannot_evaluate_are_errors() {
     }
 }
 
+/// A role is for each planned column, or for none: with fewer or more, one would be a guess.
+#[test]
+fn roles_for_some_of_the_columns_are_an_error() {
+    let mut rng = Rng(35);
+    let (file, config, _) = synthetic(&mut rng);
+    let n = config.columns.len();
+    for roles in 0..n + 2 {
+        let fusion = Fusion {
+            roles: vec![ColumnRole::Materialize; roles],
+            ..Fusion::default()
+        };
+        let built = Scanner::new(file.footer.clone(), config.clone(), fusion).map(drop);
+        let expected = match roles == 0 || roles == n {
+            true => Ok(()),
+            false => Err(Error::Config(Setting::Fusion)),
+        };
+        assert_eq!(built, expected, "{roles} roles for {n} columns");
+    }
+}
+
 /// A planned column the scanner cannot decode, or one of its chunks, is an error naming it, found
 /// before anything is allocated; planning the other columns alone works.
 #[test]
@@ -975,7 +1003,7 @@ fn row_groups_are_asked_for_as_soon_as_there_is_room() {
     let mut checked = 0;
     while checked < 100 {
         let (file, config, _) = synthetic(&mut rng);
-        let rows_of = file.footer.row_groups.clone();
+        let rows_of = file.footer.row_groups().to_vec();
         let groups = rows_of.len();
         if groups < 3 || rows_of.contains(&0) {
             continue;

@@ -11,13 +11,17 @@
 mod jobs;
 
 use std::fs::File;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use jobs::{fixture_path, hits_subset_path, table_answer, FileRun};
 use serde_json::Value;
+use wcol::export::{Exported, Progress, Target, Unfinished};
 use wcol::native_job::{footer, json_job, plan, run_job, JobRun, NativeTable, Runner};
+use wcol::query::{Limits, Query, Table, Tables};
 use wcol_data::error::{ErrorClass, WcolResult};
-use wcol_host::run_native::{Executor, Order, Source, Threads};
+use wcol_host::run_native::{check_budget, Executor, NativeError, Order, Source, Threads};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
@@ -235,6 +239,25 @@ fn a_scan_splits_long_text_keys_within_its_room() {
     }
 }
 
+/// A scan that ranks its rows by a text key holds the copies it ranks within the room it asks for
+/// its text, whether it sends them to window tasks or, with no partition, to the root alone.
+#[test]
+fn a_scan_ranks_long_text_keys_within_its_room() {
+    for window in [
+        "PARTITION BY URL ORDER BY EventTime",
+        "ORDER BY URL, Referer, Title",
+    ] {
+        let sql = format!(
+            "SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER ({window}) AS rn FROM hits) t WHERE rn = 1"
+        );
+        for batch_rows in [BATCH_ROWS / 4, BATCH_ROWS] {
+            if let Err(why) = run_batches(&sql, 1, Executor::Single(Order::Tiers), batch_rows) {
+                panic!("{window} in batches of {batch_rows}: {why}");
+            }
+        }
+    }
+}
+
 /// A scan of several computations, one for each COUNT(DISTINCT)'s column, holds each one's own
 /// state within its floor.
 #[test]
@@ -319,6 +342,33 @@ fn answer(sql: &str, budget: Option<u64>, on: (Executor, Option<u32>)) -> WcolRe
     answer_of(sql, 1, budget, on)
 }
 
+/// The request for `sql` over `file`, the hits subset, as [`answer_of`] plans it.
+fn request(
+    file: &File,
+    sql: &str,
+    nodes: u32,
+    budget: Option<u64>,
+    tasks: Option<u32>,
+) -> PlanRequest {
+    let job = json_job(
+        &[NativeTable::one("hits")],
+        sql,
+        ROW_CAP,
+        PlannerHints::native(budget),
+    );
+    PlanRequest {
+        max_nodes: nodes,
+        batch_rows: BATCH_ROWS,
+        job,
+        files: vec![TableFile::Parquet(footer(file).unwrap())],
+        iceberg: Vec::new(),
+        append: None,
+        statistics: Vec::new(),
+        min_bytes_per_node: None,
+        hash_reducers: tasks,
+    }
+}
+
 /// [`answer`], with at most `nodes` scans.
 fn answer_of(
     sql: &str,
@@ -327,23 +377,7 @@ fn answer_of(
     (executor, tasks): (Executor, Option<u32>),
 ) -> WcolResult<JobRun> {
     let file = File::open(hits_subset_path()).unwrap();
-    let job = json_job(
-        &[NativeTable::one("hits")],
-        sql,
-        ROW_CAP,
-        PlannerHints::native(budget),
-    );
-    let request = PlanRequest {
-        max_nodes: nodes,
-        batch_rows: BATCH_ROWS,
-        job,
-        files: vec![TableFile::Parquet(footer(&file).unwrap())],
-        iceberg: Vec::new(),
-        append: None,
-        statistics: Vec::new(),
-        min_bytes_per_node: None,
-        hash_reducers: tasks,
-    };
+    let request = request(&file, sql, nodes, budget, tasks);
     let sources = [Source::File(&file)];
     let on = Runner {
         memory: budget.unwrap_or(u64::MAX),
@@ -638,4 +672,139 @@ fn many_tiny_files_are_read_in_little_memory() {
     };
     let (four, many) = (ran(4), ran(400));
     assert!(many <= four + 400 * 1024, "{four} bytes, then {many}");
+}
+
+/// A join and a grouping whose tasks' floors do not fit are planned again with fewer tasks, and
+/// answer from there as with no limit, spilling. Where one task has no room either, or the job
+/// fixes how many there are, the refusal gives the least a run needs, under what the plan as it
+/// first was asked for: it counts none of the room a sort under a limit may do without.
+#[test]
+fn a_graph_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
+    let join = "SELECT a.UserID, COUNT(*) AS n, COUNT(DISTINCT b.URL) AS u FROM hits a \
+                JOIN hits b ON a.WatchID = b.WatchID GROUP BY a.UserID \
+                ORDER BY n DESC, a.UserID LIMIT 10";
+    let group = "SELECT WatchID, COUNT(*) AS n, SUM(ResolutionWidth) AS w FROM hits \
+                 GROUP BY WatchID ORDER BY n DESC, WatchID LIMIT 10";
+    let one = Executor::from(Order::Tiers);
+    let file = File::open(hits_subset_path()).unwrap();
+    // What the first plan's floors are, where they are over `budget`.
+    let first = |sql: &str, budget: u64, tasks| {
+        let job = plan(&request(&file, sql, 4, Some(budget), tasks)).unwrap();
+        match check_budget(job.exec(), one, budget) {
+            Err(NativeError::OverBudget { floors, .. }) => floors,
+            fits => panic!("{sql} within {budget}: {fits:?}"),
+        }
+    };
+    for (sql, budget, most) in [(join, 100 << 20, 2), (group, 40 << 20, 1)] {
+        first(sql, budget, None);
+        let whole = answer_of(sql, 4, None, (one, None)).unwrap();
+        let [graph] = whole.graphs.as_slice() else {
+            panic!("{sql} has a step");
+        };
+        assert_eq!(graph.most_tasks, None);
+        let ran = answer_of(sql, 4, Some(budget), (one, None)).unwrap();
+        assert_eq!(ran.json, whole.json, "{sql}");
+        assert_eq!(ran.graphs[0].most_tasks, Some(most), "{sql}");
+        assert!(ran.graphs[0].run.spilled_bytes > 0, "{sql}");
+    }
+    for (sql, budget, tasks) in [(join, 48 << 20, None), (group, 40 << 20, Some(8))] {
+        let refused = answer_of(sql, 4, Some(budget), (one, tasks)).err().unwrap();
+        assert_eq!(refused.class(), ErrorClass::Refused);
+        let least: u64 = refused
+            .to_string()
+            .split(' ')
+            .find_map(|word| word.parse().ok())
+            .unwrap();
+        assert!(
+            (budget..first(sql, budget, tasks)).contains(&least),
+            "{sql}: {refused}"
+        );
+    }
+}
+
+/// So is a sorted export, down to one root. A range worker, or the root, holds all its rows, so one
+/// of more than fit is refused as they come: this binary fails a task that holds more than it was
+/// granted with an error of another class.
+#[test]
+fn a_sorted_export_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
+    let tables = Tables::open(vec![Table::new("hits", vec![hits_subset_path()])]).unwrap();
+    let tables = Arc::new(tables);
+    let path = std::env::temp_dir().join(format!("wcol-sorted-{}.parquet", std::process::id()));
+    // The sorted rows, and the most tasks a stage was given.
+    let export = |sql: &str, budget: u64| -> WcolResult<(String, Option<u32>)> {
+        let ran = Query::new(Arc::clone(&tables), sql, Limits::new(2, budget)).export(
+            Target::File(path.clone()),
+            None,
+            Threads::new(2).into(),
+            &AtomicBool::new(false),
+            |target| Unfinished::begin(target, &Progress::default()),
+        );
+        ran.map(|Exported { most_tasks, .. }| {
+            let read = FileRun {
+                table: "t",
+                types: &[],
+                batch_rows: BATCH_ROWS,
+                nodes: 1,
+                executor: Order::Tiers.into(),
+                budget: None,
+                hash_reducers: None,
+            };
+            let rows = table_answer(&path, "SELECT * FROM t", &read).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            (rows, most_tasks)
+        })
+    };
+    let rare = "SELECT WatchID, URL FROM hits WHERE UserID % 5000 = 0 ORDER BY WatchID";
+    let every = "SELECT WatchID, URL FROM hits ORDER BY WatchID";
+    let whole = |sql| {
+        let (rows, most) = export(sql, 4 << 30).unwrap();
+        assert_eq!(most, None);
+        rows
+    };
+    assert_eq!(export(rare, 96 << 20).unwrap(), (whole(rare), Some(1)));
+    let every_row = whole(every);
+    for mib in (64..=256).step_by(16) {
+        match export(every, mib << 20) {
+            Ok((rows, _)) => assert!(rows == every_row, "{mib} MiB"),
+            Err(why) => assert_eq!(why.class(), ErrorClass::Refused, "{mib} MiB: {why}"),
+        }
+    }
+}
+
+/// More memory never refuses what less answered: a graph of more tasks a stage is taken only once it
+/// leaves room past its floors for a page of long texts, which its scan has no other place for.
+/// With floors that only fit, this was refused within 88 to 108 MiB and 140 to 144.
+#[test]
+fn more_memory_does_not_refuse_a_join_of_long_texts() {
+    let folder = std::env::temp_dir().join(format!("wcol-long-texts-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let [long, joined] = ["long.parquet", "joined.parquet"].map(|name| folder.join(name));
+    let hits = || Table::new("hits", vec![hits_subset_path()]);
+    let write = |tables, sql: &str, to: &Path, budget: u64| {
+        let query = Query::new(
+            Arc::new(Tables::open(tables).unwrap()),
+            sql,
+            Limits::new(1, budget),
+        );
+        query.export(
+            Target::File(to.to_path_buf()),
+            None,
+            Order::Tiers.into(),
+            &AtomicBool::new(false),
+            |target| Unfinished::begin(target, &Progress::default()),
+        )
+    };
+    let texts = "SELECT WatchID, CONCAT(URL, URL, URL, URL, URL, URL, URL, URL) AS s FROM hits \
+                 WHERE WatchID % 4 = 0";
+    write(vec![hits()], texts, &long, 4 << 30).unwrap();
+    let join = "SELECT a.WatchID, COUNT(*) AS n, MAX(b.s) AS s FROM hits a \
+                LEFT JOIN long b ON a.WatchID = b.WatchID GROUP BY a.WatchID";
+    for (mib, most) in [(80, 1), (88, 1), (108, 1), (140, 2), (144, 2), (168, 4)] {
+        let tables = vec![hits(), Table::new("long", vec![long.clone()])];
+        let ran = write(tables, join, &joined, mib << 20)
+            .unwrap_or_else(|why| panic!("{mib} MiB: {why}"));
+        assert_eq!(ran.most_tasks, Some(most), "{mib} MiB");
+        std::fs::remove_file(&joined).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }

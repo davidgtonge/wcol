@@ -26,7 +26,9 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_predicate::Predicate;
 
 use super::program::{JoinKind, JoinProgram, KeyPair, Renamed, Sides};
-use super::table::{key_text, no_rows, table_bytes, BuildTable, JOINED_TEXT_BYTES, KEY_PART_BYTES};
+use super::table::{
+    key_text, no_rows, table_bytes, with_text_ids, BuildTable, JOINED_TEXT_BYTES, KEY_PART_BYTES,
+};
 use crate::kernels::compute::{Computing, Limits};
 use crate::kernels::filter::BatchFilter;
 use crate::kernels::sort::SORT_ROW_BYTES;
@@ -79,6 +81,8 @@ pub struct JoinTask {
     /// Each side's columns, no rows: its table's rows if no build row arrives, and what a FULL
     /// join's build rows of no match have NULL.
     no_rows: Sides<OwnedWcolBatch>,
+    /// The build side's columns that go to the output and nowhere else ([`only_sent`]).
+    only_sent: Vec<u32>,
     build_hashes: RowHashes,
     probe_hashes: RowHashes,
     sending: Sending,
@@ -137,7 +141,7 @@ impl Held {
 const BUILD: usize = 0;
 
 /// What a join gives the columns it computes: its joined batches, of the probe side's
-/// dictionaries and the build side's plain text.
+/// dictionaries and the build side's plain text, which it keeps so for them ([`only_sent`]).
 const COMPUTED_LIMITS: fn(usize) -> Limits = |batch_rows| Limits {
     batch_rows,
     dictionary_bytes: 1 << 20,
@@ -211,6 +215,7 @@ impl JoinTask {
             stage: Stage::Holding(Held::default()),
             spill: RowSpill::new(vec![build_key, probe_key], run_parts),
             no_rows,
+            only_sent: only_sent(program),
             sending: Sending::new(output, computing, residual, filter),
             room: Room::new(BUILD_FLOOR_BYTES + row_spill::FLOOR_BYTES),
         })
@@ -457,10 +462,15 @@ impl JoinTask {
         // The NULL row goes with the last chunk: pushed to them all in one batch, it would
         // double that batch's vectors.
         if let Some(last) = chunks.last_mut() {
-            last.push_null_row()?;
+            last.push_null_row();
         }
         let rows = OwnedWcolBatch::concat(&chunks.iter().collect::<Vec<_>>())?;
         drop(chunks);
+        // A second part's table would have dictionaries of its own for the same scopes.
+        let rows = match self.spill.any() {
+            true => rows,
+            false => with_text_ids(rows, &self.only_sent)?,
+        };
         let table = BuildTable::new(rows, &self.key, &mut self.build_hashes)?;
         self.stage = Stage::Probing(Box::new(Probing {
             table,
@@ -499,6 +509,18 @@ fn predicates(
         return Err("a join's predicates the batch kernel does not run".into());
     }
     Ok(filter.map(|filter| TaskFilter::new(filter, batch_rows)))
+}
+
+/// The columns of `program`'s build side that only its output reads. Those a key, a predicate or a
+/// computed column reads stay plain: a kernel works out each entry of a dictionary again in each
+/// scope, though the scope's rows have few of them.
+fn only_sent(program: &JoinProgram) -> Vec<u32> {
+    let keys = program.keys.iter().map(|pair| pair.build);
+    let tested = (program.residual.iter().chain(&program.filter)).flat_map(Predicate::columns);
+    let computed = (program.computed.iter()).flat_map(|column| column.expr.inputs());
+    let read: Vec<u32> = keys.chain(tested).chain(computed).collect();
+    let build = program.sides.build.iter().map(|column| column.to);
+    build.filter(|column| !read.contains(column)).collect()
 }
 
 /// Whether `computed` computes column `id`.

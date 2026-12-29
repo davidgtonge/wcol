@@ -10,8 +10,9 @@
 //! - rows of the groups the plan's keep keeps, as HAVING does, in its [order](GroupOrder): its
 //!   sort, then group-key order (NULL first, then by value), so the result does not depend on
 //!   how groups were split across frames. An order
-//!   with no sort streams instead: each take is a frame's rows, in group-key order within it,
-//!   and under a limit, the groups within it as they land: a LIMIT without ORDER BY may return
+//!   with no sort streams instead: each take is a frame's rows, in group-key order within it, or
+//!   as the reducer wrote them where the order is [free](GroupOrder::free), and under a limit,
+//!   the groups within it as they land: a LIMIT without ORDER BY may return
 //!   any rows (see [`FinalValues::streams`] for how its columns are typed);
 //! - a count (COUNT(*), COUNT, COUNT(DISTINCT), approx distinct's rounded estimate) is `i64`
 //!   and never NULL;
@@ -74,6 +75,8 @@ pub(crate) struct GroupOrder {
     sort: Vec<RowSortKey>,
     skip: u64,
     fetch: Option<u64>,
+    /// Without a sort, a frame's rows need not be in group-key order.
+    free: bool,
 }
 
 impl GroupOrder {
@@ -83,6 +86,7 @@ impl GroupOrder {
         sort: Vec::new(),
         skip: 0,
         fetch: None,
+        free: false,
     };
 
     /// The order a merge's final values take from `steps`, and the steps left to its tail: the
@@ -129,6 +133,12 @@ impl GroupOrder {
     pub(crate) fn keeping(self, keep: Option<u32>) -> Self {
         Self { keep, ..self }
     }
+
+    /// This order, of rows whose reader is promised only the order the plan's sort gives them:
+    /// a Parquet file's. An answer's come in group-key order within a frame all the same.
+    pub(crate) fn free(self) -> Self {
+        Self { free: true, ..self }
+    }
 }
 
 /// What the groups since the last take, kept or dropped, said of a column's type.
@@ -152,7 +162,8 @@ pub(crate) struct FinalValues {
     kinds: Vec<(Resolved, bool)>,
     columns: Vec<PlainCol>,
     rows: usize,
-    /// The rows' order, on column slots: the plan's sort, then the group key's parts.
+    /// The rows' order, on column slots: the plan's sort, then the group key's parts. None where
+    /// a frame's rows stay as they landed.
     order: Vec<(usize, RowSortKey)>,
     skip: usize,
     /// At most how many rows past `skip` the rows are; `None`: every one.
@@ -202,7 +213,9 @@ impl FinalValues {
         {
             return Err(format!("sort column {} was not decoded", key.column).into());
         }
-        let group_key = (0..parts).map(|part| {
+        let unsorted = order.free && order.sort.is_empty();
+        let ties = if unsorted { 0 } else { parts };
+        let group_key = (0..ties).map(|part| {
             let key = RowSortKey {
                 column: part as u32,
                 order: KeyOrder {
@@ -384,7 +397,7 @@ impl FinalValues {
         }
         let made = (columns.iter().zip(&seen)).map(|(column, seen)| match &column.data {
             ColData::Wide(values) if seen.past_i64 => ordered_decimals(column, values, order),
-            _ => ordered(column, order),
+            _ => ordered(&columns, column, order),
         });
         (made.collect::<Result<_, _>>())
             .and_then(|made| OwnedWcolBatch::of_rows(order.len(), made))
@@ -416,7 +429,7 @@ impl FinalValues {
             .iter()
             .map(|column| match &column.data {
                 ColData::Bytes { bytes, .. } => bytes.len(),
-                ColData::I64(_) | ColData::F64(_) | ColData::Wide(_) => 0,
+                ColData::I64(_) | ColData::F64(_) | ColData::Wide(_) | ColData::Picked { .. } => 0,
             })
             .sum();
         let row = size_of::<usize>() + row_width(&self.kinds, Lies::InBatch);
@@ -488,6 +501,7 @@ fn truncate(column: &mut PlainCol, rows: usize) {
             offsets.truncate(rows + 1);
             bytes.truncate(offsets[rows] as usize);
         }
+        ColData::Picked { rows: picked, .. } => picked.truncate(rows),
     }
 }
 
@@ -518,6 +532,7 @@ fn retain(column: &mut PlainCol, kept: &[usize]) {
             offsets.truncate(kept.len() + 1);
             bytes.truncate(end);
         }
+        ColData::Picked { rows, .. } => retain_values(rows, kept),
     }
 }
 
@@ -644,6 +659,7 @@ fn vector_bytes(column: &PlainCol) -> usize {
             ColData::F64(values) => most(values),
             ColData::Wide(values) => most(values),
             ColData::Bytes { offsets, bytes } => most(offsets) + most(bytes),
+            ColData::Picked { rows, .. } => most(rows),
         }
 }
 

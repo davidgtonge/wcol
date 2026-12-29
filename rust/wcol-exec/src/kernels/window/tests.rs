@@ -166,11 +166,40 @@ fn rows_go_on_in_the_order_they_came() {
     assert_eq!(cells(&out, 0), cells(&rows[0], 0));
 }
 
+/// Windows beside each other, with the same keys as the last or not: each as it is alone.
+#[test]
+fn windows_that_share_keys_have_the_values_each_has_alone() {
+    let rows = [batch(&[P, O])];
+    let by = [key(1, false)];
+    let running = Frame::Rows {
+        start: None,
+        end: Some(0),
+    };
+    let windows = [
+        window(ranked(Rank::RowNumber), &[0], &by),
+        window(aggregate(Sum(1), running), &[0], &by),
+        window(ranked(Rank::RowNumber), &[0], &[key(1, true)]),
+        window(ranked(Rank::Rank), &[], &by),
+        window(ranked(Rank::DenseRank), &[0], &by),
+    ];
+    let beside: Vec<Window> = (10..)
+        .zip(&windows)
+        .map(|(column, window)| Window {
+            column,
+            ..window.clone()
+        })
+        .collect();
+    let out = window_rows(&rows, &beside).unwrap();
+    for (window, beside) in windows.into_iter().zip(&beside) {
+        assert_eq!(cells(&out, beside.column), run(&rows, window).1);
+    }
+}
+
 /// A limit keeps the rows a rank numbers up to it: ROW_NUMBER as many as it says, of rows tied
 /// on the order those that came first; RANK every row tied with the last; DENSE_RANK every row
 /// of as many values. NULLs are tied, and last, in a partition of their own too. Cut as the
-/// rows come, a batch or several at a time, they are the rows kept of them all at once, ranked
-/// alike.
+/// rows come, a batch or several at a time, or each batch by itself before any is copied, they
+/// are the rows kept of them all at once, ranked alike.
 #[test]
 fn a_limit_keeps_the_first_rows_of_each_partition() {
     // Partition 1: 7 three times, 5 twice, NULL twice; partition 2: NULL twice; NULL's: 1.
@@ -304,6 +333,11 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
                 held = vec![cut(held, &limited).unwrap()];
             }
             assert_eq!(kept(&held, &limited), expected, "{limited:?} by {step}");
+            let firsts: Vec<_> = (0..10)
+                .step_by(step)
+                .map(|at| firsts(&rows(at..(at + step).min(10)), None, &limited))
+                .collect();
+            assert_eq!(kept(&firsts, &limited), expected, "{limited:?} each {step}");
         }
     }
 }
@@ -312,6 +346,49 @@ fn a_limit_keeps_the_first_rows_of_each_partition() {
 fn add(rows: &mut OwnedWcolBatch, column: OwnedColumn) {
     rows.append_columns(OwnedWcolBatch::of_columns(vec![column]).unwrap())
         .unwrap();
+}
+
+/// A column of texts, `None` a NULL.
+fn text(column: u32, values: &[Option<impl AsRef<str>>]) -> OwnedColumn {
+    let (mut offsets, mut bytes) = (vec![0], Vec::new());
+    for value in values {
+        bytes.extend(value.iter().flat_map(|value| value.as_ref().bytes()));
+        offsets.push(bytes.len() as u32);
+    }
+    let present = values.iter().map(|v| u8::from(v.is_some())).collect();
+    OwnedColumn::utf8(column, offsets, bytes, present)
+}
+
+/// The rows of `batch` [`first_rows`] keeps, copied.
+fn firsts(batch: &OwnedWcolBatch, selected: Option<&[u32]>, window: &Window) -> OwnedWcolBatch {
+    let mut buf = Vec::new();
+    let view = batch.view_with(&mut buf);
+    let first = first_rows(&view, selected, window).unwrap();
+    OwnedWcolBatch::from_view(&view, first.words()).unwrap()
+}
+
+/// A rank of a batch's rows is of those its selection keeps, in partitions of text too: a row it
+/// drops takes no other's place, and stays dropped.
+#[test]
+fn the_first_rows_are_of_those_selected() {
+    let mut rows = batch(&[&[Some(4), Some(1), Some(3), Some(2), Some(9)]]);
+    let text = b"abaabb".to_vec();
+    add(
+        &mut rows,
+        OwnedColumn::utf8(1, vec![0, 1, 2, 3, 4, 6], text, vec![1; 5]),
+    );
+    let limited = window(first(Rank::RowNumber, 1), &[1], &[key(0, false)]);
+    // "a" has 4, 3 and 2, "b" 1 and "bb" 9.
+    let all = firsts(&rows, None, &limited);
+    assert_eq!(cells(&all, 0), strings(&["1", "2", "9"]));
+    let mut selected = SelectionMask::with_rows(5);
+    for row in [0, 2, 4] {
+        selected.set_selected(row, true);
+    }
+    let some = firsts(&rows, selected.words(), &limited);
+    assert_eq!(cells(&some, 0), strings(&["3", "9"]));
+    let none = SelectionMask::with_rows(5);
+    assert_eq!(firsts(&rows, none.words(), &limited).row_count(), 0);
 }
 
 /// A rank beside a limited one, of its partition and order, ranks the rows it keeps as it does
@@ -555,6 +632,162 @@ fn a_shift_past_its_partition_reads_its_default() {
     assert!((refused.err()).is_some_and(|err| err.as_str().contains("not of its column's type")));
 }
 
+/// A window of texts holds which row's each row has, not the texts, and those of its default
+/// are the row's own. A window, a sort and a hash of it read the texts, and its rows leave a
+/// batch at a time by what they take written out.
+#[test]
+fn a_window_of_texts_holds_none() {
+    let long = "x".repeat(1000);
+    let name = [Some("b"), None, Some(&*long), Some("a")];
+    let other = [Some("own"), Some(""), None, Some("a")];
+    let id = [Some(0), Some(1), Some(2), Some(3)];
+    let mut batch = batch(&[&id]);
+    add(&mut batch, text(1, &name));
+    add(&mut batch, text(2, &other));
+    let shift = |column, by, default| WindowFunction::Shift {
+        column,
+        by,
+        default,
+    };
+    let greatest = WindowFunction::Pick {
+        column: 1,
+        row: Pick::Greatest,
+        frame: Frame::PARTITION,
+    };
+    let windows = [
+        (5, shift(1, -1, Some(2))),
+        (6, greatest),
+        // Of a window's texts, and one ordered by them.
+        (7, shift(5, 1, Some(6))),
+    ]
+    .map(|(column, function)| Window {
+        column,
+        ..window(function, &[], &[key(0, false)])
+    });
+    let by_lag = Window {
+        column: 8,
+        ..window(ranked(Rank::Rank), &[], &[key(5, true)])
+    };
+    let mut rows = GatheredRows::gather(vec![batch], &[]).unwrap();
+    add_windows(&mut rows, &windows).unwrap();
+    add_windows(&mut rows, &[by_lag]).unwrap();
+    for column in &rows.columns[3..6] {
+        assert!(matches!(column.data, ColData::Picked { .. }));
+    }
+    let hashes = |column| rows.hashes(&[column]).unwrap();
+    assert_eq!(hashes(5)[1], hashes(1)[0]);
+    assert_eq!(hashes(6)[0], hashes(1)[2]);
+
+    let (mut lag, mut lead, mut ranks, mut batches) = (Vec::new(), Vec::new(), Vec::new(), 0);
+    while let Some(out) = rows.next_batch(2500).unwrap() {
+        lag.extend(cells(&out, 5));
+        lead.extend(cells(&out, 7));
+        ranks.extend(cells(&out, 8));
+        assert_eq!(cells(&out, 6), vec![long.clone(); out.row_count()]);
+        batches += 1;
+    }
+    assert_eq!(lag, strings(&["own", "b", "NULL", &long]));
+    assert_eq!(lead, strings(&["b", "NULL", &long, &long]));
+    assert_eq!(ranks, strings(&["2", "3", "4", "1"]));
+    // Each row takes over 1,000 bytes, though the columns read hold them once.
+    assert_eq!(batches, 3);
+}
+
+/// Rows that leave after their windows have the values they would in the order they came, in the
+/// first window's order; and those that came in it, that a limit cuts, or of which the windows
+/// read few columns, are not copied.
+#[test]
+fn rows_that_leave_are_put_in_the_first_windows_order_once() {
+    let n: i64 = 500;
+    let ids: Vec<_> = (0..n).map(|at| Some(at * 263 % n)).collect();
+    let of = |value: fn(i64) -> Option<i64>| -> Vec<_> {
+        (ids.iter()).map(|id| value(id.unwrap())).collect()
+    };
+    let names: Vec<_> = (ids.iter())
+        .map(|id| (id.unwrap() % 7 != 0).then(|| "n".repeat(id.unwrap() as usize % 11)))
+        .collect();
+    let names: Vec<_> = names.iter().map(Option::as_deref).collect();
+    let part = of(|id| (id % 5 != 0).then_some(id % 13));
+    let mut rows = batch(&[&ids, &part, &of(|id| Some(id * id % 17))]);
+    add(&mut rows, text(3, &names));
+
+    let lag = WindowFunction::Shift {
+        column: 3,
+        by: -1,
+        default: None,
+    };
+    let sum = aggregate(Sum(2), Frame::PARTITION);
+    let windows = [
+        (4, window(ranked(Rank::RowNumber), &[1], &[key(0, true)])),
+        (5, window(lag, &[1], &[key(0, true)])),
+        (6, window(sum, &[2], &[])),
+        (7, window(lag, &[], &[key(2, false), key(0, false)])),
+    ]
+    .map(|(column, window)| Window { column, ..window });
+    let first = |most| Window {
+        column: 4,
+        ..window(first(Rank::RowNumber, most), &[1], &[key(0, true)])
+    };
+
+    let values = |rows: &mut GatheredRows| match &rows.columns[0].data {
+        ColData::I64(values) => values.as_ptr(),
+        _ => panic!("integers"),
+    };
+    let run = |rows: &OwnedWcolBatch, windows: &[Window], add: Add| {
+        let mut rows = GatheredRows::gather(vec![rows.clone()], &[]).unwrap();
+        let came = values(&mut rows);
+        add(&mut rows, windows).unwrap();
+        let copied = values(&mut rows) != came;
+        (rows.next_batch(usize::MAX).unwrap().unwrap(), copied)
+    };
+    type Add = fn(&mut GatheredRows, &[Window]) -> WcolResult<()>;
+    let by_id = |batch: &OwnedWcolBatch, columns: std::ops::Range<u32>| {
+        let mut rows = vec![Vec::new(); batch.row_count()];
+        for column in columns {
+            for (row, cell) in rows.iter_mut().zip(cells(batch, column)) {
+                row.push(cell);
+            }
+        }
+        rows.sort();
+        rows
+    };
+
+    let (plain, copied) = run(&rows, &windows, add_windows);
+    assert!(!copied);
+    let (arranged, copied) = run(&rows, &windows, add_last_windows);
+    assert!(copied);
+    assert_eq!(by_id(&arranged, 0..8), by_id(&plain, 0..8));
+
+    let mut in_order = arranged.clone();
+    for _ in &windows {
+        in_order.drop_last_column();
+    }
+    let (again, copied) = run(&in_order, &windows, add_last_windows);
+    assert!(!copied);
+    assert_eq!(cells(&again, 0), cells(&arranged, 0));
+
+    let (few, copied) = run(&rows, &windows[..1], add_last_windows);
+    assert!(!copied);
+    assert_eq!(cells(&few, 0), cells(&plain, 0));
+
+    let (cut, copied) = run(&rows, &[first(2)], add_last_windows);
+    assert!(!copied);
+    let kept: Vec<_> = (by_id(&plain, 0..5).into_iter())
+        .filter(|row| ["1", "2"].contains(&row[4].as_str()))
+        .collect();
+    assert_eq!(by_id(&cut, 0..5), kept);
+}
+
+#[test]
+fn rows_kept_are_arranged_though_they_lie_in_order() {
+    let mut rows = GatheredRows::gather(vec![batch(&[P, O])], &[]).unwrap();
+    rows.keep(vec![0, 2, 5]);
+    rows.arrange(&rows.order()).unwrap();
+    let out = rows.next_batch(usize::MAX).unwrap().unwrap();
+    assert_eq!(cells(&out, 0), strings(&["1", "1", "2"]));
+    assert_eq!(cells(&out, 1), strings(&["5", "7", "NULL"]));
+}
+
 /// The bounds of ROWS frames before, around and after a row, and past its partition's edges.
 const BOUNDS: [Option<i64>; 8] = [
     None,
@@ -649,8 +882,8 @@ fn a_rows_frame_slides_as_its_rows_add_up() {
     }
 }
 
-/// The first and last row of a ROWS frame, and its least and greatest value, are those a scan of
-/// the frame finds: NULLs are rows, but never the least or greatest, and NULL without a row.
+/// The first and last row of a ROWS frame, its least and greatest value, and its first and last,
+/// are those a scan of the frame finds: NULLs are rows, but no value, and NULL without a row.
 #[test]
 fn a_pick_is_a_row_of_its_frame() {
     let n = 120;
@@ -666,12 +899,23 @@ fn a_pick_is_a_row_of_its_frame() {
         &mut rows,
         OwnedColumn::f64(3, floats, v.iter().map(|v| u8::from(v.is_some())).collect()),
     );
+    // As texts of one length, whose bytes order as the numbers do.
+    let padded = |value: i64| format!("{:03}", value + 100);
+    let texts: Vec<_> = v.iter().map(|v| v.map(padded)).collect();
+    add(&mut rows, text(4, &texts));
     let rows = [rows];
     for start in BOUNDS {
         for end in BOUNDS {
-            for (pick, column) in [Pick::First, Pick::Last, Pick::Least, Pick::Greatest]
-                .into_iter()
-                .flat_map(|pick| [(pick, 2), (pick, 3)])
+            for (pick, column) in [
+                Pick::First,
+                Pick::Last,
+                Pick::Least,
+                Pick::Greatest,
+                Pick::FirstPresent,
+                Pick::LastPresent,
+            ]
+            .into_iter()
+            .flat_map(|pick| [(pick, 2), (pick, 3), (pick, 4)])
             {
                 let expect: Vec<String> = (0..n as usize)
                     .map(|row| {
@@ -682,8 +926,14 @@ fn a_pick_is_a_row_of_its_frame() {
                             Pick::Last => values.next_back().flatten(),
                             Pick::Least => values.flatten().min(),
                             Pick::Greatest => values.flatten().max(),
+                            Pick::FirstPresent => values.flatten().next(),
+                            Pick::LastPresent => values.flatten().next_back(),
                         };
-                        value.map_or("NULL".to_string(), |value| value.to_string())
+                        let print = |value: i64| match column {
+                            4 => padded(value),
+                            _ => value.to_string(),
+                        };
+                        value.map_or("NULL".to_string(), print)
                     })
                     .collect();
                 let function = WindowFunction::Pick {
@@ -760,9 +1010,13 @@ fn a_float_sum_keeps_nothing_of_the_rows_that_left_its_frame() {
 /// A value written to a column that has no room for it fails: it would be a zero.
 #[test]
 fn a_value_goes_only_in_a_column_of_its_type() {
-    let mut ranks = Values::of(ranked(Rank::Rank), None, 1).unwrap();
+    let of = |function| {
+        let window = window(function, &[], &[]);
+        Values::of(function, &Reads::of(&[], &window).unwrap(), 1).unwrap()
+    };
+    let mut ranks = of(ranked(Rank::Rank));
     assert!(ranks.set_int(0, 2).is_ok() && ranks.set_float(0, 0.5, 1).is_err());
-    let mut shares = Values::of(WindowFunction::CumeDist, None, 1).unwrap();
+    let mut shares = of(WindowFunction::CumeDist);
     assert!(shares.set_float(0, 0.5, 1).is_ok() && shares.set_int(0, 2).is_err());
 }
 

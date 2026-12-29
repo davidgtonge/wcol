@@ -19,6 +19,7 @@ pub(crate) use wire::{take_byte_list, take_job, take_u32};
 use crate::plan::refusal::{bad_input, refused};
 use core::num::NonZeroU32;
 use export::plan_export;
+pub(crate) use export::table_format;
 #[cfg(feature = "kmeans")]
 use model::plan_model;
 use tables::job_tables;
@@ -35,10 +36,11 @@ use crate::plan::job::{
 };
 use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
+use crate::plan::made_rows::one_row;
 use crate::plan::output_plan::OutputDestination;
 use crate::plan::physical_plan::{
-    CrossSlot, FixedReducers, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig,
-    ReadWindow, Sink, WcolPhysicalPlan, NATIVE_GATHER_GROUP_BYTES,
+    CrossSlot, GroupBytes, ParquetMetadataCatalog, PhysicalPlannerConfig, ReadWindow, Reducers,
+    Sink, WcolPhysicalPlan, NATIVE_GATHER_GROUP_BYTES,
 };
 #[cfg(feature = "native")]
 use crate::plan::query_dispatch::{parse_arranged, place_logical_job};
@@ -46,10 +48,11 @@ use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery, Table,
 };
 use crate::plan::result::check_exported;
+use crate::plan::sources::{SourceTable, Sources};
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
 #[cfg(feature = "native")]
 use crate::plan::sql_parser::{result_types, ResultType};
-use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
+use crate::plan::subquery::{answer_subqueries, Answered};
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
 use wcol_data::error::{WcolError, WcolResult};
@@ -71,6 +74,17 @@ pub enum JobPlan {
     Json(Stage, JsonGraph),
     /// A graph of a Parquet export.
     Parquet(Stage, ParquetGraph),
+}
+
+impl JobPlan {
+    /// The graph it runs, or the footers' answer.
+    pub fn exec(&self) -> &ExecutionPlan {
+        match self {
+            Self::CreateModel { exec, .. }
+            | Self::Json(_, JsonGraph { exec, .. })
+            | Self::Parquet(_, ParquetGraph { exec, .. }) => exec,
+        }
+    }
 }
 
 /// Where a graph comes among its job's.
@@ -148,7 +162,18 @@ fn needs_iceberg(request: &JobRequest) -> bool {
 /// ([`Stage::Step`]) gave in the order they ran: root rows, or a table's footers. Planned again
 /// from the job alone, as each was: a new attempt runs every step again.
 pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
-    json_at_root(plan_graph(host, steps)?, host.job.hints.host)
+    plan_next_within(host, steps, None)
+}
+
+/// [`plan_next`], with at most `most_tasks` tasks in each stage of that graph but its scans, for a
+/// host without the memory to open more, or with one and no set that a join implies where that is
+/// none. A count that the job fixes stays.
+pub fn plan_next_within(
+    host: &PlanRequest,
+    steps: &[&[u8]],
+    most_tasks: Option<u32>,
+) -> WcolResult<JobPlan> {
+    json_at_root(plan_graph(host, steps, most_tasks)?, host.job.hints.host)
 }
 
 /// `plan`, a JSON job's last graph made to write the client JSON where its root can.
@@ -177,7 +202,7 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
         tables.push((table.as_str(), columns.collect()));
     }
     let names = Names::default();
-    let written = parse_arranged(host.job.written(sql), &sources.shapes(), &names)?;
+    let written = parse_arranged(host.job.written(sql), &sources.shapes(), &names, None)?;
     let types = result_types(&written, tables).map_err(sql_error)?;
     if types.len() != columns.len() {
         return Err(format!("{} types for {} columns", types.len(), columns.len()).into());
@@ -188,11 +213,15 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
         .collect())
 }
 
-/// [`plan_next`] for a host that hands a JSON job's rows on, typed ([`answer_types`]): every sink
-/// of its last graph sends some of them as row frames, one if they are in order.
+/// [`plan_next_within`] for a host that hands a JSON job's rows on, typed ([`answer_types`]):
+/// every sink of its last graph sends some of them as row frames, one if they are in order.
 #[cfg(feature = "native")]
-pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
-    let mut plan = plan_graph(host, steps)?;
+pub fn plan_rows(
+    host: &PlanRequest,
+    steps: &[&[u8]],
+    most_tasks: Option<u32>,
+) -> WcolResult<JobPlan> {
+    let mut plan = plan_graph(host, steps, most_tasks)?;
     if let JobPlan::Json(Stage::Last, graph) = &mut plan {
         crate::plan::execution_graph::write_rows_at_producers(&mut graph.exec);
     }
@@ -209,7 +238,11 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
         return Err("only a JSON job's answer has columns".into());
     };
     let batch_rows = host.batch_rows;
-    let config = job_config(host)?;
+    // What a join implies changes no column.
+    let config = PhysicalPlannerConfig {
+        graph_rows: None,
+        ..job_config(host)?
+    };
     let mut sources = job_tables(host)?;
     let sql = job.written(sql);
     match next_graph(sql, &mut sources, &[], batch_rows, &config, None)? {
@@ -222,8 +255,8 @@ pub fn answer_columns(host: &PlanRequest) -> WcolResult<Option<Vec<ResultColumn>
     }
 }
 
-/// The next graph of [`plan_next`], a JSON job's last with a root that sends row frames.
-fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
+/// The next graph of [`plan_next_within`], a JSON job's last with a root that sends row frames.
+fn plan_graph(host: &PlanRequest, steps: &[&[u8]], most_tasks: Option<u32>) -> WcolResult<JobPlan> {
     let &PlanRequest {
         max_nodes, ref job, ..
     } = host;
@@ -233,7 +266,10 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
             "max_nodes {max_nodes} exceeds host limit of {host_stream_cap} input streams per node"
         )));
     }
-    let config = job_config(host)?;
+    let mut config = job_config(host)?;
+    if let Some(tasks) = most_tasks {
+        config.at_most(tasks);
+    }
     match &job.request {
         #[cfg(not(feature = "kmeans"))]
         JobRequest::CreateModel { .. } => Err(refused(
@@ -403,7 +439,7 @@ fn next_graph<'s>(
     late: Option<Sink>,
 ) -> WcolResult<Next<'s>> {
     let names = Names::default();
-    let written = parse_sql(sql, &sources.shapes(), &names)?;
+    let written = parse_sql(sql, &sources.shapes(), &names, config.graph_rows)?;
     let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
     let (written, answers, steps) = match answered {
         Answered::All(written, answers, steps) => (written, answers, steps),
@@ -412,12 +448,12 @@ fn next_graph<'s>(
         }
     };
     if let Some((exec, columns)) = one_row(&written, &answers)? {
-        return Ok(Next::OneRow(exec, columns));
+        return last(Next::OneRow(exec, columns), steps);
     }
     let (query, items) = inline(&written, &answers).map_err(sql_error)?;
     if let Reads::Join(_) = query.from {
         let join = plan_join(query, &items, sources)?;
-        return Ok(Next::Query(Planned::Join(Box::new(join))));
+        return last(Next::Query(Planned::Join(Box::new(join))), steps);
     }
     let table = sources.table(one_table(&query)?)?;
     let files = table.files();
@@ -438,26 +474,33 @@ fn next_graph<'s>(
     if let Some(Sink::Parquet(_)) = late {
         check_exported(&planned.1)?;
     }
+    let read = table.planned()?;
     // A few of a column's most counted groups, as far as the query says, are an aggregate's, so
     // no late read picks its rows. The table's statistics judge the rest.
     if let (Some(Sink::Rows { .. }), Some(_)) = (late, top_counts(&planned.0)) {
-        return next_of_top_counts(planned, table, steps, batch_rows, config);
+        return next_of_top_counts(planned, read, table, steps, batch_rows, config);
     }
-    let start = table.places().start;
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {
-        (Some(_), []) => match plan_late_pick(&planned, objects, start, batch_rows, config)? {
+        (Some(_), []) => match plan_late_pick(&planned, &read, batch_rows, config)? {
             Some((exec, plan, columns)) => {
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
-            None => Ok(Next::whole(planned, table.planned()?, table)),
+            None => Ok(Next::whole(planned, read, table)),
         },
         (Some(sink), [picked]) => {
             let (exec, columns) =
-                plan_late_read(&planned, objects, start, picked, batch_rows, config, sink)?;
+                plan_late_read(&planned, &read, picked, batch_rows, config, sink)?;
             Ok(Next::ReadBack(exec, columns))
         }
-        (None, []) => Ok(Next::whole(planned, table.planned()?, table)),
+        (_, left) => last(Next::whole(planned, read, table), left),
+    }
+}
+
+/// `next`, the job's last graph, which no result of a step is `left` for.
+fn last<'s>(next: Next<'s>, left: &[&[u8]]) -> WcolResult<Next<'s>> {
+    match left {
+        [] => Ok(next),
         _ => Err("more step results than the job has steps".into()),
     }
 }
@@ -483,21 +526,19 @@ pub fn plan_with(
 
 /// The next graph of `planned`, a query of `table`'s few most counted groups: the pick of its
 /// groups by fingerprint, then their texts read back by the row ids `steps` hold; or its one
-/// graph, where the statistics are against a fingerprint, or groups tie at the cut. They are
-/// derived once: the graph that runs next is planned over the same ones.
+/// graph, where the statistics `read` holds are against a fingerprint, or groups tie at the cut.
 fn next_of_top_counts<'s>(
     planned: PlannedQuery,
+    read: Table<'s>,
     table: &'s SourceTable,
     steps: &[&[u8]],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Next<'s>> {
-    let read = table.planned()?;
     let fewest_rows = config.fingerprint_rows;
     let query = fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)?
         .filter(|_| has_row_ids(&read));
     match (query, steps) {
-        (None, []) => Ok(Next::whole(planned, read, table)),
         (Some(query), []) => {
             // Its groups come back whole: a row cap would hide a tie past it.
             let config = &PhysicalPlannerConfig {
@@ -508,14 +549,13 @@ fn next_of_top_counts<'s>(
             Ok(Next::Groups(exec, columns, plan.estimated_group_bytes()))
         }
         (Some(query), [picked]) => {
-            let (files, start) = (table.files(), table.places().start);
-            match query.read_back(files.objects(), start, picked, batch_rows, config)? {
+            match query.read_back(&read, picked, batch_rows, config)? {
                 Some((exec, columns)) => Ok(Next::ReadBack(exec, columns)),
                 // Groups tie at the cut: the query's one graph orders them by text.
                 None => Ok(Next::whole(planned, read, table)),
             }
         }
-        _ => Err("more step results than the job has steps".into()),
+        (_, left) => last(Next::whole(planned, read, table), left),
     }
 }
 
@@ -530,7 +570,7 @@ fn job_config(host: &PlanRequest) -> WcolResult<PhysicalPlannerConfig> {
         config.min_bytes_per_node = bytes;
     }
     if let Some(reducers) = host.hash_reducers {
-        config.hash_aggregate.reducers = Some(FixedReducers::new(reducers)?);
+        config.hash_aggregate.reducers = Reducers::fixed(reducers)?;
     }
     Ok(config)
 }
@@ -540,6 +580,7 @@ fn one_table<'a>(query: &Query<'a>) -> WcolResult<&'a str> {
     match query.from {
         Reads::Table(table) => Ok(table.0),
         Reads::Join(_) => Err(refused("a model of a JOIN")),
+        Reads::Made(_) => Err("rows of no table read by no query".into()),
     }
 }
 
@@ -640,12 +681,20 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
             *gathered = bytes.max(*gathered);
         }
     }
-    if let Some(reducers) = hints.hash_reducers {
-        config.hash_aggregate.reducers = Some(FixedReducers::new(reducers)?);
+    config.hash_aggregate.reducers = match (hints.hash_reducers, hints.preferred_reducers) {
+        (Some(count), _) => Reducers::fixed(count)?,
+        (None, Some(count)) => Reducers::preferred(count)?,
+        (None, None) => Reducers::Planned,
+    };
+    if let Some(most) = hints.host_reducers {
+        config.hash_aggregate.host_reducers = most;
     }
+    // Past the threads, a join's tasks only take turns.
+    config.hash_aggregate.join_tasks_for_speed = hints.threads;
     if let Some(memory) = hints.memory_bytes {
         config.within(memory);
     }
+    config.graph_rows = hints.graph_rows;
     if let Some(rows) = hints.fingerprint_rows {
         config.fingerprint_rows = rows;
     }

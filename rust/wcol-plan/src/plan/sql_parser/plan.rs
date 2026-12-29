@@ -31,6 +31,9 @@ mod pattern;
 #[cfg(feature = "iceberg")]
 mod read_filters;
 mod scaled;
+mod single;
+mod to_decimal;
+mod truth;
 #[cfg(test)]
 mod typed_tests;
 mod window;
@@ -41,14 +44,20 @@ use filter::collect_filters;
 use guard::Rows;
 use output::{group_items, row_items};
 use scaled::Groups;
+use single::round_beside_singles;
 
 pub(super) use aggregate::has_aggregate;
+pub use columns::{null_print, null_type};
 pub(super) use day::field as date_field;
 pub use decimal::NumberKind;
 pub(super) use exact::{exact_number, timestamp, Exact};
-pub(super) use interval::{moved, unit as interval_unit, Interval, DAY as MICROS_PER_DAY};
+pub(super) use interval::{
+    moved, unit as interval_unit, written as interval, Interval, DAY as MICROS_PER_DAY,
+};
 pub(super) use literal::expr_to_literal;
 pub(super) use output::{output_name, unfiltered};
+#[cfg(feature = "trino")]
+pub(super) use pattern::whole_text;
 #[cfg(feature = "iceberg")]
 pub use read_filters::read_filters;
 pub(super) use scaled::literal as decimal_literal;
@@ -238,7 +247,8 @@ pub fn plan_query(
     plan_lowered(query, &written, columns)
 }
 
-/// `query`, each of its names that only `columns` settle ([`Expr::ColumnOr`]) settled.
+/// `query`, what only `columns` settle settled: its names ([`Expr::ColumnOr`]), and then each
+/// literal beside a FLOAT.
 fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
     let mut settle = |expr: &mut Expr<'a>| {
         while let Expr::ColumnOr { column, otherwise } = expr {
@@ -250,13 +260,19 @@ fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
         }
         true
     };
-    visit_all(&mut query, &mut settle);
+    visit_clauses(&mut query, &mut settle);
+    visit_clauses(&mut query, &mut round_beside_singles(columns));
+    query
+}
+
+/// Visits each expression of `query`, its JOIN's ON among them.
+fn visit_clauses<'a>(query: &mut Query<'a>, visit: &mut impl FnMut(&mut Expr<'a>) -> bool) {
+    visit_all(query, visit);
     if let Reads::Join(join) = &mut query.from {
         if let Some(on) = &mut join.on {
-            visit_mut(on, &mut settle);
+            visit_mut(on, visit);
         }
     }
-    query
 }
 
 /// [`plan_query`] of a query of one table in the forms [`super::inline`] gives, whose result columns
@@ -298,7 +314,7 @@ pub fn plan_lowered_join<'a>(
     let mut cols = Columns::new(columns);
     let on = match &query.from {
         Reads::Join(join) => join_on(join.on.as_ref(), &mut cols)?,
-        Reads::Table(_) => JoinOn::default(),
+        Reads::Table(_) | Reads::Made(_) => JoinOn::default(),
     };
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,
@@ -503,10 +519,7 @@ fn order_columns(
 fn sort_key(target: SortTarget, item: &OrderItem<'_>) -> SortKey {
     SortKey {
         target,
-        order: KeyOrder {
-            descending: item.desc,
-            nulls_first: item.nulls_first,
-        },
+        order: item.order,
     }
 }
 
@@ -617,7 +630,11 @@ fn on_key(conjunct: &Expr<'_>, cols: &Columns<'_, '_>) -> Option<OnKey> {
             left,
             right,
         } => (left, right, false),
-        Expr::NotDistinct { left, right } => (left, right, true),
+        Expr::Distinct {
+            left,
+            right,
+            negated: true,
+        } => (left, right, true),
         _ => return None,
     };
     let column = |expr: &Expr<'_>| {
@@ -625,7 +642,8 @@ fn on_key(conjunct: &Expr<'_>, cols: &Columns<'_, '_>) -> Option<OnKey> {
         Some((id, cols.table.get(id as usize)?))
     };
     let ((left, a), (right, b)) = (column(left)?, column(right)?);
-    let alike = (a.kind, a.print) == (b.kind, b.print);
+    let stored = a.print.is_stored() && b.print.is_stored();
+    let alike = a.kind == b.kind && (stored || a.print == b.print);
     (a.side != b.side && alike).then_some(OnKey {
         columns: [left, right],
         null_safe,

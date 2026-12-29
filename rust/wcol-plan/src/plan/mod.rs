@@ -22,6 +22,7 @@ pub mod job_plan;
 mod join_plan;
 pub mod late_rows;
 mod logical;
+mod made_rows;
 pub mod output_plan;
 pub mod parquet_concat;
 pub mod physical_plan;
@@ -31,6 +32,7 @@ mod range_sort;
 mod refusal;
 pub mod result;
 mod scans;
+mod sources;
 mod sql_parser;
 mod subquery;
 mod table_files;
@@ -41,9 +43,8 @@ pub use execution_graph::{
 };
 pub use parquet_concat::{chunk_stats, concat_program, concat_program_from_footers};
 pub use physical_plan::{
-    lower_to_physical, CrossSlot, FixedReducers, HashKeys, LeafStats, Merge,
-    ParquetMetadataCatalog, Partitioning, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
-    WcolPhysicalPlan,
+    lower_to_physical, CrossSlot, HashKeys, LeafStats, Merge, ParquetMetadataCatalog, Partitioning,
+    PhysicalPlannerConfig, Reducers, ScanPlan, Shape, Sink, WcolPhysicalPlan,
 };
 #[cfg(feature = "native")]
 pub use sql_parser::ResultType;

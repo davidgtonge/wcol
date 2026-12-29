@@ -47,7 +47,7 @@ fn every_page_uses_an_encoding_its_footer_lists() {
         let bytes = std::fs::read(&path).unwrap();
         let (metadata, data_end) = metadata(&bytes);
         let footer = footer::read(metadata, data_end).unwrap();
-        for g in 0..footer.row_groups.len() {
+        for g in 0..footer.row_groups().len() {
             for c in 0..footer.leaves().len() {
                 let (chunk, name) = (footer.chunk(g, c), path.display());
                 assert!(chunk.encodings.is_some(), "{name} {g} {c}");
@@ -81,7 +81,7 @@ fn survives(metadata: &[u8], data_end: u64) -> bool {
     };
     let columns = footer.leaves().len();
     assert!(columns > 0);
-    for group in 0..footer.row_groups.len() {
+    for group in 0..footer.row_groups().len() {
         for column in 0..columns {
             let chunk = footer.chunk(group, column);
             assert!(chunk.start >= 4 && chunk.start + chunk.len <= data_end);

@@ -81,7 +81,9 @@ fn rows_past_their_limit_are_no_failure() {
             answer,
             ..Runner::new(&sources, executor)
         };
-        let ran = run_job_on(&request, &job, |exec, tables| on.run_graph(exec, tables));
+        let ran = run_job_on(&on, &request, &job, |exec, tables| {
+            on.run_graph(exec, tables)
+        });
         ran.map(|ran| ran.map(drop))
     };
     for executor in executors() {
@@ -336,10 +338,8 @@ fn a_thread_the_os_refuses_fails_the_run() {
         };
         assert_eq!(scan_programs_in(&exec), SCANS);
         // Each scan's first read is still out when the next scan's needs a thread.
-        let threads = Threads {
-            io_jitter: Some((7, std::time::Duration::from_millis(200))),
-            ..Threads::new(workers.parse().unwrap())
-        };
+        let mut threads = Threads::new(workers.parse().unwrap());
+        threads.io_jitter = Some((7, std::time::Duration::from_millis(200)));
         let sources = [Source::Memory(&file)];
         match run_native(&exec, &sources, threads, u64::MAX, |_| Vec::new()) {
             Err(NativeError::Host(why)) => assert!(why.starts_with("start a thread: "), "{why}"),

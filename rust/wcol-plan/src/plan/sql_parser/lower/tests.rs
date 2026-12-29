@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::sql_parser::{inline, parse_query};
+use crate::plan::sql_parser::{inline, parse_query, CastKind};
 
 fn lowered(sql: &str) -> Result<Query<'_>, PlanError> {
     inline(&parse_query(sql).unwrap(), &[]).map(|(query, _)| query)
@@ -31,12 +31,14 @@ fn a_subquery_answered_is_its_literals() {
     }
     let answered = inline(&written, &answers).map(|(query, _)| query);
     assert_eq!(answered, Ok(literals));
-    let answers = answers_of([vec![Value::Null], vec![]]);
+    let answers = answers_of([vec![Value::Null(CastKind::Int64)], vec![]]);
     let (query, _) = inline(&written, &answers).unwrap();
     let Some(Expr::And(listed, value)) = query.where_ else {
         panic!("{query:?}");
     };
-    assert!(matches!(*listed, Expr::In { ref values, .. } if values == &[Expr::Null]));
+    assert!(
+        matches!(*listed, Expr::In { ref values, .. } if values == &[Expr::null_of(CastKind::Int64)])
+    );
     assert!(matches!(*value, Expr::Compare { ref right, .. } if **right == Expr::Null));
     let answers = answers_of([vec![], vec![Value::Int(1), Value::Int(2)]]);
     assert_eq!(

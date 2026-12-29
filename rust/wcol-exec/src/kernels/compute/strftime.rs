@@ -1,5 +1,7 @@
-//! DuckDB's `STRFTIME` of a DATE or TIMESTAMP, of one format for every row: its pieces are
-//! read once, and each row is written straight after the one before it.
+//! A DATE or TIMESTAMP as text, by DuckDB's `STRFTIME`, of one format for every row whose pieces
+//! are read once, or by its cast to VARCHAR. Each row is written straight after the one before it.
+
+use std::fmt;
 
 use wcol_data::date::{civil_from_days, days_from_civil};
 use wcol_data::error::WcolResult;
@@ -8,6 +10,8 @@ use wcol_data::WcolColumn;
 use super::case::each_int;
 use super::concat::{decimal, DIGITS};
 use crate::kernels::filter::{mark_selected, mask_room};
+use crate::kernels::print_time::{write_date, write_timestamp};
+use crate::program::compute::PrintedTime;
 
 /// The most bytes a format writes of one time.
 pub const FORMAT_BYTES: usize = 256;
@@ -185,26 +189,68 @@ fn number(value: i64, width: usize, out: &mut Vec<u8>) {
     out.extend_from_slice(digits);
 }
 
+impl PrintedTime {
+    /// The most bytes it is as text: a year of an `i64` of seconds, one BC, and a fraction.
+    pub fn width(self) -> usize {
+        let date = DIGITS + "-06-22 (BC)".len();
+        match self {
+            Self::Date => date,
+            Self::Timestamp { .. } => date + " 23:59:59.123456789+00".len(),
+        }
+    }
+
+    /// `time` onto the end of `out`.
+    fn write(self, time: i64, out: &mut Vec<u8>) {
+        match self {
+            Self::Date => write_date(&mut Ascii(out), time),
+            Self::Timestamp { unit, utc } => write_timestamp(&mut Ascii(out), time, unit, utc),
+        }
+    }
+}
+
+/// Text written onto the end of a column's bytes.
+struct Ascii<'a>(&'a mut Vec<u8>);
+
+impl fmt::Write for Ascii<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// How a column writes its times.
+pub enum Writes {
+    /// By the format, of times counted so many a day.
+    Format(Format, i64),
+    Print(PrintedTime),
+}
+
+impl Writes {
+    fn width(&self) -> usize {
+        match self {
+            Self::Format(format, _) => format.width(),
+            Self::Print(print) => print.width(),
+        }
+    }
+}
+
 pub struct Strftime {
-    format: Format,
-    /// What its input counts a day.
-    per_day: i64,
+    writes: Writes,
     /// The rows the filter keeps, which alone are written.
     kept: Vec<u32>,
     /// A leading 0, then each row's end in `bytes`.
     offsets: Vec<u32>,
-    /// Room for a batch's rows at [`Format::width`] each, so that writing never grows it.
+    /// Room for a batch's rows at [`Writes::width`] each, so that writing never grows it.
     bytes: Vec<u8>,
 }
 
 impl Strftime {
-    pub fn new(format: Format, per_day: i64, batch_rows: usize) -> Self {
+    pub fn new(writes: Writes, batch_rows: usize) -> Self {
         Self {
-            per_day,
             kept: mask_room(batch_rows),
             offsets: vec![0; batch_rows + 1],
-            bytes: Vec::with_capacity(batch_rows * format.width()),
-            format,
+            bytes: Vec::with_capacity(batch_rows * writes.width()),
+            writes,
         }
     }
 
@@ -219,8 +265,7 @@ impl Strftime {
         present: &mut [u8],
     ) -> WcolResult<()> {
         let Self {
-            format,
-            per_day,
+            writes,
             kept,
             offsets,
             bytes,
@@ -233,11 +278,14 @@ impl Strftime {
         each_int(column, kept, |row, time, valued| {
             present[row] = valued;
             if valued != 0 {
-                format.write(time, *per_day, bytes);
+                match writes {
+                    Writes::Format(format, per_day) => format.write(time, *per_day, bytes),
+                    Writes::Print(print) => print.write(time, bytes),
+                }
             }
             offsets[row + 1] = bytes.len() as u32;
         })
-        .map_err(|what| format!("STRFTIME column {id} needs {what}"))?;
+        .map_err(|what| format!("time text column {id} needs {what}"))?;
         // A row not written ends where the one before it does.
         for row in 0..rows {
             offsets[row + 1] = offsets[row + 1].max(offsets[row]);

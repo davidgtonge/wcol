@@ -26,8 +26,9 @@ use crate::plan::result::{
 #[cfg(feature = "trino")]
 use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
-    arrange, break_ties_at_limit, check_names, parse_query, plan_lowered, unnest, Column, Dialect,
-    Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql, TableShape, Written,
+    arrange, break_ties_at_limit, check_names, name_unnested, parse_query, plan_lowered, set_clock,
+    unnest, Column, Dialect, Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem,
+    Sql, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use std::borrow::Cow;
@@ -35,7 +36,7 @@ use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{CatalogColumn, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedColumn, OwnedWcolBatch};
-use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type};
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Ticks, Type};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, TailProgram};
@@ -110,12 +111,14 @@ pub(crate) fn row_id_catalog_column() -> CatalogColumn {
 /// the rest INT64 ([`ColumnExpr::ty`]), NULL where its input is, so the reducer proves nothing
 /// of it that its input's entry does not prove. Two numbers' arithmetic or comparison is NULL
 /// where either may be; a `CASE`, a remainder (by zero) and a float's arithmetic (past f64)
-/// may be NULL anywhere, as a `TRY_CAST` may. It has no logical type: what its integer means is
+/// may be NULL anywhere, as a `TRY_CAST` may, and a `DATE_SUB` or a field where a date or
+/// time it reads may be `infinite`. It has no logical type: what its integer means is
 /// for its result column's print to say, as an answer and an export read it
 /// ([`row_export`](super::result::row_export)).
 pub(crate) fn computed_catalog_column(
     computed: &Computed,
     catalog: &[CatalogColumn],
+    infinite: impl Fn(u32, Ticks) -> bool,
 ) -> WcolResult<CatalogColumn> {
     let read = |id: u32| {
         (catalog.get(id as usize)).ok_or_else(|| {
@@ -147,7 +150,7 @@ pub(crate) fn computed_catalog_column(
     let may_be_null = match *expr {
         ColumnExpr::Case { .. }
         | ColumnExpr::Cast {
-            to: CastTo::TryInt32 | CastTo::TryInt64 | CastTo::TryFloat,
+            to: CastTo::TryInt32 | CastTo::TryInt64 | CastTo::TryFloat | CastTo::TryDigits(_),
             ..
         }
         | ColumnExpr::Arith {
@@ -158,11 +161,22 @@ pub(crate) fn computed_catalog_column(
         } => true,
         ColumnExpr::Arith { left, right, .. }
         | ColumnExpr::Compare { left, right, .. }
-        | ColumnExpr::DateSub {
-            from: left,
-            to: right,
-            ..
+        | ColumnExpr::AddDays {
+            column: left,
+            days: right,
         } => read(left)?.may_be_null() || read(right)?.may_be_null(),
+        ColumnExpr::DateSub {
+            from, to, ticks, ..
+        } => {
+            let [from_ticks, to_ticks] = ticks;
+            read(from)?.may_be_null()
+                || read(to)?.may_be_null()
+                || infinite(from, from_ticks)
+                || infinite(to, to_ticks)
+        }
+        ColumnExpr::DatePart { column, ticks, .. } => {
+            read(column)?.may_be_null() || infinite(column, ticks)
+        }
         ColumnExpr::Concat { ref parts } => (parts.iter()).try_fold(false, |any, &part| {
             Ok::<_, WcolError>(any || read(part)?.may_be_null())
         })?,
@@ -207,7 +221,7 @@ pub(crate) fn place_logical_job(
     let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
     let counted = one_group && logical.computed.is_empty() && config.sink.format().is_none();
     if logical.columns.is_empty() && !counted {
-        logical.columns.extend(narrowest(&table.files));
+        logical.columns.extend(narrowest(&table.files)?);
     }
     check_read(&logical.columns, &table.files)?;
     let logical =
@@ -262,8 +276,14 @@ pub(crate) fn parse_sql<'s>(
     sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
+    graph_rows: Option<u64>,
 ) -> WcolResult<Written<'s>> {
-    unnest(parse_arranged(sql, tables, names)?, tables, names).map_err(sql_error)
+    unnest(
+        parse_arranged(sql, tables, names, graph_rows)?,
+        tables,
+        names,
+    )
+    .map_err(sql_error)
 }
 
 /// `sql`, of `tables`, parsed, of either dialect one tree, its columns named and joins ordered
@@ -272,16 +292,21 @@ pub(crate) fn parse_arranged<'s>(
     sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
+    graph_rows: Option<u64>,
 ) -> WcolResult<Written<'s>> {
     let mut written = parse_query(sql.text)?;
     check_names(sql.text)?;
+    // Trino names a column without an alias by its place.
+    let named = (sql.dialect == Dialect::DuckDb).then_some(names);
+    set_clock(&mut written, tables, sql.now, named).map_err(sql_error)?;
+    name_unnested(&mut written, names);
     match sql.dialect {
         Dialect::DuckDb => {}
         #[cfg(feature = "trino")]
         Dialect::Trino => from_trino(&mut written, sql.text, tables, names)
             .map_err(|err| sql_error(err).context("Trino's SQL may mean another thing here"))?,
     }
-    arrange(&mut written, tables, names).map_err(sql_error)?;
+    arrange(&mut written, tables, names, graph_rows).map_err(sql_error)?;
     Ok(written)
 }
 
@@ -311,21 +336,24 @@ pub(crate) fn plan_inlined(
 
 /// What the SQL frontend knows of a file's columns, `leaves`: of a step's, `numbers` too, what
 /// DuckDB computes each as, for a file says of a DECIMAL held in a double only that it is one. A
-/// file's own doubles are DOUBLEs.
+/// file's own floats are FLOATs and DOUBLEs.
 pub(crate) fn leaf_columns<'a>(
     leaves: &'a [Leaf],
     numbers: &[Option<NumberKind>],
 ) -> Vec<Column<'a>> {
-    let number = |at: usize| {
+    let number = |at: usize, leaf: &Leaf| {
         let known = numbers.get(at).copied().flatten();
-        known.unwrap_or(NumberKind::Double)
+        known.unwrap_or(match leaf.physical {
+            PhysicalType::Float => NumberKind::Single,
+            _ => NumberKind::Double,
+        })
     };
     (leaves.iter().enumerate())
         .map(|(at, leaf)| Column {
             name: leaf.name.as_str(),
             kind: leaf.physical.kind(),
-            numbers: Numbers::of(leaf.physical, number(at)),
-            print: print(leaf.logical),
+            numbers: Numbers::of(leaf.physical, number(at, leaf)),
+            print: print(leaf.logical, leaf.physical),
             side: None,
             read: is_read(leaf),
         })
@@ -566,16 +594,37 @@ fn footer_rows(values: &[i64], computed: &[GroupValue], rows: usize) -> WcolResu
 mod tests {
     use super::*;
 
+    /// The day is the same there, but the time has fewer digits.
+    #[cfg(feature = "trino")]
+    #[test]
+    fn trino_reads_the_day_and_no_time() {
+        let parsed = |text| {
+            let sql = Sql {
+                text,
+                dialect: Dialect::Trino,
+                now: crate::plan::job::JobTime::of_micros(1_798_478_022_194_122),
+            };
+            let names = Names::default();
+            parse_arranged(sql, &[], &names, None)
+                .map(|query| query.select[0].alias.map(|name| name.0.to_owned()))
+        };
+        assert_eq!(
+            parsed("SELECT CURRENT_DATE").unwrap().as_deref(),
+            Some("_col0")
+        );
+        for time in [
+            "SELECT CURRENT_TIMESTAMP",
+            "SELECT now()",
+            "SELECT LOCALTIMESTAMP",
+        ] {
+            assert!(parsed(time).is_err(), "{time}");
+        }
+    }
+
     /// It would read what a rewrite holds under that name. Another of `#` is a query's to write.
     #[test]
     fn a_name_the_rewrites_make_up_is_refused_in_a_query() {
-        let parsed = |sql: &str| {
-            let sql = Sql {
-                text: sql,
-                dialect: Dialect::DuckDb,
-            };
-            parse_arranged(sql, &[], &Names::default()).map(drop)
-        };
+        let parsed = |sql: &str| parse_arranged(sql.into(), &[], &Names::default(), None).map(drop);
         for name in [
             "#0", "#k0", "#K12", "#s1.2", "#side", "#between", "#high", "#v",
         ] {

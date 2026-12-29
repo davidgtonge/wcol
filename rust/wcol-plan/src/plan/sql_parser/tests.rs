@@ -379,7 +379,6 @@ fn parse_case_when() {
         "SELECT CASE ELSE 1 END FROM t",
         "SELECT CASE END FROM t",
         "SELECT CASE WHEN a = 1 THEN b FROM t",
-        "SELECT CASE WHEN 'a' THEN b END FROM t",
         "SELECT CASE WHEN a = 1 b END FROM t",
     ] {
         assert!(parse_query(sql).is_err(), "accepted {sql}");
@@ -403,13 +402,13 @@ fn parenthesised_predicates_and_expressions() {
         "SELECT COUNT(*) FROM t WHERE (a) = 2",
         "SELECT COUNT(*) FROM t WHERE ((a + 1)) = 2",
         "SELECT COUNT(*) FROM t WHERE (length(a)) = 2",
+        "SELECT COUNT(*) FROM t WHERE (a = 1) = 2",
     ] {
         let q = parse_query(sql).unwrap();
         assert!(matches!(q.where_, Some(Expr::Compare { .. })), "{sql}");
     }
     for sql in [
         "SELECT COUNT(*) FROM t WHERE (a = 1",
-        "SELECT COUNT(*) FROM t WHERE (a = 1) = 2",
         "SELECT COUNT(*) FROM t WHERE (a + 1) b",
     ] {
         assert!(parse_query(sql).is_err(), "accepted {sql}");
@@ -709,17 +708,102 @@ fn a_join_keeps_its_kind_and_each_side_s_own_filter() {
     }
 }
 
-/// `IS NOT DISTINCT FROM` parses as its own comparison; `IS DISTINCT FROM` does not parse.
+/// `DISTINCT ON` keeps the first row, in the query's order, of those alike in its keys.
 #[test]
-fn is_not_distinct_from_parses() {
-    let query = parse_query("SELECT x FROM t WHERE a IS NOT DISTINCT FROM b + 1").unwrap();
+fn distinct_on_is_a_qualify() {
+    let parsed = |sql: &str| format!("{:?}", parse_query(sql).unwrap());
+    for (sql, same) in [
+        (
+            "SELECT DISTINCT ON (g, x + 1) g, y FROM t WHERE x > 1 ORDER BY g, y DESC LIMIT 2",
+            "SELECT g, y FROM t WHERE x > 1
+             QUALIFY row_number() OVER (PARTITION BY g, x + 1 ORDER BY g, y DESC) = 1
+             ORDER BY g, y DESC LIMIT 2",
+        ),
+        // A place and a name are the SELECT item's.
+        (
+            "SELECT DISTINCT ON (1) a % 2 AS b, c FROM t ORDER BY b, 2",
+            "SELECT a % 2 AS b, c FROM t
+             QUALIFY row_number() OVER (PARTITION BY a % 2 ORDER BY a % 2, c) = 1 ORDER BY b, 2",
+        ),
+        (
+            "SELECT x FROM (SELECT DISTINCT ON (g) x FROM t) UNION (SELECT DISTINCT ON (g) x FROM u ORDER BY x)",
+            "SELECT x FROM (SELECT x FROM t QUALIFY row_number() OVER (PARTITION BY g) = 1)
+             UNION (SELECT x FROM u QUALIFY row_number() OVER (PARTITION BY g ORDER BY x) = 1 ORDER BY x)",
+        ),
+    ] {
+        assert_eq!(parsed(sql), parsed(same), "{sql}");
+    }
+    for sql in [
+        "SELECT DISTINCT ON (g) x FROM t UNION SELECT x FROM u",
+        "SELECT x FROM t UNION SELECT DISTINCT ON (g) x FROM u ORDER BY x",
+        "SELECT DISTINCT ON (g) x FROM t UNION SELECT x FROM (SELECT x FROM u)",
+        "SELECT DISTINCT ON (g) x FROM t QUALIFY RANK() OVER (ORDER BY x) = 1",
+        "SELECT DISTINCT ON (3) x, y FROM t",
+        "SELECT DISTINCT ON (1) * FROM t",
+        "SELECT DISTINCT ON (y + 1) x AS y FROM t",
+        "SELECT DISTINCT ON ((SELECT 1)) x FROM t",
+    ] {
+        assert!(parse_query(sql).is_err(), "{sql}");
+    }
+}
+
+/// `OVER name` is the window that its query's own WINDOW clause names, as if written out.
+#[test]
+fn a_named_window_is_the_one_written() {
+    let parsed = |sql: &str| format!("{:?}", parse_query(sql).unwrap());
+    let over = "(PARTITION BY g ORDER BY x DESC)";
+    let sql = |a: &str, b: &str, clause: &str| {
+        format!(
+            "SELECT SUM(x) OVER {a} AS s, COUNT(*) OVER {b} AS c FROM t WHERE x > 1 {clause}
+             QUALIFY RANK() OVER {a} < 3 ORDER BY x"
+        )
+    };
+    let clause = format!("WINDOW w AS {over}, \"V\" AS (ROWS 1 PRECEDING)");
+    assert_eq!(
+        parsed(&sql("w", "v", &clause)),
+        parsed(&sql(over, "(ROWS 1 PRECEDING)", ""))
+    );
+    // A nested query has its own, and a name is still a column's.
+    parsed("SELECT RANK() OVER w FROM (SELECT x, COUNT(*) OVER w AS c FROM t WINDOW w AS (PARTITION BY y)) WINDOW w AS (ORDER BY c)");
+    parsed("SELECT window, x FROM t ORDER BY window");
+    for sql in [
+        "SELECT RANK() OVER w FROM t",
+        "SELECT RANK() OVER w FROM (SELECT x FROM t WINDOW w AS (ORDER BY x))",
+        "SELECT RANK() OVER w FROM t WINDOW w AS (ORDER BY x), w AS (ORDER BY y)",
+        "SELECT RANK() OVER w FROM t WINDOW w AS (ORDER BY (SELECT 1))",
+        "SELECT x FROM t WINDOW w AS (ORDER BY x) ORDER BY RANK() OVER w",
+        "SELECT RANK() OVER w FROM t UNION SELECT 1 WINDOW w AS (ORDER BY x)",
+    ] {
+        assert!(parse_query(sql).is_err(), "{sql}");
+    }
+}
+
+/// `IS [NOT] DISTINCT FROM` parses as its own comparison, and `IS TRUE` as one of it.
+#[test]
+fn is_distinct_from_parses() {
+    let where_ = |sql: &str| {
+        let query = format!("SELECT x FROM t WHERE {sql}");
+        format!("{:?}", parse_query(&query).unwrap().where_.unwrap())
+    };
+    let distinct = "a IS DISTINCT FROM b + 1";
+    let query = format!("SELECT x FROM t WHERE {distinct}");
+    let query = parse_query(&query).unwrap();
     assert!(
-        matches!(query.where_, Some(Expr::NotDistinct { ref right, .. })
+        matches!(query.where_, Some(Expr::Distinct { ref right, negated: false, .. })
             if matches!(**right, Expr::Binary { .. })),
         "{:?}",
         query.where_
     );
-    assert!(parse_query("SELECT x FROM t WHERE a IS DISTINCT FROM b").is_err());
+    for (sql, same) in [
+        ("a IS TRUE", "CAST(a AS BOOLEAN) IS NOT DISTINCT FROM TRUE"),
+        (
+            "a IS NOT FALSE",
+            "CAST(a AS BOOLEAN) IS DISTINCT FROM FALSE",
+        ),
+    ] {
+        assert_eq!(where_(sql), where_(same), "{sql}");
+    }
+    assert!(parse_query("SELECT x FROM t WHERE a IS DISTINCT b").is_err());
 }
 
 #[test]
@@ -1388,6 +1472,17 @@ fn parse_exists_and_one_row() {
     assert_eq!(q.select[0].alias, Some(Ident("n")));
 }
 
+/// After an expression, NOT takes only what is spelt in words: `~` and `=` have negations of their
+/// own.
+#[test]
+fn a_not_before_an_operator_is_refused() {
+    for operator in ["=", "<", "~", "!~", "IS NULL"] {
+        let error = parse_query(&format!("SELECT a FROM t WHERE a NOT {operator} b")).unwrap_err();
+        let msg = "expected LIKE, ILIKE, GLOB, SIMILAR TO, IN or BETWEEN after NOT";
+        assert_eq!((error.msg, error.at), (msg, 28), "{operator}");
+    }
+}
+
 /// `CASE x WHEN v` and `FILTER (WHERE p)` are other spellings of `CASE WHEN`.
 #[test]
 fn simple_case_and_filter_read_as_case_when() {
@@ -1461,7 +1556,7 @@ fn nulls_sort_last_unless_said() {
     let order: Vec<_> = q
         .order_by
         .iter()
-        .map(|item| (item.desc, item.nulls_first))
+        .map(|item| (item.order.descending, item.order.nulls_first))
         .collect();
     let [last, first] = [false, true];
     assert_eq!(

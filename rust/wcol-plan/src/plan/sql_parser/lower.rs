@@ -272,8 +272,7 @@ pub(super) fn lower<'a, From>(
         };
         Ok(OrderItem {
             expr: key(&item.expr, aliases)?,
-            desc: item.desc,
-            nulls_first: item.nulls_first,
+            order: item.order,
         })
     });
     let order_by = order_by.collect::<Result<_, PlanError>>()?;
@@ -507,7 +506,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             None => expr.clone(),
             Some(values) => Expr::In {
                 left: boxed(left)?,
-                values,
+                values: values.into_iter().map(operand).collect(),
                 negated: *negated,
             },
         },
@@ -562,12 +561,25 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             }
             lowered
         }
-        Expr::NotDistinct { .. }
-        | Expr::Like { .. }
-        | Expr::IsNull { .. }
-        | Expr::Between { .. }
-        | Expr::Call { .. }
-        | Expr::In { .. } => of_parts()?,
+        Expr::Distinct {
+            left,
+            right,
+            negated,
+        } => Expr::distinct(operand(lower(left)?), operand(lower(right)?), *negated),
+        Expr::Like { .. } | Expr::IsNull { .. } | Expr::Between { .. } | Expr::Call { .. } => {
+            of_parts()?
+        }
+        Expr::In {
+            left,
+            values,
+            negated,
+        } => Expr::In {
+            left: boxed(left)?,
+            values: (values.iter())
+                .map(|value| lower(value).map(operand))
+                .collect::<Result<_, _>>()?,
+            negated: *negated,
+        },
         Expr::Cast { expr, to } => cast(lower(expr)?, *to),
     })
 }
@@ -608,17 +620,26 @@ pub(super) fn between<'a>(
 }
 
 /// `NOT predicate`, pushed into it as far as SQL's three-valued logic lets it go: a comparison
-/// is its opposite, LIKE, IN and IS NULL are negated, and De Morgan's laws turn AND into OR and
-/// back, as they hold for NULL as for TRUE and FALSE. A number is its comparison with 0. Any
-/// other stays `NOT`, for the planner: of a pattern's function, such as `regexp_matches`, it
-/// plans the match negated.
-fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
+/// is its opposite, LIKE, IN, IS NULL and IS DISTINCT FROM are negated, and De Morgan's laws
+/// turn AND into OR and back, as they hold for NULL as for TRUE and FALSE. A number is its
+/// comparison with 0. Any other stays `NOT`, for the planner: of a pattern's function, such as
+/// `regexp_matches`, it plans the match negated.
+pub(super) fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
     let not = |predicate: Box<Expr<'a>>| Box::new(negate(*predicate));
     match predicate {
         Expr::Compare { op, left, right } => Expr::Compare {
             op: op.negated(),
             left,
             right,
+        },
+        Expr::Distinct {
+            left,
+            right,
+            negated,
+        } => Expr::Distinct {
+            left,
+            right,
+            negated: !negated,
         },
         Expr::Like {
             left,

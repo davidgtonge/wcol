@@ -293,6 +293,12 @@ pub(super) struct Budget {
     pub host: u64,
 }
 
+/// What a graph within `budget` should have left past its floors, for its tasks to grow in: an
+/// eighth of it. Scans take turns to leave as much ([`ROW_SCAN_EIGHTHS`]).
+pub fn room_to_grow(budget: u64) -> u64 {
+    budget / 8 * (8 - ROW_SCAN_EIGHTHS)
+}
+
 impl Pool {
     /// Reserve the host's own structures and every task's floor from `budget`, or room for scans to
     /// take turns in: a graph that needs more opens nothing.
@@ -310,7 +316,7 @@ impl Pool {
         let largest = scans.iter().map(|floor| floor.bytes - floor.outputs).max();
         let least = sum(&mut scans.iter().map(|floor| floor.outputs).chain(largest));
         let left = budget.saturating_sub(others.saturating_add(host));
-        let most = left.saturating_sub(budget / 8 * (8 - ROW_SCAN_EIGHTHS));
+        let most = left.saturating_sub(room_to_grow(budget));
         let take_turns = all > most;
         let turns = if take_turns { most.max(least) } else { all };
         let floor_bytes = others.saturating_add(turns);

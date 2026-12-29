@@ -282,8 +282,9 @@ pub fn write_header(out: &mut [u8], kind: FrameKind, len: usize) {
         frame_type,
         partition: 0,
         payload: len,
+        sequence: 0,
     };
-    wcs::write_header(out, 0, header);
+    wcs::write_header(out, header);
 }
 
 impl From<HeaderError> for StreamError {

@@ -6,8 +6,8 @@ use super::filter::no_row;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::{fold, Columns, PlanError, TYPED};
 use crate::plan::sql_parser::Expr;
-use wcol_data::catalog::{ColumnKind, TimeUnit};
-use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type, Value};
+use wcol_data::catalog::ColumnKind;
+use wcol_exec::program::compute::{ColumnExpr, Type};
 use wcol_exec::program::result_columns::Print;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -21,6 +21,12 @@ impl Columns<'_, '_> {
         right: &Expr<'_>,
     ) -> Result<Vec<Predicate>, PlanError> {
         let (left, right) = (&self.once(left)?, &self.once(right)?);
+        // NULL, a subquery's answer without a row, compares as NULL: so does its negation.
+        match (left.is_null_literal(), right.is_null_literal()) {
+            (true, _) => return Ok(no_row(self.resolve(right)?).into()),
+            (_, true) => return Ok(no_row(self.resolve(left)?).into()),
+            (false, false) => {}
+        }
         let (operand, value, op) = match (fold::is_constant(left), fold::is_constant(right)) {
             // `literal op operand` is the comparison mirrored.
             (false, true) => (left, right, op),
@@ -29,7 +35,7 @@ impl Columns<'_, '_> {
                 // Arithmetic of literals is a number that digits are compared with.
                 (None, Some(_)) if self.by_digits(left, right)? => (left, right, op),
                 (Some(_), None) if self.by_digits(right, left)? => (right, left, op.mirror()),
-                _ => return self.truth(op, left, right),
+                _ => return self.holding(op, left, right),
             },
             (true, true) if fold::holds(op, left, right)? => return Ok(Vec::new()),
             (true, true) => return Ok(no_row(self.resolve(left)?).into()),
@@ -39,7 +45,7 @@ impl Columns<'_, '_> {
         let text = matches!(expr_to_literal(value), Some(Literal::Text(_)));
         let ordered = !matches!(op, CmpOp::Eq | CmpOp::NotEq);
         if text && ordered && self.ty(column) == Some(Type::Text) {
-            return self.truth(op, operand, value);
+            return self.holding(op, operand, value);
         }
         let (op, value) = match column_literal(value, column, self)? {
             ColumnLiteral::Plain(value) => (op, value),
@@ -61,7 +67,7 @@ impl Columns<'_, '_> {
 
     /// The rows for which `left op right` holds of two expressions: those where the column of its
     /// truth is 1.
-    fn truth(
+    fn holding(
         &mut self,
         op: CmpOp,
         left: &Expr<'_>,
@@ -74,8 +80,8 @@ impl Columns<'_, '_> {
     }
 
     /// The columns of `left` and `right`: two numbers, DECIMALs in one unit, two texts, or two
-    /// columns stored as integers of one logical type. A DATE beside a TIMESTAMP is its midnight,
-    /// as DuckDB casts it; one beside an instant is not, since that midnight is a time zone's.
+    /// columns stored as integers of one logical type, TIMESTAMPs in one unit
+    /// ([`Self::in_one_unit`]).
     pub(super) fn comparands(
         &mut self,
         left: &Expr<'_>,
@@ -84,7 +90,7 @@ impl Columns<'_, '_> {
         let (left, right) = (&self.once(left)?, &self.once(right)?);
         let (ids, decimals) =
             self.beside(&[left, right], &mut |cols, _, expr| cols.resolve(expr))?;
-        let ids = match decimals {
+        let mut ids = match decimals {
             Some(_) => {
                 return Ok(two(self
                     .alike(&[left, right], &mut |cols, _, expr| cols.resolve(expr))?
@@ -92,6 +98,8 @@ impl Columns<'_, '_> {
             }
             None => ids,
         };
+        self.beside_truths(&mut ids)?;
+        self.in_one_unit(&mut ids)?;
         let (left, right) = two(ids);
         let stored = |id| self.kind(id) == Some(ColumnKind::Number);
         match (self.print(left), self.print(right)) {
@@ -102,35 +110,9 @@ impl Columns<'_, '_> {
                 }
                 _ => Err(PlanError::Unsupported("a comparison of two types")),
             },
-            (Print::Date, Print::Timestamp { unit, utc: false }) => {
-                Ok((self.midnight(left, unit)?, right))
-            }
-            (Print::Timestamp { unit, utc: false }, Print::Date) => {
-                Ok((left, self.midnight(right, unit)?))
-            }
             (one, other) if one == other && stored(left) && stored(right) => Ok((left, right)),
             _ => Err(PlanError::Unsupported(TYPED)),
         }
-    }
-
-    /// The start of each day of DATE column `date`, counted in `unit`.
-    fn midnight(&mut self, date: u32, unit: TimeUnit) -> Result<u32, PlanError> {
-        let seconds = self.add(ColumnExpr::DateTrunc {
-            column: date,
-            field: DateField::Day,
-            ticks: Ticks::Days,
-        })?;
-        if unit == TimeUnit::Seconds {
-            return Ok(seconds);
-        }
-        let per_second = 10i64.pow(u32::from(unit.digits()));
-        let right = self.add(ColumnExpr::Constant(Value::Int(per_second)))?;
-        self.add(ColumnExpr::Arith {
-            op: ArithOp::Mul,
-            left: seconds,
-            right,
-            of: Type::Int,
-        })
     }
 }
 

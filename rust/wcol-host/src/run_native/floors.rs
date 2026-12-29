@@ -40,10 +40,7 @@ fn io_places(executor: Executor) -> usize {
 /// The growths an executor's tasks may move at once: one a worker, as a growth's old buffer is
 /// held only within the step that grows, on the worker that runs it.
 fn movers(executor: Executor) -> u64 {
-    match executor {
-        Executor::Single(_) => 1,
-        Executor::Threads(threads) => threads.workers.max(1) as u64,
-    }
+    executor.workers() as u64
 }
 
 /// Each task's encoded program, its table sized to its share of `budget`
@@ -112,6 +109,55 @@ pub(super) fn reserve(
     debug_assert!(programs.iter().map(Vec::capacity).eq(lengths));
     let bytes = budget;
     Ok((programs, Pool::new(Budget { bytes, host }, floors)?))
+}
+
+/// [`reserve`], to run the graph: where only the room its merges hold for groups sorted under a
+/// limit puts the floors over `budget`, they hold what it has left, and the rest comes by grants.
+/// The limit is often a cap on an answer's rows, which few answers fill.
+pub(super) fn reserve_to_run(
+    tasks: &[ExecutionTask],
+    ports: &[TaskPorts],
+    edges: usize,
+    executor: Executor,
+    budget: u64,
+) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
+    match reserve(tasks, ports, edges, executor, budget) {
+        Err(NativeError::OverBudget { floors, budget }) => {
+            let over = floors.saturating_sub(budget);
+            let tasks = with_less_sort_room(tasks, ports, over)?;
+            reserve(&tasks, ports, edges, executor, budget)
+        }
+        reserved => reserved,
+    }
+}
+
+/// `tasks`, their merges' floors `over` bytes less in all, or as much less as their sorts' room
+/// is ([`finalise::sort_room`]).
+fn with_less_sort_room(
+    tasks: &[ExecutionTask],
+    ports: &[TaskPorts],
+    mut over: u64,
+) -> Result<Vec<ExecutionTask>, NativeError> {
+    let mut tasks = tasks.to_vec();
+    for at in 0..tasks.len() {
+        let TaskProgram::Finaliser(program) = &tasks[at].program else {
+            continue;
+        };
+        let room = finalise::sort_room(program, ports[at].sizes.budget_share)
+            .map_err(|error| opened(&tasks, at, error.into()))?;
+        let less = room.min(over);
+        // A merge into Parquet has none to give: its program stays as planned.
+        if less == 0 {
+            continue;
+        }
+        over -= less;
+        if let TaskProgram::Finaliser(program) = &mut tasks[at].program {
+            if let finalise::FinaliseInput::Merge(merge) = &mut program.input {
+                merge.sort_room = finalise::SortRoom::Bytes(room - less);
+            }
+        }
+    }
+    Ok(tasks)
 }
 
 /// Whether each task is as the one before it but for its partition, which no floor or table's

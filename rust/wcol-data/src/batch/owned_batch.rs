@@ -118,15 +118,11 @@ impl OwnedWcolBatch {
         Ok(())
     }
 
-    /// `other`'s columns after this batch's: the same rows, side by side.
-    /// `other` holds no dictionary ids, so its columns need none of this batch's scope.
+    /// `other`'s columns after this batch's: the same rows, side by side. They come into this
+    /// batch's scope, so a dictionary of `other`'s must be its column's in every batch of it.
     pub fn append_columns(&mut self, other: Self) -> WcolResult<()> {
         if other.row_count != self.row_count {
             return Err("appended columns of another row count".into());
-        }
-        let dictionary = |col: &OwnedColumn| matches!(col.data, OwnedData::DictId { .. });
-        if other.columns.iter().any(dictionary) {
-            return Err("appended columns of dictionary ids".into());
         }
         self.columns.extend(other.columns);
         Ok(())
@@ -134,7 +130,7 @@ impl OwnedWcolBatch {
 
     /// One more row, NULL in every column: a value of zero (an empty string, id 0), not
     /// present.
-    pub fn push_null_row(&mut self) -> WcolResult<()> {
+    pub fn push_null_row(&mut self) {
         for col in &mut self.columns {
             match &mut col.data {
                 OwnedData::I64(IntVec::I64(v)) => v.push(0),
@@ -151,7 +147,6 @@ impl OwnedWcolBatch {
             col.present.push(0);
         }
         self.row_count += 1;
-        Ok(())
     }
 }
 
@@ -178,7 +173,7 @@ impl OwnedWcolBatch {
                         bytes,
                         ..
                     } => {
-                        let (offsets, bytes) = pack_utf8(offsets, lengths, bytes, view.row_count);
+                        let (offsets, bytes) = pack_utf8(offsets, lengths, bytes, view.row_count)?;
                         OwnedData::Utf8 { offsets, bytes }
                     }
                 };
@@ -308,7 +303,10 @@ impl OwnedWcolBatch {
     /// The most a plain copy of its rows takes: what [`Self::append`] adds.
     pub fn plain_bytes(&self) -> usize {
         let bytes = |column: &OwnedColumn| column.plain_bytes(self.row_count);
-        self.columns.iter().map(bytes).sum()
+        self.columns
+            .iter()
+            .map(bytes)
+            .fold(0, usize::saturating_add)
     }
 
     /// Bytes its buffers take on the heap, and the dictionaries its columns hold, each in full
@@ -341,10 +339,10 @@ impl OwnedWcolBatch {
         let (mut held, mut widest) = (self.list_bytes(), 0);
         for col in &self.columns {
             let plain = col.plain_bytes(self.row_count);
-            held += col.heap_bytes(&mut new).max(plain);
+            held = held.saturating_add(col.heap_bytes(&mut new).max(plain));
             widest = widest.max(plain);
         }
-        held + widest
+        held.saturating_add(widest)
     }
 
     /// A view of its last column.

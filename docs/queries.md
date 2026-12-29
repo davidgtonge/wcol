@@ -202,22 +202,22 @@ WCOL refuses the SQL on the left. The SQL on the right gives the same answer.
 
 | Refused | Runs |
 |---|---|
-| `RegionID = 229` as a column | `CASE WHEN RegionID = 229 THEN 1 ELSE 0 END` |
 | `COUNT(*) FROM hits WHERE RegionID = '229'` | `COUNT(*) FROM hits WHERE RegionID = 229` |
 | `COUNT(DISTINCT (OS, UserAgent)) FROM hits` | `COUNT(*) FROM (SELECT DISTINCT OS, UserAgent FROM hits) AS pairs` |
-| `MEDIAN(Age), STDDEV(Age) FROM hits` | `MEDIAN(Age), (SELECT STDDEV(Age) FROM hits) FROM hits` |
 
 Some things have no other way to write them yet: `STRING_AGG`, `PIVOT` and recursive queries.
 
 ## Differences from DuckDB
 
-In six places the answer is not DuckDB's:
+In eight places the answer is not DuckDB's:
 
 - A number with a point, such as `0.35`, is a float, unless it is next to a `DECIMAL` or compared with whole numbers. DuckDB always makes it an exact decimal. So `x * 0.35 = 1.05` is false for `x = 3`, where DuckDB finds it true. Compare with a range instead. For the same reason WCOL refuses `ROUND(x * 0.35)`, and runs `ROUND(CAST(x AS DOUBLE) * 0.35)`. A `DECIMAL` column does compare and compute exactly.
-- Next to such a number, as in `UserID + 0.5`, a whole number past 2⁵³ loses its last digits. DuckDB keeps them.
+- Next to such a number, as in `UserID + 0.5`, `COALESCE(UserID, 0.5)` or `GREATEST(UserID, 0.5)`, a whole number past 2⁵³ loses its last digits. DuckDB keeps them.
 - A number with an exponent is a `DOUBLE`, and a whole number is compared with it as it is. DuckDB rounds the whole number to a `DOUBLE` first, so past 2⁵³ its neighbours match too: `UserID = 9007199254740992e0` also finds 9007199254740993.
 - A whole number or a `DECIMAL` `% 0` is `NULL`. DuckDB stops the query with an error.
 - The `SUM` of a `DECIMAL` next to a number with more digits after its point keeps them all in `CASE`, `COALESCE`, `GREATEST`, `LEAST` and comparisons. DuckDB cuts them to the `SUM`'s: where no row has a `DECIMAL(9, 2)` price, `COALESCE(SUM(price), 0.1234)` is `0.1234`, and `0.12` in DuckDB.
+- A `FLOAT` is computed with, and compared with a whole-number or `DECIMAL` column, as a `DOUBLE`. DuckDB rounds each result, and the other column, to 32 bits. So where `f` is `0.1`, `f * 3 = 0.3` is false, and true in DuckDB.
 - `QUANTILE_CONT` at a place between two infinities of a `FLOAT` is infinity, as of a `DOUBLE`. In DuckDB the `FLOAT`'s is `NaN`.
+- A float's zero may lose its minus sign: as a key of `GROUP BY` or `DISTINCT`, from `MIN`, `MAX`, `CEIL`, `MEDIAN` or a quantile, and in a JSON answer. DuckDB keeps it. The two zeros are equal, so only a division by one shows it: where the least `x` is `-0.0`, `1 / MIN(x)` is infinity, and minus infinity in DuckDB.
 
 Rows that `ORDER BY` leaves tied can come in any order, in both.

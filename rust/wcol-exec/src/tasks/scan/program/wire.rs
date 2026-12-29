@@ -10,9 +10,9 @@ use super::{
     Combine, Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram, ScanSource, TopK,
 };
 use crate::program::codec::{
-    decode_agg, decode_literal_list, decode_predicate, decode_sort_key, encode_agg,
-    encode_literal_list, encode_predicate, encode_sort_key, push_u32, push_u64, push_var,
-    push_var_signed,
+    decode_agg, decode_literal_list, decode_predicate, decode_sort_key, decode_window, encode_agg,
+    encode_literal_list, encode_predicate, encode_sort_key, encode_window, push_u32, push_u64,
+    push_var, push_var_signed,
 };
 use crate::program::compute::{decode_computed, encode_computed};
 use crate::program::cursor::Cursor;
@@ -27,7 +27,7 @@ use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scann
 use wcol_aggregate::combine::Route;
 use wcol_parquet::footer::PageRanges;
 
-const SCAN_WIRE_VERSION: u8 = 16;
+const SCAN_WIRE_VERSION: u8 = 19;
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
     let mut body = Vec::new();
@@ -259,6 +259,10 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     out.push(2);
                     push_u64(out, *n);
                 }
+                Keep::First(window) => {
+                    out.push(3);
+                    encode_window(window, out);
+                }
             }
             match &rows.send {
                 RowSend::Coordinator => out.push(0),
@@ -317,6 +321,7 @@ pub(crate) fn decode_output(cur: &mut Cursor<'_>) -> Result<ScanOutput, Malforme
                     keys: cur.list(decode_sort_key)?,
                 }),
                 2 => Keep::Any(cur.u64()?),
+                3 => Keep::First(decode_window(cur)?),
                 tag => return unknown("choice of the rows to keep", tag),
             };
             let send = match cur.u8()? {

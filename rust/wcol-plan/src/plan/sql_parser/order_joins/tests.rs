@@ -1,4 +1,4 @@
-use super::super::{arrange, parse_query, Names, TableShape};
+use super::super::{arrange, parse_query, KeyKind, Names, TableShape};
 use super::*;
 
 /// TPC-H's shapes, the rows of scale 1, each key's values those of the table it numbers.
@@ -10,7 +10,8 @@ fn tables() -> Vec<TableShape<'static>> {
             columns: columns.iter().map(|(name, _)| *name).collect(),
             #[cfg(feature = "trino")]
             alike: Vec::new(),
-            joins_on: vec![true; columns.len()],
+            key: Box::new(|_| Some(KeyKind::Integer)),
+            is_bytes: vec![false; columns.len()],
             rows,
             values: Box::new(move |at| Some(values[at])),
         }
@@ -33,10 +34,26 @@ fn tables() -> Vec<TableShape<'static>> {
     ]
 }
 
-fn arranged<'a>(sql: &'a str, names: &'a Names) -> Written<'a> {
+pub(in super::super) fn arranged<'a>(sql: &'a str, names: &'a Names) -> Written<'a> {
+    arranged_with(sql, names, Some(100_000))
+}
+
+/// [`arranged`] for a host to which one more graph is worth `graph_rows`.
+pub(in super::super) fn arranged_with<'a>(
+    sql: &'a str,
+    names: &'a Names,
+    graph_rows: Option<u64>,
+) -> Written<'a> {
     let mut query = parse_query(sql).unwrap();
-    arrange(&mut query, &tables(), names).expect(sql);
+    arrange(&mut query, &tables(), names, graph_rows).expect(sql);
     query
+}
+
+/// The conjuncts of the WHERE of `query`, but for those that test for a set its joins imply.
+fn asked(query: Written<'_>) -> Vec<Expr<'_>> {
+    let mut all = query.where_.map_or_else(Vec::new, conjuncts);
+    all.retain(|one| !matches!(one, Expr::InQuery { query, .. } if query.most.is_some()));
+    all
 }
 
 /// The tables in the order they are joined, and whether every join has an ON.
@@ -72,7 +89,59 @@ fn a_key_of_few_values_does_not_join_two_large_tables() {
         let apart = at("customer").abs_diff(at("supplier"));
         assert!(apart > 1, "{from}: {order:?}");
         // What is left of the WHERE is each table's own.
-        assert_eq!(conjuncts(query.where_.unwrap()).len(), 2);
+        assert_eq!(asked(query).len(), 2);
+    }
+}
+
+/// TPC-H's query 9: nation and supplier make the fewest rows of any two, but every row of lineitem
+/// comes next. Its few orders come first instead, and what drops none of its rows last.
+#[test]
+fn the_smallest_join_does_not_come_first_where_it_leads_to_a_large_one() {
+    let names = Names::default();
+    let sql = "SELECT COUNT(*) FROM nation, supplier, lineitem, orders \
+               WHERE nk = sn AND sk = ls AND lo = ok AND od = 5";
+    let (order, on) = sequence(&arranged(sql, &names).from.source);
+    assert_eq!(order, ["lineitem", "orders", "supplier", "nation"]);
+    assert!(on);
+}
+
+/// A query of one row that nothing equates with a table comes last, wherever it is written: before
+/// them, it would be joined to every row of the first.
+#[test]
+fn what_nothing_equates_comes_last() {
+    let one = "(SELECT MAX(od) AS top FROM orders) m";
+    for from in [
+        format!("{one}, lineitem, orders"),
+        format!("lineitem, {one}, orders"),
+        format!("lineitem, orders, {one}"),
+    ] {
+        let names = Names::default();
+        let sql = format!("SELECT COUNT(*) FROM {from} WHERE lo = ok AND ls < m.top");
+        let (order, _) = sequence(&arranged(&sql, &names).from.source);
+        assert_eq!(order, ["lineitem", "orders", "?"], "{from}");
+    }
+}
+
+/// Of orders that make as many rows, the one from the table written first is taken.
+#[test]
+fn a_tie_goes_to_the_table_written_first() {
+    for from in [
+        "nation n1, nation n2, nation n3",
+        "nation n3, nation n1, nation n2",
+    ] {
+        let names = Names::default();
+        let sql = format!(
+            "SELECT COUNT(*) FROM {from} WHERE n1.nk = n2.nk AND n2.nk = n3.nk AND n1.nk = n3.nk"
+        );
+        let source = arranged(&sql, &names).from.source;
+        let written: Vec<_> = from
+            .split(", ")
+            .map(|table| &table["nation ".len()..])
+            .collect();
+        let joined: Vec<_> = (tables_of(&source, None).into_iter())
+            .map(|name| name.0)
+            .collect();
+        assert_eq!(joined, written);
     }
 }
 
@@ -216,7 +285,7 @@ fn an_or_of_two_joined_tables_filters_both() {
     let query = arranged(sql, &names);
     let (order, on) = sequence(&query.from.source);
     assert!(on, "{order:?}");
-    let predicates = conjuncts(query.where_.unwrap());
+    let predicates = asked(query);
     let own = |table| (predicates.iter()).filter(move |p| reads_only(p, &[Ident(table)]));
     assert_eq!(predicates.len(), 3);
     assert_eq!((own("n1").count(), own("n2").count()), (1, 1));
@@ -228,14 +297,18 @@ fn what_an_or_asks_of_each_table_leaves_the_estimate() {
     let rows = |either: &str| {
         let sql = format!("SELECT ok FROM lineitem, orders WHERE lo = ok AND ({either})");
         let tables = tables();
-        let known: Vec<_> = (tables.iter())
+        let known = (tables.iter())
             .map(|table| Known {
                 name: Ident(table.name),
                 rows: table.rows as f64,
                 shape: Some(table),
             })
             .collect();
-        order(&mut parse_query(&sql).unwrap(), &known)
+        let scope = Scope {
+            known,
+            graph_rows: None,
+        };
+        order(&mut parse_query(&sql).unwrap(), &scope)
     };
     let asked = "(lineitem.ls = 1 AND orders.od = 2) OR (lineitem.ls = 3 AND orders.od = 4)";
     let not_asked = "(lineitem.ls = 1 AND orders.od = 2) OR lineitem.lp = orders.oc";

@@ -65,8 +65,7 @@ fn each_set_is_a_query_of_a_union() {
 fn what_no_set_can_say_is_refused() {
     let refused = rewritten("SELECT GROUPING(c) FROM t GROUP BY ROLLUP (a)");
     assert!(matches!(refused, Err(PlanError::Invalid(_))), "{refused:?}");
-    let refused =
-        rewritten("SELECT DISTINCT RANK() OVER (ORDER BY a) AS r FROM t GROUP BY ROLLUP (a)");
+    let refused = rewritten("SELECT RANK() OVER (ORDER BY a) FROM t GROUP BY ROLLUP (a)");
     assert!(
         matches!(refused, Err(PlanError::Unsupported(_))),
         "{refused:?}"

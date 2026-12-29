@@ -1,5 +1,6 @@
 //! Expressions: operators by precedence, literals, aggregates, windows, CASE and calls.
 
+use super::super::lower::same_name;
 use super::super::plan::{decimal_literal, interval_unit};
 use super::super::walk::size;
 use super::*;
@@ -109,11 +110,10 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Null)
             }
-            // A BOOLEAN is its number cast, which `fold` reads.
             TokKind::KwTrue | TokKind::KwFalse => {
-                let value = Expr::Int(i64::from(self.cur.kind == TokKind::KwTrue));
+                let truth = self.cur.kind == TokKind::KwTrue;
                 self.bump()?;
-                Ok(Expr::cast(value, "BOOLEAN"))
+                Ok(Expr::truth(truth))
             }
 
             TokKind::LParen => {
@@ -121,7 +121,7 @@ impl<'a> Parser<'a> {
                 if self.opens_query()? {
                     return self.parse_subquery().map(Expr::Subquery);
                 }
-                let e = self.parse_expr_bp(0)?;
+                let e = self.parse_value()?;
                 self.expect(TokKind::RParen)?;
                 Ok(e)
             }
@@ -194,7 +194,7 @@ impl<'a> Parser<'a> {
 
     /// `x AS t)`, of a cast whose bracket is open.
     fn parse_cast(&mut self) -> PResult<Expr<'a>> {
-        let expr = Box::new(self.parse_expr_bp(0)?);
+        let expr = Box::new(self.parse_value()?);
         self.expect(TokKind::KwAs)?;
         let to = self.parse_type()?;
         self.expect(TokKind::RParen)?;
@@ -242,7 +242,7 @@ impl<'a> Parser<'a> {
             self.bump()?;
             Expr::Star
         } else {
-            self.parse_expr_bp(0)?
+            self.parse_value()?
         };
         let arg = match func {
             AggFn::Spread(spread) if spread.of_pairs() => {
@@ -312,7 +312,7 @@ impl<'a> Parser<'a> {
         }
         let half = Fraction { units: 5, scale: 1 };
         let (arg, fraction, written) = match written {
-            QuantileAs::Median => (self.parse_expr_bp(0)?, half, written),
+            QuantileAs::Median => (self.parse_value()?, half, written),
             QuantileAs::Call => {
                 let arg = self.parse_expr_bp(0)?;
                 self.expect(TokKind::Comma)?;
@@ -363,7 +363,7 @@ impl<'a> Parser<'a> {
         self.grow()?;
         self.expect(TokKind::LParen)?;
         self.expect(TokKind::KwWhere)?;
-        let when = self.parse_or_predicate()?;
+        let when = self.parse_value()?;
         self.expect(TokKind::RParen)?;
         let then = match arg {
             Expr::Star => Expr::Int(1),
@@ -375,12 +375,54 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `function`, or the window `function OVER ([PARTITION BY ...] [ORDER BY ...] [frame])`.
+    /// `function`, or the window `function OVER (...)`, or `OVER name` of the WINDOW clause.
     fn parse_over(&mut self, function: Expr<'a>) -> PResult<Expr<'a>> {
+        let mut after = self.lx.clone();
+        let mut goes_on = |word| after.next().is_ok_and(|next| next.is(word));
+        // One before a bracket is of the call around `function`: `LAST_VALUE(SUM(x) IGNORE NULLS)`.
+        if (self.cur_is("ignore") || self.cur_is("respect")) && goes_on("nulls") && goes_on("over")
+        {
+            return Err(ParseError::unsupported(
+                "IGNORE NULLS or RESPECT NULLS after a function's parentheses: write it inside \
+                 them, as in LAST_VALUE(x IGNORE NULLS) OVER (ORDER BY y)",
+                self.cur.start,
+            ));
+        }
         if !self.eat_ident_word("OVER")? {
             return Ok(function);
         }
         self.grow()?;
+        let over = match self.is_name() {
+            true => self.named_window()?,
+            false => self.parse_window()?,
+        };
+        Ok(Expr::Window(Box::new(Window {
+            frame: over.frame,
+            ..Window::new(function, over.partition, over.order)
+        })))
+    }
+
+    /// A copy of the window whose name the token is, whose nodes count as if written out.
+    fn named_window(&mut self) -> PResult<Over<'a>> {
+        let at = self.cur.start;
+        let name = self.parse_ident()?;
+        let named = (self.windows.iter()).find(|(own, _)| same_name(*own, name));
+        let Some((_, over)) = named.cloned() else {
+            return Err(ParseError::unsupported(
+                "a window that the query's WINDOW clause does not name",
+                at,
+            ));
+        };
+        let keys = over.order.iter().map(|item| &item.expr);
+        let nodes: usize = over.partition.iter().chain(keys).map(size).sum();
+        for _ in 0..nodes {
+            self.grow()?;
+        }
+        Ok(over)
+    }
+
+    /// `([PARTITION BY ...] [ORDER BY ...] [frame])`.
+    pub(super) fn parse_window(&mut self) -> PResult<Over<'a>> {
         self.expect(TokKind::LParen)?;
         let partition = match self.eat_ident_word("PARTITION")? {
             true => {
@@ -404,6 +446,7 @@ impl<'a> Parser<'a> {
             None
         };
         let frame = if let Some(unit) = unit {
+            let at = self.cur.start;
             let (start, end) = match self.eat(TokKind::KwBetween)? {
                 true => {
                     let start = self.parse_frame_bound()?;
@@ -412,15 +455,20 @@ impl<'a> Parser<'a> {
                 }
                 false => (self.parse_frame_bound()?, FrameBound::CurrentRow),
             };
+            if ends_before(start, end) {
+                let msg = "a window's frame that ends before it starts";
+                return Err(self.lx.not_sql(msg, at, at));
+            }
             Some(WindowFrame { unit, start, end })
         } else {
             None
         };
         self.expect(TokKind::RParen)?;
-        Ok(Expr::Window(Box::new(Window {
+        Ok(Over {
+            partition,
+            order,
             frame,
-            ..Window::new(function, partition, order)
-        })))
+        })
     }
 
     /// `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` or
@@ -461,6 +509,9 @@ impl<'a> Parser<'a> {
             CastKind::Double if name.eq_ignore_ascii_case("double") => {
                 self.eat_ident_word("precision")?;
             }
+            CastKind::Decimal { .. } if self.eat(TokKind::LParen)? => {
+                to.kind = self.parse_decimal()?;
+            }
             CastKind::Timestamp { utc: false } if name.eq_ignore_ascii_case("timestamp") => {
                 let with = self.eat_ident_word("with")?;
                 if with || self.eat_ident_word("without")? {
@@ -476,6 +527,26 @@ impl<'a> Parser<'a> {
         Ok(to)
     }
 
+    /// `10, 2)` or `10)`, of a DECIMAL whose bracket is open.
+    fn parse_decimal(&mut self) -> PResult<CastKind> {
+        let at = self.cur.start;
+        let digits = self.parse_u64()?;
+        let scale = match self.eat(TokKind::Comma)? {
+            true => self.parse_u64()?,
+            false => 0,
+        };
+        self.expect(TokKind::RParen)?;
+        match (u8::try_from(digits), u8::try_from(scale)) {
+            (Ok(digits @ 1..=38), Ok(scale)) if scale <= digits => {
+                Ok(CastKind::Decimal { digits, scale })
+            }
+            _ => Err(ParseError::unsupported(
+                "a DECIMAL but of 1 to 38 digits, no more of them after its point",
+                at,
+            )),
+        }
+    }
+
     /// `CASE WHEN p THEN x ... [ELSE y] END`, from its `CASE`. `CASE value WHEN x THEN ...` is
     /// read as `CASE WHEN value = x THEN ...`.
     fn parse_case(&mut self) -> PResult<Expr<'a>> {
@@ -489,7 +560,7 @@ impl<'a> Parser<'a> {
         while self.eat(TokKind::KwWhen)? {
             self.grow()?;
             let when = match &value {
-                None => self.parse_or_predicate()?,
+                None => self.parse_value()?,
                 Some((value, size)) => {
                     // Each branch holds a copy, whose nodes count as if written out.
                     for _ in 1..*size {
@@ -499,13 +570,13 @@ impl<'a> Parser<'a> {
                 }
             };
             self.expect(TokKind::KwThen)?;
-            branches.push((when, self.parse_expr_bp(0)?));
+            branches.push((when, self.parse_value()?));
         }
         if branches.is_empty() {
             return Err(self.no_when());
         }
         let otherwise = if self.eat(TokKind::KwElse)? {
-            Some(Box::new(self.parse_expr_bp(0)?))
+            Some(Box::new(self.parse_value()?))
         } else {
             None
         };
@@ -546,16 +617,16 @@ impl<'a> Parser<'a> {
     /// `position(found IN text)` as `strpos(text, found)`, `substring(text FROM start FOR length)`
     /// as with commas, `trim(LEADING found FROM text)` as `ltrim(text, found)`, `ifnull(a, b)` as
     /// `coalesce(a, b)`, and `if(predicate, then, otherwise)` as the `CASE` it is.
-    fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
+    pub(super) fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
         let is = |function: &str| name.0.eq_ignore_ascii_case(function);
         if is("if") {
-            let when = self.parse_or_predicate()?;
+            let when = self.parse_value()?;
             self.expect(TokKind::Comma)?;
-            let then = self.parse_expr_bp(0)?;
+            let then = self.parse_value()?;
             self.expect(TokKind::Comma)?;
             return Ok(Expr::Case {
                 branches: vec![(when, then)],
-                otherwise: Some(Box::new(self.parse_expr_bp(0)?)),
+                otherwise: Some(Box::new(self.parse_value()?)),
             });
         }
         if is("extract") && matches!(self.cur.kind, TokKind::Ident | TokKind::Quoted) {
@@ -569,6 +640,8 @@ impl<'a> Parser<'a> {
         }
         let mut args = match self.cur.kind {
             TokKind::RParen => Vec::new(),
+            // Its IN is no condition's.
+            _ if is("position") => vec![self.parse_expr_bp(0)?],
             _ => self.parse_expr_list()?,
         };
         if is("ifnull") && args.len() == 2 {
@@ -584,13 +657,35 @@ impl<'a> Parser<'a> {
                 args.push(self.parse_expr_bp(0)?);
             }
         }
-        Ok(Expr::call(name.0, args))
+        self.parse_nulls(Expr::call(name.0, args))
+    }
+
+    /// `call` with the `IGNORE NULLS` or the `RESPECT NULLS` that may follow its last argument, as
+    /// is without either. It respects them unless told not to.
+    fn parse_nulls(&mut self, mut call: Expr<'a>) -> PResult<Expr<'a>> {
+        use Function::{FirstValue, Lag, LastValue, Lead};
+        let Expr::Call {
+            function: Some(function @ (FirstValue | Lag | LastValue | Lead)),
+            ..
+        } = &mut call
+        else {
+            return Ok(call);
+        };
+        let at = self.cur.start;
+        if self.eat_ident_word("ignore")? {
+            *function = (function.of_present())
+                .ok_or_else(|| ParseError::unsupported("a LAG or LEAD with IGNORE NULLS", at))?;
+        } else if !self.eat_ident_word("respect")? {
+            return Ok(call);
+        }
+        self.expect_ident_word("nulls")?;
+        Ok(call)
     }
 
     pub(super) fn parse_expr_list(&mut self) -> PResult<Vec<Expr<'a>>> {
         let mut xs = Vec::new();
         loop {
-            xs.push(self.parse_expr_bp(0)?);
+            xs.push(self.parse_value()?);
             if !self.eat(TokKind::Comma)? {
                 break;
             }
@@ -612,4 +707,17 @@ fn quantile_named(name: &str) -> Option<(QuantileOf, QuantileAs)> {
     (ALL.into_iter())
         .find(|(own, ..)| own.eq_ignore_ascii_case(name))
         .map(|(_, of, written)| (of, written))
+}
+
+/// Whether DuckDB's parser refuses a frame from `start` to `end` as one that ends before it starts.
+/// It goes by the kinds of the bounds: `BETWEEN 3 PRECEDING AND 5 PRECEDING` is a frame of no rows.
+fn ends_before(start: FrameBound, end: FrameBound) -> bool {
+    use FrameBound::{CurrentRow, Following, Preceding, UnboundedFollowing, UnboundedPreceding};
+    matches!(
+        (start, end),
+        (UnboundedFollowing, _)
+            | (_, UnboundedPreceding)
+            | (CurrentRow | Following(_), Preceding(_))
+            | (Following(_), CurrentRow)
+    )
 }

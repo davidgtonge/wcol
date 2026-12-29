@@ -5,8 +5,8 @@ use super::{computed_catalog_column, lower_rows, row_id_catalog_column, NodeProg
 use crate::plan::execution_graph::{TaskWork, WorkGroup};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
-    row_id_column, rows_kept, PhysicalPlannerConfig, ReadWindow, ScanPlan, Shape, MAX_GAP_BYTES,
-    MAX_REQUEST_BYTES, WINDOW_BUFFERS,
+    may_be_infinite, row_id_column, rows_kept, PhysicalPlannerConfig, ReadWindow, ScanPlan, Shape,
+    MAX_GAP_BYTES, MAX_REQUEST_BYTES, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::scans::{best_first, node_scans, scan_output, sharing, top_k_ranges};
@@ -107,7 +107,7 @@ fn batch_kept(plan: &ScanPlan, most: u32) -> u32 {
     };
     match keep {
         Keep::Any(n) => u32::try_from(n.max(FEWEST)).map_or(most, |rows| rows.min(most)),
-        Keep::All | Keep::Top(_) => most,
+        Keep::All | Keep::Top(_) | Keep::First(_) => most,
     }
 }
 
@@ -270,8 +270,10 @@ pub(crate) fn node_programs(
     if row_id.is_some() || !plan.computed.is_empty() {
         catalog.push(row_id_catalog_column());
     }
+    let range = |id| table.metadata.leaf(id)?.int_range;
+    let infinite = |id, ticks| may_be_infinite(id, ticks, &plan.computed, &range);
     for column in &plan.computed {
-        let entry = computed_catalog_column(column, &catalog)?;
+        let entry = computed_catalog_column(column, &catalog, infinite)?;
         catalog.push(entry);
     }
     let computed: Vec<Computed> = row_id

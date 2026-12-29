@@ -11,7 +11,7 @@ use super::unnest::{derived, keep_names};
 use super::walk::visit_mut;
 use super::{
     AggFn, Cte, Expr, Function, Names, OrderItem, PlanError, SelectItem, SetOp, SetOpKind, Source,
-    Subquery, Written,
+    Stem, Subquery, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -27,7 +27,7 @@ pub(super) fn grouping_sets<'a>(
     }
     if query.select.iter().any(|item| has_window(&item.expr)) {
         return Err(PlanError::Unsupported(
-            "a window over GROUPING SETS, ROLLUP or CUBE without an alias, or beside DISTINCT",
+            "a window over GROUPING SETS, ROLLUP or CUBE without an alias",
         ));
     }
     keep_names(&mut query.select, names);
@@ -35,7 +35,7 @@ pub(super) fn grouping_sets<'a>(
     let mut groups = query.clone();
     (groups.distinct, groups.offset, groups.limit) = (false, None, None);
     groups.order_by.clear();
-    let column = |at: usize| names.made_up(format!("#r{at}"));
+    let column = |at: usize| names.made_up(Stem::Row, at);
     for (at, item) in groups.select.iter_mut().enumerate() {
         item.alias = Some(column(at));
     }
@@ -89,12 +89,16 @@ pub(super) fn grouping_sets<'a>(
 }
 
 /// A query `groups` reads in its FROM made one of `query`'s WITH, which every set then reads.
-fn share_source<'a>(query: &mut Written<'a>, groups: &mut Written<'a>, names: &'a Names) {
+pub(super) fn share_source<'a>(
+    query: &mut Written<'a>,
+    groups: &mut Written<'a>,
+    names: &'a Names,
+) {
     groups.from.with.clear();
     if !matches!(groups.from.source, Source::Nested { .. }) {
         return;
     }
-    let name = names.fresh("#t");
+    let name = names.fresh(Stem::Table);
     let source = std::mem::replace(&mut groups.from.source, Source::Named(name));
     if let Source::Nested {
         id,

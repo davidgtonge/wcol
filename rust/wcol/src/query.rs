@@ -1,8 +1,9 @@
 //! One SQL query over tables of Parquet or CSV files, or of Arrow's in memory, for the `wcol`
 //! command and for a program that has WCOL inside it. The files are on this machine's disk, or, for
-//! the command, in S3 or at URLs (`remote`). Its answer is the JSON a caller gets ([`Query::json`]), Parquet files
-//! ([`Query::export`]), or its rows as they are made, a batch of typed columns at a time
-//! ([`Query::rows`]).
+//! the command, in S3 or at URLs (`remote`). Its answer is its rows, a batch of typed columns at a
+//! time, which a program takes ([`Query::answer`]) or is given as they are made ([`Query::rows`]);
+//! the same through Arrow's C interface ([`Query::arrow_stream`]); or Parquet files
+//! ([`Query::export`]).
 
 mod rows;
 
@@ -23,15 +24,19 @@ use crate::arrow_c::ArrowTable;
 use crate::export::{self, parquet_job, write_export, Exported, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
-    default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner, NEVER,
+    clock, default_scans, json_job, plan, remote_scans, run_job, JobRun, NativeTable, Runner,
+    LOCAL_GRAPH_ROWS, NEVER,
 };
-pub use crate::open_file::{check_written_here, is_elsewhere, Lent, RemoteVersion};
+pub use crate::open_file::{check_written_here, is_elsewhere};
+#[doc(hidden)]
+pub use crate::open_file::{Lent, RemoteVersion};
 use crate::open_file::{OpenFile, Place, ToOpen};
 use wcol_host::run_native::{Executor, Source, Threads, IO_PLACES};
 
 pub use rows::Planned;
 
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
+#[doc(hidden)]
 pub const BATCH_ROWS: u32 = 32_768;
 
 /// The most threads that read files elsewhere, each of which waits for a server and not for this
@@ -40,6 +45,7 @@ pub(crate) const REMOTE_READS: usize = IO_PLACES;
 
 /// A table a query reads.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Table {
     /// Its name in the SQL.
     pub name: String,
@@ -52,13 +58,33 @@ pub struct Table {
     pub uncut: bool,
 }
 
+impl Table {
+    /// The table `name` of `files`, whose columns are what the files say.
+    pub fn new(name: impl Into<String>, files: Vec<PathBuf>) -> Self {
+        Self {
+            name: name.into(),
+            files,
+            types: Vec::new(),
+            uncut: false,
+        }
+    }
+}
+
 /// How much of the machine a query's graphs take.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct Limits {
     /// The most scans a graph has ([`Tables::scans`]).
     pub scans: u32,
     /// Bytes each graph runs within.
     pub memory: u64,
+}
+
+impl Limits {
+    /// At most `scans` scans a graph, each graph within `memory` bytes.
+    pub const fn new(scans: u32, memory: u64) -> Self {
+        Self { scans, memory }
+    }
 }
 
 /// Tables of files, open and what planning needs of them read, and tables in memory, for any
@@ -79,10 +105,22 @@ struct Named {
 
 /// A query. It may run more than once. Each run ends with an error if one of its files was written
 /// to since it was opened ([`ErrorClass::Retryable`]).
+#[non_exhaustive]
 pub struct Query {
     pub tables: Arc<Tables>,
     pub sql: String,
     pub limits: Limits,
+}
+
+impl Query {
+    /// `sql` over `tables`, within `limits`.
+    pub fn new(tables: Arc<Tables>, sql: impl Into<String>, limits: Limits) -> Self {
+        Self {
+            tables,
+            sql: sql.into(),
+            limits,
+        }
+    }
 }
 
 /// A column of an answer. Its type never depends on the rows ([`ResultType`]).
@@ -192,6 +230,15 @@ impl Tables {
             .any(|open| matches!(open.from, Place::Elsewhere { .. }))
     }
 
+    /// What a query of them has left of `memory` bytes, beside what is kept there of files elsewhere.
+    pub fn memory_beside(&self, memory: u64) -> u64 {
+        let held = self.open_files().map(|open| match &open.from {
+            Place::Elsewhere { file, .. } => file.held_bytes(),
+            Place::Here { .. } | Place::Memory(_) => 0,
+        });
+        memory.saturating_sub(held.sum())
+    }
+
     /// The scans of a query on `workers` within `memory` bytes, if it is not told.
     pub fn scans(&self, workers: usize, memory: u64) -> u32 {
         match self.any_elsewhere() {
@@ -202,22 +249,21 @@ impl Tables {
 
     /// The threads of a query on `workers`.
     pub fn threads(&self, workers: usize) -> Threads {
-        let threads = Threads::new(workers);
-        Threads {
-            io: match self.any_elsewhere() {
-                true => REMOTE_READS,
-                false => threads.io,
-            },
-            ..threads
+        let mut threads = Threads::new(workers);
+        if self.any_elsewhere() {
+            threads.io = REMOTE_READS;
         }
+        threads
     }
 
     /// What planning reads of each file, table by table.
+    #[doc(hidden)]
     pub fn files(&self) -> impl Iterator<Item = &TableFile> {
         self.open_files().map(|open| &open.read)
     }
 
     /// What planning keeps of each table's files ([`table_statistics`]), table by table.
+    #[doc(hidden)]
     pub fn statistics(&self) -> impl Iterator<Item = Option<Arc<ParquetMetadataCatalog>>> + '_ {
         self.tables.iter().map(|table| table.statistics.clone())
     }
@@ -232,6 +278,7 @@ impl Tables {
     }
 
     /// The tables as a job names them.
+    #[doc(hidden)]
     pub fn named_objects(&self) -> impl Iterator<Item = NamedObject> + '_ {
         self.named().into_iter().map(|table| table.source())
     }
@@ -247,17 +294,36 @@ impl Tables {
 }
 
 impl Query {
-    /// The hints of its jobs: planned for this host, within its memory.
-    fn hints(&self) -> PlannerHints {
-        PlannerHints::native(Some(self.limits.memory))
+    /// The hints of its jobs: planned for this host, to run on `executor` within its memory.
+    fn hints(&self, executor: Executor) -> PlannerHints {
+        PlannerHints {
+            graph_rows: (!self.tables.any_elsewhere()).then_some(LOCAL_GRAPH_ROWS),
+            threads: u32::try_from(executor.workers()).ok(),
+            ..PlannerHints::native(Some(self.memory()))
+        }
     }
 
-    /// The job whose answer is its rows, at most `row_cap` of them (0: all).
-    fn rows_job(&self, row_cap: u32) -> Job {
-        json_job(&self.tables.named(), &self.sql, row_cap, self.hints())
+    /// What each of its graphs runs within.
+    fn memory(&self) -> u64 {
+        self.tables.memory_beside(self.limits.memory)
     }
 
+    /// The job whose answer is its rows, at most `row_cap` of them (0: all), to run on `executor`.
+    fn rows_job(&self, row_cap: u32, executor: Executor) -> Job {
+        json_job(
+            &self.tables.named(),
+            &self.sql,
+            row_cap,
+            self.hints(executor),
+        )
+    }
+
+    /// `job` as it is asked for now: each run is of its own time.
     fn request(&self, job: Job, batch_rows: u32) -> PlanRequest {
+        let job = Job {
+            now: clock(),
+            ..job
+        };
         PlanRequest {
             max_nodes: self.limits.scans,
             batch_rows,
@@ -282,7 +348,7 @@ impl Query {
         let ran = read(&[&self.tables], |files| {
             let sources: Vec<Source> = files.iter().map(|file| file.source()).collect();
             run(&Runner {
-                memory: self.limits.memory,
+                memory: self.memory(),
                 stop,
                 ..Runner::new(&sources, executor)
             })
@@ -290,9 +356,11 @@ impl Query {
         ran.map_err(|why| self.tables.naming(why))
     }
 
-    /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them).
+    /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them). For
+    /// the `wcol` command, which prints it: programs take rows ([`Query::answer`]).
+    #[doc(hidden)]
     pub fn json(&self, row_cap: u32, executor: Executor) -> WcolResult<JobRun> {
-        let request = self.request(self.rows_job(row_cap), BATCH_ROWS);
+        let request = self.request(self.rows_job(row_cap, executor), BATCH_ROWS);
         self.run(executor, &NEVER, |on| {
             run_job(on, &request, &plan(&request)?)
         })
@@ -315,7 +383,7 @@ impl Query {
             &self.sql,
             &target,
             row_group_rows,
-            self.hints(),
+            self.hints(executor),
         );
         let request = self.request(job, export::BATCH_ROWS);
         let whole = self.run(executor, stop, |on| {
@@ -331,6 +399,7 @@ impl Query {
 /// another. What was made of a file that was written to since it was opened, answer or failure, is
 /// refused, as some of it may be the old file's and some the new one's: the error is of that source.
 /// Each read of one that is elsewhere has said so itself, in the same words.
+#[doc(hidden)]
 pub fn read<T>(tables: &[&Tables], read: impl FnOnce(&[Lent]) -> WcolResult<T>) -> WcolResult<T> {
     let files = || tables.iter().flat_map(|tables| tables.open_files());
     let lent: Vec<Lent> = files().map(OpenFile::lent).collect();

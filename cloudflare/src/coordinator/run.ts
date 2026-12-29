@@ -266,7 +266,7 @@ async function runAttempt(
   const answer = await runJob(
     wasm,
     plan,
-    { run, keep, planNext: (steps) => planNext(ctx, prepared, steps) },
+    { run, keep, planNext: (steps) => planNext(ctx, job, prepared, steps) },
     prepared.descriptor.byteCap,
   );
   await rememberSlots(ctx, job.jobId, attempt, invoked);

@@ -12,11 +12,13 @@ use super::constants::constant;
 use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::plan::output_name;
-use super::quantiles::is_between;
+use super::quantiles::{is_between, is_high};
 use super::split::{is_alias, nest};
+use super::unnest::reads;
 use super::walk::{children, children_mut, nested_mut, visit_mut};
 use super::{
-    BinOp, CastKind, Expr, Function, Ident, Names, OrderItem, Query, SelectItem, Source, Written,
+    BinOp, CastKind, Expr, Function, Ident, Names, OrderItem, Query, SelectItem, Source, Stem,
+    Written,
 };
 
 /// `query`, and each query nested in it, with its groups [`apart`] where they must be.
@@ -191,7 +193,9 @@ impl<'q, 'a> Groups<'q, 'a> {
         if matches!(expr, Expr::Ident(name) if self.hidden(*name, expr)) {
             return None;
         }
-        if self.is_key(expr) || matches!(expr, Expr::Agg { .. }) || is_between(expr) {
+        // The halves of a sum past 64 bits, as no column of the groups holds it whole.
+        let halved = || reads(expr, &is_high);
+        if self.is_key(expr) || matches!(expr, Expr::Agg { .. }) || is_between(expr) || halved() {
             *expr = Expr::Ident(self.column(expr)?);
             return Some(());
         }
@@ -225,7 +229,8 @@ impl<'q, 'a> Groups<'q, 'a> {
             self.hidden(name, expr) || names.any(|other| same_name(other, name))
         };
         if item.name().is_none_or(taken) {
-            item.alias = Some(self.names.made_up(format!("#k{}", self.inner.len())));
+            let mut made = (self.inner.len()..).map(|at| self.names.made_up(Stem::Key, at));
+            item.alias = made.find(|&name| !taken(name));
         }
         self.inner.push(item);
         self.inner.last()?.name()
@@ -258,8 +263,7 @@ impl<'q, 'a> Groups<'q, 'a> {
             (columns.into_iter().zip(order))
                 .map(|(item, order)| OrderItem {
                     expr: expr(item),
-                    desc: order.desc,
-                    nulls_first: order.nulls_first,
+                    order: order.order,
                 })
                 .collect()
         })

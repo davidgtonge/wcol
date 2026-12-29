@@ -1051,7 +1051,8 @@ exchanges as for any column. Scan wire version 3.
   `CONCAT` and `CONCAT_WS` are `||` with a NULL as no text; `LEFT` is a `SUBSTRING`; `RIGHT` and a
   `SUBSTRING` from before the end, `REGEXP_REPLACE`s, up to about 30 characters; `STRPOS`,
   `INSTR` and `POSITION` of a text the query writes, the length before it; `YEAR(x)` and the like
-  and `DATE_PART`, `EXTRACT`s; `DATE_DIFF` in days, months, quarters or years, a subtraction. As
+  and `DATE_PART`, `EXTRACT`s; `DATE_DIFF` in days, months, quarters or years, a subtraction, and in shorter
+  units the `DATE_SUB` of two `DATE_TRUNC`s. As
   predicates, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH` and `LIKE ... ESCAPE` are patterns.
   `DATE_SUB`, which counts whole units, is a kernel of its own (`kernels/compute/number.rs`).
 - What the query's constants settle is settled as it is planned (`sql_parser/fold.rs`): two
@@ -1078,7 +1079,9 @@ exchanges as for any column. Scan wire version 3.
   such loop: months by the civil calendar, then a count of microseconds or nanoseconds, by
   `wcol_data::date::shift`, which also folds a literal one as it is planned. `STRFTIME`
   (`ColumnExpr::Strftime`, `kernels/compute/strftime.rs`) reads its one format once and writes
-  each row's text after the one before it, in a buffer of the format's widest per row.
+  each row's text after the one before it, in a buffer of the format's widest per row. A cast to
+  `VARCHAR` (`ColumnExpr::Printed`) is the same column with the finaliser's own writer of a date
+  or time (`kernels/print_time.rs`).
 - A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).
 - `strlen(text)` counts bytes and `length(text)` characters, as DuckDB's do: Unicode code
   points, the bytes that do not continue one, counted in a loop over the bytes without

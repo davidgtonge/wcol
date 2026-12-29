@@ -31,6 +31,8 @@ pub enum Function {
     Extract,
     /// `YEAR(x)`, and so for each field.
     Field(DateField),
+    /// `FIRST_VALUE(x IGNORE NULLS)`, which has no name of its own ([`Function::of_present`]).
+    FirstPresent,
     FirstValue,
     Floor,
     Glob,
@@ -41,6 +43,8 @@ pub enum Function {
     High,
     ILike,
     Lag,
+    /// `LAST_VALUE(x IGNORE NULLS)`.
+    LastPresent,
     LastValue,
     Lead,
     Least,
@@ -54,6 +58,7 @@ pub enum Function {
     Log10,
     Lower,
     Ltrim,
+    Md5,
     Mod,
     Ntile,
     NullIf,
@@ -61,6 +66,7 @@ pub enum Function {
     Power,
     Rank,
     RegexpFullMatch,
+    RegexpExtract,
     RegexpMatches,
     RegexpReplace,
     Replace,
@@ -86,6 +92,22 @@ impl Function {
     pub(super) fn finalised(self) -> bool {
         use Function::*;
         matches!(self, Between | Coalesce | High | NullIf | Round)
+    }
+
+    /// Whether it tests a text by a pattern, and so is a condition.
+    pub(super) fn matches(self) -> bool {
+        use Function::*;
+        matches!(
+            self,
+            Contains
+                | EndsWith
+                | Glob
+                | ILike
+                | LikeEscape
+                | RegexpFullMatch
+                | RegexpMatches
+                | StartsWith
+        )
     }
 
     /// The one `name` is of, in any case.
@@ -125,12 +147,14 @@ impl Function {
             "log10" => Self::Log10,
             "lower" | "lcase" => Self::Lower,
             "ltrim" => Self::Ltrim,
+            "md5" => Self::Md5,
             "mod" => Self::Mod,
             "ntile" => Self::Ntile,
             "nullif" => Self::NullIf,
             "percent_rank" => Self::PercentRank,
             "power" | "pow" => Self::Power,
             "rank" => Self::Rank,
+            "regexp_extract" => Self::RegexpExtract,
             "regexp_full_match" => Self::RegexpFullMatch,
             "regexp_matches" => Self::RegexpMatches,
             "regexp_replace" => Self::RegexpReplace,
@@ -152,6 +176,15 @@ impl Function {
             "upper" | "ucase" => Self::Upper,
             _ => Self::extracting(&name)?,
         })
+    }
+
+    /// This one of a window with `IGNORE NULLS`, if WCOL has it.
+    pub(super) fn of_present(self) -> Option<Self> {
+        match self {
+            Self::FirstValue => Some(Self::FirstPresent),
+            Self::LastValue => Some(Self::LastPresent),
+            _ => None,
+        }
     }
 
     /// The one that gives what `EXTRACT(field FROM time)` does, `field` in any case.

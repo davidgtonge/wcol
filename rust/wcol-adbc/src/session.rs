@@ -60,12 +60,8 @@ impl Session {
                 [schema] => self.table(Some(schema), &table.name)?,
                 _ => None,
             };
-            match found {
-                Some(found) => read.push(as_named(table.called(), found)),
-                // It may be a query of the WITH.
-                None if table.within.is_empty() => {}
-                None => return Err(no_table(&table)),
-            }
+            let found = found.ok_or_else(|| no_table(&table))?;
+            read.push(as_named(table.called(), found));
         }
         query_of(read, sql)
     }

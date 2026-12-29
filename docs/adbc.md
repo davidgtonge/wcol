@@ -29,7 +29,7 @@ The one option is `uri`, the path of a folder on this machine. Its tables are:
 
 Names are the same in any case. A name that starts with `.` is no table's. There are no catalogs.
 
-A connection has a current schema, `main` until ADBC's option `adbc.connection.db_schema` says another. A table named alone is looked for there, and then in the database's own folder. A query may read tables of any schemas together. If one of its `WITH` queries has a table's name, that table's files are opened too, so the query fails if they cannot be read.
+A connection has a current schema, `main` until ADBC's option `adbc.connection.db_schema` says another. A table named alone is looked for there, and then in the database's own folder. A query may read tables of any schemas together.
 
 ## Statements
 

@@ -187,6 +187,27 @@ fn a_folder_of_files_is_one_table_and_what_is_no_table_is_in_nobodys_way() {
 }
 
 #[test]
+fn a_file_that_cannot_be_read_is_in_no_way_of_a_with_query_of_its_name() {
+    let folder = Folder::new("with", &[("flat.parquet", FLAT)]);
+    let mut connection = folder.connection();
+    update(&mut connection, "CREATE SCHEMA main").unwrap();
+    // In the current schema, and in the database's own folder, where it is looked for next.
+    for path in ["main/orders.parquet", "lines.parquet"] {
+        fs::write(folder.0.join(path), "no Parquet").unwrap();
+    }
+    let all = number(&mut connection, "SELECT COUNT(*) FROM flat");
+    for name in ["orders", "lines"] {
+        let with =
+            |of: &str| format!("WITH {name} AS (SELECT * FROM {of}) SELECT COUNT(*) FROM {name}");
+        assert_eq!(number(&mut connection, &with("flat")), all);
+        // Here the WITH query itself reads the file.
+        let (status, message) = why(ask(&mut connection, &with(name)));
+        assert_eq!(status, Status::InvalidArguments, "{message}");
+        assert!(message.ends_with("not a Parquet file"), "{message}");
+    }
+}
+
+#[test]
 fn an_answer_waits_for_its_reader_and_ends_when_that_lets_go() {
     let folder = Folder::new("endless", &[("endless.parquet", ENDLESS)]);
     let before = usage().resident_peak;
@@ -253,6 +274,11 @@ fn a_failure_has_wcols_words_and_its_class() {
             "WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x",
             Status::NotImplemented,
             "WITH RECURSIVE is not supported at 5",
+        ),
+        (
+            "SELECT a FROM nowhere",
+            Status::InvalidArguments,
+            "there is no table nowhere",
         ),
         (
             "SELECT a FROM main.flat",

@@ -414,7 +414,8 @@ impl Window {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowFunction {
     /// Each row's `rank`. The rows ranked past `at_most` do not go on, and no window beside it
-    /// reads them.
+    /// reads them: each is a rank of the same partition and order. The planner limits one rank,
+    /// alike wherever the query writes it, so no two limits beside each other differ.
     Rank { rank: Rank, at_most: Option<u64> },
     /// `(rank - 1) / (rows - 1)` of the row's partition, 0 where it has one row.
     PercentRank,

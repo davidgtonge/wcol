@@ -156,6 +156,24 @@ impl GatheredRows {
         (self.order.clone()).unwrap_or_else(|| (0..self.rows).collect())
     }
 
+    /// Whether each column holds its own values, none another's texts ([`ColData::Picked`]).
+    pub(crate) fn owns_texts(&self) -> bool {
+        !(self.columns.iter()).any(|col| matches!(col.data, ColData::Picked { .. }))
+    }
+
+    /// Put the rows in `order`, which names each of them, their columns too: one is copied at a
+    /// time and let go before the next, and none if the rows lie in that order.
+    pub(crate) fn arrange(&mut self, order: &[usize]) -> WcolResult<()> {
+        self.order = None;
+        if order.is_sorted() {
+            return Ok(());
+        }
+        for at in 0..self.columns.len() {
+            self.columns[at] = self.columns[at].ordered(&self.columns, order)?;
+        }
+        Ok(())
+    }
+
     /// Let only the rows `order` names go on, in that order.
     pub(crate) fn keep(&mut self, order: Vec<usize>) {
         self.rows = order.len();

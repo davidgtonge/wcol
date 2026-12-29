@@ -126,25 +126,29 @@ function withTieBreak(sql: string): string {
   return sql.replace(/(\border\s+by\s+[\s\S]*?)(\s+(?:limit|offset)\b)/i, `$1, ${positions}$2`);
 }
 
-/** Top-level comma-separated items between SELECT and FROM. */
+/** What ends a SELECT list: its FROM, or without one, whatever follows. */
+const LIST_END = /^\s(from|where|union|intersect|except|order|limit|offset)\s/i;
+
+/** The comma-separated items of the first SELECT list, or of the first row of a VALUES. */
 function selectList(sql: string): string[] {
-  const body = sql.slice(sql.search(/\bselect\b/i) + "select".length);
+  const list = /\bselect\b|^\s*values\s*\(/i.exec(sql);
+  if (!list) return [];
+  const body = sql.slice(list.index + list[0].length);
   const items: string[] = [];
   let depth = 0;
   let start = 0;
-  for (let index = 0; index < body.length; index++) {
+  let index = 0;
+  for (; index < body.length; index++) {
     const char = body[index];
     if (char === "(") depth += 1;
     else if (char === ")") depth -= 1;
     else if (depth === 0 && char === ",") {
       items.push(body.slice(start, index));
       start = index + 1;
-    } else if (depth === 0 && /^\sfrom\s/i.test(body.slice(index, index + 6))) {
-      items.push(body.slice(start, index));
-      return items;
-    }
+    } else if (depth === 0 && LIST_END.test(body.slice(index))) break;
+    if (depth < 0) break;
   }
-  return items;
+  return [...items, body.slice(start, index)];
 }
 
 function cellMatches(ours: string, expected: string, estimate: boolean): boolean {

@@ -145,9 +145,13 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
         Expr::Window(window) => window::window_name(window),
         Expr::Binary { op, left, right } => {
             let op = match op {
+                BinOp::Neg if matches!(**right, Expr::Int(_) | Expr::Number(_)) => {
+                    return format!("-{}", output_name(right))
+                }
+                BinOp::Neg => return format!("(-({}))", output_name(right)),
                 BinOp::Pair => return format!("{}, {}", output_name(left), output_name(right)),
                 BinOp::Add => "+",
-                BinOp::Sub | BinOp::Neg => "-",
+                BinOp::Sub => "-",
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
                 BinOp::Rem => "%",
@@ -172,6 +176,8 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
             };
             let name = match function {
                 Some(Function::Grouping) => "GROUPING".to_string(),
+                // A word of DuckDB's.
+                None if name.0.eq_ignore_ascii_case("range") => "\"range\"".to_string(),
                 _ => name.0.to_ascii_lowercase(),
             };
             format!("{name}({}{nulls})", args.join(", "))

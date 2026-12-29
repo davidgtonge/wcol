@@ -1,16 +1,21 @@
 //! `generate_series` and `range`: numbers, or times, that count on by a step.
 
-use super::plan::{interval, MICROS_PER_DAY};
+use super::plan::{interval, output_name, MICROS_PER_DAY};
+use super::unnest::reads;
 use super::values::written;
-use super::walk::{children, children_mut};
-use super::{CastKind, Expr, Ident, PlanError, SelectItem, Value};
+use super::walk::{children, children_mut, visit_mut, visit_queries};
+use super::{
+    CastKind, Expr, Ident, MadeRows, Names, PlanError, SelectItem, Source, Stem, Value, Written,
+};
 use wcol_data::date::{days_from_text, shift};
 
 /// The calls of `generate_series` or `range` that a query reads as a table of one column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Series<'a> {
-    /// What DuckDB names its column.
+    /// What DuckDB names its column, or [`Stem::Unnest`] of a SELECT without FROM.
     pub name: Ident<'a>,
+    /// How DuckDB names the call in a SELECT without FROM.
+    call: Option<String>,
     from: Expr<'a>,
     to: Expr<'a>,
     step: Expr<'a>,
@@ -57,6 +62,7 @@ impl<'a> Series<'a> {
         };
         Some(Self {
             name,
+            call: None,
             from,
             to,
             step,
@@ -141,10 +147,46 @@ fn has_computed_first(expr: &Expr<'_>) -> bool {
 /// The first `UNNEST(series)` that `expr` computes from, which then reads its column.
 fn take<'a>(expr: &mut Expr<'a>) -> Option<Series<'a>> {
     if let Some(series) = Series::of(expr).filter(|series| series.name.0 == "unnest") {
-        *expr = Expr::Ident(series.name);
-        return Some(series);
+        let call = Some(output_name(expr));
+        let name = Stem::Unnest.name();
+        *expr = Expr::Ident(name);
+        return Some(Series {
+            name,
+            call,
+            ..series
+        });
     }
     children_mut(expr).into_iter().find_map(take)
+}
+
+/// Name, in `names`, each SELECT item of `query` and of those it nests that [`Series::take`] made
+/// read a column, and that has no alias, as DuckDB names what the query wrote.
+pub fn name_unnested<'a>(query: &mut Written<'a>, names: &'a Names) {
+    let is_column = |expr: &Expr<'_>| *expr == Expr::Ident(Stem::Unnest.name());
+    visit_queries(query, &mut |query| {
+        let Source::Nested { query: made, .. } = &query.from.source else {
+            return;
+        };
+        let Source::Made(MadeRows::Series(Series {
+            call: Some(call), ..
+        })) = &made.from.source
+        else {
+            return;
+        };
+        let call = names.add(call.clone());
+        for item in &mut query.select {
+            if item.alias.is_none() && reads(&item.expr, &is_column) {
+                let mut written = item.expr.clone();
+                visit_mut(&mut written, &mut |expr| {
+                    if is_column(expr) {
+                        *expr = Expr::Ident(call);
+                    }
+                    true
+                });
+                item.alias = Some(names.add(output_name(&written)));
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -214,13 +256,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unnest_without_from_names_its_items_as_duckdb_does() {
+        let of = |sql| {
+            let names = Box::leak(Box::default());
+            let mut query = parse_query(sql).unwrap();
+            name_unnested(&mut query, names);
+            query.select[0].alias.map(|alias| alias.0)
+        };
+        for (sql, name) in [
+            ("SELECT UNNEST(range(3))", Some("unnest(\"range\"(3))")),
+            (
+                "SELECT 2 * unnest(RANGE(-1, 3))",
+                Some("(2 * unnest(\"range\"(-1, 3)))"),
+            ),
+            (
+                "SELECT UNNEST(generate_series(1, 2))",
+                Some("unnest(generate_series(1, 2))"),
+            ),
+            ("SELECT UNNEST(range(3)) AS n", Some("n")),
+            (
+                "SELECT -UNNEST(range(3))",
+                Some("(-(unnest(\"range\"(3))))"),
+            ),
+            ("SELECT 7, UNNEST(range(3))", None),
+            ("SELECT unnest FROM UNNEST(range(3))", None),
+        ] {
+            assert_eq!(of(sql), name, "{sql}");
+        }
+    }
+
     /// DuckDB computes aggregates and windows over the one row, before it unnests.
     #[test]
     fn an_unnest_without_from_is_its_items_column() {
         let items = |sql: &str| Some(format!("{:?}", parse_query(sql).unwrap().select));
         assert_eq!(
             taken("CAST(UNNEST(range(3)) AS DOUBLE) AS a, 7 AS b"),
-            items("SELECT CAST(unnest AS DOUBLE) AS a, 7 AS b")
+            items("SELECT CAST(\"#unnest\" AS DOUBLE) AS a, 7 AS b")
         );
         for call in [
             "range(3)",

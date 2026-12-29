@@ -23,6 +23,7 @@ use super::kept_rows::kept_rows;
 use super::lift::lift;
 use super::lower::same_name;
 use super::nest_join::{check_equated, nest_join, rows_apart};
+use super::no_from::no_from;
 use super::one_row::one_row;
 use super::over_groups::expressions_apart;
 use super::plan::output_name;
@@ -42,16 +43,17 @@ use wcol_predicate::CmpOp;
 /// which no rewrite reads through.
 pub(super) type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 
-/// `query` with its windows nested apart, and each join, set operation, EXISTS, IN and correlated
-/// subquery fused where it can be, else joined or refused, its expressions over groups that the
-/// finaliser does not compute apart from them, a constant beside its keys one of them, and its
-/// ranks cut to what their readers keep; the names of the columns it makes up kept in `names`.
-/// `tables` are those of the job.
+/// `query` with a row to read where it has no FROM, its windows nested apart, and each join, set
+/// operation, EXISTS, IN and correlated subquery fused where it can be, else joined or refused, its
+/// expressions over groups that the finaliser does not compute apart from them, a constant beside
+/// its keys one of them, and its ranks cut to what their readers keep; the names of the columns it
+/// makes up kept in `names`. `tables` are those of the job.
 pub fn unnest<'a>(
     mut query: Written<'a>,
     tables: &[TableShape<'_>],
     names: &'a Names,
 ) -> Result<Written<'a>, PlanError> {
+    no_from(&mut query);
     rewrite(&mut query, &Vec::new(), tables, names)?;
     check_equated(&query)?;
     quantiles_counted(&mut query, tables, names)?;

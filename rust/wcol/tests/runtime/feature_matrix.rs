@@ -66,7 +66,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["A632", "A633"],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
-    ("a constant without FROM", &["S19"]),
     ("a text cast to a BOOLEAN or a DECIMAL", &["DW130", "DC16"]),
     (
         "a FULL JOIN's USING column named alone, or in a *",

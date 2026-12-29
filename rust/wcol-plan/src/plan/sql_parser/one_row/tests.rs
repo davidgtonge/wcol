@@ -57,6 +57,8 @@ fn leaves_a_join_to_a_query_of_other_than_one_row() {
         ("CROSS JOIN", "SELECT MAX(x) AS m FROM u OFFSET 1"),
         ("CROSS JOIN", "SELECT x AS m FROM u LIMIT 1"),
         ("CROSS JOIN", "SELECT MAX(x) OVER () AS m FROM u"),
+        ("CROSS JOIN", "SELECT 1 AS m WHERE 1 = 2"),
+        ("CROSS JOIN", "SELECT 1 AS m LIMIT 0"),
     ] {
         let sql = format!("SELECT t.a, b.m FROM t {join} ({side}) b");
         let query = unnested(&sql).expect("rewrites");

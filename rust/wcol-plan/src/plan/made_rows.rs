@@ -184,17 +184,11 @@ pub fn one_row(
     if written.from.source != Source::OneRow {
         return Ok(None);
     }
-    let clauses = written.where_.is_some() || !written.group_by.is_empty();
-    if clauses || written.having.is_some() || written.limit.is_some() || written.offset.is_some() {
-        return Err(refused(
-            "a SELECT without FROM with WHERE, GROUP BY, HAVING or LIMIT",
-        ));
-    }
     let mut row = Vec::new();
     let mut columns = Vec::with_capacity(written.select.len());
     for (id, item) in (0..).zip(&written.select) {
         let Expr::Subquery(subquery) = &item.expr else {
-            return Err(refused("a SELECT without FROM of other than subqueries"));
+            return Err("a SELECT without FROM of other than subqueries reads no row".into());
         };
         let Some(Answer::Values(values)) = answers.get(subquery.id) else {
             return Err("a subquery used as a value has no answer".into());

@@ -11,11 +11,14 @@
 mod jobs;
 
 use std::fs::File;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use jobs::{fixture_path, hits_subset_path, table_answer, FileRun};
 use serde_json::Value;
+use wcol::export::{Exported, Progress, Target, Unfinished};
 use wcol::native_job::{footer, json_job, plan, run_job, JobRun, NativeTable, Runner};
+use wcol::query::{Limits, Query, Table, Tables};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_host::run_native::{check_budget, Executor, NativeError, Order, Source, Threads};
 use wcol_parquet::Plan;
@@ -715,5 +718,54 @@ fn a_graph_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
             (budget..first(sql, budget, tasks)).contains(&least),
             "{sql}: {refused}"
         );
+    }
+}
+
+/// So is a sorted export, down to one root. A range worker, or the root, holds all its rows, so one
+/// of more than fit is refused as they come: this binary fails a task that holds more than it was
+/// granted with an error of another class.
+#[test]
+fn a_sorted_export_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
+    let tables = Tables::open(vec![Table::new("hits", vec![hits_subset_path()])]).unwrap();
+    let tables = Arc::new(tables);
+    let path = std::env::temp_dir().join(format!("wcol-sorted-{}.parquet", std::process::id()));
+    // The sorted rows, and the most tasks a stage was given.
+    let export = |sql: &str, budget: u64| -> WcolResult<(String, Option<u32>)> {
+        let ran = Query::new(Arc::clone(&tables), sql, Limits::new(2, budget)).export(
+            Target::File(path.clone()),
+            None,
+            Threads::new(2).into(),
+            &AtomicBool::new(false),
+            |target| Unfinished::begin(target, &Progress::default()),
+        );
+        ran.map(|Exported { most_tasks, .. }| {
+            let read = FileRun {
+                table: "t",
+                types: &[],
+                batch_rows: BATCH_ROWS,
+                nodes: 1,
+                executor: Order::Tiers.into(),
+                budget: None,
+                hash_reducers: None,
+            };
+            let rows = table_answer(&path, "SELECT * FROM t", &read).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            (rows, most_tasks)
+        })
+    };
+    let rare = "SELECT WatchID, URL FROM hits WHERE UserID % 5000 = 0 ORDER BY WatchID";
+    let every = "SELECT WatchID, URL FROM hits ORDER BY WatchID";
+    let whole = |sql| {
+        let (rows, most) = export(sql, 4 << 30).unwrap();
+        assert_eq!(most, None);
+        rows
+    };
+    assert_eq!(export(rare, 96 << 20).unwrap(), (whole(rare), Some(1)));
+    let every_row = whole(every);
+    for mib in (64..=256).step_by(16) {
+        match export(every, mib << 20) {
+            Ok((rows, _)) => assert!(rows == every_row, "{mib} MiB"),
+            Err(why) => assert_eq!(why.class(), ErrorClass::Refused, "{mib} MiB: {why}"),
+        }
     }
 }

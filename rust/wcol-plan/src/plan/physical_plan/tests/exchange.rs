@@ -333,6 +333,30 @@ fn native_range_workers_are_one_a_thread_where_the_budget_has_room() {
     assert_eq!(workers(2, 100_000_000, 0, 32 * worker), 27);
 }
 
+/// A host with no room for so many asks for fewer, down to a sort at the root.
+#[test]
+fn native_range_workers_are_at_most_as_many_as_the_host_asks_for() {
+    let shape = |tasks| {
+        let mut config = exporting(CrossSlot::Thread);
+        config.at_most(tasks);
+        let integer = (PhysicalType::Int64, Some((0, 1 << 40)));
+        sorted_export(integer, 100_000_000, 0, Vec::new(), &config)
+    };
+    for tasks in [13, 2] {
+        let Ok(Shape::RangeSort { splits, .. }) = shape(tasks) else {
+            panic!("{tasks}: {:?}", shape(tasks));
+        };
+        assert_eq!(splits.len() + 1, tasks as usize);
+    }
+    for tasks in [1, 0] {
+        assert!(
+            matches!(shape(tasks), Ok(Shape::Rows { .. })),
+            "{:?}",
+            shape(tasks)
+        );
+    }
+}
+
 /// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.
 fn row_number(column: u32, partition: Vec<u32>) -> Window {
     Window {

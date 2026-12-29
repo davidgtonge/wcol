@@ -304,12 +304,12 @@
     "instructions": 285602358
   },
   "left join": {
-    "peak_bytes": 18216050,
-    "allocations": 9251,
-    "reserved_peak_bytes": 40065809,
-    "grants": 7,
-    "refusals": 5,
-    "spilled_bytes": 4236456,
+    "peak_bytes": 16180335,
+    "allocations": 4448,
+    "reserved_peak_bytes": 39082769,
+    "grants": 6,
+    "refusals": 0,
+    "spilled_bytes": 0,
     "spill_runs": 0,
     "partitions_rebuilt": 0,
     "spill_read_bytes": 0,
@@ -320,7 +320,7 @@
     "keys_hashed": 0,
     "frame_bytes": 0,
     "host_copy_bytes": 0,
-    "instructions": 195590351
+    "instructions": 132121349
   },
   "semi join": {
     "peak_bytes": 19496055,

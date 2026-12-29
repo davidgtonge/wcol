@@ -64,6 +64,8 @@ const JOINS = {
 /** How much instructions may grow by. They repeat to about a millionth under cachegrind; at 3%
  * Q32 passed its rank breaking ties by unpacking both keys again (+2.7% on 500k rows). */
 const INSTRUCTION_SLACK = 0.01;
+/** Q16's: it counts 1.3% more in about one run of 25 of the same engine (`docs/speed-gate.md`). */
+const Q16_INSTRUCTION_SLACK = 0.015;
 
 type Volume = { runs: number; records: number; bytes: number };
 
@@ -124,7 +126,7 @@ function compare(baseline: Measured, measured: Measured): Change[] {
         counter,
         base: baseline[query]?.[counter],
         now,
-        slack: COUNTERS[counter]?.slack ?? INSTRUCTION_SLACK,
+        slack: COUNTERS[counter]?.slack ?? (query === "Q16" ? Q16_INSTRUCTION_SLACK : INSTRUCTION_SLACK),
       }))
       .filter((change) => change.base !== change.now),
   );

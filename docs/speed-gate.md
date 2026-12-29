@@ -53,7 +53,7 @@ It compares each query's values with `scripts/speed-gate-baseline.json`.
 | `key_bytes_built`, `keys_hashed` | timed run | 0 |
 | `frame_bytes`: what combiners send to reducers | timed run | 0 |
 | `host_copy_bytes`: the host's copies of reads and inputs | timed run | 0 |
-| `instructions`: the whole process under `valgrind --tool=cachegrind --vex-guest-chase=no` | one process a query | 1% |
+| `instructions`: the whole process under `valgrind --tool=cachegrind --vex-guest-chase=no` | one process a query | 1%, Q16 1.5% |
 
 - **What fails.** A value fails when it grows past its slack, or when the baseline lacks it. A
   smaller value passes, and the gate lists it.
@@ -121,8 +121,9 @@ runs as users have them.
   the slack.
 
 What an earlier allocation moves can still show as up to about 0.1% of the smallest queries (Q7,
-Q37): mimalloc's own bookkeeping. Q16 has a second level, about 1% up: two runs of PR 750 with the
-same engine counted 625.6 and 619.7 million.
+Q37): mimalloc's own bookkeeping. Q16 has a second level, 1.27% up: of 102 runs
+with much the same engine, 98 counted about 463.4 million and 4 about 469.3. Its slack of 1.5% lets
+both pass.
 
 To see where a count moved, compare the two runs by function. Each run's log lists, in a group
 under each query, the functions that ran at least 0.5% of its instructions. For the rest, its

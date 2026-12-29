@@ -45,14 +45,14 @@ export function oracleFor(sql: string): Oracle {
     return membersOf(sql, Number(limit[1]));
   }
   const estimates = selectList(sql).flatMap((item, index) => (/\bapprox_count_distinct\s*\(/i.test(item) ? [index] : []));
-  const ordered = /\border\s+by\b/i.test(sql);
+  const order = outerOrder(sql);
   let oracle = duckSql(sql).replace(/\bapprox_count_distinct\s*\(\s*([^)]+?)\s*\)/gi, "count(DISTINCT $1)");
   // ORDER BY ALL has every output column as its keys, so it needs no more of them.
-  const byAll = /\border\s+by\s+all\b[^()]*$/i.test(sql);
-  if (ordered && !byAll && /\blimit\b/i.test(oracle)) oracle = withTieBreak(oracle);
+  const byAll = order !== undefined && /^\s*all\b/i.test(order.keys[0]!);
+  if (!byAll) oracle = withTieBreak(oracle);
   // An order by estimates is not one DuckDB's exact counts must share, and rows tied on a
   // key that is not an output column may come in any order, so neither is checked in place.
-  const checkOrder = ordered && estimates.length === 0 && (byAll || orderKeysSelected(sql));
+  const checkOrder = order !== undefined && estimates.length === 0 && (byAll || orderKeysSelected(sql, order.keys));
   return { kind: "answer", sql: oracle, ordered: checkOrder, estimates };
 }
 
@@ -104,51 +104,78 @@ export function duckSql(sql: string): string {
     );
 }
 
-/** Whether every top-level ORDER BY key is an output column: an ordinal, alias or item. */
-function orderKeysSelected(sql: string): boolean {
-  const order = /\border\s+by\s+([\s\S]*?)(?:\s+(?:limit|offset)\b|;|$)/i.exec(sql);
-  if (!order) return true;
+/** `sql` with what its parentheses and quotes hold blanked, each character in its place: the clauses
+ * of the outer query, whatever those nested in it have. */
+function outerOnly(sql: string): string {
+  let depth = 0;
+  return sql.replace(/'[^']*'|"[^"]*"|[()]|[^'"()]+/g, (text) => {
+    if (text === ")") depth -= 1;
+    const shown = depth === 0 && !/^['"]/.test(text);
+    if (text === "(") depth += 1;
+    return shown ? text : "_".repeat(text.length);
+  });
+}
+
+/** The keys of the outer ORDER BY, and where they end, if there is one. */
+function outerOrder(sql: string): { keys: string[]; end: number; cut: boolean } | undefined {
+  const outer = outerOnly(sql);
+  const order = /\border\s+by\s+([\s\S]*?)(\s+(?:limit|offset)\b|\s*;|\s*$)/i.exec(outer);
+  if (!order) return undefined;
+  const end = order.index + order[0].length - order[2]!.length;
+  return { keys: listed(sql, outer, end - order[1]!.length, end), end, cut: /limit|offset/i.test(order[2]!) };
+}
+
+/** Whether every key of the outer ORDER BY is an output column: an ordinal, alias or item, or any
+ * column where a `*` is one. */
+function orderKeysSelected(sql: string, keys: readonly string[]): boolean {
   const normal = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
   const outputs = selectList(sql).flatMap((item) => {
     const alias = /\s+as\s+(\w+)\s*$/i.exec(item);
     return alias ? [normal(alias[1]!), normal(item.slice(0, alias.index))] : [normal(item)];
   });
-  return order[1]!
-    .split(",")
+  const all = outputs.some((output) => /^(\w+\.)?\*$/.test(output));
+  return keys
     .map((key) => normal(key.replace(/(\s+(asc|desc))?(\s+nulls\s+(first|last))?\s*$/i, "")))
-    .every((key) => /^\d+$/.test(key) || outputs.includes(key));
+    .every((key) => /^\d+$/.test(key) || outputs.includes(key) || (all && /^[\w.]+$/.test(key)));
 }
 
-/** Append `, 1, 2, …, n` (every output column) to the top-level ORDER BY. */
-function withTieBreak(sql: string): string {
-  const columns = selectList(sql).length;
-  const positions = Array.from({ length: columns }, (_, index) => index + 1).join(", ");
-  return sql.replace(/(\border\s+by\s+[\s\S]*?)(\s+(?:limit|offset)\b)/i, `$1, ${positions}$2`);
+/** `sql`, its outer ORDER BY with every output column (`1, 2, …, n`) after its keys, where a LIMIT
+ * or OFFSET follows it. */
+export function withTieBreak(sql: string): string {
+  const order = outerOrder(sql);
+  if (!order?.cut) return sql;
+  const positions = selectList(sql).map((_, index) => index + 1);
+  return `${sql.slice(0, order.end)}, ${positions.join(", ")}${sql.slice(order.end)}`;
 }
 
-/** What ends a SELECT list: its FROM, or without one, whatever follows. */
-const LIST_END = /^\s(from|where|union|intersect|except|order|limit|offset)\s/i;
-
-/** The comma-separated items of the first SELECT list, or of the first row of a VALUES. */
+/** The items of the outer SELECT list, or of the first row of a VALUES. A UNION's are its first
+ * operand's. */
 function selectList(sql: string): string[] {
-  const list = /\bselect\b|^\s*values\s*\(/i.exec(sql);
-  if (!list) return [];
-  const body = sql.slice(list.index + list[0].length);
-  const items: string[] = [];
-  let depth = 0;
-  let start = 0;
-  let index = 0;
-  for (; index < body.length; index++) {
-    const char = body[index];
-    if (char === "(") depth += 1;
-    else if (char === ")") depth -= 1;
-    else if (depth === 0 && char === ",") {
-      items.push(body.slice(start, index));
-      start = index + 1;
-    } else if (depth === 0 && LIST_END.test(body.slice(index))) break;
-    if (depth < 0) break;
+  const outer = outerOnly(sql);
+  const list = /\bselect(\s+distinct)?\b/i.exec(outer);
+  if (!list) {
+    const inner = /^\s*(?:values\s*)?\((_*)\)/i.exec(outer);
+    if (!inner) return [];
+    const at = inner[0].length - 1 - inner[1]!.length;
+    const text = sql.slice(at, at + inner[1]!.length);
+    return /^\s*\(/.test(outer) ? selectList(text) : listed(text, outerOnly(text), 0, text.length);
   }
-  return [...items, body.slice(start, index)];
+  const start = list.index + list[0].length;
+  // Its FROM ends it, or without one, whatever follows.
+  const end = /\s(from|where|union|intersect|except|order|limit|offset)\s/i.exec(outer.slice(start));
+  return listed(sql, outer, start, end ? start + end.index : sql.length);
+}
+
+/** The comma-separated items of `sql` from `start` to `end`, where `outer` has their commas. */
+function listed(sql: string, outer: string, start: number, end: number): string[] {
+  const items: string[] = [];
+  let from = start;
+  for (let at = start; at < end; at++) {
+    if (outer[at] !== ",") continue;
+    items.push(sql.slice(from, at));
+    from = at + 1;
+  }
+  return [...items, sql.slice(from, end)];
 }
 
 function cellMatches(ours: string, expected: string, estimate: boolean): boolean {

@@ -30,7 +30,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { oracleFor } from "./clickbench-oracle.ts";
+import { oracleFor, withTieBreak } from "./clickbench-oracle.ts";
 import { assert, ROOT } from "./harness.ts";
 
 type Case = {
@@ -121,31 +121,6 @@ const CLICKBENCH_TYPES =
   "* REPLACE (make_timestamp(EventTime * 1000000) AS EventTime, make_timestamp(ClientEventTime * 1000000) AS ClientEventTime, " +
   "make_timestamp(LocalEventTime * 1000000) AS LocalEventTime, DATE '1970-01-01' + EventDate::INTEGER AS EventDate)";
 
-/** How many items the last SELECT at the top of `sql` lists, and where its ORDER BY list ends
- * if a LIMIT or OFFSET follows it. Quotes and parentheses hide what is in them. */
-function topLevel(sql: string): { items: number; orderEnd?: number } {
-  const words: { word: string; at: number }[] = [];
-  let depth = 0;
-  for (let at = 0; at < sql.length; at++) {
-    const char = sql[at]!;
-    if (char === "'") at = sql.indexOf("'", at + 1);
-    else if (char === "(") depth += 1;
-    else if (char === ")") depth -= 1;
-    else if (depth === 0 && (char === "," || /\w/.test(char))) {
-      const word = char === "," ? "," : /^\w+/.exec(sql.slice(at))![0]!;
-      words.push({ word: word.toUpperCase(), at });
-      at += word.length - 1;
-    }
-  }
-  const after = (from: number, ...wanted: string[]) =>
-    words.findIndex((w, index) => index > from && wanted.includes(w.word));
-  const select = words.map((w) => w.word).lastIndexOf("SELECT");
-  const items = words.slice(select, after(select, "FROM")).filter((w) => w.word === ",").length + 1;
-  const order = after(select, "ORDER");
-  const limit = order < 0 ? -1 : after(order, "LIMIT", "OFFSET");
-  return { items, orderEnd: limit < 0 ? undefined : words[limit]!.at };
-}
-
 const running = duckdb("", "SELECT version()");
 assert("rows" in running && running.rows[0]![0] === VERSION, `the answers are DuckDB ${VERSION}'s, not ${JSON.stringify(running)}`);
 
@@ -162,10 +137,8 @@ for (const c of cases) {
     .join("\n");
   if (randomized.has(c.id)) {
     const written = c.duckdb ?? c.sql;
-    const { items, orderEnd } = topLevel(written);
-    const ties = Array.from({ length: items }, (_, index) => index + 1).join(", ");
-    const sql = orderEnd === undefined ? written : `${written.slice(0, orderEnd).trimEnd()}, ${ties} ${written.slice(orderEnd)}`;
-    lines.push(answerOf(c.id, view, sql, { ordered: orderEnd !== undefined || undefined }));
+    const sql = withTieBreak(written);
+    lines.push(answerOf(c.id, view, sql, { ordered: sql !== written || undefined }));
     continue;
   }
   // A grouped LIMIT without ORDER BY has no one answer (the oracle checks it by members, or

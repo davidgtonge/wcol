@@ -122,7 +122,15 @@ def same(ours: list[list[Any]], theirs: dict[str, Any]) -> bool:
     estimates = theirs.get("estimates", [])
 
     def exact(row: list[Any]) -> str:
-        return json.dumps([value for at, value in enumerate(row) if at not in estimates])
+        # A number's text is the same however it was written, as one side has 1 and the other 1.0.
+        # One past 2**53 is a text already.
+        return json.dumps(
+            [
+                float(value) + 0.0 if isinstance(value, (int, float)) else value
+                for at, value in enumerate(row)
+                if at not in estimates
+            ]
+        )
 
     def in_order(rows: list[list[Any]]) -> list[list[Any]]:
         return rows if theirs.get("ordered") else sorted(rows, key=exact)

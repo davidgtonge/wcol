@@ -420,6 +420,20 @@ fn a_left_join_builds_a_smaller_left_side() {
     assert_eq!((nullable(0), nullable(width)), (false, true));
 }
 
+/// The side built is the one whose rows its filter leaves fewer bytes of, though its columns hold
+/// more: here the right, which sends a text the left does not.
+#[test]
+fn a_join_builds_the_side_its_filter_leaves_smaller() {
+    let sql = |filter: &str| {
+        format!("SELECT a.id, b.s FROM hits a JOIN hits b ON a.n = b.n WHERE a.id > 0 {filter}")
+    };
+    let width = tiny().leaves.len() as u32;
+    for (filter, build) in [("", 1), ("AND b.id = 3 AND b.f = 2", width + 1)] {
+        let exec = plan(&sql(filter), tiny(), CrossSlot::Thread).unwrap();
+        assert_eq!(joins(&exec)[0].1.keys[0].build, build, "{filter}");
+    }
+}
+
 /// A FULL JOIN keeps each side's rows: its ON's predicates are all its residual, its WHERE's all
 /// run after it, no side's scan drops a row, and each side's columns may be NULL. The side of
 /// fewer bytes builds, as an INNER JOIN's does.

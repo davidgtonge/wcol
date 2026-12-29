@@ -68,6 +68,7 @@ pub use lower::one_value;
 pub use names::Names;
 use names::{is_made_up, Stem};
 pub(crate) use nest_join::UNEQUATED;
+pub(in crate::plan) use order_joins::FILTER_KEEPS;
 use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};

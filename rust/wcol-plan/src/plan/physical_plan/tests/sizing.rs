@@ -170,6 +170,21 @@ fn a_memory_budget_bounds_the_reducers_and_shares_the_scans_part() {
     );
 }
 
+/// A host with no room for a stage's tasks asks for fewer: it never gets more than it had.
+#[test]
+fn a_host_asks_for_at_most_so_many_tasks() {
+    let mut config = PhysicalPlannerConfig::for_coordinator(4);
+    config.within(1 << 30);
+    config.at_most(8);
+    let hash = &config.hash_aggregate;
+    assert_eq!((hash.max_reducers, hash.max_shards), (8, 4));
+    assert_eq!(join_task_count(u64::MAX, 1, hash), 8);
+    config.at_most(1);
+    let hash = &config.hash_aggregate;
+    assert_eq!((hash.max_reducers, hash.max_shards), (1, 1));
+    assert_eq!(join_task_count(u64::MAX, 1, hash), 1);
+}
+
 #[test]
 fn the_cap_is_the_largest_power_of_two_within_the_stream_limit() {
     assert_eq!(largest_reducer_count(128), 128);

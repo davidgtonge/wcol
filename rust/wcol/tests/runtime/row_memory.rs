@@ -17,7 +17,7 @@ use jobs::{fixture_path, hits_subset_path, table_answer, FileRun};
 use serde_json::Value;
 use wcol::native_job::{footer, json_job, plan, run_job, JobRun, NativeTable, Runner};
 use wcol_data::error::{ErrorClass, WcolResult};
-use wcol_host::run_native::{Executor, Order, Source, Threads};
+use wcol_host::run_native::{check_budget, Executor, NativeError, Order, Source, Threads};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
@@ -338,6 +338,33 @@ fn answer(sql: &str, budget: Option<u64>, on: (Executor, Option<u32>)) -> WcolRe
     answer_of(sql, 1, budget, on)
 }
 
+/// The request for `sql` over `file`, the hits subset, as [`answer_of`] plans it.
+fn request(
+    file: &File,
+    sql: &str,
+    nodes: u32,
+    budget: Option<u64>,
+    tasks: Option<u32>,
+) -> PlanRequest {
+    let job = json_job(
+        &[NativeTable::one("hits")],
+        sql,
+        ROW_CAP,
+        PlannerHints::native(budget),
+    );
+    PlanRequest {
+        max_nodes: nodes,
+        batch_rows: BATCH_ROWS,
+        job,
+        files: vec![TableFile::Parquet(footer(file).unwrap())],
+        iceberg: Vec::new(),
+        append: None,
+        statistics: Vec::new(),
+        min_bytes_per_node: None,
+        hash_reducers: tasks,
+    }
+}
+
 /// [`answer`], with at most `nodes` scans.
 fn answer_of(
     sql: &str,
@@ -346,23 +373,7 @@ fn answer_of(
     (executor, tasks): (Executor, Option<u32>),
 ) -> WcolResult<JobRun> {
     let file = File::open(hits_subset_path()).unwrap();
-    let job = json_job(
-        &[NativeTable::one("hits")],
-        sql,
-        ROW_CAP,
-        PlannerHints::native(budget),
-    );
-    let request = PlanRequest {
-        max_nodes: nodes,
-        batch_rows: BATCH_ROWS,
-        job,
-        files: vec![TableFile::Parquet(footer(&file).unwrap())],
-        iceberg: Vec::new(),
-        append: None,
-        statistics: Vec::new(),
-        min_bytes_per_node: None,
-        hash_reducers: tasks,
-    };
+    let request = request(&file, sql, nodes, budget, tasks);
     let sources = [Source::File(&file)];
     let on = Runner {
         memory: budget.unwrap_or(u64::MAX),
@@ -657,4 +668,43 @@ fn many_tiny_files_are_read_in_little_memory() {
     };
     let (four, many) = (ran(4), ran(400));
     assert!(many <= four + 400 * 1024, "{four} bytes, then {many}");
+}
+
+/// A join and a grouping whose tasks' floors do not fit are planned again with fewer tasks, and
+/// answer from there as with no limit, spilling. Where one task has no room either, or the job
+/// fixes how many there are, the refusal is that of the plan as it first was.
+#[test]
+fn a_graph_with_no_room_for_its_floors_is_planned_with_fewer_tasks() {
+    let join = "SELECT a.UserID, COUNT(*) AS n, COUNT(DISTINCT b.URL) AS u FROM hits a \
+                JOIN hits b ON a.WatchID = b.WatchID GROUP BY a.UserID \
+                ORDER BY n DESC, a.UserID LIMIT 10";
+    let group = "SELECT WatchID, COUNT(*) AS n, SUM(ResolutionWidth) AS w FROM hits \
+                 GROUP BY WatchID ORDER BY n DESC, WatchID LIMIT 10";
+    let one = Executor::from(Order::Tiers);
+    let file = File::open(hits_subset_path()).unwrap();
+    // What the first plan's floors are, where they are over `budget`.
+    let first = |sql: &str, budget: u64, tasks| {
+        let job = plan(&request(&file, sql, 4, Some(budget), tasks)).unwrap();
+        match check_budget(job.exec(), one, budget) {
+            Err(why @ NativeError::OverBudget { .. }) => why.to_string(),
+            fits => panic!("{sql} within {budget}: {fits:?}"),
+        }
+    };
+    for (sql, budget, most) in [(join, 100 << 20, 2), (group, 40 << 20, 1)] {
+        first(sql, budget, None);
+        let whole = answer_of(sql, 4, None, (one, None)).unwrap();
+        let [graph] = whole.graphs.as_slice() else {
+            panic!("{sql} has a step");
+        };
+        assert_eq!(graph.most_tasks, None);
+        let ran = answer_of(sql, 4, Some(budget), (one, None)).unwrap();
+        assert_eq!(ran.json, whole.json, "{sql}");
+        assert_eq!(ran.graphs[0].most_tasks, Some(most), "{sql}");
+        assert!(ran.graphs[0].run.spilled_bytes > 0, "{sql}");
+    }
+    for (sql, budget, tasks) in [(join, 48 << 20, None), (group, 40 << 20, Some(8))] {
+        let refused = answer_of(sql, 4, Some(budget), (one, tasks)).err().unwrap();
+        assert_eq!(refused.class(), ErrorClass::Refused);
+        assert_eq!(refused.to_string(), first(sql, budget, tasks), "{sql}");
+    }
 }

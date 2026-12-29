@@ -40,7 +40,7 @@ impl Query {
     /// Plan it, but run none of it.
     pub fn planned(self) -> WcolResult<Planned> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
-        let first = plan_rows(&request, &[])?;
+        let first = plan_rows(&request, &[], None)?;
         let other;
         let columns = match last_graph(&first) {
             Ok(last) => Some(last.columns.as_slice()),
@@ -86,24 +86,27 @@ impl Query {
         begin: impl FnOnce(Vec<Column>, usize) -> WcolResult<To>,
     ) -> WcolResult<()> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
-        let next = |steps: &[&[u8]]| plan_rows(&request, steps);
+        let next = |steps: &[&[u8]], most_tasks| plan_rows(&request, steps, most_tasks);
         self.run(threads.into(), stop, |on| {
             let planned;
             let job = match first {
                 Some(first) => first,
                 None => {
-                    planned = next(&[])?;
+                    planned = next(&[], None)?;
                     &planned
                 }
             };
-            let steps = run_steps(job, next, |exec, tables| on.run_graph(exec, tables))?;
+            let check = |job: &JobPlan| match last_graph(job) {
+                Ok(last) => Room::of(on.memory, &last.exec).runner(on).check(job),
+                Err(_) => on.check(job),
+            };
+            let steps = run_steps(job, next, check, |exec, tables| on.run_graph(exec, tables))?;
             let last = last_graph(steps.last.as_ref().unwrap_or(job))?;
             let types = answer_types(&request, &last.columns)?;
-            let sinks = sinks(&last.exec);
-            let batch_bytes = answer_batch_bytes(on.memory, sinks);
+            let room = Room::of(on.memory, &last.exec);
             let answer = Reader {
-                batch_bytes: batch_bytes as usize,
-                to: begin(named(&last.columns, &types), sinks as usize)?,
+                batch_bytes: room.batch_bytes as usize,
+                to: begin(named(&last.columns, &types), room.sinks as usize)?,
                 columns: (types.into_iter().zip(&last.columns))
                     .map(|(ty, column)| Made {
                         id: column.column,
@@ -123,9 +126,7 @@ impl Query {
                     rows.take(frames).and_then(|()| rows.hand_over())
                 }
                 graph => {
-                    let memory = on.memory - 2 * batch_bytes * sinks;
-                    let on = Runner { memory, ..*on };
-                    on.run(graph, &steps.tables, |_| Ok(rows()))?;
+                    room.runner(on).run(graph, &steps.tables, |_| Ok(rows()))?;
                     Ok(())
                 }
             }
@@ -150,10 +151,33 @@ fn sinks(exec: &ExecutionPlan) -> u64 {
     }
 }
 
-/// The most bytes of a batch, of an answer in `memory` that `sinks` make: each has one it fills,
-/// or hands over, and one that waits for the reader, within [`ANSWER_PART`] of the memory.
-fn answer_batch_bytes(memory: u64, sinks: u64) -> u64 {
-    ANSWER_BYTES.min(memory / (ANSWER_PART * 2 * sinks.max(1)))
+/// How an answer's last graph shares its memory with the batches its sinks make: each has one it
+/// fills, or hands over, and one that waits for the reader, within [`ANSWER_PART`] of the memory.
+struct Room {
+    sinks: u64,
+    /// The most bytes of a batch.
+    batch_bytes: u64,
+    /// What the graph runs within.
+    graph: u64,
+}
+
+impl Room {
+    fn of(memory: u64, exec: &ExecutionPlan) -> Self {
+        let sinks = sinks(exec);
+        let batch_bytes = ANSWER_BYTES.min(memory / (ANSWER_PART * 2 * sinks.max(1)));
+        Self {
+            sinks,
+            batch_bytes,
+            graph: memory - 2 * batch_bytes * sinks,
+        }
+    }
+
+    fn runner<'a>(&self, on: &Runner<'a>) -> Runner<'a> {
+        Runner {
+            memory: self.graph,
+            ..*on
+        }
+    }
 }
 
 /// Where a graph's sinks' rows go.
@@ -298,4 +322,53 @@ fn made(batch: OwnedWcolBatch, columns: &[Made]) -> WcolResult<Batch> {
         rows,
         columns: (columns.iter().enumerate().map(make)).collect::<WcolResult<_>>()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::super::{Limits, Table, Tables};
+    use super::*;
+
+    /// Within a budget that has room for the last graph's floors, but not beside the batches its
+    /// sinks make, it is planned with fewer tasks, as one with no room for the floors is.
+    #[test]
+    fn an_answers_batches_count_where_its_graph_is_checked() {
+        let hits =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+        let tables = Arc::new(Tables::open(vec![Table::new("hits", vec![hits])]).unwrap());
+        let sql = "SELECT a.UserID, COUNT(*) AS n, COUNT(DISTINCT b.URL) AS u FROM hits a \
+                   JOIN hits b ON a.WatchID = b.WatchID GROUP BY a.UserID";
+        let query = |memory| Query::new(Arc::clone(&tables), sql, Limits::new(4, memory));
+        let threads = Threads::new(1);
+        let tips = |memory: &u64| {
+            let on = Runner {
+                memory: *memory,
+                ..Runner::new(&[], threads.into())
+            };
+            let query = query(*memory);
+            let request = query.request(query.rows_job(0), BATCH_ROWS);
+            let fits = |most_tasks| {
+                let job = plan_rows(&request, &[], most_tasks).unwrap();
+                let room = Room::of(*memory, job.exec());
+                (on.check(&job).is_ok(), room.runner(&on).check(&job).is_ok())
+            };
+            fits(None) == (true, false) && fits(Some(1)).1
+        };
+        let memory = (64..256).map(|mib| mib << 20).find(tips).unwrap();
+        let rows = |memory| {
+            let rows = AtomicUsize::new(0);
+            let count = |batch: Batch| {
+                rows.fetch_add(batch.rows, Ordering::Relaxed);
+                Ok(())
+            };
+            let ran = query(memory).rows(threads, &AtomicBool::new(false), |_| Ok(count));
+            ran.unwrap_or_else(|why| panic!("within {memory}: {why}"));
+            rows.into_inner()
+        };
+        assert_eq!(rows(memory), rows(4 << 30));
+    }
 }

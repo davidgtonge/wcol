@@ -20,7 +20,7 @@ wcol totals.parquet "SELECT RegionID, users FROM hits ORDER BY users DESC LIMIT 
 ```
 
 - `--output FILE` writes one file, however many threads wrote its rows.
-- `--output FOLDER/`, with a `/` at the end, writes a folder of files, one for each task that writes. With `ORDER BY`, their names are in the order of the rows: `part-00000.parquet` has the first. A sorted folder has up to a file for each thread, as far as the [memory budget](command.md#memory-and-threads) has room to sort that many at once. For fewer, give `--target-file-bytes`.
+- `--output FOLDER/`, with a `/` at the end, writes a folder of files, one for each task that writes: fewer, larger files where little memory leaves room for fewer tasks. With `ORDER BY`, their names are in the order of the rows: `part-00000.parquet` has the first. A sorted folder has up to a file for each thread, as far as the [memory budget](command.md#memory-and-threads) has room to sort that many at once. For fewer, give `--target-file-bytes`.
 - `--output FOLDER --partition-by COLUMN` writes [a folder for each value](#a-folder-for-each-value).
 
 What to expect:

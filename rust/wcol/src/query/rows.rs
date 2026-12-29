@@ -158,7 +158,7 @@ struct Room {
     sinks: u64,
     /// The most bytes of a batch.
     batch_bytes: u64,
-    /// What the graph runs within.
+    /// What the graph runs within: `u64::MAX`, no limit, where the memory has none.
     graph: u64,
 }
 
@@ -169,7 +169,10 @@ impl Room {
         Self {
             sinks,
             batch_bytes,
-            graph: memory - 2 * batch_bytes * sinks,
+            graph: match memory {
+                u64::MAX => u64::MAX,
+                memory => memory - 2 * batch_bytes * sinks,
+            },
         }
     }
 
@@ -333,6 +336,14 @@ mod tests {
 
     use super::super::{Limits, Table, Tables};
     use super::*;
+
+    /// A graph with no limit keeps none beside its answer's batches, so nothing checks its floors.
+    #[test]
+    fn no_limit_stays_none_beside_an_answers_batches() {
+        let answer = ExecutionPlan::Footer(Vec::new());
+        assert_eq!(Room::of(u64::MAX, &answer).graph, u64::MAX);
+        assert!(Room::of(1 << 30, &answer).graph < 1 << 30);
+    }
 
     /// Within a budget that has room for the last graph's floors, but not beside the batches its
     /// sinks make, it is planned with fewer tasks, as one with no room for the floors is.

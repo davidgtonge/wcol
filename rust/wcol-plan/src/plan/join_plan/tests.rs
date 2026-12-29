@@ -77,7 +77,15 @@ const SELF_JOIN: &str =
 
 #[test]
 fn each_side_scan_sends_each_join_task_its_partition() {
-    let exec = plan(SELF_JOIN, tiny(), CrossSlot::Thread).unwrap();
+    // The second builds the side it keeps: a row of it in two tasks could be sent twice.
+    let kept_built = "SELECT a.id, b.s FROM hits a LEFT JOIN hits b ON a.n = b.n";
+    for sql in [SELF_JOIN, kept_built] {
+        each_scan_sends_by_hash(sql);
+    }
+}
+
+fn each_scan_sends_by_hash(sql: &str) {
+    let exec = plan(sql, tiny(), CrossSlot::Thread).unwrap();
     let ExecutionPlan::Graph(ExecutionGraph { tasks, edges, .. }) = &exec else {
         panic!("a join plans a graph");
     };

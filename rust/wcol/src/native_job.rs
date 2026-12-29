@@ -602,11 +602,9 @@ mod tests {
             let mut before = None;
             let mut now = graph(8);
             while !now.has_room() {
-                let Some(fewer) = fewer_tasks(now, before) else {
-                    return None;
-                };
+                let fewer = graph(fewer_tasks(now, before)?);
                 before = Some(now);
-                now = graph(fewer);
+                now = fewer;
             }
             Some(now.tasks)
         };

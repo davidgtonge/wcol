@@ -240,6 +240,7 @@ impl Engine {
                     row_cap: limits.row_cap,
                 },
                 dialect: sql.dialect,
+                home: sql.home.to_vec(),
                 now: sql.now,
                 hints: PlannerHints {
                     graph_rows,

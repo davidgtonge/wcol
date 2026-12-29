@@ -1,6 +1,5 @@
 //! What Athena is handed, and how much went where.
 
-use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +7,6 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::Body;
-use wcol_plan::plan::iceberg_table::tables_alone;
 use wcol_remote::s3::S3;
 use wcol_remote::turns::Turns;
 use wcol_request::room::{held, Room};
@@ -39,6 +37,8 @@ pub struct Times {
 /// Athena, and what has gone there.
 pub struct Beside {
     pub(crate) athena: Athena,
+    /// The catalog and database that the tables of its queries are in.
+    pub home: Vec<String>,
     /// Where answers are written, as Athena writes them.
     pub(crate) s3: Arc<S3>,
     pub(crate) workgroups: Workgroups,
@@ -67,6 +67,7 @@ impl Beside {
     /// its API may ask for again.
     pub fn new(athena: Athena, s3: Arc<S3>, room: Arc<Room>, times: Times) -> WcolResult<Self> {
         Ok(Self {
+            home: vec![CATALOG.into(), athena.database.clone()],
             athena,
             s3,
             workgroups: Workgroups::default(),
@@ -78,11 +79,6 @@ impl Beside {
             delegated: AtomicU64::new(0),
             scanned: AtomicU64::new(0),
         })
-    }
-
-    /// `sql` with each table that it names in Athena's database named alone.
-    pub fn alone<'a>(&self, sql: &'a str) -> WcolResult<Cow<'a, str>> {
-        tables_alone(sql, &[CATALOG, &self.athena.database])
     }
 
     /// Count a query as answered here.

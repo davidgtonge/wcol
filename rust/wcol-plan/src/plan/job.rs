@@ -16,7 +16,7 @@ use crate::plan::sql_parser::{
     inline, parse_statement, sql_reads_clock, unnest, KMeansOptions, Names, Statement,
 };
 
-pub use crate::plan::sql_parser::{Dialect, JobTime, Sql};
+pub use crate::plan::sql_parser::{at_home, Dialect, JobTime, Sql};
 
 /// One object. A prefix, a glob, and a list are not a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,6 +115,10 @@ pub struct Job {
     pub request: JobRequest,
     /// Its SQL's.
     pub dialect: Dialect,
+    /// The catalog and schema that its SQL's tables are all in, each table listed by its name there
+    /// ([`at_home`]): the SQL may then say as much of that as it
+    /// likes. Empty where a table is named as it is listed. No request can ask for it.
+    pub home: Vec<String>,
     /// When it was accepted, which is what its SQL reads the clock as in every graph of every
     /// attempt. A query that does is refused without it.
     pub now: Option<JobTime>,
@@ -167,10 +171,11 @@ impl PlannerHints {
 
 impl Job {
     /// `text`, SQL of its request.
-    pub fn written<'a>(&self, text: &'a str) -> Sql<'a> {
+    pub fn written<'a>(&'a self, text: &'a str) -> Sql<'a> {
         Sql {
             text,
             dialect: self.dialect,
+            home: &self.home,
             now: self.now,
         }
     }
@@ -224,6 +229,7 @@ pub fn parse_job(body: &str) -> WcolResult<Job> {
     Ok(Job {
         request: parse_request(&value)?,
         dialect: Dialect::default(),
+        home: Vec::new(),
         now: parse_now(value.get("now"))?,
         hints: parse_hints(&value)?,
     })

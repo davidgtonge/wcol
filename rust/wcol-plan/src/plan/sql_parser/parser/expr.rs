@@ -177,10 +177,10 @@ impl<'a> Parser<'a> {
             let (mut within, mut table) = (Vec::new(), (start, id));
             let mut column = self.parse_part()?;
             while self.eat(TokKind::Dot)? {
-                if self.names.is_some() && self.eat(TokKind::Star)? {
+                if matches!(self.in_schema, InSchema::Any(_)) && self.eat(TokKind::Star)? {
                     within.push(table);
                     return Ok(Expr::StarOf {
-                        table: Some(self.table_in(&within, column)),
+                        table: Some(self.table_in(&within, column.1)),
                         exclude: Vec::new(),
                     });
                 }
@@ -191,7 +191,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             Ok(Expr::Qualified {
-                table: self.table_in(&within, table),
+                table: self.table_in(&within, table.1),
                 column: column.1,
             })
         } else {

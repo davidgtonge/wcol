@@ -9,7 +9,6 @@ mod window_clause;
 
 use super::*;
 use std::borrow::Cow;
-use std::ops::Range;
 
 /// SQL arrives over HTTP, and the parser and planner recurse over the tree, so input size,
 /// nesting and the number of composite nodes are all bounded to keep the Wasm stack safe.
@@ -34,12 +33,9 @@ pub(super) struct Parser<'a> {
     /// Nested queries closed so far, each [`Subquery::id`] the count before it.
     subqueries: usize,
     set_operations: usize,
-    /// The names of tables written with what they are in.
-    pub(super) within: Vec<Within<'a>>,
-    /// Where the name of a table with its schema is kept: none where that is dropped.
-    names: Option<&'a Names>,
-    /// The names of all WITH queries.
-    pub(super) with: Vec<Ident<'a>>,
+    in_schema: InSchema<'a>,
+    /// The first table said to be in what `in_schema` refuses, and why.
+    refused: Option<ParseError>,
     /// The keys of a DISTINCT ON just read, whose query's ORDER BY says which rows are first.
     first_of: Vec<Expr<'a>>,
     /// Those the WINDOW clause of the query being read names.
@@ -54,22 +50,19 @@ struct Over<'a> {
     frame: Option<WindowFrame>,
 }
 
-/// `"sales"."orders"`: a table by its database, or by its catalog and database.
-#[cfg_attr(
-    not(feature = "iceberg"),
-    expect(dead_code, reason = "only where it is, for its refusal")
-)]
-#[derive(Clone)]
-pub(super) struct Within<'a> {
-    /// The text before the table's own name.
-    pub(super) at: Range<usize>,
-    /// The database, and the catalog before it.
-    pub(super) path: Vec<Ident<'a>>,
-    pub(super) table: Ident<'a>,
+/// What a query may say that a table is in.
+#[derive(Clone, Copy)]
+pub(super) enum InSchema<'a> {
+    /// Nothing: it names each alone.
+    Refused,
+    /// Any schema: the table is then called so ([`with_schema`]), in the names.
+    Any(&'a Names),
+    /// These, or the last of them: the table is called by all ([`at_home`]).
+    Home(&'a [String], &'a Names),
 }
 
 impl<'a> Parser<'a> {
-    pub(super) fn new(input: &'a str) -> PResult<Self> {
+    pub(super) fn new(input: &'a str, in_schema: InSchema<'a>) -> PResult<Self> {
         if input.len() > MAX_SQL_BYTES {
             return Err(ParseError::unsupported(
                 "sql is longer than 64 KiB",
@@ -85,19 +78,10 @@ impl<'a> Parser<'a> {
             nodes: 0,
             subqueries: 0,
             set_operations: 0,
-            within: Vec::new(),
-            names: None,
-            with: Vec::new(),
+            in_schema,
+            refused: None,
             first_of: Vec::new(),
             windows: Vec::new(),
-        })
-    }
-
-    /// One for which a table named with its schema is called so ([`with_schema`]), in `names`.
-    pub(super) fn with_schemas(input: &'a str, names: &'a Names) -> PResult<Self> {
-        Ok(Self {
-            names: Some(names),
-            ..Self::new(input)?
         })
     }
 
@@ -173,13 +157,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_query(mut self) -> PResult<Written<'a>> {
         let query = self.parse_whole()?;
-        match self.within.first() {
-            Some(within) => Err(ParseError::unsupported(
-                "a table's name with its database's is not supported",
-                within.at.start,
-            )),
-            None => Ok(query),
-        }
+        self.refused.map_or(Ok(query), Err)
     }
 
     /// A name with where it starts.
@@ -187,26 +165,25 @@ impl<'a> Parser<'a> {
         Ok((self.cur.start, self.parse_ident()?))
     }
 
-    /// What the query calls `table`, `within` a database or that of a catalog, which is noted.
-    fn table_in(
-        &mut self,
-        within: &[(usize, Ident<'a>)],
-        (at, table): (usize, Ident<'a>),
-    ) -> Ident<'a> {
-        let Some((start, _)) = within.first() else {
+    /// What the query calls `table`, said to be `within` a schema, or that of a catalog.
+    fn table_in(&mut self, within: &[(usize, Ident<'a>)], table: Ident<'a>) -> Ident<'a> {
+        let Some(&(start, _)) = within.first() else {
             return table;
         };
-        let path: Vec<_> = within.iter().map(|(_, name)| *name).collect();
-        let called = self.names.map_or(table, |names| {
-            let parts: Vec<_> = path.iter().chain([&table]).map(|name| name.0).collect();
-            names.add(with_schema(&parts))
-        });
-        self.within.push(Within {
-            at: *start..at,
-            path,
-            table,
-        });
-        called
+        let mut parts: Vec<_> = within.iter().map(|(_, name)| name.0).collect();
+        let refused = match self.in_schema {
+            InSchema::Any(names) => {
+                parts.push(table.0);
+                return names.add(with_schema(&parts));
+            }
+            InSchema::Home(home, names) if is_end_of(&parts, home) => {
+                return names.add(at_home(home, table.0));
+            }
+            InSchema::Home(..) => "a table of another database is not supported",
+            InSchema::Refused => "a table's name with its database's is not supported",
+        };
+        (self.refused).get_or_insert_with(|| ParseError::unsupported(refused, start));
+        table
     }
 
     /// Whether the token is a name that may alias what precedes it: not a word that goes on

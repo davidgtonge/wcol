@@ -274,6 +274,7 @@ fn run() -> Result<(), String> {
             let sql = Sql {
                 text: &sql,
                 dialect: args.dialect,
+                home: &[],
                 now: clock(),
             };
             one(&engine, &tables, sql, args.limits, args.time)

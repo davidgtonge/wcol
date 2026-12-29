@@ -21,7 +21,6 @@
 //! whose answer is over the limit, or finds no room: Athena's would be held to the same.
 //! `x-wcol-engine` says which of the two answered, and `x-wcol-reason` why it was not this one.
 
-use std::borrow::Cow;
 use std::io::Read;
 use std::net::TcpListener;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -315,17 +314,15 @@ impl Server {
             false => None,
         };
         let turn = self.turn(&self.turns, &mut waited, watch)?;
-        let alone = match &self.athena {
-            Some(beside) => beside.alone(sql)?,
-            None => Cow::Borrowed(sql),
-        };
+        let home = (self.athena.as_ref()).map_or(&[][..], |beside| &beside.home);
         let limits = self.settings.limits;
         let planned = watch.over(|until| {
             // Its version is chosen now, not when it came.
-            let versions = self.versions.named_in(&alone)?;
+            let versions = self.versions.named_in(sql, home)?;
             let sql = Sql {
-                text: &alone,
+                text: sql,
                 dialect: self.settings.dialect,
+                home,
                 now: clock(),
             };
             self.engine.plan(&versions, sql, limits, until)

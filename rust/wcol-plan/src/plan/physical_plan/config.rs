@@ -440,8 +440,10 @@ pub(crate) const NATIVE_GATHER_GROUP_BYTES: u64 = 8 * 1024 * 1024;
 /// ~6M rows per reducer kept full-hits RegionID ingest to ~4s.
 pub(crate) const ROWS_PER_REDUCER: u64 = 8 * 1024 * 1024;
 
-/// The probe rows worth a join task of their own while a thread has none.
-pub(crate) const ROWS_FOR_SPEED: u64 = 512 * 1024;
+/// The probe rows worth a join task of their own while a thread has none. On 4 and 8 threads, joins
+/// of 0.75 to 1 million take 10 to 27% less time than by twice as many, for at most 12% more CPU;
+/// half as many gain little more, for twice that CPU.
+pub(crate) const ROWS_FOR_SPEED: u64 = 256 * 1024;
 
 /// Largest power of two the host can fan out to (reducers are a scan's output stream ports).
 pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {

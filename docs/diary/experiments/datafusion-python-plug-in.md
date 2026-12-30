@@ -16,16 +16,7 @@ ctx = SessionContext().with_extensions(wcol_datafusion.Accelerator())
 
 It gave the right answers and sped up long queries, but every query paid for it, and the `wcol` package by itself was faster.
 
-All 43 queries of ClickBench ran over 10 million rows in one file, with 4 threads asked of each. These are medians of 5 rounds that took turns. **All figures here are from one loaded machine**, a Ryzen 5 3600 with a load of 7 to 10 from other work, so small differences mean nothing. "Loses" is more than 5% slower than DataFusion as it is installed, and "times faster" is the geometric mean.
-
-| | Times faster, wall | Loses, wall | All 43, wall | Times faster, CPU | Loses, CPU | All 43, CPU |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| DataFusion | 1.00 | | 11.5 s | 1.00 | | 40.6 s |
-| A plug-in that does nothing | 0.85 | 20 | 11.9 s | 0.89 | 15 | 41.3 s |
-| The accelerator as a plug-in | 1.29 | 13 | 6.7 s | 1.21 | 16 | 24.2 s |
-| The `wcol` package | 2.11 | 0 | 5.1 s | 1.57 | 6 | 20.5 s |
-
-The plug-in took 27 queries, 1.82 times faster together. The 16 that it left ran at 0.72 of DataFusion's speed. Against the better of DataFusion with filters pushed down and without, it was 1.22 times faster and the package 2.01.
+All 43 queries of ClickBench ran over 10 million rows in one file, in rounds that took turns, on one loaded machine. Every query paid for its plan crossing between the two libraries, even with a plug-in that does nothing, so short ones ran slower than in DataFusion alone.
 
 The plug-in's library is 99 MB, or 32 MB compressed, as it needs a second copy of DataFusion. The `wcol` wheel is 4.4 MB. DataFusion refuses a plug-in built for another of its major versions, of which there were four in 2026.
 
@@ -48,7 +39,7 @@ Of the accelerator's own part, about 2.7 ms is a third crossing, for the plan Da
 
 - **The memory pool and the object stores.** The plug-in sees a session without limits. `SHOW datafusion.runtime.memory_limit` tells the limit, but WCOL's memory would not count towards it.
 - **Most of `EXPLAIN VERBOSE`:** the first logical plan alone is left, with any plug-in.
-- **Perhaps the filter of a top-10.** Q24 and Q26 went from 55 ms to about 128 with the plug-in that does nothing. We suspect that the filter which the first rows found pass to the scan is lost, and did not check.
+- **Perhaps the filter of a top-10.** Two such queries were much slower with the plug-in that does nothing. We suspect that the filter which the first rows found pass to the scan is lost, and did not check.
 - **Which function it is.** Functions cross by name. A user who registers one called `character_length` then gets it for `length()` too, with a plug-in that does nothing. DataFusion alone still runs its own.
 
 ### Whether a function is DataFusion's own

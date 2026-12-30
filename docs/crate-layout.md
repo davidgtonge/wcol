@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with twenty-two crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
+The Rust workspace is `rust/`, with twenty-three crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 
@@ -31,6 +31,7 @@ wcol-server           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-
 wcol-arrow            wcol, wcol-data
 wcol-nodejs           wcol, wcol-host, wcol-plan, wcol-exec, wcol-data
 wcol-python           wcol, wcol-arrow, wcol-host, wcol-data
+wcol-adbc             wcol, wcol-arrow, wcol-plan, wcol-data
 ```
 
 `wcol-exec` does not depend on `wcol-plan`: the planner writes the programs that tasks run, and the tasks know nothing of SQL.
@@ -102,6 +103,8 @@ wcol-exec/src/
 **`wcol-nodejs`** is the native add-on of the `@wcol/node` npm package (`nodejs/`). All of its `unsafe` is in `src/napi.rs`.
 
 **`wcol-python`** is the extension module of the `wcol` Python package (`python/`). CI tests it apart from the workspace, because it links Python.
+
+**`wcol-adbc`** is an ADBC driver, a shared library that a client of ADBC's loads to run SQL over a folder of Parquet files in its own process ([adbc.md](adbc.md)). A prototype. ADBC's C functions are `adbc_ffi`'s, and the answers `wcol-arrow`'s.
 
 ## Where to start
 

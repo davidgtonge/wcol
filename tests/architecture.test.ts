@@ -32,6 +32,7 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-athena": ["wcol-data", "wcol-http", "wcol-plan", "wcol-remote", "wcol-request"],
   "wcol-lake": ["wcol-cache", "wcol-data", "wcol-plan", "wcol-remote"],
   "wcol-arrow": ["wcol", "wcol-data"],
+  "wcol-adbc": ["wcol", "wcol-arrow", "wcol-data", "wcol-plan"],
   "wcol-node-wasm": ["wcol-exec"],
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
   "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],

@@ -1,0 +1,41 @@
+[package]
+name = "wcol-adbc"
+version = "0.1.0"
+edition = "2021"
+description = "WCOL as an ADBC driver: SQL over a folder of Parquet files, in the process that loads it"
+license = "MIT"
+
+[lints]
+workspace = true
+
+# The driver alone: with an `rlib` beside it, Cargo builds it and all it depends on without the
+# release profile's LTO. A client finds it by this name (`libadbc_driver_wcol.so`, or `.dylib`).
+[lib]
+name = "adbc_driver_wcol"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+wcol = { path = "../wcol", default-features = false, features = ["native"] }
+wcol-arrow = { path = "../wcol-arrow" }
+wcol-data = { path = "../wcol-data" }
+# `iceberg` for `tables_read` alone, which says what tables a query names, and in what schemas.
+wcol-plan = { path = "../wcol-plan", features = ["iceberg"] }
+# ADBC's C structs and functions over a driver written as Rust traits. They take these `arrow`s.
+adbc_core = "0.25"
+adbc_ffi = "0.25"
+arrow-array = { version = "60.2", features = ["ffi"], default-features = false }
+arrow-buffer = { version = "60.2", default-features = false }
+arrow-schema = { version = "60.2", default-features = false }
+mimalloc = "3.7.3"
+
+# A driver is loaded after its process has started, when the memory for `initial-exec` thread
+# locals may be gone.
+[target.'cfg(target_os = "linux")'.dependencies]
+libmimalloc-sys = { version = "3.7.3", features = ["local_dynamic_tls"] }
+
+[dev-dependencies]
+# A client: it calls the driver through ADBC's C functions, as any does.
+adbc_driver_manager = "0.25"
+# How much memory the process has taken.
+wcol-host = { path = "../wcol-host" }

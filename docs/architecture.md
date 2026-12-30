@@ -76,6 +76,7 @@ rust/
   wcol-datafusion/ a WCOL query as a table of DataFusion's: a workspace of its own
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command
   wcol-python/     the Python extension module: wcol-arrow's record batches as a C stream, or as Python's values
+  wcol-adbc/       an ADBC driver over a folder of Parquet files, a prototype
 nodejs/            the `@wcol/node` npm package: the add-on's JavaScript, types, tests and packing
 python/            the `wcol` Python package: the module's Python, types and tests
 src/runtime/
